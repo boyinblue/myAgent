@@ -40,6 +40,7 @@ jobs:
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
           NAVER_CLIENT_ID: ${{ secrets.NAVER_CLIENT_ID }}
           NAVER_CLIENT_SECRET: ${{ secrets.NAVER_CLIENT_SECRET }}
+          NAVER_COOKIE: ${{ secrets.NAVER_COOKIE }}
         run: |
           if [[ -n "$TARGET_URL" ]]; then
             echo "[*] 단건 URL 크롤링: $TARGET_URL"

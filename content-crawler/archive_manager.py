@@ -593,6 +593,77 @@ class ArchiveManager:
             self._image_url_health_cache[target] = False
             return False
 
+    # 본문이 비어 있는 것으로 간주할 자리표시 문구
+    _EMPTY_BODY_MARKERS = ("(본문 없음)", "(비공개 글)")
+
+    @classmethod
+    def _read_markdown_body(cls, file_path: str) -> str:
+        """md 파일에서 frontmatter와 제목 줄을 뺀 본문을 반환합니다."""
+        try:
+            with open(file_path, "r", encoding="utf-8") as f:
+                text = f.read()
+        except Exception:
+            return ""
+        if text.startswith("---"):
+            end_index = text.find("\n---\n", 4)
+            if end_index != -1:
+                text = text[end_index + 5:]
+        lines = text.strip().splitlines()
+        if lines and lines[0].startswith("# "):
+            lines = lines[1:]
+        return "\n".join(lines).strip()
+
+    def has_full_body(self, url: str, min_chars: int = 10) -> bool:
+        """URL의 md 파일이 존재하고 본문이 들어 있으면 True."""
+        normalized_url = self._normalize_url(url)
+        try:
+            row = self.cur.execute(
+                "SELECT file_path FROM posts WHERE url = ? LIMIT 1",
+                (normalized_url,),
+            ).fetchone()
+        except sqlite3.Error:
+            return False
+        if row is None:
+            return False
+        file_path = (row["file_path"] or "").strip()
+        if not file_path or not os.path.exists(file_path):
+            return False
+        body = self._read_markdown_body(file_path)
+        if not body:
+            return False
+        if any(body.startswith(marker) for marker in self._EMPTY_BODY_MARKERS):
+            return False
+        return len(body) >= min_chars
+
+    def is_private_record(self, url: str) -> bool:
+        """DB 레코드가 비공개(__private__) 태그를 가지고 있으면 True."""
+        normalized_url = self._normalize_url(url)
+        try:
+            row = self.cur.execute(
+                "SELECT tags FROM posts WHERE url = ? LIMIT 1",
+                (normalized_url,),
+            ).fetchone()
+        except sqlite3.Error:
+            return False
+        if row is None or not row["tags"]:
+            return False
+        try:
+            tags = json.loads(row["tags"])
+        except Exception:
+            tags = [row["tags"]]
+        normalized = {str(tag).strip().lower() for tag in tags or []}
+        return "__private__" in normalized or "private" in normalized
+
+    def needs_body_refresh(self, url: str) -> bool:
+        """아카이브되어 있지만 md 본문이 비어 있는 공개 글이면 True.
+
+        비공개 레코드는 본문 파일을 만들지 않으므로 대상이 아닙니다
+        (비공개 글 본문은 secret archive가 담당합니다).
+        """
+        if not self.is_archived(url) or self.is_private_record(url):
+            return False
+        return not self.has_full_body(url)
+
     def needs_content_refresh(self, url: str) -> bool:
         """이미 아카이브되어 있으나 대표 이미지가 없는 경우 True를 반환합니다."""
         if not self.is_archived(url):

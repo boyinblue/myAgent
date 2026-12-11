@@ -3,7 +3,10 @@
 """콘텐츠 크롤러 메인 실행 스크립트
 
 여러 플랫폼에서 콘텐츠를 수집하고 아카이브에 저장합니다.
-지원: 네이버 블로그, Tistory, YouTube
+지원: 네이버 블로그, Tistory, YouTube, Google Blogger
+
+비공개(로그인 상태에서만 본문이 보이는) 글은 secret archive(archive_secret/)에
+본문 전체를 담은 md로 저장하고, 메인 아카이브 DB에는 비공개 레코드만 남깁니다.
 """
 
 import json
@@ -30,9 +33,10 @@ if sys.platform == 'win32' and hasattr(sys.stdout, 'reconfigure'):
         pass  # UTF-8 설정 실패해도 계속 진행
 
 # 로컬 모듈 import
-from crawlers.naver_blog import NaverBlogCrawler
+from crawlers.naver_blog import NaverBlogCrawler, LOCKED_COMMENT
 from crawlers.tistory_blog import TistoryBlogCrawler
 from crawlers.youtube import YouTubeCrawler
+from crawlers.blogger import BloggerCrawler
 from archive_manager import ArchiveManager
 from event_date_extractor import EventDateExtractor
 from utils.telegram_notifier import TelegramNotifier
@@ -57,6 +61,40 @@ def load_config(config_file="config.json"):
 
     with open(config_file, "r", encoding="utf-8") as f:
         return json.load(f)
+
+
+# secret archive 매니저 (main()에서 설정 기반으로 초기화)
+_SECRET_ARCHIVE_MGR = None
+
+
+def init_secret_archive(config: Dict, project_root: str):
+    """config의 secret_archive 설정이 켜져 있으면 별도 ArchiveManager를 생성합니다.
+
+    secret archive는 메인 아카이브와 분리된 디렉토리/DB를 사용하므로
+    Google Drive 동기화·대시보드 인덱스에 비공개 본문이 섞이지 않습니다.
+    """
+    global _SECRET_ARCHIVE_MGR
+    secret_cfg = (config or {}).get("secret_archive", {}) or {}
+    if not secret_cfg.get("enabled"):
+        _SECRET_ARCHIVE_MGR = None
+        return None
+
+    secret_root = secret_cfg.get("root", "./archive_secret")
+    if not os.path.isabs(secret_root):
+        secret_root = os.path.abspath(os.path.join(project_root, secret_root))
+    secret_db = secret_cfg.get("db", os.path.join(secret_root, "archive_index.db"))
+    if not os.path.isabs(secret_db):
+        secret_db = os.path.abspath(os.path.join(project_root, secret_db))
+
+    _SECRET_ARCHIVE_MGR = ArchiveManager(secret_root, db_path=secret_db)
+    print(f"[*] secret archive 활성화: {secret_root}")
+    if not os.getenv("NAVER_COOKIE", "").strip():
+        print("[!] NAVER_COOKIE가 없어 비공개 글 본문은 가져올 수 없습니다 (.env에 로그인 쿠키 설정 필요)")
+    return _SECRET_ARCHIVE_MGR
+
+
+def get_secret_archive_manager():
+    return _SECRET_ARCHIVE_MGR
 
 
 def _is_non_post_url(url: str) -> bool:
@@ -184,7 +222,7 @@ def parse_url(url: str, archive_mgr=None):
     }
     return {"post": post, "platform_type": "Unknown", "media_name": media_name}
 
-def archive_posts(posts, archive_mgr, platform_type="", media_name="", raw_dir: str = None):
+def archive_posts(posts, archive_mgr, platform_type="", media_name="", raw_dir: str = None, secret_mgr=None):
     """포스트를 아카이브에 저장합니다.
 
     HTML이 제공된 포스트에서는 본문에서 이미지를 찾아 메타데이터(주소, 설명, 크기, SHA256)를 추출하고
@@ -194,6 +232,8 @@ def archive_posts(posts, archive_mgr, platform_type="", media_name="", raw_dir: 
     """
     extractor = EventDateExtractor()
     archived_count = 0
+    if secret_mgr is None:
+        secret_mgr = _SECRET_ARCHIVE_MGR
 
     for post in posts:
         try:
@@ -213,9 +253,31 @@ def archive_posts(posts, archive_mgr, platform_type="", media_name="", raw_dir: 
                 print(f"[i] 비-게시물 URL 건너뜁니다: {link}")
                 continue
 
+            incoming_private = any(
+                str(tag).strip().lower() in {"__private__", "private"} for tag in tags
+            )
+            incoming_secret = (
+                post.get("visibility") == "secret"
+                and bool(content)
+                and secret_mgr is not None
+            )
+
             # 중복 확인
             if archive_mgr.is_archived(link):
-                if archive_mgr.needs_content_refresh(link):
+                if incoming_secret and not secret_mgr.has_full_body(link):
+                    print(f"[i] secret archive에 본문 저장 대상: {link}")
+                elif not incoming_private and not archive_mgr.has_full_body(link):
+                    print(f"[i] md 본문이 비어 있어 본문 전체로 재저장: {link}")
+                elif incoming_private and archive_mgr.is_private_record(link):
+                    # 비공개 레코드는 파일 경로가 없어 needs_rearchive가 매번 참이 되므로 여기서 멈춥니다.
+                    print(f"[i] 비공개 글 레코드 유지, 건너뜁니다: {link}")
+                    if comments == LOCKED_COMMENT:
+                        post_id = archive_mgr.get_post_id_by_url(link)
+                        if post_id:
+                            archive_mgr.update_post_metadata(post_id, comment=comments)
+                    post["new"] = False
+                    continue
+                elif archive_mgr.needs_content_refresh(link):
                     print(f"[i] 대표 이미지 누락 항목 재갱신: {link}")
                 elif archive_mgr.needs_rearchive(
                     link,
@@ -304,7 +366,24 @@ def archive_posts(posts, archive_mgr, platform_type="", media_name="", raw_dir: 
             raw_html = post.get("html") or ""
 
             if is_private_post:
-                # 비공개 글은 파일을 생성하지 않고 DB에만 유지합니다.
+                # 로그인으로만 읽을 수 있는 글은 secret archive에 본문 전체를 md로 저장합니다.
+                if incoming_secret:
+                    secret_path = secret_mgr.create_markdown_file(
+                        title=title,
+                        url=link,
+                        platform_type=platform_type,
+                        media_name=media_name,
+                        content=content,
+                        created_at=published,
+                        event_dates=extracted_dates,
+                        tags=tags,
+                        comments=comments,
+                        keywords=keywords,
+                        crawler_version=CRAWLER_VERSION,
+                        images=images,
+                    )
+                    print(f"[+] secret archive 저장: {secret_path}")
+                # 메인 아카이브에는 파일 없이 DB 레코드만 유지합니다.
                 archive_mgr.upsert_private_post(
                     title=title,
                     url=link,
@@ -345,7 +424,128 @@ def archive_posts(posts, archive_mgr, platform_type="", media_name="", raw_dir: 
 
     print(f"[+] {archived_count}개 포스트를 아카이브에 저장했습니다")
     archive_mgr.update_index(media_name, platform="mixed")
+    if secret_mgr is not None and any(p.get("visibility") == "secret" for p in posts):
+        secret_mgr.update_index(media_name, platform="secret")
 
+
+def load_url_list(path: str) -> List[str]:
+    """한 줄에 URL 하나인 텍스트 파일을 읽습니다 (빈 줄/# 주석 무시, 순서 유지 중복 제거)."""
+    urls: List[str] = []
+    seen = set()
+    with open(path, "r", encoding="utf-8-sig") as f:
+        for line in f:
+            url = line.strip()
+            if not url or url.startswith("#"):
+                continue
+            if url not in seen:
+                seen.add(url)
+                urls.append(url)
+    return urls
+
+
+def url_needs_archiving(url: str, archive_mgr, secret_mgr=None, retry_locked: bool = False) -> bool:
+    """URL 목록 항목을 (다시) 가져와야 하는지 판단합니다. 네트워크 요청 없음."""
+    if not archive_mgr.is_archived(url):
+        return True
+    if archive_mgr.is_private_record(url):
+        if not retry_locked:
+            row = archive_mgr.cur.execute(
+                "SELECT comment FROM posts WHERE url = ? LIMIT 1",
+                (archive_mgr._normalize_url(url),),
+            ).fetchone()
+            if row is not None and (row["comment"] or "") == LOCKED_COMMENT:
+                return False
+        # 비공개 레코드: secret archive가 켜져 있고 본문이 아직 없으면 다시 시도
+        return bool(
+            secret_mgr is not None
+            and os.getenv("NAVER_COOKIE", "").strip()
+            and not secret_mgr.has_full_body(url)
+        )
+    return not archive_mgr.has_full_body(url)
+
+
+def archive_url_list(
+    urls: List[str],
+    archive_mgr,
+    blog_info: Dict = None,
+    max_posts: int = None,
+    batch_size: int = 10,
+    retry_locked: bool = False,
+) -> List[Dict]:
+    """네이버 블로그 URL 목록을 아카이브합니다.
+
+    이미 본문까지 저장된 글은 건너뛰고, 새 글·본문이 빈 글·secret 본문이 없는 비공개 글만
+    가져옵니다. 중단 후 다시 실행하면 남은 URL부터 이어집니다.
+    """
+    blog_info = blog_info or {}
+    secret_mgr = _SECRET_ARCHIVE_MGR
+    pending = [u for u in urls if url_needs_archiving(u, archive_mgr, secret_mgr, retry_locked)]
+    if max_posts:
+        pending = pending[:max_posts]
+    print(f"[*] URL 목록 {len(urls)}개 중 아카이브 필요 {len(pending)}개")
+    if not pending:
+        return []
+
+    groups: Dict[str, List[str]] = {}
+    for url in pending:
+        parts = [p for p in urlparse(url).path.split("/") if p]
+        blog_id = parts[0] if parts else blog_info.get("blog_id", "unknown")
+        groups.setdefault(blog_id, []).append(url)
+
+    all_posts: List[Dict] = []
+    for blog_id, blog_urls in groups.items():
+        interval = blog_info.get("request_interval_seconds", 1.0)
+        crawler = NaverBlogCrawler(
+            blog_id,
+            request_interval=interval,
+            request_interval_min=blog_info.get("request_interval_min_seconds", interval),
+            request_interval_max=blog_info.get("request_interval_max_seconds", interval),
+            archive_mgr=archive_mgr,
+            crawler_version=CRAWLER_VERSION,
+        )
+        respect_robots = bool(blog_info.get("respect_robots_txt", True))
+        for start in range(0, len(blog_urls), batch_size):
+            batch = blog_urls[start:start + batch_size]
+            fetched = []
+            for url in batch:
+                post = crawler.parse_url(url, respect_robots=respect_robots)
+                if post:
+                    post["link"] = url
+                    fetched.append(post)
+            if fetched:
+                archive_posts(fetched, archive_mgr, "NaverBlog", blog_id)
+                all_posts.extend(fetched)
+            done = min(start + len(batch), len(blog_urls))
+            print(f"[*] URL 목록 진행: {blog_id} {done}/{len(blog_urls)}")
+
+    return all_posts
+
+
+def crawl_naver_url_lists(config: Dict, args, archive_mgr=None, project_root: str = "") -> List[Dict]:
+    """config의 naver_blog.blogs[].url_list_files와 --url-list 파일을 처리합니다."""
+    naver_config = config.get("platforms", {}).get("naver_blog", {})
+    jobs = []
+    if naver_config.get("enabled"):
+        for info in naver_config.get("blogs", []) or []:
+            for path in info.get("url_list_files", []) or []:
+                jobs.append((path, info))
+    for path in (getattr(args, "url_list", None) or []):
+        jobs.append((path, {}))
+
+    all_posts: List[Dict] = []
+    for path, info in jobs:
+        full_path = path if os.path.isabs(path) else os.path.join(project_root, path)
+        if not os.path.exists(full_path):
+            print(f"[!] URL 목록 파일을 찾을 수 없습니다: {full_path}")
+            continue
+        print(f"\n[*] URL 목록 아카이브: {full_path}")
+        urls = load_url_list(full_path)
+        all_posts.extend(archive_url_list(
+            urls, archive_mgr, info,
+            max_posts=args.max_posts,
+            retry_locked=bool(getattr(args, "retry_locked", False)),
+        ))
+    return all_posts
 
 def crawl_naver_blog(config: Dict, args, archive_mgr=None):
     """네이버 블로그 크롤링
@@ -453,6 +653,35 @@ def crawl_tistory_blogs(config: Dict, args, archive_mgr=None):
             archive_root = config.get("archive_root", "./archive")
             raw_dir = config.get("raw_directory")
             archive_posts(posts, archive_mgr, platform_type, blog_name, raw_dir=raw_dir)
+            all_posts.extend(posts)
+
+    return all_posts
+
+
+def crawl_blogger(config: Dict, args, archive_mgr=None):
+    """Google Blogger(blogspot) 블로그 크롤링"""
+    blogger_config = config.get("platforms", {}).get("blogger", {})
+    if not blogger_config.get("enabled"):
+        return []
+
+    all_posts: List[Dict] = []
+    for blog_info in blogger_config.get("blogs", []):
+        blog_url = blog_info.get("blog_url")
+        if not blog_url:
+            continue
+        platform_type = blog_info.get("platform_type", "Blogger")
+        blog_name = blog_info.get("name") or urlparse(blog_url).netloc.split(".")[0]
+
+        print(f"\n[*] Blogger 블로그 크롤링 시작 ({blog_name}: {blog_url})")
+        crawler = BloggerCrawler(
+            blog_url,
+            request_interval=blog_info.get("request_interval_seconds", 1.0),
+            archive_mgr=archive_mgr,
+            crawler_version=CRAWLER_VERSION,
+        )
+        posts = crawler.crawl(max_posts=args.max_posts)
+        if posts:
+            archive_posts(posts, archive_mgr, platform_type, blog_name, raw_dir=config.get("raw_directory"))
             all_posts.extend(posts)
 
     return all_posts
@@ -588,6 +817,27 @@ def main():
         help="단건 URL만 아카이브 처리 (플랫폼 자동 판별)",
     )
     parser.add_argument(
+        "--url-list",
+        action="append",
+        help="한 줄에 URL 하나인 네이버 블로그 URL 목록 파일을 아카이브 (여러 번 지정 가능)",
+    )
+    parser.add_argument(
+        "--url-list-only",
+        action="store_true",
+        help="URL 목록(config의 url_list_files + --url-list)만 처리하고 종료",
+    )
+    parser.add_argument(
+        "--only",
+        action="append",
+        choices=["youtube", "naver", "urllist", "tistory", "blogger"],
+        help="지정한 플랫폼만 크롤링 (여러 번 지정 가능, 예: --only blogger)",
+    )
+    parser.add_argument(
+        "--retry-locked",
+        action="store_true",
+        help="로그인 쿠키로도 본문을 못 가져온 URL도 다시 시도 (쿠키 갱신 후 사용)",
+    )
+    parser.add_argument(
         "--index-local-images",
         action="store_true",
         help="로컬 이미지 파일을 스캔하여 archive DB(local_images)에 저장",
@@ -646,6 +896,7 @@ def main():
     step_start = time.perf_counter()
     archive_mgr = ArchiveManager(archive_root)  # 아카이브 매니저 인스턴스 생성
     print(f"[TIME] ArchiveManager: {time.perf_counter() - step_start:.2f}초", flush=True)
+    init_secret_archive(config, project_root)
 
     step_start = time.perf_counter()
     backfilled_versions = archive_mgr.backfill_crawler_versions()
@@ -757,6 +1008,13 @@ def main():
         print(f"[+] 단건 URL 아카이브 완료: {len(posts)}개 게시물 처리")
         return
 
+    # URL 목록 단독 모드
+    if args.url_list_only:
+        list_posts = crawl_naver_url_lists(config, args, archive_mgr, project_root)
+        secret_count = sum(1 for p in list_posts if p.get("visibility") == "secret")
+        print(f"[+] URL 목록 처리 완료: {len(list_posts)}개 가져옴 (secret {secret_count}개)")
+        return
+
     # 스케줄러 모드
     if args.schedule:
         # 스케쥴러 시작, 만약 즉시 실행을 원할 경우 run_anniversary_digest.py를 별도로 실행
@@ -792,6 +1050,7 @@ def main():
     youtube_videos: List[Dict] = []
     tistory_posts: List[Dict] = []
     naver_posts: List[Dict] = []
+    blogger_posts: List[Dict] = []
     
     # 에러 수집 시작
     error_collector = ErrorCollector()
@@ -799,25 +1058,42 @@ def main():
     with error_collector:
         # 각 플랫폼별 크롤링
         if not args.no_archive:
-            youtube_videos = crawl_youtube(config, args, archive_mgr)
-            all_posts.extend(youtube_videos)
+            only = set(args.only or [])
+            want = lambda name: not only or name in only
 
-            naver_posts = crawl_naver_blog(config, args, archive_mgr)
+            if want("youtube"):
+                youtube_videos = crawl_youtube(config, args, archive_mgr)
+                all_posts.extend(youtube_videos)
+
+            if want("naver"):
+                naver_posts = crawl_naver_blog(config, args, archive_mgr)
+            if want("urllist"):
+                naver_posts.extend(crawl_naver_url_lists(config, args, archive_mgr, project_root))
             all_posts.extend(naver_posts)
 
-            tistory_posts = crawl_tistory_blogs(config, args, archive_mgr)
-            all_posts.extend(tistory_posts)
+            if want("blogger"):
+                blogger_posts = crawl_blogger(config, args, archive_mgr)
+                all_posts.extend(blogger_posts)
+
+            if want("tistory"):
+                tistory_posts = crawl_tistory_blogs(config, args, archive_mgr)
+                all_posts.extend(tistory_posts)
 
     new_archived_count_youtube = get_number_of_new_archived(youtube_videos)
     new_archived_count_naver = get_number_of_new_archived(naver_posts)
     new_archived_count_tistory = get_number_of_new_archived(tistory_posts)
-    new_archived_total = new_archived_count_youtube + new_archived_count_naver + new_archived_count_tistory
+    new_archived_count_blogger = get_number_of_new_archived(blogger_posts)
+    new_archived_total = (
+        new_archived_count_youtube + new_archived_count_naver
+        + new_archived_count_tistory + new_archived_count_blogger
+    )
 
     print("\n" + "=" * 60)
     print(f"[+] 모든 작업 완료! (총 {len(all_posts)}개 발견 / {new_archived_total}개 추가)")
     print(f"  - YouTube 영상: {len(youtube_videos)}개 발견 / {new_archived_count_youtube}개 추가")
     print(f"  - 네이버 블로그 포스트: {len(naver_posts)}개 발견 / {new_archived_count_naver}개 추가")
     print(f"  - 티스토리 블로그 포스트: {len(tistory_posts)}개 발견 / {new_archived_count_tistory}개 추가")
+    print(f"  - Blogger 포스트: {len(blogger_posts)}개 발견 / {new_archived_count_blogger}개 추가")
     duplicate_metrics = archive_mgr.get_duplicate_url_file_metrics()
     print(
         "  - URL 중복 md 상태: "

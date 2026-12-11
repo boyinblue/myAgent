@@ -140,6 +140,42 @@ content-crawler/
 | Tistory | ✅ | ❌ | ❌ | ✅ | ✅ 완료 |
 | GitHub Pages | ❌ | ✅ | ✅ | ❌ | ✅ 완료 |
 | YouTube | ✅ | ❌ | ❌ | ❌ | ✅ 완료 |
+| Google Blogger | ✅ (JSON 피드, 본문 포함) | ❌ | ❌ | ❌ | ✅ 완료 |
+
+## URL 목록 · Blogger · Secret Archive 🔐
+
+### 네이버 블로그 URL 목록 아카이브
+
+`url_lists/boyinblue_urls_login.txt`(한 줄에 URL 하나)를 `config.json`의
+`platforms.naver_blog.blogs[].url_list_files`로 등록해 두었습니다. 전체 크롤링 때 함께 처리되며,
+목록만 따로 돌릴 수도 있습니다.
+
+```bash
+python content-crawler/main.py --url-list-only              # 등록된 URL 목록만 처리
+python content-crawler/main.py --url-list-only --max-posts 20  # 20개만 시험
+python content-crawler/main.py --url-list-only --retry-locked  # 쿠키 갱신 후 접근 불가 글 재시도
+python content-crawler/main.py --url-list path/to/urls.txt   # 다른 목록 파일 추가
+```
+
+- 이미 본문까지 저장된 글은 네트워크 요청 없이 건너뛰므로 중단 후 다시 실행하면 이어서 진행합니다.
+- md 본문이 비어 있는 글(`(본문 없음)` 등)은 다시 가져와 본문 전체로 덮어씁니다.
+- RSS/검색 API로 요약만 얻은 글도 페이지를 열어 본문 전체를 md에 저장합니다.
+
+### Google Blogger
+
+`platforms.blogger.blogs`에 `esregnet0409`(https://esregnet0409.blogspot.com)를 등록했습니다.
+Blogger JSON 피드(`feeds/posts/default?alt=json`)에서 본문 HTML 전체를 받아 md에 저장합니다.
+
+### Secret Archive
+
+`config.json`의 `secret_archive.enabled: true`이면, 익명으로는 본문이 보이지 않고
+로그인 쿠키(`NAVER_COOKIE`)로만 보이는 글(비공개·이웃공개)을 `archive_secret/`에
+본문 전체가 담긴 md로 저장합니다 (별도 DB: `archive_secret/archive_index.db`).
+
+- 메인 `archive/`에는 파일 없이 `__private__` 레코드만 남아 대시보드·Drive 동기화에 본문이 섞이지 않습니다.
+- `archive_secret/`은 `.gitignore`에 포함되어 있어 git에 올라가지 않습니다.
+- `.env`에 `NAVER_COOKIE`(네이버 로그인 브라우저의 Cookie 헤더, `NID_AUT`/`NID_SES` 포함)가 있어야 합니다.
+- 쿠키로도 본문이 없던 글은 `[system] 로그인 쿠키로도 본문 접근 불가` 표시 후 건너뜁니다 (`--retry-locked`로 재시도).
 
 ## Anniversary 기능 🎂
 

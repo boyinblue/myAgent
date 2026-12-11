@@ -26,6 +26,10 @@ except Exception:
     search_naver_blog_posts = None
 
 
+# 로그인 쿠키로 요청해도 본문이 없던 글(삭제/권한 없음)에 남기는 표시
+LOCKED_COMMENT = "[system] 로그인 쿠키로도 본문 접근 불가(삭제되었거나 권한 없음)"
+
+
 class NaverBlogCrawler:
     """네이버 블로그 크롤러"""
 
@@ -63,10 +67,22 @@ class NaverBlogCrawler:
         self.headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
         }
-        naver_cookie = os.getenv("NAVER_COOKIE", "").strip()
-        if naver_cookie:
-            # 로그인/이웃공개 글 접근이 필요한 경우 환경변수 쿠키를 사용합니다.
-            self.headers["Cookie"] = naver_cookie
+        # 로그인 쿠키는 익명 접근으로 본문을 볼 수 없는 글(비공개/이웃공개)에만 사용합니다.
+        # 쿠키로만 본문이 보이는 글은 secret archive 대상으로 분류됩니다.
+        self.naver_cookie = os.getenv("NAVER_COOKIE", "").strip()
+        self.auth_headers = dict(self.headers)
+        if self.naver_cookie:
+            self.auth_headers["Cookie"] = self.naver_cookie
+
+    @staticmethod
+    def _has_post_body(html_text: str) -> bool:
+        """모바일 포스트 HTML에 본문 컨테이너가 있는지 확인합니다."""
+        if not html_text:
+            return False
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(html_text, "html.parser")
+        container = soup.select_one("div.se-main-container") or soup.select_one("div.post_ct")
+        return bool(container and container.get_text(strip=True))
 
     def _sleep_with_jitter(self):
         delay = random.uniform(self.request_interval_min, self.request_interval_max)
@@ -239,6 +255,14 @@ class NaverBlogCrawler:
             if not value:
                 return ""
 
+            # "2026. 11. 13. 0:00 ・ 비공개"처럼 공개범위 등이 붙어 있어도 날짜만 추출
+            import re as _re0
+            m0 = _re0.search(r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.(?:\s*(\d{1,2}):(\d{2}))?", value)
+            if m0:
+                y, mo, d, hh, mm = m0.groups()
+                dt = datetime(int(y), int(mo), int(d), int(hh or 0), int(mm or 0))
+                return dt.replace(tzinfo=timezone(timedelta(hours=9))).isoformat()
+
             for fmt in ("%Y. %m. %d. %H:%M", "%Y. %m. %d. %H:%M:%S", "%Y. %m. %d."):
                 try:
                     dt = datetime.strptime(value, fmt)
@@ -275,11 +299,24 @@ class NaverBlogCrawler:
 
             self._sleep_with_jitter()
 
+            # 1) 익명으로 먼저 요청합니다. (공개 글 판별)
             resp = requests.get(normalized_url, headers=self.headers, timeout=10)
             resp.raise_for_status()
+            page_text = resp.text
+            visibility = "public"
+
+            # 2) 익명으로 본문이 안 보이면 로그인 쿠키로 다시 요청합니다.
+            if self.naver_cookie and not self._has_post_body(page_text):
+                self._sleep_with_jitter()
+                auth_resp = requests.get(normalized_url, headers=self.auth_headers, timeout=10)
+                auth_resp.raise_for_status()
+                if self._has_post_body(auth_resp.text):
+                    page_text = auth_resp.text
+                    visibility = "secret"
+                    print(f"[i] 로그인 상태에서만 본문 접근 가능 → secret archive 대상: {url}")
 
             # 페이지를 파일로 저장
-            saved_filepath = self.save_page_to_file(normalized_url, resp.text)
+            saved_filepath = self.save_page_to_file(normalized_url, page_text)
 
             # 저장된 파일에서 파싱
             with open(saved_filepath, "r", encoding="utf-8") as f:
@@ -300,6 +337,9 @@ class NaverBlogCrawler:
             blog_date = soup.select_one("p.blog_date")
             if blog_date:
                 published = _normalize_published_date(blog_date.get_text(" ", strip=True))
+                # 날짜로 해석되지 않은 값은 버리고 addDate로 넘어갑니다.
+                if published and not re.match(r"\d{4}-\d{2}-\d{2}", published):
+                    published = ""
 
             if not published:
                 post_property = soup.select_one("#_post_property")
@@ -397,7 +437,16 @@ class NaverBlogCrawler:
             for i, link in enumerate(links[:10], 1):
                 print(f"  {i}. {link['url']}")
 
-            is_private_post = not content_html and not published
+            is_private_post = (not content_html and not published) or visibility == "secret"
+            if visibility == "secret":
+                private_tags = ["__private__", "private", "__secret__"]
+                private_comment = "[system] 로그인 상태에서만 본문 접근 가능 → secret archive에 본문 저장"
+            elif self.naver_cookie:
+                private_tags = ["__private__", "private"]
+                private_comment = LOCKED_COMMENT
+            else:
+                private_tags = ["__private__", "private"]
+                private_comment = "[system] 네이버 모바일 응답에서 본문/작성일 누락으로 비공개 글로 분류됨"
 
             post = {
                 "title": title,
@@ -407,11 +456,9 @@ class NaverBlogCrawler:
                 "content": content_text,
                 "html": content_html,
                 "images": images,
-                "tags": ["__private__", "private"] if is_private_post else [],
-                "comments": (
-                    "[system] 네이버 모바일 응답에서 본문/작성일 누락으로 비공개 글로 분류됨"
-                    if is_private_post else ""
-                ),
+                "tags": private_tags if is_private_post else [],
+                "comments": private_comment if is_private_post else "",
+                "visibility": visibility if content_html else ("private" if is_private_post else "public"),
                 "platform": "NaverBlog",
                 "media_name": self.blog_id,
                 "resolved_url": normalized_url,
@@ -568,6 +615,7 @@ class NaverBlogCrawler:
         respect_robots: bool = True,
         use_google_search: bool = False,
         google_cse_id: str = "",
+        fetch_full_content: bool = True,
     ) -> List[Dict]:
         """
         블로그를 크롤링합니다.
@@ -632,5 +680,31 @@ class NaverBlogCrawler:
                 dedup[link] = post
             posts = list(dedup.values())
 
+        if fetch_full_content:
+            posts = self.fill_full_content(posts, respect_robots=respect_robots)
+
         print(f"[+] 총 {len(posts)}개 포스트 크롤링 완료")
         return posts
+
+    def fill_full_content(self, posts: List[Dict], respect_robots: bool = True) -> List[Dict]:
+        """RSS/검색 API에서 요약만 얻은 포스트의 본문 전체를 페이지에서 가져옵니다."""
+        filled: List[Dict] = []
+        pending = [p for p in posts if "html" not in p]
+        if pending:
+            print(f"[*] 본문이 없는 포스트 {len(pending)}개의 전체 본문을 가져옵니다...")
+        for post in posts:
+            if "html" in post:
+                filled.append(post)
+                continue
+            parsed = self.parse_url(post.get("link", ""), respect_robots=respect_robots)
+            if not parsed:
+                filled.append(post)
+                continue
+            # RSS 메타데이터(작성일/카테고리)는 페이지에서 못 얻은 경우에만 보존
+            if not parsed.get("published") and post.get("published"):
+                parsed["published"] = post["published"]
+            if post.get("category") and not parsed.get("category"):
+                parsed["category"] = post["category"]
+            parsed["link"] = post.get("link") or parsed.get("link")
+            filled.append(parsed)
+        return filled
