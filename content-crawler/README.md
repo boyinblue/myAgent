@@ -177,6 +177,39 @@ Blogger JSON 피드(`feeds/posts/default?alt=json`)에서 본문 HTML 전체를 
 - `.env`에 `NAVER_COOKIE`(네이버 로그인 브라우저의 Cookie 헤더, `NID_AUT`/`NID_SES` 포함)가 있어야 합니다.
 - 쿠키로도 본문이 없던 글은 `[system] 로그인 쿠키로도 본문 접근 불가` 표시 후 건너뜁니다 (`--retry-locked`로 재시도).
 
+## 사진 보관 · 본문 검색 · 백업 📦
+
+### 사진 로컬 보관
+`config.json`의 `images.download: true`이면 아카이브할 때 본문 사진을 원본 크기로 받아
+`archive/assets/<플랫폼>/<블로그>/<글번호>/`에 저장하고 md 끝에 `## 사진` 목록을 넣습니다.
+스티커·프로필·링크 미리보기·지도 썸네일은 받지 않습니다. 기존 글은 한 번 백필합니다.
+
+```bash
+python tools/archive_images.py --dry-run     # 대상 확인
+python tools/archive_images.py --limit 20    # 시험
+python tools/archive_images.py --secret      # 전체 (이어하기 가능)
+```
+
+### 본문 전체 검색
+본문은 DB의 `post_bodies` 테이블에 색인되고, 대시보드 검색이 제목·태그·본문을 함께 찾습니다
+(여러 단어는 모두 포함). 기존 글은 한 번 색인합니다.
+
+```bash
+python tools/archive_search_index.py --secret --query "자전거 사고"
+```
+
+### 기타
+- `--only github`: boyinblue.github.io (sitemap 기반, 본문·사진 포함)
+- `--recrawl`: Blogger·GitHub Pages 글을 다시 읽어 저장 (사진 목록 갱신)
+- URL 목록은 로그인 쿠키가 있으면 실행할 때마다 새 글(비공개 포함)을 자동 추가합니다.
+- 쿠키 만료로 비공개 글을 못 읽으면 텔레그램으로 알립니다.
+
+### 백업
+- `tools/archive_backup.sh`: 매일 03:00 스냅샷(`~/backups/myAgent/`, 14일 보관, 하드링크로 용량 절약)
+- `tools/gdrive/sync_gdrive.sh`: 프로젝트 bisync에서 아카이브를 빼고, 아카이브는 Drive
+  `[Projects]/myAgent_archive`로 한 방향 백업(바뀌거나 지워진 파일은 `_history/`에 보관).
+  사진까지 Drive에 올리려면 `BACKUP_ARCHIVE_IMAGES=1`, 비공개 글은 `BACKUP_SECRET_ARCHIVE=1`.
+
 ## Anniversary 기능 🎂
 
 Windows PC 로그인 시 오늘의 기념일 포스트와 Random Post 3개를 확인해 텔레그램으로 보냅니다. Random Post는 기존 `/post random`처럼 플랫폼·제목·날짜·URL을 한 메시지에 표시하며, 웹페이지 미리보기는 사용하지 않습니다. 기념일 포스트가 없으면 그 안내를 함께 보내며, 성공적으로 발송된 경우 하루 한 번만 실행됩니다. PC가 꺼져 있던 날의 다이제스트는 다음 로그인 때 현재 날짜 기준으로 발송합니다.

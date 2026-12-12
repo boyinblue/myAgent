@@ -37,6 +37,8 @@ from crawlers.naver_blog import NaverBlogCrawler, LOCKED_COMMENT
 from crawlers.tistory_blog import TistoryBlogCrawler
 from crawlers.youtube import YouTubeCrawler
 from crawlers.blogger import BloggerCrawler
+from crawlers.github_pages import GitHubPagesCrawler
+from image_store import ImageStore
 from archive_manager import ArchiveManager
 from event_date_extractor import EventDateExtractor
 from utils.telegram_notifier import TelegramNotifier
@@ -156,6 +158,17 @@ def init_secret_archive(config: Dict, project_root: str):
     if not os.getenv("NAVER_COOKIE", "").strip():
         print("[!] NAVER_COOKIE가 없어 비공개 글 본문은 가져올 수 없습니다 (.env에 로그인 쿠키 설정 필요)")
     return _SECRET_ARCHIVE_MGR
+
+
+def attach_image_stores(config: Dict, archive_mgr, secret_mgr=None) -> None:
+    """config의 images.download가 켜져 있으면 사진 로컬 보관을 켭니다."""
+    image_cfg = (config or {}).get("images", {}) or {}
+    if not image_cfg.get("download", True):
+        return
+    delay = float(image_cfg.get("delay_seconds", 0.1))
+    for mgr in (archive_mgr, secret_mgr):
+        if mgr is not None:
+            mgr.image_store = ImageStore(mgr.archive_root, delay=delay)
 
 
 def get_secret_archive_manager():
@@ -329,7 +342,9 @@ def archive_posts(posts, archive_mgr, platform_type="", media_name="", raw_dir: 
 
             # 중복 확인
             if archive_mgr.is_archived(link):
-                if incoming_secret and not secret_mgr.has_full_body(link):
+                if post.get("force_rearchive") and not incoming_private:
+                    print(f"[i] --recrawl: 다시 저장: {link}")
+                elif incoming_secret and not secret_mgr.has_full_body(link):
                     print(f"[i] secret archive에 본문 저장 대상: {link}")
                 elif not incoming_private and not archive_mgr.has_full_body(link):
                     print(f"[i] md 본문이 비어 있어 본문 전체로 재저장: {link}")
@@ -583,7 +598,31 @@ def archive_url_list(
             done = min(start + len(batch), len(blog_urls))
             print(f"[*] URL 목록 진행: {blog_id} {done}/{len(blog_urls)}")
 
+    notify_if_cookie_expired(all_posts)
     return all_posts
+
+
+def notify_if_cookie_expired(posts: List[Dict]) -> None:
+    """쿠키가 있는데 비공개 글을 하나도 못 읽었으면 텔레그램으로 알립니다."""
+    if not os.getenv("NAVER_COOKIE", "").strip():
+        return
+    locked = sum(1 for p in posts if p.get("comments") == LOCKED_COMMENT)
+    secret = sum(1 for p in posts if p.get("visibility") == "secret")
+    if locked >= 3 and secret == 0:
+        message = (
+            "⚠️ <b>네이버 로그인 쿠키가 만료된 것 같습니다</b>\n\n"
+            f"비공개 글 {locked}개를 로그인 상태로 읽지 못했습니다.\n"
+            "네이버에 다시 로그인한 뒤 아래를 실행하세요.\n"
+            "<code>python tools/set_naver_cookie.py</code>\n"
+            "<code>python content-crawler/main.py --url-list-only --retry-locked</code>"
+        )
+        print("[!] 네이버 쿠키 만료 의심: 비공개 글을 하나도 읽지 못했습니다")
+        try:
+            notifier = TelegramNotifier()
+            if notifier.is_configured():
+                notifier.send_message(message)
+        except Exception as e:
+            print(f"[!] 쿠키 만료 알림 실패: {e}")
 
 
 def crawl_naver_url_lists(config: Dict, args, archive_mgr=None, project_root: str = "") -> List[Dict]:
@@ -603,6 +642,14 @@ def crawl_naver_url_lists(config: Dict, args, archive_mgr=None, project_root: st
         if not os.path.exists(full_path):
             print(f"[!] URL 목록 파일을 찾을 수 없습니다: {full_path}")
             continue
+        # 로그인 쿠키가 있으면 블로그 글 목록으로 새 글(비공개 포함)을 목록에 추가
+        if info.get("refresh_url_list", True) and info.get("blog_id") and os.getenv("NAVER_COOKIE", "").strip():
+            try:
+                from naver_url_list import refresh_url_list
+                added, total = refresh_url_list(full_path, info["blog_id"], os.getenv("NAVER_COOKIE", "").strip())
+                print(f"[*] URL 목록 갱신: 새 글 {added}개 추가 (전체 {total}개)")
+            except Exception as e:
+                print(f"[!] URL 목록 갱신 실패 (기존 목록으로 진행): {e}")
         print(f"\n[*] URL 목록 아카이브: {full_path}")
         urls = load_url_list(full_path)
         all_posts.extend(archive_url_list(
@@ -738,17 +785,49 @@ def crawl_blogger(config: Dict, args, archive_mgr=None):
         blog_name = blog_info.get("name") or urlparse(blog_url).netloc.split(".")[0]
 
         print(f"\n[*] Blogger 블로그 크롤링 시작 ({blog_name}: {blog_url})")
+        recrawl = bool(getattr(args, "recrawl", False))
         crawler = BloggerCrawler(
             blog_url,
             request_interval=blog_info.get("request_interval_seconds", 1.0),
             archive_mgr=archive_mgr,
-            crawler_version=CRAWLER_VERSION,
+            crawler_version="" if recrawl else CRAWLER_VERSION,
         )
         posts = crawler.crawl(max_posts=args.max_posts)
+        for post in posts:
+            post["force_rearchive"] = recrawl
         if posts:
             archive_posts(posts, archive_mgr, platform_type, blog_name, raw_dir=config.get("raw_directory"))
             all_posts.extend(posts)
 
+    return all_posts
+
+
+def crawl_github_pages(config: Dict, args, archive_mgr=None):
+    """GitHub Pages(Jekyll) 사이트 크롤링"""
+    gh_config = config.get("platforms", {}).get("github_pages", {})
+    if not gh_config.get("enabled"):
+        return []
+
+    all_posts: List[Dict] = []
+    for site in gh_config.get("blogs", []):
+        blog_url = site.get("blog_url")
+        if not blog_url:
+            continue
+        platform_type = site.get("platform_type", "GitHubPages")
+        site_name = site.get("name") or urlparse(blog_url).netloc.split(".")[0]
+        recrawl = bool(getattr(args, "recrawl", False))
+        crawler = GitHubPagesCrawler(
+            blog_url,
+            request_interval=site.get("request_interval_seconds", 1.0),
+            archive_mgr=archive_mgr,
+            crawler_version="" if recrawl else CRAWLER_VERSION,
+        )
+        posts = crawler.crawl(max_posts=args.max_posts)
+        for post in posts:
+            post["force_rearchive"] = recrawl
+        if posts:
+            archive_posts(posts, archive_mgr, platform_type, site_name, raw_dir=config.get("raw_directory"))
+            all_posts.extend(posts)
     return all_posts
 
 
@@ -894,8 +973,13 @@ def main():
     parser.add_argument(
         "--only",
         action="append",
-        choices=["youtube", "naver", "urllist", "tistory", "blogger"],
+        choices=["youtube", "naver", "urllist", "tistory", "blogger", "github"],
         help="지정한 플랫폼만 크롤링 (여러 번 지정 가능, 예: --only blogger)",
+    )
+    parser.add_argument(
+        "--recrawl",
+        action="store_true",
+        help="Blogger·GitHub Pages 글을 이미 받은 것도 다시 읽어 저장 (사진 목록 갱신 등)",
     )
     parser.add_argument(
         "--wait-lock",
@@ -970,7 +1054,8 @@ def main():
     step_start = time.perf_counter()
     archive_mgr = ArchiveManager(archive_root)  # 아카이브 매니저 인스턴스 생성
     print(f"[TIME] ArchiveManager: {time.perf_counter() - step_start:.2f}초", flush=True)
-    init_secret_archive(config, project_root)
+    secret_mgr = init_secret_archive(config, project_root)
+    attach_image_stores(config, archive_mgr, secret_mgr)
 
     step_start = time.perf_counter()
     backfilled_versions = archive_mgr.backfill_crawler_versions()
@@ -1152,6 +1237,9 @@ def main():
             if want("tistory"):
                 tistory_posts = crawl_tistory_blogs(config, args, archive_mgr)
                 all_posts.extend(tistory_posts)
+
+            if want("github"):
+                all_posts.extend(crawl_github_pages(config, args, archive_mgr))
 
     new_archived_count_youtube = get_number_of_new_archived(youtube_videos)
     new_archived_count_naver = get_number_of_new_archived(naver_posts)

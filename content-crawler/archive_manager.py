@@ -41,6 +41,8 @@ class ArchiveManager:
         if not archive_root_path.is_absolute():
             archive_root_path = project_root / archive_root_path
         self.archive_root = str(archive_root_path.resolve())
+        # 사진 로컬 보관 (main.py가 설정에 따라 ImageStore를 넣어 줍니다)
+        self.image_store = None
 
         db_path_value = db_path or os.getenv('ARCHIVE_DB', os.path.join(self.archive_root, 'archive_index.db'))
         db_path_obj = Path(db_path_value)
@@ -60,6 +62,42 @@ class ArchiveManager:
         self._ollama_disabled = False
         self._create_table()
         self._create_local_images_table()
+        self._create_body_table()
+
+    def _create_body_table(self):
+        """본문 전체 검색용 테이블 (url → 본문 텍스트)."""
+        self.cur.execute('''
+            CREATE TABLE IF NOT EXISTS post_bodies (
+                url TEXT PRIMARY KEY,
+                body TEXT NOT NULL DEFAULT '',
+                updated_at TEXT
+            )
+        ''')
+        self.conn.commit()
+
+    def update_body(self, url: str, body: str) -> None:
+        """본문 검색 색인을 갱신합니다."""
+        try:
+            self.cur.execute(
+                "INSERT INTO post_bodies (url, body, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(url) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at",
+                (self._normalize_url(url), body or "", datetime.now().isoformat(timespec="seconds")),
+            )
+            self.conn.commit()
+        except sqlite3.Error as e:
+            print(f"[!] 본문 색인 실패: {e}")
+
+    def search_urls_by_body(self, query: str, limit: int = 200) -> List[str]:
+        """공백으로 나눈 모든 단어를 본문에 포함한 글의 URL을 돌려줍니다."""
+        terms = [t for t in (query or "").split() if t]
+        if not terms:
+            return []
+        where = " AND ".join("body LIKE ?" for _ in terms)
+        rows = self.cur.execute(
+            f"SELECT url FROM post_bodies WHERE {where} LIMIT ?",
+            [f"%{t}%" for t in terms] + [limit],
+        ).fetchall()
+        return [r["url"] for r in rows]
 
     def _create_table(self):
         # 중복 방지를 위해 link를 UNIQUE 키로 설정
@@ -485,6 +523,7 @@ class ArchiveManager:
     def needs_rearchive(self, url: str, title: str, platform_type: str, media_name: str, created_at: str) -> bool:
         """기존 레코드의 파일 경로나 날짜가 현재 메타데이터와 다르면 True를 반환합니다."""
         normalized_url = self._normalize_url(url)
+        created_at = self._normalize_created_at(created_at)
 
         try:
             row = self.cur.execute(
@@ -1021,6 +1060,22 @@ class ArchiveManager:
         return slug or "untitled"
 
     @staticmethod
+    def _normalize_created_at(value: str) -> str:
+        """RSS의 RFC 2822 날짜(예: 'Sat, 04 May 2024 01:20:51 +0900')를 ISO 8601로 바꿉니다.
+
+        SQLite date()/정렬이 ISO 문자열만 이해하므로 DB에는 ISO로 저장합니다.
+        RFC 2822가 아니면 그대로 돌려줍니다.
+        """
+        text = (value or "").strip() if isinstance(value, str) else value
+        if not text or not isinstance(text, str) or text[:4].isdigit():
+            return value
+        try:
+            import email.utils
+            return email.utils.parsedate_to_datetime(text).isoformat()
+        except (TypeError, ValueError, IndexError):
+            return value
+
+    @staticmethod
     def _slugify_created_date(created_date: str):
         """작성 날짜를 [year, month, day] 리스트로 변환합니다."""
         date_obj = None
@@ -1107,6 +1162,7 @@ class ArchiveManager:
         """
         # URL 정규화 (m.blog.naver.com → blog.naver.com, 쿼리 제거)
         url = self._normalize_url(url)
+        created_at = self._normalize_created_at(created_at)
 
         # 동일 URL의 기존 파일 경로를 먼저 조회합니다.
         # 재아카이브 시 경로가 바뀌면 이전 md를 정리하는 데 사용합니다.
@@ -1253,6 +1309,17 @@ class ArchiveManager:
         except sqlite3.Error as e:
             print(f"[!] DB 저장 실패: {e}")
 
+        self.update_body(url, content)
+
+        # 본문 사진을 내려받아 md 끝에 사진 목록으로 넣습니다.
+        if self.image_store is not None and images:
+            try:
+                count = self.image_store.store_for_post(filepath, url, platform_type, media_name, images)
+                if count:
+                    print(f"[+] 사진 {count}장 보관")
+            except Exception as image_error:
+                print(f"[!] 사진 보관 실패: {image_error}")
+
         return filepath
 
     def upsert_private_post(
@@ -1269,6 +1336,7 @@ class ArchiveManager:
     ) -> None:
         """비공개 글을 마크다운 없이 DB에만 저장/갱신합니다."""
         normalized_url = self._normalize_url(url)
+        created_at = self._normalize_created_at(created_at)
         safe_tags = self._ensure_list(tags)
         normalized_tags = {str(tag).strip().lower() for tag in safe_tags if str(tag).strip()}
         if "__private__" not in normalized_tags:

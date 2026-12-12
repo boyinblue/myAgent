@@ -27,14 +27,11 @@ class AnniversaryFinder:
         몇 년 전 오늘의 포스트를 찾습니다.
 
         Args:
-            years_back: 몇 년 전까지 찾을지 (기본: [1, 7, 30, 365])
+            years_back: 찾을 연차 목록 (None이면 1년 전 이상 모든 연도)
 
         Returns:
             anniversary 포스트 리스트
         """
-        if years_back is None:
-            years_back = [1, 7, 30, 365]
-
         if not os.path.exists(self.db_file):
             print(f"[!] DB 파일이 없습니다: {self.db_file}")
             return []
@@ -81,7 +78,7 @@ class AnniversaryFinder:
                 # 오늘과 같은 월일인지 확인
                 if pub_month_day == today_month_day:
                     years_diff = today.year - pub_date.year
-                    if years_diff in years_back:
+                    if years_diff >= 1 and (years_back is None or years_diff in years_back):
                         anniversary_posts.append(
                             {
                                 "title": post.get("title", "제목 없음"),
@@ -230,9 +227,8 @@ class DailyDigestScheduler:
         """일일 다이제스트를 발송합니다."""
         print(f"\n[*] 일일 다이제스트 발송 중... ({datetime.now()})")
 
-        anniversary_days = self.config.get("anniversary_days", [1, 7, 30, 365])
         finder = AnniversaryFinder(self.archive_root)
-        anniversary_posts = finder.find_anniversary_posts(anniversary_days)
+        anniversary_posts = finder.find_anniversary_posts()
         anniversary_urls = [post.get("link") for post in anniversary_posts]
         random_posts = finder.find_random_posts(exclude_urls=anniversary_urls)
         messages = finder.format_daily_digest(anniversary_posts, random_posts)

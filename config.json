@@ -101,12 +101,6 @@
   "scheduler": {
     "enabled": true,
     "daily_digest_time": "08:00",
-    "anniversary_days": [
-      1,
-      7,
-      30,
-      365
-    ],
     "send_via_telegram": true
   },
   "output_directory": "./content-crawler/storage",
@@ -115,6 +109,10 @@
     "enabled": true,
     "root": "./archive_secret",
     "db": "./archive_secret/archive_index.db"
+  },
+  "images": {
+    "download": true,
+    "delay_seconds": 0.1
   },
   "raw_directory": "./content-crawler/raw",
   "autopilot": {

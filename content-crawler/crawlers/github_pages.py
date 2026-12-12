@@ -165,26 +165,112 @@ class GitHubPagesCrawler:
         unique_posts = {p["link"]: p for p in posts}.values()
         return list(unique_posts)
 
+    def _sitemap_urls(self) -> List[str]:
+        """sitemap.xml에서 포스트 URL을 모읍니다 (Jekyll jekyll-sitemap)."""
+        try:
+            resp = requests.get(f"{self.blog_url}/sitemap.xml", headers=self.headers, timeout=15)
+            resp.raise_for_status()
+        except Exception as e:
+            print(f"[i] sitemap.xml 없음/실패: {e}")
+            return []
+        urls = []
+        for loc in re.findall(r"<loc>\s*([^<]+?)\s*</loc>", resp.text):
+            loc = loc.strip()
+            if ".." in loc or not loc.startswith(self.blog_url):
+                continue
+            if self._is_probable_post_url(loc) and loc not in urls:
+                urls.append(loc)
+        print(f"[i] sitemap에서 포스트 {len(urls)}개 발견")
+        return urls
+
+    def parse_post(self, url: str) -> Optional[Dict]:
+        """포스트 페이지에서 제목, 본문, 사진을 읽습니다."""
+        from crawlers.blogger import BloggerCrawler
+
+        try:
+            resp = requests.get(url, headers=self.headers, timeout=15)
+            resp.raise_for_status()
+            resp.encoding = resp.apparent_encoding or "utf-8"
+        except Exception as e:
+            print(f"[!] 페이지 가져오기 실패 ({url}): {e}")
+            return None
+
+        soup = BeautifulSoup(resp.text, "html.parser")
+        container = None
+        for selector in ("article .post-content", ".post-content", "article", ".post", "main", "#content", ".content"):
+            container = soup.select_one(selector)
+            if container and container.get_text(strip=True):
+                break
+        if container is None:
+            container = soup.body or soup
+        for tag in container.select("nav, header.site-header, footer, script, style, .pagination, .related"):
+            tag.decompose()
+
+        title_tag = soup.select_one("h1.post-title, article h1, h1") or soup.title
+        title = title_tag.get_text(strip=True) if title_tag else ""
+        content_html = str(container)
+        content_text = BloggerCrawler.html_to_text(content_html)
+
+        images = []
+        for img in container.find_all("img"):
+            src = (img.get("src") or img.get("data-src") or "").strip()
+            if not src or src.startswith("data:"):
+                continue
+            if src.startswith("//"):
+                src = "https:" + src
+            elif src.startswith("/"):
+                src = f"{self.blog_url}{src}"
+            elif not src.startswith("http"):
+                src = url.rsplit("/", 1)[0] + "/" + src
+            images.append({"url": src})
+
+        published = self._extract_date_from_url(url) or ""
+        time_tag = soup.find("time")
+        if time_tag and time_tag.get("datetime"):
+            published = time_tag["datetime"].strip()
+
+        return {
+            "title": title or url.rsplit("/", 1)[-1],
+            "link": url,
+            "published": published,
+            "summary": content_text[:200],
+            "content": content_text,
+            "html": content_html,
+            "images": images,
+            "tags": [],
+        }
+
     def crawl(
         self,
         max_posts: int = None,
         index_url: Optional[str] = None,
     ) -> List[Dict]:
-        """
-        정적 사이트를 크롤링합니다.
-
-        Args:
-            max_posts: 최대 크롤링 포스트 수
-            index_url: 블로그 인덱스 페이지 경로
-
-        Returns:
-            포스트 리스트
-        """
+        """sitemap(없으면 인덱스 페이지)에서 포스트를 찾고 본문까지 읽습니다."""
         print(f"[*] GitHub Pages 크롤러 시작 ({self.blog_url})")
 
-        posts = self.crawl_index_page(index_url)
+        urls = self._sitemap_urls()
+        if not urls:
+            urls = [p["link"] for p in self.crawl_index_page(index_url)]
+
+        pending = []
+        for url in urls:
+            if (
+                self.archive_mgr
+                and self.crawler_version
+                and self.archive_mgr.should_skip_crawl(url, self.crawler_version)
+                and not self.archive_mgr.needs_body_refresh(url)
+            ):
+                continue
+            pending.append(url)
         if max_posts:
-            posts = posts[:max_posts]
+            pending = pending[:max_posts]
+
+        posts: List[Dict] = []
+        for url in pending:
+            post = self.parse_post(url)
+            if post:
+                posts.append(post)
+            time.sleep(self.request_interval)
 
         print(f"[+] 총 {len(posts)}개 포스트 크롤링 완료")
         return posts

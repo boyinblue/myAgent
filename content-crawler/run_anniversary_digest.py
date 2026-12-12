@@ -33,7 +33,7 @@ def main():
         sys.exit(1)
 
     notifier = TelegramNotifier(TELEGRAM_BOT_TOKEN)
-    anniversary_posts = finder.find_anniversary_posts([1, 7, 30, 365])
+    anniversary_posts = finder.find_anniversary_posts()
     anniversary_urls = [post.get('link') for post in anniversary_posts]
     random_posts = finder.find_random_posts(count=3, exclude_urls=anniversary_urls)
     messages = finder.format_daily_digest(anniversary_posts, random_posts)

@@ -126,6 +126,35 @@ WantedBy=timers.target
 EOF
 
 # ─────────────────────────────────────────────
+# 5. 아카이브 스냅샷 백업 타이머 (매일 03:00, 크롤링 전)
+# ─────────────────────────────────────────────
+echo "[*] 아카이브 백업 타이머 등록 중..."
+chmod +x "$PROJECT_ROOT/tools/archive_backup.sh"
+cat << EOF > "$SYSTEMD_USER_DIR/myagent-backup.service"
+[Unit]
+Description=myAgent Archive Snapshot Backup
+
+[Service]
+Type=oneshot
+WorkingDirectory=$PROJECT_ROOT
+ExecStart=/usr/bin/env bash $PROJECT_ROOT/tools/archive_backup.sh
+StandardOutput=append:$PROJECT_ROOT/logs/archive_backup.log
+StandardError=append:$PROJECT_ROOT/logs/archive_backup.log
+EOF
+
+cat << EOF > "$SYSTEMD_USER_DIR/myagent-backup.timer"
+[Unit]
+Description=Snapshot myAgent archive daily at 03:00
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+# ─────────────────────────────────────────────
 # systemd 데몬 리로드 및 서비스 활성화
 # ─────────────────────────────────────────────
 systemctl --user daemon-reload
@@ -134,6 +163,7 @@ systemctl --user enable --now myagent-telegram.service
 systemctl --user enable --now myagent-dashboard.service
 systemctl --user enable --now myagent-crawler.timer
 systemctl --user enable --now myagent-digest.timer
+systemctl --user enable --now myagent-backup.timer
 
 echo ""
 echo "완료! 서비스가 등록되었으며 즉시 백그라운드에서 실행됩니다."
@@ -143,6 +173,7 @@ echo "  systemctl --user status myagent-telegram"
 echo "  systemctl --user status myagent-dashboard"
 echo "  systemctl --user status myagent-crawler.timer"
 echo "  systemctl --user status myagent-digest.timer"
+echo "  systemctl --user status myagent-backup.timer"
 echo "  systemctl --user start myagent-crawler     # 지금 바로 전체 크롤링"
 echo ""
 echo "서비스를 중지/비활성화하려면:"

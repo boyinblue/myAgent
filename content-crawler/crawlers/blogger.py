@@ -97,9 +97,24 @@ class BloggerCrawler:
             if str(cat.get("term", "")).strip()
         ]
 
+        # 본문의 모든 사진 (대표 썸네일만이 아니라). 같은 사진의 다른 크기는 ImageStore가 하나로 묶습니다.
+        from bs4 import BeautifulSoup
+
         images: List[Dict] = []
+        seen_src = set()
+        for img in BeautifulSoup(content_html or "", "html.parser").find_all("img"):
+            src = (img.get("src") or "").strip()
+            parent = img.find_parent("a")
+            if parent is not None and parent.get("href", "").startswith("http") and \
+                    any(host in parent["href"] for host in ("googleusercontent.com", "bp.blogspot.com")):
+                src = parent["href"].strip()  # 링크된 큰 사진을 우선
+            if src.startswith("//"):
+                src = "https:" + src
+            if src.startswith("http") and src not in seen_src:
+                seen_src.add(src)
+                images.append({"url": src})
         thumb = entry.get("media$thumbnail") or {}
-        if isinstance(thumb, dict) and thumb.get("url"):
+        if not images and isinstance(thumb, dict) and thumb.get("url"):
             images.append({"url": thumb["url"]})
 
         summary = content_text[:200]

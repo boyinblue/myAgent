@@ -404,6 +404,10 @@ def get_db_connection():
         return None
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
+    # 본문 검색 테이블 (크롤러가 채움). 아직 없으면 빈 테이블을 만들어 검색 쿼리가 깨지지 않게 합니다.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS post_bodies (url TEXT PRIMARY KEY, body TEXT NOT NULL DEFAULT '', updated_at TEXT)"
+    )
     return conn
 
 
@@ -456,9 +460,14 @@ def _build_search_platform_where(search, platform):
     where_clauses = []
     params = []
 
-    if search:
-        where_clauses.append('(title LIKE ? OR keywords LIKE ? OR tags LIKE ?)')
-        params.extend([f'%{search}%', f'%{search}%', f'%{search}%'])
+    # 공백으로 나눈 단어가 모두 (제목/키워드/태그/본문 중 어딘가에) 들어 있는 글
+    for term in (search or '').split():
+        like = f'%{term}%'
+        where_clauses.append(
+            '(title LIKE ? OR keywords LIKE ? OR tags LIKE ? '
+            'OR url IN (SELECT url FROM post_bodies WHERE body LIKE ?))'
+        )
+        params.extend([like, like, like, like])
 
     if platform:
         where_clauses.append('platform = ?')
@@ -491,9 +500,13 @@ def _build_calendar_day_map(rows):
 
 def _fix_naver_image_url(url: str) -> str:
     """Naver 이미지 URL을 브라우저에서 로드 가능한 고해상도 URL로 변환."""
+    import re
     url = url.replace('type=w80_blur', 'type=w800').replace('type=w2_blur', 'type=w800')
-    if 'blogthumb.pstatic.net' in url:
+    if 'blogthumb.pstatic.net' in url and 'mblogthumb-phinf' not in url:
+        # blogthumb 원본 호스트는 외부 Referer(대시보드)를 403으로 막으므로 mblogthumb-phinf로 바꿉니다.
+        # mblogthumb-phinf는 s3 같은 정사각 썸네일 타입을 404로 돌려주므로 type도 w800으로 맞춥니다.
         url = url.replace('blogthumb.pstatic.net', 'mblogthumb-phinf.pstatic.net')
+        url = re.sub(r'type=[A-Za-z0-9_]+', 'type=w800', url)
     if 'type=w2' in url:
         url = url.replace('type=w2', 'type=w800')
     return url
@@ -891,7 +904,7 @@ def api_posts():
             SELECT {select_sql}
             FROM posts
             WHERE {where_sql}
-            ORDER BY published_date DESC, created_at DESC
+            ORDER BY datetime(COALESCE(NULLIF(published_date, ''), NULLIF(published_date, 'None'), created_at)) DESC, id DESC
             LIMIT ? OFFSET ?
         '''
         params.extend([per_page, offset])

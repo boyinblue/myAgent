@@ -96,7 +96,7 @@ def test_digest_exits_with_failure_when_telegram_send_fails(monkeypatch, tmp_pat
         def __init__(self, archive_root):
             pass
 
-        def find_anniversary_posts(self, years_back):
+        def find_anniversary_posts(self, years_back=None):
             return []
 
         def find_random_posts(self, count, exclude_urls=None):
@@ -174,7 +174,7 @@ def test_digest_sends_random_posts_as_a_single_message(monkeypatch, tmp_path):
         def __init__(self, archive_root):
             pass
 
-        def find_anniversary_posts(self, years_back):
+        def find_anniversary_posts(self, years_back=None):
             return []
 
         def find_random_posts(self, count, exclude_urls=None):

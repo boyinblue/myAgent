@@ -26,6 +26,34 @@ except Exception:
     search_naver_blog_posts = None
 
 
+# 본문에 섞여 들어오는 네이버 화면 문구
+_NAVER_UI_LINES = {
+    "이웃추가", "본문 기타 기능", "이 블로그의 체크인", "이 장소의 다른 글",
+    "공감한 사람 보러가기", "URL 복사", "번역보기", "신고하기", "공유하기",
+}
+
+
+def clean_naver_text(text: str) -> str:
+    """네이버 본문 텍스트에서 화면 문구(헤더 블록, 지도 위젯 문구 등)를 걷어냅니다."""
+    lines = [line.strip() for line in (text or "").splitlines()]
+    # 옛 에디터 글: 맨 앞 '카테고리/제목/작성자/날짜/이웃추가/본문 기타 기능' 헤더 블록 제거
+    head = lines[:12]
+    if "본문 기타 기능" in head:
+        lines = lines[head.index("본문 기타 기능") + 1:]
+    cleaned = []
+    for line in lines:
+        if line in _NAVER_UI_LINES:
+            continue
+        if line.replace("\u200b", "").strip() == "":
+            # 빈 줄/폭 없는 공백만 있는 줄은 한 번만 남김
+            if cleaned and cleaned[-1] == "":
+                continue
+            cleaned.append("")
+            continue
+        cleaned.append(line)
+    return "\n".join(cleaned).strip()
+
+
 # 로그인 쿠키로 요청해도 본문이 없던 글(삭제/권한 없음)에 남기는 표시
 LOCKED_COMMENT = "[system] 로그인 쿠키로도 본문 접근 불가(삭제되었거나 권한 없음)"
 
@@ -383,7 +411,7 @@ class NaverBlogCrawler:
                 content_container = soup.select_one("div.post_ct")
             if content_container is not None:
                 content_html = str(content_container)
-                content_text = content_container.get_text("\n", strip=True)
+                content_text = clean_naver_text(content_container.get_text("\n", strip=True))
 
             if not content_text:
                 content_text = summary

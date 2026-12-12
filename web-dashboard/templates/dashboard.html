@@ -873,7 +873,7 @@
           <button id="calendarModeBtn" onclick="switchView('calendar')">📅 달력</button>
           <button id="hiddenPostsToggleBtn" onclick="toggleHiddenPosts()">🙈 숨김 글 보기</button>
         </div>
-        <input type="text" id="searchInput" class="search-box" placeholder="제목 또는 내용 검색...">
+        <input type="text" id="searchInput" class="search-box" placeholder="제목·본문 검색 (여러 단어는 모두 포함)">
         <select id="platformFilter">
           <option value="">전체 플랫폼</option>
         </select>
@@ -884,7 +884,7 @@
       <div class="discover-home" id="discoverHome">
         <div class="discover-panel">
           <div class="discover-card">
-            <h4>📅 1년 전 오늘</h4>
+            <h4>📅 N년 전 오늘</h4>
             <ul class="discover-list" id="todayHistoryList">
               <li>불러오는 중...</li>
             </ul>
@@ -1664,7 +1664,7 @@
           </a>
           <span class="discover-meta">
             ${isHistory
-              ? '1년 전 오늘'
+              ? `${Number(post.years_ago) || 1}년 전 오늘 · ${escapeHtml(post.platform || '')}`
               : `${escapeHtml(post.platform || '')} · ${formatDate(post.published_date || post.created_at)}`}
           </span>
           <div class="post-actions">
