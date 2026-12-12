@@ -53,75 +53,11 @@ ADMIN_LOGIN_LOCK_SECONDS = 30 * 60
 _TOKENS_FILE = Path(__file__).parent / '.access_tokens.json'
 
 
-def _get_github_dispatch_settings() -> tuple[str, str, str, str]:
-    """GitHub dispatch 설정을 환경변수/기본값에서 읽습니다."""
-    github_token = os.getenv('GITHUB_TOKEN', '').strip()
-    repo = os.getenv('GITHUB_REPOSITORY', 'boyinblue/myAgent').strip()
-    workflow = os.getenv('GITHUB_WORKFLOW_FILE', 'run_crowler.yml').strip()
-    ref = os.getenv('GITHUB_REF_NAME', 'main').strip()
-    return github_token, repo, workflow, ref
+tools_dir = project_root / 'tools'
+if str(tools_dir) not in sys.path:
+    sys.path.insert(0, str(tools_dir))
 
-
-def _github_headers(token: str) -> dict:
-    return {
-        'Authorization': f'token {token}',
-        'Accept': 'application/vnd.github.v3+json',
-    }
-
-
-def _dispatch_crawl_workflow(target_url: str = '') -> tuple[bool, str]:
-    """GitHub Actions 크롤러 워크플로를 실행합니다."""
-    import requests
-
-    github_token, repo, workflow, ref = _get_github_dispatch_settings()
-    if not github_token:
-        return False, 'GitHub token not configured'
-
-    api_url = f'https://api.github.com/repos/{repo}/actions/workflows/{workflow}/dispatches'
-    body = {
-        'ref': ref,
-        'inputs': {'url': target_url.strip()},
-    }
-
-    try:
-        resp = requests.post(api_url, headers=_github_headers(github_token), json=body, timeout=20)
-        resp.raise_for_status()
-        return True, ''
-    except Exception as exc:
-        detail = ''
-        response_obj = getattr(exc, 'response', None)
-        if response_obj is not None:
-            detail = response_obj.text
-        return False, f'{exc}\n{detail}'.strip()
-
-
-def _latest_workflow_run() -> dict | None:
-    """최근 워크플로 실행 1건을 조회합니다."""
-    import requests
-
-    github_token, repo, workflow, _ = _get_github_dispatch_settings()
-    if not github_token:
-        return None
-
-    api_url = f'https://api.github.com/repos/{repo}/actions/workflows/{workflow}/runs?per_page=1'
-    resp = requests.get(api_url, headers=_github_headers(github_token), timeout=20)
-    resp.raise_for_status()
-    runs = resp.json().get('workflow_runs', [])
-    return runs[0] if runs else None
-
-
-def _workflow_jobs(run_id: int) -> list:
-    """특정 워크플로 실행의 job/step 상태를 조회합니다."""
-    import requests
-
-    github_token, repo, _, _ = _get_github_dispatch_settings()
-    if not github_token:
-        return []
-
-    api_url = f'https://api.github.com/repos/{repo}/actions/runs/{run_id}/jobs?per_page=20'
-    resp = requests.get(api_url, headers=_github_headers(github_token), timeout=20)
-    resp.raise_for_status()
-    return resp.json().get('jobs', [])
+import crawl_runner  # 로컬 크롤러 실행/상태 조회
 
 
 def _parse_iso_datetime(iso_str: str) -> datetime | None:
@@ -166,30 +102,26 @@ def auto_trigger_crawl_if_due() -> dict:
         return {'triggered': False, 'reason': 'disabled'}
 
     try:
-        latest_run = _latest_workflow_run()
-        if not latest_run:
-            ok, err = _dispatch_crawl_workflow('')
-            return {'triggered': ok, 'reason': 'no_history', 'error': err}
-
-        updated_at = _parse_iso_datetime(latest_run.get('updated_at', ''))
-        if updated_at is None:
-            ok, err = _dispatch_crawl_workflow('')
-            return {'triggered': ok, 'reason': 'invalid_last_timestamp', 'error': err}
-
-        elapsed = datetime.now(updated_at.tzinfo) - updated_at
-        elapsed_hours = elapsed.total_seconds() / 3600.0
-
-        if latest_run.get('status') in {'queued', 'in_progress', 'pending', 'waiting', 'requested'}:
+        running, _owner = crawl_runner.is_running()
+        if running:
             return {'triggered': False, 'reason': 'already_running'}
 
+        finished_at = crawl_runner.last_finished_at()
+        if finished_at is None:
+            ok, msg = crawl_runner.start_crawl('')
+            return {'triggered': ok, 'reason': 'no_history', 'message': msg}
+
+        now = datetime.now(finished_at.tzinfo) if finished_at.tzinfo else datetime.now()
+        elapsed_hours = (now - finished_at).total_seconds() / 3600.0
+
         if elapsed_hours >= interval_hours:
-            ok, err = _dispatch_crawl_workflow('')
+            ok, msg = crawl_runner.start_crawl('')
             return {
                 'triggered': ok,
                 'reason': 'interval_exceeded',
                 'elapsed_hours': round(elapsed_hours, 2),
                 'threshold_hours': interval_hours,
-                'error': err,
+                'message': msg,
             }
 
         return {
@@ -802,53 +734,19 @@ def api_health():
             'log_key': 'archive_db',
         })
 
-    github_token, repo, workflow, _ = _get_github_dispatch_settings()
-    if not github_token:
-        services.append({'name': 'GitHub Actions', 'status': 'not_configured', 'detail': 'GITHUB_TOKEN not configured', 'log_key': 'crawler'})
-        services.append({'name': 'Actions Runner', 'status': 'not_configured', 'detail': 'GITHUB_TOKEN not configured', 'log_key': 'crawler'})
-    else:
-        try:
-            import requests
-            url = f'https://api.github.com/repos/{repo}/actions/workflows/{workflow}'
-            response = requests.get(url, headers=_github_headers(github_token), timeout=5)
-            response.raise_for_status()
-            services.append({'name': 'GitHub Actions', 'status': 'healthy', 'detail': f'{repo} · {workflow}', 'log_key': 'crawler'})
-        except Exception as exc:
-            services.append({
-                'name': 'GitHub Actions',
-                'status': 'unhealthy',
-                'detail': f'{type(exc).__name__}: API check failed',
-                'log_key': 'crawler',
-            })
-
-        try:
-            import requests
-            runners_url = f'https://api.github.com/repos/{repo}/actions/runners?per_page=100'
-            response = requests.get(runners_url, headers=_github_headers(github_token), timeout=5)
-            response.raise_for_status()
-            runners = response.json().get('runners', [])
-            expected_labels = {'self-hosted', 'linux', 'arm64'}
-            matches = []
-            for runner in runners:
-                labels = {str(item.get('name', '')).lower() for item in runner.get('labels', [])}
-                if expected_labels.issubset(labels):
-                    matches.append(runner)
-            online = [runner for runner in matches if runner.get('status') == 'online']
-            if online:
-                names = ', '.join(f"{runner.get('name', 'runner')} ({'busy' if runner.get('busy') else 'idle'})" for runner in online)
-                services.append({'name': 'Actions Runner', 'status': 'healthy', 'detail': names, 'log_key': 'crawler'})
-            elif matches:
-                names = ', '.join(str(runner.get('name', 'runner')) for runner in matches)
-                services.append({'name': 'Actions Runner', 'status': 'unhealthy', 'detail': f'offline: {names}', 'log_key': 'crawler'})
-            else:
-                services.append({'name': 'Actions Runner', 'status': 'unhealthy', 'detail': 'Linux ARM64 self-hosted runner not found', 'log_key': 'crawler'})
-        except Exception as exc:
-            services.append({
-                'name': 'Actions Runner',
-                'status': 'unhealthy',
-                'detail': f'{type(exc).__name__}: runner API check failed (repo admin permission may be required)',
-                'log_key': 'crawler',
-            })
+    try:
+        running, owner = crawl_runner.is_running()
+        last = crawl_runner.last_run()
+        if running:
+            services.append({'name': 'Crawler', 'status': 'healthy', 'detail': f'실행 중 · {owner}', 'log_key': 'crawler'})
+        elif not last:
+            services.append({'name': 'Crawler', 'status': 'not_configured', 'detail': '실행 기록 없음', 'log_key': 'crawler'})
+        else:
+            status = 'healthy' if last.get('ok') else 'unhealthy'
+            result = '성공' if last.get('ok') else '실패'
+            services.append({'name': 'Crawler', 'status': status, 'detail': f"마지막 완료 {last.get('finished_at', '-')} · {result}", 'log_key': 'crawler'})
+    except Exception as exc:
+        services.append({'name': 'Crawler', 'status': 'unhealthy', 'detail': f'{type(exc).__name__}: {exc}', 'log_key': 'crawler'})
 
     telegram_token = os.getenv('TELEGRAM_BOT_TOKEN', '').strip()
     telegram_chat_id = os.getenv('TELEGRAM_CHAT_ID', '').strip()
@@ -1240,115 +1138,54 @@ def api_discover():
 
 @app.route('/api/trigger-crawl', methods=['POST'])
 def api_trigger_crawl():
-    """크롤링 트리거 (GitHub Actions 워크플로 디스패치)"""
+    """크롤링 트리거 (이 PC에서 content-crawler 백그라운드 실행)"""
     if not is_authenticated():
         return jsonify({'error': 'Unauthorized'}), 403
 
-    github_token, _, _, _ = _get_github_dispatch_settings()
-    if not github_token:
-        return jsonify({'error': 'GitHub token not configured'}), 500
-
     body = request.get_json(silent=True) or {}
-    target_url = body.get('url', '').strip()
+    target_url = str(body.get('url', '')).strip()
 
-    try:
-        ok, err = _dispatch_crawl_workflow(target_url)
-        if not ok:
-            return jsonify({'error': err}), 500
-        msg = f'단건 URL 크롤링이 시작되었습니다: {target_url}' if target_url else '전체 크롤링이 시작되었습니다.'
-        return jsonify({'success': True, 'message': msg})
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+    ok, message = crawl_runner.start_crawl(target_url)
+    if not ok:
+        return jsonify({'error': message}), 409
+    return jsonify({'success': True, 'message': message})
 
 
 @app.route('/api/crawl-status')
 def api_crawl_status():
-    """현재 크롤링 워크플로 실행 상태 조회"""
+    """현재 크롤링 실행 상태 조회"""
     if not is_authenticated():
         return jsonify({'error': 'Unauthorized'}), 403
 
-    github_token, _, workflow, _ = _get_github_dispatch_settings()
-
-    if not github_token:
-        return jsonify({'configured': False, 'running': False, 'message': 'GitHub token not configured'})
-
-    try:
-        run = _latest_workflow_run()
-        if not run:
-            return jsonify({'configured': True, 'running': False, 'message': '실행 이력이 없습니다.'})
-
-        status = run.get('status', '')
-        conclusion = run.get('conclusion')
-        running = status in ('queued', 'in_progress', 'waiting', 'pending', 'requested')
-
-        return jsonify({
-            'configured': True,
-            'running': running,
-            'status': status,
-            'conclusion': conclusion,
-            'workflow_name': run.get('name', workflow),
-            'html_url': run.get('html_url', ''),
-            'created_at': run.get('created_at', ''),
-            'updated_at': run.get('updated_at', ''),
-            'message': '크롤링이 실행 중입니다.' if running else '현재 실행 중인 크롤링이 없습니다.',
-        })
-    except Exception as e:
-        return jsonify({'configured': True, 'running': False, 'error': str(e)}), 500
+    running, owner = crawl_runner.is_running()
+    last = crawl_runner.last_run()
+    return jsonify({
+        'configured': True,
+        'running': running,
+        'owner': owner,
+        'last_run': last,
+        'message': f'크롤링이 실행 중입니다. ({owner})' if running else '현재 실행 중인 크롤링이 없습니다.',
+    })
 
 
 @app.route('/api/crawl-progress')
 def api_crawl_progress():
-    """최근 크롤링 실행의 job/step 진행 상태를 반환합니다."""
+    """크롤러 로그 마지막 부분과 실행 상태를 반환합니다."""
     if not is_authenticated():
         return jsonify({'error': 'Unauthorized'}), 403
 
     try:
-        run = _latest_workflow_run()
-        if not run:
-            return jsonify({'running': False, 'jobs': [], 'message': '실행 이력이 없습니다.'})
+        lines = max(20, min(int(request.args.get('lines', 80)), 500))
+    except ValueError:
+        lines = 80
 
-        run_id = int(run.get('id'))
-        status = run.get('status', '')
-        running = status in ('queued', 'in_progress', 'waiting', 'pending', 'requested')
-        jobs = _workflow_jobs(run_id)
-
-        normalized_jobs = []
-        for job in jobs:
-            normalized_steps = []
-            for step in job.get('steps', []) or []:
-                normalized_steps.append(
-                    {
-                        'name': step.get('name', ''),
-                        'status': step.get('status', ''),
-                        'conclusion': step.get('conclusion', ''),
-                        'number': step.get('number', 0),
-                    }
-                )
-
-            normalized_jobs.append(
-                {
-                    'name': job.get('name', ''),
-                    'status': job.get('status', ''),
-                    'conclusion': job.get('conclusion', ''),
-                    'started_at': job.get('started_at', ''),
-                    'completed_at': job.get('completed_at', ''),
-                    'steps': normalized_steps,
-                }
-            )
-
-        return jsonify(
-            {
-                'running': running,
-                'status': status,
-                'conclusion': run.get('conclusion', ''),
-                'html_url': run.get('html_url', ''),
-                'created_at': run.get('created_at', ''),
-                'updated_at': run.get('updated_at', ''),
-                'jobs': normalized_jobs,
-            }
-        )
-    except Exception as exc:
-        return jsonify({'running': False, 'error': str(exc), 'jobs': []}), 500
+    running, owner = crawl_runner.is_running()
+    return jsonify({
+        'running': running,
+        'owner': owner,
+        'last_run': crawl_runner.last_run(),
+        'log': crawl_runner.tail_log(lines),
+    })
 
 
 @app.route('/api/toggle-hide', methods=['POST'])

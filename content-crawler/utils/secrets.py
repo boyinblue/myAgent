@@ -37,7 +37,7 @@ def load_environment():
     env_file = root_env if root_env.exists() else legacy_env
     
     if not env_file.exists():
-        # .env 파일이 없으면 환경변수만 사용 (GitHub Actions 등)
+        # .env 파일이 없으면 환경변수만 사용
         # print(f"[i] .env 파일 없음, 환경변수 사용: {env_file}")
         return True
     

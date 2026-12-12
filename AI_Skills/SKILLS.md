@@ -4,7 +4,7 @@
 
 ## Output Contract
 - 라우터 판단 결과는 JSON으로만 반환
-- 스키마: `{"action":"chat|python_code|github_action|github_issue|archive_search|archive_validate|web_dashboard_launch|web_dashboard_stop","skill":"skill_name","reason":"short reason","url":"optional_target_url","keyword":"optional_search_keyword"}`
+- 스키마: `{"action":"chat|python_code|content_crawl|github_issue|archive_search|archive_validate|web_dashboard_launch|web_dashboard_stop","skill":"skill_name","reason":"short reason","url":"optional_target_url","keyword":"optional_search_keyword"}`
 
 ## Performance Optimization
 - **Heuristic First**: URL+아카이브, 검색, 무결성 검증 등 명확한 의도는 LLM 우회하여 즉시 실행
@@ -57,25 +57,18 @@
   - 안전한 일반 답변으로 처리
   - 라우터 reason에 실패 원인 짧게 표시
 
-### 4) `content_crawler_dispatch`
-- **action**: `github_action`
+### 4) `content_crawler_run`
+- **action**: `content_crawl`
 - **사용 조건**:
-  - 사용자가 URL 아카이브를 요청
-  - "URL 넣어서 content-crawler 실행" 또는 "run_crowler.yml 실행" 의도
+  - 사용자가 URL 아카이브 또는 content-crawler 실행을 요청
 - **Heuristic 우회 조건**:
   - 입력 텍스트에 `http://` 또는 `https://` URL 포함
   - 아래 의도 키워드 중 하나 이상 포함:
-    - `아카이브`, `추가해줘`, `추가해 줘`, `저장`, `archive`, `content-crawler`, `run_crowler`
+    - `아카이브`, `추가해줘`, `추가해 줘`, `저장`, `archive`, `content-crawler`
 - **실행 규칙**:
   - 입력 텍스트에서 URL을 추출하거나 JSON의 `url` 필드를 사용
-  - GitHub Actions `run_crowler.yml`을 `workflow_dispatch`로 호출
-  - 호출 입력값: `url`
-- **필수 환경변수**:
-  - `GITHUB_TOKEN` (workflow dispatch 권한)
-  - `GITHUB_REPO` (예: `owner/repo`)
-- **선택 환경변수**:
-  - `GITHUB_WORKFLOW_FILE` (기본 `run_crowler.yml`)
-  - `GITHUB_REF_NAME` (기본 `main`)
+  - `tools/crawl_runner.py`의 `start_crawl(url)`로 이 PC에서 크롤러를 백그라운드 실행
+  - 이미 크롤러가 실행 중이면 실행하지 않고 그 사실을 알림
 
 ### 5) `github_issue_feedback`
 - **action**: `github_issue`
@@ -117,7 +110,7 @@
 - **output**: 실행 중인 대시보드 프로세스 종료
 
 ## Examples
-- "https://blog.naver.com/xxx/123 추가" → `content_crawler_dispatch` (heuristic)
+- "https://blog.naver.com/xxx/123 추가" → `content_crawler_run` (heuristic)
 - "챗봇 불편한 점 이슈 등록해줘" → `github_issue_feedback` (heuristic)
 - "파이썬 검색" → `archive_search` (heuristic)
 - "와인으로 검색하면 결과가 하나만 나와" → `archive_search` (LLM router)

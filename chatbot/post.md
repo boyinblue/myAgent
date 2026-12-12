@@ -4,7 +4,7 @@
 
 ## Commands
 - `/post <URL>`
-  - GitHub Action `run_crowler.yml`을 `workflow_dispatch`로 실행합니다.
+  - 이 PC에서 content-crawler로 해당 URL을 아카이브합니다 (`tools/crawl_runner.py`).
 - `/post search <키워드>`
   - 해당 키워드를 포함하는 포스트 목록을 조회합니다.
 - `/post validate`

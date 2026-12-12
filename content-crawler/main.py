@@ -63,6 +63,71 @@ def load_config(config_file="config.json"):
         return json.load(f)
 
 
+_CRAWL_LOCK_HANDLE = None
+_RUN_STARTED_AT = ""
+
+
+def acquire_crawl_lock(project_root: str, wait: bool = False) -> bool:
+    """크롤러 동시 실행을 막는 파일 잠금을 겁니다 (로컬 실행과 GitHub Actions 공용).
+
+    잠금은 프로세스가 끝나면(비정상 종료 포함) 운영체제가 자동으로 풉니다.
+    """
+    global _CRAWL_LOCK_HANDLE
+    lock_dir = os.path.join(project_root, ".runtime")
+    os.makedirs(lock_dir, exist_ok=True)
+    lock_path = os.path.join(lock_dir, "crawler.lock")
+    handle = open(lock_path, "a+")
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            handle.seek(0)
+            mode = msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK
+            msvcrt.locking(handle.fileno(), mode, 1)
+        else:
+            import fcntl
+            flags = fcntl.LOCK_EX if wait else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle.fileno(), flags)
+    except OSError:
+        handle.seek(0)
+        owner = handle.read().strip()
+        handle.close()
+        print(f"[!] 다른 크롤러가 실행 중입니다 ({owner or '정보 없음'}). 끝난 뒤 다시 실행하세요.")
+        print("    기다렸다가 이어서 실행하려면 --wait-lock 옵션을 쓰세요.")
+        return False
+
+    handle.seek(0)
+    handle.truncate()
+    runner = "GitHub Actions" if os.getenv("GITHUB_ACTIONS") else "로컬"
+    handle.write(f"{runner} pid={os.getpid()} 시작={datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    handle.flush()
+    _CRAWL_LOCK_HANDLE = handle
+    global _RUN_STARTED_AT
+    _RUN_STARTED_AT = datetime.now().astimezone().isoformat(timespec="seconds")
+    return True
+
+
+def record_run_finished(ok: bool) -> None:
+    """잠금을 잡은 실행이 끝나면 .runtime/crawler_last_run.json에 결과를 남깁니다.
+
+    대시보드가 마지막 완료 시각을 보고 시작 시 자동 크롤링 여부를 판단합니다.
+    """
+    if _CRAWL_LOCK_HANDLE is None:
+        return
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.join(os.path.dirname(script_dir), ".runtime", "crawler_last_run.json")
+    record = {
+        "started_at": _RUN_STARTED_AT,
+        "finished_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "ok": bool(ok),
+        "args": sys.argv[1:],
+    }
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(record, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"[!] 실행 기록 저장 실패: {e}")
+
+
 # secret archive 매니저 (main()에서 설정 기반으로 초기화)
 _SECRET_ARCHIVE_MGR = None
 
@@ -833,6 +898,11 @@ def main():
         help="지정한 플랫폼만 크롤링 (여러 번 지정 가능, 예: --only blogger)",
     )
     parser.add_argument(
+        "--wait-lock",
+        action="store_true",
+        help="다른 크롤러가 실행 중이면 끝날 때까지 기다렸다가 실행 (기본: 바로 종료)",
+    )
+    parser.add_argument(
         "--retry-locked",
         action="store_true",
         help="로그인 쿠키로도 본문을 못 가져온 URL도 다시 시도 (쿠키 갱신 후 사용)",
@@ -882,6 +952,10 @@ def main():
     
     script_dir = os.path.dirname(os.path.abspath(__file__))
     project_root = os.path.dirname(script_dir)
+
+    # 스케줄러(다이제스트 발송)는 읽기만 하므로 잠금 없이 실행
+    if not args.schedule and not acquire_crawl_lock(project_root, wait=args.wait_lock):
+        sys.exit(1)
 
     step_start = time.perf_counter()
     archive_root = config.get("archive_root", "archive")
@@ -1120,7 +1194,14 @@ def main():
 
 
 if __name__ == "__main__":
+    _ok = False
     try:
         main()
+        _ok = True
+    except SystemExit as e:
+        _ok = e.code in (0, None)
+        raise
     except Exception as e:
         print(f"[!] 예기치 않은 오류 발생: {e}")
+    finally:
+        record_run_finished(_ok)

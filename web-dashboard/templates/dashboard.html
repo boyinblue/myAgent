@@ -926,12 +926,11 @@
     <section class="tab-panel" id="tab-crawling">
       <div class="tab-heading">
         <h2>Crawling</h2>
-        <p>콘텐츠 수집 실행과 GitHub Actions 진행 상태를 확인합니다.</p>
+        <p>콘텐츠 수집을 실행하고 진행 로그를 확인합니다.</p>
       </div>
       <div class="controls">
         <div id="crawlStatusBanner" class="status-banner">
           <span id="crawlStatusText">크롤링 상태를 확인하는 중...</span>
-          <a id="crawlStatusLink" href="#" target="_blank" rel="noopener" style="display:none;">실행 보기</a>
         </div>
         <button id="crawlActionBtn" onclick="showCrawlModal()">🔄 크롤링 실행</button>
         <div id="crawlProgressPanel" class="crawl-progress-panel">
@@ -1362,27 +1361,21 @@
   function renderCrawlStatus(data) {
     const banner = document.getElementById('crawlStatusBanner');
     const text = document.getElementById('crawlStatusText');
-    const link = document.getElementById('crawlStatusLink');
     const actionBtn = document.getElementById('crawlActionBtn');
 
     if (data && data.running) {
       banner.classList.add('running');
       text.textContent = '크롤링이 진행 중입니다. 리스트는 계속 확인할 수 있습니다.';
       actionBtn.disabled = true;
-
-      if (data.html_url) {
-        link.href = data.html_url;
-        link.style.display = 'inline';
-      } else {
-        link.style.display = 'none';
-      }
       ensureCrawlProgressPolling(true);
       return;
     }
 
     banner.classList.remove('running');
-    text.textContent = '';
-    link.style.display = 'none';
+    const last = data && data.last_run ? data.last_run : null;
+    text.textContent = last && last.finished_at
+      ? `마지막 크롤링: ${last.finished_at} (${last.ok ? '성공' : '실패'})`
+      : '';
     actionBtn.disabled = false;
     ensureCrawlProgressPolling(false);
   }
@@ -1433,35 +1426,22 @@
       return;
     }
 
-    const runStatus = data.status || 'unknown';
-    const runConclusion = data.conclusion || '-';
     const running = Boolean(data.running);
     panel.classList.add('active');
-    title.textContent = running ? '크롤링 진행 상황 (실시간)' : '최근 크롤링 실행 결과';
+    title.textContent = running ? '크롤링 진행 상황 (실시간)' : '최근 크롤링 로그';
 
     const lines = [];
-    lines.push(`워크플로 상태: ${runStatus} / 결론: ${runConclusion}`);
-    if (data.created_at) lines.push(`시작: ${data.created_at}`);
-    if (data.updated_at) lines.push(`업데이트: ${data.updated_at}`);
-
-    const jobs = Array.isArray(data.jobs) ? data.jobs : [];
-    if (jobs.length > 0) {
-      lines.push('');
-      lines.push('[Jobs]');
-      jobs.forEach((job) => {
-        lines.push(`- ${job.name} (${job.status || '-'} / ${job.conclusion || '-'})`);
-        const steps = Array.isArray(job.steps) ? job.steps : [];
-        steps.forEach((step) => {
-          lines.push(`  · ${step.number}. ${step.name} (${step.status || '-'} / ${step.conclusion || '-'})`);
-        });
-      });
-    } else {
-      lines.push('');
-      lines.push('job 정보가 아직 없습니다.');
+    const last = data.last_run || {};
+    if (running) {
+      lines.push(`실행 중: ${data.owner || '-'}`);
+    } else if (last.finished_at) {
+      lines.push(`마지막 완료: ${last.finished_at} (${last.ok ? '성공' : '실패'})`);
     }
+    lines.push('');
+    lines.push(data.log || '로그가 아직 없습니다.');
 
     log.textContent = lines.join('\n');
-    log.scrollTop = 0;
+    log.scrollTop = log.scrollHeight;
   }
 
   async function loadCrawlProgress() {
@@ -1803,7 +1783,7 @@
     const targetUrl = urlInput ? urlInput.value.trim() : '';
     const confirmMsg = targetUrl
       ? `아래 URL을 크롤링하시겠습니까?\n\n${targetUrl}`
-      : '전체 크롤링을 시작하시겠습니까? (GitHub Actions 워크플로가 실행됩니다)';
+      : '전체 크롤링을 시작하시겠습니까?';
 
     if (!confirm(confirmMsg)) return;
     closeCrawlModal();

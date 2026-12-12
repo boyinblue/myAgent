@@ -24,8 +24,6 @@
 
 ```text
 .
-├── .github/
-│   └── workflows/            # GitHub Actions 실행 정의
 ├── AI_Skills/
 │   └── SKILLS.md             # 챗봇 스킬 정의
 ├── archive/                  # 연도별 아카이브 및 검색 인덱스

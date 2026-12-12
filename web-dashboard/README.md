@@ -29,8 +29,6 @@ pip install Flask requests python-dotenv
 FLASK_SECRET_KEY=your-secret-key-here
 TELEGRAM_BOT_TOKEN=your-bot-token
 TELEGRAM_CHAT_ID=your-chat-id
-GITHUB_TOKEN=your-github-token
-GITHUB_REPOSITORY=boyinblue/myAgent
 ```
 
 ## 파일 구조
@@ -191,7 +189,7 @@ New-NetFirewallRule -DisplayName "myAgent Dashboard LAN" -Direction Inbound -Pro
 - 📊 전체 통계 및 플랫폼별 차트
 - 🔍 포스트 검색 (제목, 내용)
 - 📋 포스트 목록 조회 (페이지네이션)
-- 🔄 크롤링 수동 트리거 (GitHub Actions)
+- 🔄 크롤링 실행 (이 PC에서 직접 실행, 진행 로그 표시)
 - 🎯 플랫폼 필터링
 
 ## 주의사항

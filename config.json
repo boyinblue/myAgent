@@ -129,12 +129,8 @@
         "gemini-3.1-flash-lite-preview"
       ]
     },
-    "github_dispatch": {
-      "repo": "boyinblue/myAgent",
-      "workflow_file": "run_crowler.yml",
-      "ref": "main"
-    },
     "github_issue": {
+      "repo": "boyinblue/myAgent",
       "labels": [
         "chatbot",
         "feedback"

@@ -70,9 +70,11 @@ WantedBy=default.target
 EOF
 
 # ─────────────────────────────────────────────
-# 3. Content Crawler 서비스 및 타이머 등록 (매일 08:00)
+# 3. Content Crawler 서비스 및 타이머 등록 (매일 03:30 전체 크롤링)
+#    대시보드 실행과 겹치면 main.py 잠금(--wait-lock)으로 끝날 때까지 기다립니다.
 # ─────────────────────────────────────────────
 echo "[*] 콘텐츠 크롤러 스케줄(타이머) 등록 중..."
+mkdir -p "$PROJECT_ROOT/logs"
 cat << EOF > "$SYSTEMD_USER_DIR/myagent-crawler.service"
 [Unit]
 Description=myAgent Content Crawler Job
@@ -80,14 +82,40 @@ Description=myAgent Content Crawler Job
 [Service]
 Type=oneshot
 WorkingDirectory=$PROJECT_ROOT
-ExecStart=$PYTHON_BIN content-crawler/main.py --schedule
-StandardOutput=append:$LOG_DIR/crawler.log
-StandardError=append:$LOG_DIR/crawler.log
+ExecStart=$PYTHON_BIN -u content-crawler/main.py --wait-lock
+StandardOutput=append:$PROJECT_ROOT/logs/crawler.log
+StandardError=append:$PROJECT_ROOT/logs/crawler.log
 EOF
 
 cat << EOF > "$SYSTEMD_USER_DIR/myagent-crawler.timer"
 [Unit]
-Description=Run myAgent Content Crawler daily at 08:00
+Description=Run myAgent Content Crawler daily at 03:30
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+# ─────────────────────────────────────────────
+# 4. 기념일 다이제스트 서비스 및 타이머 등록 (매일 08:00 텔레그램 발송)
+# ─────────────────────────────────────────────
+echo "[*] 기념일 다이제스트 타이머 등록 중..."
+cat << EOF > "$SYSTEMD_USER_DIR/myagent-digest.service"
+[Unit]
+Description=myAgent Anniversary Digest
+
+[Service]
+Type=oneshot
+WorkingDirectory=$PROJECT_ROOT
+ExecStart=/usr/bin/env bash $PROJECT_ROOT/scripts/linux/run_daily_digest.sh
+EOF
+
+cat << EOF > "$SYSTEMD_USER_DIR/myagent-digest.timer"
+[Unit]
+Description=Send myAgent Anniversary Digest daily at 08:00
 
 [Timer]
 OnCalendar=*-*-* 08:00:00
@@ -105,6 +133,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now myagent-telegram.service
 systemctl --user enable --now myagent-dashboard.service
 systemctl --user enable --now myagent-crawler.timer
+systemctl --user enable --now myagent-digest.timer
 
 echo ""
 echo "완료! 서비스가 등록되었으며 즉시 백그라운드에서 실행됩니다."
@@ -113,6 +142,8 @@ echo "=== 등록된 서비스 상태 확인 ==="
 echo "  systemctl --user status myagent-telegram"
 echo "  systemctl --user status myagent-dashboard"
 echo "  systemctl --user status myagent-crawler.timer"
+echo "  systemctl --user status myagent-digest.timer"
+echo "  systemctl --user start myagent-crawler     # 지금 바로 전체 크롤링"
 echo ""
 echo "서비스를 중지/비활성화하려면:"
 echo "  systemctl --user stop myagent-telegram"
