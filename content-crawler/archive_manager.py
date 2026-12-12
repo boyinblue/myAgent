@@ -11,6 +11,7 @@ import json
 import sqlite3
 import requests
 import hashlib
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -830,6 +831,9 @@ class ArchiveManager:
         updated_db_paths = 0
         group_lines: List[str] = []
 
+        quarantine_root = project_root / "temp" / "duplicate_quarantine" / datetime.now().strftime("%Y%m%d-%H%M%S")
+        skipped_groups = 0
+
         for normalized_url, paths in sorted(duplicate_groups.items(), key=lambda item: item[0]):
             db_row = None
             try:
@@ -839,6 +843,13 @@ class ArchiveManager:
                 ).fetchone()
             except sqlite3.Error:
                 db_row = None
+
+            # 안전장치: DB에 포스트로 등록된 URL이고, 그룹이 작을 때만 정리합니다.
+            if db_row is None or len(paths) > 3:
+                skipped_groups += 1
+                group_lines.append(f"SKIP\t{normalized_url}\t{len(paths)} files (DB 미등록 또는 그룹이 너무 큼)")
+                group_lines.append("")
+                continue
 
             db_file_path = ""
             if db_row is not None:
@@ -888,7 +899,10 @@ class ArchiveManager:
                 if path == canonical_path:
                     continue
                 try:
-                    path.unlink()
+                    # 바로 지우지 않고 격리 폴더로 옮깁니다 (복구 가능)
+                    target = quarantine_root / path.resolve().relative_to(archive_root_path)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(path), str(target))
                     removed_paths.append(str(path.resolve()))
                     deleted_files.append(str(path.resolve()))
                 except Exception as delete_error:
@@ -914,7 +928,9 @@ class ArchiveManager:
             canonical_path = md_file.parent / canonical_name
             if canonical_path.exists():
                 try:
-                    md_file.unlink()
+                    target = quarantine_root / md_file.resolve().relative_to(archive_root_path)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(md_file), str(target))
                     deleted_files.append(str(md_file.resolve()))
                     group_lines.append(f"URL\t(pattern-based)")
                     group_lines.append(f"KEEP\t{canonical_path.resolve()}")
@@ -927,6 +943,8 @@ class ArchiveManager:
             report_file.write(f"duplicate_groups\t{len(duplicate_groups)}\n")
             report_file.write(f"deleted_files\t{len(deleted_files)}\n")
             report_file.write(f"updated_db_paths\t{updated_db_paths}\n")
+            report_file.write(f"skipped_groups\t{skipped_groups}\n")
+            report_file.write(f"quarantine\t{quarantine_root}\n")
             report_file.write("\n")
             for line in group_lines:
                 report_file.write(line + "\n")
@@ -1400,9 +1418,13 @@ class ArchiveManager:
             frontmatter_str = content[4:end_index]
 
             # YAML 파싱 (간단한 구현)
+            # 최상위 키만 읽습니다. images 목록 안의 "url:" 같은 들여쓴 키가
+            # 포스트 url을 덮어쓰면 서로 다른 글이 같은 URL로 보이게 됩니다.
             meta = {}
-            for line in frontmatter_str.split("\n"):
-                line = line.strip()
+            for raw_line in frontmatter_str.split("\n"):
+                if not raw_line or raw_line[0] in (" ", "\t", "-"):
+                    continue
+                line = raw_line.strip()
                 if not line or line.startswith("#"):
                     continue
 
