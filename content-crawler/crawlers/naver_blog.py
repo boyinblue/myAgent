@@ -361,37 +361,43 @@ class NaverBlogCrawler:
                 title = soup.title.string.strip() if soup.title and soup.title.string else "제목 없음"
             print(f"제목: {title}")
 
+            # 발행 시각: 페이지의 addDate(ms 타임스탬프)가 정확하므로 먼저 씁니다.
+            # 화면에 보이는 날짜(p.blog_date)는 새 글이면 "11분 전"처럼 상대 시간이라
+            # 크롤링 시각에 따라 값이 달라지므로 addDate가 없을 때만 씁니다.
             published = ""
-            blog_date = soup.select_one("p.blog_date")
-            if blog_date:
-                published = _normalize_published_date(blog_date.get_text(" ", strip=True))
-                # 날짜로 해석되지 않은 값은 버리고 addDate로 넘어갑니다.
-                if published and not re.match(r"\d{4}-\d{2}-\d{2}", published):
-                    published = ""
+            post_property = soup.select_one("#_post_property")
+            add_date = ""
+            if post_property:
+                # BeautifulSoup normalizes HTML attribute names to lowercase.
+                add_date = post_property.get("addDate") or post_property.get("adddate") or ""
+            # 일부 템플릿은 속성 접근이 불안정하므로 원문 HTML에서 addDate를 재탐색합니다.
+            if not add_date:
+                add_date_match = re.search(r'addDate="(\d{10,16})"', html_content)
+                if add_date_match:
+                    add_date = add_date_match.group(1)
+            if add_date and add_date.isdigit():
+                published = datetime.fromtimestamp(
+                    int(add_date) / 1000,
+                    timezone(timedelta(hours=9)),
+                ).isoformat()
 
             if not published:
-                post_property = soup.select_one("#_post_property")
-                add_date = ""
-                if post_property:
-                    # BeautifulSoup normalizes HTML attribute names to lowercase.
-                    add_date = (
-                        post_property.get("addDate")
-                        or post_property.get("adddate")
-                        or post_property.attrs.get("adddate")
-                        or ""
-                    )
+                blog_date = soup.select_one("p.blog_date")
+                if blog_date:
+                    published = _normalize_published_date(blog_date.get_text(" ", strip=True))
+                    # 날짜로 해석되지 않은 값은 버립니다.
+                    if published and not re.match(r"\d{4}-\d{2}-\d{2}", published):
+                        published = ""
 
-                # 일부 템플릿은 속성 접근이 불안정하므로 원문 HTML에서 addDate를 재탐색합니다.
-                if not add_date:
-                    add_date_match = re.search(r'addDate="(\d{10,16})"', html_content)
-                    if add_date_match:
-                        add_date = add_date_match.group(1)
-
-                if add_date and add_date.isdigit():
-                    published = datetime.fromtimestamp(
-                        int(add_date) / 1000,
-                        timezone(timedelta(hours=9)),
-                    ).isoformat()
+            # 네이버 태그: 페이지 스크립트의 gsTagName = "태그1,태그2" 에 들어 있습니다.
+            blog_tags = []
+            tag_match = re.search(r'gsTagName\s*=\s*"((?:[^"\\]|\\.)*)"', html_content)
+            if tag_match:
+                try:
+                    tag_text = json.loads('"' + tag_match.group(1) + '"')
+                except ValueError:
+                    tag_text = tag_match.group(1)
+                blog_tags = [t.strip() for t in tag_text.split(",") if t.strip()]
 
             summary = ""
             og_description = soup.find("meta", attrs={"property": "og:description"})
@@ -484,7 +490,7 @@ class NaverBlogCrawler:
                 "content": content_text,
                 "html": content_html,
                 "images": images,
-                "tags": private_tags if is_private_post else [],
+                "tags": (private_tags + blog_tags) if is_private_post else blog_tags,
                 "comments": private_comment if is_private_post else "",
                 "visibility": visibility if content_html else ("private" if is_private_post else "public"),
                 "platform": "NaverBlog",
