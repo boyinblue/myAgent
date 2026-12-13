@@ -131,6 +131,20 @@
     .photo-cell.best { outline: 3px solid #f59e0b; }
     .photo-cell.selected { outline: 3px solid #2563eb; }
     .photo-cell .photo-best { position: absolute; top: 4px; left: 4px; background: #f59e0b; color: #fff; font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 10px; }
+    .photo-cell.keep { outline: 3px solid #16a34a; }
+    .photo-cell.drop img { opacity: 0.45; }
+    .photo-cell .photo-keep-btn { position: absolute; bottom: 22px; right: 4px; font-size: 11px; padding: 2px 6px; border-radius: 10px;
+      border: none; background: rgba(255,255,255,0.9); color: #166534; cursor: pointer; display: none; }
+    .photo-cell:hover .photo-keep-btn, .photo-cell.keep .photo-keep-btn { display: block; }
+    .photo-cell.keep .photo-keep-btn { background: #16a34a; color: #fff; }
+    .photo-cleanup-btn { margin-left: 8px; font-size: 12px; padding: 3px 10px; border-radius: 6px; border: 1px solid #dc2626; background: #fff; color: #b91c1c; cursor: pointer; }
+    .photo-cleanup-btn:hover { background: #fef2f2; }
+    .photo-cleanup-note { font-size: 12px; color: #475569; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 8px 10px; margin-bottom: 10px; }
+    .photo-dup-files { list-style: none; margin-left: 0 !important; }
+    .photo-dup-files label { cursor: pointer; }
+    .photo-trash-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    .photo-trash-table th, .photo-trash-table td { border-bottom: 1px solid #e2e8f0; padding: 6px 8px; text-align: left; }
+    .photo-rotate { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
     .photo-date { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; color: #475569; }
     .photo-cell .photo-noimg { display: flex; height: 100%; align-items: center; justify-content: center; color: #94a3b8; font-size: 12px; text-align: center; padding: 6px; }
     .photo-group { border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px; margin-bottom: 12px; }
@@ -976,6 +990,7 @@
           <button type="button" class="photo-mode active" data-mode="all" onclick="setPhotoMode('all')">전체</button>
           <button type="button" class="photo-mode" data-mode="duplicates" onclick="setPhotoMode('duplicates')">같은 사진</button>
           <button type="button" class="photo-mode" data-mode="similar" onclick="setPhotoMode('similar')">비슷한 사진</button>
+          <button type="button" class="photo-mode" data-mode="trash" id="photoTrashModeBtn" style="display:none;" onclick="setPhotoMode('trash')">🗑 정리함</button>
           <span class="photo-admin" id="photoAdminBar" style="display:none;">
             <label><input type="checkbox" id="photoShowSensitive" onchange="reloadPhotos()"> 민감 사진 보기</label>
             <button type="button" id="photoSelectBtn" onclick="togglePhotoSelect()">선택</button>
@@ -2008,7 +2023,7 @@
   }
 
   // ---------------- Photos 탭 ----------------
-  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, selecting: false, selected: new Set(), facets: null };
+  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, selecting: false, selected: new Set(), facets: null, groups: [], rot: {} };
 
   function photoParams(extra = {}) {
     const p = new URLSearchParams();
@@ -2023,9 +2038,9 @@
     return p.toString();
   }
 
-  function photoImgUrl(id, size = 's') {
+  function photoImgUrl(id, size = 's', rotation = 0) {
     const sens = photoState.admin && document.getElementById('photoShowSensitive').checked ? '&show_sensitive=1' : '';
-    return `/api/photos/${id}/image?size=${size}${sens}`;
+    return `/api/photos/${id}/image?size=${size}${sens}${rotation ? `&r=${rotation}` : ''}`;
   }
 
   async function refreshPhotoAdmin() {
@@ -2037,6 +2052,7 @@
     window.dashboardAdminAuthenticated = photoState.admin || window.dashboardAdminAuthenticated;
     document.getElementById('photoAdminBar').style.display = photoState.admin ? 'inline-flex' : 'none';
     document.getElementById('photoAdminLoginBtn').style.display = photoState.admin ? 'none' : '';
+    document.getElementById('photoTrashModeBtn').style.display = photoState.admin ? '' : 'none';
   }
 
   async function photoAdminLogin() {
@@ -2092,6 +2108,7 @@
     document.querySelectorAll('.photo-mode').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
     document.getElementById('photoFilters').style.display = mode === 'all' ? 'flex' : 'none';
     document.getElementById('photoSimilarFilters').style.display = mode === 'similar' ? 'flex' : 'none';
+    if (photoState.selecting) togglePhotoSelect();
     reloadPhotos();
   }
 
@@ -2103,13 +2120,14 @@
 
   function reloadPhotos() {
     photoState.page = 1;
+    photoState.groups = [];
     photoState.selected.clear();
     document.getElementById('photoResults').innerHTML = '<p style="color:#64748b;">불러오는 중...</p>';
     if (photoState.admin) loadPhotoFacets();
     loadMorePhotos(true);
   }
 
-  function photoCell(item, bestId = null) {
+  function photoCell(item, bestId = null, extra = '') {
     const cls = ['photo-cell'];
     if (bestId !== null && item.id === bestId) cls.push('best');
     if (item.sensitive) cls.push('sensitive');
@@ -2119,8 +2137,8 @@
       (bestId !== null && item.id === bestId ? '<span class="photo-best">⭐ 추천</span>' : '');
     const sharp = item.sharpness != null ? ` · 선명도 ${Math.round(item.sharpness)}` : '';
     return `<div class="${cls.join(' ')}" data-id="${item.id}" onclick="onPhotoClick(${item.id}, this)" title="${escapeHtml((item.path || '') + sharp)}">
-      <img loading="lazy" src="${photoImgUrl(item.id)}" alt="" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'photo-noimg',textContent:'미리보기 없음'}))">
-      ${badge}<div class="photo-cap">${escapeHtml(cap)}</div></div>`;
+      <img loading="lazy" src="${photoImgUrl(item.id, 's', item.rotation)}" alt="" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'photo-noimg',textContent:'미리보기 없음'}))">
+      ${badge}${extra}<div class="photo-cap">${escapeHtml(cap)}</div></div>`;
   }
 
   async function loadMorePhotos(reset = false) {
@@ -2140,21 +2158,21 @@
       } else if (photoState.mode === 'duplicates') {
         url = `/api/photos/duplicates?${photoParams({ page: photoState.page, per_page: 30 })}`;
         const data = await readApiJson(await fetch(url));
-        if (reset) results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">내용이 완전히 같은 사진(SHA-256) ${data.total.toLocaleString()}장 — 큰 파일부터</p>`;
-        html = data.groups.map((g) => `<div class="photo-group"><div style="display:flex;gap:12px;">
-            <div style="width:150px;flex:none;">${photoCell(g.photo)}</div>
-            <div><h4>${g.files.length}곳에 있음 · ${(g.photo.size_bytes / 1e6).toFixed(1)}MB</h4>
-            <ul>${g.files.map((f) => `<li>${escapeHtml(f)}</li>`).join('')}</ul></div></div></div>`).join('');
+        if (reset) results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">내용이 완전히 같은 사진(SHA-256) ${data.total.toLocaleString()}장 — 큰 파일부터</p>` +
+          (photoState.admin ? `<p class="photo-cleanup-note">● 표시한 파일을 남기고 나머지를 정리함(🗑)으로 옮깁니다. 매체마다 한 개는 항상 남고, 정리함에서 되돌릴 수 있습니다.
+            <button type="button" onclick="cleanupAllDuplicates()">보이는 묶음 모두 정리</button></p>` : '');
+        html = data.groups.map(duplicateGroupHtml).join('');
         results.insertAdjacentHTML('beforeend', html);
         hasMore = photoState.page * 30 < data.total;
-      } else {
+      } else if (photoState.mode === 'similar') {
         url = `/api/photos/similar?${photoParams({ page: photoState.page, per_page: 15 })}`;
         const data = await readApiJson(await fetch(url));
         if (reset) results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">비슷한 사진 묶음 ${data.total.toLocaleString()}개 — 큰 묶음부터</p>`;
-        html = data.groups.map((g) => `<div class="photo-group"><h4>${g.count}장${g.count > g.photos.length ? ` (앞 ${g.photos.length}장 표시)` : ''}${g.best_id != null ? ' · ⭐ 가장 선명한 사진 추천' : ''}</h4>
-            <div class="photo-grid">${g.photos.map((it) => photoCell(it, g.best_id)).join('')}</div></div>`).join('');
+        html = data.groups.map(similarGroupHtml).join('');
         results.insertAdjacentHTML('beforeend', html);
         hasMore = photoState.page * 15 < data.total;
+      } else if (photoState.mode === 'trash') {
+        await renderPhotoTrash(results);
       }
       photoState.page += 1;
       moreBtn.style.display = hasMore ? '' : 'none';
@@ -2178,15 +2196,24 @@
   async function openPhotoViewer(id) {
     const viewer = document.getElementById('photoViewer');
     const info = document.getElementById('photoViewerInfo');
-    document.getElementById('photoViewerImg').src = photoImgUrl(id, 'l');
+    document.getElementById('photoViewerImg').src = photoImgUrl(id, 'l', photoState.rot[id] || 0);
     info.innerHTML = '불러오는 중...';
     viewer.style.display = 'flex';
     const sens = photoState.admin && document.getElementById('photoShowSensitive').checked ? '?show_sensitive=1' : '';
     const d = await readApiJson(await fetch(`/api/photos/${id}${sens}`));
     if (d.error) { info.textContent = d.error; return; }
+    if ((photoState.rot[id] || 0) !== (d.rotation || 0)) {
+      photoState.rot[id] = d.rotation || 0;
+      document.getElementById('photoViewerImg').src = photoImgUrl(id, 'l', photoState.rot[id]);
+    }
     const row = (k, v) => (v === null || v === undefined || v === '') ? '' : `<dt>${k}</dt><dd>${escapeHtml(String(v))}</dd>`;
     const gps = d.gps_latitude != null ? `${d.gps_latitude.toFixed(6)}, ${d.gps_longitude.toFixed(6)}` : null;
-    info.innerHTML = `<dl>
+    const rotateBar = photoState.admin ? `<p class="photo-rotate">
+        <button type="button" onclick="rotatePhoto(${d.id}, -90)" title="왼쪽으로 90°">⟲ 왼쪽</button>
+        <button type="button" onclick="rotatePhoto(${d.id}, 90)" title="오른쪽으로 90°">⟳ 오른쪽</button>
+        <button type="button" onclick="rotatePhoto(${d.id}, 180)">180°</button>
+        <span style="color:#64748b;">원본 파일은 그대로 두고 보기만 돌립니다</span></p>` : '';
+    info.innerHTML = rotateBar + `<dl>
       ${row('촬영일', d.taken_at)}${row('크기', d.width && `${d.width} × ${d.height}`)}${row('파일 크기', d.size_bytes && `${(d.size_bytes / 1e6).toFixed(2)}MB`)}
       ${row('형식', d.format)}${row('카메라', [d.camera_make, d.camera_model].filter(Boolean).join(' '))}${row('렌즈', d.lens_model)}
       ${row('노출', [d.exposure_time && d.exposure_time + 's', d.f_number && 'f/' + d.f_number, d.iso && 'ISO ' + d.iso, d.focal_length && d.focal_length + 'mm'].filter(Boolean).join(' · '))}
@@ -2196,6 +2223,130 @@
     </dl>
     ${photoState.admin ? `<p style="margin-top:12px;"><button type="button" onclick="markPhotos([${d.id}], ${!d.sensitive}).then(closePhotoViewer)">${d.sensitive ? '민감 해제' : '🔒 민감 사진으로 지정'}</button></p>` : ''}
     <details style="margin-top:10px;"><summary>EXIF 전체 (${Object.keys(d.exif || {}).length})</summary><pre style="white-space:pre-wrap;font-size:11px;">${escapeHtml(JSON.stringify(d.exif, null, 1))}</pre></details>`;
+  }
+
+  async function rotatePhoto(id, degrees) {
+    const resp = await fetch(`/api/photos/${id}/rotate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ degrees }) });
+    const data = await readApiJson(resp);
+    if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
+    photoState.rot[id] = data.rotation;
+    document.getElementById('photoViewerImg').src = photoImgUrl(id, 'l', data.rotation);
+    document.querySelectorAll(`.photo-cell[data-id="${id}"] img`).forEach((img) => { img.src = photoImgUrl(id, 's', data.rotation); });
+  }
+
+  // ---- 정리 (관리자): 파일은 매체 안 .photo_trash/ 로 옮겨지고 정리함에서 되돌릴 수 있습니다.
+  function similarGroupHtml(g) {
+    const gi = photoState.groups.length;
+    const keep = g.best_id != null ? g.best_id : g.photos[0].id;
+    photoState.groups.push({ ids: g.photos.map((p) => p.id), keep, count: g.count });
+    g.photos.forEach((p) => { photoState.rot[p.id] = p.rotation || 0; });
+    const pin = (p) => photoState.admin
+      ? `<button type="button" class="photo-keep-btn" onclick="event.stopPropagation(); setSimilarKeep(${gi}, ${p.id})">📌 남기기</button>` : '';
+    const cells = g.photos.map((p) => photoCell(p, g.best_id, pin(p))).join('');
+    const partial = g.count > g.photos.length ? ` (앞 ${g.photos.length}장 표시)` : '';
+    const action = photoState.admin
+      ? `<button type="button" class="photo-cleanup-btn" onclick="cleanupSimilarGroup(${gi})">📌 남긴 사진만 두고 ${g.photos.length - 1}장 정리</button>` : '';
+    const html = `<div class="photo-group" id="photoGroup${gi}"><h4>${g.count}장${partial}${g.best_id != null ? ' · ⭐ 가장 선명한 사진 추천' : ''} ${action}</h4>
+      <div class="photo-grid">${cells}</div></div>`;
+    setTimeout(() => markSimilarKeep(gi), 0);
+    return html;
+  }
+
+  function markSimilarKeep(gi) {
+    const g = photoState.groups[gi];
+    const el = document.getElementById(`photoGroup${gi}`);
+    if (!el || !photoState.admin) return;
+    el.querySelectorAll('.photo-cell').forEach((c) => {
+      const keep = Number(c.dataset.id) === g.keep;
+      c.classList.toggle('keep', keep);
+      c.classList.toggle('drop', !keep);
+    });
+  }
+
+  function setSimilarKeep(gi, id) {
+    photoState.groups[gi].keep = id;
+    markSimilarKeep(gi);
+  }
+
+  function cleanupSummary(data, verb = '정리함으로 옮겼습니다') {
+    let msg = `✅ ${data.moved ?? data.restored}개 파일을 ${verb}.`;
+    if (data.skipped && data.skipped.length) {
+      msg += `\n\n건너뜀 ${data.skipped.length}개:\n` + data.skipped.slice(0, 10).map((s) => `- ${s.path}: ${s.reason}`).join('\n');
+    }
+    return msg;
+  }
+
+  async function cleanupSimilarGroup(gi) {
+    const g = photoState.groups[gi];
+    const remove = g.ids.filter((id) => id !== g.keep);
+    const extra = g.count > g.ids.length ? `\n(이 묶음의 나머지 ${g.count - g.ids.length}장은 화면에 없어서 그대로 둡니다)` : '';
+    if (!confirm(`📌 표시한 사진 1장만 남기고 ${remove.length}장을 정리함으로 옮길까요?\n정리함에서 되돌릴 수 있습니다.${extra}`)) return;
+    const resp = await fetch('/api/photos/cleanup/similar', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ keep_id: g.keep, remove_ids: remove }) });
+    const data = await readApiJson(resp);
+    if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
+    alert(cleanupSummary(data));
+    const el = document.getElementById(`photoGroup${gi}`);
+    if (el) el.remove();
+  }
+
+  function duplicateGroupHtml(g) {
+    const pid = g.photo.id;
+    photoState.rot[pid] = g.photo.rotation || 0;
+    const rows = g.files.map((f) => photoState.admin
+      ? `<li><label><input type="radio" name="dupKeep${pid}-${escapeHtml(f.media)}" value="${f.id}" ${f.keep ? 'checked' : ''}> ${escapeHtml(f.path)}</label></li>`
+      : `<li>${escapeHtml(f.path)}</li>`).join('');
+    const action = photoState.admin
+      ? `<button type="button" class="photo-cleanup-btn" onclick="cleanupDuplicateGroups([${pid}])">● 표시한 파일만 남기고 정리</button>` : '';
+    return `<div class="photo-group photo-dup-group" id="photoDup${pid}" data-photo="${pid}"><div style="display:flex;gap:12px;">
+      <div style="width:150px;flex:none;">${photoCell(g.photo)}</div>
+      <div style="min-width:0;"><h4>${g.files.length}곳에 있음 · ${(g.photo.size_bytes / 1e6).toFixed(1)}MB ${action}</h4>
+      <ul class="${photoState.admin ? 'photo-dup-files' : ''}">${rows}</ul></div></div></div>`;
+  }
+
+  async function cleanupDuplicateGroups(pids, ask = true) {
+    const groups = pids.map((pid) => ({
+      photo_id: pid,
+      keep_file_ids: [...document.querySelectorAll(`#photoDup${pid} input[type=radio]:checked`)].map((r) => Number(r.value)),
+    }));
+    const removeCount = pids.reduce((n, pid) => n + document.querySelectorAll(`#photoDup${pid} input[type=radio]:not(:checked)`).length, 0);
+    if (ask && !confirm(`같은 사진 ${pids.length}묶음에서 파일 ${removeCount}개를 정리함으로 옮길까요?\n● 표시한 파일은 남고, 정리함에서 되돌릴 수 있습니다.`)) return;
+    const resp = await fetch('/api/photos/cleanup/duplicates', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ groups }) });
+    const data = await readApiJson(resp);
+    if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
+    alert(cleanupSummary(data));
+    pids.forEach((pid) => { const el = document.getElementById(`photoDup${pid}`); if (el) el.remove(); });
+    loadPhotoFacets();
+  }
+
+  function cleanupAllDuplicates() {
+    const pids = [...document.querySelectorAll('.photo-dup-group')].map((el) => Number(el.dataset.photo));
+    if (!pids.length) { alert('정리할 묶음이 없습니다.'); return; }
+    cleanupDuplicateGroups(pids);
+  }
+
+  async function renderPhotoTrash(results) {
+    const data = await readApiJson(await fetch('/api/photos/trash'));
+    if (data.error) { results.innerHTML = `<p style="color:#b91c1c;">${escapeHtml(data.error)}</p>`; return; }
+    const reason = { similar: '비슷한 사진', duplicate: '같은 사진' };
+    const rows = (data.batches || []).map((b) => `<tr>
+        <td>${escapeHtml(b.moved_at.replace('T', ' ').slice(0, 19))}</td><td>${reason[b.reason] || escapeHtml(b.reason)}</td>
+        <td style="text-align:right;">${b.count}개</td><td style="text-align:right;">${((b.bytes || 0) / 1e6).toFixed(1)}MB</td>
+        <td>${b.in_trash ? `정리함에 ${b.in_trash}개` : ''}${b.restored ? ` 되돌림 ${b.restored}` : ''}${b.purged ? ` 완전 삭제 ${b.purged}` : ''}</td>
+        <td>${b.in_trash ? `<button type="button" onclick="restorePhotoBatch('${escapeHtml(b.batch)}')">↩ 되돌리기</button>` : ''}</td></tr>`).join('');
+    results.innerHTML = `<p class="photo-cleanup-note">정리한 파일은 각 매체의 <code>.photo_trash/</code> 폴더에 있습니다.
+      완전히 지우려면 <code>python tools/photo_index.py purge-trash --days 30 --yes</code> (30일 지난 것만).</p>` +
+      (rows ? `<table class="photo-trash-table"><thead><tr><th>정리한 시각</th><th>종류</th><th>파일</th><th>크기</th><th>상태</th><th></th></tr></thead><tbody>${rows}</tbody></table>`
+            : '<p style="color:#64748b;">정리한 사진이 없습니다.</p>');
+  }
+
+  async function restorePhotoBatch(batch) {
+    if (!confirm('이 묶음의 파일을 원래 위치로 되돌릴까요?')) return;
+    const resp = await fetch('/api/photos/trash/restore', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ batch }) });
+    const data = await readApiJson(resp);
+    if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
+    alert(cleanupSummary(data, '원래 위치로 되돌렸습니다'));
+    reloadPhotos();
   }
 
   function closePhotoViewer() {

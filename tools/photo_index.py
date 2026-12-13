@@ -16,6 +16,8 @@
     python tools/photo_index.py duplicates [--limit 20]   # 같은 사진(SHA-256)이 여러 곳에 있는 것
     python tools/photo_index.py similar [--max-distance 6] [--limit 20]
     python tools/photo_index.py rehash                # 회전·반전 변형 pHash 다시 계산
+    python tools/photo_index.py trash                 # 정리한 묶음 목록 (되돌리기는 대시보드에서)
+    python tools/photo_index.py purge-trash [--days 30] [--yes]   # 오래된 정리 파일 완전 삭제
     python tools/photo_index.py quality               # 선명도·노출 점수 계산 (비슷한 사진 추천용)
 """
 
@@ -23,12 +25,13 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
 import time
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from pathlib import Path
 
@@ -131,6 +134,7 @@ CREATE TABLE IF NOT EXISTS photo_files (
 CREATE TABLE IF NOT EXISTS photo_flags (
     sha256 TEXT PRIMARY KEY,
     sensitive INTEGER DEFAULT 0,        -- 1이면 대시보드 목록·썸네일에서 숨김
+    rotation INTEGER DEFAULT 0,         -- 보여줄 때 시계 방향으로 더 돌릴 각도 (0/90/180/270). 원본 파일은 그대로
     note TEXT,
     updated_at TEXT
 );
@@ -143,6 +147,27 @@ CREATE TABLE IF NOT EXISTS photo_similar_pairs (
     PRIMARY KEY (a, b)
 );
 
+-- 정리(삭제)한 파일 기록. 파일은 지우지 않고 매체 안 .photo_trash/<batch>/ 로 옮기며, 되돌릴 수 있습니다.
+-- sha256 기준이라 나중에 다른 매체에서 같은 사진을 찾아 함께 정리하는 데도 씁니다.
+CREATE TABLE IF NOT EXISTS photo_trash (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch TEXT NOT NULL,                -- 한 번에 정리한 묶음 (예: 20261214-010203-similar)
+    reason TEXT NOT NULL,               -- similar | duplicate
+    sha256 TEXT NOT NULL,
+    photo_id INTEGER,
+    media_id INTEGER NOT NULL,
+    rel_path TEXT NOT NULL,             -- 원래 위치 (매체 루트 기준)
+    trash_rel_path TEXT NOT NULL,       -- 옮긴 위치 (매체 루트 기준)
+    size_bytes INTEGER,
+    kept_photo_id INTEGER,              -- 대신 남긴 사진
+    kept_rel_path TEXT,
+    moved_at TEXT NOT NULL,
+    restored_at TEXT,
+    purged_at TEXT                      -- 정리함에서 완전히 지운 시각
+);
+
+CREATE INDEX IF NOT EXISTS idx_photo_trash_batch ON photo_trash(batch);
+CREATE INDEX IF NOT EXISTS idx_photo_trash_sha ON photo_trash(sha256);
 CREATE INDEX IF NOT EXISTS idx_photo_files_photo ON photo_files(photo_id);
 CREATE INDEX IF NOT EXISTS idx_photos_phash ON photos(phash);
 CREATE INDEX IF NOT EXISTS idx_photos_taken ON photos(taken_at);
@@ -177,6 +202,9 @@ def migrate(conn):
     for col, typ in (("phash_variants", "TEXT"), ("sharpness", "REAL"), ("clipped_ratio", "REAL"), ("brightness", "REAL")):
         if col not in cols:
             conn.execute(f"ALTER TABLE photos ADD COLUMN {col} {typ}")
+    flag_cols = {r[1] for r in conn.execute("PRAGMA table_info(photo_flags)")}
+    if flag_cols and "rotation" not in flag_cols:
+        conn.execute("ALTER TABLE photo_flags ADD COLUMN rotation INTEGER DEFAULT 0")
     conn.commit()
 
 
@@ -595,6 +623,181 @@ def scan_medium(conn, m, cfg, limit=0):
     return stats["new_photos"] > 0 or stats.get("missing", 0) > 0
 
 
+# ---------------------------------------------------------------- 정리 (격리 폴더로 이동 / 되돌리기)
+
+TRASH_DIR = ".photo_trash"
+_JUNK_NAME = re.compile(r"\(\d+\)|copy|복사본|사본", re.IGNORECASE)
+_JUNK_DIR = re.compile(r"kakaotalk|카카오톡|download|다운로드|backup|백업|temp|tmp|cache", re.IGNORECASE)
+
+
+def new_batch(reason):
+    return datetime.now().strftime("%Y%m%d-%H%M%S-") + reason
+
+
+def _media_roots(conn, cfg, media_ids):
+    """media_id -> 연결·UUID 확인된 루트 경로 (연결 안 됐으면 None)."""
+    roots = {}
+    for mid in set(media_ids):
+        row = conn.execute("SELECT name FROM media WHERE id = ?", (mid,)).fetchone()
+        roots[mid] = None
+        for m in cfg["media"]:
+            if row and m.get("name") == row["name"]:
+                ok, _, _ = check_medium(m)
+                roots[mid] = Path(m["path"]).resolve() if ok else None
+    return roots
+
+
+def _inside(root, path):
+    return root in path.parents
+
+
+def keeper_rank(f):
+    """중복 파일 중 남길 파일을 고르는 순서 (작을수록 남김): 사본 같은 이름·임시 폴더 아님,
+    오래된 수정일, 짧은 경로. f: rel_path, modified_at 을 가진 행."""
+    rel = f["rel_path"]
+    stem = os.path.splitext(rel.rsplit("/", 1)[-1])[0]
+    return (1 if _JUNK_NAME.search(stem) else 0,
+            1 if _JUNK_DIR.search(rel.rsplit("/", 1)[0] if "/" in rel else "") else 0,
+            f["modified_at"] or "9999",
+            rel.count("/"), len(rel), rel)
+
+
+def trash_files(conn, cfg, file_ids, reason, batch, kept=None):
+    """photo_files id 들을 각 매체의 .photo_trash/<batch>/ 로 옮기고 기록합니다.
+
+    연결 안 된 매체의 파일, 경로가 매체 밖이거나 크기가 DB와 다른(바뀐) 파일은 건너뜁니다.
+    kept: {photo_id: (kept_photo_id, kept_rel_path)}. 반환: {"moved": n, "skipped": [(경로, 사유)]}
+    """
+    rows = conn.execute(
+        f"""SELECT f.id, f.photo_id, f.media_id, f.rel_path, f.size_bytes, p.sha256, m.name AS media
+            FROM photo_files f JOIN photos p ON p.id = f.photo_id JOIN media m ON m.id = f.media_id
+            WHERE f.missing = 0 AND f.id IN ({','.join('?' * len(file_ids))})""", list(file_ids)).fetchall()
+    roots = _media_roots(conn, cfg, [r["media_id"] for r in rows])
+    moved, skipped = 0, []
+    now = now_iso()
+    for r in rows:
+        label = f"{r['media']}:{r['rel_path']}"
+        root = roots.get(r["media_id"])
+        if root is None:
+            skipped.append((label, "매체가 연결되어 있지 않음"))
+            continue
+        src = (root / r["rel_path"]).resolve()
+        if not _inside(root, src) or not src.is_file():
+            skipped.append((label, "파일이 없음"))
+            continue
+        if r["size_bytes"] is not None and src.stat().st_size != r["size_bytes"]:
+            skipped.append((label, "인덱싱 후 파일이 바뀜 (다시 스캔 필요)"))
+            continue
+        trash_rel = f"{TRASH_DIR}/{batch}/{r['rel_path']}"
+        dest = root / trash_rel
+        if dest.exists():
+            skipped.append((label, "정리함에 같은 이름이 있음"))
+            continue
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(src, dest)  # 같은 매체 안 이동이라 복사 없이 즉시
+        except OSError as exc:
+            skipped.append((label, f"이동 실패: {exc}"))
+            continue
+        k = (kept or {}).get(r["photo_id"], (None, None))
+        conn.execute(
+            """INSERT INTO photo_trash (batch, reason, sha256, photo_id, media_id, rel_path, trash_rel_path,
+                   size_bytes, kept_photo_id, kept_rel_path, moved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (batch, reason, r["sha256"], r["photo_id"], r["media_id"], r["rel_path"], trash_rel,
+             r["size_bytes"], k[0], k[1], now))
+        conn.execute("UPDATE photo_files SET missing = 1, last_seen_at = ? WHERE id = ?", (now, r["id"]))
+        conn.commit()  # 파일 하나 옮길 때마다 기록 (중간에 멈춰도 되돌릴 수 있게)
+        moved += 1
+    return {"moved": moved, "skipped": skipped}
+
+
+def restore_batch(conn, cfg, batch):
+    """정리 묶음을 원래 위치로 되돌립니다. 원래 위치에 이미 파일이 있으면 건너뜁니다."""
+    rows = conn.execute("""SELECT t.*, m.name AS media FROM photo_trash t JOIN media m ON m.id = t.media_id
+                           WHERE t.batch = ? AND t.restored_at IS NULL AND t.purged_at IS NULL""", (batch,)).fetchall()
+    roots = _media_roots(conn, cfg, [r["media_id"] for r in rows])
+    restored, skipped = 0, []
+    for r in rows:
+        label = f"{r['media']}:{r['rel_path']}"
+        root = roots.get(r["media_id"])
+        if root is None:
+            skipped.append((label, "매체가 연결되어 있지 않음"))
+            continue
+        src, dest = (root / r["trash_rel_path"]).resolve(), (root / r["rel_path"]).resolve()
+        if not (_inside(root, src) and _inside(root, dest)) or not src.is_file():
+            skipped.append((label, "정리함에 파일이 없음"))
+            continue
+        if dest.exists():
+            skipped.append((label, "원래 위치에 이미 파일이 있음"))
+            continue
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(src, dest)
+        except OSError as exc:
+            skipped.append((label, f"이동 실패: {exc}"))
+            continue
+        now = now_iso()
+        conn.execute("UPDATE photo_trash SET restored_at = ? WHERE id = ?", (now, r["id"]))
+        conn.execute("UPDATE photo_files SET missing = 0, last_seen_at = ? WHERE media_id = ? AND rel_path = ?",
+                     (now, r["media_id"], r["rel_path"]))
+        conn.commit()
+        restored += 1
+    for root in {r for r in roots.values() if r}:
+        _remove_empty_dirs(root / TRASH_DIR / batch)
+    return {"restored": restored, "skipped": skipped}
+
+
+def _remove_empty_dirs(top):
+    if not top.is_dir():
+        return
+    for dirpath, _, _ in sorted(os.walk(top), key=lambda x: -len(x[0])):
+        try:
+            os.rmdir(dirpath)  # 비어 있을 때만 지워짐
+        except OSError:
+            pass
+
+
+def cmd_trash(conn):
+    rows = conn.execute(
+        """SELECT batch, reason, COUNT(*) AS n, SUM(size_bytes) AS bytes, MIN(moved_at) AS at,
+                  SUM(restored_at IS NOT NULL) AS restored, SUM(purged_at IS NOT NULL) AS purged
+           FROM photo_trash GROUP BY batch ORDER BY batch DESC LIMIT 50""").fetchall()
+    if not rows:
+        print("[i] 정리한 사진이 없습니다.")
+    for r in rows:
+        print(f"- {r['batch']}: {r['n']}개 {(r['bytes'] or 0) / 1e6:.1f}MB (되돌림 {r['restored']}, 완전 삭제 {r['purged']})")
+
+
+def cmd_purge_trash(conn, cfg, days, yes):
+    """정리한 지 days 일이 지난 파일을 정리함에서 완전히 지웁니다 (되돌릴 수 없음)."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+    rows = conn.execute("""SELECT t.*, m.name AS media FROM photo_trash t JOIN media m ON m.id = t.media_id
+                           WHERE t.restored_at IS NULL AND t.purged_at IS NULL AND t.moved_at < ?""", (cutoff,)).fetchall()
+    total = sum(r["size_bytes"] or 0 for r in rows)
+    print(f"[*] {days}일 지난 정리 파일 {len(rows)}개 ({total / 1e6:.1f}MB)")
+    if not rows or not yes:
+        if rows:
+            print("[i] 실제로 지우려면 --yes 를 붙이세요.")
+        return
+    roots = _media_roots(conn, cfg, [r["media_id"] for r in rows])
+    done = 0
+    batches = set()
+    for r in rows:
+        root = roots.get(r["media_id"])
+        if root is None:
+            continue
+        path = (root / r["trash_rel_path"]).resolve()
+        if _inside(root / TRASH_DIR, path) and path.is_file():
+            path.unlink()
+        conn.execute("UPDATE photo_trash SET purged_at = ? WHERE id = ?", (now_iso(), r["id"]))
+        batches.add((root, r["batch"]))
+        done += 1
+    conn.commit()
+    for root, batch in batches:
+        _remove_empty_dirs(root / TRASH_DIR / batch)
+    print(f"[+] {done}개 완전히 삭제 (연결 안 된 매체 {len(rows) - done}개는 건너뜀)")
+
+
 # ---------------------------------------------------------------- 조회
 
 def cmd_media(conn, cfg):
@@ -818,6 +1021,10 @@ def main():
     p_sim.add_argument("--max-distance", type=int, default=6)
     p_sim.add_argument("--limit", type=int, default=20)
     sub.add_parser("pairs", help="비슷한 사진 쌍 다시 계산")
+    sub.add_parser("trash", help="정리(격리 폴더로 이동)한 묶음 목록")
+    p_purge = sub.add_parser("purge-trash", help="오래된 정리 파일을 완전히 삭제 (되돌릴 수 없음)")
+    p_purge.add_argument("--days", type=int, default=30)
+    p_purge.add_argument("--yes", action="store_true", help="목록만 보지 않고 실제로 삭제")
     args = parser.parse_args()
 
     cfg = load_config()
@@ -846,6 +1053,10 @@ def main():
         compute_similar_pairs(conn)
     elif args.cmd == "similar":
         cmd_similar(conn, args.max_distance, args.limit)
+    elif args.cmd == "trash":
+        cmd_trash(conn)
+    elif args.cmd == "purge-trash":
+        cmd_purge_trash(conn, cfg, args.days, args.yes)
     conn.close()
     return 0
 

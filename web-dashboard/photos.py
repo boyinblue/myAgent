@@ -29,6 +29,7 @@ _similar_cache = {}
 _schema_ready = {}
 
 SENSITIVE_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.sensitive = 1)"
+ROTATION_SQL = "COALESCE((SELECT fl.rotation FROM photo_flags fl WHERE fl.sha256 = p.sha256), 0)"
 
 
 def register_photo_routes(app, is_authenticated, is_admin):
@@ -142,6 +143,7 @@ def _photo_summary(conn, row, admin):
         "path": f"{f['media']}:{f['rel_path']}" if f else None,
         "file_name": f["rel_path"].rsplit("/", 1)[-1] if f else None,
         "sharpness": row["sharpness"],
+        "rotation": row["rotation"] or 0,
     }
     if admin:
         item["sensitive"] = bool(row["sensitive"])
@@ -151,7 +153,7 @@ def _photo_summary(conn, row, admin):
 SUMMARY_SELECT = f"""
     SELECT p.id, p.sha256, p.taken_at, p.width, p.height, p.camera_model, p.size_bytes, p.sharpness,
            (SELECT COUNT(*) FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0) AS file_count,
-           {SENSITIVE_SQL} AS sensitive
+           {SENSITIVE_SQL} AS sensitive, {ROTATION_SQL} AS rotation
     FROM photos p
 """
 
@@ -266,9 +268,13 @@ def api_photo_duplicates():
         admin = _auth["is_admin"]()
         groups = []
         for r in rows:
-            files = [f"{f['name']}:{f['rel_path']}" for f in conn.execute(
-                """SELECT m.name, f.rel_path FROM photo_files f JOIN media m ON m.id = f.media_id
-                   WHERE f.photo_id = ? AND f.missing = 0 ORDER BY m.name, f.rel_path""", (r["id"],))]
+            frows = conn.execute(
+                """SELECT f.id, f.media_id, f.rel_path, f.modified_at, m.name FROM photo_files f
+                   JOIN media m ON m.id = f.media_id
+                   WHERE f.photo_id = ? AND f.missing = 0 ORDER BY m.name, f.rel_path""", (r["id"],)).fetchall()
+            keep = _default_keepers(frows)
+            files = [{"id": f["id"], "media": f["name"], "rel_path": f["rel_path"], "path": f"{f['name']}:{f['rel_path']}",
+                      "keep": f["id"] in keep} for f in frows]
             groups.append({"photo": _photo_summary(conn, r, admin), "files": files})
         return jsonify({"total": total, "page": page, "groups": groups})
     finally:
@@ -320,7 +326,8 @@ def api_photo_similar():
 
 
 def _get_visible_photo(conn, photo_id):
-    row = conn.execute(f"SELECT p.*, {SENSITIVE_SQL} AS sensitive FROM photos p WHERE p.id = ?", (photo_id,)).fetchone()
+    row = conn.execute(f"SELECT p.*, {SENSITIVE_SQL} AS sensitive, {ROTATION_SQL} AS rotation FROM photos p WHERE p.id = ?",
+                       (photo_id,)).fetchone()
     if row is None:
         return None
     if row["sensitive"] and not _show_sensitive():
@@ -345,7 +352,7 @@ def api_photo_detail(photo_id):
         except ValueError:
             detail["exif"] = {}
         detail["files"] = [dict(f) for f in conn.execute(
-            """SELECT m.name AS media, f.rel_path, f.size_bytes, f.modified_at, f.missing
+            """SELECT f.id, m.name AS media, f.rel_path, f.size_bytes, f.modified_at, f.missing
                FROM photo_files f JOIN media m ON m.id = f.media_id WHERE f.photo_id = ? ORDER BY f.missing, m.name""",
             (photo_id,))]
         if _auth["is_admin"]():
@@ -385,7 +392,8 @@ def api_photo_image(photo_id):
         if row is None:
             return jsonify({"error": "not found"}), 404
         sensitive = bool(row["sensitive"])
-        cache = THUMB_DIR / size_key / f"{row['sha256']}.jpg"
+        rotation = (row["rotation"] or 0) % 360
+        cache = THUMB_DIR / size_key / (f"{row['sha256']}.jpg" if not rotation else f"{row['sha256']}_r{rotation}.jpg")
         if not cache.exists():
             src = _source_path(conn, cfg, photo_id)
             if src is None:
@@ -401,6 +409,8 @@ def api_photo_image(photo_id):
                     target = THUMB_SIZES[size_key]
                     img.draft("RGB", (target, target))
                     img = ImageOps.exif_transpose(img)
+                    if rotation:
+                        img = img.rotate(-rotation, expand=True)  # rotate()는 반시계 방향
                     img.thumbnail((target, target))
                     buf = io.BytesIO()
                     img.convert("RGB").save(buf, "JPEG", quality=82 if size_key == "s" else 88)
@@ -451,5 +461,181 @@ def api_photo_sensitive():
         conn.commit()
         _similar_cache.clear()
         return jsonify({"success": True, "updated": len(shas), "sensitive": bool(sensitive)})
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- 정리 (관리자)
+# 파일을 지우지 않고 각 매체의 .photo_trash/<묶음>/ 으로 옮깁니다. 정리함에서 묶음 단위로 되돌릴 수 있습니다.
+
+def _require_admin():
+    if not _auth["is_authenticated"]() or not _auth["is_admin"]():
+        return jsonify({"error": "관리자 로그인이 필요합니다"}), 403
+    return None
+
+
+def _default_keepers(frows):
+    """매체마다 남길 파일 id 하나씩 (다른 매체의 사본은 백업으로 보고 건드리지 않음)."""
+    by_media = {}
+    for f in frows:
+        by_media.setdefault(f["media_id"], []).append(f)
+    return {min(fs, key=pix.keeper_rank)["id"] for fs in by_media.values()}
+
+
+def _cleanup_result(res, batch):
+    _similar_cache.clear()
+    return jsonify({"success": True, "batch": batch, "moved": res["moved"],
+                    "skipped": [{"path": p, "reason": r} for p, r in res["skipped"]]})
+
+
+@bp.route("/api/photos/cleanup/duplicates", methods=["POST"])
+def api_cleanup_duplicates():
+    """같은 내용(SHA-256) 파일 정리. body: {groups: [{photo_id, keep_file_ids?: [...]}, ...]}
+    매체마다 한 개는 반드시 남깁니다. keep_file_ids 에 준 파일은 그 매체에서 남길 파일이 됩니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = request.get_json(silent=True) or {}
+    groups = body.get("groups") or []
+    if not isinstance(groups, list) or not groups:
+        return jsonify({"error": "정리할 사진을 지정하세요"}), 400
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        remove, kept = [], {}
+        for g in groups[:1000]:
+            photo_id = int(g.get("photo_id"))
+            frows = conn.execute(
+                "SELECT id, media_id, rel_path, modified_at FROM photo_files WHERE photo_id = ? AND missing = 0",
+                (photo_id,)).fetchall()
+            keep = _default_keepers(frows)
+            wants = g.get("keep_file_ids") or ([g["keep_file_id"]] if g.get("keep_file_id") is not None else [])
+            by_id = {f["id"]: f for f in frows}
+            for want in wants:
+                chosen = by_id.get(int(want))
+                if chosen is None:
+                    return jsonify({"error": f"남길 파일(id {want})이 이 사진의 파일이 아닙니다"}), 400
+                keep = {k for k in keep if by_id[k]["media_id"] != chosen["media_id"]}
+                keep.add(chosen["id"])
+            for f in frows:
+                if f["id"] not in keep:
+                    remove.append(f["id"])
+            first_keep = next((f for f in frows if f["id"] in keep), None)
+            kept[photo_id] = (photo_id, first_keep["rel_path"] if first_keep else None)
+        if not remove:
+            return jsonify({"success": True, "moved": 0, "skipped": [], "batch": None})
+        batch = pix.new_batch("duplicate")
+        return _cleanup_result(pix.trash_files(conn, cfg, remove, "duplicate", batch, kept), batch)
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/cleanup/similar", methods=["POST"])
+def api_cleanup_similar():
+    """비슷한 사진 정리. body: {keep_id, remove_ids: [...]}
+    남길 사진의 원본이 연결된 매체에 있어야 하고, 지울 사진은 모두 남길 사진과 같은 비슷한 묶음이어야 합니다.
+    지울 사진은 연결된 모든 매체의 파일을 옮깁니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = request.get_json(silent=True) or {}
+    try:
+        keep_id = int(body.get("keep_id"))
+        remove_ids = sorted({int(i) for i in body.get("remove_ids") or []} - {keep_id})
+    except (TypeError, ValueError):
+        return jsonify({"error": "keep_id, remove_ids 가 필요합니다"}), 400
+    if not remove_ids:
+        return jsonify({"error": "정리할 사진이 없습니다"}), 400
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        if _source_path(conn, cfg, keep_id) is None:
+            return jsonify({"error": "남길 사진의 원본이 연결된 매체에 없어 정리하지 않았습니다"}), 409
+        group = next((g for g in pix.similar_groups(conn, pix.SIMILAR_MAX_DISTANCE) if keep_id in g), [])
+        outside = [i for i in remove_ids if i not in group]
+        if outside:
+            return jsonify({"error": f"남길 사진과 비슷한 묶음이 아닌 사진이 있습니다: {outside[:5]}"}), 400
+        keep_path = conn.execute("SELECT rel_path FROM photo_files WHERE photo_id = ? AND missing = 0 LIMIT 1",
+                                 (keep_id,)).fetchone()
+        file_ids = [r[0] for r in conn.execute(
+            f"SELECT id FROM photo_files WHERE missing = 0 AND photo_id IN ({','.join('?' * len(remove_ids))})",
+            remove_ids)]
+        kept = {pid: (keep_id, keep_path[0] if keep_path else None) for pid in remove_ids}
+        batch = pix.new_batch("similar")
+        return _cleanup_result(pix.trash_files(conn, cfg, file_ids, "similar", batch, kept), batch)
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/trash")
+def api_photo_trash():
+    """정리한 묶음 목록 (최근 50개)."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"batches": []})
+    try:
+        rows = conn.execute(
+            """SELECT batch, reason, COUNT(*) AS count, SUM(size_bytes) AS bytes, MIN(moved_at) AS moved_at,
+                      SUM(restored_at IS NULL AND purged_at IS NULL) AS in_trash,
+                      SUM(restored_at IS NOT NULL) AS restored, SUM(purged_at IS NOT NULL) AS purged,
+                      MIN(photo_id) AS sample_photo
+               FROM photo_trash GROUP BY batch ORDER BY batch DESC LIMIT 50""").fetchall()
+        return jsonify({"batches": [dict(r) for r in rows]})
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/trash/restore", methods=["POST"])
+def api_photo_trash_restore():
+    denied = _require_admin()
+    if denied:
+        return denied
+    batch = str((request.get_json(silent=True) or {}).get("batch") or "")
+    if not batch:
+        return jsonify({"error": "batch 가 필요합니다"}), 400
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        res = pix.restore_batch(conn, cfg, batch)
+        _similar_cache.clear()
+        return jsonify({"success": True, "restored": res["restored"],
+                        "skipped": [{"path": p, "reason": r} for p, r in res["skipped"]]})
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/<int:photo_id>/rotate", methods=["POST"])
+def api_photo_rotate(photo_id):
+    """보기 회전 (관리자). body: {degrees: 90 | -90 | 180}. 원본 파일은 바꾸지 않고 사진 내용(sha256)에 저장하므로
+    다른 매체의 같은 사진에도 적용됩니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    try:
+        degrees = int((request.get_json(silent=True) or {}).get("degrees", 90))
+    except (TypeError, ValueError):
+        degrees = 90
+    if degrees not in (90, -90, 180):
+        return jsonify({"error": "degrees 는 90, -90, 180 중 하나"}), 400
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        row = _get_visible_photo(conn, photo_id)
+        if row is None:
+            return jsonify({"error": "not found"}), 404
+        rotation = ((row["rotation"] or 0) + degrees) % 360
+        conn.execute(
+            """INSERT INTO photo_flags (sha256, rotation, updated_at) VALUES (?, ?, ?)
+               ON CONFLICT(sha256) DO UPDATE SET rotation = excluded.rotation, updated_at = excluded.updated_at""",
+            (row["sha256"], rotation, datetime.now(timezone.utc).isoformat(timespec="seconds")))
+        conn.commit()
+        return jsonify({"success": True, "rotation": rotation})
     finally:
         conn.close()
