@@ -771,6 +771,7 @@ def scan_medium(conn, m, cfg, limit=0):
                          (ts, media_id, rel))
             stats["unchanged"] += 1
         else:
+            conn.commit()  # 해시·분석(큰 동영상은 수십 초) 동안 쓰기 잠금을 잡지 않게 → 대시보드의 좋아요·정리가 막히지 않음
             try:
                 digest = sha256_file(path)
             except OSError as exc:
@@ -801,6 +802,7 @@ def scan_medium(conn, m, cfg, limit=0):
             )
             if prev and prev[2] and prev[2] != photo_id and carry_flags(conn, prev[2], photo_id):
                 stats["flags_carried"] += 1
+            conn.commit()
             stats["processed"] += 1
         if n % 200 == 0:
             conn.commit()
@@ -1292,6 +1294,7 @@ def _backfill(conn, cfg, limit, where, label, compute):
                 values = compute(img, np)
             conn.execute(f"UPDATE photos SET {', '.join(k + ' = ?' for k in values)} WHERE id = ?",
                          list(values.values()) + [r["id"]])
+            conn.commit()  # 다음 사진을 읽는 동안 쓰기 잠금을 잡지 않게
             done += 1
         except Exception as exc:
             failed += 1
