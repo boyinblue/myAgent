@@ -2614,6 +2614,7 @@
   }
 
   function stopViewerVideo() {
+    photoState.compatToken = null;
     const v = document.getElementById('photoViewerVideo');
     v.pause();
     v.removeAttribute('src');
@@ -2639,19 +2640,44 @@
       el.innerHTML = `${msg} <a href="${url}&download=1">⬇ 내려받기</a>`;
       img.parentElement.appendChild(el);
     };
+    const play = (src) => {
+      v.poster = photoImgUrl(d.id, 'l', d.rotation || 0);
+      v.src = src;
+      v.style.display = '';
+      img.style.display = 'none';
+    };
+    const compat = () => playCompatVideo(d, sens, play, note);
     const playable = ['mp4', 'mov', 'm4v', 'webm'].includes((d.format || '').toLowerCase());
-    if (!playable) { note(`${escapeHtml(d.format || '')} 형식은 브라우저에서 재생할 수 없습니다.`); return; }
     // 코덱을 못 푸는 브라우저는 오류 없이 소리만 나오는 경우가 있어 미리 확인 (예: HEVC 확장이 없는 Windows)
     const codecType = { hevc: 'video/mp4; codecs="hvc1.1.6.L93.B0"', h264: 'video/mp4; codecs="avc1.42E01E"' }[d.video_codec];
-    if (codecType && !v.canPlayType(codecType)) {
-      note(`이 브라우저는 ${d.video_codec === 'hevc' ? 'HEVC(H.265, 아이폰 기본 형식)' : escapeHtml(d.video_codec)} 동영상을 재생하지 못합니다.`);
-      return;
+    if (!playable || (codecType && !v.canPlayType(codecType))) { compat(); return; }
+    v.onerror = () => { v.onerror = null; v.style.display = 'none'; img.style.display = ''; compat(); };
+    play(url);
+  }
+
+  // 브라우저가 못 여는 동영상: 라즈베리파이가 만든 H.264 변환본으로 재생 (없으면 변환 진행률을 보여주며 기다림)
+  async function playCompatVideo(d, sens, play, note) {
+    const token = `${d.id}:${Date.now()}`;
+    photoState.compatToken = token;
+    const base = `/api/photos/${d.id}/video/compat`;
+    let retry = '';
+    for (;;) {
+      if (photoState.compatToken !== token || document.getElementById('photoViewer').style.display === 'none') return;
+      let s;
+      try { s = await readApiJson(await fetch(`${base}/status?x=1${sens}${retry}`)); } catch (e) { s = { state: 'error', error: e.message }; }
+      retry = '';
+      if (photoState.compatToken !== token) return;
+      const old = document.getElementById('photoVideoNote');
+      if (old) old.remove();
+      if (s.ready) { play(`${base}?x=1${sens}`); return; }
+      if (s.state === 'error') {
+        note(`변환하지 못했습니다: ${escapeHtml(s.error || '')}`);
+        return;
+      }
+      const pct = Math.round((s.progress || 0) * 100);
+      note(s.state === 'queued' ? '다른 동영상 변환을 기다리는 중…' : `이 브라우저용으로 변환하는 중… ${pct}%`);
+      await new Promise((r) => setTimeout(r, 1500));
     }
-    v.poster = photoImgUrl(d.id, 'l', d.rotation || 0);
-    v.onerror = () => { v.style.display = 'none'; img.style.display = ''; note(`이 브라우저에서 재생할 수 없는 동영상입니다 (${escapeHtml(d.video_codec || '')}).`); };
-    v.src = url;
-    v.style.display = '';
-    img.style.display = 'none';
   }
 
   function togglePhotoSelect() {

@@ -19,6 +19,7 @@
     python tools/photo_index.py trash                 # 정리한 묶음 목록 (되돌리기는 대시보드에서)
     python tools/photo_index.py purge-trash [--days 30] [--yes]   # 오래된 정리 파일 완전 삭제
     (동영상도 함께 인덱싱합니다: ffprobe 로 길이·해상도·촬영 시각, ffmpeg 로 미리보기 장면)
+    python tools/photo_index.py transcode             # HEVC·AVI 등 동영상의 브라우저용 H.264 변환본 (scan 끝에 자동 실행)
     python tools/photo_index.py thumbs [--workers 3]   # 미리보기 썸네일 미리 만들기 (scan 끝에 자동 실행)
     python tools/photo_index.py quality               # 선명도·노출 점수 계산 (비슷한 사진 추천용)
 """
@@ -44,6 +45,8 @@ SCAN_LOCK = PROJECT_ROOT / ".runtime" / "photo_scan.lock"
 THUMB_DIR = PROJECT_ROOT / ".runtime" / "photo_thumbs"
 THUMB_SIZES = {"s": 320, "l": 1600}
 THUMB_QUALITY = {"s": 82, "l": 88}
+VIDEO_COMPAT_DIR = PROJECT_ROOT / ".runtime" / "video_compat"   # 브라우저용 H.264 변환본
+VIDEO_COMPAT_MAX_BYTES = 20 * 1024 ** 3                           # 변환본 캐시 상한 (넘으면 오래 안 본 것부터 삭제)
 SCAN_LOG = PROJECT_ROOT / "logs" / "photo_scan.log"
 
 
@@ -1095,6 +1098,106 @@ def cmd_thumbs(conn, cfg, workers=3, limit=0, quiet=False):
     return done
 
 
+# ---------------------------------------------------------------- 동영상 호환 변환 (HEVC·AVI 등 → H.264 MP4)
+
+def needs_compat(fmt, codec):
+    """브라우저 대부분이 그대로 재생하는 것은 MP4/MOV/M4V 의 H.264 와 WebM. 나머지(HEVC, AVI, WMV, MPG ...)는 변환본을 씁니다."""
+    fmt = (fmt or "").upper()
+    if fmt == "WEBM":
+        return False
+    return not (fmt in ("MP4", "MOV", "M4V") and codec == "h264")
+
+
+def compat_path(sha256):
+    return VIDEO_COMPAT_DIR / f"{sha256}.mp4"
+
+
+def transcode_compat(src, dest, duration=None, progress=None):
+    """긴 변 1280px H.264(CRF 23)·AAC MP4 로 변환. 라즈베리파이 5에서 1080p 기준 실제 길이의 약 0.75배 시간.
+    progress(0~1) 콜백. 임시 파일에 쓰고 끝나면 교체하므로 중간에 멈춰도 반쪽 파일이 남지 않습니다."""
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f"{dest.stem}.{os.getpid()}.{threading.get_ident()}.tmp.mp4")
+    scale = "scale='if(gt(iw,ih),min(1280,iw),-2)':'if(gt(iw,ih),-2,min(1280,ih))',format=yuv420p"
+    cmd = ["nice", "-n", "10", "ffmpeg", "-v", "error", "-nostats", "-progress", "pipe:1", "-y", "-i", str(src),
+           "-map", "0:v:0", "-map", "0:a:0?", "-vf", scale, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+           "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-movflags", "+faststart", str(tmp)]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        for line in proc.stdout:
+            if progress and duration and line.startswith("out_time_us="):
+                try:
+                    progress(min(0.99, int(line.split("=", 1)[1]) / 1e6 / duration))
+                except ValueError:
+                    pass
+        err = proc.stderr.read()
+        if proc.wait() != 0 or not tmp.exists():
+            raise RuntimeError((err or "ffmpeg 실패").strip()[-300:])
+        os.replace(tmp, dest)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        tmp.unlink(missing_ok=True)
+    if progress:
+        progress(1.0)
+    prune_compat_cache()
+    return dest
+
+
+def prune_compat_cache(max_bytes=VIDEO_COMPAT_MAX_BYTES):
+    """변환본 캐시가 상한을 넘으면 가장 오래 안 본(접근 시각) 파일부터 지웁니다."""
+    if not VIDEO_COMPAT_DIR.is_dir():
+        return
+    for f in VIDEO_COMPAT_DIR.glob("*.tmp.mp4"):  # 중간에 멈춘 변환의 찌꺼기 (2시간 지난 것)
+        try:
+            if time.time() - f.stat().st_mtime > 7200:
+                f.unlink()
+        except OSError:
+            pass
+    files = [(f.stat(), f) for f in VIDEO_COMPAT_DIR.glob("*.mp4") if not f.name.endswith(".tmp.mp4")]
+    total = sum(st.st_size for st, _ in files)
+    for st, f in sorted(files, key=lambda x: max(x[0].st_atime, x[0].st_mtime)):
+        if total <= max_bytes:
+            break
+        f.unlink(missing_ok=True)
+        total -= st.st_size
+
+
+def cmd_transcode(conn, cfg, limit=0, quiet=False):
+    """브라우저가 바로 못 여는 동영상(HEVC·AVI 등)의 H.264 변환본을 미리 만듭니다 (짧은 것부터, 한 번에 하나)."""
+    roots = _connected_roots(cfg)
+    rows = conn.execute(
+        """SELECT p.id, p.sha256, p.format, p.video_codec, p.duration FROM photos p
+           WHERE p.media_type = 'video' AND p.error IS NULL
+             AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
+           ORDER BY p.duration""").fetchall()
+    todo = [r for r in rows if needs_compat(r["format"], r["video_codec"]) and not compat_path(r["sha256"]).exists()]
+    if limit:
+        todo = todo[:limit]
+    if not todo:
+        if not quiet:
+            print("[i] 변환할 동영상이 없습니다.")
+        return 0
+    total_sec = sum(r["duration"] or 0 for r in todo)
+    print(f"[*] 동영상 {len(todo)}개 H.264 변환 (합계 {total_sec / 60:.0f}분 분량)", flush=True)
+    t0 = time.time()
+    done = failed = 0
+    for n, r in enumerate(todo, 1):
+        src = _find_source(conn, roots, r["id"])
+        if src is None:
+            continue
+        try:
+            transcode_compat(src, compat_path(r["sha256"]), r["duration"])
+            done += 1
+        except Exception as exc:
+            failed += 1
+            print(f"[!] {src}: {exc}")
+        if n % 20 == 0:
+            print(f"[*] {n}/{len(todo)} ({time.time() - t0:.0f}초)", flush=True)
+    print(f"[+] 동영상 변환 완료 ({time.time() - t0:.0f}초): {done}개, 실패 {failed}")
+    return done
+
+
 def cmd_trash(conn):
     rows = conn.execute(
         """SELECT batch, reason, COUNT(*) AS n, SUM(size_bytes) AS bytes, MIN(moved_at) AS at,
@@ -1357,6 +1460,8 @@ def main():
     p_t = sub.add_parser("thumbs", help="미리보기가 없는 사진의 썸네일을 미리 만들기")
     p_t.add_argument("--workers", type=int, default=3)
     p_t.add_argument("--limit", type=int, default=0)
+    p_v = sub.add_parser("transcode", help="브라우저가 못 여는 동영상(HEVC·AVI 등)의 H.264 변환본을 미리 만들기")
+    p_v.add_argument("--limit", type=int, default=0)
     p_q = sub.add_parser("quality", help="선명도·노출 점수가 없는 사진을 계산 (비슷한 사진 추천용)")
     p_q.add_argument("--limit", type=int, default=0)
     p_sim = sub.add_parser("similar")
@@ -1371,7 +1476,7 @@ def main():
 
     cfg = load_config()
     lock = None
-    if args.cmd in ("scan", "rehash", "quality", "pairs", "thumbs"):
+    if args.cmd in ("scan", "rehash", "quality", "pairs", "thumbs", "transcode"):
         lock = acquire_scan_lock()
         if lock is None:
             print(f"[i] 다른 사진 스캔이 실행 중이라 건너뜁니다 ({SCAN_LOCK})")
@@ -1391,6 +1496,7 @@ def main():
         if changed:
             compute_similar_pairs(conn)
         cmd_thumbs(conn, cfg, quiet=True)  # 새 사진의 미리보기를 미리 만들어 둠
+        cmd_transcode(conn, cfg, quiet=True)  # 새 HEVC·AVI 동영상의 브라우저용 변환본
     elif args.cmd == "stats":
         cmd_stats(conn)
     elif args.cmd == "duplicates":
@@ -1401,6 +1507,8 @@ def main():
         cmd_quality(conn, cfg, args.limit)
     elif args.cmd == "thumbs":
         cmd_thumbs(conn, cfg, args.workers, args.limit)
+    elif args.cmd == "transcode":
+        cmd_transcode(conn, cfg, args.limit)
     elif args.cmd == "pairs":
         compute_similar_pairs(conn)
     elif args.cmd == "similar":

@@ -885,3 +885,75 @@ def api_photo_video(photo_id):
         return resp
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------- 동영상 호환 변환 (요청 시)
+# 브라우저가 못 여는 동영상은 처음 볼 때 라즈베리파이가 H.264 로 변환합니다 (한 번에 하나, 결과는 캐시).
+# 대부분은 매일 스캔이 미리 변환해 두므로 바로 재생됩니다.
+
+_compat_jobs = {}            # sha256 -> {"progress": 0~1, "error": str|None, "state": queued|converting|error}
+_compat_lock = threading.Lock()
+_compat_worker = threading.Semaphore(1)
+
+
+def _run_compat_job(sha, src, duration):
+    def progress(v):
+        _compat_jobs[sha]["progress"] = round(v, 3)
+    with _compat_worker:
+        _compat_jobs[sha]["state"] = "converting"
+        try:
+            pix.transcode_compat(src, pix.compat_path(sha), duration, progress)
+            with _compat_lock:
+                _compat_jobs.pop(sha, None)
+        except Exception as exc:
+            _compat_jobs[sha].update(state="error", error=str(exc)[:200])
+
+
+def _compat_row(photo_id):
+    conn, cfg = _db()
+    if conn is None:
+        return None, None, None
+    try:
+        row = _get_visible_photo(conn, photo_id)
+        if row is None or row["media_type"] != "video":
+            return None, None, None
+        return row, _source_path(conn, cfg, photo_id), cfg
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/<int:photo_id>/video/compat/status")
+def api_photo_video_compat_status(photo_id):
+    """변환본 상태. 없으면 변환을 시작합니다. {ready, state, progress, error}"""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    row, src, _ = _compat_row(photo_id)
+    if row is None:
+        return jsonify({"error": "not found"}), 404
+    sha = row["sha256"]
+    if pix.compat_path(sha).exists():
+        return jsonify({"ready": True, "state": "ready", "progress": 1})
+    with _compat_lock:
+        job = _compat_jobs.get(sha)
+        if job is None or (job["state"] == "error" and request.args.get("retry") == "1"):
+            if src is None:
+                return jsonify({"ready": False, "state": "error", "error": "원본이 있는 매체가 연결되어 있지 않습니다"})
+            job = _compat_jobs[sha] = {"state": "queued", "progress": 0, "error": None}
+            threading.Thread(target=_run_compat_job, args=(sha, src, row["duration"]), daemon=True).start()
+    return jsonify({"ready": False, **job})
+
+
+@bp.route("/api/photos/<int:photo_id>/video/compat")
+def api_photo_video_compat(photo_id):
+    """H.264 변환본 재생 (Range 지원). 아직 없으면 404 — 먼저 /compat/status 로 변환을 시작하세요."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    row, _, _ = _compat_row(photo_id)
+    if row is None:
+        return jsonify({"error": "not found"}), 404
+    path = pix.compat_path(row["sha256"])
+    if not path.exists():
+        return jsonify({"error": "변환본이 아직 없습니다"}), 404
+    resp = send_file(path, mimetype="video/mp4", conditional=True)
+    resp.headers["Cache-Control"] = "no-store" if row["sensitive"] else "private, max-age=3600"
+    return resp
