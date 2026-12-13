@@ -70,6 +70,40 @@ WantedBy=default.target
 EOF
 
 # ─────────────────────────────────────────────
+# 2-1. 대시보드 코드가 바뀌면 자동 재시작 (git pull·커밋·편집 후 새 코드 반영)
+#      폴더 전체를 감시하면 대시보드가 실행 중에 쓰는 .access_tokens.json·로그 때문에
+#      재시작이 반복되므로, 코드 파일만 하나씩 감시합니다.
+# ─────────────────────────────────────────────
+echo "[*] 대시보드 코드 변경 감시 등록 중..."
+WATCH_LINES=""
+for f in "$PROJECT_ROOT"/web-dashboard/*.py "$PROJECT_ROOT"/web-dashboard/templates/*.html \
+         "$PROJECT_ROOT"/tools/photo_index.py "$PROJECT_ROOT"/tools/crawl_runner.py \
+         "$PROJECT_ROOT"/content-crawler/archive_manager.py; do
+    [ -e "$f" ] && WATCH_LINES+="PathChanged=$f"$'\n'
+done
+cat << EOF > "$SYSTEMD_USER_DIR/myagent-dashboard-reload.path"
+[Unit]
+Description=Restart myAgent Web Dashboard when its code changes
+
+[Path]
+${WATCH_LINES}Unit=myagent-dashboard-reload.service
+
+[Install]
+WantedBy=default.target
+EOF
+
+cat << EOF > "$SYSTEMD_USER_DIR/myagent-dashboard-reload.service"
+[Unit]
+Description=Restart myAgent Web Dashboard (code changed)
+
+[Service]
+Type=oneshot
+# 여러 파일이 연달아 바뀌는 동안(git pull 등) 잠깐 기다렸다가 한 번만 재시작
+ExecStartPre=/bin/sleep 5
+ExecStart=/usr/bin/systemctl --user restart myagent-dashboard.service
+EOF
+
+# ─────────────────────────────────────────────
 # 3. Content Crawler 서비스 및 타이머 등록 (매일 03:30 전체 크롤링)
 #    대시보드 실행과 겹치면 main.py 잠금(--wait-lock)으로 끝날 때까지 기다립니다.
 # ─────────────────────────────────────────────
@@ -161,16 +195,24 @@ systemctl --user daemon-reload
 
 systemctl --user enable --now myagent-telegram.service
 systemctl --user enable --now myagent-dashboard.service
+systemctl --user enable --now myagent-dashboard-reload.path
 systemctl --user enable --now myagent-crawler.timer
 systemctl --user enable --now myagent-digest.timer
 systemctl --user enable --now myagent-backup.timer
 
 echo ""
+# 로그인하지 않아도 부팅 시 서비스가 켜지도록 (실패해도 나머지 설정은 유지)
+if [ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" != "yes" ]; then
+    loginctl enable-linger "$USER" 2>/dev/null \
+        || echo "[!] 부팅 시 자동 시작을 켜지 못했습니다. 직접 실행하세요: sudo loginctl enable-linger $USER"
+fi
+
 echo "완료! 서비스가 등록되었으며 즉시 백그라운드에서 실행됩니다."
 echo ""
 echo "=== 등록된 서비스 상태 확인 ==="
 echo "  systemctl --user status myagent-telegram"
 echo "  systemctl --user status myagent-dashboard"
+echo "  systemctl --user status myagent-dashboard-reload.path   # 코드 변경 시 자동 재시작"
 echo "  systemctl --user status myagent-crawler.timer"
 echo "  systemctl --user status myagent-digest.timer"
 echo "  systemctl --user status myagent-backup.timer"
