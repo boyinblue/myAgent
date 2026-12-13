@@ -190,9 +190,11 @@ class YouTubeCrawler:
             if self.archive_mgr and self.crawler_version and self.archive_mgr.should_skip_crawl(video_url, self.crawler_version):
                 continue
 
-            video_id = None
-            if "v=" in video_url:
-                video_id = video_url.split("v=")[-1].split("&")[0]
+            # RSS 링크는 watch?v=ID 또는 shorts/ID 이므로 피드의 yt:videoId 를 먼저 씁니다.
+            video_id = entry.get("yt_videoid")
+            if not video_id:
+                m = re.search(r"(?:v=|/shorts/|youtu\.be/)([A-Za-z0-9_-]{11})", video_url)
+                video_id = m.group(1) if m else None
 
             video = {
                 "title": entry.get("title", "제목 없음"),
@@ -272,3 +274,14 @@ class YouTubeCrawler:
             print(f"[+] 총 {len(videos)}개 영상 크롤링 완료")
 
         self.get_latest_videos(videos, self.channel_id, max_results=max_videos)
+
+        # RSS(watch?v=)와 API(youtu.be/) 결과가 같은 영상을 다른 링크로 담으므로 video_id 기준으로 합칩니다.
+        unique: List[Dict] = []
+        seen_ids = set()
+        for video in videos:
+            vid = video.get("video_id") or video.get("link")
+            if vid in seen_ids:
+                continue
+            seen_ids.add(vid)
+            unique.append(video)
+        return unique

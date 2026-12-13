@@ -1,0 +1,434 @@
+"""대시보드 사진 탭 API (tools/photo_index.py 가 만든 photo_index.db 를 읽습니다).
+
+민감 사진(photo_flags.sensitive = 1)은 목록·개수·썸네일·상세 어디에도 나오지 않습니다.
+관리자로 로그인하고 show_sensitive=1 을 줄 때만 보이고, 지정/해제도 관리자만 할 수 있습니다.
+"""
+
+import io
+import json
+import sqlite3
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+from flask import Blueprint, jsonify, request, send_file
+
+import photo_index as pix
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+THUMB_DIR = PROJECT_ROOT / ".runtime" / "photo_thumbs"
+THUMB_SIZES = {"s": 320, "l": 1600}
+PER_PAGE_MAX = 200
+
+bp = Blueprint("photos", __name__)
+_auth = {"is_authenticated": lambda: False, "is_admin": lambda: False}
+_mount_cache = {}
+_mount_lock = threading.Lock()
+_similar_cache = {}
+_schema_ready = {}
+
+SENSITIVE_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.sensitive = 1)"
+
+
+def register_photo_routes(app, is_authenticated, is_admin):
+    _auth["is_authenticated"] = is_authenticated
+    _auth["is_admin"] = is_admin
+    app.register_blueprint(bp)
+
+
+def _db():
+    cfg = pix.load_config()
+    if not cfg["db_path"].exists():
+        return None, cfg
+    conn = sqlite3.connect(cfg["db_path"], timeout=10)
+    conn.row_factory = sqlite3.Row
+    if not _schema_ready.get(str(cfg["db_path"])):
+        conn.executescript(pix.SCHEMA)  # photo_flags 등 새 테이블 보장 (프로세스당 1회)
+        pix.migrate(conn)
+        _schema_ready[str(cfg["db_path"])] = True
+    return conn, cfg
+
+
+def _unauthorized():
+    return jsonify({"error": "Unauthorized"}), 403
+
+
+def _show_sensitive():
+    return _auth["is_admin"]() and request.args.get("show_sensitive") == "1"
+
+
+def _visibility_clause():
+    return "1=1" if _show_sensitive() else f"NOT {SENSITIVE_SQL}"
+
+
+def _media_root(cfg, media_row):
+    """매체가 지금 연결돼 있으면 루트 경로, 아니면 None (60초 캐시)."""
+    name = media_row["name"]
+    now = time.time()
+    with _mount_lock:
+        hit = _mount_cache.get(name)
+        if hit and hit[0] > now:
+            return hit[1]
+    root = None
+    for m in cfg["media"]:
+        if m.get("name") == name:
+            ok, _, _ = pix.check_medium(m)
+            if ok:
+                root = Path(m["path"]).resolve()
+            break
+    with _mount_lock:
+        _mount_cache[name] = (now + 60, root)
+    return root
+
+
+def _filters():
+    where, params = [], []
+    a = request.args
+    if a.get("year"):
+        if a["year"] == "none":
+            where.append("p.taken_at IS NULL")
+        else:
+            where.append("substr(p.taken_at, 1, 4) = ?")
+            params.append(a["year"])
+    if a.get("month"):
+        where.append("substr(p.taken_at, 6, 2) = ?")
+        params.append(a["month"].zfill(2))
+    if a.get("camera"):
+        if a["camera"] == "none":
+            where.append("p.camera_model IS NULL")
+        else:
+            where.append("p.camera_model = ?")
+            params.append(a["camera"])
+    if a.get("media"):
+        where.append("EXISTS (SELECT 1 FROM photo_files f2 WHERE f2.photo_id = p.id AND f2.missing = 0 AND f2.media_id = ?)")
+        params.append(int(a["media"]))
+    if a.get("folder"):
+        where.append("EXISTS (SELECT 1 FROM photo_files f2 WHERE f2.photo_id = p.id AND f2.missing = 0 AND f2.rel_path LIKE ? ESCAPE '\\')")
+        folder = a["folder"].rstrip("/").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        params.append(folder + "/%")
+    if a.get("q"):
+        where.append("EXISTS (SELECT 1 FROM photo_files f2 WHERE f2.photo_id = p.id AND f2.missing = 0 AND f2.rel_path LIKE ?)")
+        params.append(f"%{a['q']}%")
+    if a.get("gps") == "1":
+        where.append("p.gps_latitude IS NOT NULL")
+    return where, params
+
+
+def _photo_summary(conn, row, admin):
+    f = conn.execute(
+        """SELECT m.name AS media, f.rel_path FROM photo_files f JOIN media m ON m.id = f.media_id
+           WHERE f.photo_id = ? AND f.missing = 0 ORDER BY f.id LIMIT 1""", (row["id"],)).fetchone()
+    item = {
+        "id": row["id"],
+        "taken_at": row["taken_at"],
+        "width": row["width"],
+        "height": row["height"],
+        "camera": row["camera_model"],
+        "size_bytes": row["size_bytes"],
+        "file_count": row["file_count"],
+        "path": f"{f['media']}:{f['rel_path']}" if f else None,
+        "file_name": f["rel_path"].rsplit("/", 1)[-1] if f else None,
+    }
+    if admin:
+        item["sensitive"] = bool(row["sensitive"])
+    return item
+
+
+SUMMARY_SELECT = f"""
+    SELECT p.id, p.sha256, p.taken_at, p.width, p.height, p.camera_model, p.size_bytes,
+           (SELECT COUNT(*) FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0) AS file_count,
+           {SENSITIVE_SQL} AS sensitive
+    FROM photos p
+"""
+
+
+def monthly_photo_counts():
+    """촬영 월(YYYY-MM)별 사진 수. 민감 사진과 사라진 파일은 제외합니다."""
+    conn, _ = _db()
+    if conn is None:
+        return {}
+    try:
+        return {r["ym"]: r["count"] for r in conn.execute(
+            f"""SELECT substr(p.taken_at, 1, 7) AS ym, COUNT(*) AS count FROM photos p
+                WHERE p.taken_at IS NOT NULL AND NOT {SENSITIVE_SQL}
+                  AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
+                GROUP BY ym""")}
+    except sqlite3.Error:
+        return {}
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/facets")
+def api_photo_facets():
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"available": False})
+    try:
+        vis = _visibility_clause()
+        live = "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"
+        base = f"FROM photos p WHERE {vis} AND {live}"
+        years = [dict(r) for r in conn.execute(
+            f"SELECT COALESCE(substr(p.taken_at, 1, 4), 'none') AS value, COUNT(*) AS count {base} GROUP BY 1 ORDER BY 1 DESC")]
+        cameras = [dict(r) for r in conn.execute(
+            f"SELECT COALESCE(p.camera_model, 'none') AS value, COUNT(*) AS count {base} GROUP BY 1 ORDER BY 2 DESC LIMIT 50")]
+        media = [dict(r) for r in conn.execute(
+            f"""SELECT m.id AS value, m.name AS label, COUNT(DISTINCT p.id) AS count
+                FROM photos p JOIN photo_files f ON f.photo_id = p.id AND f.missing = 0 JOIN media m ON m.id = f.media_id
+                WHERE {vis} GROUP BY m.id ORDER BY m.name""")]
+        folders = {}
+        for r in conn.execute(
+                f"""SELECT f.rel_path FROM photos p JOIN photo_files f ON f.photo_id = p.id AND f.missing = 0
+                    WHERE {vis}"""):
+            parts = r["rel_path"].split("/")[:-1]
+            for depth in (1, 2):
+                if len(parts) >= depth:
+                    key = "/".join(parts[:depth])
+                    folders[key] = folders.get(key, 0) + 1
+        total = conn.execute(f"SELECT COUNT(*) {base}").fetchone()[0]
+        dup = conn.execute(
+            f"""SELECT COUNT(*) FROM (SELECT p.id FROM photos p JOIN photo_files f ON f.photo_id = p.id AND f.missing = 0
+                WHERE {vis} GROUP BY p.id HAVING COUNT(*) > 1)""").fetchone()[0]
+        return jsonify({
+            "available": True,
+            "total": total,
+            "duplicates": dup,
+            "years": years,
+            "cameras": cameras,
+            "media": media,
+            "folders": [{"value": k, "count": v} for k, v in sorted(folders.items())],
+            "admin": _auth["is_admin"](),
+        })
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos")
+def api_photos():
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"items": [], "total": 0})
+    try:
+        page = max(1, request.args.get("page", 1, type=int))
+        per_page = min(PER_PAGE_MAX, max(1, request.args.get("per_page", 60, type=int)))
+        where, params = _filters()
+        where += [_visibility_clause(), "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"]
+        where_sql = " AND ".join(where)
+        order = {
+            "taken_asc": "p.taken_at IS NULL, p.taken_at ASC, p.id",
+            "size_desc": "p.size_bytes DESC",
+        }.get(request.args.get("sort"), "p.taken_at IS NULL, p.taken_at DESC, p.id DESC")
+        total = conn.execute(f"SELECT COUNT(*) FROM photos p WHERE {where_sql}", params).fetchone()[0]
+        rows = conn.execute(f"{SUMMARY_SELECT} WHERE {where_sql} ORDER BY {order} LIMIT ? OFFSET ?",
+                            params + [per_page, (page - 1) * per_page]).fetchall()
+        admin = _auth["is_admin"]()
+        return jsonify({"total": total, "page": page, "per_page": per_page,
+                        "items": [_photo_summary(conn, r, admin) for r in rows]})
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/duplicates")
+def api_photo_duplicates():
+    """같은 내용(SHA-256)이 2곳 이상에 있는 사진."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"groups": [], "total": 0})
+    try:
+        page = max(1, request.args.get("page", 1, type=int))
+        per_page = min(100, request.args.get("per_page", 30, type=int))
+        vis = _visibility_clause()
+        sub = f"""SELECT p.id FROM photos p JOIN photo_files f ON f.photo_id = p.id AND f.missing = 0
+                  WHERE {vis} GROUP BY p.id HAVING COUNT(*) > 1"""
+        total = conn.execute(f"SELECT COUNT(*) FROM ({sub})").fetchone()[0]
+        rows = conn.execute(f"{SUMMARY_SELECT} WHERE p.id IN ({sub}) ORDER BY p.size_bytes DESC LIMIT ? OFFSET ?",
+                            [per_page, (page - 1) * per_page]).fetchall()
+        admin = _auth["is_admin"]()
+        groups = []
+        for r in rows:
+            files = [f"{f['name']}:{f['rel_path']}" for f in conn.execute(
+                """SELECT m.name, f.rel_path FROM photo_files f JOIN media m ON m.id = f.media_id
+                   WHERE f.photo_id = ? AND f.missing = 0 ORDER BY m.name, f.rel_path""", (r["id"],))]
+            groups.append({"photo": _photo_summary(conn, r, admin), "files": files})
+        return jsonify({"total": total, "page": page, "groups": groups})
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/similar")
+def api_photo_similar():
+    """pHash 가 비슷한 사진 묶음."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"groups": [], "total": 0})
+    try:
+        max_distance = min(pix.SIMILAR_MAX_DISTANCE, max(0, request.args.get("max_distance", 6, type=int)))
+        page = max(1, request.args.get("page", 1, type=int))
+        per_page = min(50, request.args.get("per_page", 20, type=int))
+        show = _show_sensitive()
+        pair_count = conn.execute("SELECT COUNT(*) FROM photo_similar_pairs").fetchone()[0]
+        flag_state = conn.execute("SELECT COUNT(*), MAX(updated_at) FROM photo_flags WHERE sensitive = 1").fetchone()
+        key = (max_distance, show, pair_count, tuple(flag_state))
+        groups = _similar_cache.get(key)
+        if groups is None:
+            allowed = {r[0] for r in conn.execute(
+                f"""SELECT p.id FROM photos p WHERE {_visibility_clause()}
+                    AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)""")}
+            groups = pix.similar_groups(conn, max_distance, allowed)
+            _similar_cache.clear()
+            _similar_cache[key] = groups
+        admin = _auth["is_admin"]()
+        out = []
+        for g in groups[(page - 1) * per_page: page * per_page]:
+            ids = g[:24]
+            rows = conn.execute(f"{SUMMARY_SELECT} WHERE p.id IN ({','.join('?' * len(ids))}) ORDER BY p.taken_at",
+                                ids).fetchall()
+            out.append({"count": len(g), "photos": [_photo_summary(conn, r, admin) for r in rows]})
+        return jsonify({"total": len(groups), "page": page, "groups": out, "max_distance": max_distance})
+    finally:
+        conn.close()
+
+
+def _get_visible_photo(conn, photo_id):
+    row = conn.execute(f"SELECT p.*, {SENSITIVE_SQL} AS sensitive FROM photos p WHERE p.id = ?", (photo_id,)).fetchone()
+    if row is None:
+        return None
+    if row["sensitive"] and not _show_sensitive():
+        return None
+    return row
+
+
+@bp.route("/api/photos/<int:photo_id>")
+def api_photo_detail(photo_id):
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "not found"}), 404
+    try:
+        row = _get_visible_photo(conn, photo_id)
+        if row is None:
+            return jsonify({"error": "not found"}), 404
+        detail = {k: row[k] for k in row.keys() if k not in ("exif_json", "sensitive")}
+        try:
+            detail["exif"] = json.loads(row["exif_json"]) if row["exif_json"] else {}
+        except ValueError:
+            detail["exif"] = {}
+        detail["files"] = [dict(f) for f in conn.execute(
+            """SELECT m.name AS media, f.rel_path, f.size_bytes, f.modified_at, f.missing
+               FROM photo_files f JOIN media m ON m.id = f.media_id WHERE f.photo_id = ? ORDER BY f.missing, m.name""",
+            (photo_id,))]
+        if _auth["is_admin"]():
+            detail["sensitive"] = bool(row["sensitive"])
+        return jsonify(detail)
+    finally:
+        conn.close()
+
+
+def _source_path(conn, cfg, photo_id):
+    """연결된 매체에 있는 이 사진의 원본 파일 경로 (DB에 기록된 경로만 사용)."""
+    for f in conn.execute(
+            """SELECT f.rel_path, m.* FROM photo_files f JOIN media m ON m.id = f.media_id
+               WHERE f.photo_id = ? AND f.missing = 0""", (photo_id,)):
+        root = _media_root(cfg, f)
+        if root is None:
+            continue
+        path = (root / f["rel_path"]).resolve()
+        if root in path.parents and path.is_file():
+            return path
+    return None
+
+
+@bp.route("/api/photos/<int:photo_id>/image")
+def api_photo_image(photo_id):
+    """썸네일(size=s) 또는 크게 보기(size=l). 처음 요청 때 만들어 .runtime/photo_thumbs 에 보관."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    size_key = request.args.get("size", "s")
+    if size_key not in THUMB_SIZES:
+        size_key = "s"
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"error": "not found"}), 404
+    try:
+        row = _get_visible_photo(conn, photo_id)
+        if row is None:
+            return jsonify({"error": "not found"}), 404
+        sensitive = bool(row["sensitive"])
+        cache = THUMB_DIR / size_key / f"{row['sha256']}.jpg"
+        if not cache.exists():
+            src = _source_path(conn, cfg, photo_id)
+            if src is None:
+                return jsonify({"error": "원본이 있는 매체가 연결되어 있지 않습니다"}), 404
+            try:
+                from PIL import Image, ImageOps
+                try:
+                    import pillow_heif
+                    pillow_heif.register_heif_opener()
+                except ImportError:
+                    pass
+                with Image.open(src) as img:
+                    target = THUMB_SIZES[size_key]
+                    img.draft("RGB", (target, target))
+                    img = ImageOps.exif_transpose(img)
+                    img.thumbnail((target, target))
+                    buf = io.BytesIO()
+                    img.convert("RGB").save(buf, "JPEG", quality=82 if size_key == "s" else 88)
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                tmp = cache.with_suffix(".tmp")
+                tmp.write_bytes(buf.getvalue())
+                tmp.replace(cache)
+            except Exception as exc:
+                return jsonify({"error": f"이미지를 열 수 없습니다: {type(exc).__name__}"}), 415
+        resp = send_file(cache, mimetype="image/jpeg")
+        resp.headers["Cache-Control"] = "no-store" if sensitive else "private, max-age=86400"
+        return resp
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/sensitive", methods=["POST"])
+def api_photo_sensitive():
+    """민감 사진 지정/해제 (관리자). body: {ids: [...], sensitive: true} 또는 {folder: "SSD:Pictures/x", sensitive: true}"""
+    if not _auth["is_authenticated"]() or not _auth["is_admin"]():
+        return jsonify({"error": "관리자 로그인이 필요합니다"}), 403
+    body = request.get_json(silent=True) or {}
+    sensitive = 1 if body.get("sensitive", True) else 0
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        shas = []
+        if body.get("ids"):
+            ids = [int(i) for i in body["ids"]][:5000]
+            shas = [r[0] for r in conn.execute(
+                f"SELECT sha256 FROM photos WHERE id IN ({','.join('?' * len(ids))})", ids)]
+        elif body.get("folder"):
+            media_name, _, folder = str(body["folder"]).partition(":")
+            folder = folder.strip("/")
+            if not folder:
+                return jsonify({"error": "폴더를 지정하세요"}), 400
+            esc = folder.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            shas = [r[0] for r in conn.execute(
+                """SELECT DISTINCT p.sha256 FROM photos p JOIN photo_files f ON f.photo_id = p.id
+                   JOIN media m ON m.id = f.media_id WHERE m.name = ? AND f.rel_path LIKE ? ESCAPE '\\'""",
+                (media_name, esc + "/%"))]
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        conn.executemany(
+            """INSERT INTO photo_flags (sha256, sensitive, updated_at) VALUES (?, ?, ?)
+               ON CONFLICT(sha256) DO UPDATE SET sensitive = excluded.sensitive, updated_at = excluded.updated_at""",
+            [(s, sensitive, now) for s in shas])
+        conn.commit()
+        _similar_cache.clear()
+        return jsonify({"success": True, "updated": len(shas), "sensitive": bool(sensitive)})
+    finally:
+        conn.close()

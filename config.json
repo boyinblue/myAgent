@@ -143,5 +143,16 @@
       "docs_path": "./archive"
     }
   },
+  "photo_index": {
+    "db": "./archive/photo_index.db",
+    "media": [
+      {
+        "name": "SSD",
+        "path": "/mnt/ssd",
+        "fs_uuid": "1FCF736B24D3F566",
+        "exclude": ["CnCRemastered"]
+      }
+    ]
+  },
   "log_level": "INFO"
 }

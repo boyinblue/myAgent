@@ -150,6 +150,10 @@ def is_admin() -> bool:
     return bool(session.get('admin_authenticated'))
 
 
+from photos import register_photo_routes, monthly_photo_counts  # 사진 탭 API
+register_photo_routes(app, is_authenticated, is_admin)
+
+
 @app.route('/api/admin/login', methods=['POST'])
 def api_admin_login():
     if not is_authenticated():
@@ -700,10 +704,23 @@ def api_stats():
             WHERE created_at >= datetime('now', '-30 days')
         ''').fetchone()['count']
 
+        # 월별 포스트 수 (발행일 문자열 앞 7자리 = 작성 시점 현지 기준 YYYY-MM)
+        monthly_posts = {
+            row['ym']: row['count'] for row in conn.execute(f'''
+                SELECT substr(COALESCE(NULLIF(published_date, ''), NULLIF(published_date, 'None'), created_at), 1, 7) AS ym,
+                       COUNT(*) AS count
+                FROM posts
+                WHERE (is_hidden IS NULL OR is_hidden = 0)
+                  AND {DATE_EXPR} IS NOT NULL
+                GROUP BY ym
+            ''')
+        }
+
         return jsonify({
             'total_posts': total,
             'recent_posts': recent,
-            'platform_stats': [dict(row) for row in platform_stats]
+            'platform_stats': [dict(row) for row in platform_stats],
+            'monthly': {'posts': monthly_posts, 'photos': monthly_photo_counts()},
         })
     finally:
         conn.close()
