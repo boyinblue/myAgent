@@ -577,6 +577,23 @@ def iter_files(root, excludes, extensions):
                 yield Path(dirpath) / fn, ext
 
 
+def carry_flags(conn, old_photo_id, new_photo_id):
+    """같은 경로의 파일 내용이 바뀌었을 때(다른 프로그램에서 회전·편집 등) 예전 사진의 민감 표시를
+    새 사진으로 옮깁니다. 보기 회전(rotation)은 파일 자체가 바뀌었으니 옮기지 않습니다. 옮겼으면 True."""
+    old = conn.execute(
+        """SELECT fl.sensitive, fl.note FROM photo_flags fl JOIN photos p ON p.sha256 = fl.sha256
+           WHERE p.id = ? AND fl.sensitive = 1""", (old_photo_id,)).fetchone()
+    if not old:
+        return False
+    new_sha = conn.execute("SELECT sha256 FROM photos WHERE id = ?", (new_photo_id,)).fetchone()[0]
+    conn.execute(
+        """INSERT INTO photo_flags (sha256, sensitive, note, updated_at) VALUES (?, 1, ?, ?)
+           ON CONFLICT(sha256) DO UPDATE SET sensitive = 1, note = COALESCE(photo_flags.note, excluded.note),
+               updated_at = excluded.updated_at""",
+        (new_sha, old["note"], now_iso()))
+    return True
+
+
 def scan_medium(conn, m, cfg, limit=0):
     ok, reason, info = check_medium(m)
     if not ok:
@@ -645,6 +662,8 @@ def scan_medium(conn, m, cfg, limit=0):
                        changed_at=excluded.changed_at, missing=0, last_seen_at=excluded.last_seen_at""",
                 (photo_id, media_id, rel, path.name, ext, st.st_size, mtime, ctime, ts, ts),
             )
+            if prev and prev[2] and prev[2] != photo_id and carry_flags(conn, prev[2], photo_id):
+                stats["flags_carried"] += 1
             stats["processed"] += 1
         if n % 200 == 0:
             conn.commit()
