@@ -110,6 +110,18 @@ def _filters():
     if a.get("q"):
         where.append("EXISTS (SELECT 1 FROM photo_files f2 WHERE f2.photo_id = p.id AND f2.missing = 0 AND f2.rel_path LIKE ?)")
         params.append(f"%{a['q']}%")
+    # 날짜 범위 (YYYY-MM-DD). 촬영일이 없으면 파일 수정일로 대신 찾습니다.
+    date_expr = ("substr(COALESCE(p.taken_at, (SELECT MIN(f3.modified_at) FROM photo_files f3 "
+                 "WHERE f3.photo_id = p.id AND f3.missing = 0)), 1, 10)")
+    for key, op in (("from", ">="), ("to", "<=")):
+        v = (a.get(key) or "").strip()
+        if v:
+            try:
+                v = datetime.strptime(v, "%Y-%m-%d").date().isoformat()
+            except ValueError:
+                continue
+            where.append(f"{date_expr} {op} ?")
+            params.append(v)
     if a.get("gps") == "1":
         where.append("p.gps_latitude IS NOT NULL")
     return where, params
@@ -129,6 +141,7 @@ def _photo_summary(conn, row, admin):
         "file_count": row["file_count"],
         "path": f"{f['media']}:{f['rel_path']}" if f else None,
         "file_name": f["rel_path"].rsplit("/", 1)[-1] if f else None,
+        "sharpness": row["sharpness"],
     }
     if admin:
         item["sensitive"] = bool(row["sensitive"])
@@ -136,7 +149,7 @@ def _photo_summary(conn, row, admin):
 
 
 SUMMARY_SELECT = f"""
-    SELECT p.id, p.sha256, p.taken_at, p.width, p.height, p.camera_model, p.size_bytes,
+    SELECT p.id, p.sha256, p.taken_at, p.width, p.height, p.camera_model, p.size_bytes, p.sharpness,
            (SELECT COUNT(*) FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0) AS file_count,
            {SENSITIVE_SQL} AS sensitive
     FROM photos p
@@ -289,10 +302,18 @@ def api_photo_similar():
         admin = _auth["is_admin"]()
         out = []
         for g in groups[(page - 1) * per_page: page * per_page]:
+            quality = conn.execute(
+                f"SELECT id, sharpness, clipped_ratio, width, height FROM photos WHERE id IN ({','.join('?' * len(g))})",
+                g).fetchall()
+            best = pix.best_in_group(quality)
             ids = g[:24]
+            if best is not None and best not in ids:
+                ids = [best] + g[:23]
             rows = conn.execute(f"{SUMMARY_SELECT} WHERE p.id IN ({','.join('?' * len(ids))}) ORDER BY p.taken_at",
                                 ids).fetchall()
-            out.append({"count": len(g), "photos": [_photo_summary(conn, r, admin) for r in rows]})
+            photos = [_photo_summary(conn, r, admin) for r in rows]
+            photos.sort(key=lambda it: it["id"] != best)  # 추천 사진을 맨 앞에
+            out.append({"count": len(g), "best_id": best, "photos": photos})
         return jsonify({"total": len(groups), "page": page, "groups": out, "max_distance": max_distance})
     finally:
         conn.close()

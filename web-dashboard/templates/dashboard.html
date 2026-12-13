@@ -128,7 +128,10 @@
       background: linear-gradient(transparent, rgba(0,0,0,0.65)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .photo-cell .photo-badge { position: absolute; top: 4px; right: 4px; background: rgba(15,23,42,0.75); color: #fff; font-size: 11px; padding: 1px 6px; border-radius: 10px; }
     .photo-cell.sensitive { outline: 3px solid #dc2626; }
+    .photo-cell.best { outline: 3px solid #f59e0b; }
     .photo-cell.selected { outline: 3px solid #2563eb; }
+    .photo-cell .photo-best { position: absolute; top: 4px; left: 4px; background: #f59e0b; color: #fff; font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 10px; }
+    .photo-date { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; color: #475569; }
     .photo-cell .photo-noimg { display: flex; height: 100%; align-items: center; justify-content: center; color: #94a3b8; font-size: 12px; text-align: center; padding: 6px; }
     .photo-group { border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px; margin-bottom: 12px; }
     .photo-group h4 { font-size: 13px; color: #334155; margin-bottom: 8px; }
@@ -991,6 +994,10 @@
             <option value="">최신순</option><option value="taken_asc">오래된순</option><option value="size_desc">큰 파일순</option>
           </select>
           <input type="search" id="photoQuery" placeholder="파일명/경로 검색" onkeydown="if(event.key==='Enter') reloadPhotos()">
+          <label class="photo-date" title="촬영일 기준 (촬영일이 없으면 파일 수정일)">기간
+            <input type="date" id="photoFrom" onchange="reloadPhotos()"> ~ <input type="date" id="photoTo" onchange="reloadPhotos()">
+          </label>
+          <button type="button" onclick="clearPhotoFilters()">초기화</button>
         </div>
         <div class="photo-filters" id="photoSimilarFilters" style="display:none;">
           <label>비슷한 정도
@@ -2007,7 +2014,7 @@
     const p = new URLSearchParams();
     const val = (id) => document.getElementById(id).value;
     if (photoState.mode === 'all') {
-      [['year', 'photoYear'], ['month', 'photoMonth'], ['camera', 'photoCamera'], ['folder', 'photoFolder'], ['sort', 'photoSort'], ['q', 'photoQuery']]
+      [['year', 'photoYear'], ['month', 'photoMonth'], ['camera', 'photoCamera'], ['folder', 'photoFolder'], ['sort', 'photoSort'], ['q', 'photoQuery'], ['from', 'photoFrom'], ['to', 'photoTo']]
         .forEach(([k, id]) => { if (val(id)) p.set(k, val(id)); });
     }
     if (photoState.mode === 'similar') p.set('max_distance', val('photoDistance'));
@@ -2088,6 +2095,12 @@
     reloadPhotos();
   }
 
+  function clearPhotoFilters() {
+    ['photoYear', 'photoMonth', 'photoCamera', 'photoFolder', 'photoSort', 'photoQuery', 'photoFrom', 'photoTo']
+      .forEach((id) => { document.getElementById(id).value = ''; });
+    onPhotoYearChange();
+  }
+
   function reloadPhotos() {
     photoState.page = 1;
     photoState.selected.clear();
@@ -2096,13 +2109,16 @@
     loadMorePhotos(true);
   }
 
-  function photoCell(item) {
+  function photoCell(item, bestId = null) {
     const cls = ['photo-cell'];
+    if (bestId !== null && item.id === bestId) cls.push('best');
     if (item.sensitive) cls.push('sensitive');
     if (photoState.selected.has(item.id)) cls.push('selected');
     const cap = item.taken_at ? item.taken_at.slice(0, 10) : (item.file_name || '');
-    const badge = item.file_count > 1 ? `<span class="photo-badge">${item.file_count}곳</span>` : '';
-    return `<div class="${cls.join(' ')}" data-id="${item.id}" onclick="onPhotoClick(${item.id}, this)" title="${escapeHtml(item.path || '')}">
+    const badge = (item.file_count > 1 ? `<span class="photo-badge">${item.file_count}곳</span>` : '') +
+      (bestId !== null && item.id === bestId ? '<span class="photo-best">⭐ 추천</span>' : '');
+    const sharp = item.sharpness != null ? ` · 선명도 ${Math.round(item.sharpness)}` : '';
+    return `<div class="${cls.join(' ')}" data-id="${item.id}" onclick="onPhotoClick(${item.id}, this)" title="${escapeHtml((item.path || '') + sharp)}">
       <img loading="lazy" src="${photoImgUrl(item.id)}" alt="" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'photo-noimg',textContent:'미리보기 없음'}))">
       ${badge}<div class="photo-cap">${escapeHtml(cap)}</div></div>`;
   }
@@ -2135,8 +2151,8 @@
         url = `/api/photos/similar?${photoParams({ page: photoState.page, per_page: 15 })}`;
         const data = await readApiJson(await fetch(url));
         if (reset) results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">비슷한 사진 묶음 ${data.total.toLocaleString()}개 — 큰 묶음부터</p>`;
-        html = data.groups.map((g) => `<div class="photo-group"><h4>${g.count}장${g.count > g.photos.length ? ` (앞 ${g.photos.length}장 표시)` : ''}</h4>
-            <div class="photo-grid">${g.photos.map(photoCell).join('')}</div></div>`).join('');
+        html = data.groups.map((g) => `<div class="photo-group"><h4>${g.count}장${g.count > g.photos.length ? ` (앞 ${g.photos.length}장 표시)` : ''}${g.best_id != null ? ' · ⭐ 가장 선명한 사진 추천' : ''}</h4>
+            <div class="photo-grid">${g.photos.map((it) => photoCell(it, g.best_id)).join('')}</div></div>`).join('');
         results.insertAdjacentHTML('beforeend', html);
         hasMore = photoState.page * 15 < data.total;
       }
@@ -2175,7 +2191,7 @@
       ${row('형식', d.format)}${row('카메라', [d.camera_make, d.camera_model].filter(Boolean).join(' '))}${row('렌즈', d.lens_model)}
       ${row('노출', [d.exposure_time && d.exposure_time + 's', d.f_number && 'f/' + d.f_number, d.iso && 'ISO ' + d.iso, d.focal_length && d.focal_length + 'mm'].filter(Boolean).join(' · '))}
       ${row('GPS', gps)}${gps ? `<dd><a href="https://www.openstreetmap.org/?mlat=${d.gps_latitude}&mlon=${d.gps_longitude}#map=16/${d.gps_latitude}/${d.gps_longitude}" target="_blank" rel="noopener">지도에서 보기</a></dd>` : ''}
-      ${row('SHA-256', d.sha256)}${row('pHash', d.phash)}${row('해석 오류', d.error)}
+      ${row('선명도', d.sharpness != null ? `${Math.round(d.sharpness)} (노출 클리핑 ${((d.clipped_ratio || 0) * 100).toFixed(1)}%, 밝기 ${d.brightness})` : null)}${row('SHA-256', d.sha256)}${row('pHash', d.phash)}${row('해석 오류', d.error)}
       <dt>파일 위치 (${d.files.length})</dt>${d.files.map((f) => `<dd>${escapeHtml(f.media + ':' + f.rel_path)}${f.missing ? ' (사라짐)' : ''}</dd>`).join('')}
     </dl>
     ${photoState.admin ? `<p style="margin-top:12px;"><button type="button" onclick="markPhotos([${d.id}], ${!d.sensitive}).then(closePhotoViewer)">${d.sensitive ? '민감 해제' : '🔒 민감 사진으로 지정'}</button></p>` : ''}

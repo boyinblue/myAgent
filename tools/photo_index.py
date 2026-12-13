@@ -16,6 +16,7 @@
     python tools/photo_index.py duplicates [--limit 20]   # 같은 사진(SHA-256)이 여러 곳에 있는 것
     python tools/photo_index.py similar [--max-distance 6] [--limit 20]
     python tools/photo_index.py rehash                # 회전·반전 변형 pHash 다시 계산
+    python tools/photo_index.py quality               # 선명도·노출 점수 계산 (비슷한 사진 추천용)
 """
 
 import argparse
@@ -100,6 +101,9 @@ CREATE TABLE IF NOT EXISTS photos (
     phash TEXT,                         -- 64비트 지각 해시 (16진수 16자리)
     phash_variants TEXT,                -- 90/180/270도 회전·좌우반전 등 7가지 변형의 pHash (쉼표 구분)
     dhash TEXT,
+    sharpness REAL,                     -- 선명도: 512px 회색조의 라플라시안 분산 (타일 상위 25% 평균)
+    clipped_ratio REAL,                 -- 노출: 아주 어둡거나(≤5) 하얗게 날아간(≥250) 픽셀 비율
+    brightness REAL,                    -- 평균 밝기 (0~255)
     exif_json TEXT,                     -- 위 컬럼에 없는 EXIF 전체 (태그명: 값)
     error TEXT,                         -- 이미지 해석 실패 사유
     first_indexed_at TEXT,
@@ -170,9 +174,10 @@ def load_config():
 def migrate(conn):
     """예전 DB에 새 컬럼을 추가합니다."""
     cols = {r[1] for r in conn.execute("PRAGMA table_info(photos)")}
-    if "phash_variants" not in cols:
-        conn.execute("ALTER TABLE photos ADD COLUMN phash_variants TEXT")
-        conn.commit()
+    for col, typ in (("phash_variants", "TEXT"), ("sharpness", "REAL"), ("clipped_ratio", "REAL"), ("brightness", "REAL")):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE photos ADD COLUMN {col} {typ}")
+    conn.commit()
 
 
 def connect(db_path):
@@ -349,6 +354,34 @@ def perceptual_hashes(img, np):
     return phash, dhash, phash_variants
 
 
+QUALITY_SIZE = 512
+
+
+def image_quality(img, np):
+    """(선명도, 노출 클리핑 비율, 평균 밝기). LLM 없이 계산하는 기술적 품질 지표입니다.
+
+    긴 변을 QUALITY_SIZE 로 맞춘 회색조 이미지에서 라플라시안(이웃 픽셀과의 차이)의 분산을 4x4 타일별로 구해
+    상위 25% 타일의 평균을 선명도로 씁니다. 배경이 흐린(아웃포커스) 사진도 초점 맞은 부분 기준으로 평가되고,
+    해상도가 다른 사진끼리도 비교할 수 있습니다. 흔들리거나 초점이 나간 사진은 값이 낮습니다.
+    """
+    from PIL import Image
+    gray = img.convert("L")
+    w, h = gray.size
+    scale = QUALITY_SIZE / max(w, h)
+    if scale < 1:
+        gray = gray.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.BILINEAR)
+    a = np.asarray(gray, dtype=np.float32)
+    clipped = float(((a <= 5) | (a >= 250)).mean())
+    brightness = float(a.mean())
+    if a.shape[0] < 8 or a.shape[1] < 8:
+        return None, clipped, brightness
+    lap = (a[:-2, 1:-1] + a[2:, 1:-1] + a[1:-1, :-2] + a[1:-1, 2:] - 4 * a[1:-1, 1:-1])
+    tiles = [t.var() for rows in np.array_split(lap, 4, axis=0) for t in np.array_split(rows, 4, axis=1) if t.size]
+    tiles.sort(reverse=True)
+    top = tiles[:max(1, len(tiles) // 4)]
+    return round(float(sum(top) / len(top)), 2), round(clipped, 4), round(brightness, 1)
+
+
 def analyze_image(path, ext):
     """파일에서 읽을 수 있는 이미지 정보를 dict로. 실패하면 error에 사유."""
     from PIL import Image, ExifTags
@@ -444,8 +477,10 @@ def analyze_image(path, ext):
                 extra["GPS"] = _json_safe(gps)
             r["exif_json"] = json.dumps(extra, ensure_ascii=False) if extra else None
 
-            img.draft("L", (64, 64))  # JPEG은 축소 디코딩으로 훨씬 빠름
+            img.draft("L", (QUALITY_SIZE, QUALITY_SIZE))  # JPEG은 축소 디코딩으로 훨씬 빠름
+            img.load()
             r["phash"], r["dhash"], r["phash_variants"] = perceptual_hashes(img, np)
+            r["sharpness"], r["clipped_ratio"], r["brightness"] = image_quality(img, np)
     except Exception as exc:
         r["error"] = f"{type(exc).__name__}: {exc}"[:300]
     return r
@@ -457,7 +492,8 @@ PHOTO_COLUMNS = [
     "exif_modified_at", "camera_make", "camera_model", "lens_make", "lens_model", "software", "artist",
     "copyright", "image_description", "exposure_time", "f_number", "iso", "focal_length",
     "focal_length_35mm", "exposure_program", "exposure_bias", "metering_mode", "flash", "white_balance",
-    "gps_latitude", "gps_longitude", "gps_altitude", "gps_timestamp", "phash", "phash_variants", "dhash", "exif_json", "error",
+    "gps_latitude", "gps_longitude", "gps_altitude", "gps_timestamp", "phash", "phash_variants", "dhash",
+    "sharpness", "clipped_ratio", "brightness", "exif_json", "error",
 ]
 
 
@@ -671,15 +707,7 @@ def cmd_similar(conn, max_distance, limit):
                 print(f"    {f['name']}:{f['rel_path']} ({f['width']}x{f['height']}, {f['taken_at'] or '촬영일 없음'})")
 
 
-def cmd_rehash(conn, cfg, limit):
-    """phash_variants 가 없는 사진만 다시 읽어 pHash/dHash/변형 pHash 를 계산합니다."""
-    import numpy as np
-    from PIL import Image
-    try:
-        import pillow_heif
-        pillow_heif.register_heif_opener()
-    except ImportError:
-        pass
+def _connected_roots(cfg):
     roots = {}
     for m in cfg["media"]:
         ok, reason, _ = check_medium(m)
@@ -687,30 +715,44 @@ def cmd_rehash(conn, cfg, limit):
             roots[m["name"]] = Path(m["path"]).resolve()
         else:
             print(f"[i] {m.get('name')}: 건너뜀 — {reason}")
-    rows = conn.execute(
-        """SELECT p.id, p.sha256 FROM photos p
-           WHERE p.phash_variants IS NULL AND p.error IS NULL ORDER BY p.id""").fetchall()
+    return roots
+
+
+def _find_source(conn, roots, photo_id):
+    for f in conn.execute("""SELECT m.name, f.rel_path FROM photo_files f JOIN media m ON m.id = f.media_id
+                             WHERE f.photo_id = ? AND f.missing = 0""", (photo_id,)):
+        root = roots.get(f["name"])
+        if root and (root / f["rel_path"]).is_file():
+            return root / f["rel_path"]
+    return None
+
+
+def _backfill(conn, cfg, limit, where, label, compute):
+    """where 조건에 맞는 사진을 연결된 매체에서 다시 읽어 compute(img, np) -> {컬럼: 값} 으로 채웁니다."""
+    import numpy as np
+    from PIL import Image
+    try:
+        import pillow_heif
+        pillow_heif.register_heif_opener()
+    except ImportError:
+        pass
+    roots = _connected_roots(cfg)
+    rows = conn.execute(f"SELECT p.id FROM photos p WHERE {where} AND p.error IS NULL ORDER BY p.id").fetchall()
     if limit:
         rows = rows[:limit]
-    print(f"[*] 다시 계산할 사진 {len(rows)}장")
+    print(f"[*] {label}: 계산할 사진 {len(rows)}장")
     done = failed = no_source = 0
     t0 = time.time()
     for n, r in enumerate(rows, 1):
-        path = None
-        for f in conn.execute("""SELECT m.name, f.rel_path FROM photo_files f JOIN media m ON m.id = f.media_id
-                                 WHERE f.photo_id = ? AND f.missing = 0""", (r["id"],)):
-            root = roots.get(f["name"])
-            if root and (root / f["rel_path"]).is_file():
-                path = root / f["rel_path"]
-                break
+        path = _find_source(conn, roots, r["id"])
         if path is None:
             no_source += 1
             continue
         try:
             with Image.open(path) as img:
-                img.draft("L", (64, 64))
-                ph, dh, pv = perceptual_hashes(img, np)
-            conn.execute("UPDATE photos SET phash = ?, dhash = ?, phash_variants = ? WHERE id = ?", (ph, dh, pv, r["id"]))
+                values = compute(img, np)
+            conn.execute(f"UPDATE photos SET {', '.join(k + ' = ?' for k in values)} WHERE id = ?",
+                         list(values.values()) + [r["id"]])
             done += 1
         except Exception as exc:
             failed += 1
@@ -720,8 +762,42 @@ def cmd_rehash(conn, cfg, limit):
             print(f"[*] {n}/{len(rows)} ({n / max(time.time() - t0, 1e-6):.1f}/초) 완료 {done}, 실패 {failed}, 매체 없음 {no_source}", flush=True)
     conn.commit()
     print(f"[+] 완료 ({time.time() - t0:.0f}초): 계산 {done}, 실패 {failed}, 매체 없음 {no_source}")
-    if done:
+    return done
+
+
+def cmd_rehash(conn, cfg, limit):
+    """phash_variants 가 없는 사진만 다시 읽어 pHash/dHash/변형 pHash 를 계산합니다."""
+    def compute(img, np):
+        img.draft("L", (64, 64))
+        ph, dh, pv = perceptual_hashes(img, np)
+        return {"phash": ph, "dhash": dh, "phash_variants": pv}
+    if _backfill(conn, cfg, limit, "p.phash_variants IS NULL", "pHash", compute):
         compute_similar_pairs(conn)
+
+
+def cmd_quality(conn, cfg, limit):
+    """선명도·노출 점수가 없는 사진만 다시 읽어 계산합니다 (비슷한 사진 추천에 사용)."""
+    def compute(img, np):
+        img.draft("L", (QUALITY_SIZE, QUALITY_SIZE))
+        sharp, clipped, bright = image_quality(img, np)
+        return {"sharpness": sharp, "clipped_ratio": clipped, "brightness": bright}
+    _backfill(conn, cfg, limit, "p.sharpness IS NULL AND p.phash IS NOT NULL", "선명도", compute)
+
+
+def best_in_group(rows):
+    """비슷한 사진 묶음에서 가장 괜찮은 사진 id (선명도 우선, 노출 클리핑 감점, 해상도 가산).
+    점수를 가진 사진이 2장 미만이면 None. rows: id, sharpness, clipped_ratio, width, height 를 가진 행들."""
+    scored = [r for r in rows if r["sharpness"] is not None]
+    if len(scored) < 2:
+        return None
+    max_sharp = max(r["sharpness"] for r in scored) or 1.0
+    max_px = max((r["width"] or 0) * (r["height"] or 0) for r in scored) or 1
+
+    def score(r):
+        return (r["sharpness"] / max_sharp
+                - 1.5 * (r["clipped_ratio"] or 0)
+                + 0.15 * ((r["width"] or 0) * (r["height"] or 0)) / max_px)
+    return max(scored, key=score)["id"]
 
 
 def main():
@@ -736,6 +812,8 @@ def main():
     p_dup.add_argument("--limit", type=int, default=20)
     p_re = sub.add_parser("rehash", help="회전·반전 변형 pHash 가 없는 사진을 다시 계산")
     p_re.add_argument("--limit", type=int, default=0)
+    p_q = sub.add_parser("quality", help="선명도·노출 점수가 없는 사진을 계산 (비슷한 사진 추천용)")
+    p_q.add_argument("--limit", type=int, default=0)
     p_sim = sub.add_parser("similar")
     p_sim.add_argument("--max-distance", type=int, default=6)
     p_sim.add_argument("--limit", type=int, default=20)
@@ -762,6 +840,8 @@ def main():
         cmd_duplicates(conn, args.limit)
     elif args.cmd == "rehash":
         cmd_rehash(conn, cfg, args.limit)
+    elif args.cmd == "quality":
+        cmd_quality(conn, cfg, args.limit)
     elif args.cmd == "pairs":
         compute_similar_pairs(conn)
     elif args.cmd == "similar":
