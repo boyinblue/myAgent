@@ -18,6 +18,7 @@
     python tools/photo_index.py rehash                # 회전·반전 변형 pHash 다시 계산
     python tools/photo_index.py trash                 # 정리한 묶음 목록 (되돌리기는 대시보드에서)
     python tools/photo_index.py purge-trash [--days 30] [--yes]   # 오래된 정리 파일 완전 삭제
+    (동영상도 함께 인덱싱합니다: ffprobe 로 길이·해상도·촬영 시각, ffmpeg 로 미리보기 장면)
     python tools/photo_index.py thumbs [--workers 3]   # 미리보기 썸네일 미리 만들기 (scan 끝에 자동 실행)
     python tools/photo_index.py quality               # 선명도·노출 점수 계산 (비슷한 사진 추천용)
 """
@@ -86,8 +87,10 @@ def scan_running():
 DEFAULT_EXTENSIONS = [
     ".jpg", ".jpeg", ".png", ".heic", ".heif", ".gif", ".webp", ".bmp", ".tif", ".tiff",
     ".dng", ".cr2", ".nef", ".arw", ".orf", ".rw2",
+    ".mp4", ".mov", ".m4v", ".3gp", ".avi", ".mkv", ".mts", ".m2ts", ".wmv", ".mpg", ".mpeg", ".webm",
 ]
 RAW_EXTENSIONS = {".dng", ".cr2", ".nef", ".arw", ".orf", ".rw2"}
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".3gp", ".avi", ".mkv", ".mts", ".m2ts", ".wmv", ".mpg", ".mpeg", ".webm"}
 SIMILAR_MAX_DISTANCE = 10
 DEFAULT_EXCLUDES = ["$RECYCLE.BIN", "System Volume Information", ".Trash-1000", ".Trashes", "lost+found"]
 
@@ -149,6 +152,9 @@ CREATE TABLE IF NOT EXISTS photos (
     phash TEXT,                         -- 64비트 지각 해시 (16진수 16자리)
     phash_variants TEXT,                -- 90/180/270도 회전·좌우반전 등 7가지 변형의 pHash (쉼표 구분)
     dhash TEXT,
+    media_type TEXT DEFAULT 'image',   -- image | video
+    duration REAL,                      -- 동영상 길이(초)
+    video_codec TEXT,                   -- 동영상 코덱 (h264, hevc ...)
     sharpness REAL,                     -- 선명도: 512px 회색조의 라플라시안 분산 (타일 상위 25% 평균)
     clipped_ratio REAL,                 -- 노출: 아주 어둡거나(≤5) 하얗게 날아간(≥250) 픽셀 비율
     brightness REAL,                    -- 평균 밝기 (0~255)
@@ -245,7 +251,8 @@ def load_config():
 def migrate(conn):
     """예전 DB에 새 컬럼을 추가합니다."""
     cols = {r[1] for r in conn.execute("PRAGMA table_info(photos)")}
-    for col, typ in (("phash_variants", "TEXT"), ("sharpness", "REAL"), ("clipped_ratio", "REAL"), ("brightness", "REAL")):
+    for col, typ in (("phash_variants", "TEXT"), ("sharpness", "REAL"), ("clipped_ratio", "REAL"), ("brightness", "REAL"),
+                     ("media_type", "TEXT DEFAULT 'image'"), ("duration", "REAL"), ("video_codec", "TEXT")):
         if col not in cols:
             conn.execute(f"ALTER TABLE photos ADD COLUMN {col} {typ}")
     flag_cols = {r[1] for r in conn.execute("PRAGMA table_info(photo_flags)")}
@@ -561,6 +568,128 @@ def analyze_image(path, ext):
     return r
 
 
+_NAME_DATETIME = re.compile(r"(?<!\d)((?:19|20)\d{2})[-_.]?(\d{2})[-_.]?(\d{2})[-_ .T]?(\d{2})[-_.:]?(\d{2})[-_.:]?(\d{2})(?!\d)")
+_ISO6709 = re.compile(r"^([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)?")
+
+
+def _name_datetime(name):
+    """파일 이름의 날짜·시각 (예: 20190823_212041, 2019-08-01-15-07-42). 휴대폰·카메라는 현지 시각으로 붙입니다."""
+    m = _NAME_DATETIME.search(name)
+    if not m:
+        return None
+    try:
+        return datetime(*map(int, m.groups())).isoformat()
+    except ValueError:
+        return None
+
+
+def ffprobe(path):
+    """ffprobe 결과(dict). ffprobe 가 없거나 실패하면 None."""
+    import shutil
+    if not shutil.which("ffprobe"):
+        return None
+    try:
+        out = subprocess.run(["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", str(path)],
+                             capture_output=True, text=True, timeout=60)
+        return json.loads(out.stdout) if out.returncode == 0 and out.stdout else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def analyze_video(path, ext):
+    """동영상 정보: 길이, 해상도(회전 반영), 코덱, 촬영 시각, 기기, GPS. 지각 해시는 만들지 않아 '비슷한 사진'에서는 빠집니다."""
+    r = {"media_type": "video", "format": ext.lstrip(".").upper(),
+         "mime_type": {".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm",
+                       ".3gp": "video/3gpp", ".avi": "video/x-msvideo", ".mkv": "video/x-matroska", ".wmv": "video/x-ms-wmv",
+                       ".mpg": "video/mpeg", ".mpeg": "video/mpeg", ".mts": "video/mp2t", ".m2ts": "video/mp2t"}.get(ext)}
+    info = ffprobe(path)
+    name_dt = _name_datetime(Path(path).name)
+    if info is None:
+        r["taken_at"] = name_dt  # ffprobe 가 없거나 못 읽는 파일: 해시·이름 날짜만
+        if _ffprobe_available():
+            r["error"] = "동영상을 읽을 수 없습니다 (손상되었거나 지원하지 않는 형식)"
+        return r
+    fmt = info.get("format") or {}
+    tags = {k.lower(): v for k, v in (fmt.get("tags") or {}).items()}
+    video = next((s for s in info.get("streams", []) if s.get("codec_type") == "video"), None)
+    try:
+        r["duration"] = round(float(fmt.get("duration")), 2)
+    except (TypeError, ValueError):
+        pass
+    if video:
+        r["video_codec"] = video.get("codec_name")
+        w, h = video.get("width"), video.get("height")
+        rot = 0
+        for sd in video.get("side_data_list") or []:
+            if "rotation" in sd:
+                rot = int(sd["rotation"])
+        rot = rot or int((video.get("tags") or {}).get("rotate", 0) or 0)
+        if abs(rot) % 180 == 90:
+            w, h = h, w
+        r["width"], r["height"] = w, h
+        if r.get("duration") is None:
+            try:
+                r["duration"] = round(float(video.get("duration")), 2)
+            except (TypeError, ValueError):
+                pass
+    else:
+        r["error"] = "동영상 스트림 없음"
+    # 촬영 시각: 애플의 현지 시각 > 파일 이름의 시각 > UTC creation_time 을 이 기기 시간대로
+    apple = tags.get("com.apple.quicktime.creationdate")
+    taken = None
+    if apple:
+        try:
+            taken = datetime.fromisoformat(apple.replace("Z", "+00:00")).isoformat()
+        except ValueError:
+            taken = None
+    taken = taken or name_dt
+    if not taken and tags.get("creation_time"):
+        try:
+            utc = datetime.fromisoformat(tags["creation_time"].replace("Z", "+00:00"))
+            if utc.year > 1971:
+                taken = utc.astimezone().replace(tzinfo=None).isoformat(timespec="seconds")
+        except ValueError:
+            pass
+    r["taken_at"] = taken
+    r["camera_make"] = _text(tags.get("com.apple.quicktime.make") or tags.get("make"))
+    r["camera_model"] = _text(tags.get("com.apple.quicktime.model") or tags.get("model"))
+    r["software"] = _text(tags.get("com.apple.quicktime.software") or tags.get("encoder"))
+    loc = tags.get("com.apple.quicktime.location.iso6709") or tags.get("location")
+    if loc:
+        m = _ISO6709.match(loc)
+        if m:
+            r["gps_latitude"], r["gps_longitude"] = float(m.group(1)), float(m.group(2))
+            if m.group(3):
+                r["gps_altitude"] = float(m.group(3))
+    extra = {k: v for k, v in tags.items()}
+    r["exif_json"] = json.dumps(extra, ensure_ascii=False) if extra else None
+    return r
+
+
+def _ffprobe_available():
+    import shutil
+    return bool(shutil.which("ffprobe"))
+
+
+def video_frame(path, max_side):
+    """동영상의 대표 장면 하나(PIL 이미지). 앞쪽 1초(짧으면 맨 앞) 장면을 ffmpeg 로 뽑습니다. 회전은 ffmpeg 가 반영."""
+    from PIL import Image
+    import io as _io
+    scale = f"scale='if(gt(iw,ih),min({max_side},iw),-2)':'if(gt(iw,ih),-2,min({max_side},ih))'"
+    for seek in ("1", "0"):
+        try:
+            out = subprocess.run(["ffmpeg", "-v", "error", "-ss", seek, "-i", str(path), "-frames:v", "1", "-vf", scale,
+                                  "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "3", "-"],
+                                 capture_output=True, timeout=120)
+        except (OSError, subprocess.SubprocessError):
+            break
+        if out.returncode == 0 and out.stdout:
+            img = Image.open(_io.BytesIO(out.stdout))
+            img.load()
+            return img
+    raise RuntimeError("동영상 장면을 뽑지 못했습니다")
+
+
 PHOTO_COLUMNS = [
     "format", "mime_type", "width", "height", "color_mode", "bit_depth", "dpi_x", "dpi_y",
     "has_icc_profile", "is_animated", "frame_count", "orientation", "taken_at", "digitized_at",
@@ -568,7 +697,7 @@ PHOTO_COLUMNS = [
     "copyright", "image_description", "exposure_time", "f_number", "iso", "focal_length",
     "focal_length_35mm", "exposure_program", "exposure_bias", "metering_mode", "flash", "white_balance",
     "gps_latitude", "gps_longitude", "gps_altitude", "gps_timestamp", "phash", "phash_variants", "dhash",
-    "sharpness", "clipped_ratio", "brightness", "exif_json", "error",
+    "sharpness", "clipped_ratio", "brightness", "media_type", "duration", "video_codec", "exif_json", "error",
 ]
 
 
@@ -653,7 +782,7 @@ def scan_medium(conn, m, cfg, limit=0):
                 photo_id = row["id"]
                 stats["duplicate_content"] += 1
             else:
-                meta = analyze_image(path, ext)
+                meta = analyze_video(path, ext) if ext in VIDEO_EXTENSIONS else analyze_image(path, ext)
                 cols = ["sha256", "size_bytes", "first_indexed_at", "analyzed_at"] + [c for c in PHOTO_COLUMNS if c in meta]
                 vals = [digest, st.st_size, ts, ts] + [meta[c] for c in PHOTO_COLUMNS if c in meta]
                 cur = conn.execute(f"INSERT INTO photos ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", vals)
@@ -891,7 +1020,11 @@ def make_thumbnail(src, dest, size_key, rotation=0):
     except ImportError:
         pass
     target = THUMB_SIZES[size_key]
-    with Image.open(src) as img:
+    if Path(src).suffix.lower() in VIDEO_EXTENSIONS:
+        opened = video_frame(src, target)
+    else:
+        opened = Image.open(src)
+    with opened as img:
         img.draft("RGB", (target, target))  # JPEG 은 축소 디코딩
         img = ImageOps.exif_transpose(img)
         if rotation:
@@ -1177,7 +1310,7 @@ def cmd_rehash(conn, cfg, limit):
         img.draft("L", (64, 64))
         ph, dh, pv = perceptual_hashes(img, np)
         return {"phash": ph, "dhash": dh, "phash_variants": pv}
-    if _backfill(conn, cfg, limit, "p.phash_variants IS NULL", "pHash", compute):
+    if _backfill(conn, cfg, limit, "p.phash_variants IS NULL AND COALESCE(p.media_type, 'image') = 'image'", "pHash", compute):
         compute_similar_pairs(conn)
 
 

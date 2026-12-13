@@ -139,6 +139,9 @@ def _filters():
                 where.append("EXISTS (SELECT 1 FROM photo_files f2 WHERE f2.photo_id = p.id AND f2.missing = 0 AND f2.media_id = ? "
                              "AND f2.rel_path NOT LIKE '%/%')")
                 params.append(int(mid))
+    if a.get("type") in ("image", "video"):
+        where.append("COALESCE(p.media_type, 'image') = ?")
+        params.append(a["type"])
     if a.get("liked") == "1":
         where.append(LIKED_SQL)
     if a.get("gps") == "1":
@@ -163,6 +166,8 @@ def _photo_summary(conn, row, admin):
         "sharpness": row["sharpness"],
         "rotation": row["rotation"] or 0,
         "liked": bool(row["liked"]),
+        "media_type": row["media_type"],
+        "duration": row["duration"],
     }
     if admin:
         item["sensitive"] = bool(row["sensitive"])
@@ -171,6 +176,7 @@ def _photo_summary(conn, row, admin):
 
 SUMMARY_SELECT = f"""
     SELECT p.id, p.sha256, p.taken_at, p.width, p.height, p.camera_model, p.size_bytes, p.sharpness,
+           COALESCE(p.media_type, 'image') AS media_type, p.duration,
            (SELECT COUNT(*) FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0) AS file_count,
            {SENSITIVE_SQL} AS sensitive, {ROTATION_SQL} AS rotation, {LIKED_SQL} AS liked
     FROM photos p
@@ -185,7 +191,7 @@ def monthly_photo_counts():
     try:
         return {r["ym"]: r["count"] for r in conn.execute(
             f"""SELECT substr(p.taken_at, 1, 7) AS ym, COUNT(*) AS count FROM photos p
-                WHERE p.taken_at IS NOT NULL AND NOT {SENSITIVE_SQL}
+                WHERE p.taken_at IS NOT NULL AND NOT {SENSITIVE_SQL} AND COALESCE(p.media_type, 'image') = 'image'
                   AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
                 GROUP BY ym""")}
     except sqlite3.Error:
@@ -237,6 +243,7 @@ def api_photo_facets():
             "admin": _auth["is_admin"](),
             "last_scan": conn.execute("SELECT MAX(last_scan_finished_at) FROM media").fetchone()[0],
             "liked": conn.execute(f"SELECT COUNT(*) {base} AND {LIKED_SQL}").fetchone()[0],
+            "videos": conn.execute(f"SELECT COUNT(*) {base} AND p.media_type = 'video'").fetchone()[0],
             "scan_running": pix.scan_running(),
         })
     finally:
@@ -846,5 +853,35 @@ def api_cleanup_folder():
         res = pix.trash_files(conn, cfg, remove, "duplicate", batch, kept)
         res["skipped"] += [("(남길 폴더에 파일이 없음)", f"{no_keeper}개")] if no_keeper else []
         return _cleanup_result(res, batch)
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- 동영상 재생
+
+PLAYABLE_VIDEO = {".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/mp4", ".webm": "video/webm"}
+
+
+@bp.route("/api/photos/<int:photo_id>/video")
+def api_photo_video(photo_id):
+    """동영상 원본을 그대로 보냅니다 (Range 요청 지원으로 탐색 가능). download=1 이면 내려받기.
+    .mov 는 대부분 H.264/HEVC MP4 와 같은 구조라 video/mp4 로 보내야 브라우저가 재생을 시도합니다."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"error": "not found"}), 404
+    try:
+        row = _get_visible_photo(conn, photo_id)
+        if row is None or row["media_type"] != "video":
+            return jsonify({"error": "not found"}), 404
+        src = _source_path(conn, cfg, photo_id)
+        if src is None:
+            return jsonify({"error": "원본이 있는 매체가 연결되어 있지 않습니다"}), 404
+        download = request.args.get("download") == "1"
+        mime = PLAYABLE_VIDEO.get(src.suffix.lower(), row["mime_type"] or "application/octet-stream")
+        resp = send_file(src, mimetype=mime, conditional=True, as_attachment=download, download_name=src.name)
+        resp.headers["Cache-Control"] = "no-store" if row["sensitive"] else "private, max-age=3600"
+        return resp
     finally:
         conn.close()

@@ -167,6 +167,11 @@
     .photo-overlaps a { color: #4338ca; cursor: pointer; text-decoration: underline; word-break: break-all; }
     .photo-overlaps .photo-cleanup-btn { margin: 2px 0 0; }
     .photo-viewer-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+    .photo-cell .photo-video-badge { position: absolute; top: 4px; left: 4px; background: rgba(15,23,42,0.75); color: #fff; font-size: 11px; padding: 1px 6px; border-radius: 10px; }
+    .photo-viewer-image video { max-width: 100%; max-height: 92vh; background: #000; }
+    .photo-video-note { position: absolute; left: 0; right: 0; bottom: 16px; text-align: center; color: #fff; font-size: 13px; }
+    .photo-video-note a { color: #a5b4fc; margin-left: 8px; }
+    .photo-viewer-image { position: relative; }
     .photo-date { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; color: #475569; }
     .photo-cell .photo-noimg { display: flex; height: 100%; align-items: center; justify-content: center; color: #94a3b8; font-size: 12px; text-align: center; padding: 6px; }
     .photo-group { border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px; margin-bottom: 12px; }
@@ -1028,6 +1033,7 @@
         <div class="photo-filters" id="photoFilters">
           <select id="photoYear" onchange="onPhotoYearChange()"><option value="">모든 연도</option></select>
           <select id="photoMonth" onchange="reloadPhotos()"><option value="">모든 월</option></select>
+          <select id="photoType" onchange="reloadPhotos()"><option value="">사진·동영상</option><option value="image">사진만</option><option value="video">동영상만</option></select>
           <select id="photoCamera" onchange="reloadPhotos()"><option value="">모든 카메라</option></select>
           <select id="photoFolder" onchange="reloadPhotos()"><option value="">모든 폴더</option></select>
           <select id="photoSort" onchange="reloadPhotos()">
@@ -1063,7 +1069,8 @@
     <div id="photoViewer" class="photo-viewer" style="display:none;" onclick="if(event.target===this) closePhotoViewer()">
       <div class="photo-viewer-body">
         <button type="button" class="photo-viewer-close" onclick="closePhotoViewer()">✕</button>
-        <div class="photo-viewer-image"><img id="photoViewerImg" alt=""></div>
+        <div class="photo-viewer-image"><img id="photoViewerImg" alt="">
+          <video id="photoViewerVideo" controls playsinline preload="metadata" style="display:none;"></video></div>
         <div class="photo-viewer-info" id="photoViewerInfo"></div>
       </div>
     </div>
@@ -2063,7 +2070,7 @@
     const p = new URLSearchParams();
     const val = (id) => document.getElementById(id).value;
     if (photoState.mode === 'all') {
-      [['year', 'photoYear'], ['month', 'photoMonth'], ['camera', 'photoCamera'], ['folder', 'photoFolder'], ['sort', 'photoSort'], ['q', 'photoQuery'], ['from', 'photoFrom'], ['to', 'photoTo']]
+      [['year', 'photoYear'], ['month', 'photoMonth'], ['camera', 'photoCamera'], ['folder', 'photoFolder'], ['sort', 'photoSort'], ['q', 'photoQuery'], ['from', 'photoFrom'], ['to', 'photoTo'], ['type', 'photoType']]
         .forEach(([k, id]) => { if (val(id)) p.set(k, val(id)); });
     }
     if (photoState.mode === 'all') {
@@ -2124,7 +2131,8 @@
     }
     photoState.facets = data;
     document.getElementById('photoSummary').textContent =
-      `사진 ${data.total.toLocaleString()}장 · 여러 곳에 있는 같은 사진 ${data.duplicates.toLocaleString()}장` +
+      `사진 ${(data.total - (data.videos || 0)).toLocaleString()}장` + (data.videos ? ` · 동영상 ${data.videos.toLocaleString()}개` : '') +
+      ` · 여러 곳에 있는 같은 사진 ${data.duplicates.toLocaleString()}장` +
       (data.media.length ? ` · 매체: ${data.media.map((m) => m.label).join(', ')}` : '') +
       (data.last_scan ? ` · 마지막 스캔 ${formatScanTime(data.last_scan)}` : '') +
       (data.scan_running ? ' · 🔄 스캔 중' : '');
@@ -2157,7 +2165,7 @@
   }
 
   function resetPhotoFilterInputs() {
-    ['photoYear', 'photoMonth', 'photoCamera', 'photoFolder', 'photoQuery', 'photoFrom', 'photoTo']
+    ['photoYear', 'photoMonth', 'photoCamera', 'photoFolder', 'photoQuery', 'photoFrom', 'photoTo', 'photoType']
       .forEach((id) => { document.getElementById(id).value = ''; });
     document.getElementById('photoSort').value = 'random';
     document.getElementById('photoLiked').checked = false;
@@ -2294,7 +2302,8 @@
     if (photoState.selected.has(item.id)) cls.push('selected');
     if (item.liked) cls.push('liked');
     const cap = item.taken_at ? item.taken_at.slice(0, 10) : (item.file_name || '');
-    const badge = (item.file_count > 1 ? `<span class="photo-badge">${item.file_count}곳</span>` : '') +
+    const badge = (item.media_type === 'video' ? `<span class="photo-video-badge">▶ ${formatDuration(item.duration)}</span>` : '') +
+      (item.file_count > 1 ? `<span class="photo-badge">${item.file_count}곳</span>` : '') +
       (bestId !== null && item.id === bestId ? '<span class="photo-best">⭐ 추천</span>' : '');
     const sharp = item.sharpness != null ? ` · 선명도 ${Math.round(item.sharpness)}` : '';
     return `<div class="${cls.join(' ')}" data-id="${item.id}" onclick="onPhotoClick(${item.id}, this)" title="${escapeHtml((item.path || '') + sharp)}">
@@ -2387,8 +2396,9 @@
         <button type="button" id="photoViewerLike" onclick="toggleLike(${d.id})">${d.liked ? '♥ 좋아요 취소' : '♡ 좋아요'}</button>${folderBtn}${dateBtn}</div>`;
     photoState.liked = photoState.liked || {};
     photoState.liked[d.id] = !!d.liked;
+    showViewerVideo(d);
     info.innerHTML = actions + rotateBar + `<dl>
-      ${row('촬영일', d.taken_at)}${row('크기', d.width && `${d.width} × ${d.height}`)}${row('파일 크기', d.size_bytes && `${(d.size_bytes / 1e6).toFixed(2)}MB`)}
+      ${row('촬영일', d.taken_at)}${d.media_type === 'video' ? row('길이', formatDuration(d.duration)) + row('코덱', d.video_codec) : ''}${row('크기', d.width && `${d.width} × ${d.height}`)}${row('파일 크기', d.size_bytes && `${(d.size_bytes / 1e6).toFixed(2)}MB`)}
       ${row('형식', d.format)}${row('카메라', [d.camera_make, d.camera_model].filter(Boolean).join(' '))}${row('렌즈', d.lens_model)}
       ${row('노출', [d.exposure_time && d.exposure_time + 's', d.f_number && 'f/' + d.f_number, d.iso && 'ISO ' + d.iso, d.focal_length && d.focal_length + 'mm'].filter(Boolean).join(' · '))}
       ${row('GPS', gps)}${gps ? `<dd><a href="https://www.openstreetmap.org/?mlat=${d.gps_latitude}&mlon=${d.gps_longitude}#map=16/${d.gps_latitude}/${d.gps_longitude}" target="_blank" rel="noopener">지도에서 보기</a></dd>` : ''}
@@ -2594,6 +2604,54 @@
   function closePhotoViewer() {
     document.getElementById('photoViewer').style.display = 'none';
     document.getElementById('photoViewerImg').src = '';
+    stopViewerVideo();
+  }
+
+  function formatDuration(sec) {
+    if (sec == null) return '';
+    const s = Math.round(sec), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = String(s % 60).padStart(2, '0');
+    return h ? `${h}:${String(m).padStart(2, '0')}:${r}` : `${m}:${r}`;
+  }
+
+  function stopViewerVideo() {
+    const v = document.getElementById('photoViewerVideo');
+    v.pause();
+    v.removeAttribute('src');
+    v.load();
+    v.style.display = 'none';
+    document.getElementById('photoViewerImg').style.display = '';
+    const note = document.getElementById('photoVideoNote');
+    if (note) note.remove();
+  }
+
+  // 동영상: 미리보기 장면을 포스터로 두고 원본을 스트리밍. 브라우저가 못 여는 형식(AVI, WMV, 일부 HEVC)은 내려받기 안내
+  function showViewerVideo(d) {
+    stopViewerVideo();
+    if (d.media_type !== 'video') return;
+    const sens = photoState.admin && document.getElementById('photoShowSensitive').checked ? '&show_sensitive=1' : '';
+    const v = document.getElementById('photoViewerVideo');
+    const img = document.getElementById('photoViewerImg');
+    const url = `/api/photos/${d.id}/video?x=1${sens}`;
+    const note = (msg) => {
+      const el = document.createElement('div');
+      el.id = 'photoVideoNote';
+      el.className = 'photo-video-note';
+      el.innerHTML = `${msg} <a href="${url}&download=1">⬇ 내려받기</a>`;
+      img.parentElement.appendChild(el);
+    };
+    const playable = ['mp4', 'mov', 'm4v', 'webm'].includes((d.format || '').toLowerCase());
+    if (!playable) { note(`${escapeHtml(d.format || '')} 형식은 브라우저에서 재생할 수 없습니다.`); return; }
+    // 코덱을 못 푸는 브라우저는 오류 없이 소리만 나오는 경우가 있어 미리 확인 (예: HEVC 확장이 없는 Windows)
+    const codecType = { hevc: 'video/mp4; codecs="hvc1.1.6.L93.B0"', h264: 'video/mp4; codecs="avc1.42E01E"' }[d.video_codec];
+    if (codecType && !v.canPlayType(codecType)) {
+      note(`이 브라우저는 ${d.video_codec === 'hevc' ? 'HEVC(H.265, 아이폰 기본 형식)' : escapeHtml(d.video_codec)} 동영상을 재생하지 못합니다.`);
+      return;
+    }
+    v.poster = photoImgUrl(d.id, 'l', d.rotation || 0);
+    v.onerror = () => { v.style.display = 'none'; img.style.display = ''; note(`이 브라우저에서 재생할 수 없는 동영상입니다 (${escapeHtml(d.video_codec || '')}).`); };
+    v.src = url;
+    v.style.display = '';
+    img.style.display = 'none';
   }
 
   function togglePhotoSelect() {
