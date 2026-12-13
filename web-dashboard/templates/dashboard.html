@@ -146,6 +146,27 @@
     .photo-trash-table th, .photo-trash-table td { border-bottom: 1px solid #e2e8f0; padding: 6px 8px; text-align: left; }
     .photo-rotate { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
     .photo-scan-status { font-size: 12px; color: #475569; max-width: 360px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .photo-cell .photo-like-btn { position: absolute; left: 4px; bottom: 22px; border: none; border-radius: 12px; padding: 1px 6px;
+      font-size: 13px; background: rgba(15,23,42,0.55); color: #fff; cursor: pointer; display: none; }
+    .photo-cell:hover .photo-like-btn, .photo-cell.liked .photo-like-btn { display: block; }
+    .photo-cell.liked .photo-like-btn { background: #fff; color: #e11d48; }
+    .photo-chip { display: inline-flex; align-items: center; gap: 6px; background: #eef2ff; color: #3730a3; border-radius: 14px; padding: 3px 10px; font-size: 12px; }
+    .photo-chip button { border: none; background: none; cursor: pointer; color: #3730a3; padding: 0; }
+    .photo-folder-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px; }
+    .photo-folder-card { border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden; cursor: pointer; background: #fff; }
+    .photo-folder-card:hover { border-color: #818cf8; }
+    .photo-folder-card .cover { aspect-ratio: 4 / 3; background: #f1f5f9; }
+    .photo-folder-card .cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .photo-folder-card .meta { padding: 6px 8px; font-size: 12px; color: #475569; }
+    .photo-folder-card .meta b { display: block; color: #0f172a; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .photo-folder-card .meta .parent { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #94a3b8; }
+    .photo-overlaps { border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px 10px; margin-bottom: 12px; font-size: 12px; }
+    .photo-overlaps summary { cursor: pointer; font-weight: 600; color: #334155; font-size: 13px; }
+    .photo-overlaps table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+    .photo-overlaps td { border-top: 1px solid #f1f5f9; padding: 5px 4px; vertical-align: top; }
+    .photo-overlaps a { color: #4338ca; cursor: pointer; text-decoration: underline; word-break: break-all; }
+    .photo-overlaps .photo-cleanup-btn { margin: 2px 0 0; }
+    .photo-viewer-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
     .photo-date { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; color: #475569; }
     .photo-cell .photo-noimg { display: flex; height: 100%; align-items: center; justify-content: center; color: #94a3b8; font-size: 12px; text-align: center; padding: 6px; }
     .photo-group { border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px; margin-bottom: 12px; }
@@ -156,7 +177,7 @@
     .photo-viewer-body { position: relative; background: #fff; border-radius: 10px; width: min(1200px, 95vw); max-height: 92vh; display: flex; overflow: hidden; }
     .photo-viewer-image { flex: 1; background: #0f172a; display: flex; align-items: center; justify-content: center; min-height: 300px; }
     .photo-viewer-image img { max-width: 100%; max-height: 92vh; object-fit: contain; }
-    .photo-viewer-info { width: 320px; padding: 16px; overflow-y: auto; font-size: 12px; color: #334155; }
+    .photo-viewer-info { width: 320px; padding: 48px 16px 16px; overflow-y: auto; font-size: 12px; color: #334155; }
     .photo-viewer-info dt { font-weight: 600; margin-top: 6px; }
     .photo-viewer-info dd { margin-left: 0; word-break: break-all; }
     .photo-viewer-close { position: absolute; top: 8px; right: 8px; z-index: 2; }
@@ -991,6 +1012,7 @@
           <button type="button" class="photo-mode active" data-mode="all" onclick="setPhotoMode('all')">전체</button>
           <button type="button" class="photo-mode" data-mode="duplicates" onclick="setPhotoMode('duplicates')">같은 사진</button>
           <button type="button" class="photo-mode" data-mode="similar" onclick="setPhotoMode('similar')">비슷한 사진</button>
+          <button type="button" class="photo-mode" data-mode="folders" onclick="setPhotoMode('folders')">📁 폴더</button>
           <button type="button" class="photo-mode" data-mode="trash" id="photoTrashModeBtn" style="display:none;" onclick="setPhotoMode('trash')">🗑 정리함</button>
           <span class="photo-admin" id="photoAdminBar" style="display:none;">
             <label><input type="checkbox" id="photoShowSensitive" onchange="reloadPhotos()"> 민감 사진 보기</label>
@@ -1009,13 +1031,22 @@
           <select id="photoCamera" onchange="reloadPhotos()"><option value="">모든 카메라</option></select>
           <select id="photoFolder" onchange="reloadPhotos()"><option value="">모든 폴더</option></select>
           <select id="photoSort" onchange="reloadPhotos()">
-            <option value="">최신순</option><option value="taken_asc">오래된순</option><option value="size_desc">큰 파일순</option>
+            <option value="random">🔀 섞어서</option><option value="">최신순</option><option value="taken_asc">오래된순</option><option value="size_desc">큰 파일순</option>
           </select>
+          <button type="button" onclick="reshufflePhotos()" title="다른 순서로 섞기">🔀</button>
+          <label class="photo-date"><input type="checkbox" id="photoLiked" onchange="reloadPhotos()"> ♥ 좋아요만</label>
           <input type="search" id="photoQuery" placeholder="파일명/경로 검색" onkeydown="if(event.key==='Enter') reloadPhotos()">
           <label class="photo-date" title="촬영일 기준 (촬영일이 없으면 파일 수정일)">기간
             <input type="date" id="photoFrom" onchange="reloadPhotos()"> ~ <input type="date" id="photoTo" onchange="reloadPhotos()">
           </label>
           <button type="button" onclick="clearPhotoFilters()">초기화</button>
+          <span id="photoDirChip"></span>
+        </div>
+        <div class="photo-filters" id="photoFolderFilters" style="display:none;">
+          <input type="search" id="photoFolderQuery" placeholder="폴더 이름 검색" oninput="renderFolderList()">
+          <select id="photoFolderSort" onchange="renderFolderList()">
+            <option value="name">이름순</option><option value="recent">최근 촬영순</option><option value="count">사진 많은 순</option>
+          </select>
         </div>
         <div class="photo-filters" id="photoSimilarFilters" style="display:none;">
           <label>비슷한 정도
@@ -2026,7 +2057,7 @@
   }
 
   // ---------------- Photos 탭 ----------------
-  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, selecting: false, selected: new Set(), facets: null, groups: [], rot: {} };
+  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, selecting: false, selected: new Set(), facets: null, groups: [], rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, folders: null, overlaps: [] };
 
   function photoParams(extra = {}) {
     const p = new URLSearchParams();
@@ -2034,6 +2065,11 @@
     if (photoState.mode === 'all') {
       [['year', 'photoYear'], ['month', 'photoMonth'], ['camera', 'photoCamera'], ['folder', 'photoFolder'], ['sort', 'photoSort'], ['q', 'photoQuery'], ['from', 'photoFrom'], ['to', 'photoTo']]
         .forEach(([k, id]) => { if (val(id)) p.set(k, val(id)); });
+    }
+    if (photoState.mode === 'all') {
+      if (val('photoSort') === 'random') p.set('seed', photoState.seed);
+      if (photoState.dir) p.set('dir', photoState.dir.key);
+      if (document.getElementById('photoLiked').checked) p.set('liked', '1');
     }
     if (photoState.mode === 'similar') p.set('max_distance', val('photoDistance'));
     if (photoState.admin && document.getElementById('photoShowSensitive').checked) p.set('show_sensitive', '1');
@@ -2114,14 +2150,132 @@
     document.querySelectorAll('.photo-mode').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
     document.getElementById('photoFilters').style.display = mode === 'all' ? 'flex' : 'none';
     document.getElementById('photoSimilarFilters').style.display = mode === 'similar' ? 'flex' : 'none';
+    document.getElementById('photoFolderFilters').style.display = mode === 'folders' ? 'flex' : 'none';
+    if (mode === 'folders') photoState.folders = null;
     if (photoState.selecting) togglePhotoSelect();
     reloadPhotos();
   }
 
-  function clearPhotoFilters() {
-    ['photoYear', 'photoMonth', 'photoCamera', 'photoFolder', 'photoSort', 'photoQuery', 'photoFrom', 'photoTo']
+  function resetPhotoFilterInputs() {
+    ['photoYear', 'photoMonth', 'photoCamera', 'photoFolder', 'photoQuery', 'photoFrom', 'photoTo']
       .forEach((id) => { document.getElementById(id).value = ''; });
+    document.getElementById('photoSort').value = 'random';
+    document.getElementById('photoLiked').checked = false;
+    photoState.dir = null;
+    renderDirChip();
+  }
+
+  function clearPhotoFilters() {
+    resetPhotoFilterInputs();
     onPhotoYearChange();
+  }
+
+  function reshufflePhotos() {
+    photoState.seed = Math.floor(Math.random() * 2147483647);
+    document.getElementById('photoSort').value = 'random';
+    reloadPhotos();
+  }
+
+  function renderDirChip() {
+    const el = document.getElementById('photoDirChip');
+    el.innerHTML = photoState.dir
+      ? `<span class="photo-chip">📁 ${escapeHtml(photoState.dir.label)} <button type="button" onclick="clearPhotoDir()" title="폴더 필터 해제">✕</button></span>` : '';
+  }
+
+  function clearPhotoDir() {
+    photoState.dir = null;
+    renderDirChip();
+    reloadPhotos();
+  }
+
+  // 폴더 하나의 사진만 보기 (하위 폴더 제외), 촬영 순서대로
+  function openPhotoFolder(key, label) {
+    closePhotoViewer();
+    resetPhotoFilterInputs();
+    photoState.dir = { key, label };
+    document.getElementById('photoSort').value = 'taken_asc';
+    renderDirChip();
+    onPhotoYearChange(false);
+    setPhotoMode('all');
+  }
+
+  function openPhotoFolderEl(el) {
+    openPhotoFolder(decodeURIComponent(el.dataset.key), decodeURIComponent(el.dataset.label));
+  }
+
+  // 그 날짜에 찍은 사진 보기
+  function openPhotoDate(date) {
+    closePhotoViewer();
+    resetPhotoFilterInputs();
+    document.getElementById('photoFrom').value = date;
+    document.getElementById('photoTo').value = date;
+    document.getElementById('photoSort').value = 'taken_asc';
+    onPhotoYearChange(false);
+    setPhotoMode('all');
+  }
+
+  function folderLabel(media, dir) {
+    return `${media}:${dir || '(최상위)'}`;
+  }
+
+  async function renderFolderList() {
+    const results = document.getElementById('photoResults');
+    if (!photoState.folders) {
+      const data = await readApiJson(await fetch(`/api/photos/folders?${photoParams()}`));
+      photoState.folders = data.folders || [];
+    }
+    const q = document.getElementById('photoFolderQuery').value.trim().toLowerCase();
+    const sort = document.getElementById('photoFolderSort').value;
+    let list = photoState.folders.filter((f) => !q || f.dir.toLowerCase().includes(q));
+    if (sort === 'recent') list = [...list].sort((a, b) => (b.last || '').localeCompare(a.last || ''));
+    if (sort === 'count') list = [...list].sort((a, b) => b.count - a.count);
+    const card = (f) => {
+      const parts = f.dir.split('/');
+      const name = parts.pop() || '(최상위)';
+      const range = f.first ? (f.first.slice(0, 10) === (f.last || '').slice(0, 10) ? f.first.slice(0, 10) : `${f.first.slice(0, 10)} ~ ${(f.last || '').slice(0, 10)}`) : '촬영일 없음';
+      return `<div class="photo-folder-card" data-key="${encodeURIComponent(f.key)}" data-label="${encodeURIComponent(folderLabel(f.media, f.dir))}" onclick="openPhotoFolderEl(this)" title="${escapeHtml(folderLabel(f.media, f.dir))}">
+        <div class="cover">${f.cover ? `<img loading="lazy" src="${photoImgUrl(f.cover)}" alt="" onerror="this.remove()">` : ''}</div>
+        <div class="meta"><b>${escapeHtml(name)}</b><div class="parent">${escapeHtml(f.media + ':' + parts.join('/'))}</div>${f.count.toLocaleString()}장 · ${range}</div></div>`;
+    };
+    results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">폴더 ${list.length.toLocaleString()}개 — 누르면 그 폴더 사진을 촬영 순서대로 봅니다</p>
+      <div class="photo-folder-grid">${list.map(card).join('')}</div>`;
+  }
+
+  async function renderFolderOverlaps(container) {
+    let data;
+    try { data = await readApiJson(await fetch(`/api/photos/folder-overlaps?${photoParams({ limit: 30 })}`)); } catch (e) { return; }
+    photoState.overlaps = data.pairs || [];
+    if (!photoState.overlaps.length) return;
+    const link = (key, media, dir) => `<a data-key="${encodeURIComponent(key)}" data-label="${encodeURIComponent(folderLabel(media, dir))}" onclick="openPhotoFolderEl(this)">${escapeHtml(dir || '(최상위)')}</a>`;
+    const rows = photoState.overlaps.map((o, i) => {
+      if (o.a === o.b) {
+        return `<tr><td style="text-align:right;white-space:nowrap;"><b>${o.shared}</b>개</td>
+          <td colspan="2">${link(o.a_key, o.media, o.a)} <span style="color:#64748b;">[${o.a_count}장] — 같은 폴더 안의 사본 (아래 목록에서 정리)</span></td></tr>`;
+      }
+      const btn = (side) => photoState.admin
+        ? `<br><button type="button" class="photo-cleanup-btn" onclick="cleanupFolderOverlap(${i}, '${side}')">이 폴더의 사본 ${o.shared}장 정리</button>` : '';
+      return `<tr><td style="text-align:right;white-space:nowrap;"><b>${o.shared}</b>장</td>
+        <td>${link(o.a_key, o.media, o.a)} <span style="color:#64748b;">[${o.a_count}장${o.shared === o.a_count ? ', 전부 겹침' : ''}]</span>${btn('a')}</td>
+        <td>${link(o.b_key, o.media, o.b)} <span style="color:#64748b;">[${o.b_count}장${o.shared === o.b_count ? ', 전부 겹침' : ''}]</span>${btn('b')}</td></tr>`;
+    }).join('');
+    container.insertAdjacentHTML('afterbegin', `<details class="photo-overlaps" open>
+      <summary>📂 같은 사진이 많이 겹치는 폴더 (폴더째 복사된 경우)</summary>
+      <p style="color:#64748b;margin-top:6px;">폴더 이름을 누르면 그 폴더 사진을 봅니다.${photoState.admin ? ' "이 폴더의 사본 정리"는 반대쪽 폴더에도 있는 사진만 정리함으로 옮기고, 이 폴더에만 있는 사진은 남깁니다.' : ''}</p>
+      <table>${rows}</table></details>`);
+  }
+
+  async function cleanupFolderOverlap(i, side) {
+    const o = photoState.overlaps[i];
+    const remove = side === 'a' ? o.a : o.b;
+    const keep = side === 'a' ? o.b : o.a;
+    if (!confirm(`${folderLabel(o.media, remove)} 에서\n${folderLabel(o.media, keep)} 에도 있는 사진 ${o.shared}장을 정리함으로 옮길까요?\n\n이 폴더에만 있는 사진은 남고, 정리함에서 되돌릴 수 있습니다.`)) return;
+    const resp = await fetch('/api/photos/cleanup/folder', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ media_id: o.media_id, keep_dir: keep, remove_dir: remove }) });
+    const data = await readApiJson(resp);
+    if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
+    alert(cleanupSummary(data));
+    photoState.folders = null;
+    reloadPhotos();
   }
 
   function reloadPhotos() {
@@ -2138,13 +2292,14 @@
     if (bestId !== null && item.id === bestId) cls.push('best');
     if (item.sensitive) cls.push('sensitive');
     if (photoState.selected.has(item.id)) cls.push('selected');
+    if (item.liked) cls.push('liked');
     const cap = item.taken_at ? item.taken_at.slice(0, 10) : (item.file_name || '');
     const badge = (item.file_count > 1 ? `<span class="photo-badge">${item.file_count}곳</span>` : '') +
       (bestId !== null && item.id === bestId ? '<span class="photo-best">⭐ 추천</span>' : '');
     const sharp = item.sharpness != null ? ` · 선명도 ${Math.round(item.sharpness)}` : '';
     return `<div class="${cls.join(' ')}" data-id="${item.id}" onclick="onPhotoClick(${item.id}, this)" title="${escapeHtml((item.path || '') + sharp)}">
       <img loading="lazy" src="${photoImgUrl(item.id, 's', item.rotation)}" alt="" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'photo-noimg',textContent:'미리보기 없음'}))">
-      ${badge}${extra}<div class="photo-cap">${escapeHtml(cap)}</div></div>`;
+      ${badge}${extra}<button type="button" class="photo-like-btn" onclick="event.stopPropagation(); toggleLike(${item.id})" title="좋아요">${item.liked ? '♥' : '♡'}</button><div class="photo-cap">${escapeHtml(cap)}</div></div>`;
   }
 
   async function loadMorePhotos(reset = false) {
@@ -2169,6 +2324,7 @@
             <button type="button" onclick="cleanupAllDuplicates()">보이는 묶음 모두 정리</button></p>` : '');
         html = data.groups.map(duplicateGroupHtml).join('');
         results.insertAdjacentHTML('beforeend', html);
+        if (reset) await renderFolderOverlaps(results);
         hasMore = photoState.page * 30 < data.total;
       } else if (photoState.mode === 'similar') {
         url = `/api/photos/similar?${photoParams({ page: photoState.page, per_page: 15 })}`;
@@ -2179,6 +2335,8 @@
         hasMore = photoState.page * 15 < data.total;
       } else if (photoState.mode === 'trash') {
         await renderPhotoTrash(results);
+      } else if (photoState.mode === 'folders') {
+        await renderFolderList();
       }
       photoState.page += 1;
       moreBtn.style.display = hasMore ? '' : 'none';
@@ -2219,7 +2377,17 @@
         <button type="button" onclick="rotatePhoto(${d.id}, 90)" title="오른쪽으로 90°">⟳ 오른쪽</button>
         <button type="button" onclick="rotatePhoto(${d.id}, 180)">180°</button>
         <span style="color:#64748b;">원본 파일은 그대로 두고 보기만 돌립니다</span></p>` : '';
-    info.innerHTML = rotateBar + `<dl>
+    const liveFile = (d.files || []).find((f) => !f.missing) || (d.files || [])[0];
+    const dirOf = (rel) => (rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '');
+    const shotDate = d.taken_at ? d.taken_at.slice(0, 10) : (liveFile && liveFile.modified_at ? liveFile.modified_at.slice(0, 10) : null);
+    const folderBtn = liveFile
+      ? `<button type="button" data-key="${encodeURIComponent(liveFile.media_id + ':' + dirOf(liveFile.rel_path))}" data-label="${encodeURIComponent(folderLabel(liveFile.media, dirOf(liveFile.rel_path)))}" onclick="openPhotoFolderEl(this)" title="${escapeHtml(folderLabel(liveFile.media, dirOf(liveFile.rel_path)))}">📁 이 폴더 사진</button>` : '';
+    const dateBtn = shotDate ? `<button type="button" onclick="openPhotoDate('${shotDate}')">📅 ${shotDate} 사진</button>` : '';
+    const actions = `<div class="photo-viewer-actions">
+        <button type="button" id="photoViewerLike" onclick="toggleLike(${d.id})">${d.liked ? '♥ 좋아요 취소' : '♡ 좋아요'}</button>${folderBtn}${dateBtn}</div>`;
+    photoState.liked = photoState.liked || {};
+    photoState.liked[d.id] = !!d.liked;
+    info.innerHTML = actions + rotateBar + `<dl>
       ${row('촬영일', d.taken_at)}${row('크기', d.width && `${d.width} × ${d.height}`)}${row('파일 크기', d.size_bytes && `${(d.size_bytes / 1e6).toFixed(2)}MB`)}
       ${row('형식', d.format)}${row('카메라', [d.camera_make, d.camera_model].filter(Boolean).join(' '))}${row('렌즈', d.lens_model)}
       ${row('노출', [d.exposure_time && d.exposure_time + 's', d.f_number && 'f/' + d.f_number, d.iso && 'ISO ' + d.iso, d.focal_length && d.focal_length + 'mm'].filter(Boolean).join(' · '))}
@@ -2229,6 +2397,23 @@
     </dl>
     ${photoState.admin ? `<p style="margin-top:12px;"><button type="button" onclick="markPhotos([${d.id}], ${!d.sensitive}).then(closePhotoViewer)">${d.sensitive ? '민감 해제' : '🔒 민감 사진으로 지정'}</button></p>` : ''}
     <details style="margin-top:10px;"><summary>EXIF 전체 (${Object.keys(d.exif || {}).length})</summary><pre style="white-space:pre-wrap;font-size:11px;">${escapeHtml(JSON.stringify(d.exif, null, 1))}</pre></details>`;
+  }
+
+  async function toggleLike(id) {
+    photoState.liked = photoState.liked || {};
+    const cell = document.querySelector(`.photo-cell[data-id="${id}"]`);
+    const current = id in photoState.liked ? photoState.liked[id] : !!(cell && cell.classList.contains('liked'));
+    const resp = await fetch(`/api/photos/${id}/like`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ liked: !current }) });
+    const data = await readApiJson(resp);
+    if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
+    photoState.liked[id] = data.liked;
+    document.querySelectorAll(`.photo-cell[data-id="${id}"]`).forEach((c) => {
+      c.classList.toggle('liked', data.liked);
+      const b = c.querySelector('.photo-like-btn');
+      if (b) b.textContent = data.liked ? '♥' : '♡';
+    });
+    const vb = document.getElementById('photoViewerLike');
+    if (vb && document.getElementById('photoViewer').style.display !== 'none') vb.textContent = data.liked ? '♥ 좋아요 취소' : '♡ 좋아요';
   }
 
   async function rotatePhoto(id, degrees) {

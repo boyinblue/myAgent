@@ -175,6 +175,7 @@ CREATE TABLE IF NOT EXISTS photo_flags (
     sha256 TEXT PRIMARY KEY,
     sensitive INTEGER DEFAULT 0,        -- 1이면 대시보드 목록·썸네일에서 숨김
     rotation INTEGER DEFAULT 0,         -- 보여줄 때 시계 방향으로 더 돌릴 각도 (0/90/180/270). 원본 파일은 그대로
+    liked INTEGER DEFAULT 0,            -- 좋아요
     note TEXT,
     updated_at TEXT
 );
@@ -243,8 +244,9 @@ def migrate(conn):
         if col not in cols:
             conn.execute(f"ALTER TABLE photos ADD COLUMN {col} {typ}")
     flag_cols = {r[1] for r in conn.execute("PRAGMA table_info(photo_flags)")}
-    if flag_cols and "rotation" not in flag_cols:
-        conn.execute("ALTER TABLE photo_flags ADD COLUMN rotation INTEGER DEFAULT 0")
+    for col in ("rotation", "liked"):
+        if flag_cols and col not in flag_cols:
+            conn.execute(f"ALTER TABLE photo_flags ADD COLUMN {col} INTEGER DEFAULT 0")
     conn.commit()
 
 
@@ -578,19 +580,20 @@ def iter_files(root, excludes, extensions):
 
 
 def carry_flags(conn, old_photo_id, new_photo_id):
-    """같은 경로의 파일 내용이 바뀌었을 때(다른 프로그램에서 회전·편집 등) 예전 사진의 민감 표시를
+    """같은 경로의 파일 내용이 바뀌었을 때(다른 프로그램에서 회전·편집 등) 예전 사진의 민감 표시·좋아요를
     새 사진으로 옮깁니다. 보기 회전(rotation)은 파일 자체가 바뀌었으니 옮기지 않습니다. 옮겼으면 True."""
     old = conn.execute(
-        """SELECT fl.sensitive, fl.note FROM photo_flags fl JOIN photos p ON p.sha256 = fl.sha256
-           WHERE p.id = ? AND fl.sensitive = 1""", (old_photo_id,)).fetchone()
+        """SELECT fl.sensitive, fl.liked, fl.note FROM photo_flags fl JOIN photos p ON p.sha256 = fl.sha256
+           WHERE p.id = ? AND (fl.sensitive = 1 OR fl.liked = 1)""", (old_photo_id,)).fetchone()
     if not old:
         return False
     new_sha = conn.execute("SELECT sha256 FROM photos WHERE id = ?", (new_photo_id,)).fetchone()[0]
     conn.execute(
-        """INSERT INTO photo_flags (sha256, sensitive, note, updated_at) VALUES (?, 1, ?, ?)
-           ON CONFLICT(sha256) DO UPDATE SET sensitive = 1, note = COALESCE(photo_flags.note, excluded.note),
-               updated_at = excluded.updated_at""",
-        (new_sha, old["note"], now_iso()))
+        """INSERT INTO photo_flags (sha256, sensitive, liked, note, updated_at) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(sha256) DO UPDATE SET sensitive = MAX(COALESCE(photo_flags.sensitive, 0), excluded.sensitive),
+               liked = MAX(COALESCE(photo_flags.liked, 0), excluded.liked),
+               note = COALESCE(photo_flags.note, excluded.note), updated_at = excluded.updated_at""",
+        (new_sha, old["sensitive"] or 0, old["liked"] or 0, old["note"], now_iso()))
     return True
 
 
@@ -818,6 +821,53 @@ def _remove_empty_dirs(top):
             os.rmdir(dirpath)  # 비어 있을 때만 지워짐
         except OSError:
             pass
+
+
+def folder_of(rel_path):
+    return rel_path.rsplit("/", 1)[0] if "/" in rel_path else ""
+
+
+def shuffle_key(photo_id, seed):
+    """seed 마다 다른 순서를 만드는 32비트 섞기 값 (같은 seed 면 항상 같은 순서라 '더 보기'가 이어짐)."""
+    x = (int(photo_id) * 0x9E3779B1 + int(seed)) & 0xFFFFFFFF
+    x ^= x >> 16
+    x = (x * 0x85EBCA6B) & 0xFFFFFFFF
+    x ^= x >> 13
+    x = (x * 0xC2B2AE35) & 0xFFFFFFFF
+    return x ^ (x >> 16)
+
+
+def folder_overlaps(conn, allowed_ids=None, limit=50):
+    """같은 사진(SHA-256)을 함께 가진 폴더 쌍을 공유 사진 수가 많은 순으로.
+    같은 매체 안만 셉니다 (다른 매체 사본은 백업). a == b 면 한 폴더 안에 사본이 있는 경우."""
+    rows = conn.execute("""SELECT f.photo_id, f.media_id, m.name, f.rel_path FROM photo_files f
+                           JOIN media m ON m.id = f.media_id WHERE f.missing = 0""").fetchall()
+    counts = defaultdict(int)
+    by_photo = defaultdict(list)
+    names = {}
+    for r in rows:
+        if allowed_ids is not None and r["photo_id"] not in allowed_ids:
+            continue
+        d = folder_of(r["rel_path"])
+        counts[(r["media_id"], d)] += 1
+        by_photo[(r["photo_id"], r["media_id"])].append(d)
+        names[r["media_id"]] = r["name"]
+    pairs = defaultdict(int)
+    for (pid, mid), dirs in by_photo.items():
+        if len(dirs) < 2:
+            continue
+        uniq = sorted(set(dirs))
+        for d in uniq:
+            if dirs.count(d) > 1:
+                pairs[(mid, d, d)] += dirs.count(d) - 1
+        for i in range(len(uniq)):
+            for j in range(i + 1, len(uniq)):
+                pairs[(mid, uniq[i], uniq[j])] += 1
+    out = [{"media_id": mid, "media": names[mid], "a": a, "b": b, "shared": n,
+            "a_count": counts[(mid, a)], "b_count": counts[(mid, b)]}
+           for (mid, a, b), n in pairs.items()]
+    out.sort(key=lambda x: (-x["shared"], x["a"], x["b"]))
+    return out[:limit]
 
 
 def cmd_trash(conn):

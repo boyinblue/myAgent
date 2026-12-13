@@ -32,6 +32,7 @@ _schema_ready = {}
 
 SENSITIVE_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.sensitive = 1)"
 ROTATION_SQL = "COALESCE((SELECT fl.rotation FROM photo_flags fl WHERE fl.sha256 = p.sha256), 0)"
+LIKED_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.liked = 1)"
 
 
 def register_photo_routes(app, is_authenticated, is_admin):
@@ -46,6 +47,7 @@ def _db():
         return None, cfg
     conn = sqlite3.connect(cfg["db_path"], timeout=10)
     conn.row_factory = sqlite3.Row
+    conn.create_function("shuffle_key", 2, pix.shuffle_key, deterministic=True)
     if not _schema_ready.get(str(cfg["db_path"])):
         conn.executescript(pix.SCHEMA)  # photo_flags 등 새 테이블 보장 (프로세스당 1회)
         pix.migrate(conn)
@@ -125,6 +127,22 @@ def _filters():
                 continue
             where.append(f"{date_expr} {op} ?")
             params.append(v)
+    if a.get("dir") is not None and ":" in a.get("dir", ""):
+        # 정확히 그 폴더 바로 아래 파일 (하위 폴더 제외). 값: "<media_id>:<폴더>" (매체 루트는 "<media_id>:")
+        mid, _, d = a["dir"].partition(":")
+        d = d.strip("/")
+        if mid.isdigit():
+            if d:
+                esc = d.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                where.append("EXISTS (SELECT 1 FROM photo_files f2 WHERE f2.photo_id = p.id AND f2.missing = 0 AND f2.media_id = ? "
+                             "AND f2.rel_path LIKE ? ESCAPE '\\' AND f2.rel_path NOT LIKE ? ESCAPE '\\')")
+                params += [int(mid), esc + "/%", esc + "/%/%"]
+            else:
+                where.append("EXISTS (SELECT 1 FROM photo_files f2 WHERE f2.photo_id = p.id AND f2.missing = 0 AND f2.media_id = ? "
+                             "AND f2.rel_path NOT LIKE '%/%')")
+                params.append(int(mid))
+    if a.get("liked") == "1":
+        where.append(LIKED_SQL)
     if a.get("gps") == "1":
         where.append("p.gps_latitude IS NOT NULL")
     return where, params
@@ -146,6 +164,7 @@ def _photo_summary(conn, row, admin):
         "file_name": f["rel_path"].rsplit("/", 1)[-1] if f else None,
         "sharpness": row["sharpness"],
         "rotation": row["rotation"] or 0,
+        "liked": bool(row["liked"]),
     }
     if admin:
         item["sensitive"] = bool(row["sensitive"])
@@ -155,7 +174,7 @@ def _photo_summary(conn, row, admin):
 SUMMARY_SELECT = f"""
     SELECT p.id, p.sha256, p.taken_at, p.width, p.height, p.camera_model, p.size_bytes, p.sharpness,
            (SELECT COUNT(*) FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0) AS file_count,
-           {SENSITIVE_SQL} AS sensitive, {ROTATION_SQL} AS rotation
+           {SENSITIVE_SQL} AS sensitive, {ROTATION_SQL} AS rotation, {LIKED_SQL} AS liked
     FROM photos p
 """
 
@@ -219,6 +238,7 @@ def api_photo_facets():
             "folders": [{"value": k, "count": v} for k, v in sorted(folders.items())],
             "admin": _auth["is_admin"](),
             "last_scan": conn.execute("SELECT MAX(last_scan_finished_at) FROM media").fetchone()[0],
+            "liked": conn.execute(f"SELECT COUNT(*) {base} AND {LIKED_SQL}").fetchone()[0],
             "scan_running": pix.scan_running(),
         })
     finally:
@@ -238,9 +258,11 @@ def api_photos():
         where, params = _filters()
         where += [_visibility_clause(), "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"]
         where_sql = " AND ".join(where)
+        seed = request.args.get("seed", 0, type=int) & 0xFFFFFFFF
         order = {
             "taken_asc": "p.taken_at IS NULL, p.taken_at ASC, p.id",
             "size_desc": "p.size_bytes DESC",
+            "random": f"shuffle_key(p.id, {seed})",
         }.get(request.args.get("sort"), "p.taken_at IS NULL, p.taken_at DESC, p.id DESC")
         total = conn.execute(f"SELECT COUNT(*) FROM photos p WHERE {where_sql}", params).fetchone()[0]
         rows = conn.execute(f"{SUMMARY_SELECT} WHERE {where_sql} ORDER BY {order} LIMIT ? OFFSET ?",
@@ -331,7 +353,8 @@ def api_photo_similar():
 
 
 def _get_visible_photo(conn, photo_id):
-    row = conn.execute(f"SELECT p.*, {SENSITIVE_SQL} AS sensitive, {ROTATION_SQL} AS rotation FROM photos p WHERE p.id = ?",
+    row = conn.execute(f"SELECT p.*, {SENSITIVE_SQL} AS sensitive, {ROTATION_SQL} AS rotation, {LIKED_SQL} AS liked "
+                       "FROM photos p WHERE p.id = ?",
                        (photo_id,)).fetchone()
     if row is None:
         return None
@@ -352,12 +375,13 @@ def api_photo_detail(photo_id):
         if row is None:
             return jsonify({"error": "not found"}), 404
         detail = {k: row[k] for k in row.keys() if k not in ("exif_json", "sensitive")}
+        detail["liked"] = bool(row["liked"])
         try:
             detail["exif"] = json.loads(row["exif_json"]) if row["exif_json"] else {}
         except ValueError:
             detail["exif"] = {}
         detail["files"] = [dict(f) for f in conn.execute(
-            """SELECT f.id, m.name AS media, f.rel_path, f.size_bytes, f.modified_at, f.missing
+            """SELECT f.id, f.media_id, m.name AS media, f.rel_path, f.size_bytes, f.modified_at, f.missing
                FROM photo_files f JOIN media m ON m.id = f.media_id WHERE f.photo_id = ? ORDER BY f.missing, m.name""",
             (photo_id,))]
         if _auth["is_admin"]():
@@ -704,3 +728,143 @@ def api_photo_scan_status():
         finally:
             conn.close()
     return jsonify({"running": pix.scan_running(), "last_scan": last, "log": _scan_log_tail()})
+
+
+# ---------------------------------------------------------------- 좋아요 · 폴더별 보기 · 중복 폴더
+
+@bp.route("/api/photos/<int:photo_id>/like", methods=["POST"])
+def api_photo_like(photo_id):
+    """좋아요 표시/해제 (로그인한 사용자). body: {liked: true|false}. 사진 내용(sha256) 기준이라 사본 모두에 적용."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    liked = 1 if (request.get_json(silent=True) or {}).get("liked", True) else 0
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        row = _get_visible_photo(conn, photo_id)
+        if row is None:
+            return jsonify({"error": "not found"}), 404
+        conn.execute(
+            """INSERT INTO photo_flags (sha256, liked, updated_at) VALUES (?, ?, ?)
+               ON CONFLICT(sha256) DO UPDATE SET liked = excluded.liked, updated_at = excluded.updated_at""",
+            (row["sha256"], liked, datetime.now(timezone.utc).isoformat(timespec="seconds")))
+        conn.commit()
+        return jsonify({"success": True, "liked": bool(liked)})
+    finally:
+        conn.close()
+
+
+def _visible_live_ids(conn):
+    return {r[0] for r in conn.execute(
+        f"""SELECT p.id FROM photos p WHERE {_visibility_clause()}
+            AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)""")}
+
+
+@bp.route("/api/photos/folders")
+def api_photo_folders():
+    """사진이 바로 들어 있는 폴더 목록: 사진 수, 촬영 기간, 표지 사진."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"folders": []})
+    try:
+        allowed = _visible_live_ids(conn)
+        folders = {}
+        for r in conn.execute(
+                """SELECT f.photo_id, f.media_id, m.name, f.rel_path, p.taken_at, p.sharpness, {liked} AS liked
+                   FROM photo_files f JOIN media m ON m.id = f.media_id JOIN photos p ON p.id = f.photo_id
+                   WHERE f.missing = 0""".format(liked=LIKED_SQL)):
+            if r["photo_id"] not in allowed:
+                continue
+            key = (r["media_id"], pix.folder_of(r["rel_path"]))
+            f = folders.get(key)
+            if f is None:
+                f = folders[key] = {"key": f"{key[0]}:{key[1]}", "media": r["name"], "dir": key[1], "ids": set(),
+                                    "first": None, "last": None, "cover": None, "cover_score": None}
+            if r["photo_id"] in f["ids"]:
+                continue
+            f["ids"].add(r["photo_id"])
+            t = r["taken_at"]
+            if t:
+                f["first"] = min(f["first"] or t, t)
+                f["last"] = max(f["last"] or t, t)
+            # 표지: 좋아요한 사진 우선, 그다음 가장 선명한 사진
+            score = (1 if r["liked"] else 0, r["sharpness"] or 0)
+            if f["cover_score"] is None or score > f["cover_score"]:
+                f["cover"], f["cover_score"] = r["photo_id"], score
+        out = [{"key": f["key"], "media": f["media"], "dir": f["dir"], "count": len(f["ids"]),
+                "first": f["first"], "last": f["last"], "cover": f["cover"]} for f in folders.values()]
+        out.sort(key=lambda x: (x["media"], x["dir"]))
+        return jsonify({"folders": out})
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/folder-overlaps")
+def api_photo_folder_overlaps():
+    """같은 사진을 많이 함께 가진 폴더 쌍 (폴더째 복사된 경우를 찾기 위함)."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"pairs": []})
+    try:
+        pairs = pix.folder_overlaps(conn, _visible_live_ids(conn), limit=min(200, request.args.get("limit", 30, type=int)))
+        for p in pairs:
+            p["a_key"], p["b_key"] = f"{p['media_id']}:{p['a']}", f"{p['media_id']}:{p['b']}"
+        return jsonify({"pairs": pairs})
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/cleanup/folder", methods=["POST"])
+def api_cleanup_folder():
+    """폴더 단위 중복 정리 (관리자). body: {media_id, keep_dir, remove_dir}
+    remove_dir 바로 아래 파일 중 keep_dir 에 같은 사진(SHA-256)이 실제로 있는 파일만 정리함으로 옮깁니다.
+    remove_dir 에만 있는 사진은 그대로 둡니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = request.get_json(silent=True) or {}
+    try:
+        media_id = int(body.get("media_id"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "media_id 가 필요합니다"}), 400
+    keep_dir = str(body.get("keep_dir") or "").strip("/")
+    remove_dir = str(body.get("remove_dir") or "").strip("/")
+    if keep_dir == remove_dir:
+        return jsonify({"error": "남길 폴더와 정리할 폴더가 같습니다"}), 400
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        files = conn.execute("SELECT id, photo_id, rel_path FROM photo_files WHERE media_id = ? AND missing = 0",
+                             (media_id,)).fetchall()
+        keep_by_photo = {}
+        for f in files:
+            if pix.folder_of(f["rel_path"]) == keep_dir:
+                keep_by_photo.setdefault(f["photo_id"], f["rel_path"])
+        media_row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
+        root = _media_root(cfg, media_row) if media_row else None
+        if root is None:
+            return jsonify({"error": "매체가 연결되어 있지 않습니다"}), 409
+        remove, kept, no_keeper = [], {}, 0
+        for f in files:
+            if pix.folder_of(f["rel_path"]) != remove_dir or f["photo_id"] not in keep_by_photo:
+                continue
+            keep_rel = keep_by_photo[f["photo_id"]]
+            if not (root / keep_rel).is_file():  # 남길 쪽 파일이 실제로 있어야 정리
+                no_keeper += 1
+                continue
+            remove.append(f["id"])
+            kept[f["photo_id"]] = (f["photo_id"], keep_rel)
+        if not remove:
+            return jsonify({"success": True, "moved": 0, "skipped": [], "batch": None})
+        batch = pix.new_batch("duplicate")
+        res = pix.trash_files(conn, cfg, remove, "duplicate", batch, kept)
+        res["skipped"] += [("(남길 폴더에 파일이 없음)", f"{no_keeper}개")] if no_keeper else []
+        return _cleanup_result(res, batch)
+    finally:
+        conn.close()
