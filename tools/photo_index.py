@@ -37,6 +37,46 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = Path(os.environ.get("PHOTO_INDEX_CONFIG", PROJECT_ROOT / "config.json"))
+SCAN_LOCK = PROJECT_ROOT / ".runtime" / "photo_scan.lock"
+SCAN_LOG = PROJECT_ROOT / "logs" / "photo_scan.log"
+
+
+def acquire_scan_lock():
+    """스캔·재계산이 동시에 두 번 돌지 않도록 하는 잠금. 잡으면 파일 핸들, 이미 실행 중이면 None.
+    (fcntl 이 없는 Windows 에서는 잠금 없이 진행)"""
+    SCAN_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(SCAN_LOCK, "a+")
+    try:
+        import fcntl
+    except ImportError:
+        return fh
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    fh.seek(0)
+    fh.truncate()
+    fh.write(f"{os.getpid()} {datetime.now().isoformat(timespec='seconds')}\n")
+    fh.flush()
+    return fh
+
+
+def scan_running():
+    """다른 프로세스가 스캔 잠금을 잡고 있으면 True."""
+    if not SCAN_LOCK.exists():
+        return False
+    try:
+        import fcntl
+    except ImportError:
+        return False
+    with open(SCAN_LOCK, "a+") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        fcntl.flock(fh, fcntl.LOCK_UN)
+    return False
 
 DEFAULT_EXTENSIONS = [
     ".jpg", ".jpeg", ".png", ".heic", ".heif", ".gif", ".webp", ".bmp", ".tif", ".tiff",
@@ -614,13 +654,17 @@ def scan_medium(conn, m, cfg, limit=0):
 
     if not limit:
         gone = [rel for rel in known if rel not in seen]
+        newly = 0
         for rel in gone:
-            conn.execute("UPDATE photo_files SET missing = 1 WHERE media_id = ? AND rel_path = ?", (media_id, rel))
+            newly += conn.execute("UPDATE photo_files SET missing = 1 WHERE media_id = ? AND rel_path = ? AND missing = 0",
+                                  (media_id, rel)).rowcount
         stats["missing"] = len(gone)
+        stats["newly_missing"] = newly
         conn.execute("UPDATE media SET last_scan_finished_at = ? WHERE id = ?", (now_iso(), media_id))
     conn.commit()
     print(f"[+] {m['name']} 완료 ({time.time() - t0:.0f}초): " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
-    return stats["new_photos"] > 0 or stats.get("missing", 0) > 0
+    # 비슷한 사진 쌍은 새 사진이 생기거나 파일이 새로 사라졌을 때만 다시 계산
+    return stats["new_photos"] > 0 or stats.get("newly_missing", 0) > 0
 
 
 # ---------------------------------------------------------------- 정리 (격리 폴더로 이동 / 되돌리기)
@@ -1028,6 +1072,13 @@ def main():
     args = parser.parse_args()
 
     cfg = load_config()
+    lock = None
+    if args.cmd in ("scan", "rehash", "quality", "pairs"):
+        lock = acquire_scan_lock()
+        if lock is None:
+            print(f"[i] 다른 사진 스캔이 실행 중이라 건너뜁니다 ({SCAN_LOCK})")
+            return 0
+        print(f"[*] {datetime.now().isoformat(timespec='seconds')} {args.cmd} 시작", flush=True)
     conn = connect(cfg["db_path"])
     if args.cmd == "media":
         cmd_media(conn, cfg)

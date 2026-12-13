@@ -145,6 +145,7 @@
     .photo-trash-table { width: 100%; border-collapse: collapse; font-size: 13px; }
     .photo-trash-table th, .photo-trash-table td { border-bottom: 1px solid #e2e8f0; padding: 6px 8px; text-align: left; }
     .photo-rotate { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+    .photo-scan-status { font-size: 12px; color: #475569; max-width: 360px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .photo-date { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; color: #475569; }
     .photo-cell .photo-noimg { display: flex; height: 100%; align-items: center; justify-content: center; color: #94a3b8; font-size: 12px; text-align: center; padding: 6px; }
     .photo-group { border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px; margin-bottom: 12px; }
@@ -997,6 +998,8 @@
             <button type="button" id="photoMarkBtn" style="display:none;" onclick="markSelectedPhotos(true)">🔒 민감 지정</button>
             <button type="button" id="photoUnmarkBtn" style="display:none;" onclick="markSelectedPhotos(false)">해제</button>
             <button type="button" id="photoFolderMarkBtn" onclick="markFolderSensitive()" title="선택한 폴더의 모든 사진">🔒 폴더 전체 민감 지정</button>
+            <button type="button" id="photoScanBtn" onclick="startPhotoScan()" title="외장하드를 다시 읽어 새로 생기거나 지워진 사진을 반영 (매일 04:30 자동)">🔄 스캔</button>
+            <span id="photoScanStatus" class="photo-scan-status"></span>
           </span>
           <button type="button" id="photoAdminLoginBtn" onclick="photoAdminLogin()" style="margin-left:auto;">관리자</button>
         </div>
@@ -2086,7 +2089,10 @@
     photoState.facets = data;
     document.getElementById('photoSummary').textContent =
       `사진 ${data.total.toLocaleString()}장 · 여러 곳에 있는 같은 사진 ${data.duplicates.toLocaleString()}장` +
-      (data.media.length ? ` · 매체: ${data.media.map((m) => m.label).join(', ')}` : '');
+      (data.media.length ? ` · 매체: ${data.media.map((m) => m.label).join(', ')}` : '') +
+      (data.last_scan ? ` · 마지막 스캔 ${formatScanTime(data.last_scan)}` : '') +
+      (data.scan_running ? ' · 🔄 스캔 중' : '');
+    if (data.scan_running && photoState.admin && !photoState.scanTimer) pollPhotoScan();
     fillSelect('photoYear', data.years, (y) => `${y.value === 'none' ? '촬영일 없음' : y.value + '년'} (${y.count})`);
     fillSelect('photoCamera', data.cameras, (c) => `${c.value === 'none' ? '카메라 정보 없음' : c.value} (${c.count})`);
     fillSelect('photoFolder', data.folders, (f) => `${f.value.includes('/') ? '　└ ' + f.value.split('/').slice(1).join('/') : f.value} (${f.count})`);
@@ -2347,6 +2353,46 @@
     if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
     alert(cleanupSummary(data, '원래 위치로 되돌렸습니다'));
     reloadPhotos();
+  }
+
+  function formatScanTime(iso) {
+    const d = new Date(iso);
+    return isNaN(d) ? iso : d.toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  }
+
+  async function startPhotoScan() {
+    const resp = await fetch('/api/photos/scan', { method: 'POST' });
+    const data = await readApiJson(resp);
+    if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
+    photoState.scanStartedAt = Date.now();
+    pollPhotoScan();
+  }
+
+  async function pollPhotoScan() {
+    clearTimeout(photoState.scanTimer);
+    const btn = document.getElementById('photoScanBtn');
+    const status = document.getElementById('photoScanStatus');
+    let data;
+    try { data = await readApiJson(await fetch('/api/photos/scan/status')); } catch (e) { data = { running: false, log: [] }; }
+    const last = (data.log || []).slice(-1)[0] || '';
+    // 시작 직후 몇 초는 잠금을 잡기 전이라 running=false 일 수 있어 기다립니다
+    const starting = photoState.scanStartedAt && Date.now() - photoState.scanStartedAt < 8000;
+    if (data.running || starting) {
+      btn.disabled = true;
+      status.textContent = '🔄 스캔 중… ' + last.replace(/^\[.\]\s*/, '').slice(0, 80);
+      photoState.scanTimer = setTimeout(pollPhotoScan, 3000);
+      return;
+    }
+    btn.disabled = false;
+    photoState.scanTimer = null;
+    if (photoState.scanStartedAt) {
+      photoState.scanStartedAt = null;
+      status.textContent = '✅ 스캔 완료' + (data.last_scan ? ` (${formatScanTime(data.last_scan)})` : '');
+      reloadPhotos();
+      loadPhotoFacets();
+    } else {
+      status.textContent = '';
+    }
   }
 
   function closePhotoViewer() {

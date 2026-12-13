@@ -7,6 +7,8 @@
 import io
 import json
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -216,6 +218,8 @@ def api_photo_facets():
             "media": media,
             "folders": [{"value": k, "count": v} for k, v in sorted(folders.items())],
             "admin": _auth["is_admin"](),
+            "last_scan": conn.execute("SELECT MAX(last_scan_finished_at) FROM media").fetchone()[0],
+            "scan_running": pix.scan_running(),
         })
     finally:
         conn.close()
@@ -296,7 +300,8 @@ def api_photo_similar():
         show = _show_sensitive()
         pair_count = conn.execute("SELECT COUNT(*) FROM photo_similar_pairs").fetchone()[0]
         flag_state = conn.execute("SELECT COUNT(*), MAX(updated_at) FROM photo_flags WHERE sensitive = 1").fetchone()
-        key = (max_distance, show, pair_count, tuple(flag_state))
+        last_scan = conn.execute("SELECT MAX(last_scan_finished_at) FROM media").fetchone()[0]
+        key = (max_distance, show, pair_count, tuple(flag_state), last_scan)
         groups = _similar_cache.get(key)
         if groups is None:
             allowed = {r[0] for r in conn.execute(
@@ -639,3 +644,63 @@ def api_photo_rotate(photo_id):
         return jsonify({"success": True, "rotation": rotation})
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------- 수동 스캔 (관리자)
+# 매일 04:30 자동 스캔(myagent-photoscan.timer)과 같은 systemd 서비스를 실행합니다.
+# systemd 가 없으면(Windows 등) 별도 프로세스로 실행합니다. 두 스캔이 겹치면 photo_index.py 잠금으로 나중 것은 건너뜁니다.
+
+def _start_scan():
+    try:
+        r = subprocess.run(["systemctl", "--user", "start", "--no-block", "myagent-photoscan.service"],
+                           capture_output=True, text=True, timeout=10)
+        if r.returncode == 0:
+            return "systemd"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    pix.SCAN_LOG.parent.mkdir(parents=True, exist_ok=True)
+    log = open(pix.SCAN_LOG, "a")
+    subprocess.Popen([sys.executable, "-u", str(Path(pix.__file__).resolve()), "scan"], cwd=str(PROJECT_ROOT),
+                     stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    log.close()
+    return "process"
+
+
+def _scan_log_tail(n=6):
+    try:
+        with open(pix.SCAN_LOG, "rb") as fh:
+            fh.seek(0, 2)
+            fh.seek(max(0, fh.tell() - 8192))
+            lines = fh.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return []
+    return [l for l in lines if l.startswith("[")][-n:]
+
+
+@bp.route("/api/photos/scan", methods=["POST"])
+def api_photo_scan():
+    denied = _require_admin()
+    if denied:
+        return denied
+    if pix.scan_running():
+        return jsonify({"success": True, "already_running": True})
+    try:
+        how = _start_scan()
+    except Exception as exc:
+        return jsonify({"error": f"스캔을 시작하지 못했습니다: {exc}"}), 500
+    return jsonify({"success": True, "started": how})
+
+
+@bp.route("/api/photos/scan/status")
+def api_photo_scan_status():
+    denied = _require_admin()
+    if denied:
+        return denied
+    conn, _ = _db()
+    last = None
+    if conn is not None:
+        try:
+            last = conn.execute("SELECT MAX(last_scan_finished_at) FROM media").fetchone()[0]
+        finally:
+            conn.close()
+    return jsonify({"running": pix.scan_running(), "last_scan": last, "log": _scan_log_tail()})

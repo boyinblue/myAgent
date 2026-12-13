@@ -189,6 +189,38 @@ WantedBy=timers.target
 EOF
 
 # ─────────────────────────────────────────────
+# 6. 사진 인덱스 자동 스캔 (매일 04:30, 크롤링 뒤)
+#    직접 지우거나 옮긴 사진을 DB에 반영합니다. 대시보드의 "스캔" 버튼도 이 서비스를 실행하며,
+#    photo_index.py 의 잠금 때문에 두 스캔이 겹치면 나중 것은 건너뜁니다.
+# ─────────────────────────────────────────────
+echo "[*] 사진 자동 스캔 타이머 등록 중..."
+cat << EOF > "$SYSTEMD_USER_DIR/myagent-photoscan.service"
+[Unit]
+Description=myAgent Photo Index Scan
+
+[Service]
+Type=oneshot
+WorkingDirectory=$PROJECT_ROOT
+ExecStart=$PYTHON_BIN -u tools/photo_index.py scan
+Nice=10
+IOSchedulingClass=idle
+StandardOutput=append:$PROJECT_ROOT/logs/photo_scan.log
+StandardError=append:$PROJECT_ROOT/logs/photo_scan.log
+EOF
+
+cat << EOF > "$SYSTEMD_USER_DIR/myagent-photoscan.timer"
+[Unit]
+Description=Scan myAgent photo index daily at 04:30
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+# ─────────────────────────────────────────────
 # systemd 데몬 리로드 및 서비스 활성화
 # ─────────────────────────────────────────────
 systemctl --user daemon-reload
@@ -199,6 +231,7 @@ systemctl --user enable --now myagent-dashboard-reload.path
 systemctl --user enable --now myagent-crawler.timer
 systemctl --user enable --now myagent-digest.timer
 systemctl --user enable --now myagent-backup.timer
+systemctl --user enable --now myagent-photoscan.timer
 
 echo ""
 # 로그인하지 않아도 부팅 시 서비스가 켜지도록 (실패해도 나머지 설정은 유지)
@@ -216,6 +249,8 @@ echo "  systemctl --user status myagent-dashboard-reload.path   # 코드 변경 
 echo "  systemctl --user status myagent-crawler.timer"
 echo "  systemctl --user status myagent-digest.timer"
 echo "  systemctl --user status myagent-backup.timer"
+echo "  systemctl --user status myagent-photoscan.timer"
+echo "  systemctl --user start myagent-photoscan     # 지금 바로 사진 스캔"
 echo "  systemctl --user start myagent-crawler     # 지금 바로 전체 크롤링"
 echo ""
 echo "서비스를 중지/비활성화하려면:"
