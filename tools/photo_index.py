@@ -18,6 +18,7 @@
     python tools/photo_index.py rehash                # 회전·반전 변형 pHash 다시 계산
     python tools/photo_index.py trash                 # 정리한 묶음 목록 (되돌리기는 대시보드에서)
     python tools/photo_index.py purge-trash [--days 30] [--yes]   # 오래된 정리 파일 완전 삭제
+    python tools/photo_index.py thumbs [--workers 3]   # 미리보기 썸네일 미리 만들기 (scan 끝에 자동 실행)
     python tools/photo_index.py quality               # 선명도·노출 점수 계산 (비슷한 사진 추천용)
 """
 
@@ -29,6 +30,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -38,6 +40,9 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = Path(os.environ.get("PHOTO_INDEX_CONFIG", PROJECT_ROOT / "config.json"))
 SCAN_LOCK = PROJECT_ROOT / ".runtime" / "photo_scan.lock"
+THUMB_DIR = PROJECT_ROOT / ".runtime" / "photo_thumbs"
+THUMB_SIZES = {"s": 320, "l": 1600}
+THUMB_QUALITY = {"s": 82, "l": 88}
 SCAN_LOG = PROJECT_ROOT / "logs" / "photo_scan.log"
 
 
@@ -870,6 +875,91 @@ def folder_overlaps(conn, allowed_ids=None, limit=50):
     return out[:limit]
 
 
+# ---------------------------------------------------------------- 미리보기(썸네일)
+
+def thumb_path(sha256, size_key, rotation=0):
+    rotation = (rotation or 0) % 360
+    return THUMB_DIR / size_key / (f"{sha256}.jpg" if not rotation else f"{sha256}_r{rotation}.jpg")
+
+
+def make_thumbnail(src, dest, size_key, rotation=0):
+    """원본에서 미리보기 JPEG 를 만들어 dest 에 저장 (EXIF 방향 + 보기 회전 반영). 동시에 만들어도 안전하게 임시 파일 후 교체."""
+    from PIL import Image, ImageOps
+    try:
+        import pillow_heif
+        pillow_heif.register_heif_opener()
+    except ImportError:
+        pass
+    target = THUMB_SIZES[size_key]
+    with Image.open(src) as img:
+        img.draft("RGB", (target, target))  # JPEG 은 축소 디코딩
+        img = ImageOps.exif_transpose(img)
+        if rotation:
+            img = img.rotate(-rotation, expand=True)  # rotate()는 반시계 방향
+        img.thumbnail((target, target))
+        dest = Path(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(f"{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        img.convert("RGB").save(tmp, "JPEG", quality=THUMB_QUALITY[size_key])
+    os.replace(tmp, dest)
+    return dest
+
+
+def _thumb_job(args):
+    src, dest, size_key, rotation = args
+    try:
+        os.nice(5)
+    except (AttributeError, OSError):
+        pass
+    try:
+        make_thumbnail(src, dest, size_key, rotation)
+        return None
+    except Exception as exc:
+        return f"{src}: {type(exc).__name__}: {exc}"
+
+
+def cmd_thumbs(conn, cfg, workers=3, limit=0, quiet=False):
+    """미리보기(작은 썸네일)가 없는 사진을 미리 만들어 둡니다. 대시보드에서 처음 볼 때 기다리지 않게."""
+    from concurrent.futures import ProcessPoolExecutor
+    roots = _connected_roots(cfg)
+    rows = conn.execute(
+        """SELECT p.id, p.sha256, COALESCE(fl.rotation, 0) AS rotation FROM photos p
+           LEFT JOIN photo_flags fl ON fl.sha256 = p.sha256
+           WHERE p.error IS NULL AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
+           ORDER BY p.taken_at DESC""").fetchall()
+    jobs, no_source = [], 0
+    for r in rows:
+        dest = thumb_path(r["sha256"], "s", r["rotation"])
+        if dest.exists():
+            continue
+        src = _find_source(conn, roots, r["id"])
+        if src is None:
+            no_source += 1
+            continue
+        jobs.append((str(src), str(dest), "s", r["rotation"]))
+        if limit and len(jobs) >= limit:
+            break
+    if not jobs:
+        if not quiet:
+            print("[i] 만들 미리보기가 없습니다.")
+        return 0
+    print(f"[*] 미리보기 {len(jobs)}장 만들기 (작업자 {workers}개, 매체 없음 {no_source})", flush=True)
+    t0 = time.time()
+    done = failed = 0
+    with ProcessPoolExecutor(max_workers=max(1, workers)) as ex:
+        for n, err in enumerate(ex.map(_thumb_job, jobs, chunksize=16), 1):
+            if err:
+                failed += 1
+                if failed <= 20:
+                    print(f"[!] {err}")
+            else:
+                done += 1
+            if n % 1000 == 0:
+                print(f"[*] {n}/{len(jobs)} ({n / max(time.time() - t0, 1e-6):.1f}/초)", flush=True)
+    print(f"[+] 미리보기 완료 ({time.time() - t0:.0f}초): {done}장, 실패 {failed}")
+    return done
+
+
 def cmd_trash(conn):
     rows = conn.execute(
         """SELECT batch, reason, COUNT(*) AS n, SUM(size_bytes) AS bytes, MIN(moved_at) AS at,
@@ -1128,6 +1218,9 @@ def main():
     p_dup.add_argument("--limit", type=int, default=20)
     p_re = sub.add_parser("rehash", help="회전·반전 변형 pHash 가 없는 사진을 다시 계산")
     p_re.add_argument("--limit", type=int, default=0)
+    p_t = sub.add_parser("thumbs", help="미리보기가 없는 사진의 썸네일을 미리 만들기")
+    p_t.add_argument("--workers", type=int, default=3)
+    p_t.add_argument("--limit", type=int, default=0)
     p_q = sub.add_parser("quality", help="선명도·노출 점수가 없는 사진을 계산 (비슷한 사진 추천용)")
     p_q.add_argument("--limit", type=int, default=0)
     p_sim = sub.add_parser("similar")
@@ -1142,7 +1235,7 @@ def main():
 
     cfg = load_config()
     lock = None
-    if args.cmd in ("scan", "rehash", "quality", "pairs"):
+    if args.cmd in ("scan", "rehash", "quality", "pairs", "thumbs"):
         lock = acquire_scan_lock()
         if lock is None:
             print(f"[i] 다른 사진 스캔이 실행 중이라 건너뜁니다 ({SCAN_LOCK})")
@@ -1161,6 +1254,7 @@ def main():
             changed = bool(scan_medium(conn, m, cfg, args.limit)) or changed
         if changed:
             compute_similar_pairs(conn)
+        cmd_thumbs(conn, cfg, quiet=True)  # 새 사진의 미리보기를 미리 만들어 둠
     elif args.cmd == "stats":
         cmd_stats(conn)
     elif args.cmd == "duplicates":
@@ -1169,6 +1263,8 @@ def main():
         cmd_rehash(conn, cfg, args.limit)
     elif args.cmd == "quality":
         cmd_quality(conn, cfg, args.limit)
+    elif args.cmd == "thumbs":
+        cmd_thumbs(conn, cfg, args.workers, args.limit)
     elif args.cmd == "pairs":
         compute_similar_pairs(conn)
     elif args.cmd == "similar":

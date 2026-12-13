@@ -4,7 +4,6 @@
 관리자로 로그인하고 show_sensitive=1 을 줄 때만 보이고, 지정/해제도 관리자만 할 수 있습니다.
 """
 
-import io
 import json
 import sqlite3
 import subprocess
@@ -19,8 +18,7 @@ from flask import Blueprint, jsonify, request, send_file
 import photo_index as pix
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-THUMB_DIR = PROJECT_ROOT / ".runtime" / "photo_thumbs"
-THUMB_SIZES = {"s": 320, "l": 1600}
+THUMB_SIZES = pix.THUMB_SIZES
 PER_PAGE_MAX = 200
 
 bp = Blueprint("photos", __name__)
@@ -422,31 +420,13 @@ def api_photo_image(photo_id):
             return jsonify({"error": "not found"}), 404
         sensitive = bool(row["sensitive"])
         rotation = (row["rotation"] or 0) % 360
-        cache = THUMB_DIR / size_key / (f"{row['sha256']}.jpg" if not rotation else f"{row['sha256']}_r{rotation}.jpg")
+        cache = pix.thumb_path(row["sha256"], size_key, rotation)
         if not cache.exists():
             src = _source_path(conn, cfg, photo_id)
             if src is None:
                 return jsonify({"error": "원본이 있는 매체가 연결되어 있지 않습니다"}), 404
             try:
-                from PIL import Image, ImageOps
-                try:
-                    import pillow_heif
-                    pillow_heif.register_heif_opener()
-                except ImportError:
-                    pass
-                with Image.open(src) as img:
-                    target = THUMB_SIZES[size_key]
-                    img.draft("RGB", (target, target))
-                    img = ImageOps.exif_transpose(img)
-                    if rotation:
-                        img = img.rotate(-rotation, expand=True)  # rotate()는 반시계 방향
-                    img.thumbnail((target, target))
-                    buf = io.BytesIO()
-                    img.convert("RGB").save(buf, "JPEG", quality=82 if size_key == "s" else 88)
-                cache.parent.mkdir(parents=True, exist_ok=True)
-                tmp = cache.with_suffix(".tmp")
-                tmp.write_bytes(buf.getvalue())
-                tmp.replace(cache)
+                pix.make_thumbnail(src, cache, size_key, rotation)
             except Exception as exc:
                 return jsonify({"error": f"이미지를 열 수 없습니다: {type(exc).__name__}"}), 415
         resp = send_file(cache, mimetype="image/jpeg")

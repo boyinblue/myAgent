@@ -176,7 +176,7 @@
     .photo-viewer { position: fixed; inset: 0; background: rgba(15,23,42,0.85); z-index: 1200; display: flex; align-items: center; justify-content: center; }
     .photo-viewer-body { position: relative; background: #fff; border-radius: 10px; width: min(1200px, 95vw); max-height: 92vh; display: flex; overflow: hidden; }
     .photo-viewer-image { flex: 1; background: #0f172a; display: flex; align-items: center; justify-content: center; min-height: 300px; }
-    .photo-viewer-image img { max-width: 100%; max-height: 92vh; object-fit: contain; }
+    .photo-viewer-image img { max-width: 100%; max-height: 92vh; object-fit: contain; min-width: min(100%, 640px); }
     .photo-viewer-info { width: 320px; padding: 48px 16px 16px; overflow-y: auto; font-size: 12px; color: #334155; }
     .photo-viewer-info dt { font-weight: 600; margin-top: 6px; }
     .photo-viewer-info dd { margin-left: 0; word-break: break-all; }
@@ -2360,7 +2360,7 @@
   async function openPhotoViewer(id) {
     const viewer = document.getElementById('photoViewer');
     const info = document.getElementById('photoViewerInfo');
-    document.getElementById('photoViewerImg').src = photoImgUrl(id, 'l', photoState.rot[id] || 0);
+    showViewerImage(id, photoState.rot[id] || 0);
     info.innerHTML = '불러오는 중...';
     viewer.style.display = 'flex';
     const sens = photoState.admin && document.getElementById('photoShowSensitive').checked ? '?show_sensitive=1' : '';
@@ -2368,7 +2368,7 @@
     if (d.error) { info.textContent = d.error; return; }
     if ((photoState.rot[id] || 0) !== (d.rotation || 0)) {
       photoState.rot[id] = d.rotation || 0;
-      document.getElementById('photoViewerImg').src = photoImgUrl(id, 'l', photoState.rot[id]);
+      showViewerImage(id, photoState.rot[id]);
     }
     const row = (k, v) => (v === null || v === undefined || v === '') ? '' : `<dt>${k}</dt><dd>${escapeHtml(String(v))}</dd>`;
     const gps = d.gps_latitude != null ? `${d.gps_latitude.toFixed(6)}, ${d.gps_longitude.toFixed(6)}` : null;
@@ -2399,6 +2399,17 @@
     <details style="margin-top:10px;"><summary>EXIF 전체 (${Object.keys(d.exif || {}).length})</summary><pre style="white-space:pre-wrap;font-size:11px;">${escapeHtml(JSON.stringify(d.exif, null, 1))}</pre></details>`;
   }
 
+  // 작은 미리보기(대개 이미 받아 둔 것)를 바로 보여주고, 큰 이미지를 받으면 바꿔 끼웁니다
+  function showViewerImage(id, rotation) {
+    const img = document.getElementById('photoViewerImg');
+    const token = `${id}:${rotation}:${Date.now()}`;
+    img.dataset.token = token;
+    img.src = photoImgUrl(id, 's', rotation);
+    const big = new Image();
+    big.onload = () => { if (img.dataset.token === token) img.src = big.src; };
+    big.src = photoImgUrl(id, 'l', rotation);
+  }
+
   async function toggleLike(id) {
     photoState.liked = photoState.liked || {};
     const cell = document.querySelector(`.photo-cell[data-id="${id}"]`);
@@ -2421,7 +2432,7 @@
     const data = await readApiJson(resp);
     if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
     photoState.rot[id] = data.rotation;
-    document.getElementById('photoViewerImg').src = photoImgUrl(id, 'l', data.rotation);
+    showViewerImage(id, data.rotation);
     document.querySelectorAll(`.photo-cell[data-id="${id}"] img`).forEach((img) => { img.src = photoImgUrl(id, 's', data.rotation); });
   }
 
