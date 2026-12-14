@@ -35,6 +35,9 @@ _schema_ready = {}
 
 SENSITIVE_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.sensitive = 1)"
 ROTATION_SQL = "COALESCE((SELECT fl.rotation FROM photo_flags fl WHERE fl.sha256 = p.sha256), 0)"
+SIMILAR_FILTER_DISTANCE = 6   # '비슷한 사진 있음' 필터 기준 (비슷한 사진 화면의 기본값과 같음)
+# 최근 업데이트: 파일이 외장하드에 들어오거나 옮겨지거나 이름이 바뀐 때 (파일 ctime) 가 최근인 것부터
+UPDATED_SQL = ("(SELECT MAX(fu.changed_at) FROM photo_files fu WHERE fu.photo_id = p.id AND fu.missing = 0) DESC, p.id DESC")
 LIKED_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.liked = 1)"
 
 
@@ -159,6 +162,19 @@ def _filters():
         params.append(a["type"])
     if a.get("liked") == "1":
         where.append(LIKED_SQL)
+    # 조건 필터 (여러 개를 쉼표로): no_tags 태그 없음, no_caption 설명 없음 (AI 설명도 사람이 쓴 설명도 없음),
+    # duplicate 같은 사진이 여러 곳에 있음, similar 비슷한 사진이 있음
+    for cond in filter(None, (a.get("has") or "").split(",")):
+        if cond == "no_tags":
+            where.append("NOT EXISTS (SELECT 1 FROM photo_tags t WHERE t.sha256 = p.sha256)")
+        elif cond == "no_caption":
+            where.append("NOT EXISTS (SELECT 1 FROM photo_ai ai WHERE ai.sha256 = p.sha256 AND ai.caption IS NOT NULL) "
+                         "AND NOT EXISTS (SELECT 1 FROM photo_flags fn WHERE fn.sha256 = p.sha256 AND TRIM(COALESCE(fn.note, '')) != '')")
+        elif cond == "duplicate":
+            where.append("(SELECT COUNT(*) FROM photo_files fd WHERE fd.photo_id = p.id AND fd.missing = 0) > 1")
+        elif cond == "similar":
+            where.append(f"""(EXISTS (SELECT 1 FROM photo_similar_pairs sp WHERE sp.a = p.id AND sp.distance <= {SIMILAR_FILTER_DISTANCE})
+                              OR EXISTS (SELECT 1 FROM photo_similar_pairs sp WHERE sp.b = p.id AND sp.distance <= {SIMILAR_FILTER_DISTANCE}))""")
     if a.get("gps") == "1":
         where.append("p.gps_latitude IS NOT NULL")
     return where, params
@@ -294,6 +310,7 @@ def api_photos():
         order = {
             "taken_asc": "p.taken_at IS NULL, p.taken_at ASC, p.id",
             "size_desc": "p.size_bytes DESC",
+            "updated": UPDATED_SQL,
             "random": f"shuffle_key(p.id, {seed})",
         }.get(request.args.get("sort"), "p.taken_at IS NULL, p.taken_at DESC, p.id DESC")
         total = conn.execute(f"SELECT COUNT(*) FROM photos p WHERE {where_sql}", params).fetchone()[0]
@@ -1152,6 +1169,30 @@ def api_photo_file_rename(file_id):
         conn.close()
 
 
+@bp.route("/api/photos/files/<int:file_id>/move", methods=["POST"])
+def api_photo_file_move(file_id):
+    """파일을 같은 매체의 다른 폴더로 옮기기 (관리자). body: {dir}. 폴더가 없으면 만듭니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    new_dir = (request.get_json(silent=True) or {}).get("dir")
+    if new_dir is None:
+        return jsonify({"error": "옮길 폴더(dir)가 필요합니다"}), 400
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        try:
+            new_rel = pix.move_file(conn, cfg, file_id, new_dir)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except OSError as exc:
+            return jsonify({"error": f"옮기지 못했습니다: {exc}"}), 500
+        return jsonify({"success": True, "rel_path": new_rel})
+    finally:
+        conn.close()
+
+
 @bp.route("/api/photos/day-tags/<day>", methods=["GET", "PUT"])
 def api_photo_day_tags(day):
     """날짜 태그: 그날 찍은 사진 모두에 붙는 태그. PUT body: {tags: [...]} 로 통째로 바꿉니다.
@@ -1213,6 +1254,44 @@ def api_photo_daily_counts():
                       AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0))
                 WHERE d BETWEEN ? AND ? GROUP BY d""", (start.isoformat(), end.isoformat())).fetchall()
         return jsonify({"days": {r["d"]: r["count"] for r in rows}})
+    finally:
+        conn.close()
+
+
+DAY_SQL = ("substr(COALESCE(p.taken_at, (SELECT MIN(f3.modified_at) FROM photo_files f3 "
+           "WHERE f3.photo_id = p.id AND f3.missing = 0)), 1, 10)")
+
+
+@bp.route("/api/photos/days")
+def api_photo_days():
+    """하루씩 보기: 날짜마다 대표 사진 한 장과 그날 사진 수. ?page=1&per_page=70&sort=taken_asc (기본: 최근 날짜부터).
+    사진 목록과 같은 필터를 씁니다. 대표 사진은 좋아요 → 사진(동영상보다) → 선명한 것 → 먼저 찍은 것 순."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"days": [], "total": 0})
+    try:
+        page = max(1, request.args.get("page", 1, type=int))
+        per_page = min(140, max(7, request.args.get("per_page", 70, type=int)))
+        where, params = _filters()
+        where += [_visibility_clause(), "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"]
+        direction = "ASC" if request.args.get("sort") == "taken_asc" else "DESC"
+        base = f"""SELECT p.id, {DAY_SQL} AS d, {LIKED_SQL} AS liked, COALESCE(p.media_type, 'image') AS media_type,
+                          p.sharpness, p.taken_at, {ROTATION_SQL} AS rotation
+                   FROM photos p WHERE {" AND ".join(where)}"""
+        total = conn.execute(f"SELECT COUNT(DISTINCT d) FROM ({base}) WHERE d IS NOT NULL", params).fetchone()[0]
+        rows = conn.execute(
+            f"""SELECT d, count, id, rotation, media_type FROM (
+                    SELECT d, id, rotation, media_type, COUNT(*) OVER (PARTITION BY d) AS count,
+                           ROW_NUMBER() OVER (PARTITION BY d ORDER BY liked DESC, media_type = 'video',
+                                              sharpness IS NULL, sharpness DESC, taken_at, id) AS rn
+                    FROM ({base}) WHERE d IS NOT NULL)
+                WHERE rn = 1 ORDER BY d {direction} LIMIT ? OFFSET ?""",
+            params + [per_page, (page - 1) * per_page]).fetchall()
+        return jsonify({"total": total, "page": page, "per_page": per_page,
+                        "days": [{"date": r["d"], "count": r["count"], "cover": r["id"], "rotation": r["rotation"] or 0,
+                                  "video": r["media_type"] == "video"} for r in rows]})
     finally:
         conn.close()
 

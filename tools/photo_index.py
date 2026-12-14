@@ -287,7 +287,8 @@ CREATE TABLE IF NOT EXISTS photo_ai (
     text_in_image TEXT,                 -- 사진 속에 보이는 글자
     raw TEXT,                           -- 모델 응답 원문
     error TEXT,                         -- 분석 실패 사유 (있으면 caption 없음)
-    analyzed_at TEXT
+    analyzed_at TEXT,
+    hints TEXT                          -- 함께 보낸 참고 정보 (폴더·파일 이름, 사람이 쓴 설명 등)
 );
 
 -- 사진 키워드 레이블. source: ai(LLM 분석) | user(사람이 붙임)
@@ -323,6 +324,7 @@ CREATE INDEX IF NOT EXISTS idx_photo_trash_sha ON photo_trash(sha256);
 CREATE INDEX IF NOT EXISTS idx_photo_files_photo ON photo_files(photo_id);
 CREATE INDEX IF NOT EXISTS idx_photos_phash ON photos(phash);
 CREATE INDEX IF NOT EXISTS idx_photos_taken ON photos(taken_at);
+CREATE INDEX IF NOT EXISTS idx_similar_b ON photo_similar_pairs(b);
 """
 
 PROMOTED_EXIF = {
@@ -359,6 +361,9 @@ def migrate(conn):
     for col in ("rotation", "liked"):
         if flag_cols and col not in flag_cols:
             conn.execute(f"ALTER TABLE photo_flags ADD COLUMN {col} INTEGER DEFAULT 0")
+    ai_cols = {r[1] for r in conn.execute("PRAGMA table_info(photo_ai)")}
+    if ai_cols and "hints" not in ai_cols:
+        conn.execute("ALTER TABLE photo_ai ADD COLUMN hints TEXT")
     conn.commit()
 
 
@@ -1081,8 +1086,55 @@ def rename_file(conn, cfg, file_id, new_name):
                                      (row["media_id"], new_rel)).fetchone():
         raise ValueError("같은 이름의 파일이 이미 있습니다")
     os.rename(src, dest)
-    conn.execute("UPDATE photo_files SET rel_path = ?, file_name = ? WHERE id = ?", (new_rel, name, file_id))
+    conn.execute("UPDATE photo_files SET rel_path = ?, file_name = ?, changed_at = ? WHERE id = ?",
+                 (new_rel, name, now_iso(), file_id))
     conn.commit()
+    return new_rel
+
+
+def move_file(conn, cfg, file_id, new_dir):
+    """파일을 같은 매체의 다른 폴더로 옮깁니다 (이름은 그대로). new_dir: 매체 루트 기준 폴더 ("" 이면 최상위).
+    폴더가 없으면 만듭니다. 옮긴 뒤 원래 폴더가 비면 지웁니다. 성공하면 새 상대 경로, 실패하면 ValueError(사유)."""
+    row = conn.execute(
+        """SELECT f.id, f.media_id, f.rel_path, f.size_bytes FROM photo_files f
+           WHERE f.id = ? AND f.missing = 0""", (file_id,)).fetchone()
+    if row is None:
+        raise ValueError("파일을 찾을 수 없습니다")
+    parts = [" ".join(p.split()).strip() for p in str(new_dir or "").replace("\\", "/").split("/")]
+    parts = [p for p in parts if p]
+    for p in parts:
+        if p in (".", "..") or p.startswith(".") or _BAD_NAME.search(p) or len(p.encode("utf-8")) > 240:
+            raise ValueError(f"쓸 수 없는 폴더 이름입니다: {p} (: * ? \" < > | 문자, 점으로 시작하는 이름은 안 됨)")
+    target_dir = "/".join(parts)
+    old_dir, _, name = row["rel_path"].rpartition("/")
+    if target_dir == old_dir:
+        return row["rel_path"]
+    root = _media_roots(conn, cfg, [row["media_id"]]).get(row["media_id"])
+    if root is None:
+        raise ValueError("매체가 연결되어 있지 않습니다")
+    src = (root / row["rel_path"]).resolve()
+    new_rel = f"{target_dir}/{name}" if target_dir else name
+    dest = (root / new_rel).resolve()
+    if not (_inside(root, src) and _inside(root, dest)) or not src.is_file():
+        raise ValueError("파일이 없습니다")
+    if _inside(root / TRASH_DIR, dest):
+        raise ValueError("정리함 폴더로는 옮길 수 없습니다 (삭제 버튼을 쓰세요)")
+    if row["size_bytes"] is not None and src.stat().st_size != row["size_bytes"]:
+        raise ValueError("인덱싱 후 파일이 바뀌었습니다 (다시 스캔 필요)")
+    if dest.exists() or conn.execute("SELECT 1 FROM photo_files WHERE media_id = ? AND rel_path = ?",
+                                     (row["media_id"], new_rel)).fetchone():
+        raise ValueError("옮길 폴더에 같은 이름의 파일이 이미 있습니다")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    os.rename(src, dest)
+    conn.execute("UPDATE photo_files SET rel_path = ?, changed_at = ? WHERE id = ?", (new_rel, now_iso(), file_id))
+    conn.commit()
+    if old_dir:
+        old = (root / old_dir).resolve()
+        try:
+            if _inside(root, old) and old != root.resolve() and not any(old.iterdir()):
+                old.rmdir()
+        except OSError:
+            pass
     return new_rel
 
 

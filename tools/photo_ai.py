@@ -10,7 +10,7 @@
 
 사용법:
     python tools/photo_ai.py models                      # LLM Dashboard 모델 목록과 상태
-    python tools/photo_ai.py analyze [--limit N] [--model M] [--type image|video] [--retry-errors] [--redo]
+    python tools/photo_ai.py analyze [--limit N] [--model M] [--type image|video] [--retry-errors] [--redo] [--rehint]
     python tools/photo_ai.py one <photo_id>              # 사진 하나 분석해 결과 출력 (시험용)
     python tools/photo_ai.py stats                       # 분석 진행 상황
     python tools/photo_ai.py retag                       # 키워드 규칙을 바꾼 뒤 저장된 결과에 다시 적용 (모델 호출 없음)
@@ -39,6 +39,7 @@ DEFAULTS = {
     "timeout": 180,
     "max_tags": 12,
     "skip_sensitive": True,
+    "use_hints": True,      # 폴더·파일 이름, 사람이 쓴 설명을 참고 정보로 함께 보냄
 }
 MAX_TAG_LEN = 20
 STOP_AFTER_CONSECUTIVE_FAILURES = 5
@@ -66,8 +67,106 @@ tags 규칙:
 - category·people·place·activity 에 이미 쓴 단어는 다시 쓰지 말 것"""
 
 
-def build_prompt():
-    return USER_PROMPT % {"categories": "·".join(CATEGORIES), "people": "·".join(PEOPLE)}
+HINT_PROMPT = """
+
+참고 정보 (사진을 보관한 폴더·파일 이름과 사람이 남긴 메모. 틀리거나 다른 사진 이야기일 수 있음):
+%(hints)s
+- 사진에 보이는 내용과 맞을 때만 caption·tags 에 반영해 (예: 폴더 이름의 여행지·행사 이름, 메모 속 장소·사람 관계).
+- 사진에 보이지 않는 내용을 지어내지 말고, 맞지 않으면 무시해."""
+
+
+def build_prompt(hints=None):
+    prompt = USER_PROMPT % {"categories": "·".join(CATEGORIES), "people": "·".join(PEOPLE)}
+    if hints:
+        prompt += HINT_PROMPT % {"hints": "\n".join(f"- {h}" for h in hints)}
+    return prompt
+
+
+# ---------------------------------------------------------------- 참고 정보 (폴더·파일 이름, 메모)
+
+# 무엇을 찍었는지 말해 주지 않는 폴더 이름 (photo_dedupe 와 같은 기준)
+_GENERIC_DIR = re.compile(
+    r"^(dcim|camera|100andro|\d{3}[a-z_]{0,8}|pictures?|photos?|images?|사진|screenshots?|스크린샷|download(s)?|다운로드|"
+    r"kakaotalk|카카오톡|temp|tmp|backup|백업|새\s*폴더(\s*\(\d+\))?|new folder|misc|기타|etc|sd\s*카드\s*#?\d*|sdcard\d*|"
+    r"dcim\d*|저장된?\s*사진|all|모음|정리|미분류|\.photo_trash|\.trash)$", re.IGNORECASE)
+_HINT_WORD = re.compile(r"[가-힣]{2,}|[A-Za-z]{3,}")
+# 카메라·앱이 자동으로 붙이는 파일 이름 조각
+_AUTO_NAME_WORDS = {"img", "dsc", "dscn", "dscf", "pxl", "mvimg", "kakaotalk", "screenshot", "photo", "image", "video",
+                    "vid", "mov", "sam", "samsung", "edit", "edited", "copy", "burst", "cover", "portrait", "pano",
+                    "jpg", "jpeg", "png", "heic", "mp4", "복사본", "사진", "동영상", "스크린샷", "카카오톡", "gopr", "dji"}
+# 카메라가 넣는 의미 없는 EXIF 설명
+_AUTO_DESC = re.compile(r"^(sony dsc|samsung csc|olympus digital camera|digital camera|screenshot|default|"
+                        r"[\x00\s]*|.*digital camera)$", re.IGNORECASE)
+MAX_HINT_LEN = 300
+
+
+def _fix_mojibake(text):
+    """UTF-8 을 latin-1 로 잘못 읽어 깨진 글자를 되살립니다 (예: 'ì ì°ê°' → '한글'). 못 되살리면 그대로."""
+    try:
+        fixed = text.encode("latin-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return text
+    return fixed
+
+
+# 연도·정리 방식만 말하는 폴더 이름 조각 (예: 18년도(일별정리), 2019년, 월별)
+_FILLER_DIR_WORDS = {"년도", "연도", "일별정리", "월별정리", "연도별", "날짜별", "일별", "월별", "정리", "폴더", "사진들"}
+
+
+def _descriptive_dir(name):
+    if not name or _GENERIC_DIR.match(name):
+        return False
+    return any(w not in _FILLER_DIR_WORDS for w in _HINT_WORD.findall(name))
+
+
+def _descriptive_name(stem):
+    """사람이 붙인 듯한 파일 이름인지. 한글 낱말, 또는 소문자가 섞인 영어 낱말이 있어야 합니다 (JGWQ1434 같은 건 제외)."""
+    for w in _HINT_WORD.findall(stem):
+        if w.lower() in _AUTO_NAME_WORDS:
+            continue
+        if re.match(r"[가-힣]", w) or (len(w) >= 4 and re.search(r"[a-z]", w)):
+            return True
+    return False
+
+
+def photo_hints(conn, photo_id):
+    """모델에 함께 보낼 참고 정보 목록. 뜻 있는 폴더·파일 이름, EXIF 설명, 사람이 쓴 설명·태그, 그날 태그."""
+    p = conn.execute("SELECT sha256, taken_at, image_description FROM photos WHERE id = ?", (photo_id,)).fetchone()
+    if p is None:
+        return []
+    hints, seen = [], set()
+
+    def add(label, value):
+        value = " ".join(str(value or "").split())[:MAX_HINT_LEN]
+        if value and value not in seen:
+            seen.add(value)
+            hints.append(f"{label}: {value}")
+
+    paths = [r[0] for r in conn.execute(
+        "SELECT rel_path FROM photo_files WHERE photo_id = ? AND missing = 0 ORDER BY id", (photo_id,))]
+    for rel in paths:
+        parts = rel.split("/")
+        dirs = [d.strip() for d in parts[:-1] if _descriptive_dir(d.strip())]
+        if dirs:
+            add("폴더", " / ".join(dirs))
+        stem = os.path.splitext(parts[-1])[0]
+        if _descriptive_name(stem):
+            add("파일 이름", stem)
+    desc = _fix_mojibake((p["image_description"] or "").strip())
+    if desc and not _AUTO_DESC.match(desc):
+        add("사진에 저장된 설명", desc)
+    flags = conn.execute("SELECT note FROM photo_flags WHERE sha256 = ?", (p["sha256"],)).fetchone()
+    if flags and (flags["note"] or "").strip():
+        add("사람이 쓴 설명", flags["note"])
+    user_tags = [r[0] for r in conn.execute(
+        "SELECT tag FROM photo_tags WHERE sha256 = ? AND source = 'user' ORDER BY rowid", (p["sha256"],))]
+    if user_tags:
+        add("사람이 붙인 태그", ", ".join(user_tags))
+    if p["taken_at"]:
+        day_tags = [r[0] for r in conn.execute("SELECT tag FROM day_tags WHERE date = ? ORDER BY tag", (p["taken_at"][:10],))]
+        if day_tags:
+            add("그날 기록한 태그", ", ".join(day_tags))
+    return hints
 
 
 # 같은 뜻은 한 단어로 (모델이 정해진 단어를 안 지킬 때나, 예전 형식 결과를 다시 정리할 때)
@@ -255,7 +354,7 @@ def tags_from_parsed(parsed, max_tags):
     return normalize_tags(ordered + as_list(parsed.get("tags")), max_tags)
 
 
-def analyze_bytes(cfg, model, jpeg):
+def analyze_bytes(cfg, model, jpeg, hints=None):
     """이미지 바이트를 모델에 보내 {"caption", "tags", "text", "raw"} 를 돌려줍니다. 해석 실패는 LLMError."""
     data_url = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
     body = {
@@ -265,7 +364,7 @@ def analyze_bytes(cfg, model, jpeg):
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": [
-                {"type": "text", "text": build_prompt()},
+                {"type": "text", "text": build_prompt(hints)},
                 {"type": "image_url", "image_url": {"url": data_url}},
             ]},
         ],
@@ -300,12 +399,13 @@ def save_result(conn, sha256, model, result=None, error=None):
             (sha256, model, error[:500], now))
     else:
         conn.execute(
-            """INSERT INTO photo_ai (sha256, model, caption, text_in_image, raw, error, analyzed_at)
-               VALUES (?, ?, ?, ?, ?, NULL, ?)
+            """INSERT INTO photo_ai (sha256, model, caption, text_in_image, raw, error, analyzed_at, hints)
+               VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
                ON CONFLICT(sha256) DO UPDATE SET model = excluded.model, caption = excluded.caption,
                    text_in_image = excluded.text_in_image, raw = excluded.raw, error = NULL,
-                   analyzed_at = excluded.analyzed_at""",
-            (sha256, model, result["caption"], result["text"], result["raw"], now))
+                   analyzed_at = excluded.analyzed_at, hints = excluded.hints""",
+            (sha256, model, result["caption"], result["text"], result["raw"], now,
+             "\n".join(result.get("hints") or []) or None))
         conn.execute("DELETE FROM photo_tags WHERE sha256 = ? AND source = 'ai'", (sha256,))
         conn.executemany("INSERT OR IGNORE INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'ai')",
                          [(sha256, t) for t in result["tags"]])
@@ -324,6 +424,7 @@ def photo_ai_info(conn, sha256):
         "model": row["model"] if row else None,
         "analyzed_at": row["analyzed_at"] if row else None,
         "error": row["error"] if row else None,
+        "hints": (row["hints"] if row and "hints" in row.keys() else None),
         "tags": tags,
     }
 
@@ -337,8 +438,10 @@ def analyze_photo(conn, cfg, photo_id, src, model):
         err = f"이미지를 읽지 못했습니다: {type(exc).__name__}: {exc}"
         save_result(conn, row["sha256"], model, error=err)
         raise LLMError(err)
+    hints = photo_hints(conn, photo_id) if cfg.get("use_hints", True) else []
     try:
-        result = analyze_bytes(cfg, model, jpeg)
+        result = analyze_bytes(cfg, model, jpeg, hints)
+        result["hints"] = hints
     except LLMError as exc:
         if not exc.fatal:   # 서버·설정 문제는 사진 탓이 아니니 기록하지 않음 (다음에 다시 시도)
             save_result(conn, row["sha256"], model, error=str(exc))
@@ -394,7 +497,10 @@ def _analyze_with_reconnect(conn, cfg, photo_id, src, model):
 def cmd_analyze(conn, cfg, pcfg, args):
     model = pick_model(cfg, args.model)
     where = ["p.error IS NULL", "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"]
-    if not args.redo:
+    if getattr(args, "rehint", False):
+        # 참고 정보 없이 분석한 사진 중 지금은 참고 정보가 있는 것만 (폴더·파일 이름, 사람이 쓴 설명 등)
+        where.append("EXISTS (SELECT 1 FROM photo_ai a WHERE a.sha256 = p.sha256 AND a.caption IS NOT NULL AND a.hints IS NULL)")
+    elif not args.redo:
         where.append("NOT EXISTS (SELECT 1 FROM photo_ai a WHERE a.sha256 = p.sha256 AND "
                      + ("a.caption IS NOT NULL)" if args.retry_errors else "1=1)"))
     if args.type:
@@ -404,6 +510,8 @@ def cmd_analyze(conn, cfg, pcfg, args):
     liked = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.liked = 1)"
     rows = conn.execute(f"SELECT p.id FROM photos p WHERE {' AND '.join(where)} "
                         f"ORDER BY {liked} DESC, p.taken_at IS NULL, p.taken_at DESC, p.id DESC").fetchall()
+    if getattr(args, "rehint", False):
+        rows = [r for r in rows if photo_hints(conn, r["id"])]
     if args.limit:
         rows = rows[:args.limit]
     print(f"[*] 모델 {model} 로 {len(rows)}장 분석 ({cfg['base_url']})", flush=True)
@@ -448,6 +556,7 @@ def cmd_one(conn, cfg, pcfg, photo_id, model_override):
         return 1
     t0 = time.time()
     res = analyze_photo(conn, cfg, photo_id, src, model)
+    print("참고 정보:\n" + ("\n".join(f"  {h}" for h in res.get("hints") or []) or "  (없음)"))
     print(f"파일: {src}\n모델: {model} ({time.time() - t0:.1f}초)\n설명: {res['caption']}\n"
           f"키워드: {', '.join(res['tags'])}\n글자: {res['text'] or '-'}")
     return 0
@@ -503,6 +612,7 @@ def main():
     p_a.add_argument("--type", choices=["image", "video"], help="사진만 또는 동영상(대표 장면)만")
     p_a.add_argument("--retry-errors", action="store_true", help="예전에 실패한 사진도 다시")
     p_a.add_argument("--redo", action="store_true", help="이미 분석한 사진도 모두 다시")
+    p_a.add_argument("--rehint", action="store_true", help="참고 정보 없이 분석했지만 지금은 참고 정보가 있는 사진만 다시")
     p_a.add_argument("-v", "--verbose", action="store_true", help="사진마다 결과 출력")
     p_one = sub.add_parser("one", help="사진 하나 분석 (시험용)")
     p_one.add_argument("photo_id", type=int)
