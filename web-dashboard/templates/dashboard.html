@@ -222,6 +222,26 @@
     .photo-viewer-info { width: 320px; padding: 48px 16px 16px; overflow-y: auto; font-size: 12px; color: #334155; }
     .photo-viewer-info dt { font-weight: 600; margin-top: 6px; }
     .photo-viewer-info dd { margin-left: 0; word-break: break-all; }
+    .photo-share { position: fixed; inset: 0; background: rgba(15,23,42,0.6); z-index: 1300; display: flex; align-items: center; justify-content: center; }
+    .photo-share-body { position: relative; background: #fff; border-radius: 10px; width: min(460px, 94vw); max-height: 90vh; overflow: auto; padding: 18px 20px; font-size: 14px; }
+    .photo-share-body h3 { margin: 0 0 4px; font-size: 17px; }
+    .photo-share-thumbs { display: flex; gap: 4px; flex-wrap: wrap; margin: 8px 0 12px; }
+    .photo-share-thumbs img { width: 48px; height: 48px; object-fit: cover; border-radius: 4px; }
+    .photo-share-to { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 12px; }
+    .photo-share-to label { border: 1px solid #cbd5e1; border-radius: 16px; padding: 4px 12px; cursor: pointer; user-select: none; }
+    .photo-share-to label:has(input:checked) { background: #eef2ff; border-color: #6366f1; color: #3730a3; }
+    .photo-share-to input { margin: 0 4px 0 0; }
+    .photo-share-body textarea { width: 100%; box-sizing: border-box; min-height: 54px; padding: 6px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font: inherit; }
+    .photo-share-row { display: flex; gap: 8px; align-items: center; justify-content: space-between; margin-top: 10px; }
+    .photo-share-manage { margin-top: 14px; border-top: 1px solid #e2e8f0; padding-top: 10px; font-size: 13px; }
+    .photo-share-manage li { display: flex; gap: 6px; align-items: center; margin: 4px 0; }
+    .photo-share-manage ul { list-style: none; padding: 0; margin: 4px 0 8px; }
+    .photo-share-manage input[type=text] { padding: 4px 6px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; width: 8em; }
+    .photo-share-hint { color: #64748b; font-size: 12px; }
+    .photo-share-manage button { padding: 3px 10px; font-size: 12px; border-radius: 6px; }
+    .photo-share-body .photo-viewer-close { top: 12px; right: 12px; padding: 2px 10px; font-size: 13px; }
+    .photo-share-add { display: flex; gap: 6px; align-items: center; margin-top: 4px; }
+    .photo-share-result { margin-top: 10px; font-size: 13px; }
     .photo-viewer-close { position: absolute; top: 8px; right: 8px; z-index: 2; }
     @media (max-width: 800px) { .photo-viewer-body { flex-direction: column; } .photo-viewer-info { width: auto; max-height: 35vh; } }
 
@@ -1062,6 +1082,7 @@
             <button type="button" id="photoSelectBtn" onclick="togglePhotoSelect()">선택</button>
             <button type="button" id="photoMarkBtn" style="display:none;" onclick="markSelectedPhotos(true)">🔒 민감 지정</button>
             <button type="button" id="photoUnmarkBtn" style="display:none;" onclick="markSelectedPhotos(false)">해제</button>
+            <button type="button" id="photoShareSelBtn" style="display:none;" onclick="shareSelectedPhotos()">📤 보내기 (0)</button>
             <button type="button" id="photoFolderMarkBtn" onclick="markFolderSensitive()" title="선택한 폴더의 모든 사진">🔒 폴더 전체 민감 지정</button>
             <button type="button" id="photoScanBtn" onclick="startPhotoScan()" title="외장하드를 다시 읽어 새로 생기거나 지워진 사진을 반영 (매일 04:30 자동)">🔄 스캔</button>
             <span id="photoScanStatus" class="photo-scan-status" hidden></span>
@@ -1111,6 +1132,31 @@
         <div class="photo-viewer-image"><img id="photoViewerImg" alt="">
           <video id="photoViewerVideo" controls playsinline preload="metadata" style="display:none;"></video></div>
         <div class="photo-viewer-info" id="photoViewerInfo"></div>
+      </div>
+    </div>
+
+    <div id="photoShare" class="photo-share" style="display:none;" onclick="if(event.target===this) closePhotoShare()">
+      <div class="photo-share-body">
+        <button type="button" class="photo-viewer-close" onclick="closePhotoShare()">✕</button>
+        <h3>📤 텔레그램으로 보내기</h3>
+        <div id="photoShareThumbs" class="photo-share-thumbs"></div>
+        <div><b>받는 사람</b></div>
+        <div id="photoShareTo" class="photo-share-to"></div>
+        <textarea id="photoShareCaption" maxlength="1024" placeholder="함께 보낼 말 (선택)"></textarea>
+        <div class="photo-share-row">
+          <label title="줄이지 않은 원본 파일로 보냅니다 (50MB까지, 받는 쪽에서 파일로 보임)"><input type="checkbox" id="photoShareAsFile"> 원본 파일로</label>
+          <button type="button" id="photoShareSendBtn" onclick="sendPhotoShare()">보내기</button>
+        </div>
+        <div id="photoShareResult" class="photo-share-result"></div>
+        <details class="photo-share-manage" id="photoShareManage" ontoggle="if(this.open) loadShareCandidates()">
+          <summary>받는 사람 관리</summary>
+          <p class="photo-share-hint">받을 사람이 텔레그램에서 이 봇에게 <code>/start</code> 를 먼저 보내야 합니다. 단톡방이면 봇을 초대한 뒤 방에서 <code>/start</code> 를 보내세요. 그러면 아래 '새로 말을 건 사람'에 나타납니다.</p>
+          <ul id="photoShareList"></ul>
+          <div><b>새로 말을 건 사람</b></div>
+          <ul id="photoShareCands"><li class="photo-share-hint">불러오는 중...</li></ul>
+          <div class="photo-share-hint">목록에 없으면 채팅 ID를 직접 입력:</div>
+          <div class="photo-share-add"><input type="text" id="photoShareNewId" placeholder="채팅 ID"><input type="text" id="photoShareNewName" placeholder="이름"><button type="button" onclick="addShareRecipient(document.getElementById('photoShareNewId').value, document.getElementById('photoShareNewName').value)">등록</button></div>
+        </details>
       </div>
     </div>
 
@@ -2464,6 +2510,7 @@
       if (photoState.selected.has(id)) photoState.selected.delete(id); else photoState.selected.add(id);
       document.querySelectorAll(`.photo-cell[data-id="${id}"]`).forEach((c) => c.classList.toggle('selected', photoState.selected.has(id)));
       document.getElementById('photoMarkBtn').textContent = `🔒 민감 지정 (${photoState.selected.size})`;
+      document.getElementById('photoShareSelBtn').textContent = `📤 보내기 (${photoState.selected.size})`;
       return;
     }
     openPhotoViewer(id);
@@ -2496,7 +2543,7 @@
       ? `<button type="button" data-key="${encodeURIComponent(liveFile.media_id + ':' + dirOf(liveFile.rel_path))}" data-label="${encodeURIComponent(folderLabel(liveFile.media, dirOf(liveFile.rel_path)))}" onclick="openPhotoFolderEl(this)" title="${escapeHtml(folderLabel(liveFile.media, dirOf(liveFile.rel_path)))}">📁 이 폴더 사진</button>` : '';
     const dateBtn = shotDate ? `<button type="button" onclick="openPhotoDate('${shotDate}')">📅 ${shotDate} 사진</button>` : '';
     const actions = `<div class="photo-viewer-actions">
-        <button type="button" id="photoViewerLike" onclick="toggleLike(${d.id})">${d.liked ? '♥ 좋아요 취소' : '♡ 좋아요'}</button>${folderBtn}${dateBtn}</div>`;
+        <button type="button" id="photoViewerLike" onclick="toggleLike(${d.id})">${d.liked ? '♥ 좋아요 취소' : '♡ 좋아요'}</button>${folderBtn}${dateBtn}${photoState.admin && !d.sensitive ? `<button type="button" onclick="openPhotoShare([${d.id}])">📤 텔레그램으로 보내기</button>` : ''}</div>`;
     photoState.liked = photoState.liked || {};
     photoState.liked[d.id] = !!d.liked;
     photoState.viewerAi = d.ai;
@@ -2936,6 +2983,8 @@
     document.getElementById('photoMarkBtn').style.display = photoState.selecting ? '' : 'none';
     document.getElementById('photoUnmarkBtn').style.display = photoState.selecting ? '' : 'none';
     document.getElementById('photoMarkBtn').textContent = '🔒 민감 지정 (0)';
+    document.getElementById('photoShareSelBtn').style.display = photoState.selecting ? '' : 'none';
+    document.getElementById('photoShareSelBtn').textContent = '📤 보내기 (0)';
   }
 
   async function markPhotos(ids, sensitive, folder = null) {
@@ -2951,6 +3000,93 @@
     if (!photoState.selected.size) { alert('사진을 먼저 선택하세요.'); return; }
     await markPhotos([...photoState.selected], sensitive);
     togglePhotoSelect();
+  }
+
+  // ---- 텔레그램으로 보내기 (관리자): 봇에게 /start 를 보낸 사람·단톡방만 받을 수 있습니다
+  function shareSelectedPhotos() {
+    if (!photoState.selected.size) { alert('보낼 사진을 먼저 선택하세요.'); return; }
+    openPhotoShare([...photoState.selected]);
+  }
+
+  async function openPhotoShare(ids) {
+    if (ids.length > 50) { alert('한 번에 50장까지 보낼 수 있습니다.'); return; }
+    photoState.shareIds = ids;
+    document.getElementById('photoShareThumbs').innerHTML = ids.slice(0, 24).map((id) => `<img src="/api/photos/${id}/image?size=s" alt="">`).join('') +
+      (ids.length > 24 ? `<span class="photo-share-hint">외 ${ids.length - 24}장</span>` : '') +
+      `<span class="photo-share-hint" style="align-self:center;margin-left:4px;">${ids.length}장${ids.length > 10 ? ' · 10장씩 앨범으로 나눠 보냅니다' : ''}</span>`;
+    document.getElementById('photoShareResult').innerHTML = '';
+    document.getElementById('photoShareSendBtn').disabled = false;
+    document.getElementById('photoShare').style.display = 'flex';
+    await loadShareRecipients();
+  }
+
+  function closePhotoShare() {
+    document.getElementById('photoShare').style.display = 'none';
+    document.getElementById('photoShareManage').open = false;
+  }
+
+  function renderShareRecipients(list) {
+    const checked = new Set([...document.querySelectorAll('#photoShareTo input:checked')].map((i) => i.value));
+    const to = document.getElementById('photoShareTo');
+    to.innerHTML = list.length ? list.map((r) => `<label><input type="checkbox" value="${r.chat_id}" ${checked.has(String(r.chat_id)) ? 'checked' : ''}>${escapeHtml(r.name)}</label>`).join('')
+      : '<span class="photo-share-hint">받는 사람이 없습니다. 아래 \'받는 사람 관리\'에서 등록하세요.</span>';
+    document.getElementById('photoShareList').innerHTML = list.filter((r) => !r.owner).map((r) =>
+      `<li>${escapeHtml(r.name)} <span class="photo-share-hint">${r.chat_id}</span>
+        <button type="button" onclick="removeShareRecipient(${r.chat_id}, '${escapeHtml(r.name).replace(/'/g, '&#39;')}')">삭제</button></li>`).join('');
+  }
+
+  async function loadShareRecipients() {
+    const data = await readApiJson(await fetch('/api/photos/share/recipients'));
+    if (data.error) { document.getElementById('photoShareTo').textContent = data.error; return; }
+    renderShareRecipients(data.recipients);
+  }
+
+  async function loadShareCandidates() {
+    const box = document.getElementById('photoShareCands');
+    box.innerHTML = '<li class="photo-share-hint">불러오는 중...</li>';
+    const data = await readApiJson(await fetch('/api/photos/share/recipients?candidates=1'));
+    if (data.error) { box.innerHTML = `<li>${escapeHtml(data.error)}</li>`; return; }
+    renderShareRecipients(data.recipients);
+    box.innerHTML = (data.candidates || []).length ? data.candidates.map((c) => `<li>
+        <input type="text" value="${escapeHtml(c.name || '')}" placeholder="이름" id="photoShareCand${String(c.chat_id).replace('-', 'm')}">
+        <span class="photo-share-hint" title="${escapeHtml(c.text || '')}">${c.username ? '@' + escapeHtml(c.username) + ' · ' : ''}${c.type === 'group' || c.type === 'supergroup' ? '단톡방 · ' : ''}${formatScanTime(c.last_seen)}</span>
+        <button type="button" onclick="addShareRecipient(${c.chat_id}, document.getElementById('photoShareCand${String(c.chat_id).replace('-', 'm')}').value)">등록</button></li>`).join('')
+      : '<li class="photo-share-hint">아직 없습니다. 받을 사람이 봇에게 /start 를 보낸 뒤 이 칸을 다시 열어 보세요.</li>';
+  }
+
+  async function addShareRecipient(chatId, name) {
+    const resp = await fetch('/api/photos/share/recipients', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chat_id: String(chatId).trim(), name }) });
+    const data = await readApiJson(resp);
+    if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
+    await loadShareCandidates();
+  }
+
+  async function removeShareRecipient(chatId, name) {
+    if (!confirm(`${name} 을(를) 받는 사람 목록에서 지울까요?`)) return;
+    const resp = await fetch('/api/photos/share/recipients', { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chat_id: chatId }) });
+    const data = await readApiJson(resp);
+    if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
+    renderShareRecipients(data.recipients);
+  }
+
+  async function sendPhotoShare() {
+    const to = [...document.querySelectorAll('#photoShareTo input:checked')].map((i) => Number(i.value));
+    if (!to.length) { alert('받는 사람을 고르세요.'); return; }
+    const btn = document.getElementById('photoShareSendBtn');
+    const out = document.getElementById('photoShareResult');
+    btn.disabled = true;
+    out.textContent = '보내는 중... (동영상·원본 파일은 시간이 걸릴 수 있어요)';
+    let data;
+    try {
+      data = await readApiJson(await fetch('/api/photos/share', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: photoState.shareIds, to, caption: document.getElementById('photoShareCaption').value, as_file: document.getElementById('photoShareAsFile').checked }) }));
+    } catch (e) { data = { error: e.message }; }
+    btn.disabled = false;
+    if (data.error) { out.innerHTML = `<span style="color:#b91c1c;">❌ ${escapeHtml(data.error)}</span>`; return; }
+    out.innerHTML = (data.sent || []).map((s) => `✅ ${escapeHtml(s.name)}에게 ${s.count}개 보냈어요`).join('<br>') +
+      (data.failed || []).map((f) => `<br><span style="color:#b91c1c;">❌ ${escapeHtml(f.name)}: ${escapeHtml(f.error)}</span>`).join('') +
+      ((data.skipped || []).length ? `<br><span class="photo-share-hint">건너뜀 ${data.skipped.length}개: ${escapeHtml(data.skipped.slice(0, 3).map((x) => x.error).join(' / '))}</span>` : '');
+    if ((data.sent || []).length && !(data.failed || []).length) document.getElementById('photoShareCaption').value = '';
   }
 
   async function markFolderSensitive() {

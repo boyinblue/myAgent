@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 from flask import Blueprint, jsonify, request, send_file
 
 import photo_ai
+import photo_share
 import photo_index as pix
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -448,6 +449,76 @@ def api_photo_analyze(photo_id):
         except photo_ai.LLMError as exc:
             return jsonify({"error": str(exc), "ai": photo_ai.photo_ai_info(conn, row["sha256"])}), 502
         return jsonify({"ai": photo_ai.photo_ai_info(conn, row["sha256"])})
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- 텔레그램으로 보내기 (관리자)
+
+@bp.route("/api/photos/share/recipients")
+def api_share_recipients():
+    """받는 사람 목록과, 최근 봇에게 /start 를 보낸 등록 후보."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        out = {"recipients": photo_share.recipients(conn)}
+        if request.args.get("candidates"):
+            out["candidates"] = photo_share.candidates(conn)
+        return jsonify(out)
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/share/recipients", methods=["POST", "DELETE"])
+def api_share_recipient_edit():
+    """body: {chat_id, name} 등록·이름 변경 (POST) / {chat_id} 삭제 (DELETE)."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = request.get_json(silent=True) or {}
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        if request.method == "DELETE":
+            photo_share.remove_recipient(conn, int(body.get("chat_id")))
+        else:
+            photo_share.add_recipient(conn, body.get("chat_id"), body.get("name"))
+        return jsonify({"recipients": photo_share.recipients(conn)})
+    except (photo_share.ShareError, TypeError, ValueError) as exc:
+        return jsonify({"error": str(exc) or "잘못된 요청입니다"}), 400
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/share", methods=["POST"])
+def api_share_send():
+    """body: {ids: [사진 ID], to: [chat_id], caption, as_file}. 민감 사진은 보내지 않습니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = request.get_json(silent=True) or {}
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        ids = [int(i) for i in body.get("ids") or []]
+        # 화면에 보이지 않는 사진(민감 등)은 ID 를 알아도 보낼 수 없게 한 번 더 거릅니다
+        hidden = [i for i in ids if _get_visible_photo(conn, i) is None]
+        if ids and len(hidden) == len(ids):
+            return jsonify({"error": "보낼 수 있는 사진이 없습니다 (민감 사진은 보낼 수 없습니다)"}), 400
+        result = photo_share.send(conn, [i for i in ids if i not in hidden], body.get("to") or [],
+                                  str(body.get("caption") or ""), bool(body.get("as_file")))
+        result["skipped"] += [{"id": i, "error": "보낼 수 없는 사진입니다"} for i in hidden]
+        return jsonify(result), (200 if result["sent"] else 502)
+    except photo_share.ShareError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except (TypeError, ValueError):
+        return jsonify({"error": "잘못된 요청입니다"}), 400
     finally:
         conn.close()
 
