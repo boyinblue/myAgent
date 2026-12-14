@@ -1,0 +1,39 @@
+# XcodeGen 설정. Mac에서: brew install xcodegen && xcodegen generate → MyAgentPhotos.xcodeproj 생성
+name: MyAgentPhotos
+options:
+  bundleIdPrefix: com.myagent
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ""          # Xcode › Signing & Capabilities 에서 본인 Apple ID 팀 선택
+targets:
+  MyAgentPhotos:
+    type: application
+    platform: iOS
+    sources: [MyAgentPhotos]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.myagent.photos   # 겹치면 com.<본인>.myagentphotos 처럼 바꾸기
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: NO
+    info:
+      path: MyAgentPhotos/Info.plist
+      properties:
+        CFBundleDisplayName: myAgent 사진
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        NSPhotoLibraryUsageDescription: 사진 보관함의 사진을 myAgent 서버로 백업하려면 전체 사진 접근 권한이 필요합니다.
+        NSLocalNetworkUsageDescription: 집 와이파이 안의 myAgent 서버(라즈베리파이)로 사진을 보냅니다.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true   # http://192.168.x.x 같은 집 안 주소 허용 (외부 주소는 https 필요)
+        UIBackgroundModes: [fetch, processing]
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.myagent.photos.sync
+          - com.myagent.photos.refresh

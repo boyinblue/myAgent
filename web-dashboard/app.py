@@ -152,6 +152,9 @@ def is_admin() -> bool:
 
 from photos import register_photo_routes, monthly_photo_counts  # 사진 탭 API
 register_photo_routes(app, is_authenticated, is_admin)
+import photos as _photos  # noqa: E402
+from phone_upload import register_phone_routes  # 아이폰 앱 사진 업로드 API
+register_phone_routes(app, start_scan=_photos._start_scan, scan_running=_photos.pix.scan_running)
 
 
 @app.route('/api/admin/login', methods=['POST'])

@@ -1,0 +1,69 @@
+# myAgent 사진 (아이폰 앱)
+
+아이폰 사진 보관함의 사진·동영상을 myAgent 서버(라즈베리파이)로 보내는 앱입니다.
+
+- **기본은 와이파이에서만** 보냅니다. 설정의 "셀룰러 데이터로도 전송"을 켜면 데이터로도 보냅니다.
+  (개인용 핫스팟·저데이터 모드의 와이파이는 데이터로 봅니다.)
+- **보관함의 모든 사진**을 최근 것부터 보냅니다. 동영상은 설정에서 끌 수 있습니다.
+- **한 번 보낸 사진은 다시 보내지 않습니다.**
+  - 앱: 서버가 받았다고 답한 사진의 ID를 기록하고, 앱이 꺼진 사이 진행 중이던 전송도 복구해 겹쳐 보내지 않습니다.
+  - 앱을 지웠다 다시 깔아도 기기 ID가 키체인에 남아 있어, 처음 실행 때 서버의 기록(`/api/phone/known`)을 받아 이미 보낸 사진은 건너뜁니다.
+  - 서버: (기기 ID, 사진 ID)가 같으면 `already`, 내용(SHA-256)이 이미 사진 인덱스에 있으면 `duplicate` 로 답하고 파일을 다시 저장하지 않습니다.
+- 편집한 사진은 원본을, 라이브 포토는 사진 부분만 보냅니다. iCloud에만 있는 원본은 내려받아 보냅니다.
+
+## 서버 준비 (라즈베리파이)
+
+1. 토큰을 만들어 프로젝트 루트 `.env` 에 넣습니다.
+   ```bash
+   echo "PHONE_UPLOAD_TOKEN=$(openssl rand -hex 24)" >> ~/project/myAgent/.env
+   ```
+2. 대시보드를 다시 시작합니다 (새 API `/api/phone/*` 를 불러오도록).
+3. (선택) 저장 위치는 기본으로 `config.json` 의 첫 번째 사진 매체(`/mnt/ssd`) 아래 `iPhone/<기기 이름>/<연>/<월>/` 입니다.
+   바꾸려면 `config.json` 에:
+   ```json
+   "phone_upload": { "medium": "SSD", "dir": "iPhone" }
+   ```
+   매체가 연결되어 있지 않으면 서버가 503을 돌려주고 앱은 다음에 다시 시도합니다 (SD카드에 쓰지 않음).
+4. 앱이 한 차례 전송을 마치면 서버가 사진 스캔을 시작해 대시보드 사진 탭에 나옵니다.
+
+## 앱 빌드 (Mac + Xcode 필요)
+
+```bash
+brew install xcodegen
+cd ios-photo-uploader
+xcodegen generate
+open MyAgentPhotos.xcodeproj
+```
+
+Xcode에서 MyAgentPhotos 타깃 › Signing & Capabilities › Team 에 본인 Apple ID를 고르고,
+번들 ID(`com.myagent.photos`)가 겹치면 바꾼 뒤 아이폰을 연결해 실행합니다.
+무료 Apple ID로 설치한 앱은 7일마다 다시 설치해야 하고, 유료 개발자 계정(또는 TestFlight)은 그런 제한이 없습니다.
+
+## 앱 설정
+
+| 항목 | 값 |
+|---|---|
+| 서버 주소 | 집 안: `http://<라즈베리파이 IP>:5000` / 밖에서도: ngrok 등 `https://…` 주소 |
+| 토큰 | `.env` 의 `PHONE_UPLOAD_TOKEN` |
+| 기기 이름 | 서버 폴더 이름 (기본: 아이폰 이름) |
+
+처음 열면 사진 접근 권한을 묻습니다. **"전체 접근 허용"** 을 골라야 모든 사진을 보냅니다.
+http 내부 주소를 쓰면 "로컬 네트워크" 권한도 허용해 주세요.
+
+## 백그라운드 동작
+
+- 앱을 열어 두면 새 사진이 생길 때마다 바로 보냅니다.
+- 이미 맡긴 전송은 앱을 닫아도 iOS가 이어서 보냅니다 (와이파이 전용이면 와이파이가 될 때까지 기다림).
+- 새로 찍은 사진은 iOS가 틈날 때(주로 충전·와이파이 중) 앱을 깨워 보냅니다. 시각은 iOS가 정합니다.
+- 앱 전환기에서 위로 쓸어 올려 강제 종료하면 다음에 앱을 열 때까지 깨우지 않습니다.
+
+## 서버 API
+
+모두 `Authorization: Bearer <PHONE_UPLOAD_TOKEN>` 헤더가 필요합니다.
+
+| 메서드 | 경로 | 설명 |
+|---|---|---|
+| GET | `/api/phone/ping` | 연결·저장 매체 상태 |
+| POST | `/api/phone/known` | `{device_id, asset_ids}` → 이미 받은 `asset_ids` |
+| PUT | `/api/phone/upload` | 본문 = 파일 그대로. 헤더 `X-Device-Id`, `X-Device-Name`, `X-Asset-Id`, `X-File-Name`, `X-Created-At`, `X-Content-Sha256` (퍼센트 인코딩 가능). 응답 `status`: `saved` / `duplicate` / `already` |
+| POST | `/api/phone/sync-done` | `{saved: n}` — n > 0 이면 사진 스캔 시작 |

@@ -1,0 +1,472 @@
+import Foundation
+import Photos
+import UIKit
+
+/// 백그라운드 URLSession 의 응답을 모아 두는 델리게이트 (URLSession 이 자기 큐에서 부릅니다)
+final class SessionDelegate: NSObject, URLSessionDataDelegate {
+    private let lock = NSLock()
+    private var buffers: [Int: Data] = [:]
+    var onComplete: (@Sendable (_ info: String?, _ status: Int, _ body: Data, _ error: Error?) -> Void)?
+    var onFinishEvents: (@Sendable () -> Void)?
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        buffers[dataTask.taskIdentifier, default: Data()].append(data)
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let body = buffers.removeValue(forKey: task.taskIdentifier) ?? Data()
+        lock.unlock()
+        let status = (task.response as? HTTPURLResponse)?.statusCode ?? 0
+        onComplete?(task.taskDescription, status, body, error)
+    }
+
+    func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        onFinishEvents?()
+    }
+}
+
+/// 업로드 작업 하나에 붙여 두는 정보 (앱이 꺼졌다 켜져도 task.taskDescription 으로 복구)
+struct TaskInfo: Codable {
+    let assetId: String
+    let file: String       // Outbox 안의 임시 파일 이름
+    let fileName: String   // 원래 파일 이름 (화면 표시용)
+}
+
+/// 사진 보관함 → myAgent 서버 전송을 맡습니다.
+///
+/// 같은 사진을 두 번 보내지 않는 장치:
+///  1. UploadLedger: 서버가 받았다고 답한 사진은 다시 꺼내지 않음
+///  2. 앱 시작 시 백그라운드 세션에 남은 작업을 읽어 "보내는 중"으로 표시 → 다시 큐에 넣지 않음
+///  3. 앱을 새로 설치하면(기록이 비어 있음) 서버의 /api/phone/known 으로 이미 받은 사진을 먼저 받아 옴
+///  4. 서버도 (기기 ID, 사진 ID)와 내용 SHA-256 으로 한 번 더 걸러 같은 파일을 다시 저장하지 않음
+@MainActor
+final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
+    static let shared = Uploader()
+    static let sessionId = "com.myagent.photos.upload"
+
+    @Published private(set) var authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+    @Published private(set) var totalAssets = 0
+    @Published private(set) var uploadedCount = 0
+    @Published private(set) var pendingCount = 0
+    @Published private(set) var inFlightNames: [String: String] = [:]
+    @Published private(set) var message = ""
+    @Published private(set) var lastError: String?
+    @Published private(set) var savedThisRun = 0
+    @Published private(set) var duplicateThisRun = 0
+
+    let maxConcurrent = 2
+    private let ledger = UploadLedger()
+    private let delegate = SessionDelegate()
+    private var queue: [String] = []
+    private var inFlight = Set<String>()
+    private var failures: [String: Int] = [:]
+    private var savedSinceReport = 0
+    private var syncing = false
+    private var stopped = false
+    private var tasksRestored = false
+    private var started = false
+    private var backgroundCompletion: (() -> Void)?
+    private var idleWaiters: [CheckedContinuation<Void, Never>] = []
+    private var libraryChangeWork: Task<Void, Never>?
+
+    private lazy var session: URLSession = {
+        let cfg = URLSessionConfiguration.background(withIdentifier: Self.sessionId)
+        cfg.sessionSendsLaunchEvents = true
+        cfg.isDiscretionary = false
+        cfg.allowsCellularAccess = true          // 요청마다 설정에 맞게 다시 제한합니다
+        cfg.timeoutIntervalForResource = 60 * 60 * 24 * 3
+        return URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+    }()
+
+    private override init() {
+        super.init()
+        uploadedCount = ledger.count
+    }
+
+    // MARK: - 시작
+
+    func start() {
+        guard !started else { return }
+        started = true
+        delegate.onComplete = { [weak self] info, status, body, error in
+            let errorText = error.map { ($0 as NSError).localizedDescription }
+            let cancelled = (error as? URLError)?.code == .cancelled
+            Task { @MainActor in self?.finished(info: info, status: status, body: body, errorText: errorText, cancelled: cancelled) }
+        }
+        delegate.onFinishEvents = { [weak self] in
+            Task { @MainActor in
+                self?.backgroundCompletion?()
+                self?.backgroundCompletion = nil
+            }
+        }
+        _ = session   // 남아 있던 백그라운드 세션에 다시 연결
+        NetworkMonitor.shared.onChange = { [weak self] in
+            Task { @MainActor in self?.networkChanged() }
+        }
+        if isAuthorized { PHPhotoLibrary.shared().register(self) }
+    }
+
+    var isAuthorized: Bool { authorization == .authorized || authorization == .limited }
+
+    func requestAccess() async {
+        authorization = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        if isAuthorized {
+            PHPhotoLibrary.shared().register(self)
+            await sync(reason: "권한 허용")
+        }
+    }
+
+    /// 앱이 꺼져 있을 때 백그라운드 전송이 끝나 iOS가 앱을 깨운 경우
+    func attachBackgroundCompletion(_ handler: @escaping () -> Void) {
+        backgroundCompletion = handler
+        Task { await sync(reason: "백그라운드 전송 완료") }
+    }
+
+    // MARK: - 동기화
+
+    func sync(reason: String) async {
+        authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard isAuthorized else { message = "사진 접근 권한이 필요합니다"; return }
+        guard let cfg = AppSettings.shared.config else { message = "설정에서 서버 주소와 토큰을 입력하세요"; return }
+        guard !AppSettings.shared.paused else { message = "일시정지됨"; return }
+        guard !syncing else { return }
+        syncing = true
+        defer { syncing = false }
+        stopped = false
+
+        await restoreTasks()
+        rebuildQueue(cfg)
+        guard NetworkMonitor.shared.allows(cellular: cfg.allowCellular) else {
+            message = cfg.allowCellular ? "인터넷 연결을 기다리는 중" : "와이파이 연결을 기다리는 중 (설정에서 데이터 전송을 켤 수 있어요)"
+            return
+        }
+        if !UserDefaults.standard.bool(forKey: serverRestoreKey(cfg)) {
+            guard await restoreFromServer(cfg) else { return }
+            rebuildQueue(cfg)
+        }
+        message = queue.isEmpty && inFlight.isEmpty ? "모두 전송했습니다" : "전송 중"
+        fill()
+    }
+
+    /// 앱을 새로 깔았을 때: 서버가 이 기기에서 이미 받은 사진을 알려 주면 기록에 넣습니다.
+    private func restoreFromServer(_ cfg: UploadConfig) async -> Bool {
+        message = "서버의 전송 기록을 확인하는 중"
+        let candidates = queue
+        do {
+            for start in stride(from: 0, to: candidates.count, by: 2000) {
+                let part = Array(candidates[start..<min(start + 2000, candidates.count)])
+                let body = try JSONSerialization.data(withJSONObject: ["device_id": cfg.deviceId, "asset_ids": part])
+                let data = try await api(cfg, "api/phone/known", method: "POST", body: body)
+                let known = (try JSONSerialization.jsonObject(with: data) as? [String: Any])?["known"] as? [String] ?? []
+                ledger.add(known)
+            }
+            uploadedCount = ledger.count
+            UserDefaults.standard.set(true, forKey: serverRestoreKey(cfg))
+            return true
+        } catch {
+            lastError = "서버 기록 확인 실패: \(error.localizedDescription)"
+            message = "서버에 연결하지 못했습니다"
+            return false
+        }
+    }
+
+    private func serverRestoreKey(_ cfg: UploadConfig) -> String {
+        "serverRestoreDone|\(cfg.serverURL.absoluteString)"
+    }
+
+    /// 설정 화면의 "서버 기록과 다시 맞추기"
+    func resyncWithServer() async {
+        guard let cfg = AppSettings.shared.config else { return }
+        UserDefaults.standard.removeObject(forKey: serverRestoreKey(cfg))
+        await sync(reason: "서버 기록 다시 맞추기")
+    }
+
+    /// 백그라운드 세션에 남아 있는 작업(앱이 꺼진 사이에도 계속 전송 중)을 "보내는 중"으로 표시합니다.
+    private func restoreTasks() async {
+        guard !tasksRestored else { return }
+        let tasks = await session.allTasks
+        var files = Set<String>()
+        for task in tasks {
+            guard let desc = task.taskDescription, let info = decode(desc) else { continue }
+            if task.state == .running || task.state == .suspended {
+                inFlight.insert(info.assetId)
+                inFlightNames[info.assetId] = info.fileName
+                files.insert(info.file)
+            }
+        }
+        // 작업에 연결되지 않은 임시 파일(내보내다 앱이 꺼진 것)은 지웁니다
+        let outbox = PhotoExporter.outbox
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: outbox.path)) ?? [] where !files.contains(name) {
+            try? FileManager.default.removeItem(at: outbox.appendingPathComponent(name))
+        }
+        tasksRestored = true
+    }
+
+    private func rebuildQueue(_ cfg: UploadConfig) {
+        let options = PHFetchOptions()
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]   // 최근 사진부터
+        options.predicate = cfg.includeVideos
+            ? NSPredicate(format: "mediaType == %d OR mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
+            : NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
+        let result = PHAsset.fetchAssets(with: options)
+        let sent = ledger.ids, flying = inFlight, failed = failures
+        var next: [String] = []
+        result.enumerateObjects { asset, _, _ in
+            let id = asset.localIdentifier
+            if !sent.contains(id) && !flying.contains(id) && (failed[id] ?? 0) < 3 {
+                next.append(id)
+            }
+        }
+        totalAssets = result.count
+        queue = next
+        uploadedCount = ledger.count
+        updatePending()
+    }
+
+    private func fill() {
+        guard !stopped, !AppSettings.shared.paused, let cfg = AppSettings.shared.config,
+              UserDefaults.standard.bool(forKey: serverRestoreKey(cfg)),   // 새로 설치했으면 서버 기록부터 받은 뒤에
+              NetworkMonitor.shared.allows(cellular: cfg.allowCellular) else {
+            checkIdle()
+            return
+        }
+        while inFlight.count < maxConcurrent, !queue.isEmpty {
+            let id = queue.removeFirst()
+            if ledger.contains(id) || inFlight.contains(id) { continue }
+            inFlight.insert(id)
+            inFlightNames[id] = "준비 중…"
+            Task { await prepareAndSend(id, cfg) }
+        }
+        updatePending()
+        checkIdle()
+    }
+
+    private func prepareAndSend(_ id: String, _ cfg: UploadConfig) async {
+        let bgTask = BackgroundTime()   // 내보내는 도중 앱이 백그라운드로 가도 조금 더 실행
+        defer { bgTask.end() }
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else {
+            done(id)   // 그사이 지워진 사진
+            return
+        }
+        do {
+            let file = try await PhotoExporter.export(asset)
+            inFlightNames[id] = file.fileName
+            var req = URLRequest(url: cfg.serverURL.appendingPathComponent("api/phone/upload"))
+            req.httpMethod = "PUT"
+            req.allowsCellularAccess = cfg.allowCellular
+            req.allowsExpensiveNetworkAccess = cfg.allowCellular
+            req.allowsConstrainedNetworkAccess = cfg.allowCellular
+            req.setValue("Bearer \(cfg.token)", forHTTPHeaderField: "Authorization")
+            req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+            req.setValue(enc(cfg.deviceId), forHTTPHeaderField: "X-Device-Id")
+            req.setValue(enc(cfg.deviceName), forHTTPHeaderField: "X-Device-Name")
+            req.setValue(enc(id), forHTTPHeaderField: "X-Asset-Id")
+            req.setValue(enc(file.fileName), forHTTPHeaderField: "X-File-Name")
+            req.setValue(file.sha256, forHTTPHeaderField: "X-Content-Sha256")
+            if let date = asset.creationDate {
+                req.setValue(enc(ISO8601DateFormatter().string(from: date)), forHTTPHeaderField: "X-Created-At")
+            }
+            let task = session.uploadTask(with: req, fromFile: file.url)
+            task.taskDescription = encode(TaskInfo(assetId: id, file: file.url.lastPathComponent, fileName: file.fileName))
+            task.resume()
+        } catch {
+            failures[id, default: 0] += 1
+            lastError = "내보내기 실패: \(error.localizedDescription)"
+            done(id)
+        }
+    }
+
+    private func finished(info desc: String?, status: Int, body: Data, errorText: String?, cancelled: Bool) {
+        guard let desc, let info = decode(desc) else { return }
+        try? FileManager.default.removeItem(at: PhotoExporter.outbox.appendingPathComponent(info.file))
+        let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+        let result = json?["status"] as? String
+        if errorText == nil, status == 200, let result, ["saved", "duplicate", "already"].contains(result) {
+            ledger.add([info.assetId])
+            uploadedCount = ledger.count
+            failures[info.assetId] = nil
+            if result == "saved" {
+                savedThisRun += 1
+                savedSinceReport += 1
+            } else {
+                duplicateThisRun += 1
+            }
+            lastError = nil
+        } else if cancelled {
+            // 사용자가 멈춤 → 다음 동기화 때 다시 큐에 들어감
+        } else if status == 401 || status == 503 {
+            lastError = (json?["error"] as? String) ?? "서버 오류 \(status)"
+            queue.removeAll()   // 토큰·저장 매체 문제는 다른 사진도 똑같이 실패하니 이번 차례는 멈춤
+        } else {
+            failures[info.assetId, default: 0] += 1
+            lastError = errorText ?? (json?["error"] as? String) ?? "서버 오류 \(status)"
+        }
+        done(info.assetId)
+    }
+
+    private func done(_ id: String) {
+        inFlight.remove(id)
+        inFlightNames[id] = nil
+        fill()
+    }
+
+    private func updatePending() {
+        pendingCount = queue.count + inFlight.count
+    }
+
+    private func checkIdle() {
+        updatePending()
+        guard inFlight.isEmpty else { return }
+        if queue.isEmpty && lastError == nil && tasksRestored { message = "모두 전송했습니다" }
+        if savedSinceReport > 0, let cfg = AppSettings.shared.config {
+            let saved = savedSinceReport
+            savedSinceReport = 0
+            Task {   // 서버가 새 파일을 스캔해 대시보드에 나오게
+                let body = try? JSONSerialization.data(withJSONObject: ["saved": saved])
+                _ = try? await api(cfg, "api/phone/sync-done", method: "POST", body: body)
+            }
+        }
+        let waiters = idleWaiters
+        idleWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+    }
+
+    // MARK: - 멈춤 / 백그라운드 작업
+
+    /// 일시정지: 보내는 중인 것도 취소합니다 (취소된 사진은 다시 시작하면 보냄).
+    func setPaused(_ paused: Bool) async {
+        AppSettings.shared.paused = paused
+        if paused {
+            queue.removeAll()
+            for task in await session.allTasks { task.cancel() }
+            message = "일시정지됨"
+            checkIdle()
+        } else {
+            await sync(reason: "다시 시작")
+        }
+    }
+
+    /// BGTask 에서 부릅니다. 할 일이 없어지거나 timeout(초)이 지나면 돌아옵니다.
+    /// 돌아온 뒤에도 이미 맡긴 업로드는 iOS가 백그라운드에서 계속 보냅니다.
+    func runInBackground(timeout: TimeInterval?) async {
+        await sync(reason: "백그라운드")
+        guard let cfg = AppSettings.shared.config, !stopped, !AppSettings.shared.paused,
+              NetworkMonitor.shared.allows(cellular: cfg.allowCellular),
+              !inFlight.isEmpty || !queue.isEmpty else { return }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            idleWaiters.append(cont)
+            if let timeout {
+                Task {
+                    try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                    self.releaseWaiters()
+                }
+            }
+        }
+    }
+
+    /// BGTask 시간이 끝남: 새로 내보내기를 멈춥니다 (맡긴 업로드는 계속).
+    func expire() {
+        stopped = true
+        releaseWaiters()
+    }
+
+    private func releaseWaiters() {
+        let waiters = idleWaiters
+        idleWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+    }
+
+    private func networkChanged() {
+        guard let cfg = AppSettings.shared.config else { return }
+        if NetworkMonitor.shared.allows(cellular: cfg.allowCellular) {
+            Task { await sync(reason: "네트워크 변경") }
+        } else if !cfg.allowCellular {
+            message = "와이파이 연결을 기다리는 중"
+        }
+    }
+
+    // MARK: - 사진 보관함 변경 (새로 찍은 사진)
+
+    nonisolated func photoLibraryDidChange(_ changeInstance: PHChange) {
+        Task { @MainActor in
+            self.libraryChangeWork?.cancel()
+            self.libraryChangeWork = Task {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)   // 연속 촬영 등은 모아서 한 번에
+                guard !Task.isCancelled else { return }
+                await self.sync(reason: "새 사진")
+            }
+        }
+    }
+
+    // MARK: - 서버 연결 확인
+
+    func ping() async -> String {
+        guard let cfg = AppSettings.shared.config else { return "서버 주소와 토큰을 입력하세요" }
+        do {
+            let data = try await api(cfg, "api/phone/ping", method: "GET", body: nil, anyNetwork: true)
+            let json = (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+            if json["storage_ready"] as? Bool == true { return "연결됨 ✓ 서버 저장소 준비됨" }
+            return "연결됨, 그러나 저장소를 쓸 수 없음: \(json["storage_error"] as? String ?? "?")"
+        } catch {
+            return "실패: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - 도우미
+
+    private func api(_ cfg: UploadConfig, _ path: String, method: String, body: Data?, anyNetwork: Bool = false) async throws -> Data {
+        var req = URLRequest(url: cfg.serverURL.appendingPathComponent(path))
+        req.httpMethod = method
+        req.timeoutInterval = 30
+        req.httpBody = body
+        if !anyNetwork {
+            req.allowsCellularAccess = cfg.allowCellular
+            req.allowsExpensiveNetworkAccess = cfg.allowCellular
+            req.allowsConstrainedNetworkAccess = cfg.allowCellular
+        }
+        req.setValue("Bearer \(cfg.token)", forHTTPHeaderField: "Authorization")
+        if body != nil { req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+        let (data, response) = try await URLSession.shared.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            let msg = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["error"] as? String
+            throw UploadError.server(msg ?? "HTTP \(status)")
+        }
+        return data
+    }
+
+    /// HTTP 헤더는 ASCII 만 되므로 한글 파일 이름 등은 퍼센트 인코딩 (서버가 되돌림)
+    private static let headerSafe = CharacterSet(charactersIn:
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+
+    private func enc(_ value: String) -> String {
+        value.addingPercentEncoding(withAllowedCharacters: Self.headerSafe) ?? value
+    }
+
+    private func encode(_ info: TaskInfo) -> String {
+        String(data: (try? JSONEncoder().encode(info)) ?? Data(), encoding: .utf8) ?? ""
+    }
+
+    private func decode(_ desc: String) -> TaskInfo? {
+        try? JSONDecoder().decode(TaskInfo.self, from: Data(desc.utf8))
+    }
+}
+
+/// beginBackgroundTask 를 한 번만 끝내도록 감싼 것
+@MainActor
+final class BackgroundTime {
+    private var id: UIBackgroundTaskIdentifier = .invalid
+
+    init() {
+        id = UIApplication.shared.beginBackgroundTask(withName: "export") { [weak self] in self?.end() }
+    }
+
+    func end() {
+        guard id != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(id)
+        id = .invalid
+    }
+}

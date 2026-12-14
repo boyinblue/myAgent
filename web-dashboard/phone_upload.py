@@ -1,0 +1,299 @@
+"""아이폰 앱(myAgent Photos)이 사진을 올리는 API.
+
+인증: 요청 헤더 `Authorization: Bearer <토큰>`. 토큰은 .env 의 PHONE_UPLOAD_TOKEN (여러 개면 쉼표로 구분).
+저장: config.json photo_index.media 중 phone_upload.medium 매체의 <phone_upload.dir>/<기기 이름>/<연>/<월>/ 아래.
+      매체가 연결되어 있지 않으면(SD카드에 쓰는 사고 방지) 503 을 돌려줍니다.
+중복 방지 (같은 사진을 두 번 저장하지 않음):
+  1) 기기별 (device_id, asset_id) 기록 — 앱이 다시 설치되어도 /api/phone/known 으로 이미 보낸 것을 알 수 있습니다.
+  2) 내용 SHA-256 — 이미 인덱스(photos)에 있거나 예전에 받은 내용이면 파일을 저장하지 않고 기록만 남깁니다.
+본문은 multipart 가 아니라 파일 그대로(raw) 받습니다. iOS 백그라운드 URLSession 의 uploadTask(fromFile:) 와 맞고,
+큰 동영상도 SD카드의 임시 폴더를 거치지 않고 매체 안의 .incoming 폴더로 바로 씁니다.
+"""
+
+import hashlib
+import hmac
+import os
+import re
+import sqlite3
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import unquote
+
+from flask import Blueprint, jsonify, request
+
+import photo_index as pix
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+CHUNK = 1 << 20
+
+bp = Blueprint("phone_upload", __name__)
+_save_lock = threading.Lock()
+_scan_hook = {"start": None, "running": lambda: False}
+_schema_done = set()
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS phone_uploads (
+    device_id TEXT NOT NULL,
+    asset_id TEXT NOT NULL,              -- iOS PHAsset.localIdentifier
+    sha256 TEXT NOT NULL,
+    rel_path TEXT,                       -- 매체 루트 기준 저장 경로 (같은 내용이 이미 있었으면 NULL)
+    file_name TEXT,
+    size_bytes INTEGER,
+    created_at TEXT,                     -- 아이폰이 알려준 촬영 시각
+    uploaded_at TEXT NOT NULL,
+    PRIMARY KEY (device_id, asset_id)
+);
+CREATE INDEX IF NOT EXISTS idx_phone_uploads_sha ON phone_uploads(sha256);
+"""
+
+_BAD_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+
+
+def register_phone_routes(app, start_scan=None, scan_running=None):
+    if start_scan:
+        _scan_hook["start"] = start_scan
+    if scan_running:
+        _scan_hook["running"] = scan_running
+    app.register_blueprint(bp)
+
+
+def _settings():
+    import json
+    with open(pix.CONFIG_PATH, encoding="utf-8") as f:
+        raw = json.load(f)
+    s = dict(raw.get("phone_upload") or {})
+    s.setdefault("dir", "iPhone")
+    media = raw.get("photo_index", {}).get("media", [])
+    s["medium"] = next((m for m in media if m.get("name") == s.get("medium")), media[0] if media else None)
+    return s
+
+
+def _tokens():
+    return [t.strip() for t in os.getenv("PHONE_UPLOAD_TOKEN", "").split(",") if len(t.strip()) >= 16]
+
+
+def _authorized():
+    header = request.headers.get("Authorization", "")
+    if not header.startswith("Bearer "):
+        return False
+    given = header[7:].strip().encode()
+    return any(hmac.compare_digest(given, t.encode()) for t in _tokens())
+
+
+def _deny():
+    if not _tokens():
+        return jsonify({"error": "서버에 PHONE_UPLOAD_TOKEN(16자 이상)이 설정되어 있지 않습니다"}), 503
+    return jsonify({"error": "토큰이 맞지 않습니다"}), 401
+
+
+def _db():
+    cfg = pix.load_config()
+    conn = sqlite3.connect(cfg["db_path"], timeout=30)
+    conn.row_factory = sqlite3.Row
+    key = str(cfg["db_path"])
+    if key not in _schema_done:
+        conn.executescript(SCHEMA)
+        _schema_done.add(key)
+    return conn
+
+
+def _root():
+    """(업로드 루트 Path, 오류 메시지). 매체가 연결되어 있지 않으면 루트는 None."""
+    s = _settings()
+    m = s["medium"]
+    if not m:
+        return None, "config.json photo_index.media 에 매체가 없습니다"
+    ok, reason, _ = pix.check_medium(m)
+    if not ok:
+        return None, f"{m.get('name')}: {reason}"
+    return Path(m["path"]).resolve(), s["dir"].strip("/") or "iPhone"
+
+
+def _clean(name, fallback):
+    name = _BAD_NAME.sub("_", (name or "").strip()).strip(". ")
+    return name[:120] or fallback
+
+
+def _header(name, default=""):
+    return unquote(request.headers.get(name, default)).strip()
+
+
+def _known(conn, device_id, asset_id):
+    return conn.execute("SELECT sha256, rel_path FROM phone_uploads WHERE device_id = ? AND asset_id = ?",
+                        (device_id, asset_id)).fetchone()
+
+
+@bp.route("/api/phone/ping")
+def api_phone_ping():
+    if not _authorized():
+        return _deny()
+    root, sub = _root()
+    return jsonify({"ok": True, "storage_ready": root is not None, "storage_error": None if root else sub,
+                    "server_time": pix.now_iso()})
+
+
+@bp.route("/api/phone/known", methods=["POST"])
+def api_phone_known():
+    """body: {device_id, asset_ids: [...]} → 그중 이미 받은 asset_id 목록. 앱을 다시 설치했을 때 기록 복구용."""
+    if not _authorized():
+        return _deny()
+    body = request.get_json(silent=True) or {}
+    device_id = str(body.get("device_id") or "").strip()
+    ids = [str(i) for i in (body.get("asset_ids") or [])][:5000]
+    if not device_id:
+        return jsonify({"error": "device_id 가 없습니다"}), 400
+    conn = _db()
+    try:
+        known = []
+        for i in range(0, len(ids), 500):
+            part = ids[i:i + 500]
+            known += [r[0] for r in conn.execute(
+                f"SELECT asset_id FROM phone_uploads WHERE device_id = ? AND asset_id IN ({','.join('?' * len(part))})",
+                (device_id, *part))]
+        total = conn.execute("SELECT COUNT(*) FROM phone_uploads WHERE device_id = ?", (device_id,)).fetchone()[0]
+    finally:
+        conn.close()
+    return jsonify({"known": known, "total_for_device": total})
+
+
+@bp.route("/api/phone/upload", methods=["PUT", "POST"])
+def api_phone_upload():
+    """본문 = 파일 그대로. 헤더: X-Device-Id, X-Device-Name, X-Asset-Id, X-File-Name, X-Created-At (ISO8601),
+    X-Content-Sha256(선택, 있으면 받은 내용과 비교). 이름·ID 헤더는 퍼센트 인코딩해도 됩니다.
+    응답 status: saved(새로 저장) | duplicate(같은 내용이 이미 있음) | already(이 사진은 전에 받음)."""
+    if not _authorized():
+        return _deny()
+    device_id = _header("X-Device-Id")
+    asset_id = _header("X-Asset-Id")
+    if not device_id or not asset_id:
+        return jsonify({"error": "X-Device-Id, X-Asset-Id 헤더가 필요합니다"}), 400
+
+    conn = _db()
+    try:
+        prev = _known(conn, device_id, asset_id)
+        if prev:
+            _drain()
+            return jsonify({"status": "already", "sha256": prev["sha256"], "path": prev["rel_path"]})
+
+        root, sub = _root()
+        if root is None:
+            _drain()
+            return jsonify({"error": f"저장 매체를 쓸 수 없습니다 — {sub}"}), 503
+
+        incoming = root / sub / ".incoming"   # 점으로 시작하는 폴더는 사진 스캔에서 빠집니다
+        incoming.mkdir(parents=True, exist_ok=True)
+        tmp = incoming / f"{uuid.uuid4().hex}.part"
+        h, size = hashlib.sha256(), 0
+        try:
+            with open(tmp, "wb") as out:
+                while True:
+                    chunk = request.stream.read(CHUNK)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    h.update(chunk)
+                    size += len(chunk)
+            digest = h.hexdigest()
+            expected_len = request.content_length
+            if expected_len is not None and expected_len != size:
+                raise ValueError(f"받은 크기({size})가 Content-Length({expected_len})와 다릅니다")
+            want = _header("X-Content-Sha256").lower()
+            if want and want != digest:
+                raise ValueError("받은 내용의 SHA-256 이 앱이 보낸 값과 다릅니다")
+            if size == 0:
+                raise ValueError("빈 파일입니다")
+
+            created = _parse_time(_header("X-Created-At"))
+            file_name = _clean(_header("X-File-Name"), f"IMG_{digest[:8]}")
+            now = pix.now_iso()
+            with _save_lock:
+                prev = _known(conn, device_id, asset_id)
+                if prev:   # 같은 사진이 동시에 두 번 온 경우
+                    return jsonify({"status": "already", "sha256": prev["sha256"], "path": prev["rel_path"]})
+                dup = conn.execute("SELECT 1 FROM photos WHERE sha256 = ?", (digest,)).fetchone() if _has_photos(conn) else None
+                dup = dup or conn.execute("SELECT 1 FROM phone_uploads WHERE sha256 = ? AND rel_path IS NOT NULL",
+                                          (digest,)).fetchone()
+                rel = None
+                if not dup:
+                    device = _clean(_header("X-Device-Name"), "iPhone")
+                    when = created or datetime.now()
+                    folder = root / sub / device / f"{when:%Y}" / f"{when:%m}"
+                    folder.mkdir(parents=True, exist_ok=True)
+                    dest = _unique(folder / file_name)
+                    os.replace(tmp, dest)
+                    if created:
+                        ts = created.timestamp()
+                        os.utime(dest, (ts, ts))
+                    rel = str(dest.relative_to(root))
+                conn.execute(
+                    """INSERT INTO phone_uploads (device_id, asset_id, sha256, rel_path, file_name, size_bytes,
+                           created_at, uploaded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (device_id, asset_id, digest, rel, file_name, size,
+                     created.isoformat(timespec="seconds") if created else None, now))
+                conn.commit()
+            return jsonify({"status": "duplicate" if dup else "saved", "sha256": digest, "path": rel})
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except OSError as exc:
+            return jsonify({"error": f"저장 실패: {exc}"}), 500
+        finally:
+            if tmp.exists():
+                tmp.unlink()
+    finally:
+        conn.close()
+
+
+@bp.route("/api/phone/sync-done", methods=["POST"])
+def api_phone_sync_done():
+    """앱이 한 차례 전송을 마치면 부릅니다. 새로 저장한 파일이 있으면 사진 스캔을 시작해 대시보드에 나오게 합니다."""
+    if not _authorized():
+        return _deny()
+    body = request.get_json(silent=True) or {}
+    if not int(body.get("saved") or 0):
+        return jsonify({"scan": "not_needed"})
+    if _scan_hook["running"]():
+        return jsonify({"scan": "already_running"})
+    if not _scan_hook["start"]:
+        return jsonify({"scan": "unavailable"})
+    try:
+        return jsonify({"scan": _scan_hook["start"]()})
+    except Exception as exc:
+        return jsonify({"scan": "failed", "error": str(exc)}), 500
+
+
+def _drain():
+    """본문을 읽지 않고 응답하면 일부 클라이언트가 연결 오류로 보므로 버립니다 (최대 1GB, 이후는 연결 종료에 맡김)."""
+    left = 1 << 30
+    while left > 0:
+        chunk = request.stream.read(min(CHUNK, left))
+        if not chunk:
+            break
+        left -= len(chunk)
+
+
+def _has_photos(conn):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'photos'").fetchone() is not None
+
+
+def _parse_time(value):
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt.astimezone() if dt.tzinfo else dt   # 폴더(연/월)는 이 서버의 현지 시각 기준
+
+
+def _unique(path):
+    if not path.exists():
+        return path
+    stem, ext = path.stem, path.suffix
+    for n in range(1, 10000):
+        cand = path.with_name(f"{stem}_{n}{ext}")
+        if not cand.exists():
+            return cand
+    return path.with_name(f"{stem}_{int(time.time())}{ext}")
