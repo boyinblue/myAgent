@@ -1000,6 +1000,60 @@ def _visible_live_ids(conn):
             AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)""")}
 
 
+@bp.route("/api/photos/daily-counts")
+def api_photo_daily_counts():
+    """달력용: 날짜(YYYY-MM-DD)별 사진·동영상 수. ?from=YYYY-MM-DD&to=YYYY-MM-DD (최대 62일).
+    날짜는 사진 목록의 기간 필터와 같게 촬영일, 없으면 파일 수정일을 씁니다."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    try:
+        start = datetime.strptime(request.args.get("from", ""), "%Y-%m-%d").date()
+        end = datetime.strptime(request.args.get("to", ""), "%Y-%m-%d").date()
+    except ValueError:
+        return jsonify({"error": "from, to 는 YYYY-MM-DD 형식이어야 합니다"}), 400
+    if end < start or (end - start).days > 62:
+        return jsonify({"error": "기간은 62일 이내여야 합니다"}), 400
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"days": {}})
+    try:
+        day = ("substr(COALESCE(p.taken_at, (SELECT MIN(f3.modified_at) FROM photo_files f3 "
+               "WHERE f3.photo_id = p.id AND f3.missing = 0)), 1, 10)")
+        rows = conn.execute(
+            f"""SELECT d, COUNT(*) AS count FROM (
+                    SELECT {day} AS d FROM photos p
+                    WHERE {_visibility_clause()}
+                      AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0))
+                WHERE d BETWEEN ? AND ? GROUP BY d""", (start.isoformat(), end.isoformat())).fetchall()
+        return jsonify({"days": {r["d"]: r["count"] for r in rows}})
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/tags")
+def api_photo_tags():
+    """태그별 보기: 태그마다 사진 수, 표지 사진(좋아요 → 최근 촬영 순), 내가 붙인 태그인지."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"tags": []})
+    try:
+        rows = conn.execute(
+            f"""SELECT tag, count, user, cover FROM (
+                    SELECT t.tag, COUNT(*) OVER w AS count, MAX(t.source = 'user') OVER w AS user, p.id AS cover,
+                           ROW_NUMBER() OVER (PARTITION BY t.tag ORDER BY {LIKED_SQL} DESC, p.taken_at IS NULL, p.taken_at DESC, p.id DESC) AS rn
+                    FROM photo_tags t JOIN photos p ON p.sha256 = t.sha256
+                    WHERE {_visibility_clause()}
+                      AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
+                    WINDOW w AS (PARTITION BY t.tag))
+                WHERE rn = 1 ORDER BY count DESC, tag""").fetchall()
+        return jsonify({"tags": [{"tag": r["tag"], "count": r["count"], "user": bool(r["user"]), "cover": r["cover"]}
+                                 for r in rows]})
+    finally:
+        conn.close()
+
+
 @bp.route("/api/photos/folders")
 def api_photo_folders():
     """사진이 바로 들어 있는 폴더 목록: 사진 수, 촬영 기간, 표지 사진."""

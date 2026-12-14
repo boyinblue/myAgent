@@ -178,6 +178,28 @@
     .photo-folder-card .cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
     .photo-folder-card .meta { padding: 6px 8px; font-size: 12px; color: #475569; }
     .photo-folder-card .meta b { display: block; color: #0f172a; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .photo-lock { margin-left: auto; font-size: 16px; padding: 2px 8px; background: #fff; border: 1px solid #cbd5e1; border-radius: 6px; cursor: pointer; }
+    .photo-lock.on { background: #fef3c7; border-color: #f59e0b; }
+    .photo-lock + #photoAdminLoginBtn { margin-left: 0 !important; }
+    .photo-tag-card .cover { position: relative; }
+    .photo-tag-card .mine { display: inline-block; background: #dcfce7; color: #166534; border-radius: 8px; padding: 0 6px; font-size: 11px; margin-left: 4px; }
+    #tab-day { padding: 20px 30px 30px; background: #f8fafc; }
+    .day-header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 16px; }
+    .day-header h2 { margin: 0 8px; font-size: 22px; }
+    .day-section { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; }
+    .day-section h3 { margin: 0 0 10px; font-size: 16px; display: flex; align-items: center; gap: 8px; }
+    .day-section h3 .count { color: #64748b; font-size: 13px; font-weight: normal; }
+    .day-note-text { white-space: pre-wrap; line-height: 1.6; word-break: break-word; margin: 0 0 8px; }
+    .day-note-empty { color: #64748b; margin: 0 0 8px; }
+    .day-note-edit textarea { width: 100%; box-sizing: border-box; min-height: 160px; font: inherit; padding: 8px; border: 1px solid #cbd5e1; border-radius: 8px; }
+    .day-post { display: flex; gap: 10px; padding: 8px 0; border-top: 1px solid #f1f5f9; align-items: center; }
+    .day-post:first-child { border-top: none; }
+    .day-post .thumb { width: 64px; height: 48px; flex: none; background: #f1f5f9; border-radius: 6px; overflow: hidden; font-size: 10px; color: #94a3b8; display: flex; align-items: center; justify-content: center; }
+    .day-post .thumb img { width: 100%; height: 100%; object-fit: cover; }
+    .day-post a { font-weight: 600; color: #0f172a; text-decoration: none; }
+    .day-post a:hover { text-decoration: underline; }
+    .calendar-day-extra { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 4px; font-size: 11px; }
+    .calendar-day-extra span { background: #f1f5f9; color: #475569; border-radius: 999px; padding: 1px 6px; }
     .photo-folder-card .meta .parent { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #94a3b8; }
     .photo-overlaps { border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px 10px; margin-bottom: 12px; font-size: 12px; }
     .photo-overlaps summary { cursor: pointer; font-weight: 600; color: #334155; font-size: 13px; }
@@ -1071,6 +1093,31 @@
       <div class="pagination" id="pagination"></div>
     </section>
 
+    <!-- 날짜 페이지: 달력에서 날짜를 누르면 그날 쓴 글·그날의 기록·그날의 사진을 한 페이지에 보여줍니다 -->
+    <section class="tab-panel" id="tab-day">
+      <div class="day-header">
+        <button type="button" onclick="backToCalendar()">← 달력</button>
+        <button type="button" onclick="moveDay(-1)">‹ 전날</button>
+        <h2 id="dayTitle">-</h2>
+        <button type="button" onclick="moveDay(1)">다음날 ›</button>
+        <input type="date" id="dayPicker" onchange="openDayPage(this.value)">
+      </div>
+      <div class="day-section">
+        <h3>📝 그날의 기록</h3>
+        <div id="dayNote"></div>
+      </div>
+      <div class="day-section">
+        <h3>📰 그날 쓴 글 <span class="count" id="dayPostCount"></span></h3>
+        <div id="dayPosts"></div>
+      </div>
+      <div class="day-section">
+        <h3>📷 그날의 사진 <span class="count" id="dayPhotoCount"></span>
+          <button type="button" class="photo-lock" onclick="togglePhotoSensitive()">🔒</button></h3>
+        <div class="photo-grid" id="dayPhotos"></div>
+        <div class="photo-more"><button type="button" id="dayPhotoMore" style="display:none;" onclick="renderDayPhotos(false)">더 보기</button></div>
+      </div>
+    </section>
+
 
     <section class="tab-panel" id="tab-photos">
       <div class="tab-heading">
@@ -1084,10 +1131,10 @@
           <button type="button" class="photo-mode" data-mode="duplicates" onclick="setPhotoMode('duplicates')">같은 사진</button>
           <button type="button" class="photo-mode" data-mode="similar" onclick="setPhotoMode('similar')">비슷한 사진</button>
           <button type="button" class="photo-mode" data-mode="folders" onclick="setPhotoMode('folders')">📁 폴더</button>
+          <button type="button" class="photo-mode" data-mode="tags" onclick="setPhotoMode('tags')">🏷 태그</button>
           <button type="button" class="photo-mode" data-mode="map" onclick="setPhotoMode('map')">🗺 지도</button>
           <button type="button" class="photo-mode" data-mode="trash" id="photoTrashModeBtn" style="display:none;" onclick="setPhotoMode('trash')">🗑 정리함</button>
           <span class="photo-admin" id="photoAdminBar" style="display:none;">
-            <label><input type="checkbox" id="photoShowSensitive" onchange="reloadPhotos()"> 민감 사진 보기</label>
             <button type="button" id="photoSelectBtn" onclick="togglePhotoSelect()">선택</button>
             <button type="button" id="photoMarkBtn" style="display:none;" onclick="markSelectedPhotos(true)">🔒 민감 지정</button>
             <button type="button" id="photoUnmarkBtn" style="display:none;" onclick="markSelectedPhotos(false)">해제</button>
@@ -1096,6 +1143,7 @@
             <button type="button" id="photoScanBtn" onclick="startPhotoScan()" title="외장하드를 다시 읽어 새로 생기거나 지워진 사진을 반영 (매일 04:30 자동)">🔄 스캔</button>
             <span id="photoScanStatus" class="photo-scan-status" hidden></span>
           </span>
+          <button type="button" id="photoSensitiveBtn" class="photo-lock" onclick="togglePhotoSensitive()">🔒</button>
           <button type="button" id="photoAdminLoginBtn" onclick="photoAdminLogin()" style="margin-left:auto;">관리자</button>
         </div>
         <div class="photo-filters" id="photoFilters">
@@ -1122,6 +1170,13 @@
           <select id="photoFolderSort" onchange="renderFolderList()">
             <option value="name">이름순</option><option value="recent">최근 촬영순</option><option value="count">사진 많은 순</option>
           </select>
+        </div>
+        <div class="photo-filters" id="photoTagFilters" style="display:none;">
+          <input type="search" id="photoTagQuery" placeholder="태그 검색" oninput="renderTagList()">
+          <select id="photoTagSort" onchange="renderTagList()">
+            <option value="count">사진 많은 순</option><option value="name">이름순</option>
+          </select>
+          <label class="photo-date"><input type="checkbox" id="photoTagMine" onchange="renderTagList()"> 내가 붙인 태그만</label>
         </div>
         <div class="photo-filters" id="photoSimilarFilters" style="display:none;">
           <label>비슷한 정도
@@ -1279,6 +1334,7 @@
   let calendarMonth = today.getMonth() + 1;
   let calendarRange = 'month';
   let weekReferenceDate = formatYmd(today);
+  let calendarExtras = { photos: {}, notes: new Set() };  // 달력 칸에 함께 보여줄 사진 수·기록 있는 날
   let crawlStatusTimer = null;
   let crawlProgressTimer = null;
   let adminLoginResolver = null;
@@ -1797,6 +1853,9 @@
         const resp = await fetch(`/api/calendar?${params}`);
         const data = await readApiJson(resp);
         if (data.error) throw new Error(data.error);
+        const last = new Date(data.year, data.month, 0).getDate();
+        const mm = String(data.month).padStart(2, '0');
+        await loadCalendarExtras(`${data.year}-${mm}-01`, `${data.year}-${mm}-${String(last).padStart(2, '0')}`);
         renderMonthCalendar(data.year, data.month, data.days || {});
       } else {
         const params = new URLSearchParams({
@@ -1808,12 +1867,23 @@
         const data = await readApiJson(resp);
         if (data.error) throw new Error(data.error);
         weekReferenceDate = data.week_start;
+        await loadCalendarExtras(data.week_start, data.week_end);
         renderWeekCalendar(data.week_start, data.week_end, data.days || []);
       }
     } catch (e) {
       console.error('캘린더 로드 실패:', e);
       document.getElementById('calendarGrid').innerHTML = '<div class="no-results" style="grid-column: 1 / -1;">달력 데이터를 불러올 수 없습니다.</div>';
     }
+  }
+
+  async function loadCalendarExtras(from, to) {
+    const q = new URLSearchParams({ from, to });
+    if (photoSensitiveOn()) q.set('show_sensitive', '1');
+    const [photos, notes] = await Promise.all([
+      fetch(`/api/photos/daily-counts?${q}`).then(readApiJson).catch(() => ({})),
+      fetch(`/api/day-notes?${q}`).then(readApiJson).catch(() => ({})),
+    ]);
+    calendarExtras = { photos: photos.days || {}, notes: new Set(notes.dates || []) };
   }
 
   function renderMonthCalendar(year, month, daysMap) {
@@ -1863,13 +1933,17 @@
     const selectedClass = selectedDate === dateKey ? 'selected' : '';
     const titles = Array.isArray(info.titles) ? info.titles.slice(0, 3) : [];
     const titleHtml = titles.length > 0
-      ? `<ul class="calendar-day-titles">${titles.map(item => `<li class="calendar-day-title"><a href="${escapeHtml(item.url || '#')}" target="_blank">${escapeHtml(truncate(item.title || '', 22))}</a></li>`).join('')}</ul>`
+      ? `<ul class="calendar-day-titles">${titles.map(item => `<li class="calendar-day-title"><a href="${escapeHtml(item.url || '#')}" target="_blank" onclick="event.stopPropagation()">${escapeHtml(truncate(item.title || '', 22))}</a></li>`).join('')}</ul>`
       : '';
+    const photoCount = calendarExtras.photos[dateKey] || 0;
+    const hasNote = calendarExtras.notes.has(dateKey);
+    const extra = photoCount || hasNote
+      ? `<div class="calendar-day-extra">${photoCount ? `<span>📷 ${photoCount}</span>` : ''}${hasNote ? '<span>📝</span>' : ''}</div>` : '';
 
     return `
-      <button class="calendar-day ${selectedClass}" onclick="selectCalendarDate('${dateKey}')">
+      <button class="calendar-day ${selectedClass}" onclick="openDayPage('${dateKey}')" title="${dateKey} — 그날 쓴 글·기록·사진 보기">
         <span class="calendar-day-number">${label}</span>
-        ${count > 0 ? `<span class="calendar-day-count">${count}개</span>` : ''}
+        ${count > 0 ? `<span class="calendar-day-count">${count}개</span>` : ''}${extra}
         ${titleHtml}
       </button>
     `;
@@ -1879,6 +1953,145 @@
     selectedDate = dateKey;
     switchView('list');
     loadPosts(1);
+  }
+
+  // ---------------- 날짜 페이지 ----------------
+  const dayState = { date: null, note: '', photoPage: 1 };
+
+  async function openDayPage(date, push = true) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '')) return;
+    dayState.date = date;
+    switchTab('day');
+    document.querySelector('.primary-tab[data-tab="contents"]').classList.add('active');
+    if (push && location.hash !== `#day=${date}`) history.pushState({ day: date }, '', `#day=${date}`);
+    window.scrollTo(0, 0);
+    const d = new Date(date + 'T00:00:00');
+    document.getElementById('dayTitle').textContent =
+      `${d.getFullYear()}년 ${d.getMonth() + 1}월 ${d.getDate()}일 (${'일월화수목금토'[d.getDay()]})`;
+    document.getElementById('dayPicker').value = date;
+    if (!photoState.adminChecked) await refreshPhotoAdmin();
+    loadDayNote();
+    loadDayPosts();
+    renderDayPhotos(true);
+  }
+
+  function moveDay(delta) {
+    const d = new Date(dayState.date + 'T00:00:00');
+    d.setDate(d.getDate() + delta);
+    openDayPage(formatYmd(d));
+  }
+
+  function backToCalendar() {
+    const d = new Date(dayState.date + 'T00:00:00');
+    calendarYear = d.getFullYear();
+    calendarMonth = d.getMonth() + 1;
+    weekReferenceDate = dayState.date;
+    selectedDate = dayState.date;
+    history.pushState(null, '', location.pathname + location.search);
+    switchTab('contents');
+    switchView('calendar');
+  }
+
+  window.addEventListener('popstate', () => {
+    const m = location.hash.match(/^#day=(\d{4}-\d{2}-\d{2})$/);
+    if (m) openDayPage(m[1], false);
+    else if (document.getElementById('tab-day').classList.contains('active')) switchTab('contents');
+  });
+
+  async function loadDayNote() {
+    const date = dayState.date;
+    const box = document.getElementById('dayNote');
+    box.innerHTML = '<p class="day-note-empty">불러오는 중...</p>';
+    try {
+      const data = await readApiJson(await fetch(`/api/day-notes/${date}`));
+      if (data.error) throw new Error(data.error);
+      if (dayState.date !== date) return;
+      dayState.note = data.note || '';
+      dayState.noteUpdated = data.updated_at;
+      renderDayNote();
+    } catch (e) {
+      box.innerHTML = `<p style="color:#b91c1c;">기록을 불러오지 못했습니다: ${escapeHtml(e.message)}</p>`;
+    }
+  }
+
+  function renderDayNote() {
+    document.getElementById('dayNote').innerHTML = (dayState.note
+      ? `<p class="day-note-text">${escapeHtml(dayState.note)}</p>`
+      : '<p class="day-note-empty">아직 이 날의 기록이 없습니다.</p>') +
+      `<button type="button" onclick="editDayNote()">✏️ ${dayState.note ? '고치기' : '기록 쓰기'}</button>` +
+      (dayState.noteUpdated ? ` <span style="color:#94a3b8;font-size:12px;">${escapeHtml(dayState.noteUpdated.replace('T', ' ').slice(0, 16))} 저장</span>` : '');
+  }
+
+  function editDayNote() {
+    document.getElementById('dayNote').innerHTML = `<div class="day-note-edit">
+      <textarea id="dayNoteInput" maxlength="20000" placeholder="이 날 있었던 일, 생각, 메모">${escapeHtml(dayState.note)}</textarea>
+      <div style="display:flex;gap:6px;margin-top:6px;">
+        <button type="button" id="dayNoteSave" onclick="saveDayNote()">💾 저장</button>
+        <button type="button" onclick="renderDayNote()">취소</button>
+      </div></div>`;
+    document.getElementById('dayNoteInput').focus();
+  }
+
+  async function saveDayNote() {
+    const date = dayState.date;
+    const btn = document.getElementById('dayNoteSave');
+    btn.disabled = true;
+    try {
+      const resp = await fetch(`/api/day-notes/${date}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ note: document.getElementById('dayNoteInput').value }) });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || resp.status);
+      if (dayState.date !== date) return;
+      dayState.note = data.note || '';
+      dayState.noteUpdated = data.updated_at;
+      renderDayNote();
+    } catch (e) {
+      alert('❌ 저장하지 못했습니다: ' + e.message);
+      btn.disabled = false;
+    }
+  }
+
+  async function loadDayPosts() {
+    const date = dayState.date;
+    const box = document.getElementById('dayPosts');
+    const count = document.getElementById('dayPostCount');
+    box.innerHTML = '<p class="day-note-empty">불러오는 중...</p>';
+    count.textContent = '';
+    try {
+      const data = await readApiJson(await fetch(`/api/posts?${new URLSearchParams({ published_on: date, per_page: 100 })}`));
+      if (data.error) throw new Error(data.error);
+      if (dayState.date !== date) return;
+      count.textContent = data.total ? `${data.total}개` : '';
+      box.innerHTML = data.posts.length ? data.posts.map((p) => `<div class="day-post">
+          <div class="thumb">${renderPostThumbnail(p.representative_image, p.title)}</div>
+          <div><a href="${escapeHtml(p.url)}" target="_blank" rel="noopener">${escapeHtml(p.title)}</a>
+            <div class="post-meta"><span class="platform-badge">${escapeHtml(p.platform)}</span> ${escapeHtml(p.media_name || '')}</div></div>
+        </div>`).join('') : '<p class="day-note-empty">이 날 쓴 글이 없습니다.</p>';
+    } catch (e) {
+      box.innerHTML = `<p style="color:#b91c1c;">글을 불러오지 못했습니다: ${escapeHtml(e.message)}</p>`;
+    }
+  }
+
+  async function renderDayPhotos(reset) {
+    const date = dayState.date;
+    const grid = document.getElementById('dayPhotos');
+    const more = document.getElementById('dayPhotoMore');
+    if (reset) { dayState.photoPage = 1; grid.innerHTML = ''; document.getElementById('dayPhotoCount').textContent = ''; }
+    const PER = 120;
+    const q = new URLSearchParams({ from: date, to: date, sort: 'taken_asc', page: dayState.photoPage, per_page: PER });
+    if (photoSensitiveOn()) q.set('show_sensitive', '1');
+    try {
+      const data = await readApiJson(await fetch(`/api/photos?${q}`));
+      if (data.error) throw new Error(data.error);
+      if (dayState.date !== date) return;
+      document.getElementById('dayPhotoCount').textContent = data.total ? `${data.total.toLocaleString()}장` : '';
+      if (reset && !data.items.length) grid.innerHTML = '<p class="day-note-empty" style="grid-column:1/-1;">이 날 찍은 사진이 없습니다.</p>';
+      grid.insertAdjacentHTML('beforeend', data.items.map((it) => photoCell(it)).join(''));
+      more.style.display = data.page * data.per_page < data.total ? '' : 'none';
+      dayState.photoPage += 1;
+    } catch (e) {
+      grid.innerHTML = `<p style="color:#b91c1c;grid-column:1/-1;">사진을 불러오지 못했습니다: ${escapeHtml(e.message)}</p>`;
+    }
   }
 
   async function loadDiscover() {
@@ -2173,13 +2386,41 @@
       if (document.getElementById('photoLiked').checked) p.set('liked', '1');
     }
     if (photoState.mode === 'similar') p.set('max_distance', val('photoDistance'));
-    if (photoState.admin && document.getElementById('photoShowSensitive').checked) p.set('show_sensitive', '1');
+    if (photoSensitiveOn()) p.set('show_sensitive', '1');
     Object.entries(extra).forEach(([k, v]) => p.set(k, v));
     return p.toString();
   }
 
+  // 민감 사진 함께 보기: 자물쇠(🔒/🔓) 버튼. 관리자만 켤 수 있고, 로그인 전이면 누를 때 로그인 창을 띄웁니다
+  function photoSensitiveOn() { return photoState.admin && !!photoState.showSensitive; }
+
+  function renderPhotoLock() {
+    const on = photoSensitiveOn();
+    document.querySelectorAll('.photo-lock').forEach((b) => {
+      b.textContent = on ? '🔓' : '🔒';
+      b.classList.toggle('on', on);
+      b.title = on ? '민감 사진도 보는 중 — 누르면 다시 숨깁니다' : '민감 사진은 숨겨져 있습니다 — 누르면 함께 봅니다 (관리자)';
+    });
+  }
+
+  async function togglePhotoSensitive() {
+    if (!photoState.admin) {
+      if (!(await adminLogin())) return;
+      await refreshPhotoAdmin();
+      if (!photoState.admin) return;
+      photoState.showSensitive = true;
+    } else {
+      photoState.showSensitive = !photoState.showSensitive;
+    }
+    renderPhotoLock();
+    photoState.folders = null;
+    photoState.tags = null;
+    if (document.getElementById('tab-day').classList.contains('active')) { renderDayPhotos(true); return; }
+    if (photoState.initialized) { await loadPhotoFacets(); reloadPhotos(); }
+  }
+
   function photoImgUrl(id, size = 's', rotation = 0) {
-    const sens = photoState.admin && document.getElementById('photoShowSensitive').checked ? '&show_sensitive=1' : '';
+    const sens = photoSensitiveOn() ? '&show_sensitive=1' : '';
     return `/api/photos/${id}/image?size=${size}${sens}${rotation ? `&r=${rotation}` : ''}`;
   }
 
@@ -2193,6 +2434,8 @@
     document.getElementById('photoAdminBar').style.display = photoState.admin ? 'inline-flex' : 'none';
     document.getElementById('photoAdminLoginBtn').style.display = photoState.admin ? 'none' : '';
     document.getElementById('photoTrashModeBtn').style.display = photoState.admin ? '' : 'none';
+    photoState.adminChecked = true;
+    renderPhotoLock();
   }
 
   async function photoAdminLogin() {
@@ -2396,7 +2639,9 @@
     document.getElementById('photoFilters').style.display = mode === 'all' || mode === 'map' ? 'flex' : 'none';
     document.getElementById('photoSimilarFilters').style.display = mode === 'similar' ? 'flex' : 'none';
     document.getElementById('photoFolderFilters').style.display = mode === 'folders' ? 'flex' : 'none';
+    document.getElementById('photoTagFilters').style.display = mode === 'tags' ? 'flex' : 'none';
     if (mode === 'folders') photoState.folders = null;
+    if (mode === 'tags') photoState.tags = null;
     if (mode !== 'map' && photoState.map) { photoState.map.remove(); photoState.map = null; }
     if (photoState.selecting) togglePhotoSelect();
     reloadPhotos();
@@ -2485,6 +2730,26 @@
     };
     results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">폴더 ${list.length.toLocaleString()}개 — 누르면 그 폴더 사진을 촬영 순서대로 봅니다</p>
       <div class="photo-folder-grid">${list.map(card).join('')}</div>`;
+  }
+
+  // 태그별 보기: 태그마다 표지 사진과 사진 수. 누르면 그 태그 사진만 봅니다
+  async function renderTagList() {
+    const results = document.getElementById('photoResults');
+    if (!photoState.tags) {
+      const data = await readApiJson(await fetch(`/api/photos/tags?${photoParams()}`));
+      photoState.tags = data.tags || [];
+    }
+    const q = document.getElementById('photoTagQuery').value.trim().toLowerCase();
+    const mine = document.getElementById('photoTagMine').checked;
+    let list = photoState.tags.filter((t) => (!q || t.tag.includes(q)) && (!mine || t.user));
+    if (document.getElementById('photoTagSort').value === 'name') list = [...list].sort((a, b) => a.tag.localeCompare(b.tag, 'ko'));
+    const LIMIT = 300;
+    const shown = list.slice(0, LIMIT);
+    const card = (t) => `<div class="photo-folder-card photo-tag-card" data-tag="${encodeURIComponent(t.tag)}" onclick="openPhotoTag(decodeURIComponent(this.dataset.tag))">
+        <div class="cover">${t.cover ? `<img loading="lazy" src="${photoImgUrl(t.cover)}" alt="" onerror="this.remove()">` : ''}</div>
+        <div class="meta"><b>#${escapeHtml(t.tag)}${t.user ? '<span class="mine">내 태그</span>' : ''}</b>${t.count.toLocaleString()}장</div></div>`;
+    results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">태그 ${list.length.toLocaleString()}개${list.length > LIMIT ? ` 중 ${LIMIT}개 — 검색으로 더 찾을 수 있습니다` : ''} — 누르면 그 태그 사진을 봅니다</p>
+      <div class="photo-folder-grid">${shown.map(card).join('')}</div>`;
   }
 
   async function renderFolderOverlaps(container) {
@@ -2584,6 +2849,8 @@
         await renderPhotoTrash(results);
       } else if (photoState.mode === 'folders') {
         await renderFolderList();
+      } else if (photoState.mode === 'tags') {
+        await renderTagList();
       } else if (photoState.mode === 'map') {
         await renderPhotoMap(results);
       }
@@ -2613,7 +2880,7 @@
     showViewerImage(id, photoState.rot[id] || 0);
     info.innerHTML = '불러오는 중...';
     viewer.style.display = 'flex';
-    const sens = photoState.admin && document.getElementById('photoShowSensitive').checked ? '?show_sensitive=1' : '';
+    const sens = photoSensitiveOn() ? '?show_sensitive=1' : '';
     const d = await readApiJson(await fetch(`/api/photos/${id}${sens}`));
     if (d.error) { info.textContent = d.error; return; }
     if ((photoState.rot[id] || 0) !== (d.rotation || 0)) {
@@ -2632,7 +2899,7 @@
     const shotDate = d.taken_at ? d.taken_at.slice(0, 10) : (liveFile && liveFile.modified_at ? liveFile.modified_at.slice(0, 10) : null);
     const folderBtn = liveFile
       ? `<button type="button" data-key="${encodeURIComponent(liveFile.media_id + ':' + dirOf(liveFile.rel_path))}" data-label="${encodeURIComponent(folderLabel(liveFile.media, dirOf(liveFile.rel_path)))}" onclick="openPhotoFolderEl(this)" title="${escapeHtml(folderLabel(liveFile.media, dirOf(liveFile.rel_path)))}">📁 이 폴더 사진</button>` : '';
-    const dateBtn = shotDate ? `<button type="button" onclick="openPhotoDate('${shotDate}')">📅 ${shotDate} 사진</button>` : '';
+    const dateBtn = shotDate ? `<button type="button" onclick="closePhotoViewer(); openDayPage('${shotDate}')" title="그날 쓴 글·기록·사진을 한 페이지에서 봅니다">📅 ${shotDate} 하루 보기</button>` : '';
     const actions = `<div class="photo-viewer-actions">
         <button type="button" id="photoViewerLike" onclick="toggleLike(${d.id})">${d.liked ? '♥ 좋아요 취소' : '♡ 좋아요'}</button>${folderBtn}${dateBtn}${photoState.admin && !d.sensitive ? `<button type="button" onclick="openPhotoShare([${d.id}])">📤 텔레그램으로 보내기</button>` : ''}</div>`;
     photoState.liked = photoState.liked || {};
@@ -2717,6 +2984,7 @@
       return;
     }
     photoState.viewerNotes = { id: n.id, note: data.note, user_tags: data.user_tags, links: data.links };
+    photoState.tags = null;
     document.getElementById('photoNotesBox').outerHTML = photoNotesHtml(photoState.viewerNotes);
     // AI 태그와 겹친 태그는 내 태그로 옮겨졌으니 AI 칸에서 뺍니다
     if (photoState.viewerAi && photoState.viewerAi.tags) {
@@ -3015,7 +3283,7 @@
   function showViewerVideo(d) {
     stopViewerVideo();
     if (d.media_type !== 'video') return;
-    const sens = photoState.admin && document.getElementById('photoShowSensitive').checked ? '&show_sensitive=1' : '';
+    const sens = photoSensitiveOn() ? '&show_sensitive=1' : '';
     const v = document.getElementById('photoViewerVideo');
     const img = document.getElementById('photoViewerImg');
     const url = `/api/photos/${d.id}/video?x=1${sens}`;
@@ -3230,6 +3498,7 @@
   switchView('list');
   loadDiscover();
   loadPosts(1);
+  if (/^#day=\d{4}-\d{2}-\d{2}$/.test(location.hash)) openDayPage(location.hash.slice(5), false);
   loadCrawlStatus();
   loadCrawlProgress();
   crawlStatusTimer = setInterval(loadCrawlStatus, 15000);

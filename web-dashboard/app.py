@@ -1063,6 +1063,74 @@ def api_calendar_week():
         conn.close()
 
 
+# ---------------------------------------------------------------- 날짜별 기록 (날짜 페이지의 메모)
+DAY_NOTE_MAX = 20000
+
+
+def _day_notes_conn():
+    conn = get_db_connection()
+    if conn is not None:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS day_notes (date TEXT PRIMARY KEY, note TEXT NOT NULL, updated_at TEXT)"
+        )
+    return conn
+
+
+def _valid_day(value):
+    try:
+        return datetime.strptime(value or '', '%Y-%m-%d').strftime('%Y-%m-%d')
+    except ValueError:
+        return None
+
+
+@app.route('/api/day-notes')
+def api_day_notes_range():
+    """달력 표시용: 기간 안에 기록이 있는 날짜 목록. ?from=YYYY-MM-DD&to=YYYY-MM-DD"""
+    if not is_authenticated():
+        return jsonify({'error': 'Unauthorized'}), 403
+    start, end = _valid_day(request.args.get('from')), _valid_day(request.args.get('to'))
+    if not start or not end:
+        return jsonify({'error': 'from, to 는 YYYY-MM-DD 형식이어야 합니다'}), 400
+    conn = _day_notes_conn()
+    if not conn:
+        return jsonify({'dates': []})
+    try:
+        rows = conn.execute('SELECT date FROM day_notes WHERE date BETWEEN ? AND ? ORDER BY date', (start, end)).fetchall()
+        return jsonify({'dates': [r['date'] for r in rows]})
+    finally:
+        conn.close()
+
+
+@app.route('/api/day-notes/<day>', methods=['GET', 'PUT'])
+def api_day_note(day):
+    """그날의 기록 읽기·저장. PUT body: {note}. 빈 내용으로 저장하면 지웁니다."""
+    if not is_authenticated():
+        return jsonify({'error': 'Unauthorized'}), 403
+    day = _valid_day(day)
+    if not day:
+        return jsonify({'error': '날짜는 YYYY-MM-DD 형식이어야 합니다'}), 400
+    conn = _day_notes_conn()
+    if not conn:
+        return jsonify({'error': 'Database not found'}), 500
+    try:
+        if request.method == 'PUT':
+            note = str((request.get_json(silent=True) or {}).get('note') or '').strip()
+            if len(note) > DAY_NOTE_MAX:
+                return jsonify({'error': f'기록은 {DAY_NOTE_MAX}자까지 쓸 수 있습니다'}), 400
+            if note:
+                conn.execute(
+                    """INSERT INTO day_notes (date, note, updated_at) VALUES (?, ?, ?)
+                       ON CONFLICT(date) DO UPDATE SET note = excluded.note, updated_at = excluded.updated_at""",
+                    (day, note, datetime.now().isoformat(timespec='seconds')))
+            else:
+                conn.execute('DELETE FROM day_notes WHERE date = ?', (day,))
+            conn.commit()
+        row = conn.execute('SELECT note, updated_at FROM day_notes WHERE date = ?', (day,)).fetchone()
+        return jsonify({'date': day, 'note': row['note'] if row else '', 'updated_at': row['updated_at'] if row else None})
+    finally:
+        conn.close()
+
+
 @app.route('/api/discover')
 def api_discover():
     """대시보드 추천 목록 API (과거 오늘 N년 전 + 랜덤 3개)"""
