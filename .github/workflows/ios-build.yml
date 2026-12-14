@@ -1,0 +1,71 @@
+name: iOS 사진 앱 빌드 (서명 없는 IPA)
+
+# GitHub의 macOS 서버에서 ios-photo-uploader 를 빌드해 서명하지 않은 .ipa 를 아티팩트로 올립니다.
+# 받은 .ipa 는 Windows 의 Sideloadly(또는 AltStore)로 본인 Apple ID 로 서명해 아이폰에 설치합니다.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "ios-photo-uploader/**"
+      - ".github/workflows/ios-build.yml"
+
+concurrency:
+  group: ios-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: ios-photo-uploader
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Xcode 버전
+        run: xcodebuild -version
+
+      - name: XcodeGen 설치·프로젝트 생성
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: 빌드 (서명 없음)
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project MyAgentPhotos.xcodeproj \
+            -scheme MyAgentPhotos \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            | tee build.log | grep -E "error:|warning:|BUILD (SUCCEEDED|FAILED)" || true
+          test -d build/Build/Products/Release-iphoneos/MyAgentPhotos.app
+
+      - name: IPA 묶기
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/MyAgentPhotos.app Payload/
+          zip -qry "MyAgentPhotos-${{ github.run_number }}.ipa" Payload
+          ls -lh *.ipa
+
+      - name: IPA 올리기
+        uses: actions/upload-artifact@v4
+        with:
+          name: MyAgentPhotos-ipa-${{ github.run_number }}
+          path: ios-photo-uploader/MyAgentPhotos-*.ipa
+          retention-days: 30
+
+      - name: 빌드 로그 올리기 (실패 시)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_number }}
+          path: ios-photo-uploader/build.log
+          retention-days: 7

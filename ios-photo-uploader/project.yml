@@ -16,6 +16,7 @@ targets:
     type: application
     platform: iOS
     sources: [MyAgentPhotos]
+    scheme: {}          # 공유 스킴 생성 (xcodebuild -scheme 으로 빌드하려면 필요)
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.myagent.photos   # 겹치면 com.<본인>.myagentphotos 처럼 바꾸기

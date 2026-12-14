@@ -26,7 +26,21 @@
    매체가 연결되어 있지 않으면 서버가 503을 돌려주고 앱은 다음에 다시 시도합니다 (SD카드에 쓰지 않음).
 4. 앱이 한 차례 전송을 마치면 서버가 사진 스캔을 시작해 대시보드 사진 탭에 나옵니다.
 
-## 앱 빌드 (Mac + Xcode 필요)
+## 앱 빌드 — Mac 없이 (GitHub Actions + Sideloadly)
+
+1. `ios-photo-uploader/` 를 고쳐 main 에 push 하면 GitHub Actions 의 **iOS 사진 앱 빌드** 워크플로가 돕니다.
+   (GitHub › Actions › "iOS 사진 앱 빌드" › Run workflow 로 직접 돌려도 됩니다.)
+2. 끝난 실행 화면 아래 Artifacts 의 `MyAgentPhotos-ipa-<번호>` 를 받아 압축을 풀면 `.ipa` 가 나옵니다.
+   서명하지 않은 파일이라 그대로는 설치되지 않습니다.
+3. Windows PC 에 **iTunes**(애플 웹사이트판, Microsoft Store판 말고)와 **Sideloadly**(sideloadly.io)를 설치합니다.
+4. 아이폰을 USB 로 연결하고 Sideloadly 에 `.ipa` 를 끌어 넣은 뒤 Apple ID 를 입력하고 Start.
+   - 본인 Apple ID 로 서명해 설치합니다 (무료 계정이면 앱 3개까지, **7일 유효**).
+5. 아이폰 › 설정 › 일반 › VPN 및 기기 관리 › 내 Apple ID › **신뢰**.
+   iOS 16 이상이면 설정 › 개인정보 보호 및 보안 › **개발자 모드** 도 켜고 재시동해야 합니다.
+6. 7일이 지나기 전에 같은 방법으로 다시 설치하면 됩니다. 앱 데이터(전송 기록)는 그대로 남습니다.
+   (Sideloadly 의 자동 갱신을 켜 두면 PC 와 아이폰이 같은 와이파이에 있을 때 알아서 연장합니다.)
+
+## 앱 빌드 — Mac 이 있으면
 
 ```bash
 brew install xcodegen
