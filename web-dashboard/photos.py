@@ -180,6 +180,28 @@ def _filters():
     return where, params
 
 
+_LABEL_SKIP_TAGS = set(photo_ai.CATEGORIES) | set(photo_ai.PEOPLE)
+_DIR_DATE_PREFIX = re.compile(r"^\d{4,8}[_\-. ]+")
+
+
+def _photo_label(conn, sha256, rel_path):
+    """썸네일에 붙일 짧은 제목: 사람이 쓴 설명 첫 줄 → 뜻 있는 폴더 이름 (앞 날짜 뗌) → 첫 키워드."""
+    note = conn.execute("SELECT note FROM photo_flags WHERE sha256 = ?", (sha256,)).fetchone()
+    if note and (note[0] or "").strip():
+        line = note[0].strip().splitlines()[0].strip()
+        return {"text": line[:40], "kind": "note"}
+    if rel_path:
+        for d in reversed(rel_path.split("/")[:-1]):
+            d = d.strip()
+            if photo_ai._descriptive_dir(d):
+                text = _DIR_DATE_PREFIX.sub("", d).replace("_", " ").strip() or d
+                return {"text": text[:40], "kind": "folder"}
+    for (tag,) in conn.execute("SELECT tag FROM photo_tags WHERE sha256 = ? ORDER BY source = 'user' DESC, rowid", (sha256,)):
+        if tag not in _LABEL_SKIP_TAGS:
+            return {"text": tag, "kind": "tag"}
+    return None
+
+
 def _photo_summary(conn, row, admin):
     f = conn.execute(
         """SELECT m.name AS media, f.rel_path FROM photo_files f JOIN media m ON m.id = f.media_id
@@ -199,6 +221,7 @@ def _photo_summary(conn, row, admin):
         "liked": bool(row["liked"]),
         "media_type": row["media_type"],
         "duration": row["duration"],
+        "label": _photo_label(conn, row["sha256"], f["rel_path"] if f else None),
     }
     if admin:
         item["sensitive"] = bool(row["sensitive"])

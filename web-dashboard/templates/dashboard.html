@@ -124,8 +124,11 @@
     .photo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
     .photo-cell { position: relative; aspect-ratio: 1; background: #f1f5f9; border-radius: 6px; overflow: hidden; cursor: pointer; }
     .photo-cell img { width: 100%; height: 100%; object-fit: cover; display: block; }
-    .photo-cell .photo-cap { position: absolute; left: 0; right: 0; bottom: 0; padding: 3px 6px; font-size: 11px; color: #fff;
-      background: linear-gradient(transparent, rgba(0,0,0,0.65)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .photo-cell .photo-cap { position: absolute; left: 0; right: 0; bottom: 0; padding: 14px 6px 3px; font-size: 11px; color: #fff; line-height: 1.3;
+      background: linear-gradient(transparent, rgba(0,0,0,0.7)); pointer-events: none; }
+    .photo-cell .photo-cap b, .photo-cell .photo-cap span { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .photo-cell .photo-cap b { font-size: 12px; font-weight: 600; }
+    .photo-cell .photo-cap span { opacity: 0.85; font-size: 10px; }
     .photo-cell .photo-badge { position: absolute; top: 4px; right: 4px; background: rgba(15,23,42,0.75); color: #fff; font-size: 11px; padding: 1px 6px; border-radius: 10px; }
     .photo-cell.sensitive { outline: 3px solid #dc2626; }
     .photo-cell.best { outline: 3px solid #f59e0b; }
@@ -202,7 +205,7 @@
     .on > .heart path { fill: #ef4444; stroke: #ef4444; }
     .heart.pop { animation: heart-pop 0.35s ease-out; }
     @keyframes heart-pop { 0% { transform: scale(1); } 40% { transform: scale(1.35); } 100% { transform: scale(1); } }
-    .photo-cell .photo-like-btn { position: absolute; left: 4px; bottom: 20px; border: none; background: none; padding: 2px; cursor: pointer;
+    .photo-cell .photo-like-btn { position: absolute; left: 4px; bottom: 36px; border: none; background: none; padding: 2px; cursor: pointer;
       display: none; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.7)); }
     .photo-cell:hover .photo-like-btn, .photo-cell .photo-like-btn.on { display: block; }
     @media (hover: none) { .photo-cell .photo-like-btn { display: block; } }
@@ -311,7 +314,16 @@
     .photo-map-picked .photo-grid { grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); }
     .photo-viewer { position: fixed; inset: 0; background: rgba(15,23,42,0.85); z-index: 1200; display: flex; align-items: center; justify-content: center; }
     .photo-viewer-body { position: relative; background: #fff; border-radius: 10px; width: min(1200px, 95vw); max-height: 92vh; display: flex; overflow: hidden; }
-    .photo-viewer-image { flex: 1; background: #0f172a; display: flex; align-items: center; justify-content: center; min-height: 300px; }
+    .photo-viewer-image { flex: 1; background: #0f172a; display: flex; align-items: center; justify-content: center; min-height: 300px; overflow: hidden; }
+    #photoViewerImg { transform-origin: center center; touch-action: none; user-select: none; cursor: zoom-in; will-change: transform; }
+    #photoViewerImg.zoomed { cursor: grab; }
+    #photoViewerImg.dragging { cursor: grabbing; }
+    .photo-zoom-ctl { position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); display: flex; align-items: center; gap: 2px;
+      background: rgba(15,23,42,0.7); border-radius: 999px; padding: 3px 6px; z-index: 2; }
+    .photo-zoom-ctl button { background: none; color: #fff; width: 30px; height: 28px; padding: 0; font-size: 17px; line-height: 1; border-radius: 999px; }
+    .photo-zoom-ctl button:hover { background: rgba(255,255,255,0.15); opacity: 1; }
+    .photo-zoom-ctl span { color: #e2e8f0; font-size: 12px; min-width: 42px; text-align: center; font-variant-numeric: tabular-nums; }
+    .photo-viewer-image.video .photo-zoom-ctl { display: none; }
     .photo-viewer-image img { max-width: 100%; max-height: 92vh; object-fit: contain; min-width: min(100%, 640px); }
     .photo-viewer-info { width: 320px; padding: 48px 16px 16px; overflow-y: auto; font-size: 12px; color: #334155; }
     .photo-viewer-info dt { font-weight: 600; margin-top: 6px; }
@@ -1276,7 +1288,13 @@
     <div id="photoViewer" class="photo-viewer" style="display:none;" onclick="if(event.target===this) closePhotoViewer()">
       <div class="photo-viewer-body">
         <button type="button" class="photo-viewer-close" onclick="closePhotoViewer()">✕</button>
-        <div class="photo-viewer-image"><img id="photoViewerImg" alt="">
+        <div class="photo-viewer-image"><img id="photoViewerImg" alt="" draggable="false">
+          <div class="photo-zoom-ctl" id="photoZoomCtl">
+            <button type="button" onclick="zoomViewerBy(1 / 1.5)" title="축소 (−)" aria-label="축소">−</button>
+            <span id="photoZoomLabel" title="휠·두 손가락으로 확대, 끌어서 이동, 두 번 눌러 확대/맞춤">100%</span>
+            <button type="button" onclick="zoomViewerBy(1.5)" title="확대 (+)" aria-label="확대">＋</button>
+            <button type="button" onclick="resetViewerZoom()" title="화면에 맞추기 (0)" aria-label="화면에 맞추기">⤢</button>
+          </div>
           <video id="photoViewerVideo" controls playsinline preload="metadata" style="display:none;"></video></div>
         <div class="photo-viewer-info" id="photoViewerInfo"></div>
       </div>
@@ -2960,7 +2978,9 @@
     if (item.sensitive) cls.push('sensitive');
     if (photoState.selected.has(item.id)) cls.push('selected');
     if (item.liked) cls.push('liked');
-    const cap = item.taken_at ? item.taken_at.slice(0, 10) : (item.file_name || '');
+    const date = item.taken_at ? item.taken_at.slice(0, 10) : (item.file_name || '');
+    const lb = item.label;
+    const cap = lb ? `<b class="lb-${lb.kind}">${lb.kind === 'folder' ? '📁 ' : lb.kind === 'tag' ? '#' : ''}${escapeHtml(lb.text)}</b><span>${escapeHtml(date)}</span>` : `<span>${escapeHtml(date)}</span>`;
     const badge = (item.media_type === 'video' ? `<span class="photo-video-badge">▶ ${formatDuration(item.duration)}</span>` : '') +
       (item.file_count > 1 ? `<span class="photo-badge">${item.file_count}곳</span>` : '') +
       (bestId !== null && item.id === bestId ? '<span class="photo-best">⭐ 추천</span>' : '');
@@ -2968,7 +2988,7 @@
     return `<div class="${cls.join(' ')}" data-id="${item.id}" onclick="onPhotoClick(${item.id}, this, event)" title="${escapeHtml((item.path || '') + sharp)}">
       <button type="button" class="photo-check" onclick="event.stopPropagation(); togglePhotoSelected(${item.id}, this.parentElement, event)" title="선택">✓</button>
       <img loading="lazy" src="${photoImgUrl(item.id, 's', item.rotation)}" alt="" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'photo-noimg',textContent:'미리보기 없음'}))">
-      ${badge}${extra}<button type="button" class="photo-like-btn${item.liked ? ' on' : ''}" onclick="event.stopPropagation(); toggleLike(${item.id})" title="좋아요" aria-pressed="${item.liked ? 'true' : 'false'}">${heartSvg()}</button><div class="photo-cap">${escapeHtml(cap)}</div></div>`;
+      ${badge}${extra}<button type="button" class="photo-like-btn${item.liked ? ' on' : ''}" onclick="event.stopPropagation(); toggleLike(${item.id})" title="좋아요" aria-pressed="${item.liked ? 'true' : 'false'}">${heartSvg()}</button><div class="photo-cap">${cap}</div></div>`;
   }
 
   async function loadMorePhotos(reset = false) {
@@ -3339,6 +3359,10 @@
   // 작은 미리보기(대개 이미 받아 둔 것)를 바로 보여주고, 큰 이미지를 받으면 바꿔 끼웁니다
   function showViewerImage(id, rotation) {
     const img = document.getElementById('photoViewerImg');
+    resetViewerZoom();
+    viewerZoom.id = id;
+    viewerZoom.rotation = rotation;
+    viewerZoom.hiRes = false;
     const token = `${id}:${rotation}:${Date.now()}`;
     img.dataset.token = token;
     img.src = photoImgUrl(id, 's', rotation);
@@ -3346,6 +3370,118 @@
     big.onload = () => { if (img.dataset.token === token) img.src = big.src; };
     big.src = photoImgUrl(id, 'l', rotation);
   }
+
+  // ---- 상세보기 확대·축소 ----
+  // 휠·두 손가락(핀치)·＋/− 버튼으로 확대, 확대한 상태에서 끌어서 이동, 두 번 눌러 2.5배/맞춤 전환.
+  // 1.6배 넘게 확대하면 더 큰 이미지(긴 변 4096px)로 바꿔 선명하게 봅니다
+  const viewerZoom = { s: 1, x: 0, y: 0, pointers: new Map(), pinch: null, drag: null, hiRes: false, id: null, rotation: 0 };
+  const ZOOM_MIN = 1, ZOOM_MAX = 8;
+
+  function applyViewerZoom() {
+    const img = document.getElementById('photoViewerImg');
+    const z = viewerZoom;
+    // 이미지가 화면 밖으로 다 나가지 않게 이동 범위를 제한
+    // (확대한 이미지가 틀보다 크면 가장자리가 틀 안으로 들어오지 않게, 작으면 가운데에 둠)
+    // object-fit: contain 이라 요소 안에 그림이 여백을 두고 들어갈 수 있어, 실제 그림 크기로 계산합니다
+    const box = img.parentElement;
+    const ratio = img.naturalWidth && img.naturalHeight ? img.naturalWidth / img.naturalHeight : img.offsetWidth / (img.offsetHeight || 1);
+    const picW = Math.min(img.offsetWidth, img.offsetHeight * ratio);
+    const picH = Math.min(img.offsetHeight, img.offsetWidth / ratio);
+    const maxX = Math.max(0, (picW * z.s - box.clientWidth) / 2);
+    const maxY = Math.max(0, (picH * z.s - box.clientHeight) / 2);
+    z.x = Math.min(maxX, Math.max(-maxX, z.x));
+    z.y = Math.min(maxY, Math.max(-maxY, z.y));
+    img.style.transform = z.s === 1 ? '' : `translate(${z.x}px, ${z.y}px) scale(${z.s})`;
+    img.classList.toggle('zoomed', z.s > 1);
+    const label = document.getElementById('photoZoomLabel');
+    if (label) label.textContent = `${Math.round(z.s * 100)}%`;
+    if (z.s > 1.6 && !z.hiRes && z.id != null) {
+      z.hiRes = true;
+      const id = z.id, token = img.dataset.token;
+      const big = new Image();
+      big.onload = () => { if (img.dataset.token === token && viewerZoom.id === id) img.src = big.src; };
+      big.src = photoImgUrl(id, 'x', z.rotation);
+    }
+  }
+
+  // 화면 좌표 (cx, cy) 를 중심으로 배율을 바꿉니다 (그 점이 손가락·마우스 아래 그대로 남게)
+  function setViewerZoom(newS, cx, cy) {
+    const img = document.getElementById('photoViewerImg');
+    const z = viewerZoom;
+    newS = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, newS));
+    const box = img.parentElement.getBoundingClientRect();
+    const ox = box.left + box.width / 2, oy = box.top + box.height / 2;   // 이동 전 이미지 중심
+    if (cx == null) { cx = ox; cy = oy; }
+    const qx = (cx - ox - z.x) / z.s, qy = (cy - oy - z.y) / z.s;
+    z.x = cx - ox - newS * qx;
+    z.y = cy - oy - newS * qy;
+    z.s = newS;
+    if (newS === 1) { z.x = 0; z.y = 0; }
+    applyViewerZoom();
+  }
+
+  function zoomViewerBy(f, cx, cy) { setViewerZoom(viewerZoom.s * f, cx, cy); }
+  function resetViewerZoom() {
+    viewerZoom.s = 1; viewerZoom.x = 0; viewerZoom.y = 0;
+    viewerZoom.pointers.clear(); viewerZoom.pinch = null; viewerZoom.drag = null;
+    const img = document.getElementById('photoViewerImg');
+    if (img) img.classList.remove('dragging');
+    applyViewerZoom();
+  }
+
+  function setupViewerZoom() {
+    const img = document.getElementById('photoViewerImg');
+    if (!img) return;
+    const z = viewerZoom;
+    img.addEventListener('wheel', (ev) => {
+      ev.preventDefault();
+      zoomViewerBy(Math.exp(-ev.deltaY * (ev.deltaMode === 1 ? 0.05 : 0.0015)), ev.clientX, ev.clientY);
+    }, { passive: false });
+    img.addEventListener('dblclick', (ev) => {
+      if (z.s > 1) resetViewerZoom(); else setViewerZoom(2.5, ev.clientX, ev.clientY);
+    });
+    img.addEventListener('pointerdown', (ev) => {
+      img.setPointerCapture(ev.pointerId);
+      z.pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+      if (z.pointers.size === 2) {
+        const [a, b] = [...z.pointers.values()];
+        z.pinch = { d: Math.hypot(a.x - b.x, a.y - b.y), s: z.s };
+        z.drag = null;
+      } else if (z.pointers.size === 1 && z.s > 1) {
+        z.drag = { x: ev.clientX, y: ev.clientY, tx: z.x, ty: z.y };
+        img.classList.add('dragging');
+      }
+    });
+    img.addEventListener('pointermove', (ev) => {
+      if (!z.pointers.has(ev.pointerId)) return;
+      z.pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+      if (z.pinch && z.pointers.size >= 2) {
+        const [a, b] = [...z.pointers.values()];
+        const d = Math.hypot(a.x - b.x, a.y - b.y);
+        if (z.pinch.d > 0) setViewerZoom(z.pinch.s * d / z.pinch.d, (a.x + b.x) / 2, (a.y + b.y) / 2);
+      } else if (z.drag) {
+        z.x = z.drag.tx + ev.clientX - z.drag.x;
+        z.y = z.drag.ty + ev.clientY - z.drag.y;
+        applyViewerZoom();
+      }
+    });
+    const end = (ev) => {
+      z.pointers.delete(ev.pointerId);
+      if (z.pointers.size < 2) z.pinch = null;
+      if (z.pointers.size === 0) { z.drag = null; img.classList.remove('dragging'); }
+    };
+    img.addEventListener('pointerup', end);
+    img.addEventListener('pointercancel', end);
+    document.addEventListener('keydown', (ev) => {
+      if (document.getElementById('photoViewer').style.display === 'none') return;
+      if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '')) return;
+      if (ev.key === '+' || ev.key === '=') zoomViewerBy(1.5);
+      else if (ev.key === '-') zoomViewerBy(1 / 1.5);
+      else if (ev.key === '0') resetViewerZoom();
+    });
+    window.addEventListener('resize', () => applyViewerZoom());
+  }
+  setupViewerZoom();
 
   async function toggleLike(id) {
     photoState.liked = photoState.liked || {};
@@ -3628,6 +3764,7 @@
   }
 
   function closePhotoViewer() {
+    resetViewerZoom();
     document.getElementById('photoViewer').style.display = 'none';
     document.getElementById('photoViewerImg').src = '';
     stopViewerVideo();
@@ -3647,6 +3784,7 @@
     v.load();
     v.style.display = 'none';
     document.getElementById('photoViewerImg').style.display = '';
+    v.parentElement.classList.remove('video');
     const note = document.getElementById('photoVideoNote');
     if (note) note.remove();
   }
@@ -3657,6 +3795,7 @@
     if (d.media_type !== 'video') return;
     const sens = photoSensitiveOn() ? '&show_sensitive=1' : '';
     const v = document.getElementById('photoViewerVideo');
+    v.parentElement.classList.add('video');
     const img = document.getElementById('photoViewerImg');
     const url = `/api/photos/${d.id}/video?x=1${sens}`;
     const note = (msg) => {
