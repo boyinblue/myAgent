@@ -303,6 +303,35 @@ def api_photos():
         conn.close()
 
 
+GEO_MAX_POINTS = 30000
+
+
+@bp.route("/api/photos/geo")
+def api_photo_geo():
+    """지도용: 지금 필터에 맞고 촬영 위치(GPS)가 있는 사진의 [id, 위도, 경도, 촬영일, 동영상 여부] 목록."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"total": 0, "points": []})
+    try:
+        where, params = _filters()
+        where += [_visibility_clause(), "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"]
+        where_sql = " AND ".join(where)
+        total = conn.execute(f"SELECT COUNT(*) FROM photos p WHERE {where_sql}", params).fetchone()[0]
+        # (0, 0) 은 위치를 못 잡은 기기가 넣는 값이라 뺍니다
+        rows = conn.execute(
+            f"""SELECT p.id, p.gps_latitude, p.gps_longitude, substr(p.taken_at, 1, 10), p.media_type = 'video'
+                FROM photos p WHERE {where_sql} AND p.gps_latitude IS NOT NULL AND p.gps_longitude IS NOT NULL
+                  AND p.gps_latitude BETWEEN -90 AND 90 AND p.gps_longitude BETWEEN -180 AND 180
+                  AND NOT (abs(p.gps_latitude) < 0.0001 AND abs(p.gps_longitude) < 0.0001)
+                ORDER BY p.taken_at DESC LIMIT ?""", params + [GEO_MAX_POINTS]).fetchall()
+        return jsonify({"total": total, "limited": len(rows) >= GEO_MAX_POINTS,
+                        "points": [[r[0], round(r[1], 6), round(r[2], 6), r[3], int(r[4] or 0)] for r in rows]})
+    finally:
+        conn.close()
+
+
 @bp.route("/api/photos/duplicates")
 def api_photo_duplicates():
     """같은 내용(SHA-256)이 2곳 이상에 있는 사진."""

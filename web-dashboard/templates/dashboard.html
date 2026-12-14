@@ -215,6 +215,14 @@
     .photo-group h4 { font-size: 13px; color: #334155; margin-bottom: 8px; }
     .photo-group ul { font-size: 12px; color: #475569; margin: 8px 0 0 18px; word-break: break-all; }
     .photo-more { text-align: center; margin-top: 14px; }
+    .photo-map { height: min(68vh, 720px); border-radius: 10px; border: 1px solid #e2e8f0; z-index: 0; }
+    .photo-map-pin { width: 44px; height: 44px; border-radius: 8px; border: 2px solid #fff; box-shadow: 0 1px 4px rgba(15,23,42,0.45); overflow: hidden; background: #e2e8f0; position: relative; }
+    .photo-map-pin img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .photo-map-pin .v { position: absolute; right: 1px; bottom: 0; font-size: 10px; color: #fff; text-shadow: 0 0 2px #000; }
+    .photo-map-cluster { display: flex; align-items: center; justify-content: center; border-radius: 50%; color: #fff; font-weight: 700; font-size: 12px;
+      background: rgba(79,70,229,0.85); border: 3px solid rgba(255,255,255,0.9); box-shadow: 0 1px 4px rgba(15,23,42,0.4); font-variant-numeric: tabular-nums; }
+    .photo-map-picked { margin-top: 12px; }
+    .photo-map-picked .photo-grid { grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); }
     .photo-viewer { position: fixed; inset: 0; background: rgba(15,23,42,0.85); z-index: 1200; display: flex; align-items: center; justify-content: center; }
     .photo-viewer-body { position: relative; background: #fff; border-radius: 10px; width: min(1200px, 95vw); max-height: 92vh; display: flex; overflow: hidden; }
     .photo-viewer-image { flex: 1; background: #0f172a; display: flex; align-items: center; justify-content: center; min-height: 300px; }
@@ -1076,6 +1084,7 @@
           <button type="button" class="photo-mode" data-mode="duplicates" onclick="setPhotoMode('duplicates')">같은 사진</button>
           <button type="button" class="photo-mode" data-mode="similar" onclick="setPhotoMode('similar')">비슷한 사진</button>
           <button type="button" class="photo-mode" data-mode="folders" onclick="setPhotoMode('folders')">📁 폴더</button>
+          <button type="button" class="photo-mode" data-mode="map" onclick="setPhotoMode('map')">🗺 지도</button>
           <button type="button" class="photo-mode" data-mode="trash" id="photoTrashModeBtn" style="display:none;" onclick="setPhotoMode('trash')">🗑 정리함</button>
           <span class="photo-admin" id="photoAdminBar" style="display:none;">
             <label><input type="checkbox" id="photoShowSensitive" onchange="reloadPhotos()"> 민감 사진 보기</label>
@@ -2292,6 +2301,85 @@
     box.innerHTML = tiles.join('');
   }
 
+  // ---- 지도 보기: Leaflet + OpenStreetMap, 가까운 사진은 숫자 원으로 묶음. 라이브러리는 처음 열 때만 불러옵니다
+  const LEAFLET = 'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/';
+  const LEAFLET_CLUSTER = 'https://cdn.jsdelivr.net/npm/leaflet.markercluster@1.5.3/dist/';
+
+  function loadAsset(url) {
+    return new Promise((resolve, reject) => {
+      const el = url.endsWith('.css') ? Object.assign(document.createElement('link'), { rel: 'stylesheet', href: url })
+        : Object.assign(document.createElement('script'), { src: url });
+      el.onload = resolve;
+      el.onerror = () => reject(new Error(`${url} 을 불러오지 못했습니다`));
+      document.head.appendChild(el);
+    });
+  }
+
+  async function ensureLeaflet() {
+    if (window.L && L.markerClusterGroup) return;
+    photoState.leafletLoading = photoState.leafletLoading || (async () => {
+      await Promise.all([loadAsset(LEAFLET + 'leaflet.css'), loadAsset(LEAFLET_CLUSTER + 'MarkerCluster.css')]);
+      if (!window.L) await loadAsset(LEAFLET + 'leaflet.js');
+      await loadAsset(LEAFLET_CLUSTER + 'leaflet.markercluster.js');
+    })();
+    try { await photoState.leafletLoading; } catch (e) { photoState.leafletLoading = null; throw e; }
+  }
+
+  async function renderPhotoMap(results) {
+    const [data] = await Promise.all([readApiJson(await fetch(`/api/photos/geo?${photoParams()}`)), ensureLeaflet()]);
+    if (data.error) throw new Error(data.error);
+    const pts = data.points || [];
+    const noGps = data.total - pts.length;
+    results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">지도에 ${pts.length.toLocaleString()}장` +
+      (noGps > 0 ? ` · 위치 정보가 없는 ${noGps.toLocaleString()}장은 빠졌습니다` : '') +
+      (data.limited ? ' · 너무 많아 최근 것만 표시했어요. 필터로 좁혀 보세요' : '') +
+      ` · 숫자 원을 누르면 확대되고, 한곳에 모인 사진은 아래에 펼쳐집니다</p>
+      <div id="photoMap" class="photo-map"></div><div id="photoMapPicked" class="photo-map-picked"></div>`;
+    if (photoState.map) { photoState.map.remove(); photoState.map = null; }
+    const map = L.map('photoMap', { worldCopyJump: true, maxZoom: 19 });
+    photoState.map = map;
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>',
+    }).addTo(map);
+    const group = L.markerClusterGroup({
+      showCoverageOnHover: false, zoomToBoundsOnClick: false, spiderfyOnMaxZoom: false, chunkedLoading: true, maxClusterRadius: 60,
+      iconCreateFunction: (c) => {
+        const n = c.getChildCount();
+        const size = n < 10 ? 34 : n < 100 ? 40 : n < 1000 ? 48 : 56;
+        return L.divIcon({ html: `<div class="photo-map-cluster" style="width:${size}px;height:${size}px;">${n.toLocaleString()}</div>`,
+          className: '', iconSize: [size, size] });
+      },
+    });
+    group.addLayers(pts.map(([id, lat, lon, date, video]) => {
+      const m = L.marker([lat, lon], { icon: L.divIcon({ className: '', iconSize: [44, 44],
+        html: `<div class="photo-map-pin"><img src="/api/photos/${id}/image?size=s" loading="lazy" alt="">${video ? '<span class="v">▶</span>' : ''}</div>` }) });
+      m.photo = { id, date };
+      m.bindTooltip(date || '촬영일 없음', { direction: 'top', offset: [0, -22] });
+      m.on('click', () => openPhotoViewer(id));
+      return m;
+    }));
+    // 한곳에 모인 묶음(더 확대해도 안 풀림)은 지도 아래에 사진으로 펼치고, 아니면 그 범위로 확대합니다
+    group.on('clusterclick', (e) => {
+      const b = e.layer.getBounds();
+      const tight = b.getNorthEast().distanceTo(b.getSouthWest()) < 30 || map.getZoom() >= map.getMaxZoom();
+      if (tight) showPickedPhotos(e.layer.getAllChildMarkers().map((m) => m.photo));
+      else e.layer.zoomToBounds({ padding: [30, 30] });
+    });
+    map.addLayer(group);
+    if (pts.length) map.fitBounds(group.getBounds(), { padding: [30, 30], maxZoom: 15 });
+    else map.setView([36.5, 127.8], 7);
+  }
+
+  function showPickedPhotos(items) {
+    items.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+    const shown = items.slice(0, 300);
+    const box = document.getElementById('photoMapPicked');
+    box.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:6px;">이 자리에서 찍은 사진 ${items.length.toLocaleString()}장${items.length > shown.length ? ` (최근 ${shown.length}장만)` : ''}</p>
+      <div class="photo-grid">${shown.map((p) => `<div class="photo-cell" onclick="openPhotoViewer(${p.id})"><img src="/api/photos/${p.id}/image?size=s" loading="lazy" alt="">
+        <div class="photo-cap">${p.date || ''}</div></div>`).join('')}</div>`;
+    box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
   function onPhotoYearChange(reload = true) {
     const year = document.getElementById('photoYear').value;
     const month = document.getElementById('photoMonth');
@@ -2305,10 +2393,11 @@
   function setPhotoMode(mode) {
     photoState.mode = mode;
     document.querySelectorAll('.photo-mode').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
-    document.getElementById('photoFilters').style.display = mode === 'all' ? 'flex' : 'none';
+    document.getElementById('photoFilters').style.display = mode === 'all' || mode === 'map' ? 'flex' : 'none';
     document.getElementById('photoSimilarFilters').style.display = mode === 'similar' ? 'flex' : 'none';
     document.getElementById('photoFolderFilters').style.display = mode === 'folders' ? 'flex' : 'none';
     if (mode === 'folders') photoState.folders = null;
+    if (mode !== 'map' && photoState.map) { photoState.map.remove(); photoState.map = null; }
     if (photoState.selecting) togglePhotoSelect();
     reloadPhotos();
   }
@@ -2495,6 +2584,8 @@
         await renderPhotoTrash(results);
       } else if (photoState.mode === 'folders') {
         await renderFolderList();
+      } else if (photoState.mode === 'map') {
+        await renderPhotoMap(results);
       }
       photoState.page += 1;
       moreBtn.style.display = hasMore ? '' : 'none';
