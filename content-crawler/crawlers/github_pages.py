@@ -183,6 +183,21 @@ class GitHubPagesCrawler:
         print(f"[i] sitemap에서 포스트 {len(urls)}개 발견")
         return urls
 
+    @staticmethod
+    def _is_decorative_image(src: str) -> bool:
+        """아이콘·방문자 배지·사이트 로고처럼 글 내용과 무관한 이미지인지."""
+        parsed = urlparse(src)
+        host = (parsed.netloc or "").lower()
+        path = (parsed.path or "").lower()
+        name = path.rsplit("/", 1)[-1]
+        if host in ("hits.sh", "hits.seeyoufarm.com", "img.shields.io", "badgen.net"):
+            return True
+        if path.endswith(".svg") or "/icon/" in path or "/icons/" in path:
+            return True
+        if name.startswith(("logo.", "favicon")):
+            return True
+        return False
+
     def parse_post(self, url: str) -> Optional[Dict]:
         """포스트 페이지에서 제목, 본문, 사진을 읽습니다."""
         from crawlers.blogger import BloggerCrawler
@@ -196,38 +211,72 @@ class GitHubPagesCrawler:
             return None
 
         soup = BeautifulSoup(resp.text, "html.parser")
+        og_tag = soup.find("meta", attrs={"property": "og:image"})
+        og_image = (og_tag.get("content") or "").strip() if og_tag else ""
+
+        # 제목·날짜는 post-header 안에 있을 수 있어 헤더를 지우기 전에 읽습니다.
+        title_tag = soup.select_one("h1.post-title, article h1, section.inner h1, h1") or soup.title
+        title = title_tag.get_text(strip=True) if title_tag else ""
+        published = self._extract_date_from_url(url) or ""
+        time_tag = soup.find("time")
+        if time_tag and time_tag.get("datetime"):
+            published = time_tag["datetime"].strip()
+
+        # 헤더(메뉴 아이콘·방문자 배지), 사이드 글 목록(다른 글 썸네일)은 본문이 아닙니다.
+        for tag in soup.select(
+            "nav, header, #header_wrap, aside, footer, script, style, .pagination, .related"
+        ):
+            tag.decompose()
+
         container = None
-        for selector in ("article .post-content", ".post-content", "article", ".post", "main", "#content", ".content"):
+        for selector in (
+            "article .post-content", ".post-content", "article", ".post",
+            "section.inner", "main", "#main_content", "#content", ".content",
+        ):
             container = soup.select_one(selector)
             if container and container.get_text(strip=True):
                 break
         if container is None:
             container = soup.body or soup
-        for tag in container.select("nav, header.site-header, footer, script, style, .pagination, .related"):
-            tag.decompose()
 
-        title_tag = soup.select_one("h1.post-title, article h1, h1") or soup.title
-        title = title_tag.get_text(strip=True) if title_tag else ""
+        def absolutize(src: str) -> str:
+            src = (src or "").strip()
+            if not src or src.startswith("data:"):
+                return ""
+            if src.startswith("//"):
+                return "https:" + src
+            if src.startswith("/"):
+                return f"{self.blog_url}{src}"
+            if not src.startswith("http"):
+                return url.rsplit("/", 1)[0] + "/" + src
+            return src
+
+        # 본문 <img>는 절대 주소로 바꾸고, 배지·아이콘·로고는 HTML에서도 뺍니다
+        # (archive 단계가 html에서 이미지를 다시 뽑아 합치기 때문).
+        images = []
+        seen = set()
+
+        def add_image(src: str):
+            if src and src not in seen and not self._is_decorative_image(src):
+                seen.add(src)
+                images.append({"url": src})
+
+        # og:image는 글쓴이가 고른 대표 사진이라 맨 앞에 둡니다 (사진 없는 글은 logo라 걸러짐).
+        add_image(absolutize(og_image))
+        for img in container.find_all("img"):
+            src = absolutize(img.get("src") or img.get("data-src"))
+            if (
+                not src
+                or (img.get("alt") or "").strip().lower() == "hits"
+                or self._is_decorative_image(src)
+            ):
+                img.decompose()
+                continue
+            img["src"] = src
+            add_image(src)
+
         content_html = str(container)
         content_text = BloggerCrawler.html_to_text(content_html)
-
-        images = []
-        for img in container.find_all("img"):
-            src = (img.get("src") or img.get("data-src") or "").strip()
-            if not src or src.startswith("data:"):
-                continue
-            if src.startswith("//"):
-                src = "https:" + src
-            elif src.startswith("/"):
-                src = f"{self.blog_url}{src}"
-            elif not src.startswith("http"):
-                src = url.rsplit("/", 1)[0] + "/" + src
-            images.append({"url": src})
-
-        published = self._extract_date_from_url(url) or ""
-        time_tag = soup.find("time")
-        if time_tag and time_tag.get("datetime"):
-            published = time_tag["datetime"].strip()
 
         return {
             "title": title or url.rsplit("/", 1)[-1],
