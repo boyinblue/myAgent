@@ -265,7 +265,7 @@ CREATE TABLE IF NOT EXISTS photo_similar_pairs (
 CREATE TABLE IF NOT EXISTS photo_trash (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     batch TEXT NOT NULL,                -- 한 번에 정리한 묶음 (예: 20261214-010203-similar)
-    reason TEXT NOT NULL,               -- similar | duplicate
+    reason TEXT NOT NULL,               -- similar | duplicate | manual(대시보드에서 직접 삭제)
     sha256 TEXT NOT NULL,
     photo_id INTEGER,
     media_id INTEGER NOT NULL,
@@ -305,6 +305,15 @@ CREATE TABLE IF NOT EXISTS photo_links (
     url TEXT NOT NULL,                  -- http(s) 주소만
     title TEXT,                         -- 보여줄 이름 (없으면 주소)
     created_at TEXT
+);
+
+-- 날짜 태그: 그날 찍은 사진 모두에 붙이는 태그 (대시보드 날짜 페이지에서 입력).
+-- 저장할 때 그날 사진에 사람이 붙인 태그(source=user)로 넣고, 스캔으로 새로 들어온 사진에도 붙입니다.
+CREATE TABLE IF NOT EXISTS day_tags (
+    date TEXT NOT NULL,                 -- YYYY-MM-DD (촬영일, 없으면 파일 수정일)
+    tag TEXT NOT NULL,
+    created_at TEXT,
+    PRIMARY KEY (date, tag)
 );
 
 CREATE INDEX IF NOT EXISTS idx_photo_tags_tag ON photo_tags(tag);
@@ -1018,6 +1027,65 @@ def trash_files(conn, cfg, file_ids, reason, batch, kept=None):
     return {"moved": moved, "skipped": skipped}
 
 
+# 사진의 날짜: 촬영일, 없으면 (사라지지 않은) 파일의 가장 이른 수정일. 대시보드의 기간 필터·달력과 같은 기준
+PHOTO_DAY_SQL = ("substr(COALESCE(p.taken_at, (SELECT MIN(f3.modified_at) FROM photo_files f3 "
+                 "WHERE f3.photo_id = p.id AND f3.missing = 0)), 1, 10)")
+
+
+def apply_day_tags(conn, date=None):
+    """day_tags 의 태그를 그날 사진에 사람이 붙인 태그로 넣습니다 (이미 있으면 그대로). 넣은 수를 돌려줍니다."""
+    where, params = ("WHERE d.date = ?", [date]) if date else ("WHERE 1", [])  # upsert 앞 SELECT 에는 WHERE 가 필요
+    before = conn.total_changes
+    conn.execute(
+        f"""INSERT INTO photo_tags (sha256, tag, source)
+            SELECT p.sha256, d.tag, 'user' FROM day_tags d JOIN photos p ON {PHOTO_DAY_SQL} = d.date {where}
+            ON CONFLICT(sha256, tag) DO UPDATE SET source = 'user'""", params)
+    conn.commit()
+    return conn.total_changes - before
+
+
+_BAD_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+
+
+def rename_file(conn, cfg, file_id, new_name):
+    """파일 이름 바꾸기 (같은 폴더 안). 확장자는 원래대로 유지합니다 (안 쓰면 붙여 줌).
+    성공하면 새 상대 경로, 실패하면 ValueError(사유)."""
+    row = conn.execute(
+        """SELECT f.id, f.media_id, f.rel_path, f.size_bytes, f.extension, m.name AS media FROM photo_files f
+           JOIN media m ON m.id = f.media_id WHERE f.id = ? AND f.missing = 0""", (file_id,)).fetchone()
+    if row is None:
+        raise ValueError("파일을 찾을 수 없습니다")
+    name = " ".join(str(new_name or "").split()).strip(". ")
+    old_dir, _, old_name = row["rel_path"].rpartition("/")
+    ext = os.path.splitext(old_name)[1]
+    if name and not name.lower().endswith(ext.lower()):
+        if os.path.splitext(name)[1].lower() in {e.lower() for e in cfg["extensions"]}:
+            raise ValueError(f"확장자는 바꿀 수 없습니다 ({ext})")
+        name += ext
+    stem = os.path.splitext(name)[0]
+    if not stem or _BAD_NAME.search(name) or name.startswith(".") or len(name.encode("utf-8")) > 240:
+        raise ValueError("쓸 수 없는 파일 이름입니다 (/ \\ : * ? \" < > | 문자, 점으로 시작하는 이름은 안 됨)")
+    if name == old_name:
+        return row["rel_path"]
+    root = _media_roots(conn, cfg, [row["media_id"]]).get(row["media_id"])
+    if root is None:
+        raise ValueError("매체가 연결되어 있지 않습니다")
+    src = (root / row["rel_path"]).resolve()
+    new_rel = f"{old_dir}/{name}" if old_dir else name
+    dest = (root / new_rel).resolve()
+    if not (_inside(root, src) and _inside(root, dest)) or not src.is_file():
+        raise ValueError("파일이 없습니다")
+    if row["size_bytes"] is not None and src.stat().st_size != row["size_bytes"]:
+        raise ValueError("인덱싱 후 파일이 바뀌었습니다 (다시 스캔 필요)")
+    if dest.exists() or conn.execute("SELECT 1 FROM photo_files WHERE media_id = ? AND rel_path = ?",
+                                     (row["media_id"], new_rel)).fetchone():
+        raise ValueError("같은 이름의 파일이 이미 있습니다")
+    os.rename(src, dest)
+    conn.execute("UPDATE photo_files SET rel_path = ?, file_name = ? WHERE id = ?", (new_rel, name, file_id))
+    conn.commit()
+    return new_rel
+
+
 def restore_batch(conn, cfg, batch):
     """정리 묶음을 원래 위치로 되돌립니다. 원래 위치에 이미 파일이 있으면 건너뜁니다."""
     rows = conn.execute("""SELECT t.*, m.name AS media FROM photo_trash t JOIN media m ON m.id = t.media_id
@@ -1636,6 +1704,7 @@ def main():
             changed = bool(scan_medium(conn, m, cfg, args.limit)) or changed
         if changed:
             compute_similar_pairs(conn)
+        apply_day_tags(conn)  # 날짜 태그를 새로 들어온 그날 사진에도 붙임
         cmd_thumbs(conn, cfg, quiet=True)  # 새 사진의 미리보기를 미리 만들어 둠
         # 새 HEVC·AVI 동영상의 브라우저용 변환본은 오래 걸리니 스캔과 따로 백그라운드에서 (스캔 잠금을 잡지 않음)
         todo = len(transcode_todo(conn))

@@ -1000,6 +1000,186 @@ def _visible_live_ids(conn):
             AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)""")}
 
 
+# ---------------------------------------------------------------- 여러 장 한꺼번에 (선택한 사진) · 파일 삭제·이름 바꾸기
+
+BULK_MAX = 5000
+
+
+def _bulk_ids(body):
+    try:
+        ids = list(dict.fromkeys(int(i) for i in (body.get("ids") or [])))
+    except (TypeError, ValueError):
+        raise ValueError("ids 는 사진 id 목록이어야 합니다")
+    if not ids:
+        raise ValueError("사진을 선택하세요")
+    if len(ids) > BULK_MAX:
+        raise ValueError(f"한 번에 {BULK_MAX}장까지 할 수 있습니다")
+    return ids
+
+
+def _visible_shas(conn, ids):
+    """선택한 사진 중 지금 볼 수 있는 것(민감 사진은 '함께 보기'일 때만)의 sha256."""
+    return [r[0] for r in conn.execute(
+        f"SELECT p.sha256 FROM photos p WHERE p.id IN ({','.join('?' * len(ids))}) AND {_visibility_clause()}", ids)]
+
+
+@bp.route("/api/photos/bulk/tags", methods=["POST"])
+def api_photo_bulk_tags():
+    """선택한 사진에 태그 붙이기/떼기 (로그인한 사용자). body: {ids, add: [...], remove: [...]}"""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    body = request.get_json(silent=True) or {}
+    try:
+        ids = _bulk_ids(body)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    add, remove = _clean_tags(body.get("add") or []), _clean_tags(body.get("remove") or [])
+    if not add and not remove:
+        return jsonify({"error": "붙이거나 뗄 태그를 입력하세요"}), 400
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        shas = _visible_shas(conn, ids)
+        conn.executemany("""INSERT INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'user')
+                            ON CONFLICT(sha256, tag) DO UPDATE SET source = 'user'""",
+                         [(s, t) for s in shas for t in add])
+        conn.executemany("DELETE FROM photo_tags WHERE sha256 = ? AND tag = ?", [(s, t) for s in shas for t in remove])
+        conn.commit()
+        return jsonify({"success": True, "photos": len(shas), "added": add, "removed": remove})
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/bulk/like", methods=["POST"])
+def api_photo_bulk_like():
+    """선택한 사진 좋아요/취소 (로그인한 사용자). body: {ids, liked: true|false}"""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    body = request.get_json(silent=True) or {}
+    try:
+        ids = _bulk_ids(body)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    liked = 1 if body.get("liked", True) else 0
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        shas = _visible_shas(conn, ids)
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        conn.executemany("""INSERT INTO photo_flags (sha256, liked, updated_at) VALUES (?, ?, ?)
+                            ON CONFLICT(sha256) DO UPDATE SET liked = excluded.liked, updated_at = excluded.updated_at""",
+                         [(s, liked, now) for s in shas])
+        conn.commit()
+        return jsonify({"success": True, "photos": len(shas), "liked": bool(liked)})
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/bulk/delete", methods=["POST"])
+def api_photo_bulk_delete():
+    """선택한 사진 삭제 (관리자): 사진의 모든 사본 파일을 각 매체의 정리함(.photo_trash)으로 옮깁니다.
+    정리함에서 되돌릴 수 있습니다. body: {ids}"""
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = request.get_json(silent=True) or {}
+    try:
+        ids = _bulk_ids(body)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        file_ids = [r[0] for r in conn.execute(
+            f"SELECT id FROM photo_files WHERE missing = 0 AND photo_id IN ({','.join('?' * len(ids))})", ids)]
+        if not file_ids:
+            return jsonify({"success": True, "moved": 0, "skipped": [], "batch": None})
+        batch = pix.new_batch("manual")
+        return _cleanup_result(pix.trash_files(conn, cfg, file_ids, "manual", batch), batch)
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/files/<int:file_id>/delete", methods=["POST"])
+def api_photo_file_delete(file_id):
+    """파일 하나 삭제 (관리자): 정리함(.photo_trash)으로 옮깁니다. 같은 사진의 다른 사본은 그대로 둡니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        batch = pix.new_batch("manual")
+        res = pix.trash_files(conn, cfg, [file_id], "manual", batch)
+        if not res["moved"]:
+            reason = res["skipped"][0][1] if res["skipped"] else "파일을 찾을 수 없습니다"
+            return jsonify({"error": f"삭제하지 못했습니다: {reason}"}), 409
+        return _cleanup_result(res, batch)
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/files/<int:file_id>/rename", methods=["POST"])
+def api_photo_file_rename(file_id):
+    """파일 이름 바꾸기 (관리자). body: {name}. 같은 폴더 안에서만, 확장자는 그대로."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    name = (request.get_json(silent=True) or {}).get("name")
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        try:
+            new_rel = pix.rename_file(conn, cfg, file_id, name)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except OSError as exc:
+            return jsonify({"error": f"이름을 바꾸지 못했습니다: {exc}"}), 500
+        return jsonify({"success": True, "rel_path": new_rel})
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/day-tags/<day>", methods=["GET", "PUT"])
+def api_photo_day_tags(day):
+    """날짜 태그: 그날 찍은 사진 모두에 붙는 태그. PUT body: {tags: [...]} 로 통째로 바꿉니다.
+    빠진 태그는 그날 사진에서도 뗍니다 (사람이 붙인 태그만). 새로 스캔된 그날 사진에도 붙습니다."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    try:
+        day = datetime.strptime(day, "%Y-%m-%d").date().isoformat()
+    except ValueError:
+        return jsonify({"error": "날짜는 YYYY-MM-DD 형식이어야 합니다"}), 400
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"tags": [], "photos": 0})
+    try:
+        applied = 0
+        if request.method == "PUT":
+            tags = _clean_tags((request.get_json(silent=True) or {}).get("tags") or [])
+            old = [r[0] for r in conn.execute("SELECT tag FROM day_tags WHERE date = ?", (day,))]
+            gone = [t for t in old if t not in tags]
+            if gone:
+                conn.execute(
+                    f"""DELETE FROM photo_tags WHERE source = 'user' AND tag IN ({','.join('?' * len(gone))})
+                        AND sha256 IN (SELECT p.sha256 FROM photos p WHERE {pix.PHOTO_DAY_SQL} = ?)""", (*gone, day))
+            conn.execute("DELETE FROM day_tags WHERE date = ?", (day,))
+            now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            conn.executemany("INSERT INTO day_tags (date, tag, created_at) VALUES (?, ?, ?)", [(day, t, now) for t in tags])
+            conn.commit()
+            applied = pix.apply_day_tags(conn, day)
+        tags = [r[0] for r in conn.execute("SELECT tag FROM day_tags WHERE date = ? ORDER BY rowid", (day,))]
+        photos = conn.execute(f"SELECT COUNT(*) FROM photos p WHERE {pix.PHOTO_DAY_SQL} = ?", (day,)).fetchone()[0]
+        return jsonify({"date": day, "tags": tags, "photos": photos, "applied": applied})
+    finally:
+        conn.close()
+
+
 @bp.route("/api/photos/daily-counts")
 def api_photo_daily_counts():
     """달력용: 날짜(YYYY-MM-DD)별 사진·동영상 수. ?from=YYYY-MM-DD&to=YYYY-MM-DD (최대 62일).
