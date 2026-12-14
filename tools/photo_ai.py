@@ -462,6 +462,8 @@ def cmd_stats(conn):
                        f"WHERE {live} AND a.caption IS NULL").fetchone()[0]
     tags = conn.execute("SELECT COUNT(DISTINCT tag) FROM photo_tags").fetchone()[0]
     print(f"분석 완료 {ok:,} / {total:,}장 ({ok / max(total, 1) * 100:.1f}%), 실패 {err:,}, 키워드 종류 {tags:,}")
+    for model, n in conn.execute("SELECT model, COUNT(*) FROM photo_ai WHERE caption IS NOT NULL GROUP BY model ORDER BY 2 DESC"):
+        print(f"  모델 {model}: {n:,}장")
 
 
 def cmd_retag(conn, cfg):

@@ -154,6 +154,9 @@
       }
     ]
   },
+  "photo_dedupe": {
+    "models": ["gemini-3.8-flash", "gemini-flash-lite-latest"]
+  },
   "photo_ai": {
     "base_url": "http://192.168.0.52:8770/v1",
     "model": "",

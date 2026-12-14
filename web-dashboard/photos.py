@@ -19,6 +19,7 @@ from flask import Blueprint, jsonify, request, send_file
 
 import photo_ai
 import photo_share
+import photo_dedupe
 import photo_index as pix
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -263,6 +264,8 @@ def api_photo_facets():
             "scan_job": scan and scan["job"],
             "transcode": pix.transcode_job(),
             "ai_running": pix._lock_holder(photo_ai.AI_LOCK) is not None,
+            "ai_models": [dict(r) for r in conn.execute(
+                "SELECT model, COUNT(*) AS count FROM photo_ai WHERE caption IS NOT NULL GROUP BY model ORDER BY count DESC")],
             "ai_analyzed": conn.execute(
                 f"SELECT COUNT(*) {base} AND EXISTS (SELECT 1 FROM photo_ai ai WHERE ai.sha256 = p.sha256 AND ai.caption IS NOT NULL)"
             ).fetchone()[0],
@@ -356,10 +359,12 @@ def api_photo_duplicates():
                 """SELECT f.id, f.media_id, f.rel_path, f.modified_at, m.name FROM photo_files f
                    JOIN media m ON m.id = f.media_id
                    WHERE f.photo_id = ? AND f.missing = 0 ORDER BY m.name, f.rel_path""", (r["id"],)).fetchall()
-            keep = _default_keepers(frows)
+            ai = photo_dedupe.keepers_for(conn, r["sha256"], frows)
+            keep = _default_keepers(frows, ai)
             files = [{"id": f["id"], "media": f["name"], "rel_path": f["rel_path"], "path": f"{f['name']}:{f['rel_path']}",
                       "keep": f["id"] in keep} for f in frows]
-            groups.append({"photo": _photo_summary(conn, r, admin), "files": files})
+            groups.append({"photo": _photo_summary(conn, r, admin), "files": files,
+                           "ai": [{"file_id": v[0], "reason": v[1], "model": v[2]} for v in ai.values()]})
         return jsonify({"total": total, "page": page, "groups": groups})
     finally:
         conn.close()
@@ -646,12 +651,13 @@ def _require_admin():
     return None
 
 
-def _default_keepers(frows):
-    """매체마다 남길 파일 id 하나씩 (다른 매체의 사본은 백업으로 보고 건드리지 않음)."""
+def _default_keepers(frows, ai=None):
+    """매체마다 남길 파일 id 하나씩 (다른 매체의 사본은 백업으로 보고 건드리지 않음).
+    ai: photo_dedupe.keepers_for 결과 — 규칙 점수와 Gemini 가 고른 파일이 있으면 그것을 남깁니다."""
     by_media = {}
     for f in frows:
         by_media.setdefault(f["media_id"], []).append(f)
-    return {min(fs, key=pix.keeper_rank)["id"] for fs in by_media.values()}
+    return {(ai[mid][0] if ai and mid in ai else min(fs, key=pix.keeper_rank)["id"]) for mid, fs in by_media.items()}
 
 
 def _cleanup_result(res, batch):
@@ -681,7 +687,8 @@ def api_cleanup_duplicates():
             frows = conn.execute(
                 "SELECT id, media_id, rel_path, modified_at FROM photo_files WHERE photo_id = ? AND missing = 0",
                 (photo_id,)).fetchall()
-            keep = _default_keepers(frows)
+            sha = conn.execute("SELECT sha256 FROM photos WHERE id = ?", (photo_id,)).fetchone()
+            keep = _default_keepers(frows, photo_dedupe.keepers_for(conn, sha[0], frows) if sha else None)
             wants = g.get("keep_file_ids") or ([g["keep_file_id"]] if g.get("keep_file_id") is not None else [])
             by_id = {f["id"]: f for f in frows}
             for want in wants:

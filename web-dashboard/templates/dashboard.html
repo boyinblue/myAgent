@@ -141,6 +141,7 @@
     .photo-cleanup-btn:hover { background: #fef2f2; }
     .photo-cleanup-note { font-size: 12px; color: #475569; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 8px 10px; margin-bottom: 10px; }
     .photo-dup-files { list-style: none; margin-left: 0 !important; }
+    .photo-dup-ai { font-size: 12px; color: #4338ca; background: #eef2ff; border-radius: 6px; padding: 4px 8px; margin-top: 6px; }
     .photo-dup-files label { cursor: pointer; }
     .photo-trash-table { width: 100%; border-collapse: collapse; font-size: 13px; }
     .photo-trash-table th, .photo-trash-table td { border-bottom: 1px solid #e2e8f0; padding: 6px 8px; text-align: left; }
@@ -2619,7 +2620,8 @@
       photoStatTile('여러 곳에 있는 같은 사진', `${fmtN(d.duplicates)}<small>장</small>`, `전체의 ${pct(d.duplicates, d.total).toFixed(1)}%`,
         `<div class="photo-meter"><span style="width:${pct(d.duplicates, d.total)}%"></span></div>`),
       photoStatTile(`AI 분석 <span class="photo-live ${j.ai ? '' : 'off'}">${j.ai ? '분석 중' : '대기'}</span>`,
-        `${aiPct.toFixed(1)}<small>%</small>`, `${fmtN(d.ai_analyzed)} / ${fmtN(d.total)}장`,
+        `${aiPct.toFixed(1)}<small>%</small>`, `${fmtN(d.ai_analyzed)} / ${fmtN(d.total)}장` +
+          ((d.ai_models || []).length ? ' · ' + d.ai_models.map((m) => escapeHtml(m.model || '?') + (d.ai_models.length > 1 ? ` ${fmtN(m.count)}` : '')).join(', ') : ''),
         `<div class="photo-meter"><span style="width:${aiPct}%"></span></div>`),
       photoStatTile('연도별 <span>막대를 누르면 그 해만</span>', '', '', photoYearChart(d.years), 'wide'),
     ];
@@ -3371,7 +3373,8 @@
     return `<div class="photo-group photo-dup-group" id="photoDup${pid}" data-photo="${pid}"><div style="display:flex;gap:12px;">
       <div style="width:150px;flex:none;">${photoCell(g.photo)}</div>
       <div style="min-width:0;"><h4>${g.files.length}곳에 있음 · ${(g.photo.size_bytes / 1e6).toFixed(1)}MB ${action}</h4>
-      <ul class="${photoState.admin ? 'photo-dup-files' : ''}">${rows}</ul></div></div></div>`;
+      <ul class="${photoState.admin ? 'photo-dup-files' : ''}">${rows}</ul>${(g.ai || []).map((a) =>
+        `<p class="photo-dup-ai" title="${escapeHtml(a.model || '')}">🤖 ${escapeHtml(a.reason || '')}</p>`).join('')}</div></div></div>`;
   }
 
   async function cleanupDuplicateGroups(pids, ask = true) {
