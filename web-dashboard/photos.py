@@ -5,6 +5,7 @@
 """
 
 import json
+import re
 import sqlite3
 import subprocess
 import sys
@@ -12,9 +13,11 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 from flask import Blueprint, jsonify, request, send_file
 
+import photo_ai
 import photo_index as pix
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -111,8 +114,18 @@ def _filters():
         folder = a["folder"].rstrip("/").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         params.append(folder + "/%")
     if a.get("q"):
-        where.append("EXISTS (SELECT 1 FROM photo_files f2 WHERE f2.photo_id = p.id AND f2.missing = 0 AND f2.rel_path LIKE ?)")
-        params.append(f"%{a['q']}%")
+        # 파일 경로, LLM 분석 설명·사진 속 글자, 키워드, 사람이 쓴 설명, 관련 링크 제목·주소에서 찾습니다
+        where.append("""(EXISTS (SELECT 1 FROM photo_files f2 WHERE f2.photo_id = p.id AND f2.missing = 0 AND f2.rel_path LIKE ?)
+                         OR EXISTS (SELECT 1 FROM photo_ai ai WHERE ai.sha256 = p.sha256
+                                    AND (ai.caption LIKE ? OR ai.text_in_image LIKE ?))
+                         OR EXISTS (SELECT 1 FROM photo_tags t WHERE t.sha256 = p.sha256 AND t.tag LIKE ?)
+                         OR EXISTS (SELECT 1 FROM photo_flags fq WHERE fq.sha256 = p.sha256 AND fq.note LIKE ?)
+                         OR EXISTS (SELECT 1 FROM photo_links lq WHERE lq.sha256 = p.sha256
+                                    AND (lq.title LIKE ? OR lq.url LIKE ?)))""")
+        params += [f"%{a['q']}%"] * 7
+    if a.get("tag"):
+        where.append("EXISTS (SELECT 1 FROM photo_tags t WHERE t.sha256 = p.sha256 AND t.tag = ?)")
+        params.append(a["tag"].strip().lower())
     # 날짜 범위 (YYYY-MM-DD). 촬영일이 없으면 파일 수정일로 대신 찾습니다.
     date_expr = ("substr(COALESCE(p.taken_at, (SELECT MIN(f3.modified_at) FROM photo_files f3 "
                  "WHERE f3.photo_id = p.id AND f3.missing = 0)), 1, 10)")
@@ -232,6 +245,7 @@ def api_photo_facets():
         dup = conn.execute(
             f"""SELECT COUNT(*) FROM (SELECT p.id FROM photos p JOIN photo_files f ON f.photo_id = p.id AND f.missing = 0
                 WHERE {vis} GROUP BY p.id HAVING COUNT(*) > 1)""").fetchone()[0]
+        scan = pix.scan_job()
         return jsonify({
             "available": True,
             "total": total,
@@ -244,7 +258,16 @@ def api_photo_facets():
             "last_scan": conn.execute("SELECT MAX(last_scan_finished_at) FROM media").fetchone()[0],
             "liked": conn.execute(f"SELECT COUNT(*) {base} AND {LIKED_SQL}").fetchone()[0],
             "videos": conn.execute(f"SELECT COUNT(*) {base} AND p.media_type = 'video'").fetchone()[0],
-            "scan_running": pix.scan_running(),
+            "scan_running": scan is not None,
+            "scan_job": scan and scan["job"],
+            "transcode": pix.transcode_job(),
+            "ai_running": pix._lock_holder(photo_ai.AI_LOCK) is not None,
+            "ai_analyzed": conn.execute(
+                f"SELECT COUNT(*) {base} AND EXISTS (SELECT 1 FROM photo_ai ai WHERE ai.sha256 = p.sha256 AND ai.caption IS NOT NULL)"
+            ).fetchone()[0],
+            "tags": [dict(r) for r in conn.execute(
+                f"""SELECT t.tag AS value, COUNT(*) AS count FROM photo_tags t JOIN photos p ON p.sha256 = t.sha256
+                    WHERE {vis} AND {live} GROUP BY t.tag ORDER BY count DESC, t.tag LIMIT 200""")],
         })
     finally:
         conn.close()
@@ -389,9 +412,42 @@ def api_photo_detail(photo_id):
             """SELECT f.id, f.media_id, m.name AS media, f.rel_path, f.size_bytes, f.modified_at, f.missing
                FROM photo_files f JOIN media m ON m.id = f.media_id WHERE f.photo_id = ? ORDER BY f.missing, m.name""",
             (photo_id,))]
+        detail.update(_user_notes(conn, row["sha256"]))
+        ai = photo_ai.photo_ai_info(conn, row["sha256"])
+        if ai:  # 사람이 붙인 태그는 '내 메모' 쪽에 따로 보여줍니다
+            ai["tags"] = [t for t in ai["tags"] if t not in detail["user_tags"]]
+            if not (ai["caption"] or ai["error"] or ai["tags"]):
+                ai = None
+        detail["ai"] = ai
         if _auth["is_admin"]():
             detail["sensitive"] = bool(row["sensitive"])
         return jsonify(detail)
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/<int:photo_id>/analyze", methods=["POST"])
+def api_photo_analyze(photo_id):
+    """LLM Dashboard 비전 모델로 이 사진을 지금 분석 (관리자). 수십 초 걸릴 수 있습니다."""
+    if not _auth["is_admin"]():
+        return _unauthorized()
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"error": "not found"}), 404
+    try:
+        row = _get_visible_photo(conn, photo_id)
+        if row is None:
+            return jsonify({"error": "not found"}), 404
+        src = _source_path(conn, cfg, photo_id)
+        if src is None:
+            return jsonify({"error": "원본이 있는 매체가 연결되어 있지 않습니다"}), 409
+        ai_cfg = photo_ai.load_ai_config()
+        try:
+            model = photo_ai.pick_model(ai_cfg)
+            photo_ai.analyze_photo(conn, ai_cfg, photo_id, src, model)
+        except photo_ai.LLMError as exc:
+            return jsonify({"error": str(exc), "ai": photo_ai.photo_ai_info(conn, row["sha256"])}), 502
+        return jsonify({"ai": photo_ai.photo_ai_info(conn, row["sha256"])})
     finally:
         conn.close()
 
@@ -714,7 +770,10 @@ def api_photo_scan_status():
             last = conn.execute("SELECT MAX(last_scan_finished_at) FROM media").fetchone()[0]
         finally:
             conn.close()
-    return jsonify({"running": pix.scan_running(), "last_scan": last, "log": _scan_log_tail()})
+    job = pix.scan_job()
+    return jsonify({"running": job is not None, "job": job and job["job"], "since": job and job["since"],
+                    "last_scan": last, "log": _scan_log_tail(), "transcode": pix.transcode_job(),
+                    "ai_running": pix._lock_holder(photo_ai.AI_LOCK) is not None})
 
 
 # ---------------------------------------------------------------- 좋아요 · 폴더별 보기 · 중복 폴더
@@ -738,6 +797,99 @@ def api_photo_like(photo_id):
             (row["sha256"], liked, datetime.now(timezone.utc).isoformat(timespec="seconds")))
         conn.commit()
         return jsonify({"success": True, "liked": bool(liked)})
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- 설명 · 태그 · 관련 링크 (사람이 입력)
+
+NOTE_MAX = 2000
+TAG_MAX, TAGS_MAX = 40, 30
+LINKS_MAX, URL_MAX, LINK_TITLE_MAX = 20, 2000, 200
+
+
+def _user_notes(conn, sha256):
+    note = conn.execute("SELECT note FROM photo_flags WHERE sha256 = ?", (sha256,)).fetchone()
+    return {
+        "note": (note[0] if note else None) or "",
+        "user_tags": [r[0] for r in conn.execute(
+            "SELECT tag FROM photo_tags WHERE sha256 = ? AND source = 'user' ORDER BY rowid", (sha256,))],
+        "links": [dict(r) for r in conn.execute(
+            "SELECT url, title FROM photo_links WHERE sha256 = ? ORDER BY id", (sha256,))],
+    }
+
+
+def _clean_tags(raw):
+    """["#여행", "부산 , 바다"] → ["여행", "부산", "바다"]: 쉼표로 나누고 앞의 #·공백 제거, 소문자, 중복 제거."""
+    out = []
+    for item in raw if isinstance(raw, list) else [raw]:
+        for t in str(item or "").split(","):
+            t = " ".join(t.strip().lstrip("#").split()).lower()[:TAG_MAX]
+            if t and t not in out:
+                out.append(t)
+    return out[:TAGS_MAX]
+
+
+def _clean_links(raw):
+    """[{url, title}] 중 http(s) 주소만 남깁니다 (javascript: 등은 거부). 잘못된 주소가 있으면 ValueError."""
+    out, seen = [], set()
+    for item in raw if isinstance(raw, list) else []:
+        url = str((item or {}).get("url") or "").strip()
+        title = " ".join(str((item or {}).get("title") or "").split())[:LINK_TITLE_MAX]
+        if not url:
+            continue
+        if not re.match(r"https?://", url, re.I):
+            if re.match(r"[a-z][a-z0-9+.-]*:(?!\d)", url, re.I):  # javascript: · mailto: 등 다른 방식은 거부
+                raise ValueError(f"http(s) 주소만 붙일 수 있습니다: {url[:100]}")
+            url = "https://" + url  # blog.naver.com/... 처럼 방식 없이 쓴 주소
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc or len(url) > URL_MAX:
+            raise ValueError(f"올바른 http(s) 주소가 아닙니다: {url[:100]}")
+        if url not in seen:
+            seen.add(url)
+            out.append((url, title or None))
+    if len(out) > LINKS_MAX:
+        raise ValueError(f"관련 링크는 {LINKS_MAX}개까지 붙일 수 있습니다")
+    return out
+
+
+@bp.route("/api/photos/<int:photo_id>/notes", methods=["PUT"])
+def api_photo_notes(photo_id):
+    """설명·태그·관련 링크 저장 (로그인한 사용자). body: {note, tags: [..], links: [{url, title}]}.
+    보낸 값으로 통째로 바꿉니다. 사진 내용(sha256) 기준이라 사본 모두에 적용됩니다.
+    AI 가 붙인 태그와 같은 태그를 넣으면 사람이 붙인 태그로 바뀌어 AI 재분석에도 남습니다."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    body = request.get_json(silent=True) or {}
+    note = str(body.get("note") or "").strip()
+    if len(note) > NOTE_MAX:
+        return jsonify({"error": f"설명은 {NOTE_MAX}자까지 쓸 수 있습니다"}), 400
+    tags = _clean_tags(body.get("tags") or [])
+    try:
+        links = _clean_links(body.get("links") or [])
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        row = _get_visible_photo(conn, photo_id)
+        if row is None:
+            return jsonify({"error": "not found"}), 404
+        sha, now = row["sha256"], datetime.now(timezone.utc).isoformat(timespec="seconds")
+        conn.execute(
+            """INSERT INTO photo_flags (sha256, note, updated_at) VALUES (?, ?, ?)
+               ON CONFLICT(sha256) DO UPDATE SET note = excluded.note, updated_at = excluded.updated_at""",
+            (sha, note or None, now))
+        # AI 가 붙인 같은 태그도 지우고 다시 넣어, 내 태그로 바꾸면서 입력한 순서를 지킵니다
+        conn.execute(f"DELETE FROM photo_tags WHERE sha256 = ? AND (source = 'user' OR tag IN ({','.join('?' * len(tags))}))",
+                     (sha, *tags))
+        conn.executemany("INSERT INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'user')", [(sha, t) for t in tags])
+        conn.execute("DELETE FROM photo_links WHERE sha256 = ?", (sha,))
+        conn.executemany("INSERT INTO photo_links (sha256, url, title, created_at) VALUES (?, ?, ?, ?)",
+                         [(sha, u, t, now) for u, t in links])
+        conn.commit()
+        return jsonify({"success": True, **_user_notes(conn, sha)})
     finally:
         conn.close()
 

@@ -154,5 +154,13 @@
       }
     ]
   },
+  "photo_ai": {
+    "base_url": "http://192.168.0.52:8770/v1",
+    "model": "",
+    "max_side": 1024,
+    "timeout": 180,
+    "max_tags": 12,
+    "skip_sensitive": true
+  },
   "log_level": "INFO"
 }

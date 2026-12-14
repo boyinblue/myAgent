@@ -1,0 +1,552 @@
+#!/usr/bin/env python3
+"""사진 DB(photo_index.db)의 이미지를 LLM Dashboard 의 비전 모델로 분석해 설명과 키워드를 기록합니다.
+
+- 결과는 photo_ai(설명·사진 속 글자)와 photo_tags(키워드 레이블)에 사진 내용(sha256) 기준으로 저장합니다.
+- LLM Dashboard: OpenAI 호환 /v1/chat/completions 에 이미지를 base64 로 보냅니다.
+  주소·모델은 config.json 의 photo_ai, 토큰은 .env 의 LLM_DASHBOARD_TOKEN.
+- 모델은 LLM Dashboard 관리자가 미리 올려 두어야 합니다 (안 올라가 있으면 409).
+- 이미 분석한 사진은 건너뛰므로 중간에 멈춰도 다시 실행하면 이어서 합니다.
+- 민감 사진(photo_flags.sensitive)은 기본으로 건너뜁니다.
+
+사용법:
+    python tools/photo_ai.py models                      # LLM Dashboard 모델 목록과 상태
+    python tools/photo_ai.py analyze [--limit N] [--model M] [--type image|video] [--retry-errors] [--redo]
+    python tools/photo_ai.py one <photo_id>              # 사진 하나 분석해 결과 출력 (시험용)
+    python tools/photo_ai.py stats                       # 분석 진행 상황
+    python tools/photo_ai.py retag                       # 키워드 규칙을 바꾼 뒤 저장된 결과에 다시 적용 (모델 호출 없음)
+    python tools/photo_ai.py tags [--limit 50]           # 많이 붙은 키워드
+"""
+
+import argparse
+import base64
+import io
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import photo_index as pix  # noqa: E402
+
+AI_LOCK = pix.PROJECT_ROOT / ".runtime" / "photo_ai.lock"
+DEFAULTS = {
+    "base_url": "http://192.168.0.52:8770/v1",
+    "model": "",            # 비우면 올라가 있는 비전 모델 중 첫 번째
+    "max_side": 1024,       # 모델에 보낼 이미지의 긴 변(px)
+    "timeout": 180,
+    "max_tags": 12,
+    "skip_sensitive": True,
+}
+MAX_TAG_LEN = 20
+STOP_AFTER_CONSECUTIVE_FAILURES = 5
+
+SYSTEM_PROMPT = "너는 사진을 보고 내용을 한국어로 정리하는 도우미다. 반드시 JSON 객체 하나만 출력한다."
+# 키워드를 항목별로 받아 같은 개념이 늘 같은 단어로 붙게 합니다 (사진 종류·사람은 정해진 단어 중에서만).
+# 계절은 모델이 자주 지어내고 촬영일(taken_at)로 알 수 있어 묻지 않습니다.
+# '사물'·'기타'는 모델이 고를 수 있게만 두고 키워드로는 붙이지 않습니다 (TAG_STOPWORDS).
+CATEGORIES = ["인물", "풍경", "음식", "동물", "사물", "문서", "스크린샷", "행사", "기타"]
+PEOPLE = ["아기", "아이", "어른", "노인", "가족", "단체"]
+USER_PROMPT = """이 사진을 보고 아래 JSON 형식으로만 답해줘. 설명이나 코드블록 없이 JSON만 출력해.
+{
+  "caption": "사진 내용을 한국어 1~3문장으로 구체적으로 설명",
+  "category": "사진 종류 하나: %(categories)s",
+  "people": ["사진 속 사람. %(people)s 중에서 해당하는 것만 (사람이 없으면 빈 배열)"],
+  "place": "장소 한 단어 (예: 바다, 해변, 산, 숲, 공원, 놀이터, 집, 식당, 카페, 학교, 도시, 거리, 차 안 / 모르겠으면 빈 문자열)",
+  "activity": "활동·행사 한 단어 (예: 식사, 여행, 생일, 놀이, 그림그리기, 등산, 수영, 캠핑, 운동, 공연, 졸업식 / 없으면 빈 문자열)",
+  "tags": ["사진을 다시 찾을 때 떠올릴 만한 핵심 대상 2~5개"],
+  "text": "사진 속에 보이는 글자 (없으면 빈 문자열)"
+}
+
+tags 규칙:
+- 이 사진만의 특징이 되는 대상을 한국어 명사 한두 단어로 (예: 케이크, 강아지, 레고, 자전거, 눈사람, 바베큐, 단풍, 기차)
+- 탁자·의자·바닥·벽·창문·손·옷·조명 같은 어느 사진에나 있는 것, 색깔, 분위기·감정(미소, 행복 등), '사진'·'모습' 같은 말은 쓰지 말 것
+- category·people·place·activity 에 이미 쓴 단어는 다시 쓰지 말 것"""
+
+
+def build_prompt():
+    return USER_PROMPT % {"categories": "·".join(CATEGORIES), "people": "·".join(PEOPLE)}
+
+
+# 같은 뜻은 한 단어로 (모델이 정해진 단어를 안 지킬 때나, 예전 형식 결과를 다시 정리할 때)
+TAG_SYNONYMS = {
+    "아이": ["어린이", "아동", "남아", "여아", "소년", "소녀", "꼬마", "아이들", "어린아이", "유아", "남자아이", "여자아이"],
+    "아기": ["신생아", "갓난아기", "영아", "베이비"],
+    "어른": ["성인", "어른들"],
+    "노인": ["할머니", "할아버지", "어르신"],
+    "단체": ["사람들", "군중", "여러 사람", "단체사진", "단체 사진", "친구들"],
+    "가족": ["가족사진", "가족 사진"],
+    "음식": ["음식물", "요리", "식사 메뉴"],
+    "음료": ["음료수", "드링크"],
+    "식당": ["음식점", "레스토랑"],
+    "식사": ["점심", "저녁 식사", "아침 식사", "점심 식사", "외식"],
+    "자동차": ["차량", "승용차"],
+    "강아지": ["개", "애완견", "반려견"],
+    "tv": ["티비", "텔레비전", "tv 화면"],
+    "스크린샷": ["캡처", "화면캡처", "화면 캡처", "스크린 샷"],
+    "숲": ["산림", "숲속", "숲길"],
+    "바다": ["바닷가"],
+    "밤": ["야간", "밤하늘"],
+    "놀이": ["장난", "놀이 활동"],
+    "그림그리기": ["그림 그리기", "미술", "미술활동", "미술 활동"],
+    "생일": ["생일파티", "생일 파티", "생일잔치"],
+    "인물": ["셀카", "인물사진", "인물 사진"],
+}
+TAG_SYNONYM_MAP = {alias: canon for canon, aliases in TAG_SYNONYMS.items() for alias in aliases}
+
+# 너무 흔하거나 뜻이 없어 찾는 데 도움이 안 되는 단어
+TAG_STOPWORDS = {
+    "사진", "이미지", "장면", "모습", "배경", "사람", "남성", "여성", "남자", "여자", "기타", "물체", "물건", "사물", "장소",
+    "공간", "활동", "작업", "기념촬영", "추억", "실내", "야외", "자연", "빛", "햇살", "조명", "그림자",
+    "테이블", "탁자", "식탁", "책상", "의자", "바닥", "벽", "창문", "문", "천장", "타일", "손", "손목", "얼굴", "머리카락",
+    "옷", "셔츠", "티셔츠", "후디", "재킷", "자켓", "바지", "모자", "신발",
+    "미소", "웃음", "행복", "즐거움", "표정", "분위기", "휴식", "움직임", "색상", "색채", "색깔",
+    "표면", "단색", "강렬함", "얼룩", "카펫", "타일 바닥", "테이블 다리", "정보", "컬러", "색감", "블루", "레드", "화이트", "블랙",
+    # 모델이 빈 값 대신 쓰는 말
+    "빈칸", "빈 문자열", "빈문자열", "공백", "없음", "해당 없음", "해당없음", "모름", "알 수 없음", "n/a", "none", "null",
+}
+_COLOR_TAG = re.compile(r"^(빨간|붉은|주황|노란|초록|녹|파란|푸른|남|보라|분홍|하얀|흰|검은|검정|회|갈|금|은|하늘|연두|청)색$")
+
+
+def _clean_tag(t):
+    """한 단어 정리: # 제거, 공백 정리, 영문 소문자, 같은 뜻은 대표 단어로. 버릴 단어면 None."""
+    if not isinstance(t, str):
+        return None
+    t = re.sub(r"\s+", " ", t.strip().lstrip("#").strip(" .\"'")).lower()
+    t = TAG_SYNONYM_MAP.get(t, t)
+    if not t or len(t) > MAX_TAG_LEN or t in TAG_STOPWORDS or _COLOR_TAG.match(t):
+        return None
+    return t
+
+
+class LLMError(Exception):
+    """fatal=True 면 서버·설정 문제라 다음 사진을 시도해도 소용없음."""
+
+    def __init__(self, msg, fatal=False, retry=False):
+        super().__init__(msg)
+        self.fatal = fatal
+        self.retry = retry  # 연결 끊김: PC 가 잠깐 잠들었거나 재시작 중일 수 있어 기다렸다 다시 시도
+
+
+# ---------------------------------------------------------------- 설정·연결
+
+def load_ai_config():
+    with open(pix.CONFIG_PATH, encoding="utf-8") as f:
+        cfg = dict(DEFAULTS, **(json.load(f).get("photo_ai") or {}))
+    cfg["base_url"] = cfg["base_url"].rstrip("/")
+    try:
+        from shared_credentials import load_shared_environment
+        load_shared_environment()
+    except Exception:
+        pass
+    cfg["token"] = os.environ.get("LLM_DASHBOARD_TOKEN", "").strip()
+    return cfg
+
+
+def _request(cfg, method, path, **kw):
+    import requests
+    if not cfg["token"]:
+        raise LLMError(".env 에 LLM_DASHBOARD_TOKEN 이 없습니다 (LLM Dashboard 관리자 탭에서 발급)", fatal=True)
+    try:
+        resp = requests.request(method, cfg["base_url"] + path, timeout=cfg["timeout"],
+                                headers={"Authorization": f"Bearer {cfg['token']}"}, **kw)
+    except requests.RequestException as exc:
+        raise LLMError(f"LLM Dashboard 에 연결하지 못했습니다 ({cfg['base_url']}): {type(exc).__name__}", fatal=True, retry=True)
+    if resp.status_code == 401 or resp.status_code == 403:
+        raise LLMError(f"토큰이 거부됐습니다 ({resp.status_code}): {resp.text[:200]}", fatal=True)
+    if resp.status_code == 409:
+        raise LLMError(f"모델이 올라가 있지 않습니다 (LLM Dashboard 관리자가 올려야 함): {resp.text[:200]}", fatal=True)
+    if resp.status_code >= 500:
+        raise LLMError(f"LLM Dashboard 오류 {resp.status_code}: {resp.text[:300]}")
+    if resp.status_code >= 400:
+        raise LLMError(f"요청 오류 {resp.status_code}: {resp.text[:300]}", fatal=True)
+    return resp.json()
+
+
+def list_models(cfg):
+    return _request(cfg, "GET", "/models").get("data", [])
+
+
+def pick_model(cfg, override=None):
+    """쓸 모델 이름. 지정한 모델이 없거나 안 올라가 있으면 LLMError(fatal)."""
+    want = override or cfg.get("model")
+    models = list_models(cfg)
+    if want:
+        m = next((m for m in models if m.get("id") == want), None)
+        if m is None:
+            raise LLMError(f"모델 {want} 이 LLM Dashboard 에 없습니다. `photo_ai.py models` 로 확인하세요.", fatal=True)
+        if m.get("loaded") is False:
+            raise LLMError(f"모델 {want} 이 올라가 있지 않습니다. LLM Dashboard 관리자 탭에서 올려 주세요.", fatal=True)
+        return want
+    loaded = [m["id"] for m in models if m.get("kind") == "vision" and m.get("loaded")]
+    if not loaded:
+        raise LLMError("올라가 있는 비전 모델이 없습니다. LLM Dashboard 에서 비전 모델(예: gemma3:4b)을 올리거나 "
+                       "config.json 의 photo_ai.model 을 지정하세요.", fatal=True)
+    return loaded[0]
+
+
+# ---------------------------------------------------------------- 이미지 준비·분석
+
+def prepare_image(src, max_side, rotation=0):
+    """원본(사진 또는 동영상 대표 장면)을 긴 변 max_side 의 JPEG 바이트로. EXIF 방향과 대시보드 보기 회전을 반영합니다."""
+    from PIL import Image, ImageOps
+    try:
+        import pillow_heif
+        pillow_heif.register_heif_opener()
+    except ImportError:
+        pass
+    if Path(src).suffix.lower() in pix.VIDEO_EXTENSIONS:
+        opened = pix.video_frame(src, max_side)
+    else:
+        opened = Image.open(src)
+    with opened as img:
+        img.draft("RGB", (max_side, max_side))
+        img = ImageOps.exif_transpose(img)
+        if rotation:
+            img = img.rotate(-rotation, expand=True)
+        img.thumbnail((max_side, max_side))
+        buf = io.BytesIO()
+        img.convert("RGB").save(buf, "JPEG", quality=85)
+    return buf.getvalue()
+
+
+def _extract_json(text):
+    """모델 응답에서 JSON 객체를 꺼냅니다 (코드블록·앞뒤 설명·<think> 가 섞여 있어도)."""
+    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).strip()
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.M).strip()
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    start, end = text.find("{"), text.rfind("}")
+    if start >= 0 and end > start:
+        try:
+            return json.loads(text[start:end + 1])
+        except ValueError:
+            pass
+    return None
+
+
+def normalize_tags(tags, max_tags):
+    """키워드 목록 정리: 한 단어씩 _clean_tag, 중복 제거, 최대 max_tags 개."""
+    if isinstance(tags, str):
+        tags = re.split(r"[,#\n]", tags)
+    out = []
+    for t in tags or []:
+        t = _clean_tag(t)
+        if t and t not in out:
+            out.append(t)
+    return out[:max_tags]
+
+
+def tags_from_parsed(parsed, max_tags):
+    """모델 응답(JSON)의 항목들을 키워드 목록으로: 사진 종류, 사람, 장소, 활동, 계절, 그 밖의 대상 순.
+    사진 종류·사람·계절은 정해진 단어만 받습니다 (예전 형식 응답은 tags 만 있어도 됩니다)."""
+    def as_list(v):
+        return v if isinstance(v, list) else ([v] if isinstance(v, str) else [])
+    # "인물·풍경" 처럼 여러 개를 붙여 쓰면 첫 번째 맞는 것 하나만
+    cats = [c.strip() for v in as_list(parsed.get("category")) if isinstance(v, str) for c in re.split(r"[·,/|]", v)]
+    category = [c for c in cats if c in CATEGORIES][:1]
+    people = [TAG_SYNONYM_MAP.get(p.strip(), p.strip()) for p in as_list(parsed.get("people")) if isinstance(p, str)]
+    people = [p for p in people if p in PEOPLE]
+    ordered = category + people + as_list(parsed.get("place")) + as_list(parsed.get("activity"))
+    return normalize_tags(ordered + as_list(parsed.get("tags")), max_tags)
+
+
+def analyze_bytes(cfg, model, jpeg):
+    """이미지 바이트를 모델에 보내 {"caption", "tags", "text", "raw"} 를 돌려줍니다. 해석 실패는 LLMError."""
+    data_url = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
+    body = {
+        "model": model,
+        "stream": False,
+        "temperature": 0.2,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": [
+                {"type": "text", "text": build_prompt()},
+                {"type": "image_url", "image_url": {"url": data_url}},
+            ]},
+        ],
+    }
+    resp = _request(cfg, "POST", "/chat/completions", json=body)
+    try:
+        raw = resp["choices"][0]["message"]["content"] or ""
+    except (KeyError, IndexError, TypeError):
+        raise LLMError(f"응답 형식이 예상과 다릅니다: {json.dumps(resp, ensure_ascii=False)[:300]}")
+    parsed = _extract_json(raw)
+    if not isinstance(parsed, dict) or not str(parsed.get("caption") or "").strip():
+        raise LLMError(f"응답에서 JSON 을 찾지 못했습니다: {raw[:300]}")
+    return {
+        "caption": str(parsed.get("caption")).strip(),
+        "tags": tags_from_parsed(parsed, cfg["max_tags"]),
+        "text": str(parsed.get("text") or "").strip() or None,
+        "raw": raw,
+    }
+
+
+# ---------------------------------------------------------------- DB 기록
+
+def save_result(conn, sha256, model, result=None, error=None):
+    """분석 결과(또는 실패 사유)를 기록합니다. 사람이 붙인 키워드(source=user)는 그대로 둡니다."""
+    now = pix.now_iso()
+    if result is None:
+        conn.execute(
+            """INSERT INTO photo_ai (sha256, model, error, analyzed_at) VALUES (?, ?, ?, ?)
+               ON CONFLICT(sha256) DO UPDATE SET model = excluded.model, error = excluded.error,
+                   analyzed_at = excluded.analyzed_at
+               WHERE photo_ai.caption IS NULL""",   # 예전에 성공한 결과는 실패로 덮어쓰지 않음
+            (sha256, model, error[:500], now))
+    else:
+        conn.execute(
+            """INSERT INTO photo_ai (sha256, model, caption, text_in_image, raw, error, analyzed_at)
+               VALUES (?, ?, ?, ?, ?, NULL, ?)
+               ON CONFLICT(sha256) DO UPDATE SET model = excluded.model, caption = excluded.caption,
+                   text_in_image = excluded.text_in_image, raw = excluded.raw, error = NULL,
+                   analyzed_at = excluded.analyzed_at""",
+            (sha256, model, result["caption"], result["text"], result["raw"], now))
+        conn.execute("DELETE FROM photo_tags WHERE sha256 = ? AND source = 'ai'", (sha256,))
+        conn.executemany("INSERT OR IGNORE INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'ai')",
+                         [(sha256, t) for t in result["tags"]])
+    conn.commit()
+
+
+def photo_ai_info(conn, sha256):
+    """대시보드 상세용: {"caption", "text", "model", "analyzed_at", "error", "tags"} 또는 None."""
+    row = conn.execute("SELECT * FROM photo_ai WHERE sha256 = ?", (sha256,)).fetchone()
+    tags = [r[0] for r in conn.execute("SELECT tag FROM photo_tags WHERE sha256 = ? ORDER BY rowid", (sha256,))]
+    if row is None and not tags:
+        return None
+    return {
+        "caption": row["caption"] if row else None,
+        "text": row["text_in_image"] if row else None,
+        "model": row["model"] if row else None,
+        "analyzed_at": row["analyzed_at"] if row else None,
+        "error": row["error"] if row else None,
+        "tags": tags,
+    }
+
+
+def analyze_photo(conn, cfg, photo_id, src, model):
+    """사진 하나를 분석해 기록하고 결과 dict 를 돌려줍니다. 실패하면 기록 후 LLMError 를 다시 올립니다."""
+    row = conn.execute(f"SELECT p.sha256, {_ROTATION_SQL} AS rotation FROM photos p WHERE p.id = ?", (photo_id,)).fetchone()
+    try:
+        jpeg = prepare_image(src, int(cfg["max_side"]), row["rotation"])
+    except Exception as exc:
+        err = f"이미지를 읽지 못했습니다: {type(exc).__name__}: {exc}"
+        save_result(conn, row["sha256"], model, error=err)
+        raise LLMError(err)
+    try:
+        result = analyze_bytes(cfg, model, jpeg)
+    except LLMError as exc:
+        if not exc.fatal:   # 서버·설정 문제는 사진 탓이 아니니 기록하지 않음 (다음에 다시 시도)
+            save_result(conn, row["sha256"], model, error=str(exc))
+        raise
+    save_result(conn, row["sha256"], model, result)
+    return result
+
+
+_ROTATION_SQL = "COALESCE((SELECT fl.rotation FROM photo_flags fl WHERE fl.sha256 = p.sha256), 0)"
+
+
+# ---------------------------------------------------------------- 명령
+
+def acquire_ai_lock():
+    """분석이 동시에 두 번 돌지 않게 (사진 스캔과는 따로 잠급니다)."""
+    AI_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(AI_LOCK, "a+")
+    try:
+        import fcntl
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except ImportError:
+        return fh
+    except OSError:
+        fh.close()
+        return None
+    return fh
+
+
+def cmd_models(cfg):
+    for m in list_models(cfg):
+        state = "올라가 있음" if m.get("loaded") else "내려가 있음"
+        print(f"{m.get('id'):<40} {m.get('kind', '?'):<8} {state}")
+
+
+RECONNECT_WAIT = 60      # 초
+RECONNECT_TRIES = 30     # 30분 동안 연결이 안 되면 멈춤
+
+
+def _analyze_with_reconnect(conn, cfg, photo_id, src, model):
+    """LLM Dashboard 연결이 끊기면 1분 간격으로 30분까지 기다렸다 같은 사진을 다시 분석합니다."""
+    for attempt in range(RECONNECT_TRIES + 1):
+        try:
+            return analyze_photo(conn, cfg, photo_id, src, model)
+        except LLMError as exc:
+            if not exc.retry or attempt == RECONNECT_TRIES:
+                raise
+            if attempt == 0:
+                print(f"[!] {exc} — {RECONNECT_WAIT}초마다 다시 시도합니다 (최대 {RECONNECT_TRIES * RECONNECT_WAIT // 60}분)", flush=True)
+            time.sleep(RECONNECT_WAIT)
+    raise AssertionError("unreachable")
+
+
+def cmd_analyze(conn, cfg, pcfg, args):
+    model = pick_model(cfg, args.model)
+    where = ["p.error IS NULL", "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"]
+    if not args.redo:
+        where.append("NOT EXISTS (SELECT 1 FROM photo_ai a WHERE a.sha256 = p.sha256 AND "
+                     + ("a.caption IS NOT NULL)" if args.retry_errors else "1=1)"))
+    if args.type:
+        where.append(f"COALESCE(p.media_type, 'image') = '{args.type}'")
+    if cfg["skip_sensitive"]:
+        where.append("NOT EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.sensitive = 1)")
+    liked = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.liked = 1)"
+    rows = conn.execute(f"SELECT p.id FROM photos p WHERE {' AND '.join(where)} "
+                        f"ORDER BY {liked} DESC, p.taken_at IS NULL, p.taken_at DESC, p.id DESC").fetchall()
+    if args.limit:
+        rows = rows[:args.limit]
+    print(f"[*] 모델 {model} 로 {len(rows)}장 분석 ({cfg['base_url']})", flush=True)
+    roots = pix._connected_roots(pcfg)
+    done = failed = no_source = streak = 0
+    t0 = time.time()
+    for n, r in enumerate(rows, 1):
+        src = pix._find_source(conn, roots, r["id"])
+        if src is None:
+            no_source += 1
+            continue
+        try:
+            res = _analyze_with_reconnect(conn, cfg, r["id"], src, model)
+            done += 1
+            streak = 0
+            if args.verbose:
+                print(f"[+] {r['id']}: {res['caption']} [{', '.join(res['tags'])}]", flush=True)
+        except LLMError as exc:
+            if exc.fatal:
+                print(f"[!] 중단: {exc}")
+                break
+            failed += 1
+            streak += 1
+            print(f"[!] {r['id']} ({src.name}): {exc}", flush=True)
+            if streak >= STOP_AFTER_CONSECUTIVE_FAILURES:
+                print(f"[!] {streak}장 연속 실패해 중단합니다. 모델·서버 상태를 확인하세요.")
+                break
+        if n % 20 == 0:
+            el = time.time() - t0
+            left = (len(rows) - n) * el / n
+            print(f"[*] {n}/{len(rows)} ({el / n:.1f}초/장, 남은 시간 약 {left / 3600:.1f}시간) "
+                  f"완료 {done}, 실패 {failed}, 매체 없음 {no_source}", flush=True)
+    print(f"[+] 분석 끝 ({time.time() - t0:.0f}초): 완료 {done}, 실패 {failed}, 매체 없음 {no_source}")
+    return done
+
+
+def cmd_one(conn, cfg, pcfg, photo_id, model_override):
+    model = pick_model(cfg, model_override)
+    src = pix._find_source(conn, pix._connected_roots(pcfg), photo_id)
+    if src is None:
+        print("[!] 연결된 매체에서 원본을 찾지 못했습니다.")
+        return 1
+    t0 = time.time()
+    res = analyze_photo(conn, cfg, photo_id, src, model)
+    print(f"파일: {src}\n모델: {model} ({time.time() - t0:.1f}초)\n설명: {res['caption']}\n"
+          f"키워드: {', '.join(res['tags'])}\n글자: {res['text'] or '-'}")
+    return 0
+
+
+def cmd_stats(conn):
+    live = "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0) AND p.error IS NULL"
+    total = conn.execute(f"SELECT COUNT(*) FROM photos p WHERE {live}").fetchone()[0]
+    ok = conn.execute(f"SELECT COUNT(*) FROM photos p JOIN photo_ai a ON a.sha256 = p.sha256 "
+                      f"WHERE {live} AND a.caption IS NOT NULL").fetchone()[0]
+    err = conn.execute(f"SELECT COUNT(*) FROM photos p JOIN photo_ai a ON a.sha256 = p.sha256 "
+                       f"WHERE {live} AND a.caption IS NULL").fetchone()[0]
+    tags = conn.execute("SELECT COUNT(DISTINCT tag) FROM photo_tags").fetchone()[0]
+    print(f"분석 완료 {ok:,} / {total:,}장 ({ok / max(total, 1) * 100:.1f}%), 실패 {err:,}, 키워드 종류 {tags:,}")
+
+
+def cmd_retag(conn, cfg):
+    """저장해 둔 모델 응답(raw)에서 키워드를 지금 규칙(같은 뜻 합치기·흔한 단어 빼기)으로 다시 만듭니다. 모델은 부르지 않습니다."""
+    rows = conn.execute("SELECT sha256, raw FROM photo_ai WHERE caption IS NOT NULL AND raw IS NOT NULL").fetchall()
+    before = conn.execute("SELECT COUNT(DISTINCT tag) FROM photo_tags WHERE source = 'ai'").fetchone()[0]
+    changed = 0
+    for r in rows:
+        parsed = _extract_json(r["raw"])
+        if not isinstance(parsed, dict):
+            continue
+        new = tags_from_parsed(parsed, cfg["max_tags"])
+        old = [t[0] for t in conn.execute("SELECT tag FROM photo_tags WHERE sha256 = ? AND source = 'ai' ORDER BY rowid",
+                                          (r["sha256"],))]
+        if new != old:
+            conn.execute("DELETE FROM photo_tags WHERE sha256 = ? AND source = 'ai'", (r["sha256"],))
+            conn.executemany("INSERT OR IGNORE INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'ai')",
+                             [(r["sha256"], t) for t in new])
+            changed += 1
+    conn.commit()
+    after = conn.execute("SELECT COUNT(DISTINCT tag) FROM photo_tags WHERE source = 'ai'").fetchone()[0]
+    print(f"[+] {len(rows)}장 중 {changed}장의 키워드를 다시 정리했습니다 (키워드 종류 {before} → {after})")
+
+
+def cmd_tags(conn, limit):
+    for r in conn.execute("SELECT tag, COUNT(*) AS c FROM photo_tags GROUP BY tag ORDER BY c DESC, tag LIMIT ?", (limit,)):
+        print(f"{r['c']:>7,}  {r['tag']}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("models")
+    p_a = sub.add_parser("analyze", help="아직 분석하지 않은 사진을 분석")
+    p_a.add_argument("--limit", type=int, default=0)
+    p_a.add_argument("--model", help="config.json 의 photo_ai.model 대신 이 모델")
+    p_a.add_argument("--type", choices=["image", "video"], help="사진만 또는 동영상(대표 장면)만")
+    p_a.add_argument("--retry-errors", action="store_true", help="예전에 실패한 사진도 다시")
+    p_a.add_argument("--redo", action="store_true", help="이미 분석한 사진도 모두 다시")
+    p_a.add_argument("-v", "--verbose", action="store_true", help="사진마다 결과 출력")
+    p_one = sub.add_parser("one", help="사진 하나 분석 (시험용)")
+    p_one.add_argument("photo_id", type=int)
+    p_one.add_argument("--model")
+    sub.add_parser("stats")
+    sub.add_parser("retag", help="저장된 응답에서 키워드를 지금 규칙으로 다시 정리 (모델 호출 없음)")
+    p_t = sub.add_parser("tags")
+    p_t.add_argument("--limit", type=int, default=50)
+    args = parser.parse_args()
+
+    cfg = load_ai_config()
+    pcfg = pix.load_config()
+    if args.cmd == "models":
+        try:
+            cmd_models(cfg)
+        except LLMError as exc:
+            print(f"[!] {exc}")
+            return 1
+        return 0
+    lock = None
+    if args.cmd == "analyze":
+        lock = acquire_ai_lock()
+        if lock is None:
+            print(f"[i] 사진 분석이 이미 실행 중이라 건너뜁니다 ({AI_LOCK})")
+            return 0
+        print(f"[*] {datetime.now().isoformat(timespec='seconds')} analyze 시작", flush=True)
+    conn = pix.connect(pcfg["db_path"])
+    conn.execute("PRAGMA busy_timeout = 30000")
+    try:
+        if args.cmd == "analyze":
+            cmd_analyze(conn, cfg, pcfg, args)
+        elif args.cmd == "one":
+            return cmd_one(conn, cfg, pcfg, args.photo_id, args.model)
+        elif args.cmd == "stats":
+            cmd_stats(conn)
+        elif args.cmd == "retag":
+            cmd_retag(conn, cfg)
+        elif args.cmd == "tags":
+            cmd_tags(conn, args.limit)
+    except LLMError as exc:
+        print(f"[!] {exc}")
+        return 1
+    finally:
+        conn.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

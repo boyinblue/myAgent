@@ -19,7 +19,8 @@
     python tools/photo_index.py trash                 # 정리한 묶음 목록 (되돌리기는 대시보드에서)
     python tools/photo_index.py purge-trash [--days 30] [--yes]   # 오래된 정리 파일 완전 삭제
     (동영상도 함께 인덱싱합니다: ffprobe 로 길이·해상도·촬영 시각, ffmpeg 로 미리보기 장면)
-    python tools/photo_index.py transcode             # HEVC·AVI 등 동영상의 브라우저용 H.264 변환본 (scan 끝에 자동 실행)
+    python tools/photo_index.py transcode             # HEVC·AVI 등 동영상의 브라우저용 H.264 변환본
+                                                      # (scan 이 끝나면 별도 백그라운드 작업으로 자동 시작, 로그 logs/video_transcode.log)
     python tools/photo_index.py thumbs [--workers 3]   # 미리보기 썸네일 미리 만들기 (scan 끝에 자동 실행)
     python tools/photo_index.py quality               # 선명도·노출 점수 계산 (비슷한 사진 추천용)
 """
@@ -48,13 +49,27 @@ THUMB_QUALITY = {"s": 82, "l": 88}
 VIDEO_COMPAT_DIR = PROJECT_ROOT / ".runtime" / "video_compat"   # 브라우저용 H.264 변환본
 VIDEO_COMPAT_MAX_BYTES = 20 * 1024 ** 3                           # 변환본 캐시 상한 (넘으면 오래 안 본 것부터 삭제)
 SCAN_LOG = PROJECT_ROOT / "logs" / "photo_scan.log"
+# 동영상 변환은 몇 시간 걸릴 수 있어 스캔과 따로 잠급니다 (변환은 DB를 바꾸지 않고 .runtime/video_compat 에 파일만 씀)
+TRANSCODE_LOCK = PROJECT_ROOT / ".runtime" / "video_transcode.lock"
+TRANSCODE_LOG = PROJECT_ROOT / "logs" / "video_transcode.log"
+TRANSCODE_UNIT = "myagent-video-transcode"
 
 
-def acquire_scan_lock():
+def acquire_scan_lock(job="scan"):
     """스캔·재계산이 동시에 두 번 돌지 않도록 하는 잠금. 잡으면 파일 핸들, 이미 실행 중이면 None.
+    잠금 파일에는 "pid 시작시각 작업" 을 적어, 화면이 어떤 작업(scan·thumbs 등)이 도는지 알 수 있게 합니다.
     (fcntl 이 없는 Windows 에서는 잠금 없이 진행)"""
-    SCAN_LOCK.parent.mkdir(parents=True, exist_ok=True)
-    fh = open(SCAN_LOCK, "a+")
+    return _acquire_lock(SCAN_LOCK, job)
+
+
+def acquire_transcode_lock():
+    """동영상 변환이 동시에 두 번 돌지 않도록 하는 잠금 (스캔 잠금과 별개)."""
+    return _acquire_lock(TRANSCODE_LOCK, "transcode")
+
+
+def _acquire_lock(path, job):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(path, "a+")
     try:
         import fcntl
     except ImportError:
@@ -66,26 +81,69 @@ def acquire_scan_lock():
         return None
     fh.seek(0)
     fh.truncate()
-    fh.write(f"{os.getpid()} {datetime.now().isoformat(timespec='seconds')}\n")
+    fh.write(f"{os.getpid()} {datetime.now().isoformat(timespec='seconds')} {job}\n")
     fh.flush()
     return fh
 
 
-def scan_running():
-    """다른 프로세스가 스캔 잠금을 잡고 있으면 True."""
-    if not SCAN_LOCK.exists():
-        return False
+def scan_job():
+    """다른 프로세스가 스캔 잠금을 잡고 있으면 {"job": 작업, "since": 시작시각}, 아니면 None.
+    (작업 이름이 없는 예전 잠금 파일은 프로세스 명령줄에서 찾고, 못 찾으면 scan 으로 봅니다)"""
+    return _lock_holder(SCAN_LOCK)
+
+
+def transcode_job():
+    """동영상 변환이 실행 중이면 {"job": "transcode", "since": 시작시각, "progress": 마지막 진행 줄}, 아니면 None."""
+    job = _lock_holder(TRANSCODE_LOCK)
+    if job is not None:
+        job["progress"] = _last_progress_line(TRANSCODE_LOG)
+    return job
+
+
+def _last_progress_line(log_path):
+    try:
+        with open(log_path, "rb") as fh:
+            fh.seek(0, 2)
+            fh.seek(max(0, fh.tell() - 4096))
+            lines = [l for l in fh.read().decode("utf-8", "replace").splitlines() if l.startswith("[")]
+    except OSError:
+        return None
+    return lines[-1] if lines else None
+
+
+def _lock_holder(path):
+    if not path.exists():
+        return None
     try:
         import fcntl
     except ImportError:
-        return False
-    with open(SCAN_LOCK, "a+") as fh:
+        return None
+    with open(path, "a+") as fh:
         try:
             fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except OSError:
-            return True
+            fh.seek(0)
+            parts = fh.read().split()
+            job = parts[2] if len(parts) > 2 else _job_from_cmdline(parts[0] if parts else None)
+            return {"job": job, "since": parts[1] if len(parts) > 1 else None}
         fcntl.flock(fh, fcntl.LOCK_UN)
-    return False
+    return None
+
+
+def _job_from_cmdline(pid):
+    """photo_index.py 프로세스의 하위 명령(scan·transcode 등). 알 수 없으면 scan."""
+    try:
+        args = Path(f"/proc/{int(pid)}/cmdline").read_bytes().decode("utf-8", "replace").split("\0")
+        i = next(i for i, a in enumerate(args) if a.endswith("photo_index.py"))
+        return args[i + 1] or "scan"
+    except (OSError, ValueError, TypeError, StopIteration, IndexError):
+        return "scan"
+
+
+def scan_running():
+    """다른 프로세스가 스캔 잠금을 잡고 있으면 True."""
+    return scan_job() is not None
+
 
 DEFAULT_EXTENSIONS = [
     ".jpg", ".jpeg", ".png", ".heic", ".heif", ".gif", ".webp", ".bmp", ".tif", ".tiff",
@@ -190,7 +248,7 @@ CREATE TABLE IF NOT EXISTS photo_flags (
     sensitive INTEGER DEFAULT 0,        -- 1이면 대시보드 목록·썸네일에서 숨김
     rotation INTEGER DEFAULT 0,         -- 보여줄 때 시계 방향으로 더 돌릴 각도 (0/90/180/270). 원본 파일은 그대로
     liked INTEGER DEFAULT 0,            -- 좋아요
-    note TEXT,
+    note TEXT,                          -- 사람이 쓴 설명 (대시보드 사진 보기에서 입력)
     updated_at TEXT
 );
 
@@ -221,6 +279,36 @@ CREATE TABLE IF NOT EXISTS photo_trash (
     purged_at TEXT                      -- 정리함에서 완전히 지운 시각
 );
 
+-- LLM(비전 모델) 분석 결과 (tools/photo_ai.py). 사진 내용(sha256) 기준이라 재인덱싱·다른 매체 사본에도 그대로 적용됩니다.
+CREATE TABLE IF NOT EXISTS photo_ai (
+    sha256 TEXT PRIMARY KEY,
+    model TEXT,                         -- 분석한 모델 (예: gemma3:4b)
+    caption TEXT,                       -- 사진 내용 설명 (한국어)
+    text_in_image TEXT,                 -- 사진 속에 보이는 글자
+    raw TEXT,                           -- 모델 응답 원문
+    error TEXT,                         -- 분석 실패 사유 (있으면 caption 없음)
+    analyzed_at TEXT
+);
+
+-- 사진 키워드 레이블. source: ai(LLM 분석) | user(사람이 붙임)
+CREATE TABLE IF NOT EXISTS photo_tags (
+    sha256 TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'ai',
+    PRIMARY KEY (sha256, tag)
+);
+
+-- 사진과 관련된 콘텐츠 링크 (블로그 글·영상 등, 사람이 붙임). 사진 내용(sha256) 기준.
+CREATE TABLE IF NOT EXISTS photo_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sha256 TEXT NOT NULL,
+    url TEXT NOT NULL,                  -- http(s) 주소만
+    title TEXT,                         -- 보여줄 이름 (없으면 주소)
+    created_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_photo_tags_tag ON photo_tags(tag);
+CREATE INDEX IF NOT EXISTS idx_photo_links_sha ON photo_links(sha256);
 CREATE INDEX IF NOT EXISTS idx_photo_trash_batch ON photo_trash(batch);
 CREATE INDEX IF NOT EXISTS idx_photo_trash_sha ON photo_trash(sha256);
 CREATE INDEX IF NOT EXISTS idx_photo_files_photo ON photo_files(photo_id);
@@ -717,14 +805,28 @@ def iter_files(root, excludes, extensions):
 
 
 def carry_flags(conn, old_photo_id, new_photo_id):
-    """같은 경로의 파일 내용이 바뀌었을 때(다른 프로그램에서 회전·편집 등) 예전 사진의 민감 표시·좋아요를
-    새 사진으로 옮깁니다. 보기 회전(rotation)은 파일 자체가 바뀌었으니 옮기지 않습니다. 옮겼으면 True."""
-    old = conn.execute(
-        """SELECT fl.sensitive, fl.liked, fl.note FROM photo_flags fl JOIN photos p ON p.sha256 = fl.sha256
-           WHERE p.id = ? AND (fl.sensitive = 1 OR fl.liked = 1)""", (old_photo_id,)).fetchone()
-    if not old:
-        return False
+    """같은 경로의 파일 내용이 바뀌었을 때(다른 프로그램에서 회전·편집 등) 예전 사진의 민감 표시·좋아요·설명과
+    사람이 붙인 태그·관련 링크를 새 사진으로 옮깁니다. 보기 회전(rotation)은 파일 자체가 바뀌었으니 옮기지 않습니다.
+    옮겼으면 True."""
+    old_sha = conn.execute("SELECT sha256 FROM photos WHERE id = ?", (old_photo_id,)).fetchone()[0]
     new_sha = conn.execute("SELECT sha256 FROM photos WHERE id = ?", (new_photo_id,)).fetchone()[0]
+    moved = False
+    if conn.execute("SELECT 1 FROM photo_tags WHERE sha256 = ? AND source = 'user'", (old_sha,)).fetchone():
+        conn.execute("""INSERT INTO photo_tags (sha256, tag, source) SELECT ?, tag, 'user' FROM photo_tags
+                        WHERE sha256 = ? AND source = 'user' ON CONFLICT(sha256, tag) DO UPDATE SET source = 'user'""",
+                     (new_sha, old_sha))
+        moved = True
+    if conn.execute("SELECT 1 FROM photo_links WHERE sha256 = ?", (old_sha,)).fetchone():
+        conn.execute("""INSERT INTO photo_links (sha256, url, title, created_at) SELECT ?, url, title, created_at
+                        FROM photo_links o WHERE o.sha256 = ?
+                        AND NOT EXISTS (SELECT 1 FROM photo_links n WHERE n.sha256 = ? AND n.url = o.url) ORDER BY o.id""",
+                     (new_sha, old_sha, new_sha))
+        moved = True
+    old = conn.execute(
+        """SELECT sensitive, liked, note FROM photo_flags
+           WHERE sha256 = ? AND (sensitive = 1 OR liked = 1 OR COALESCE(note, '') != '')""", (old_sha,)).fetchone()
+    if not old:
+        return moved
     conn.execute(
         """INSERT INTO photo_flags (sha256, sensitive, liked, note, updated_at) VALUES (?, ?, ?, ?, ?)
            ON CONFLICT(sha256) DO UPDATE SET sensitive = MAX(COALESCE(photo_flags.sensitive, 0), excluded.sensitive),
@@ -1163,15 +1265,48 @@ def prune_compat_cache(max_bytes=VIDEO_COMPAT_MAX_BYTES):
         total -= st.st_size
 
 
-def cmd_transcode(conn, cfg, limit=0, quiet=False):
-    """브라우저가 바로 못 여는 동영상(HEVC·AVI 등)의 H.264 변환본을 미리 만듭니다 (짧은 것부터, 한 번에 하나)."""
-    roots = _connected_roots(cfg)
+def transcode_todo(conn):
+    """변환본이 필요한데 아직 없는 동영상 (짧은 것부터)."""
     rows = conn.execute(
         """SELECT p.id, p.sha256, p.format, p.video_codec, p.duration FROM photos p
            WHERE p.media_type = 'video' AND p.error IS NULL
              AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
            ORDER BY p.duration""").fetchall()
-    todo = [r for r in rows if needs_compat(r["format"], r["video_codec"]) and not compat_path(r["sha256"]).exists()]
+    return [r for r in rows if needs_compat(r["format"], r["video_codec"]) and not compat_path(r["sha256"]).exists()]
+
+
+def start_transcode_background():
+    """동영상 변환을 스캔과 별개의 백그라운드 작업으로 띄웁니다. 이미 실행 중이면 띄우지 않습니다.
+
+    systemd 사용자 서비스로 띄워, 스캔 서비스(oneshot)가 끝날 때 함께 종료되지 않게 합니다.
+    systemd 를 못 쓰면 분리된 프로세스로 띄웁니다. 반환: "systemd" | "process" | None(이미 실행 중)"""
+    if transcode_job() is not None:
+        return None
+    script = str(Path(__file__).resolve())
+    TRANSCODE_LOG.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        r = subprocess.run(
+            ["systemd-run", "--user", "--no-block", "--collect", f"--unit={TRANSCODE_UNIT}",
+             "--property=Nice=10", "--property=IOSchedulingClass=idle",
+             f"--property=StandardOutput=append:{TRANSCODE_LOG}", f"--property=StandardError=append:{TRANSCODE_LOG}",
+             f"--working-directory={PROJECT_ROOT}", sys.executable, "-u", script, "transcode"],
+            capture_output=True, text=True, timeout=15)
+        if r.returncode == 0:
+            return "systemd"
+        if "already" in (r.stderr or "") or "exists" in (r.stderr or ""):
+            return None  # 같은 이름의 변환 서비스가 이미 돌고 있음
+    except (OSError, subprocess.SubprocessError):
+        pass
+    with open(TRANSCODE_LOG, "a") as log:
+        subprocess.Popen([sys.executable, "-u", script, "transcode"], cwd=str(PROJECT_ROOT),
+                         stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    return "process"
+
+
+def cmd_transcode(conn, cfg, limit=0, quiet=False):
+    """브라우저가 바로 못 여는 동영상(HEVC·AVI 등)의 H.264 변환본을 미리 만듭니다 (짧은 것부터, 한 번에 하나)."""
+    roots = _connected_roots(cfg)
+    todo = transcode_todo(conn)
     if limit:
         todo = todo[:limit]
     if not todo:
@@ -1476,8 +1611,14 @@ def main():
 
     cfg = load_config()
     lock = None
-    if args.cmd in ("scan", "rehash", "quality", "pairs", "thumbs", "transcode"):
-        lock = acquire_scan_lock()
+    if args.cmd == "transcode":
+        lock = acquire_transcode_lock()
+        if lock is None:
+            print(f"[i] 동영상 변환이 이미 실행 중이라 건너뜁니다 ({TRANSCODE_LOCK})")
+            return 0
+        print(f"[*] {datetime.now().isoformat(timespec='seconds')} {args.cmd} 시작", flush=True)
+    elif args.cmd in ("scan", "rehash", "quality", "pairs", "thumbs"):
+        lock = acquire_scan_lock(args.cmd)
         if lock is None:
             print(f"[i] 다른 사진 스캔이 실행 중이라 건너뜁니다 ({SCAN_LOCK})")
             return 0
@@ -1496,7 +1637,12 @@ def main():
         if changed:
             compute_similar_pairs(conn)
         cmd_thumbs(conn, cfg, quiet=True)  # 새 사진의 미리보기를 미리 만들어 둠
-        cmd_transcode(conn, cfg, quiet=True)  # 새 HEVC·AVI 동영상의 브라우저용 변환본
+        # 새 HEVC·AVI 동영상의 브라우저용 변환본은 오래 걸리니 스캔과 따로 백그라운드에서 (스캔 잠금을 잡지 않음)
+        todo = len(transcode_todo(conn))
+        if todo:
+            how = start_transcode_background()
+            print(f"[i] 변환할 동영상 {todo}개: " + (f"백그라운드 변환 시작 ({how}, 로그 {TRANSCODE_LOG})" if how
+                                                   else "이미 변환 중입니다"), flush=True)
     elif args.cmd == "stats":
         cmd_stats(conn)
     elif args.cmd == "duplicates":

@@ -146,6 +146,25 @@
     .photo-trash-table th, .photo-trash-table td { border-bottom: 1px solid #e2e8f0; padding: 6px 8px; text-align: left; }
     .photo-rotate { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
     .photo-scan-status { font-size: 12px; color: #475569; max-width: 360px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #photoScanBtn { width: 11.5em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .photo-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-top: 12px; }
+    .photo-stat { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 10px 14px; min-width: 0; }
+    .photo-stat.wide { grid-column: span 2; }
+    .photo-stat .lbl { font-size: 12px; color: #64748b; display: flex; justify-content: space-between; gap: 6px; }
+    .photo-stat .num:empty { display: none; }
+    .photo-stat .num { font-size: 22px; font-weight: 700; color: #1e293b; line-height: 1.3; font-variant-numeric: tabular-nums; }
+    .photo-stat .num small { font-size: 13px; font-weight: 500; color: #64748b; }
+    .photo-stat .sub { font-size: 12px; color: #64748b; margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .photo-meter { height: 6px; background: #e2e8f0; border-radius: 3px; overflow: hidden; margin-top: 6px; }
+    .photo-meter span { display: block; height: 100%; background: #6366f1; border-radius: 3px; }
+    .photo-meter.busy span { width: 35% !important; animation: photo-busy 1.4s ease-in-out infinite; }
+    @keyframes photo-busy { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
+    .photo-live { display: inline-block; font-size: 11px; color: #4338ca; background: #e0e7ff; border-radius: 8px; padding: 0 6px; }
+    .photo-live.off { color: #64748b; background: #e2e8f0; }
+    .photo-years { display: flex; align-items: flex-end; gap: 2px; height: 46px; margin-top: 6px; }
+    .photo-years button { flex: 1; min-width: 3px; padding: 0; border: none; border-radius: 3px 3px 0 0; background: #a5b4fc; cursor: pointer; }
+    .photo-years button:hover, .photo-years button.on { background: #4f46e5; }
+    .photo-years-axis { display: flex; justify-content: space-between; font-size: 11px; color: #94a3b8; margin-top: 2px; }
     .photo-cell .photo-like-btn { position: absolute; left: 4px; bottom: 22px; border: none; border-radius: 12px; padding: 1px 6px;
       font-size: 13px; background: rgba(15,23,42,0.55); color: #fff; cursor: pointer; display: none; }
     .photo-cell:hover .photo-like-btn, .photo-cell.liked .photo-like-btn { display: block; }
@@ -167,6 +186,24 @@
     .photo-overlaps a { color: #4338ca; cursor: pointer; text-decoration: underline; word-break: break-all; }
     .photo-overlaps .photo-cleanup-btn { margin: 2px 0 0; }
     .photo-viewer-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+    .photo-ai { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; font-size: 13px; }
+    .photo-ai p { margin: 0 0 6px; line-height: 1.5; }
+    .photo-ai .photo-ai-meta { color: #64748b; font-size: 11px; margin: 6px 0 0; }
+    .photo-tag { display: inline-block; background: #e0e7ff; color: #3730a3; border: none; border-radius: 12px; padding: 2px 9px; margin: 0 4px 4px 0; font-size: 12px; cursor: pointer; }
+    .photo-tag:hover { background: #c7d2fe; }
+    .photo-tag.user { background: #dcfce7; color: #166534; }
+    .photo-tag.user:hover { background: #bbf7d0; }
+    .photo-notes { border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; font-size: 13px; }
+    .photo-notes p { margin: 0 0 6px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+    .photo-notes .photo-notes-empty { color: #64748b; }
+    .photo-notes ul { margin: 0 0 6px; padding-left: 18px; }
+    .photo-notes li { word-break: break-all; }
+    .photo-notes label { display: block; font-weight: 600; margin: 8px 0 3px; font-size: 12px; }
+    .photo-notes textarea, .photo-notes input { width: 100%; box-sizing: border-box; font: inherit; font-size: 12px; padding: 4px 6px; border: 1px solid #cbd5e1; border-radius: 6px; }
+    .photo-notes .photo-link-row { display: flex; gap: 4px; margin-bottom: 4px; }
+    .photo-notes .photo-link-row input { flex: 1; min-width: 0; }
+    .photo-notes .photo-notes-hint { color: #64748b; font-size: 11px; margin: 2px 0 0; }
+    .photo-notes .photo-notes-buttons { display: flex; gap: 6px; margin-top: 8px; }
     .photo-cell .photo-video-badge { position: absolute; top: 4px; left: 4px; background: rgba(15,23,42,0.75); color: #fff; font-size: 11px; padding: 1px 6px; border-radius: 10px; }
     .photo-viewer-image video { max-width: 100%; max-height: 92vh; background: #000; }
     .photo-video-note { position: absolute; left: 0; right: 0; bottom: 16px; text-align: center; color: #fff; font-size: 13px; }
@@ -1011,6 +1048,7 @@
       <div class="tab-heading">
         <h2>Photos</h2>
         <p id="photoSummary">연결된 매체의 사진을 촬영일·카메라·폴더별로 봅니다.</p>
+        <div id="photoStats" class="photo-stats"></div>
       </div>
       <div class="photo-panel">
         <div class="photo-modes">
@@ -1026,7 +1064,7 @@
             <button type="button" id="photoUnmarkBtn" style="display:none;" onclick="markSelectedPhotos(false)">해제</button>
             <button type="button" id="photoFolderMarkBtn" onclick="markFolderSensitive()" title="선택한 폴더의 모든 사진">🔒 폴더 전체 민감 지정</button>
             <button type="button" id="photoScanBtn" onclick="startPhotoScan()" title="외장하드를 다시 읽어 새로 생기거나 지워진 사진을 반영 (매일 04:30 자동)">🔄 스캔</button>
-            <span id="photoScanStatus" class="photo-scan-status"></span>
+            <span id="photoScanStatus" class="photo-scan-status" hidden></span>
           </span>
           <button type="button" id="photoAdminLoginBtn" onclick="photoAdminLogin()" style="margin-left:auto;">관리자</button>
         </div>
@@ -1041,7 +1079,8 @@
           </select>
           <button type="button" onclick="reshufflePhotos()" title="다른 순서로 섞기">🔀</button>
           <label class="photo-date"><input type="checkbox" id="photoLiked" onchange="reloadPhotos()"> ♥ 좋아요만</label>
-          <input type="search" id="photoQuery" placeholder="파일명/경로 검색" onkeydown="if(event.key==='Enter') reloadPhotos()">
+          <select id="photoTag" onchange="reloadPhotos()" title="LLM 분석 키워드"><option value="">모든 키워드</option></select>
+          <input type="search" id="photoQuery" placeholder="파일명·경로·설명 검색" onkeydown="if(event.key==='Enter') reloadPhotos()">
           <label class="photo-date" title="촬영일 기준 (촬영일이 없으면 파일 수정일)">기간
             <input type="date" id="photoFrom" onchange="reloadPhotos()"> ~ <input type="date" id="photoTo" onchange="reloadPhotos()">
           </label>
@@ -2070,7 +2109,7 @@
     const p = new URLSearchParams();
     const val = (id) => document.getElementById(id).value;
     if (photoState.mode === 'all') {
-      [['year', 'photoYear'], ['month', 'photoMonth'], ['camera', 'photoCamera'], ['folder', 'photoFolder'], ['sort', 'photoSort'], ['q', 'photoQuery'], ['from', 'photoFrom'], ['to', 'photoTo'], ['type', 'photoType']]
+      [['year', 'photoYear'], ['month', 'photoMonth'], ['camera', 'photoCamera'], ['folder', 'photoFolder'], ['sort', 'photoSort'], ['q', 'photoQuery'], ['from', 'photoFrom'], ['to', 'photoTo'], ['type', 'photoType'], ['tag', 'photoTag']]
         .forEach(([k, id]) => { if (val(id)) p.set(k, val(id)); });
     }
     if (photoState.mode === 'all') {
@@ -2131,16 +2170,80 @@
     }
     photoState.facets = data;
     document.getElementById('photoSummary').textContent =
-      `사진 ${(data.total - (data.videos || 0)).toLocaleString()}장` + (data.videos ? ` · 동영상 ${data.videos.toLocaleString()}개` : '') +
-      ` · 여러 곳에 있는 같은 사진 ${data.duplicates.toLocaleString()}장` +
-      (data.media.length ? ` · 매체: ${data.media.map((m) => m.label).join(', ')}` : '') +
-      (data.last_scan ? ` · 마지막 스캔 ${formatScanTime(data.last_scan)}` : '') +
-      (data.scan_running ? ' · 🔄 스캔 중' : '');
+      (data.media.length ? `매체: ${data.media.map((m) => m.label).join(', ')}` : '연결된 매체 없음') +
+      (data.last_scan ? ` · 마지막 스캔 ${formatScanTime(data.last_scan)}` : '');
+    photoState.jobs = { scan: data.scan_running ? { job: data.scan_job } : null, transcode: data.transcode, ai: data.ai_running };
+    renderPhotoStats();
     if (data.scan_running && photoState.admin && !photoState.scanTimer) pollPhotoScan();
     fillSelect('photoYear', data.years, (y) => `${y.value === 'none' ? '촬영일 없음' : y.value + '년'} (${y.count})`);
     fillSelect('photoCamera', data.cameras, (c) => `${c.value === 'none' ? '카메라 정보 없음' : c.value} (${c.count})`);
+    fillSelect('photoTag', data.tags || [], (t) => `${t.value} (${t.count})`);
     fillSelect('photoFolder', data.folders, (f) => `${f.value.includes('/') ? '　└ ' + f.value.split('/').slice(1).join('/') : f.value} (${f.count})`);
     onPhotoYearChange(false);
+  }
+
+  // ---- 요약 카드: 숫자 · 비율 막대 · 연도별 막대그래프 · 진행 중 작업
+  const fmtN = (n) => (n || 0).toLocaleString();
+  const pct = (a, b) => (b ? Math.min(100, (a / b) * 100) : 0);
+
+  function photoStatTile(label, num, sub, extra = '', cls = '') {
+    return `<div class="photo-stat ${cls}"><div class="lbl">${label}</div><div class="num">${num}</div>${extra}` +
+      (sub ? `<div class="sub" title="${escapeHtml(sub.replace(/<[^>]+>/g, ''))}">${sub}</div>` : '') + '</div>';
+  }
+
+  function photoYearChart(years) {
+    const ys = (years || []).filter((y) => y.value !== 'none').slice().sort((a, b) => a.value.localeCompare(b.value));
+    if (!ys.length) return '';
+    const max = Math.max(...ys.map((y) => y.count));
+    const cur = document.getElementById('photoYear').value;
+    const bars = ys.map((y) => `<button type="button" class="${y.value === cur ? 'on' : ''}" style="height:${Math.max(4, (y.count / max) * 100)}%"
+      title="${y.value}년 · ${fmtN(y.count)}개 (누르면 이 해만 보기)" aria-label="${y.value}년 ${y.count}개" onclick="pickPhotoYear('${y.value}')"></button>`).join('');
+    return `<div class="photo-years">${bars}</div><div class="photo-years-axis"><span>${ys[0].value}</span><span>${ys[ys.length - 1].value}</span></div>`;
+  }
+
+  function pickPhotoYear(y) {
+    const el = document.getElementById('photoYear');
+    el.value = el.value === y ? '' : y;
+    onPhotoYearChange();
+    renderPhotoStats();
+  }
+
+  // 스캔 로그 "[*] 24400개 확인 (1989.3/초) — 새 사진 0, 같은 내용 346, ..." → 숫자만
+  function scanProgressText(line) {
+    const m = /(\d+)개 확인/.exec(line || '');
+    const n = /새 사진 (\d+)/.exec(line || '');
+    return m ? { num: `${fmtN(+m[1])}<small>개 확인</small>`, sub: n ? `새 사진 ${fmtN(+n[1])}` : '' } : null;
+  }
+
+  function renderPhotoStats() {
+    const d = photoState.facets;
+    const box = document.getElementById('photoStats');
+    if (!d || !box) return;
+    const j = photoState.jobs || {};
+    const videos = d.videos || 0, images = d.total - videos;
+    const aiPct = pct(d.ai_analyzed, d.total);
+    const tiles = [
+      photoStatTile('사진', `${fmtN(images)}<small>장</small>`, `동영상 ${fmtN(videos)}개`,
+        `<div class="photo-meter" title="사진 ${pct(images, d.total).toFixed(0)}%"><span style="width:${pct(images, d.total)}%"></span></div>`),
+      photoStatTile('여러 곳에 있는 같은 사진', `${fmtN(d.duplicates)}<small>장</small>`, `전체의 ${pct(d.duplicates, d.total).toFixed(1)}%`,
+        `<div class="photo-meter"><span style="width:${pct(d.duplicates, d.total)}%"></span></div>`),
+      photoStatTile(`AI 분석 <span class="photo-live ${j.ai ? '' : 'off'}">${j.ai ? '분석 중' : '대기'}</span>`,
+        `${aiPct.toFixed(1)}<small>%</small>`, `${fmtN(d.ai_analyzed)} / ${fmtN(d.total)}장`,
+        `<div class="photo-meter"><span style="width:${aiPct}%"></span></div>`),
+      photoStatTile('연도별 <span>막대를 누르면 그 해만</span>', '', '', photoYearChart(d.years), 'wide'),
+    ];
+    if (j.scan) {
+      tiles.push(photoStatTile(`${scanJobLabel(j.scan.job)} <span class="photo-live">진행 중</span>`,
+        j.scan.count ? j.scan.count.num : '…', [j.scan.count && j.scan.count.sub, j.scan.since && `${formatScanTime(j.scan.since)}부터`].filter(Boolean).join(' · '),
+        '<div class="photo-meter busy"><span></span></div>'));
+    }
+    if (j.transcode) {
+      const m = /(\d+)\/(\d+)/.exec(j.transcode.progress || '');
+      tiles.push(photoStatTile('동영상 변환 <span class="photo-live">진행 중</span>',
+        m ? `${m[1]}<small> / ${m[2]}</small>` : '…', 'H.264로 변환',
+        m ? `<div class="photo-meter"><span style="width:${pct(+m[1], +m[2])}%"></span></div>` : '<div class="photo-meter busy"><span></span></div>'));
+    }
+    box.innerHTML = tiles.join('');
   }
 
   function onPhotoYearChange(reload = true) {
@@ -2165,7 +2268,7 @@
   }
 
   function resetPhotoFilterInputs() {
-    ['photoYear', 'photoMonth', 'photoCamera', 'photoFolder', 'photoQuery', 'photoFrom', 'photoTo', 'photoType']
+    ['photoYear', 'photoMonth', 'photoCamera', 'photoFolder', 'photoQuery', 'photoFrom', 'photoTo', 'photoType', 'photoTag']
       .forEach((id) => { document.getElementById(id).value = ''; });
     document.getElementById('photoSort').value = 'random';
     document.getElementById('photoLiked').checked = false;
@@ -2396,8 +2499,10 @@
         <button type="button" id="photoViewerLike" onclick="toggleLike(${d.id})">${d.liked ? '♥ 좋아요 취소' : '♡ 좋아요'}</button>${folderBtn}${dateBtn}</div>`;
     photoState.liked = photoState.liked || {};
     photoState.liked[d.id] = !!d.liked;
+    photoState.viewerAi = d.ai;
+    photoState.viewerNotes = { id: d.id, note: d.note || '', user_tags: d.user_tags || [], links: d.links || [] };
     showViewerVideo(d);
-    info.innerHTML = actions + rotateBar + `<dl>
+    info.innerHTML = actions + photoNotesHtml(photoState.viewerNotes) + photoAiHtml(d) + rotateBar + `<dl>
       ${row('촬영일', d.taken_at)}${d.media_type === 'video' ? row('길이', formatDuration(d.duration)) + row('코덱', d.video_codec) : ''}${row('크기', d.width && `${d.width} × ${d.height}`)}${row('파일 크기', d.size_bytes && `${(d.size_bytes / 1e6).toFixed(2)}MB`)}
       ${row('형식', d.format)}${row('카메라', [d.camera_make, d.camera_model].filter(Boolean).join(' '))}${row('렌즈', d.lens_model)}
       ${row('노출', [d.exposure_time && d.exposure_time + 's', d.f_number && 'f/' + d.f_number, d.iso && 'ISO ' + d.iso, d.focal_length && d.focal_length + 'mm'].filter(Boolean).join(' · '))}
@@ -2407,6 +2512,120 @@
     </dl>
     ${photoState.admin ? `<p style="margin-top:12px;"><button type="button" onclick="markPhotos([${d.id}], ${!d.sensitive}).then(closePhotoViewer)">${d.sensitive ? '민감 해제' : '🔒 민감 사진으로 지정'}</button></p>` : ''}
     <details style="margin-top:10px;"><summary>EXIF 전체 (${Object.keys(d.exif || {}).length})</summary><pre style="white-space:pre-wrap;font-size:11px;">${escapeHtml(JSON.stringify(d.exif, null, 1))}</pre></details>`;
+  }
+
+  // 사람이 입력하는 설명·태그·관련 링크. 사진 내용 기준이라 같은 사진의 다른 사본에도 함께 보입니다
+  function photoNotesHtml(n) {
+    const tags = n.user_tags.map((t) => `<button type="button" class="photo-tag user" data-tag="${encodeURIComponent(t)}" onclick="openPhotoTag(decodeURIComponent(this.dataset.tag))">#${escapeHtml(t)}</button>`).join('');
+    const links = n.links.map((l) => `<li>🔗 <a href="${escapeHtml(l.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(l.title || l.url)}</a></li>`).join('');
+    const empty = !n.note && !tags && !links;
+    return `<div class="photo-notes" id="photoNotesBox">
+      ${n.note ? `<p>${escapeHtml(n.note)}</p>` : ''}
+      ${tags ? `<div>${tags}</div>` : ''}
+      ${links ? `<ul>${links}</ul>` : ''}
+      ${empty ? '<p class="photo-notes-empty">설명·태그·관련 링크가 없습니다.</p>' : ''}
+      <button type="button" onclick="editPhotoNotes()">✏️ ${empty ? '설명·태그·링크 추가' : '편집'}</button>
+    </div>`;
+  }
+
+  function photoLinkRowHtml(l = {}) {
+    return `<div class="photo-link-row">
+      <input type="url" class="photo-link-url" placeholder="https://..." value="${escapeHtml(l.url || '')}">
+      <input type="text" class="photo-link-title" placeholder="제목 (선택)" maxlength="200" value="${escapeHtml(l.title || '')}">
+      <button type="button" onclick="this.parentElement.remove()" title="이 링크 빼기">✕</button></div>`;
+  }
+
+  function editPhotoNotes() {
+    const n = photoState.viewerNotes;
+    const box = document.getElementById('photoNotesBox');
+    if (!n || !box) return;
+    box.innerHTML = `
+      <label for="photoNoteInput">설명</label>
+      <textarea id="photoNoteInput" rows="4" maxlength="2000" placeholder="이 사진에 대한 설명">${escapeHtml(n.note)}</textarea>
+      <label for="photoTagsInput">태그</label>
+      <input type="text" id="photoTagsInput" placeholder="여행, 부산, 가족" value="${escapeHtml(n.user_tags.join(', '))}">
+      <p class="photo-notes-hint">쉼표로 구분합니다. AI 태그와 같은 이름을 넣으면 내 태그로 바뀝니다.</p>
+      <label>관련 콘텐츠 링크</label>
+      <div id="photoLinkRows">${n.links.map(photoLinkRowHtml).join('')}</div>
+      <button type="button" onclick="document.getElementById('photoLinkRows').insertAdjacentHTML('beforeend', photoLinkRowHtml())">＋ 링크 추가</button>
+      <div class="photo-notes-buttons">
+        <button type="button" id="photoNotesSave" onclick="savePhotoNotes()">💾 저장</button>
+        <button type="button" onclick="document.getElementById('photoNotesBox').outerHTML = photoNotesHtml(photoState.viewerNotes)">취소</button>
+      </div>`;
+    if (!n.links.length) document.getElementById('photoLinkRows').insertAdjacentHTML('beforeend', photoLinkRowHtml());
+    document.getElementById('photoNoteInput').focus();
+  }
+
+  async function savePhotoNotes() {
+    const n = photoState.viewerNotes;
+    const btn = document.getElementById('photoNotesSave');
+    const links = [...document.querySelectorAll('#photoLinkRows .photo-link-row')]
+      .map((r) => ({ url: r.querySelector('.photo-link-url').value.trim(), title: r.querySelector('.photo-link-title').value.trim() }))
+      .filter((l) => l.url);
+    const body = {
+      note: document.getElementById('photoNoteInput').value,
+      tags: document.getElementById('photoTagsInput').value.split(','),
+      links,
+    };
+    btn.disabled = true;
+    let data;
+    try {
+      const resp = await fetch(`/api/photos/${n.id}/notes`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || resp.status);
+    } catch (e) {
+      alert('❌ 저장하지 못했습니다: ' + e.message);
+      btn.disabled = false;
+      return;
+    }
+    photoState.viewerNotes = { id: n.id, note: data.note, user_tags: data.user_tags, links: data.links };
+    document.getElementById('photoNotesBox').outerHTML = photoNotesHtml(photoState.viewerNotes);
+    // AI 태그와 겹친 태그는 내 태그로 옮겨졌으니 AI 칸에서 뺍니다
+    if (photoState.viewerAi && photoState.viewerAi.tags) {
+      photoState.viewerAi.tags = photoState.viewerAi.tags.filter((t) => !data.user_tags.includes(t));
+      const aiBox = document.getElementById('photoAiBox');
+      if (aiBox) aiBox.outerHTML = photoAiHtml({ id: n.id, ai: photoState.viewerAi });
+    }
+  }
+
+  // LLM 분석 결과 (설명·키워드·사진 속 글자). 키워드를 누르면 그 키워드 사진만 봅니다
+  function photoAiHtml(d, busy = false) {
+    const ai = d.ai || {};
+    const tags = (ai.tags || []).map((t) => `<button type="button" class="photo-tag" data-tag="${encodeURIComponent(t)}" onclick="openPhotoTag(decodeURIComponent(this.dataset.tag))">#${escapeHtml(t)}</button>`).join('');
+    const btn = photoState.admin
+      ? `<button type="button" onclick="analyzePhoto(${d.id})" ${busy ? 'disabled' : ''}>${busy ? '🤖 분석 중... (수십 초)' : (ai.caption ? '🤖 다시 분석' : '🤖 AI 분석')}</button>` : '';
+    if (!ai.caption && !tags && !ai.error && !btn) return '';
+    return `<div class="photo-ai" id="photoAiBox">
+      ${ai.caption ? `<p>${escapeHtml(ai.caption)}</p>` : (busy ? '' : '<p style="color:#64748b;">아직 AI 분석 전입니다.</p>')}
+      ${tags ? `<div>${tags}</div>` : ''}
+      ${ai.text ? `<p style="margin-top:4px;"><b>사진 속 글자:</b> ${escapeHtml(ai.text)}</p>` : ''}
+      ${ai.error && !ai.caption ? `<p style="color:#b91c1c;">분석 실패: ${escapeHtml(ai.error)}</p>` : ''}
+      ${btn}${ai.analyzed_at && ai.caption ? `<p class="photo-ai-meta">${escapeHtml(ai.model || '')} · ${escapeHtml(ai.analyzed_at.slice(0, 16).replace('T', ' '))}</p>` : ''}
+    </div>`;
+  }
+
+  async function analyzePhoto(id) {
+    const box = document.getElementById('photoAiBox');
+    if (box) box.outerHTML = photoAiHtml({ id, ai: photoState.viewerAi }, true);
+    let data;
+    try {
+      data = await readApiJson(await fetch(`/api/photos/${id}/analyze`, { method: 'POST' }));
+    } catch (e) { data = { error: e.message }; }
+    if (data.error) alert(`AI 분석 실패: ${data.error}`);
+    const ai = data.ai || photoState.viewerAi;
+    photoState.viewerAi = ai;
+    const cur = document.getElementById('photoAiBox');
+    if (cur) cur.outerHTML = photoAiHtml({ id, ai });
+  }
+
+  function openPhotoTag(tag) {
+    closePhotoViewer();
+    resetPhotoFilterInputs();
+    const sel = document.getElementById('photoTag');
+    if (![...sel.options].some((o) => o.value === tag)) sel.insertAdjacentHTML('beforeend', `<option value="${escapeHtml(tag)}">${escapeHtml(tag)}</option>`);
+    sel.value = tag;
+    onPhotoYearChange(false);
+    setPhotoMode('all');
   }
 
   // 작은 미리보기(대개 이미 받아 둔 것)를 바로 보여주고, 큰 이미지를 받으면 바꿔 끼웁니다
@@ -2566,6 +2785,20 @@
     return isNaN(d) ? iso : d.toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   }
 
+  // 사진 스캔 잠금을 잡고 있는 작업 이름 → 화면 문구 (scan 외의 작업은 같은 잠금을 쓰지만 스캔이 아님)
+  function scanJobLabel(job) {
+    return {
+      scan: '스캔 중', transcode: '동영상 변환 중', thumbs: '미리보기 만드는 중',
+      rehash: '해시 다시 계산 중', quality: '화질 분석 중', pairs: '비슷한 사진 계산 중',
+    }[job] || '스캔 중';
+  }
+
+  // 동영상 변환은 스캔과 따로 돌아 스캔을 막지 않습니다. 로그의 "[*] 340/383 (…초)" 에서 진행 상황을 꺼냅니다
+  function transcodeLabel(t) {
+    const m = /(\d+)\/(\d+)/.exec(t.progress || '');
+    return '동영상 변환 중' + (m ? ` ${m[1]}/${m[2]}` : '');
+  }
+
   async function startPhotoScan() {
     const resp = await fetch('/api/photos/scan', { method: 'POST' });
     const data = await readApiJson(resp);
@@ -2585,19 +2818,34 @@
     const starting = photoState.scanStartedAt && Date.now() - photoState.scanStartedAt < 8000;
     if (data.running || starting) {
       btn.disabled = true;
-      status.textContent = '🔄 스캔 중… ' + last.replace(/^\[.\]\s*/, '').slice(0, 80);
+      // 수동 스캔 로그(photo_scan.log)는 scan 작업만 씁니다. 다른 작업일 땐 예전 로그가 보이지 않게 합니다
+      const job = data.job || 'scan';
+      const detail = job === 'scan' ? last.replace(/^\[.\]\s*/, '').slice(0, 80)
+        : (data.since ? `${formatScanTime(data.since)}부터 · 끝나면 스캔할 수 있습니다` : '끝나면 스캔할 수 있습니다');
+      // 상태 글자를 버튼 줄에 붙이면 길이가 바뀔 때마다 줄이 밀려서, 버튼 글자만 바꾸고 자세한 건 위 카드에 보입니다
+      btn.textContent = `🔄 ${scanJobLabel(job)}…`;
+      btn.title = detail;
+      status.textContent = '';
+      photoState.jobs = { scan: { job, since: data.since, count: job === 'scan' ? scanProgressText(last) : null }, transcode: data.transcode, ai: data.ai_running };
+      renderPhotoStats();
       photoState.scanTimer = setTimeout(pollPhotoScan, 3000);
       return;
     }
     btn.disabled = false;
     photoState.scanTimer = null;
+    photoState.jobs = { scan: null, transcode: data.transcode, ai: data.ai_running };
+    renderPhotoStats();
     if (photoState.scanStartedAt) {
       photoState.scanStartedAt = null;
-      status.textContent = '✅ 스캔 완료' + (data.last_scan ? ` (${formatScanTime(data.last_scan)})` : '');
+      btn.textContent = '✅ 스캔 완료';
+      btn.title = data.last_scan ? `마지막 스캔 ${formatScanTime(data.last_scan)}` : '';
+      setTimeout(() => { if (!photoState.scanTimer) btn.textContent = '🔄 스캔'; }, 6000);
       reloadPhotos();
       loadPhotoFacets();
     } else {
       status.textContent = '';
+      btn.textContent = '🔄 스캔';
+      btn.title = '외장하드를 다시 읽어 새로 생기거나 지워진 사진을 반영 (매일 04:30 자동)';
     }
   }
 
