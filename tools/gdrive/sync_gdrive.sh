@@ -111,6 +111,7 @@ run_archive_backup() {
     "${ARCHIVE_EXCLUDES[@]}" \
     --backup-dir "${HISTORY_DIR}/archive" \
     --fast-list -v
+  "$SCRIPT_DIR/prune_history.sh" || echo "[경고] _history 정리 실패"
   if [[ "$BACKUP_SECRET_ARCHIVE" == "1" && -d "${LOCAL_PATH}/archive_secret" ]]; then
     rclone sync "${LOCAL_PATH}/archive_secret" "${ARCHIVE_REMOTE}/archive_secret" \
       "${ARCHIVE_EXCLUDES[@]}" \
