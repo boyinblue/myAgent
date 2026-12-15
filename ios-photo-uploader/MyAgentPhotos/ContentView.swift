@@ -53,11 +53,8 @@ struct ContentView: View {
 
                 if !uploader.inFlightNames.isEmpty {
                     Section("보내는 중") {
-                        ForEach(uploader.inFlightNames.sorted(by: { $0.key < $1.key }), id: \.key) { _, name in
-                            HStack {
-                                ProgressView()
-                                Text(name).lineLimit(1)
-                            }
+                        ForEach(uploader.inFlightNames.sorted(by: { $0.key < $1.key }), id: \.key) { assetId, name in
+                            UploadingRow(assetId: assetId, fileName: name)
                         }
                     }
                 }
