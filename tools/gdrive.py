@@ -28,6 +28,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CREDENTIALS_DIR = PROJECT_ROOT / "credentials" / "google"
 OAUTH_CREDENTIAL_FILE = CREDENTIALS_DIR / "google_oauth2_credentials.json"
 TOKEN_FILE = CREDENTIALS_DIR / "google_oauth2_token.json"
+AUTH_PORT = 8765   # 화면 없는 기기에서 로그인 응답을 받을 포트 (SSH 터널용)
 SCOPES = [
     'https://www.googleapis.com/auth/drive',
     'https://www.googleapis.com/auth/drive.readonly',
@@ -849,6 +850,21 @@ def enforce_archive_naming(service, archive_root_name: str = "[아카이브]"):
     print(f"- 중복 md 삭제: {deleted}")
 
 
+def _login_with_browser():
+    """브라우저로 로그인합니다. 화면 없는 기기(라즈베리파이)는 SSH 터널로 다른 PC의 브라우저를 씁니다."""
+    headless = sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    if headless:
+        print(f"브라우저가 있는 PC에서 먼저 터널을 여세요: ssh -L {AUTH_PORT}:localhost:{AUTH_PORT} <사용자>@<이 기기 주소>")
+        print("그다음 아래 주소를 그 PC의 브라우저에서 여세요.")
+    flow = InstalledAppFlow.from_client_secrets_file(str(OAUTH_CREDENTIAL_FILE), SCOPES)
+    return flow.run_local_server(
+        port=AUTH_PORT if headless else 0,
+        open_browser=not headless,
+        access_type='offline',
+        prompt='consent',
+    )
+
+
 def get_gdrive_service(non_interactive: bool = False):
     """
     OAuth2 Desktop Credentials로 구글 드라이브 API 서비스 객체를 초기화합니다.
@@ -888,6 +904,9 @@ def get_gdrive_service(non_interactive: bool = False):
                             return None
 
                         creds = None
+                    elif "invalid_grant" in error_text and not non_interactive:
+                        # 만료·취소된 토큰은 갱신할 수 없으므로 새로 로그인합니다
+                        creds = None
                     else:
                         raise
             else:
@@ -897,12 +916,7 @@ def get_gdrive_service(non_interactive: bool = False):
                     print("  python tools/gdrive.py --init-auth")
                     print("인증 완료 후 Telegram에서 /gdrive를 다시 실행하세요.")
                     return None
-                flow = InstalledAppFlow.from_client_secrets_file(str(OAUTH_CREDENTIAL_FILE), SCOPES)
-                creds = flow.run_local_server(
-                    port=0,
-                    access_type='offline',
-                    prompt='consent',
-                )
+                creds = _login_with_browser()
 
             if not creds or not creds.valid:
                 if non_interactive:
@@ -911,12 +925,7 @@ def get_gdrive_service(non_interactive: bool = False):
                     print("  python tools/gdrive.py --init-auth")
                     print("인증 완료 후 Telegram에서 /gdrive를 다시 실행하세요.")
                     return None
-                flow = InstalledAppFlow.from_client_secrets_file(str(OAUTH_CREDENTIAL_FILE), SCOPES)
-                creds = flow.run_local_server(
-                    port=0,
-                    access_type='offline',
-                    prompt='consent',
-                )
+                creds = _login_with_browser()
 
             with open(TOKEN_FILE, 'w', encoding='utf-8') as token:
                 token.write(creds.to_json())
