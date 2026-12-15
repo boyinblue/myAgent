@@ -89,7 +89,7 @@
 
     .primary-tabs {
       display: grid;
-      grid-template-columns: repeat(4, 1fr);
+      grid-template-columns: repeat(5, 1fr);
       gap: 8px;
       padding: 14px 20px;
       background: #f8fafc;
@@ -803,6 +803,50 @@
       padding: 16px 30px 0;
     }
 
+    /* Dashboard 탭: 왼쪽 N년 전 오늘, 오른쪽 사무실·Random */
+    .home-grid { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 16px; padding: 20px 30px 30px; align-items: start; }
+    .home-side { display: grid; gap: 16px; min-width: 0; }
+    .home-grid .discover-card { padding: 14px 16px; min-width: 0; }
+    .home-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; }
+    .home-head h4 { margin: 0; font-size: 15px; }
+    .home-head .btns { display: flex; gap: 6px; }
+    .home-head button, .keyword-head button { padding: 4px 10px; font-size: 12px; }
+    .home-empty { color: #64748b; font-size: 13px; }
+    .home-year { padding: 12px 0; border-top: 1px solid #e2e8f0; }
+    .home-year:first-child { border-top: 0; padding-top: 0; }
+    .home-year-head { display: flex; align-items: baseline; gap: 8px; margin-bottom: 8px; }
+    .home-year-head b { font-size: 15px; color: #1f2937; }
+    .home-year-head span { font-size: 12px; color: #64748b; }
+    .home-year-head button { margin-left: auto; padding: 2px 8px; font-size: 12px; background: #e2e8f0; color: #334155; }
+    .home-photos { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+    .home-year .discover-list + .home-photos { margin-top: 8px; }
+
+    .home-grid .post-actions, .keyword-card .post-actions { margin-top: 4px; padding-top: 0; border-top: 0; }
+    .home-grid .post-hide-btn, .keyword-card .post-hide-btn { padding: 1px 7px; font-size: 11px; }
+    .home-grid .discover-meta, .keyword-card .discover-meta { margin-left: 0; }
+
+    .office { position: relative; border-radius: 10px; overflow: hidden; background: #1e293b; }
+    .office-stage { position: relative; width: 100%; aspect-ratio: 16 / 9; }
+    .office-stage canvas { display: block; width: 100%; height: 100%; max-height: none; }
+    .office-msg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 20px; color: #cbd5e1; font-size: 13px; text-align: center; }
+    .office-tag { position: absolute; left: 0; top: 0; padding: 2px 8px; border-radius: 10px; background: rgba(15,23,42,0.78); color: #fff; font-size: 11px; line-height: 1.4; white-space: nowrap; pointer-events: none; }
+    .office-tag.off { opacity: 0.5; }
+    .office-staff { list-style: none; margin: 10px 0 0; padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 14px; }
+    .office-staff li { display: grid; grid-template-columns: 10px minmax(0, 1fr); gap: 8px; align-items: baseline; font-size: 12px; color: #475569; }
+    .office-staff b { color: #1f2937; font-size: 13px; }
+    .office-staff .st { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #64748b; }
+    .office-dot { width: 9px; height: 9px; border-radius: 50%; background: #cbd5e1; }
+    .office-dot.working { background: #16a34a; }
+    .office-dot.sleeping { background: #f59e0b; }
+
+    /* Contents 탭: 랜덤 키워드 */
+    .keyword-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+    .keyword-card-head { display: flex; align-items: baseline; gap: 8px; margin-bottom: 8px; }
+    .keyword-card-head .keyword-name { padding: 0; background: none; color: #4954cc; font-size: 15px; font-weight: 700; text-align: left; overflow-wrap: anywhere; }
+    .keyword-card-head .keyword-name:hover { text-decoration: underline; }
+    .keyword-card-head span { font-size: 12px; color: #64748b; }
+    .keyword-card-head .keyword-next { margin-left: auto; padding: 2px 8px; font-size: 12px; background: #e2e8f0; color: #334155; }
+
     .calendar-header {
       display: flex;
       align-items: center;
@@ -1072,9 +1116,15 @@
         height: 160px;
       }
 
-      .discover-panel {
-        grid-template-columns: 1fr;
+      .discover-panel, .home-grid {
+        grid-template-columns: minmax(0, 1fr);
       }
+
+      .home-grid { padding: 16px; }
+      .home-side { order: -1; }
+      .office-stage { aspect-ratio: 4 / 3; }
+      .office-tag { font-size: 10px; padding: 1px 5px; }
+      .office-staff .st { white-space: normal; }
 
       .discover-item {
         grid-template-columns: 88px minmax(0, 1fr);
@@ -1106,13 +1156,41 @@
     </header>
 
     <nav class="primary-tabs" aria-label="대시보드 메뉴">
-      <button class="primary-tab active" data-tab="contents" onclick="switchTab('contents')">Contents</button>
+      <button class="primary-tab active" data-tab="dashboard" onclick="switchTab('dashboard')">Dashboard</button>
+      <button class="primary-tab" data-tab="contents" onclick="switchTab('contents')">Contents</button>
       <button class="primary-tab" data-tab="photos" onclick="switchTab('photos')">Photos</button>
       <button class="primary-tab" data-tab="statistics" onclick="switchTab('statistics')">Statistics</button>
       <button class="primary-tab" data-tab="settings" onclick="switchTab('settings')">Settings</button>
     </nav>
 
-    <section class="tab-panel active" id="tab-contents">
+    <section class="tab-panel active" id="tab-dashboard">
+      <div class="home-grid">
+        <div class="discover-card">
+          <div class="home-head"><h4>📅 N년 전 오늘 <span id="homeDate"></span></h4></div>
+          <div id="homeYears"><p class="home-empty">불러오는 중...</p></div>
+        </div>
+        <div class="home-side">
+          <div class="discover-card">
+            <div class="home-head"><h4>🏢 사무실</h4><span class="home-empty" id="officeSummary"></span></div>
+            <div class="office"><div class="office-stage" id="officeStage" role="img" aria-label="서비스 직원들이 일하는 3D 사무실. 직원별 상태는 아래 목록에 있습니다."></div></div>
+            <ul class="office-staff" id="officeStaff"></ul>
+          </div>
+          <div class="discover-card">
+            <div class="home-head"><h4>🎲 Random Post</h4>
+              <div class="btns"><button type="button" onclick="loadRandomPosts(true)">🔀 다시 뽑기</button>
+                <button type="button" onclick="loadRandomPosts(false, 1)">+ 더 보기</button></div></div>
+            <ul class="discover-list" id="randomList"><li>불러오는 중...</li></ul>
+          </div>
+          <div class="discover-card">
+            <div class="home-head"><h4>🖼 Random Image / Video</h4>
+              <div class="btns"><button type="button" onclick="loadRandomMedia()">🔀 다시 뽑기</button></div></div>
+            <div class="photo-grid home-photos" id="randomMedia"><p class="home-empty">불러오는 중...</p></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="tab-panel" id="tab-contents">
       <div class="controls">
         <div class="view-toggle">
           <button id="listModeBtn" class="active" onclick="switchView('list')">📝 리스트</button>
@@ -1127,24 +1205,12 @@
         <button type="button" onclick="resetFilters()" style="background:#64748b;">↺ 초기화</button>
       </div>
 
-      <div class="discover-home" id="discoverHome">
-        <div class="discover-panel">
-          <div class="discover-card">
-            <h4>📅 N년 전 오늘</h4>
-            <ul class="discover-list" id="todayHistoryList">
-              <li>불러오는 중...</li>
-            </ul>
-          </div>
-          <div class="discover-card">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-              <h4 style="margin-bottom:0;">🎲 Random Post</h4>
-              <button type="button" onclick="loadNextRandomPost()" style="padding:4px 10px; font-size:12px;">+ 더 보기</button>
-            </div>
-            <ul class="discover-list" id="randomList">
-              <li>불러오는 중...</li>
-            </ul>
-          </div>
+      <div class="discover-home">
+        <div class="keyword-head">
+          <h4>🏷 랜덤 키워드</h4>
+          <button type="button" onclick="loadKeywords()">🔀 다른 키워드</button>
         </div>
+        <div class="discover-panel" id="keywordPanel"><p class="home-empty">불러오는 중...</p></div>
       </div>
 
       <div class="calendar-panel" id="calendarPanel" style="display:none;">
@@ -1464,7 +1530,12 @@
       panel.classList.toggle('active', panel.id === `tab-${tabName}`);
     });
 
-    if (tabName === 'photos') {
+    if (window.office) window.office.setActive(tabName === 'dashboard');
+    if (tabName === 'dashboard') {
+      initHome();
+    } else if (tabName === 'contents') {
+      if (!keywordState.loaded) loadKeywords();
+    } else if (tabName === 'photos') {
       initPhotos();
     } else if (tabName === 'statistics') {
       loadStats();
@@ -1789,7 +1860,7 @@
       hiddenBtn.classList.remove('active');
     }
 
-    loadDiscover();
+    loadKeywords();
     if (currentView === 'calendar') {
       loadCalendar();
     } else {
@@ -2062,6 +2133,8 @@
   async function openDayPage(date, push = true) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '')) return;
     dayState.date = date;
+    const from = document.querySelector('.tab-panel.active')?.id.replace('tab-', '');
+    if (from !== 'day') dayState.from = from;  // 브라우저 '뒤로'로 돌아갈 탭
     switchTab('day');
     document.querySelector('.primary-tab[data-tab="contents"]').classList.add('active');
     if (push && location.hash !== `#day=${date}`) history.pushState({ day: date }, '', `#day=${date}`);
@@ -2098,7 +2171,7 @@
   window.addEventListener('popstate', () => {
     const m = location.hash.match(/^#day=(\d{4}-\d{2}-\d{2})$/);
     if (m) openDayPage(m[1], false);
-    else if (document.getElementById('tab-day').classList.contains('active')) switchTab('contents');
+    else if (document.getElementById('tab-day').classList.contains('active')) switchTab(dayState.from || 'contents');
   });
 
   async function loadDayNote() {
@@ -2247,57 +2320,133 @@
     }
   }
 
-  async function loadDiscover() {
-    const search = document.getElementById('searchInput').value;
-    const platform = document.getElementById('platformFilter').value;
-    const params = new URLSearchParams({ search, platform });
+  // ---------------- Dashboard 탭 ----------------
+  const homeState = { date: null, mediaToken: 0 };
 
+  // 처음 열 때와 날짜가 바뀐 뒤 다시 열 때 불러옵니다
+  function initHome() {
+    const date = formatYmd(new Date());
+    if (homeState.date === date) return;
+    const first = homeState.date === null;
+    homeState.date = date;
+    loadToday();
+    if (first) { loadRandomPosts(true); loadRandomMedia(); }
+  }
+
+  async function loadToday() {
+    const box = document.getElementById('homeYears');
     try {
-      const resp = await fetch(`/api/discover?${params}`);
-      const data = await readApiJson(resp);
+      const data = await readApiJson(await fetch('/api/dashboard/today'));
       if (data.error) throw new Error(data.error);
-      renderDiscoverList('todayHistoryList', data.today_history || []);
-      renderDiscoverList('randomList', data.random_posts || []);
+      const d = new Date(data.date + 'T00:00:00');
+      document.getElementById('homeDate').textContent = `(${d.getMonth() + 1}월 ${d.getDate()}일)`;
+      box.innerHTML = data.years.map((y) => `<div class="home-year">
+          <div class="home-year-head"><b>${y.years_ago}년 전</b>
+            <span>${y.year}년${y.posts.length ? ` · 글 ${y.posts.length}개` : ''}${y.photo_total ? ` · 사진 ${y.photo_total.toLocaleString()}장` : ''}</span>
+            <button type="button" onclick="openDayPage('${y.date}')">그날 보기</button></div>
+          ${y.posts.length ? `<ul class="discover-list">${y.posts.map(renderDiscoverItem).join('')}</ul>` : ''}
+          ${y.photos.length ? `<div class="photo-grid home-photos">${y.photos.map((it) => photoCell(it)).join('')}</div>` : ''}
+        </div>`).join('') || '<p class="home-empty">지난 해 오늘 남긴 글과 사진이 없습니다.</p>';
     } catch (e) {
-      console.error('추천 로드 실패:', e);
-      document.getElementById('todayHistoryList').innerHTML = '<li>불러오기 실패</li>';
-      document.getElementById('randomList').innerHTML = '<li>불러오기 실패</li>';
+      homeState.date = null;  // 탭을 다시 열면 다시 시도
+      box.innerHTML = `<p style="color:#b91c1c;">불러오지 못했습니다: ${escapeHtml(e.message)}</p>`;
     }
   }
 
-  async function loadNextRandomPost() {
-    const randomList = document.getElementById('randomList');
-    const excludeIds = Array.from(randomList.querySelectorAll('.discover-item'))
-      .map(item => item.dataset.postId)
-      .filter(id => id && id !== '0');
-
-    const search = document.getElementById('searchInput').value;
-    const platform = document.getElementById('platformFilter').value;
-
-    const params = new URLSearchParams({
-      search,
-      platform,
-      exclude_ids: excludeIds.join(','),
-      random_limit: '1'
-    });
-
+  async function loadRandomPosts(reset, limit = 3) {
+    const list = document.getElementById('randomList');
+    const shown = [...list.querySelectorAll('.discover-item')].map((el) => el.dataset.postId);
     try {
-      const resp = await fetch(`/api/discover?${params}`);
-      const data = await readApiJson(resp);
+      const data = await readApiJson(await fetch(`/api/random-posts?${new URLSearchParams({ limit, exclude_ids: shown.join(',') })}`));
       if (data.error) throw new Error(data.error);
-
-      const newPost = data.random_posts?.[0];
-      if (newPost) {
-        randomList.insertAdjacentHTML('beforeend', renderDiscoverItem(newPost));
-      } else if (randomList.querySelectorAll('.discover-item').length === 0) {
-        randomList.innerHTML = '<li>항목 없음</li>';
-      }
+      const html = data.posts.map(renderDiscoverItem).join('');
+      if (reset || !shown.length) list.innerHTML = html || '<li>항목 없음</li>';
+      else list.insertAdjacentHTML('beforeend', html);
     } catch (e) {
-      console.error('새 랜덤 글 로드 실패:', e);
+      console.error('랜덤 글 로드 실패:', e);
+      if (!shown.length) list.innerHTML = '<li>불러오기 실패</li>';
     }
   }
 
-  function renderDiscoverItem(post, isHistory = false) {
+  // 동영상은 사진보다 훨씬 적어서 그냥 섞으면 거의 안 나오므로 사진 4장과 동영상 2개를 따로 뽑아 섞습니다
+  async function loadRandomMedia() {
+    const grid = document.getElementById('randomMedia');
+    const token = ++homeState.mediaToken;
+    const pick = async (type, perPage) => {
+      const q = new URLSearchParams({ sort: 'random', type, per_page: perPage, seed: Math.floor(Math.random() * 2147483647) });
+      const data = await readApiJson(await fetch(`/api/photos?${q}`));
+      if (data.error) throw new Error(data.error);
+      return data.items;
+    };
+    try {
+      const [images, videos] = await Promise.all([pick('image', 4), pick('video', 2)]);
+      if (token !== homeState.mediaToken) return;
+      const items = [...images, ...videos].map((it) => [Math.random(), it]).sort((a, b) => a[0] - b[0]);
+      grid.innerHTML = items.map(([, it]) => photoCell(it)).join('') || '<p class="home-empty">사진이 없습니다.</p>';
+    } catch (e) {
+      if (token === homeState.mediaToken) grid.innerHTML = `<p style="color:#b91c1c;grid-column:1/-1;">불러오지 못했습니다: ${escapeHtml(e.message)}</p>`;
+    }
+  }
+
+  // ---------------- Contents 탭: 랜덤 키워드별 글 3개 ----------------
+  const keywordState = { loaded: false, token: 0 };
+
+  function shownKeywords() {
+    return [...document.querySelectorAll('#keywordPanel .keyword-card')].map((el) => decodeURIComponent(el.dataset.keyword));
+  }
+
+  async function fetchKeywords(count) {
+    const q = new URLSearchParams({ count, platform: document.getElementById('platformFilter').value, exclude: shownKeywords().join(',') });
+    const data = await readApiJson(await fetch(`/api/keyword-posts?${q}`));
+    if (data.error) throw new Error(data.error);
+    return data.groups;
+  }
+
+  function keywordCardHtml(g) {
+    return `<div class="discover-card keyword-card" data-keyword="${encodeURIComponent(g.keyword)}">
+      <div class="keyword-card-head">
+        <button type="button" class="keyword-name" onclick="searchKeyword(this)" title="이 키워드로 검색">#${escapeHtml(g.keyword)}</button>
+        <span>${g.total.toLocaleString()}개</span>
+        <button type="button" class="keyword-next" onclick="replaceKeyword(this)" title="다른 키워드로 바꾸기" aria-label="다른 키워드로 바꾸기">🔀</button>
+      </div>
+      <ul class="discover-list">${g.posts.map(renderDiscoverItem).join('')}</ul></div>`;
+  }
+
+  async function loadKeywords() {
+    keywordState.loaded = true;
+    const panel = document.getElementById('keywordPanel');
+    const token = ++keywordState.token;
+    try {
+      const groups = await fetchKeywords(4);
+      if (token !== keywordState.token) return;
+      panel.innerHTML = groups.map(keywordCardHtml).join('') || '<p class="home-empty">글이 3개 이상인 키워드가 없습니다.</p>';
+    } catch (e) {
+      if (token !== keywordState.token) return;
+      keywordState.loaded = false;
+      panel.innerHTML = `<p style="color:#b91c1c;">불러오지 못했습니다: ${escapeHtml(e.message)}</p>`;
+    }
+  }
+
+  async function replaceKeyword(btn) {
+    const card = btn.closest('.keyword-card');
+    btn.disabled = true;
+    try {
+      const [group] = await fetchKeywords(1);
+      if (group) card.outerHTML = keywordCardHtml(group);
+      else btn.disabled = false;
+    } catch (e) {
+      console.error('키워드 로드 실패:', e);
+      btn.disabled = false;
+    }
+  }
+
+  function searchKeyword(btn) {
+    document.getElementById('searchInput').value = decodeURIComponent(btn.closest('.keyword-card').dataset.keyword);
+    searchPosts();
+    document.getElementById(currentView === 'calendar' ? 'calendarPanel' : 'postsList').scrollIntoView({ behavior: 'smooth' });
+  }
+
+  function renderDiscoverItem(post) {
     return `
       <li class="discover-item" data-post-id="${Number(post.id) || 0}">
         <div class="discover-thumb">
@@ -2311,9 +2460,7 @@
             ${escapeHtml(post.title || '(제목 없음)')}
           </a>
           <span class="discover-meta">
-            ${isHistory
-              ? `${Number(post.years_ago) || 1}년 전 오늘 · ${escapeHtml(post.platform || '')}`
-              : `${escapeHtml(post.platform || '')} · ${formatDate(post.published_date || post.created_at)}`}
+            ${escapeHtml(post.platform || '')} · ${formatDate(post.published_date || post.created_at)}
           </span>
           <div class="post-actions">
             <button class="post-hide-btn"
@@ -2325,19 +2472,6 @@
         </div>
       </li>
     `;
-  }
-
-  function renderDiscoverList(targetId, posts) {
-    const el = document.getElementById(targetId);
-    const maxItems = targetId === 'randomList' ? 3 : 1;
-    const isHistory = targetId === 'todayHistoryList';
-
-    if (!posts || posts.length === 0) {
-      el.innerHTML = '<li>항목 없음</li>';
-      return;
-    }
-
-    el.innerHTML = posts.slice(0, maxItems).map(post => renderDiscoverItem(post, isHistory)).join('');
   }
 
   function renderPosts(posts) {
@@ -2380,7 +2514,7 @@
 
     const safeUrl = escapeHtml(imageUrl);
     const safeTitle = escapeHtml(title || 'thumbnail');
-    return `<img src="${safeUrl}" alt="${safeTitle}" onerror="this.remove(); this.parentElement.textContent='No Image';">`;
+    return `<img loading="lazy" src="${safeUrl}" alt="${safeTitle}" onerror="this.parentElement.textContent='No Image';">`;
   }
 
   function renderPagination(currentPage, totalPages) {
@@ -2407,7 +2541,6 @@
   }
 
   function searchPosts() {
-    loadDiscover();
     if (currentView === 'calendar') {
       loadCalendar();
       return;
@@ -2484,16 +2617,9 @@
         const discoverItem = buttonEl.closest('.discover-item');
 
         if (discoverItem && data.is_hidden) {
-          const randomList = document.getElementById('randomList');
-
-          if (randomList.contains(discoverItem)) {
-            discoverItem.remove();
-            await loadNextRandomPost();
-          } else {
-            discoverItem.remove();
-            loadDiscover();
-          }
-
+          const inRandomList = document.getElementById('randomList').contains(discoverItem);
+          discoverItem.remove();
+          if (inRandomList) await loadRandomPosts(false, 1);
           return;
         }
 
@@ -3984,6 +4110,8 @@
     return `${y}-${m}-${d}`;
   }
 
+  document.getElementById('platformFilter').addEventListener('change', () => loadKeywords());
+
   document.getElementById('searchInput').addEventListener('keypress', (e) => {
     if (e.key === 'Enter') {
       searchPosts();
@@ -3992,14 +4120,14 @@
 
   loadStats();
   setCrawlProgressCollapsed(localStorage.getItem('crawlProgressCollapsed') === 'true', false);
-  switchTab('contents');
+  switchTab('dashboard');
   switchView('list');
-  loadDiscover();
   loadPosts(1);
   if (/^#day=\d{4}-\d{2}-\d{2}$/.test(location.hash)) openDayPage(location.hash.slice(5), false);
   loadCrawlStatus();
   loadCrawlProgress();
   crawlStatusTimer = setInterval(loadCrawlStatus, 15000);
 </script>
+<script type="module" src="{{ url_for('static', filename='office.js') }}"></script>
 </body>
 </html>

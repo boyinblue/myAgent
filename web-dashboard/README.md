@@ -52,9 +52,26 @@ myAgent/
 | `app.py` | Flask 웹 대시보드 애플리케이션 |
 | `start.py` | 웹 서버 시작 스크립트. DB 마이그레이션 및 시작 시 자동 크롤링 확인 수행 |
 | `launch_hidden.py` | 콘솔 창 없이 웹 서버를 백그라운드에서 실행하는 런처 |
+| `office.py` | Dashboard 탭 사무실 API (`/api/office`). 서비스별 작업 중·취침·퇴근 상태 |
+| `static/office.js` | 3D 사무실 화면 (three.js CDN 사용) |
 | `start.log` | 백그라운드 실행 시 시작 메시지, 서버 로그 및 오류 기록 |
 | `python.exe` | 일반 Python 실행 파일. 콘솔 창 표시 |
 | `pythonw.exe` | 콘솔 창 없이 Python 프로그램 실행 |
+
+## Dashboard 탭의 사무실
+
+이 PC에서 도는 서비스를 직원으로 보여줍니다. 작업이 있으면 출근해서 일하고, 끝나면 5분 동안 자리에서 자다가
+그 사이 새 작업이 없으면 퇴근합니다. 직원을 추가하려면 `office.py`의 `STAFF`와 `static/office.js`의 `LOOKS`에 넣습니다 (자리는 8개).
+
+| 직원 | 서비스 | 작업 중으로 보는 기준 |
+|------|--------|------|
+| Crawler | 콘텐츠 수집 | `.runtime/crawler.lock` |
+| Pixel | 이미지 분석 | `.runtime/photo_ai.lock` |
+| Scout | 사진 스캔 | `.runtime/photo_scan.lock` |
+| Reel | 동영상 변환 | `.runtime/video_transcode.lock`, 재생용 변환 |
+| Cloud | Drive 동기화 | `sync_gdrive.sh` 실행 여부 |
+| Porter | 아이폰 사진 접수 | 최근 1분 안에 받은 사진 |
+| Echo | 텔레그램 응대 | 최근 20초 안의 챗봇 응답 |
 
 ## 실행 방법
 

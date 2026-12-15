@@ -2,6 +2,8 @@
 """웹 대시보드 메인 애플리케이션"""
 
 import os
+import random
+import re
 import shutil
 import subprocess
 import sys
@@ -10,6 +12,7 @@ import io
 import hmac
 import threading
 import time
+from collections import defaultdict
 from datetime import datetime, timedelta
 from flask import Flask, render_template, request, jsonify, redirect, url_for, session
 from pathlib import Path
@@ -155,6 +158,8 @@ register_photo_routes(app, is_authenticated, is_admin)
 import photos as _photos  # noqa: E402
 from phone_upload import register_phone_routes  # 아이폰 앱 사진 업로드 API
 register_phone_routes(app, start_scan=_photos._start_scan, scan_running=_photos.pix.scan_running)
+from office import register_office_routes  # Dashboard 탭 사무실(서비스 작업 상태) API
+register_office_routes(app, is_authenticated)
 
 
 @app.route('/api/admin/login', methods=['POST'])
@@ -418,7 +423,8 @@ def get_db_connection():
     return conn
 
 
-DATE_EXPR = "date(COALESCE(NULLIF(published_date, ''), NULLIF(published_date, 'None'), created_at))"
+# 앞 10자리(글이 쓰인 현지 날짜)만 씁니다. 시간대까지 넘기면 SQLite 가 UTC 로 바꿔 오전 9시 전 글이 하루 앞으로 갑니다.
+DATE_EXPR = "date(substr(COALESCE(NULLIF(published_date, ''), NULLIF(published_date, 'None'), created_at), 1, 10))"
 
 
 def _build_posts_select_sql(conn):
@@ -1134,107 +1140,200 @@ def api_day_note(day):
         conn.close()
 
 
-@app.route('/api/discover')
-def api_discover():
-    """대시보드 추천 목록 API (과거 오늘 N년 전 + 랜덤 3개)"""
+VISIBLE_POST_SQL = ("title IS NOT NULL AND title NOT IN ('', 'untitled', '제목 없음') "
+                    "AND (is_hidden IS NULL OR is_hidden = 0)")
+
+
+def _thumbnail_expired(preview):
+    """Tistory 글인데 썸네일이 없거나 CDN 주소의 유효기간이 지났으면 True."""
+    if preview['platform'] != 'Tistory':
+        return False
+    image_url = preview['representative_image']
+    if not image_url:
+        return True
+    expires = re.search(r'[?&]expires=(\d+)', image_url)
+    return 'blog.kakaocdn.net/' in image_url and bool(expires) and int(expires.group(1)) <= time.time()
+
+
+def _to_previews(rows):
+    """목록용 요약. 새로 받아야 하는 썸네일은 목록을 늦추지 않도록 /api/posts/<id>/thumbnail 주소로 바꿉니다."""
+    previews = [_to_post_preview(dict(row)) for row in rows]
+    for preview in previews:
+        if _thumbnail_expired(preview):
+            preview['representative_image'] = f"/api/posts/{preview['id']}/thumbnail"
+    return previews
+
+
+@app.route('/api/posts/<int:post_id>/thumbnail')
+def api_post_thumbnail(post_id):
+    """만료된 Tistory 썸네일을 글 페이지에서 새로 찾아 그 주소로 보냅니다."""
     if not is_authenticated():
         return jsonify({'error': 'Unauthorized'}), 403
-
-    search = request.args.get('search', '').strip()
-    platform = request.args.get('platform', '').strip()
-    exclude_ids_raw = request.args.get('exclude_ids', '').strip()
+    conn = get_db_connection()
+    if not conn:
+        return jsonify({'error': 'Database not found'}), 500
     try:
-        exclude_ids = [
-            int(x) for x in exclude_ids_raw.split(',')
-            if x.strip().isdigit()
-        ]
-    except ValueError:
-        exclude_ids = []
+        row = conn.execute(f'SELECT {_build_posts_select_sql(conn)} FROM posts WHERE id = ?', (post_id,)).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return jsonify({'error': 'Post not found'}), 404
+    preview = _refresh_tistory_thumbnail(_to_post_preview(dict(row)))
+    if not preview['representative_image'] or _thumbnail_expired(preview):
+        return jsonify({'error': 'No thumbnail'}), 404
+    response = redirect(preview['representative_image'])
+    response.headers['Cache-Control'] = 'private, max-age=600'
+    return response
 
-    try:
-        random_limit = int(request.args.get('random_limit', 3))
-    except ValueError:
-        random_limit = 3
 
-    random_limit = max(0, min(random_limit, 3))
+@app.route('/api/dashboard/today')
+def api_dashboard_today():
+    """N년 전 오늘 쓴 글과 찍은 사진을 해마다 묶어 최근 해부터 반환합니다."""
+    if not is_authenticated():
+        return jsonify({'error': 'Unauthorized'}), 403
 
     conn = get_db_connection()
     if not conn:
         return jsonify({'error': 'Database not found'}), 500
 
+    today = datetime.now().date()
     try:
-        select_sql = _build_posts_select_sql(conn)
-        today = datetime.now().date()
-        month_day = today.strftime('%m-%d')
-        current_year = today.strftime('%Y')
-
-        where_clauses, base_params = _build_search_platform_where(search, platform)
-
-        history_where = [
-            f"strftime('%m-%d', {DATE_EXPR}) = ?",
-            f"strftime('%Y', {DATE_EXPR}) < ?",
-            "title IS NOT NULL AND title NOT IN ('', 'untitled', '제목 없음')",
-            "(is_hidden IS NULL OR is_hidden = 0)",
-        ] + where_clauses
-        history_params = [month_day, current_year] + base_params
-
-        random_where = ["title IS NOT NULL AND title NOT IN ('', 'untitled', '제목 없음')", "(is_hidden IS NULL OR is_hidden = 0)"]
-        if where_clauses:
-            random_where.extend(where_clauses)
-        else:
-            random_where.append('1=1')
-        random_params = base_params[:]
-
-        if exclude_ids:
-            placeholders = ','.join('?' for _ in exclude_ids)
-            random_where.append(f"id NOT IN ({placeholders})")
-            random_params.extend(exclude_ids)
-
-        history_rows = conn.execute(
+        rows = conn.execute(
             f'''
-            SELECT {select_sql}, strftime('%Y', {DATE_EXPR}) as post_year
+            SELECT {_build_posts_select_sql(conn)}, strftime('%Y', {DATE_EXPR}) AS post_year
             FROM posts
-            WHERE {' AND '.join(history_where)}
+            WHERE strftime('%m-%d', {DATE_EXPR}) = ? AND strftime('%Y', {DATE_EXPR}) < ? AND {VISIBLE_POST_SQL}
             ORDER BY {DATE_EXPR} DESC
-            LIMIT 3
+            LIMIT 60
             ''',
-            history_params,
+            (today.strftime('%m-%d'), today.strftime('%Y')),
         ).fetchall()
-
-        random_rows = conn.execute(
-            f'''
-            SELECT {select_sql}
-            FROM posts
-            WHERE {' AND '.join(random_where)}
-            ORDER BY RANDOM()
-            LIMIT ?
-            ''',
-            random_params + [random_limit],
-        ).fetchall()
-
-        history_posts = []
-        for row in history_rows:
-            row_dict = dict(row)
-            post_year_raw = row_dict.pop('post_year', None)
-            preview = _to_post_preview(row_dict)
-            try:
-                years_ago = max(1, today.year - int(post_year_raw))
-            except (TypeError, ValueError):
-                years_ago = 1
-            preview['years_ago'] = years_ago
-            history_posts.append(_refresh_tistory_thumbnail(preview))
-
-        random_posts = [
-            _refresh_tistory_thumbnail(_to_post_preview(dict(row)))
-            for row in random_rows
-        ]
-
-        return jsonify({
-            'today_history': history_posts,
-            'random_posts': random_posts,
-        })
     finally:
         conn.close()
+
+    years = defaultdict(lambda: {'posts': [], 'photos': [], 'photo_total': 0})
+    for row, preview in zip(rows, _to_previews(rows)):
+        years[int(row['post_year'])]['posts'].append(preview)
+    for year, found in _photos.photos_on_this_day(today).items():
+        years[year].update(photos=found['items'], photo_total=found['total'])
+
+    return jsonify({
+        'date': today.isoformat(),
+        'years': [{'year': year, 'years_ago': today.year - year, 'date': f"{year}-{today.strftime('%m-%d')}", **years[year]}
+                  for year in sorted(years, reverse=True)],
+    })
+
+
+@app.route('/api/random-posts')
+def api_random_posts():
+    """무작위 글. limit(1~10), exclude_ids(이미 보여준 글, 쉼표 구분)."""
+    if not is_authenticated():
+        return jsonify({'error': 'Unauthorized'}), 403
+
+    limit = max(1, min(request.args.get('limit', 3, type=int), 10))
+    exclude_ids = [int(x) for x in request.args.get('exclude_ids', '').split(',') if x.strip().isdigit()][:500]
+    conn = get_db_connection()
+    if not conn:
+        return jsonify({'error': 'Database not found'}), 500
+    try:
+        rows = conn.execute(
+            f'''
+            SELECT {_build_posts_select_sql(conn)} FROM posts
+            WHERE {VISIBLE_POST_SQL} AND id NOT IN ({','.join('?' * len(exclude_ids))})
+            ORDER BY RANDOM() LIMIT ?
+            ''',
+            exclude_ids + [limit],
+        ).fetchall()
+    finally:
+        conn.close()
+    return jsonify({'posts': _to_previews(rows)})
+
+
+# ---- 랜덤 키워드 (Contents 탭) ----
+KEYWORD_POSTS = 3
+KEYWORD_CACHE_SECONDS = 600
+# 태그가 없는 글(Tistory 등)은 제목의 단어를 키워드로 씁니다. 너무 흔한 단어와 뜻이 없는 말은 뺍니다.
+TITLE_WORD_MIN, TITLE_WORD_MAX = 5, 120
+TITLE_WORD_RE = re.compile(r'[가-힣A-Za-z][가-힣A-Za-z0-9]+')
+KEYWORD_STOPWORDS = {
+    'private', '__private__', '__secret__',  # 비공개 글 표시용 태그
+    '가격', '가격정보', '그리고', '내돈내산', '놀라운', '누구', '두번째', '마지막회', '만원대', '모두',
+    '무료', '방법', '방송', '브랜드', '아름다워', '알아보기', '알아봐요', '어디', '어디꺼',
+    '어디제품', '어디제품인지', '얼마', '문제', '안내', '오늘부터', '첫방송', '영업시간', '의상정보', '의상협찬',
+    '이상한', '정보', '제품', '전화번호', '착용', '착용한', '착장', '착장정보', '착장한',
+    '착장협찬', '추천', '패션', '패션정보', '패션착용', '확인하기', '협찬',
+}
+_keyword_cache = {}
+
+
+def _keyword_index(conn, platform):
+    """{키워드: [글 id]}. 글이 KEYWORD_POSTS 개 이상인 키워드만 (10분 캐시)."""
+    cached = _keyword_cache.get(platform)
+    if cached and cached[0] > time.time():
+        return cached[1]
+    tags, words = defaultdict(set), defaultdict(set)
+    where, params = ('AND platform = ?', [platform]) if platform else ('', [])
+    for row in conn.execute(f'SELECT id, title, tags FROM posts WHERE {VISIBLE_POST_SQL} {where}', params):
+        try:
+            names = [str(t).strip() for t in json.loads(row['tags'] or '[]')]
+        except (ValueError, TypeError):
+            names = []
+        if names:
+            for name in names:
+                tags[name].add(row['id'])
+        else:
+            for word in TITLE_WORD_RE.findall(row['title']):
+                if not word.endswith(('은', '는', '을', '를', '의', '에서')):  # 조사가 붙은 말
+                    words[word].add(row['id'])
+    index = {k: v for k, v in words.items() if TITLE_WORD_MIN <= len(v) <= TITLE_WORD_MAX}
+    index.update({k: v for k, v in tags.items() if len(v) >= KEYWORD_POSTS})
+    index = {k: sorted(v) for k, v in index.items() if k and k not in KEYWORD_STOPWORDS}
+    if len(_keyword_cache) > 20:
+        _keyword_cache.clear()
+    _keyword_cache[platform] = (time.time() + KEYWORD_CACHE_SECONDS, index)
+    return index
+
+
+@app.route('/api/keyword-posts')
+def api_keyword_posts():
+    """무작위 키워드와 그 키워드의 글 3개씩. count(1~8), platform, exclude(이미 보여준 키워드, 쉼표 구분)."""
+    if not is_authenticated():
+        return jsonify({'error': 'Unauthorized'}), 403
+
+    count = max(1, min(request.args.get('count', 4, type=int), 8))
+    exclude = {k.strip() for k in request.args.get('exclude', '').split(',')}
+    conn = get_db_connection()
+    if not conn:
+        return jsonify({'error': 'Database not found'}), 500
+    try:
+        index = _keyword_index(conn, request.args.get('platform', '').strip())
+        candidates = [k for k in index if k not in exclude]
+        random.shuffle(candidates)
+        groups, used = [], set()
+        for keyword in candidates:
+            if len(groups) == count:
+                break
+            ids = [i for i in index[keyword] if i not in used]
+            ids = random.sample(ids, min(len(ids), 200))
+            rows = conn.execute(
+                f'''
+                SELECT {_build_posts_select_sql(conn)} FROM posts
+                WHERE id IN ({','.join('?' * len(ids))}) AND {VISIBLE_POST_SQL}
+                ORDER BY RANDOM() LIMIT ?
+                ''',
+                ids + [KEYWORD_POSTS],
+            ).fetchall()
+            if len(rows) < KEYWORD_POSTS:
+                continue
+            used.update(row['id'] for row in rows)
+            groups.append({'keyword': keyword, 'total': len(index[keyword]), 'rows': rows})
+    finally:
+        conn.close()
+
+    previews = iter(_to_previews([row for group in groups for row in group['rows']]))
+    for group in groups:
+        group['posts'] = [next(previews) for _ in group.pop('rows')]
+    return jsonify({'groups': groups})
 
 
 @app.route('/api/trigger-crawl', methods=['POST'])

@@ -1,0 +1,540 @@
+// Dashboard 탭의 3D 사무실.
+// /api/office 가 알려주는 서비스 상태(working·sleeping·off)를 직원의 행동으로 보여줍니다.
+//   off → working/sleeping  문으로 출근해서 자리에 앉음
+//   working                 타자를 치고 작업 아이콘이 떠오름
+//   sleeping                책상에 엎드려 잠 (서버가 5분 뒤 off 로 바꿈)
+//   working/sleeping → off  일어나서 문으로 퇴근
+// 화면을 처음 열 때는 이미 와 있는 직원을 걸어 들어오게 하지 않고 바로 자리에 둡니다.
+
+const THREE_URL = 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.min.js';
+const POLL_MS = 5000;
+const FRAME_MS = 1000 / 30;
+const WALK_SPEED = 2.2;
+
+const LOOKS = {
+  crawler: { shirt: '#2563eb', hair: '#3f2a1d', skin: '#f2c9a5', style: 'cap', icons: ['📄', '📰', '🔗'] },
+  pixel: { shirt: '#db2777', hair: '#1f2937', skin: '#f6d3b3', style: 'bun', icons: ['🖼️', '🏷️', '🔍'] },
+  scout: { shirt: '#ea580c', hair: '#92400e', skin: '#e8b48a', style: 'short', icons: ['📁', '📷', '✅'] },
+  reel: { shirt: '#7c3aed', hair: '#111827', skin: '#c98f64', style: 'long', icons: ['🎬', '🎞️'] },
+  cloud: { shirt: '#0891b2', hair: '#e5e7eb', skin: '#f2c9a5', style: 'short', icons: ['☁️', '🔄'] },
+  porter: { shirt: '#16a34a', hair: '#78350f', skin: '#dba57b', style: 'cap', icons: ['📱', '📦'] },
+  echo: { shirt: '#ca8a04', hair: '#4c1d95', skin: '#f6d3b3', style: 'bun', icons: ['💬', '✉️'] },
+};
+const FALLBACK_LOOK = { shirt: '#64748b', hair: '#111827', skin: '#f2c9a5', style: 'short', icons: ['⚙️'] };
+
+// 문은 왼쪽 벽, 통로는 z = 0. 직원은 책상 뒤에 앉아 카메라 쪽을 봅니다.
+const DOOR = { x: -7, z: 0 };
+const COLUMNS = [-4.6, -1.4, 1.8, 5];
+const ROWS = [-2.1, 2.5];
+const SEAT_BACK = 0.85;      // 책상 중심에서 의자까지
+
+const stage = document.getElementById('officeStage');
+const staffList = document.getElementById('officeStaff');
+const summary = document.getElementById('officeSummary');
+const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+
+let active = false;
+let pollTimer = null;
+let polling = false;
+let scene3d = null;          // 만들어진 3D 장면 (실패하면 null 이고 목록만 보입니다)
+let scenePromise = null;
+
+// ---------------------------------------------------------------- 상태 목록
+
+const escapeHtml = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+function whenText(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  const time = d.toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', hour12: false });
+  return d.toDateString() === new Date().toDateString() ? time : `${d.getMonth() + 1}/${d.getDate()} ${time}`;
+}
+
+function statusText(s) {
+  if (s.state === 'working') return `작업 중${s.detail ? ` · ${s.detail}` : ''}`;
+  if (s.state === 'sleeping') return `취침 중 · ${Math.max(1, Math.ceil(s.leave_in / 60))}분 안에 일이 없으면 퇴근`;
+  return `퇴근${s.last_active ? ` · 마지막 작업 ${whenText(s.last_active)}` : ''}`;
+}
+
+function renderStaff(staff) {
+  staffList.innerHTML = staff.map((s) => `<li title="${escapeHtml(statusText(s))}">
+      <span class="office-dot ${escapeHtml(s.state)}"></span>
+      <span><b>${escapeHtml(s.name)}</b> ${escapeHtml(s.role)}<span class="st">${escapeHtml(statusText(s))}</span></span></li>`).join('');
+  const n = (state) => staff.filter((s) => s.state === state).length;
+  summary.textContent = `작업 ${n('working')} · 취침 ${n('sleeping')} · 퇴근 ${n('off')}`;
+}
+
+function stageMessage(text) {
+  stage.innerHTML = '';
+  stage.appendChild(Object.assign(document.createElement('div'), { className: 'office-msg', textContent: text }));
+}
+
+async function poll() {
+  if (polling) return;
+  polling = true;
+  try {
+    const resp = await fetch('/api/office');
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const { staff } = await resp.json();
+    renderStaff(staff);
+    if (!scenePromise) {
+      stageMessage('사무실 문을 여는 중...');
+      scenePromise = import(THREE_URL).then((THREE) => {
+        stage.innerHTML = '';
+        scene3d = createScene(THREE, staff);
+        scene3d.setRunning(active && !document.hidden);
+      }).catch((e) => {
+        console.error('사무실 3D 로드 실패:', e);
+        stageMessage('3D 사무실을 표시하지 못했습니다. 직원 상태는 아래 목록에서 볼 수 있습니다.');
+      });
+    } else if (scene3d) {
+      scene3d.update(staff);
+    }
+  } catch (e) {
+    console.error('사무실 상태 로드 실패:', e);
+    summary.textContent = '상태를 불러오지 못함 — 다시 시도 중';
+  } finally {
+    polling = false;
+  }
+}
+
+// 탭이 안 보일 때는 조회와 그리기를 모두 멈춥니다
+function refresh() {
+  const on = active && !document.hidden;
+  clearInterval(pollTimer);
+  pollTimer = null;
+  if (scene3d) scene3d.setRunning(on);
+  if (on) {
+    poll();
+    pollTimer = setInterval(poll, POLL_MS);
+  }
+}
+
+window.office = { setActive(on) { if (active !== on) { active = on; refresh(); } } };
+document.addEventListener('visibilitychange', refresh);
+window.office.setActive(document.getElementById('tab-dashboard').classList.contains('active'));
+
+// ---------------------------------------------------------------- 3D 장면
+
+function createScene(THREE, initialStaff) {
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  stage.appendChild(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color('#1e293b');
+  const camera = new THREE.PerspectiveCamera(30, 1.6, 0.1, 100);
+  camera.position.set(5.5, 10.5, 17.5);
+  camera.lookAt(-0.2, 0.3, 0);
+
+  const ambient = new THREE.HemisphereLight('#ffffff', '#8b7a66', 1.6);
+  const sun = new THREE.DirectionalLight('#fff4e0', 2);
+  sun.position.set(6, 12, 8);
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(1024, 1024);
+  Object.assign(sun.shadow.camera, { left: -10, right: 10, top: 10, bottom: -10 });
+  sun.shadow.bias = -0.001;
+  sun.shadow.normalBias = 0.03;
+  scene.add(ambient, sun);
+
+  // ---- 만들기 도우미
+  const materials = new Map();
+  function mat(color) {
+    if (!materials.has(color)) materials.set(color, new THREE.MeshStandardMaterial({ color, roughness: 0.85 }));
+    return materials.get(color);
+  }
+  function add(parent, geometry, material, x = 0, y = 0, z = 0) {
+    const m = new THREE.Mesh(geometry, typeof material === 'string' ? mat(material) : material);
+    m.position.set(x, y, z);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    parent.add(m);
+    return m;
+  }
+  const box = (parent, w, h, d, color, x, y, z) => add(parent, new THREE.BoxGeometry(w, h, d), color, x, y, z);
+  const cyl = (parent, r1, r2, h, color, x, y, z) => add(parent, new THREE.CylinderGeometry(r1, r2, h, 20), color, x, y, z);
+  const ball = (parent, r, color, x, y, z) => add(parent, new THREE.SphereGeometry(r, 20, 14), color, x, y, z);
+
+  const emojiTextures = new Map();
+  function emojiTexture(text) {
+    if (!emojiTextures.has(text)) {
+      const c = Object.assign(document.createElement('canvas'), { width: 64, height: 64 });
+      const g = c.getContext('2d');
+      g.font = 'bold 44px "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif';
+      g.textAlign = 'center';
+      g.textBaseline = 'middle';
+      g.fillStyle = '#e0e7ff';
+      g.fillText(text, 32, 35);
+      const t = new THREE.CanvasTexture(c);
+      t.colorSpace = THREE.SRGBColorSpace;
+      emojiTextures.set(text, t);
+    }
+    return emojiTextures.get(text);
+  }
+
+  // ---- 방
+  box(scene, 14.2, 0.2, 9.3, '#c8a67c', 0, -0.1, 0).castShadow = false;                 // 바닥
+  box(scene, 12.4, 0.02, 1.5, '#8fa3bf', 0.6, 0.01, 0);                                  // 통로 카펫
+  const WALL = '#e8e4dc';
+  const WALL_H = 3;
+  box(scene, 14.4, WALL_H, 0.2, WALL, -0.1, WALL_H / 2, -4.75);                           // 뒷벽
+  box(scene, 0.2, WALL_H, 3.95, WALL, -7.1, WALL_H / 2, -2.725);                          // 왼쪽 벽 (문 양옆과 위)
+  box(scene, 0.2, WALL_H, 3.95, WALL, -7.1, WALL_H / 2, 2.725);
+  box(scene, 0.2, WALL_H - 2.1, 1.5, WALL, -7.1, (WALL_H + 2.1) / 2, 0);
+  box(scene, 1.6, 0.2, 2.2, '#94a3b8', -7.9, -0.1, 0);                                   // 문 밖 복도
+
+  const doorPivot = new THREE.Group();
+  doorPivot.position.set(-7.1, 0, -0.75);
+  scene.add(doorPivot);
+  box(doorPivot, 0.09, 2.1, 1.5, '#7c5a3a', 0, 1.05, 0.75);
+  ball(doorPivot, 0.06, '#fbbf24', 0.1, 1, 1.3);
+
+  const hour = new Date().getHours();
+  const skyColor = hour >= 7 && hour < 17 ? '#8ecdf5' : hour >= 5 && hour < 19 ? '#f5a871' : '#1b2a55';
+  const sky = new THREE.MeshBasicMaterial({ color: skyColor });
+  for (const x of [-3, 0.2, 3.4]) {
+    box(scene, 2.2, 1.35, 0.06, '#ffffff', x, 1.95, -4.63);
+    add(scene, new THREE.PlaneGeometry(2, 1.15), sky, x, 1.95, -4.59).castShadow = false;
+    box(scene, 0.06, 1.15, 0.04, '#ffffff', x, 1.95, -4.58);
+  }
+
+  // 실제 시각을 가리키는 벽시계
+  const clock = new THREE.Group();
+  clock.position.set(5.7, 2.15, -4.6);
+  scene.add(clock);
+  const face = cyl(clock, 0.42, 0.42, 0.06, '#ffffff', 0, 0, 0);
+  face.rotation.x = Math.PI / 2;
+  const hand = (w, len) => {
+    const pivot = new THREE.Group();
+    pivot.position.z = 0.05;
+    box(pivot, w, len, 0.02, '#111827', 0, len / 2, 0);
+    clock.add(pivot);
+    return pivot;
+  };
+  const hourHand = hand(0.05, 0.22);
+  const minuteHand = hand(0.035, 0.33);
+
+  // 휴게 공간 (앞줄 오른쪽 빈자리)과 화분
+  const lounge = new THREE.Group();
+  lounge.position.set(5, 0, 2.6);
+  scene.add(lounge);
+  cyl(lounge, 0.6, 0.6, 0.06, '#f8fafc', 0, 0.6, 0);
+  cyl(lounge, 0.06, 0.06, 0.6, '#475569', 0, 0.3, 0);
+  cyl(lounge, 0.09, 0.07, 0.15, '#ef4444', 0.2, 0.7, 0.1);
+  for (const x of [-1, 1]) cyl(lounge, 0.3, 0.26, 0.4, '#f59e0b', x, 0.2, 0.1);
+  for (const [x, z] of [[6.5, -4.1], [-6.5, 4], [-6.5, -4.1]]) {
+    cyl(scene, 0.25, 0.18, 0.4, '#f1f5f9', x, 0.2, z);
+    ball(scene, 0.38, '#3f8f4f', x, 0.75, z);
+    ball(scene, 0.26, '#57a866', x + 0.1, 1.1, z + 0.05);
+  }
+
+  // ---- 책상과 직원
+  function makeDesk(x, z, shirt) {
+    const g = new THREE.Group();
+    g.position.set(x, 0, z);
+    scene.add(g);
+    box(g, 1.9, 0.07, 0.95, '#f3ece0', 0, 0.72, 0);
+    for (const lx of [-0.88, 0.88]) box(g, 0.07, 0.69, 0.85, '#64748b', lx, 0.345, 0);
+    box(g, 1.7, 0.35, 0.04, '#cbd5e1', 0, 0.5, 0.4);
+    // 노트북: 화면은 직원을, 뒷면은 카메라를 봅니다. 작업 중이면 뒷면 로고가 켜집니다.
+    box(g, 0.55, 0.025, 0.36, '#94a3b8', 0, 0.77, 0.1);
+    const lid = new THREE.Group();
+    lid.position.set(0, 0.78, 0.28);
+    lid.rotation.x = 0.25;
+    g.add(lid);
+    box(lid, 0.55, 0.36, 0.02, '#94a3b8', 0, 0.18, 0);
+    const glow = new THREE.MeshBasicMaterial({ color: '#475569' });
+    add(lid, new THREE.CircleGeometry(0.06, 20), glow, 0, 0.19, 0.012).castShadow = false;
+    const lamp = new THREE.PointLight('#a5d8ff', 0, 2.2);
+    lamp.position.set(0, 1.05, -0.1);
+    g.add(lamp);
+    // 개인 소품
+    box(g, 0.34, 0.1, 0.25, shirt, -0.65, 0.805, 0.15);
+    cyl(g, 0.06, 0.05, 0.13, '#ffffff', 0.62, 0.82, 0.12);
+    // 의자
+    const cz = -SEAT_BACK;
+    box(g, 0.55, 0.07, 0.5, '#334155', 0, 0.42, cz);
+    box(g, 0.5, 0.5, 0.06, '#334155', 0, 0.72, cz - 0.28);
+    cyl(g, 0.04, 0.04, 0.4, '#1e293b', 0, 0.2, cz);
+    cyl(g, 0.26, 0.28, 0.04, '#1e293b', 0, 0.03, cz);
+    return { glow, lamp };
+  }
+
+  function makePerson(look) {
+    const root = new THREE.Group();
+    scene.add(root);
+    const limb = (parent, w, len, color, x, y, z) => {  // 위쪽 끝을 축으로 도는 팔다리
+      const pivot = new THREE.Group();
+      pivot.position.set(x, y, z);
+      box(pivot, w, len, w, color, 0, -len / 2, 0);
+      parent.add(pivot);
+      return pivot;
+    };
+    const legL = limb(root, 0.17, 0.48, '#334155', -0.12, 0.52, 0);
+    const legR = limb(root, 0.17, 0.48, '#334155', 0.12, 0.52, 0);
+    for (const leg of [legL, legR]) box(leg, 0.18, 0.09, 0.28, '#111827', 0, -0.47, 0.05);
+    const torso = new THREE.Group();
+    torso.position.y = 0.48;
+    root.add(torso);
+    add(torso, new THREE.CapsuleGeometry(0.23, 0.26, 6, 16), look.shirt, 0, 0.3, 0);
+    const armL = limb(torso, 0.12, 0.44, look.shirt, -0.3, 0.5, 0);
+    const armR = limb(torso, 0.12, 0.44, look.shirt, 0.3, 0.5, 0);
+    for (const arm of [armL, armR]) ball(arm, 0.08, look.skin, 0, -0.47, 0);
+    const bag = new THREE.Group();   // 출퇴근 가방
+    bag.position.set(0.04, -0.6, 0);
+    armR.add(bag);
+    box(bag, 0.1, 0.24, 0.36, '#78350f', 0, -0.08, 0);
+
+    const head = new THREE.Group();
+    head.position.y = 0.6;
+    torso.add(head);
+    ball(head, 0.29, look.skin, 0, 0.25, 0);
+    const hair = add(head, new THREE.SphereGeometry(0.31, 20, 14, 0, Math.PI * 2, 0, Math.PI * 0.5), look.hair, 0, 0.28, -0.03);
+    hair.rotation.x = -0.3;
+    if (look.style === 'bun') ball(head, 0.13, look.hair, 0, 0.6, -0.1);
+    if (look.style === 'long') box(head, 0.5, 0.45, 0.14, look.hair, 0, 0.1, -0.24);
+    if (look.style === 'cap') {
+      const cap = add(head, new THREE.SphereGeometry(0.325, 20, 10, 0, Math.PI * 2, 0, Math.PI * 0.42), look.shirt, 0, 0.29, 0);
+      cap.rotation.x = -0.12;
+      box(head, 0.36, 0.03, 0.2, look.shirt, 0, 0.42, 0.33);
+    }
+    const eyes = [-0.1, 0.1].map((x) => ball(head, 0.035, '#111827', x, 0.25, 0.275));
+    return { root, legL, legR, torso, armL, armR, bag, head, eyes };
+  }
+
+  const label = () => stage.appendChild(Object.assign(document.createElement('div'), { className: 'office-tag' }));
+
+  // ---- 떠오르는 아이콘 (작업 아이콘, Zzz)
+  const floaters = [];
+  function float(text, position, size) {
+    const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: emojiTexture(text), transparent: true, depthWrite: false }));
+    sprite.position.copy(position);
+    sprite.scale.setScalar(size);
+    scene.add(sprite);
+    floaters.push({ sprite, age: 0, size, sway: Math.random() * 6 });
+  }
+
+  class Worker {
+    constructor(info, index) {
+      this.key = info.key;
+      this.name = info.name;
+      this.look = LOOKS[info.key] || FALLBACK_LOOK;
+      const x = COLUMNS[index % COLUMNS.length];
+      const z = ROWS[Math.floor(index / COLUMNS.length) % ROWS.length];
+      this.desk = makeDesk(x, z, this.look.shirt);
+      this.body = makePerson(this.look);
+      this.tag = label();
+      this.seat = new THREE.Vector3(x, 0, z - SEAT_BACK);
+      const side = x - 1.6;   // 책상 사이 빈 길
+      this.path = [                       // 문 밖 → 통로 → 책상 사이 → 자리
+        new THREE.Vector3(DOOR.x - 1.4, 0, DOOR.z), new THREE.Vector3(DOOR.x + 0.4, 0, DOOR.z),
+        new THREE.Vector3(side, 0, 0), new THREE.Vector3(side, 0, this.seat.z), this.seat];
+      this.pose = { leg: 0, lean: 0, arm: 0, spread: 0, headX: 0, headZ: 0 };
+      this.phase = index * 1.7;
+      this.delay = 0;
+      this.emit = Math.random() * 2;
+      this.state = info.state;
+      this.place = info.state === 'off' ? 'away' : 'desk';   // away · arriving · desk · leaving
+      this.body.root.position.copy(this.place === 'desk' ? this.seat : this.path[0]);
+      this.body.root.visible = this.place === 'desk';
+      this.body.bag.visible = false;
+      this.animate(10, 0);   // 처음 자세로 바로 맞춤
+    }
+
+    set(state, order) {
+      if (state !== this.state) this.delay = order * 0.7;   // 여럿이 동시에 움직이면 문 앞에서 겹치지 않게
+      this.state = state;
+    }
+
+    start(place, points) {
+      this.place = place;
+      this.route = points.slice();
+      this.body.root.position.copy(this.route.shift());
+      this.body.root.visible = true;
+      this.body.bag.visible = true;
+    }
+
+    decide(dt) {
+      if (this.place !== 'away' && this.place !== 'desk') return;
+      const wantsDesk = this.state !== 'off';
+      if (wantsDesk === (this.place === 'desk')) return;
+      if ((this.delay -= dt) > 0) return;
+      if (reducedMotion.matches) {
+        this.arrive(wantsDesk ? 'desk' : 'away');
+      } else if (wantsDesk) {
+        this.start('arriving', this.path);
+      } else {
+        this.start('leaving', [...this.path].reverse());
+      }
+    }
+
+    arrive(place) {
+      this.place = place;
+      this.body.root.position.copy(place === 'desk' ? this.seat : this.path[0]);
+      this.body.root.visible = place === 'desk';
+      this.body.bag.visible = false;
+    }
+
+    walk(dt) {
+      const pos = this.body.root.position;
+      let step = WALK_SPEED * dt;
+      while (step > 0 && this.route.length) {
+        const left = pos.distanceTo(this.route[0]);
+        if (left <= step) {
+          pos.copy(this.route.shift());
+          step -= left;
+        } else {
+          const dir = this.route[0].clone().sub(pos).normalize();
+          pos.addScaledVector(dir, step);
+          this.heading = Math.atan2(dir.x, dir.z);
+          step = 0;
+        }
+      }
+      if (!this.route.length) this.arrive(this.place === 'arriving' ? 'desk' : 'away');
+    }
+
+    get walking() { return this.place === 'arriving' || this.place === 'leaving'; }
+
+    animate(dt, time) {
+      this.decide(dt);
+      if (this.walking) this.walk(dt);
+      const { root, legL, legR, torso, armL, armR, head, eyes } = this.body;
+      const t = time + this.phase;
+      const working = this.place === 'desk' && this.state === 'working';
+      const sleeping = this.place === 'desk' && !working;   // 'off' 로 바뀌고 일어나기 직전까지도 자는 자세
+      const still = reducedMotion.matches;
+
+      let goal = { leg: 0, lean: 0.04, arm: 0, spread: 0.05, headX: 0, headZ: 0 };
+      if (working) goal = { leg: -1.5, lean: 0.12, arm: -1.05, spread: -0.18, headX: 0.12, headZ: 0 };
+      if (sleeping) goal = { leg: -1.5, lean: 0.82, arm: -1.9, spread: -0.45, headX: 0.2, headZ: 0.35 };
+      const k = 1 - Math.exp(-dt * 6);
+      for (const key in goal) this.pose[key] += (goal[key] - this.pose[key]) * k;
+      const p = this.pose;
+
+      const stride = this.walking ? Math.sin(t * 9) : 0;
+      const typing = working && !still ? 1 : 0;
+      const glance = typing * Math.max(0, Math.sin(t * 0.5) - 0.8) * 2;   // 가끔 고개를 돌림
+      const breath = sleeping && !still ? Math.sin(t * 1.6) * 0.025 : 0;
+      legL.rotation.x = p.leg + stride * 0.6;
+      legR.rotation.x = p.leg - stride * 0.6;
+      torso.rotation.x = p.lean + breath;
+      armL.rotation.set(p.arm - stride * 0.5 + typing * Math.sin(t * 17) * 0.1, 0, -p.spread);
+      armR.rotation.set(p.arm + stride * 0.25 + typing * Math.sin(t * 14 + 2) * 0.1, 0, p.spread);
+      head.rotation.set(p.headX + typing * Math.sin(t * 2.3) * 0.04, glance, p.headZ);
+      root.position.y = this.walking ? Math.abs(Math.cos(t * 9)) * 0.05 : 0;
+      const blink = sleeping || (!still && (t % 4) < 0.12);
+      for (const eye of eyes) eye.scale.y = blink ? 0.15 : 1;
+
+      const turn = this.walking ? this.heading : 0;
+      const diff = Math.atan2(Math.sin(turn - root.rotation.y), Math.cos(turn - root.rotation.y));
+      root.rotation.y += diff * (1 - Math.exp(-dt * 10));
+
+      this.desk.glow.color.set(working ? '#7dd3fc' : '#475569');
+      this.desk.lamp.intensity = working ? 1.4 + (still ? 0 : Math.sin(t * 7) * 0.2) : 0;
+
+      if ((working || sleeping) && !still && (this.emit -= dt) < 0) {
+        const at = root.position.clone().add(new THREE.Vector3(working ? 0.45 : 0.3, working ? 1.6 : 1.45, working ? 0.4 : 0.6));
+        if (working) float(this.look.icons[Math.floor(Math.random() * this.look.icons.length)], at, 0.65);
+        else float('Z', at, 0.4);
+        this.emit = working ? 1.6 + Math.random() : 1.3;
+      }
+    }
+
+    updateTag(width, height) {
+      const note = { arriving: ' 출근 중', leaving: ' 퇴근 중', away: ' 퇴근' }[this.place]
+        ?? (this.state === 'working' ? '' : ' 💤');
+      if (this.tag.textContent !== this.name + note) this.tag.textContent = this.name + note;
+      this.tag.classList.toggle('off', this.place === 'away');
+      const at = (this.place === 'away' ? this.seat : this.body.root.position).clone();
+      at.y = this.place === 'away' ? 1.15 : this.place === 'desk' && this.state !== 'working' ? 1.6 : 1.95;
+      at.project(camera);
+      const half = this.tag.offsetWidth / 2;
+      const x = Math.min(Math.max((at.x + 1) / 2 * width, half + 2), width - half - 2);
+      this.tag.style.transform = `translate(${x}px, ${(1 - at.y) / 2 * height}px) translate(-50%, -100%)`;
+    }
+  }
+
+  const workers = initialStaff.map((info, i) => new Worker(info, i));
+
+  // ---- 그리기
+  let width = 0;
+  let height = 0;
+  function resize() {
+    const w = stage.clientWidth;
+    const h = stage.clientHeight;
+    if (!w || !h || (w === width && h === height)) return;
+    width = w;
+    height = h;
+    renderer.setSize(w, h, false);
+    camera.aspect = w / h;
+    camera.fov = 2 * Math.atan(Math.tan(22.6 * Math.PI / 180) / camera.aspect) * 180 / Math.PI;   // 어떤 비율에서도 방의 폭이 다 보이게
+    camera.updateProjectionMatrix();
+  }
+  new ResizeObserver(resize).observe(stage);
+
+  let running = false;
+  let last = 0;
+  let time = 0;
+  let light = 1;
+  function frame(now) {
+    if (!running) return;
+    requestAnimationFrame(frame);
+    if (now - last < FRAME_MS - 4) return;
+    const dt = Math.min((now - last) / 1000, 0.1);
+    last = now;
+    time += dt;
+    resize();
+
+    for (const w of workers) w.animate(dt, time);
+
+    const nearDoor = workers.some((w) => w.walking && Math.abs(w.body.root.position.x - DOOR.x) < 1.6);
+    const open = nearDoor ? -1.5 : 0;
+    doorPivot.rotation.y += (open - doorPivot.rotation.y) * (1 - Math.exp(-dt * 8));
+
+    // 모두 퇴근하면 불을 어둡게
+    const target = workers.some((w) => w.place !== 'away') ? 1 : 0.45;
+    light += (target - light) * (1 - Math.exp(-dt * 2));
+    ambient.intensity = 1.6 * light;
+    sun.intensity = 2 * light;
+
+    const d = new Date();
+    minuteHand.rotation.z = -d.getMinutes() / 60 * Math.PI * 2;
+    hourHand.rotation.z = -((d.getHours() % 12) + d.getMinutes() / 60) / 12 * Math.PI * 2;
+
+    for (let i = floaters.length - 1; i >= 0; i--) {
+      const f = floaters[i];
+      f.age += dt / 2.4;
+      f.sprite.position.y += dt * 0.4;
+      f.sprite.position.x += Math.sin(time * 2 + f.sway) * dt * 0.12;
+      f.sprite.material.opacity = Math.min(1, f.age * 6) * Math.min(1, (1 - f.age) * 2);
+      if (f.age >= 1) {
+        scene.remove(f.sprite);
+        f.sprite.material.dispose();
+        floaters.splice(i, 1);
+      }
+    }
+
+    renderer.render(scene, camera);
+    for (const w of workers) w.updateTag(width, height);
+  }
+
+  return {
+    update(staff) {
+      let order = 0;
+      for (const w of workers) {
+        const info = staff.find((s) => s.key === w.key);
+        if (info) w.set(info.state, info.state !== w.state ? order++ : 0);
+      }
+    },
+    setRunning(on) {
+      if (on === running) return;
+      running = on;
+      if (on) {
+        last = performance.now();
+        requestAnimationFrame(frame);
+      }
+    },
+  };
+}

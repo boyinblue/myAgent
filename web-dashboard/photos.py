@@ -254,6 +254,31 @@ def monthly_photo_counts():
         conn.close()
 
 
+ON_THIS_DAY_PER_YEAR = 3
+
+
+def photos_on_this_day(today):
+    """지난 해들의 같은 날 찍은 사진·동영상. {연도: {"total": 수, "items": 좋아요한 것 먼저 몇 장}}. 민감 사진은 제외합니다."""
+    conn, _ = _db()
+    if conn is None:
+        return {}
+    try:
+        seed = int(today.strftime("%Y%m%d"))  # 하루 동안은 같은 사진이 나오게
+        years = {}
+        for r in conn.execute(
+                f"""{SUMMARY_SELECT} WHERE substr(p.taken_at, 6, 5) = ? AND substr(p.taken_at, 1, 4) < ? AND NOT {SENSITIVE_SQL}
+                    AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
+                    ORDER BY liked DESC, shuffle_key(p.id, {seed})""",
+                (today.strftime("%m-%d"), today.strftime("%Y"))):
+            year = years.setdefault(int(r["taken_at"][:4]), {"total": 0, "items": []})
+            year["total"] += 1
+            if len(year["items"]) < ON_THIS_DAY_PER_YEAR:
+                year["items"].append(_photo_summary(conn, r, False))
+        return years
+    finally:
+        conn.close()
+
+
 @bp.route("/api/photos/facets")
 def api_photo_facets():
     if not _auth["is_authenticated"]():
