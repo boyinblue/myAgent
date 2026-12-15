@@ -17,7 +17,7 @@ concurrency:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
@@ -47,6 +47,12 @@ jobs:
             CURRENT_PROJECT_VERSION=${{ github.run_number }} \
             | tee build.log | grep -E "error:|warning:|BUILD (SUCCEEDED|FAILED)" || true
           test -d build/Build/Products/Release-iphoneos/MyAgentPhotos.app
+
+      - name: 동적 라이브러리가 앱에 들어 있는지 확인
+        run: bash ci/check_embedded.sh build/Build/Products/Release-iphoneos/MyAgentPhotos.app
+
+      - name: 시뮬레이터에서 실행해 보기 (바로 죽으면 실패)
+        run: bash ci/smoke_test.sh
 
       - name: IPA 묶기
         run: |

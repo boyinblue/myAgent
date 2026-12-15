@@ -32,6 +32,7 @@ targets:
     sources: [MyAgentPhotos]
     dependencies:
       - package: AMSMB2
+        embed: true       # 동적 라이브러리라 앱에 넣지 않으면 실행하자마자 죽음 (dyld: Library not loaded)
       - package: Citadel
       - package: swift-nio
         product: NIOCore
