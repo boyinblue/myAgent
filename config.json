@@ -145,6 +145,7 @@
   },
   "photo_index": {
     "db": "./archive/photo_index.db",
+    "sensitive_until_year": 2015,
     "media": [
       {
         "name": "SSD",
@@ -169,7 +170,7 @@
     "max_side": 1024,
     "timeout": 180,
     "max_tags": 12,
-    "skip_sensitive": true
+    "skip_sensitive": false
   },
   "log_level": "INFO"
 }

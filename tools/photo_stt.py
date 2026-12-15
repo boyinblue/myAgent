@@ -9,7 +9,7 @@
 - 음성 인식 모델은 LLM Dashboard 관리자가 미리 올려 두어야 합니다 (안 올라가 있으면 시작하지 않음).
 - 이미 인식한 동영상은 건너뛰므로 중간에 멈춰도 다시 실행하면 이어서 합니다.
 - 원본 매체가 없어도 H.264 변환본(.runtime/video_compat)이 있으면 그것으로 인식합니다.
-- 민감 동영상은 건너뜁니다 (photo_ai.skip_sensitive).
+- config.json 의 photo_ai.skip_sensitive 가 true 면 민감 동영상은 건너뜁니다.
 
 사용법:
     python tools/photo_stt.py run [--limit N] [--redo]   # 아직 인식하지 않은 동영상을 짧은 것부터

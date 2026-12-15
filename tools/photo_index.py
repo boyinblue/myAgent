@@ -23,6 +23,7 @@
                                                       # (scan 이 끝나면 별도 백그라운드 작업으로 자동 시작, 로그 logs/video_transcode.log)
     python tools/photo_index.py thumbs [--workers 3]   # 미리보기 썸네일 미리 만들기 (scan 끝에 자동 실행)
     python tools/photo_index.py quality               # 선명도·노출 점수 계산 (비슷한 사진 추천용)
+    python tools/photo_index.py mark-old [--apply]    # 설정한 해(sensitive_until_year)까지의 사진을 모두 민감 사진으로
 """
 
 import argparse
@@ -820,6 +821,53 @@ def iter_files(root, excludes, extensions):
                 yield Path(dirpath) / fn, ext
 
 
+_NAME_DATE = re.compile(r"(?<!\d)((?:19|20)\d{2})[-_.]?(?:0[1-9]|1[0-2])[-_.]?(?:[0-2]\d|3[01])(?!\d)")
+_NAME_EPOCH_MS = re.compile(r"^(1\d{12})(?!\d)")          # 카카오톡 등이 붙이는 이름 (1436140918314.jpeg)
+_YEAR_FOLDER = re.compile(r"(?:^|/)(\d{2})년도")           # Pictures/15년도/...
+
+
+def is_old_photo(taken_at, files, until_year):
+    """until_year 년까지 찍은 사진인지. 촬영일이 없으면 파일 이름·폴더·수정일 중 하나라도 그때를 가리키면 그렇게 봅니다.
+    files: [(rel_path, modified_at), ...]"""
+    if taken_at:
+        return int(taken_at[:4]) <= until_year
+    years = []
+    for rel, modified in files:
+        name = rel.rsplit("/", 1)[-1]
+        years += [int(y) for y in _NAME_DATE.findall(name)]
+        years += [datetime.fromtimestamp(int(ms) / 1000).year for ms in _NAME_EPOCH_MS.findall(name)]
+        years += [2000 + int(y) for y in _YEAR_FOLDER.findall(rel)]
+        if modified:
+            years.append(int(modified[:4]))
+    return bool(years) and min(years) <= until_year
+
+
+def mark_sensitive(conn, shas):
+    ts = now_iso()
+    conn.executemany("""INSERT INTO photo_flags (sha256, sensitive, updated_at) VALUES (?, 1, ?)
+                        ON CONFLICT(sha256) DO UPDATE SET sensitive = 1, updated_at = excluded.updated_at""",
+                     [(s, ts) for s in shas])
+
+
+def cmd_mark_old(conn, cfg, apply):
+    """설정한 해까지의 사진을 모두 민감 사진으로 지정합니다. 직접 민감 해제한 사진도 다시 지정되므로 자동으로 실행하지 않습니다."""
+    until = cfg.get("sensitive_until_year")
+    if not until:
+        print("[!] config.json 의 photo_index.sensitive_until_year 가 없습니다.")
+        return
+    files = defaultdict(list)
+    for r in conn.execute("""SELECT f.photo_id, f.rel_path, f.modified_at FROM photo_files f
+                             JOIN photos p ON p.id = f.photo_id WHERE p.taken_at IS NULL"""):
+        files[r["photo_id"]].append((r["rel_path"], r["modified_at"]))
+    rows = conn.execute("""SELECT p.id, p.sha256, p.taken_at FROM photos p WHERE NOT EXISTS
+                           (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.sensitive = 1)""").fetchall()
+    shas = [r["sha256"] for r in rows if is_old_photo(r["taken_at"], files[r["id"]], until)]
+    if apply:
+        mark_sensitive(conn, shas)
+        conn.commit()
+    print(f"[{'+' if apply else 'i'}] {until}년까지의 사진 {len(shas):,}장을 민감 사진으로 " + ("지정했습니다." if apply else "지정할 예정입니다 (--apply 로 실행)."))
+
+
 def carry_flags(conn, old_photo_id, new_photo_id):
     """같은 경로의 파일 내용이 바뀌었을 때(다른 프로그램에서 회전·편집 등) 예전 사진의 민감 표시·좋아요·설명과
     사람이 붙인 태그·관련 링크를 새 사진으로 옮깁니다. 보기 회전(rotation)은 파일 자체가 바뀌었으니 옮기지 않습니다.
@@ -912,6 +960,11 @@ def scan_medium(conn, m, cfg, limit=0):
                 stats["new_photos"] += 1
                 if meta.get("error"):
                     stats["analyze_errors"] += 1
+                # 새로 들어온 사진만 봅니다. 나중에 사람이 민감 해제하면 다음 스캔에도 그대로 둡니다
+                until = cfg.get("sensitive_until_year")
+                if until and is_old_photo(meta.get("taken_at"), [(rel, mtime)], until):
+                    mark_sensitive(conn, [digest])
+                    stats["marked_sensitive"] += 1
             conn.execute(
                 """INSERT INTO photo_files (photo_id, media_id, rel_path, file_name, extension, size_bytes,
                        modified_at, changed_at, missing, first_seen_at, last_seen_at)
@@ -1729,6 +1782,8 @@ def main():
     p_sim.add_argument("--max-distance", type=int, default=6)
     p_sim.add_argument("--limit", type=int, default=20)
     sub.add_parser("pairs", help="비슷한 사진 쌍 다시 계산")
+    p_old = sub.add_parser("mark-old", help="설정한 해까지의 사진을 모두 민감 사진으로 지정")
+    p_old.add_argument("--apply", action="store_true", help="몇 장인지만 보지 않고 실제로 지정")
     sub.add_parser("trash", help="정리(격리 폴더로 이동)한 묶음 목록")
     p_purge = sub.add_parser("purge-trash", help="오래된 정리 파일을 완전히 삭제 (되돌릴 수 없음)")
     p_purge.add_argument("--days", type=int, default=30)
@@ -1793,6 +1848,8 @@ def main():
         compute_similar_pairs(conn)
     elif args.cmd == "similar":
         cmd_similar(conn, args.max_distance, args.limit)
+    elif args.cmd == "mark-old":
+        cmd_mark_old(conn, cfg, args.apply)
     elif args.cmd == "trash":
         cmd_trash(conn)
     elif args.cmd == "purge-trash":

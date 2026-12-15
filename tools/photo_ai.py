@@ -6,7 +6,7 @@
   주소·모델은 config.json 의 photo_ai, 토큰은 .env 의 LLM_DASHBOARD_TOKEN.
 - 모델은 LLM Dashboard 관리자가 미리 올려 두어야 합니다 (안 올라가 있으면 409).
 - 이미 분석한 사진은 건너뛰므로 중간에 멈춰도 다시 실행하면 이어서 합니다.
-- 민감 사진(photo_flags.sensitive)은 기본으로 건너뜁니다.
+- config.json 의 photo_ai.skip_sensitive 가 true(기본)면 민감 사진(photo_flags.sensitive)은 건너뜁니다.
 
 사용법:
     python tools/photo_ai.py models                      # LLM Dashboard 모델 목록과 상태
