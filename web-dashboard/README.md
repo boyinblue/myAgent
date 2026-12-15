@@ -61,7 +61,7 @@ myAgent/
 ## Dashboard 탭의 사무실
 
 이 PC에서 도는 서비스를 직원으로 보여줍니다. 작업이 있으면 출근해서 일하고, 끝나면 5분 동안 자리에서 자다가
-그 사이 새 작업이 없으면 퇴근합니다. 직원을 추가하려면 `office.py`의 `STAFF`와 `static/office.js`의 `LOOKS`에 넣습니다 (자리는 8개).
+그 사이 새 작업이 없으면 퇴근합니다. 직원을 추가하려면 `office.py`의 `STAFF`와 `static/office.js`의 `LOOKS`에 넣습니다 (자리는 8개라, 더 늘리려면 `office.js`의 `ROWS`에 줄을 추가).
 
 | 직원 | 서비스 | 작업 중으로 보는 기준 |
 |------|--------|------|
@@ -72,6 +72,16 @@ myAgent/
 | Cloud | Drive 동기화 | `sync_gdrive.sh` 실행 여부 |
 | Porter | 아이폰 사진 접수 | 최근 1분 안에 받은 사진 |
 | Echo | 텔레그램 응대 | 최근 20초 안의 챗봇 응답 |
+| Scribe | 동영상 음성 자막 | `.runtime/photo_stt.lock` |
+
+자리(또는 목록의 "부르기")를 누르면 그 서비스를 바로 시작합니다. 할 일이 없으면 와서 자다가 5분 뒤 퇴근합니다.
+Crawler·Porter·Echo 외에는 관리자 로그인이 필요합니다. Porter와 Echo는 각각 아이폰 앱과 텔레그램에서 일이 들어와야 합니다.
+
+## 동영상 음성 자막
+
+`tools/photo_stt.py`가 LLM Dashboard의 Whisper로 동영상의 말소리를 인식해 `photo_index.db`의 `photos.subtitle`에 저장합니다.
+한 줄에 한 마디씩 `00:00:03.200 --> 00:00:05.100 내용` 형식입니다 (NULL은 아직, 빈 문자열은 말소리 없음).
+매일 사진 스캔이 끝나면 새 동영상을 이어서 인식합니다. LLM Dashboard 관리자 탭에서 `whisper-large-v3-turbo`를 올려 두어야 합니다.
 
 ## 실행 방법
 

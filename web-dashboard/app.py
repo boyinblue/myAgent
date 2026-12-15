@@ -159,7 +159,7 @@ import photos as _photos  # noqa: E402
 from phone_upload import register_phone_routes  # 아이폰 앱 사진 업로드 API
 register_phone_routes(app, start_scan=_photos._start_scan, scan_running=_photos.pix.scan_running)
 from office import register_office_routes  # Dashboard 탭 사무실(서비스 작업 상태) API
-register_office_routes(app, is_authenticated)
+register_office_routes(app, is_authenticated, is_admin)
 
 
 @app.route('/api/admin/login', methods=['POST'])

@@ -15,10 +15,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-from flask import Blueprint, jsonify, request, send_file
+from flask import Blueprint, Response, jsonify, request, send_file
 
 import photo_ai
 import photo_share
+import photo_stt
 import photo_dedupe
 import photo_index as pix
 
@@ -119,15 +120,16 @@ def _filters():
         folder = a["folder"].rstrip("/").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         params.append(folder + "/%")
     if a.get("q"):
-        # 파일 경로, LLM 분석 설명·사진 속 글자, 키워드, 사람이 쓴 설명, 관련 링크 제목·주소에서 찾습니다
+        # 파일 경로, LLM 분석 설명·사진 속 글자, 키워드, 사람이 쓴 설명, 동영상 자막, 관련 링크 제목·주소에서 찾습니다
         where.append("""(EXISTS (SELECT 1 FROM photo_files f2 WHERE f2.photo_id = p.id AND f2.missing = 0 AND f2.rel_path LIKE ?)
                          OR EXISTS (SELECT 1 FROM photo_ai ai WHERE ai.sha256 = p.sha256
                                     AND (ai.caption LIKE ? OR ai.text_in_image LIKE ?))
                          OR EXISTS (SELECT 1 FROM photo_tags t WHERE t.sha256 = p.sha256 AND t.tag LIKE ?)
                          OR EXISTS (SELECT 1 FROM photo_flags fq WHERE fq.sha256 = p.sha256 AND fq.note LIKE ?)
                          OR EXISTS (SELECT 1 FROM photo_links lq WHERE lq.sha256 = p.sha256
-                                    AND (lq.title LIKE ? OR lq.url LIKE ?)))""")
-        params += [f"%{a['q']}%"] * 7
+                                    AND (lq.title LIKE ? OR lq.url LIKE ?))
+                         OR p.subtitle LIKE ?)""")
+        params += [f"%{a['q']}%"] * 8
     if a.get("tag"):
         where.append("EXISTS (SELECT 1 FROM photo_tags t WHERE t.sha256 = p.sha256 AND t.tag = ?)")
         params.append(a["tag"].strip().lower())
@@ -1502,6 +1504,25 @@ def api_photo_video(photo_id):
         mime = PLAYABLE_VIDEO.get(src.suffix.lower(), row["mime_type"] or "application/octet-stream")
         resp = send_file(src, mimetype=mime, conditional=True, as_attachment=download, download_name=src.name)
         resp.headers["Cache-Control"] = "no-store" if row["sensitive"] else "private, max-age=3600"
+        return resp
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/<int:photo_id>/subtitle.vtt")
+def api_photo_subtitle(photo_id):
+    """음성 인식 자막 (WebVTT)."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "not found"}), 404
+    try:
+        row = _get_visible_photo(conn, photo_id)
+        if row is None or not row["subtitle"]:
+            return jsonify({"error": "not found"}), 404
+        resp = Response(photo_stt.subtitle_to_vtt(row["subtitle"]), mimetype="text/vtt")
+        resp.headers["Cache-Control"] = "no-store"
         return resp
     finally:
         conn.close()

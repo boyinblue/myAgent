@@ -4,6 +4,7 @@
 //   working                 타자를 치고 작업 아이콘이 떠오름
 //   sleeping                책상에 엎드려 잠 (서버가 5분 뒤 off 로 바꿈)
 //   working/sleeping → off  일어나서 문으로 퇴근
+// 자리를 누르면 그 직원을 부릅니다 (POST /api/office/call): 할 일이 있으면 시작하고, 없으면 와서 자다가 퇴근합니다.
 // 화면을 처음 열 때는 이미 와 있는 직원을 걸어 들어오게 하지 않고 바로 자리에 둡니다.
 
 const THREE_URL = 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.min.js';
@@ -19,6 +20,7 @@ const LOOKS = {
   cloud: { shirt: '#0891b2', hair: '#e5e7eb', skin: '#f2c9a5', style: 'short', icons: ['☁️', '🔄'] },
   porter: { shirt: '#16a34a', hair: '#78350f', skin: '#dba57b', style: 'cap', icons: ['📱', '📦'] },
   echo: { shirt: '#ca8a04', hair: '#4c1d95', skin: '#f6d3b3', style: 'bun', icons: ['💬', '✉️'] },
+  scribe: { shirt: '#be123c', hair: '#713f12', skin: '#e8b48a', style: 'long', icons: ['🎙️', '📝'] },
 };
 const FALLBACK_LOOK = { shirt: '#64748b', hair: '#111827', skin: '#f2c9a5', style: 'short', icons: ['⚙️'] };
 
@@ -31,6 +33,7 @@ const SEAT_BACK = 0.85;      // 책상 중심에서 의자까지
 const stage = document.getElementById('officeStage');
 const staffList = document.getElementById('officeStaff');
 const summary = document.getElementById('officeSummary');
+const toastBox = document.getElementById('officeToast');
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 
 let active = false;
@@ -53,13 +56,17 @@ function whenText(iso) {
 function statusText(s) {
   if (s.state === 'working') return `작업 중${s.detail ? ` · ${s.detail}` : ''}`;
   if (s.state === 'sleeping') return `취침 중 · ${Math.max(1, Math.ceil(s.leave_in / 60))}분 안에 일이 없으면 퇴근`;
+  if (s.detail) return `퇴근 · ${s.detail}`;
   return `퇴근${s.last_active ? ` · 마지막 작업 ${whenText(s.last_active)}` : ''}`;
 }
 
 function renderStaff(staff) {
+  const focused = document.activeElement?.dataset?.call;   // 5초마다 다시 그려도 키보드 초점 유지
   staffList.innerHTML = staff.map((s) => `<li title="${escapeHtml(statusText(s))}">
       <span class="office-dot ${escapeHtml(s.state)}"></span>
-      <span><b>${escapeHtml(s.name)}</b> ${escapeHtml(s.role)}<span class="st">${escapeHtml(statusText(s))}</span></span></li>`).join('');
+      <span><b>${escapeHtml(s.name)}</b> ${escapeHtml(s.role)}<span class="st">${escapeHtml(statusText(s))}</span></span>
+      ${s.state === 'working' ? '' : `<button type="button" data-call="${escapeHtml(s.key)}">부르기</button>`}</li>`).join('');
+  if (focused) staffList.querySelector(`[data-call="${CSS.escape(focused)}"]`)?.focus();
   const n = (state) => staff.filter((s) => s.state === state).length;
   summary.textContent = `작업 ${n('working')} · 취침 ${n('sleeping')} · 퇴근 ${n('off')}`;
 }
@@ -68,6 +75,48 @@ function stageMessage(text) {
   stage.innerHTML = '';
   stage.appendChild(Object.assign(document.createElement('div'), { className: 'office-msg', textContent: text }));
 }
+
+// ---------------------------------------------------------------- 직원 부르기
+
+let toastTimer = null;
+
+function toast(text) {
+  toastBox.textContent = text;
+  toastBox.classList.add('on');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastBox.classList.remove('on'), 5000);
+}
+
+const calling = new Set();
+
+async function callStaff(key, name, afterLogin = false) {
+  if (calling.has(key)) return;
+  calling.add(key);
+  if (!afterLogin) toast(`${name}에게 연락하는 중...`);
+  let needLogin = false;
+  try {
+    const resp = await fetch('/api/office/call', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key }),
+    });
+    const data = await resp.json();
+    needLogin = Boolean(data.admin_required) && !afterLogin;
+    if (!needLogin) toast(`${name}: ${data.error || data.message}`);
+    if (resp.ok) poll();
+  } catch (e) {
+    toast(`${name}을(를) 부르지 못했습니다: ${e.message}`);
+  } finally {
+    calling.delete(key);
+  }
+  if (needLogin) {
+    toast('이 직원은 관리자만 부를 수 있습니다.');
+    if (await window.adminLogin()) callStaff(key, name, true);
+  }
+}
+
+staffList.addEventListener('click', (ev) => {
+  const btn = ev.target.closest('[data-call]');
+  if (btn) callStaff(btn.dataset.call, btn.closest('li').querySelector('b').textContent);
+});
 
 async function poll() {
   if (polling) return;
@@ -216,14 +265,7 @@ function createScene(THREE, initialStaff) {
   const hourHand = hand(0.05, 0.22);
   const minuteHand = hand(0.035, 0.33);
 
-  // 휴게 공간 (앞줄 오른쪽 빈자리)과 화분
-  const lounge = new THREE.Group();
-  lounge.position.set(5, 0, 2.6);
-  scene.add(lounge);
-  cyl(lounge, 0.6, 0.6, 0.06, '#f8fafc', 0, 0.6, 0);
-  cyl(lounge, 0.06, 0.06, 0.6, '#475569', 0, 0.3, 0);
-  cyl(lounge, 0.09, 0.07, 0.15, '#ef4444', 0.2, 0.7, 0.1);
-  for (const x of [-1, 1]) cyl(lounge, 0.3, 0.26, 0.4, '#f59e0b', x, 0.2, 0.1);
+  // 화분
   for (const [x, z] of [[6.5, -4.1], [-6.5, 4], [-6.5, -4.1]]) {
     cyl(scene, 0.25, 0.18, 0.4, '#f1f5f9', x, 0.2, z);
     ball(scene, 0.38, '#3f8f4f', x, 0.75, z);
@@ -304,6 +346,7 @@ function createScene(THREE, initialStaff) {
     return { root, legL, legR, torso, armL, armR, bag, head, eyes };
   }
 
+  const hitMaterial = new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false });
   const label = () => stage.appendChild(Object.assign(document.createElement('div'), { className: 'office-tag' }));
 
   // ---- 떠오르는 아이콘 (작업 아이콘, Zzz)
@@ -320,6 +363,7 @@ function createScene(THREE, initialStaff) {
     constructor(info, index) {
       this.key = info.key;
       this.name = info.name;
+      this.role = info.role;
       this.look = LOOKS[info.key] || FALLBACK_LOOK;
       const x = COLUMNS[index % COLUMNS.length];
       const z = ROWS[Math.floor(index / COLUMNS.length) % ROWS.length];
@@ -331,6 +375,11 @@ function createScene(THREE, initialStaff) {
       this.path = [                       // 문 밖 → 통로 → 책상 사이 → 자리
         new THREE.Vector3(DOOR.x - 1.4, 0, DOOR.z), new THREE.Vector3(DOOR.x + 0.4, 0, DOOR.z),
         new THREE.Vector3(side, 0, 0), new THREE.Vector3(side, 0, this.seat.z), this.seat];
+      // 누를 수 있는 범위: 책상과 의자를 감싸는 보이지 않는 상자
+      this.hit = new THREE.Mesh(new THREE.BoxGeometry(2.3, 1.7, 2), hitMaterial);
+      this.hit.position.set(x, 0.85, z - 0.4);
+      this.hit.userData.worker = this;
+      scene.add(this.hit);
       this.pose = { leg: 0, lean: 0, arm: 0, spread: 0, headX: 0, headZ: 0 };
       this.phase = index * 1.7;
       this.delay = 0;
@@ -457,6 +506,23 @@ function createScene(THREE, initialStaff) {
   }
 
   const workers = initialStaff.map((info, i) => new Worker(info, i));
+
+  // ---- 자리 누르기
+  const raycaster = new THREE.Raycaster();
+  function workerAt(ev) {
+    const r = renderer.domElement.getBoundingClientRect();
+    raycaster.setFromCamera(new THREE.Vector2((ev.clientX - r.left) / r.width * 2 - 1, 1 - (ev.clientY - r.top) / r.height * 2), camera);
+    return raycaster.intersectObjects(workers.map((w) => w.hit))[0]?.object.userData.worker;
+  }
+  renderer.domElement.addEventListener('pointermove', (ev) => {
+    const w = workerAt(ev);
+    renderer.domElement.style.cursor = w ? 'pointer' : '';
+    renderer.domElement.title = w ? `${w.name} 부르기 (${w.role})` : '';
+  });
+  renderer.domElement.addEventListener('click', (ev) => {
+    const w = workerAt(ev);
+    if (w) callStaff(w.key, w.name);
+  });
 
   // ---- 그리기
   let width = 0;

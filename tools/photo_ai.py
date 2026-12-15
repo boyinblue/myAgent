@@ -11,6 +11,7 @@
 사용법:
     python tools/photo_ai.py models                      # LLM Dashboard 모델 목록과 상태
     python tools/photo_ai.py analyze [--limit N] [--model M] [--type image|video] [--retry-errors] [--redo] [--rehint]
+    (실패한 사진은 하루 뒤 analyze 때 다시 시도합니다. --retry-errors 는 바로 다시)
     python tools/photo_ai.py one <photo_id>              # 사진 하나 분석해 결과 출력 (시험용)
     python tools/photo_ai.py stats                       # 분석 진행 상황
     python tools/photo_ai.py retag                       # 키워드 규칙을 바꾼 뒤 저장된 결과에 다시 적용 (모델 호출 없음)
@@ -23,6 +24,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -32,6 +34,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import photo_index as pix  # noqa: E402
 
 AI_LOCK = pix.PROJECT_ROOT / ".runtime" / "photo_ai.lock"
+AI_LOG = pix.PROJECT_ROOT / "logs" / "photo_ai.log"
+RETRY_ERRORS_AFTER_DAYS = 1   # 실패한 사진을 다시 시도하기까지
 DEFAULTS = {
     "base_url": "http://192.168.0.52:8770/v1",
     "model": "",            # 비우면 올라가 있는 비전 모델 중 첫 번째
@@ -325,7 +329,23 @@ def _extract_json(text):
             return json.loads(text[start:end + 1])
         except ValueError:
             pass
-    return None
+    return _salvage_json(text)
+
+
+def _salvage_json(text):
+    """깨진 JSON(같은 글자를 되풀이하다 끊김, 쉼표 대신 세미콜론 등)에서 온전한 항목만 건집니다. caption 이 없으면 None."""
+    out = {}
+    for key, value in re.findall(r'"(caption|category|place|activity|text)"\s*:\s*("(?:[^"\\]|\\.)*")', text, flags=re.S):
+        try:
+            out.setdefault(key, json.loads(value, strict=False))
+        except ValueError:
+            pass
+    for key, value in re.findall(r'"(people|tags)"\s*:\s*(\[[^\[\]]*\])', text):
+        try:
+            out.setdefault(key, json.loads(value))
+        except ValueError:
+            pass
+    return out if str(out.get("caption") or "").strip() else None
 
 
 def normalize_tags(tags, max_tags):
@@ -494,16 +514,29 @@ def _analyze_with_reconnect(conn, cfg, photo_id, src, model):
     raise AssertionError("unreachable")
 
 
-def cmd_analyze(conn, cfg, pcfg, args):
-    model = pick_model(cfg, args.model)
+def start_background():
+    """분석을 백그라운드로 띄웁니다. 설치된 서비스(myagent-photo-ai)가 있으면 그것을, 없으면 임시 서비스로."""
+    try:
+        r = subprocess.run(["systemctl", "--user", "start", "--no-block", "myagent-photo-ai.service"],
+                           capture_output=True, text=True, timeout=10)
+        if r.returncode == 0:
+            return "systemd"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return pix.run_background("myagent-photo-ai-once", AI_LOG, [sys.executable, "-u", str(Path(__file__).resolve()), "analyze"])
+
+
+def todo(conn, cfg, args=None):
+    """분석할 사진 id 목록 (좋아요한 것, 최근 찍은 것부터). 실패한 사진은 하루가 지나면 다시 시도합니다."""
     where = ["p.error IS NULL", "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"]
     if getattr(args, "rehint", False):
         # 참고 정보 없이 분석한 사진 중 지금은 참고 정보가 있는 것만 (폴더·파일 이름, 사람이 쓴 설명 등)
         where.append("EXISTS (SELECT 1 FROM photo_ai a WHERE a.sha256 = p.sha256 AND a.caption IS NOT NULL AND a.hints IS NULL)")
-    elif not args.redo:
-        where.append("NOT EXISTS (SELECT 1 FROM photo_ai a WHERE a.sha256 = p.sha256 AND "
-                     + ("a.caption IS NOT NULL)" if args.retry_errors else "1=1)"))
-    if args.type:
+    elif not getattr(args, "redo", False):
+        recent = "" if getattr(args, "retry_errors", False) else \
+            f" OR datetime(a.analyzed_at) >= datetime('now', '-{RETRY_ERRORS_AFTER_DAYS} day')"
+        where.append(f"NOT EXISTS (SELECT 1 FROM photo_ai a WHERE a.sha256 = p.sha256 AND (a.caption IS NOT NULL{recent}))")
+    if getattr(args, "type", None):
         where.append(f"COALESCE(p.media_type, 'image') = '{args.type}'")
     if cfg["skip_sensitive"]:
         where.append("NOT EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.sensitive = 1)")
@@ -512,11 +545,31 @@ def cmd_analyze(conn, cfg, pcfg, args):
                         f"ORDER BY {liked} DESC, p.taken_at IS NULL, p.taken_at DESC, p.id DESC").fetchall()
     if getattr(args, "rehint", False):
         rows = [r for r in rows if photo_hints(conn, r["id"])]
-    if args.limit:
-        rows = rows[:args.limit]
+    return rows
+
+
+def cmd_analyze(conn, cfg, pcfg, args):
+    """목록을 다 분석하면 그사이 새로 스캔된 사진이 있는지 다시 보고, 있으면 이어서 합니다."""
+    model = pick_model(cfg, args.model)
+    tried = set()
+    while True:
+        rows = [r for r in todo(conn, cfg, args) if r["id"] not in tried]
+        if args.limit:
+            rows = rows[:args.limit]
+        if not rows and tried:
+            return
+        tried.update(r["id"] for r in rows)
+        finished = _analyze_rows(conn, cfg, pcfg, args, model, rows)
+        if not finished or args.limit or not rows:
+            return
+
+
+def _analyze_rows(conn, cfg, pcfg, args, model, rows):
+    """rows 를 차례로 분석합니다. 중간에 멈췄으면 False."""
     print(f"[*] 모델 {model} 로 {len(rows)}장 분석 ({cfg['base_url']})", flush=True)
     roots = pix._connected_roots(pcfg)
     done = failed = no_source = streak = 0
+    finished = True
     t0 = time.time()
     for n, r in enumerate(rows, 1):
         src = pix._find_source(conn, roots, r["id"])
@@ -532,12 +585,14 @@ def cmd_analyze(conn, cfg, pcfg, args):
         except LLMError as exc:
             if exc.fatal:
                 print(f"[!] 중단: {exc}")
+                finished = False
                 break
             failed += 1
             streak += 1
             print(f"[!] {r['id']} ({src.name}): {exc}", flush=True)
             if streak >= STOP_AFTER_CONSECUTIVE_FAILURES:
                 print(f"[!] {streak}장 연속 실패해 중단합니다. 모델·서버 상태를 확인하세요.")
+                finished = False
                 break
         if n % 20 == 0:
             el = time.time() - t0
@@ -545,7 +600,7 @@ def cmd_analyze(conn, cfg, pcfg, args):
             print(f"[*] {n}/{len(rows)} ({el / n:.1f}초/장, 남은 시간 약 {left / 3600:.1f}시간) "
                   f"완료 {done}, 실패 {failed}, 매체 없음 {no_source}", flush=True)
     print(f"[+] 분석 끝 ({time.time() - t0:.0f}초): 완료 {done}, 실패 {failed}, 매체 없음 {no_source}")
-    return done
+    return finished
 
 
 def cmd_one(conn, cfg, pcfg, photo_id, model_override):
@@ -610,7 +665,7 @@ def main():
     p_a.add_argument("--limit", type=int, default=0)
     p_a.add_argument("--model", help="config.json 의 photo_ai.model 대신 이 모델")
     p_a.add_argument("--type", choices=["image", "video"], help="사진만 또는 동영상(대표 장면)만")
-    p_a.add_argument("--retry-errors", action="store_true", help="예전에 실패한 사진도 다시")
+    p_a.add_argument("--retry-errors", action="store_true", help="실패한 지 하루가 안 된 사진도 바로 다시")
     p_a.add_argument("--redo", action="store_true", help="이미 분석한 사진도 모두 다시")
     p_a.add_argument("--rehint", action="store_true", help="참고 정보 없이 분석했지만 지금은 참고 정보가 있는 사진만 다시")
     p_a.add_argument("-v", "--verbose", action="store_true", help="사진마다 결과 출력")

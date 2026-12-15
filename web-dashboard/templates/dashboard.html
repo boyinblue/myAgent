@@ -294,7 +294,7 @@
     .photo-notes .photo-notes-hint { color: #64748b; font-size: 11px; margin: 2px 0 0; }
     .photo-notes .photo-notes-buttons { display: flex; gap: 6px; margin-top: 8px; }
     .photo-cell .photo-video-badge { position: absolute; top: 4px; left: 32px; background: rgba(15,23,42,0.75); color: #fff; font-size: 11px; padding: 1px 6px; border-radius: 10px; }
-    .photo-viewer-image video { max-width: 100%; max-height: 92vh; background: #000; }
+    .photo-viewer-image video { max-width: 100%; max-height: 100%; background: #000; }
     .photo-video-note { position: absolute; left: 0; right: 0; bottom: 16px; text-align: center; color: #fff; font-size: 13px; }
     .photo-video-note a { color: #a5b4fc; margin-left: 8px; }
     .photo-viewer-image { position: relative; }
@@ -313,8 +313,9 @@
     .photo-map-picked { margin-top: 12px; }
     .photo-map-picked .photo-grid { grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); }
     .photo-viewer { position: fixed; inset: 0; background: rgba(15,23,42,0.85); z-index: 1200; display: flex; align-items: center; justify-content: center; }
-    .photo-viewer-body { position: relative; background: #fff; border-radius: 10px; width: min(1200px, 95vw); max-height: 92vh; display: flex; overflow: hidden; }
-    .photo-viewer-image { flex: 1; background: #0f172a; display: flex; align-items: center; justify-content: center; min-height: 300px; overflow: hidden; }
+    .photo-viewer-body { position: relative; background: #fff; border-radius: 10px; width: min(1200px, 95vw); height: 92vh; display: flex; overflow: hidden; }
+    .photo-viewer-image { flex: 1; min-width: 0; min-height: 0; background: #0f172a; display: flex; align-items: center; justify-content: center; overflow: hidden; touch-action: none; }
+    .photo-viewer-image.video { touch-action: auto; }
     #photoViewerImg { transform-origin: center center; touch-action: none; user-select: none; cursor: zoom-in; will-change: transform; }
     #photoViewerImg.zoomed { cursor: grab; }
     #photoViewerImg.dragging { cursor: grabbing; }
@@ -324,8 +325,8 @@
     .photo-zoom-ctl button:hover { background: rgba(255,255,255,0.15); opacity: 1; }
     .photo-zoom-ctl span { color: #e2e8f0; font-size: 12px; min-width: 42px; text-align: center; font-variant-numeric: tabular-nums; }
     .photo-viewer-image.video .photo-zoom-ctl { display: none; }
-    .photo-viewer-image img { max-width: 100%; max-height: 92vh; object-fit: contain; min-width: min(100%, 640px); }
-    .photo-viewer-info { width: 320px; padding: 48px 16px 16px; overflow-y: auto; font-size: 12px; color: #334155; }
+    .photo-viewer-image img { width: 100%; height: 100%; object-fit: contain; }
+    .photo-viewer-info { width: 320px; padding: 42px 16px 16px; overflow-y: auto; font-size: 12px; color: #334155; }
     .photo-viewer-info dt { font-weight: 600; margin-top: 6px; }
     .photo-viewer-info dd { margin-left: 0; word-break: break-all; }
     .photo-share { position: fixed; inset: 0; background: rgba(15,23,42,0.6); z-index: 1300; display: flex; align-items: center; justify-content: center; }
@@ -349,6 +350,13 @@
     .photo-share-add { display: flex; gap: 6px; align-items: center; margin-top: 4px; }
     .photo-share-result { margin-top: 10px; font-size: 13px; }
     .photo-viewer-close { position: absolute; top: 8px; right: 8px; z-index: 2; }
+    .photo-viewer-body > .photo-viewer-close { width: 28px; height: 28px; padding: 0; border-radius: 50%; font-size: 13px; line-height: 1; background: rgba(15,23,42,0.65); }
+    .photo-subtitle { margin: 10px 0; }
+    .photo-subtitle summary { cursor: pointer; font-weight: 600; font-size: 13px; }
+    .photo-subtitle ul { list-style: none; margin: 6px 0 0; padding: 0; max-height: 260px; overflow-y: auto; }
+    .photo-viewer-info .photo-subtitle button { display: flex; gap: 8px; width: 100%; padding: 4px 6px; background: none; color: #334155; font-size: 12px; font-weight: 400; text-align: left; }
+    .photo-viewer-info .photo-subtitle button:hover { background: #f1f5f9; }
+    .photo-subtitle button span { color: #2563eb; font-variant-numeric: tabular-nums; }
     @media (max-width: 800px) { .photo-viewer-body { flex-direction: column; } .photo-viewer-info { width: auto; max-height: 35vh; } }
 
     .monthly-wrap { margin-top: 24px; }
@@ -832,9 +840,12 @@
     .office-tag { position: absolute; left: 0; top: 0; padding: 2px 8px; border-radius: 10px; background: rgba(15,23,42,0.78); color: #fff; font-size: 11px; line-height: 1.4; white-space: nowrap; pointer-events: none; }
     .office-tag.off { opacity: 0.5; }
     .office-staff { list-style: none; margin: 10px 0 0; padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 14px; }
-    .office-staff li { display: grid; grid-template-columns: 10px minmax(0, 1fr); gap: 8px; align-items: baseline; font-size: 12px; color: #475569; }
+    .office-staff li { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto; gap: 8px; align-items: baseline; font-size: 12px; color: #475569; }
     .office-staff b { color: #1f2937; font-size: 13px; }
     .office-staff .st { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #64748b; }
+    .office-staff button { align-self: start; padding: 2px 8px; font-size: 11px; background: #e2e8f0; color: #334155; }
+    .office-toast { position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); width: max-content; max-width: calc(100% - 20px); padding: 6px 12px; border-radius: 8px; background: rgba(15,23,42,0.9); color: #fff; font-size: 12px; opacity: 0; pointer-events: none; transition: opacity 0.2s; }
+    .office-toast.on { opacity: 1; }
     .office-dot { width: 9px; height: 9px; border-radius: 50%; background: #cbd5e1; }
     .office-dot.working { background: #16a34a; }
     .office-dot.sleeping { background: #f59e0b; }
@@ -1171,8 +1182,8 @@
         </div>
         <div class="home-side">
           <div class="discover-card">
-            <div class="home-head"><h4>🏢 사무실</h4><span class="home-empty" id="officeSummary"></span></div>
-            <div class="office"><div class="office-stage" id="officeStage" role="img" aria-label="서비스 직원들이 일하는 3D 사무실. 직원별 상태는 아래 목록에 있습니다."></div></div>
+            <div class="home-head"><h4 title="자리를 누르면 직원을 부릅니다">🏢 사무실</h4><span class="home-empty" id="officeSummary"></span></div>
+            <div class="office"><div class="office-stage" id="officeStage" role="img" aria-label="서비스 직원들이 일하는 3D 사무실. 직원별 상태는 아래 목록에 있습니다."></div><div class="office-toast" id="officeToast" role="status"></div></div>
             <ul class="office-staff" id="officeStaff"></ul>
           </div>
           <div class="discover-card">
@@ -3353,7 +3364,7 @@
     photoState.viewerAi = d.ai;
     photoState.viewerNotes = { id: d.id, note: d.note || '', user_tags: d.user_tags || [], links: d.links || [] };
     showViewerVideo(d);
-    info.innerHTML = actions + photoNotesHtml(photoState.viewerNotes) + photoAiHtml(d) + rotateBar + `<dl>
+    info.innerHTML = actions + photoNotesHtml(photoState.viewerNotes) + photoAiHtml(d) + photoSubtitleHtml(d) + rotateBar + `<dl>
       ${row('촬영일', d.taken_at)}${d.media_type === 'video' ? row('길이', formatDuration(d.duration)) + row('코덱', d.video_codec) : ''}${row('크기', d.width && `${d.width} × ${d.height}`)}${row('파일 크기', d.size_bytes && `${(d.size_bytes / 1e6).toFixed(2)}MB`)}
       ${row('형식', d.format)}${row('카메라', [d.camera_make, d.camera_model].filter(Boolean).join(' '))}${row('렌즈', d.lens_model)}
       ${row('노출', [d.exposure_time && d.exposure_time + 's', d.f_number && 'f/' + d.f_number, d.iso && 'ISO ' + d.iso, d.focal_length && d.focal_length + 'mm'].filter(Boolean).join(' · '))}
@@ -3442,6 +3453,27 @@
   }
 
   // LLM 분석 결과 (설명·키워드·사진 속 글자). 키워드를 누르면 그 키워드 사진만 봅니다
+  // 동영상 음성 인식 자막. 저장 형식: "00:00:03.200 --> 00:00:05.100 내용" 줄들. 누르면 그 시각으로 갑니다
+  function photoSubtitleHtml(d) {
+    if (d.media_type !== 'video') return '';
+    if (d.subtitle == null) {
+      return `<p class="photo-subtitle" style="color:#64748b;">🎙 ${d.subtitle_error ? `음성 인식 실패: ${escapeHtml(d.subtitle_error)}` : '아직 음성 인식 전입니다.'}</p>`;
+    }
+    const lines = d.subtitle.split('\n').map((l) => l.match(/^(\d+):(\d+):([\d.]+) --> \S+ (.+)$/)).filter(Boolean);
+    if (!lines.length) return '<p class="photo-subtitle" style="color:#64748b;">🎙 말소리가 없는 동영상입니다.</p>';
+    return `<details class="photo-subtitle" open><summary>🎙 음성 자막 ${lines.length}줄</summary><ul>${lines.map(([, h, m, s, text]) => {
+      const sec = h * 3600 + m * 60 + Number(s);
+      return `<li><button type="button" onclick="seekViewerVideo(${sec})"><span>${formatDuration(Math.floor(sec))}</span>${escapeHtml(text)}</button></li>`;
+    }).join('')}</ul></details>`;
+  }
+
+  function seekViewerVideo(sec) {
+    const v = document.getElementById('photoViewerVideo');
+    if (!v.src) return;
+    v.currentTime = sec;
+    v.play().catch(() => {});
+  }
+
   function photoAiHtml(d, busy = false) {
     const ai = d.ai || {};
     const tags = (ai.tags || []).map((t) => `<button type="button" class="photo-tag" data-tag="${encodeURIComponent(t)}" onclick="openPhotoTag(decodeURIComponent(this.dataset.tag))">#${escapeHtml(t)}</button>`).join('');
@@ -3489,11 +3521,12 @@
     viewerZoom.id = id;
     viewerZoom.rotation = rotation;
     viewerZoom.hiRes = false;
+    viewerZoom.sharp = false;
     const token = `${id}:${rotation}:${Date.now()}`;
     img.dataset.token = token;
     img.src = photoImgUrl(id, 's', rotation);
     const big = new Image();
-    big.onload = () => { if (img.dataset.token === token) img.src = big.src; };
+    big.onload = () => { if (img.dataset.token === token && !viewerZoom.sharp) img.src = big.src; };
     big.src = photoImgUrl(id, 'l', rotation);
   }
 
@@ -3510,6 +3543,8 @@
     // (확대한 이미지가 틀보다 크면 가장자리가 틀 안으로 들어오지 않게, 작으면 가운데에 둠)
     // object-fit: contain 이라 요소 안에 그림이 여백을 두고 들어갈 수 있어, 실제 그림 크기로 계산합니다
     const box = img.parentElement;
+    if (z.s === 1) { z.x = 0; z.y = 0; }
+    if (!img.offsetWidth || !img.offsetHeight) return;   // 창이 닫혀 있어 크기를 모를 때 (0으로 나누면 위치가 NaN 으로 굳음)
     const ratio = img.naturalWidth && img.naturalHeight ? img.naturalWidth / img.naturalHeight : img.offsetWidth / (img.offsetHeight || 1);
     const picW = Math.min(img.offsetWidth, img.offsetHeight * ratio);
     const picH = Math.min(img.offsetHeight, img.offsetWidth / ratio);
@@ -3525,7 +3560,7 @@
       z.hiRes = true;
       const id = z.id, token = img.dataset.token;
       const big = new Image();
-      big.onload = () => { if (img.dataset.token === token && viewerZoom.id === id) img.src = big.src; };
+      big.onload = () => { if (img.dataset.token === token && viewerZoom.id === id) { z.sharp = true; img.src = big.src; } };
       big.src = photoImgUrl(id, 'x', z.rotation);
     }
   }
@@ -3559,15 +3594,21 @@
     const img = document.getElementById('photoViewerImg');
     if (!img) return;
     const z = viewerZoom;
-    img.addEventListener('wheel', (ev) => {
+    // 사진 둘레의 빈 곳에서 휠을 돌리거나 손가락을 벌려도 되도록 틀 전체에서 받습니다
+    const area = img.parentElement;
+    const usable = (ev) => !area.classList.contains('video') && !ev.target.closest('.photo-zoom-ctl');
+    area.addEventListener('wheel', (ev) => {
+      if (!usable(ev)) return;
       ev.preventDefault();
       zoomViewerBy(Math.exp(-ev.deltaY * (ev.deltaMode === 1 ? 0.05 : 0.0015)), ev.clientX, ev.clientY);
     }, { passive: false });
-    img.addEventListener('dblclick', (ev) => {
+    area.addEventListener('dblclick', (ev) => {
+      if (!usable(ev)) return;
       if (z.s > 1) resetViewerZoom(); else setViewerZoom(2.5, ev.clientX, ev.clientY);
     });
-    img.addEventListener('pointerdown', (ev) => {
-      img.setPointerCapture(ev.pointerId);
+    area.addEventListener('pointerdown', (ev) => {
+      if (!usable(ev)) return;
+      area.setPointerCapture(ev.pointerId);
       z.pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
       if (z.pointers.size === 2) {
         const [a, b] = [...z.pointers.values()];
@@ -3578,7 +3619,7 @@
         img.classList.add('dragging');
       }
     });
-    img.addEventListener('pointermove', (ev) => {
+    area.addEventListener('pointermove', (ev) => {
       if (!z.pointers.has(ev.pointerId)) return;
       z.pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
       if (z.pinch && z.pointers.size >= 2) {
@@ -3595,9 +3636,13 @@
       z.pointers.delete(ev.pointerId);
       if (z.pointers.size < 2) z.pinch = null;
       if (z.pointers.size === 0) { z.drag = null; img.classList.remove('dragging'); }
+      if (z.pointers.size === 1 && z.s > 1) {   // 핀치 뒤 남은 손가락으로 이어서 이동
+        const [p] = z.pointers.values();
+        z.drag = { x: p.x, y: p.y, tx: z.x, ty: z.y };
+      }
     };
-    img.addEventListener('pointerup', end);
-    img.addEventListener('pointercancel', end);
+    area.addEventListener('pointerup', end);
+    area.addEventListener('pointercancel', end);
     document.addEventListener('keydown', (ev) => {
       if (document.getElementById('photoViewer').style.display === 'none') return;
       if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '')) return;
@@ -3907,6 +3952,7 @@
     const v = document.getElementById('photoViewerVideo');
     v.pause();
     v.removeAttribute('src');
+    v.replaceChildren();   // 이전 동영상의 자막
     v.load();
     v.style.display = 'none';
     document.getElementById('photoViewerImg').style.display = '';
@@ -3933,6 +3979,10 @@
     };
     const play = (src) => {
       v.poster = photoImgUrl(d.id, 'l', d.rotation || 0);
+      if (d.subtitle) {
+        v.replaceChildren(Object.assign(document.createElement('track'), { kind: 'subtitles', label: '음성 인식', srclang: 'ko',
+          src: `/api/photos/${d.id}/subtitle.vtt?x=1${sens}`, default: true }));
+      }
       v.src = src;
       v.style.display = '';
       img.style.display = 'none';

@@ -354,7 +354,9 @@ def migrate(conn):
     """예전 DB에 새 컬럼을 추가합니다."""
     cols = {r[1] for r in conn.execute("PRAGMA table_info(photos)")}
     for col, typ in (("phash_variants", "TEXT"), ("sharpness", "REAL"), ("clipped_ratio", "REAL"), ("brightness", "REAL"),
-                     ("media_type", "TEXT DEFAULT 'image'"), ("duration", "REAL"), ("video_codec", "TEXT")):
+                     ("media_type", "TEXT DEFAULT 'image'"), ("duration", "REAL"), ("video_codec", "TEXT"),
+                     # 동영상 음성 인식 (photo_stt.py): "시작 --> 끝 내용" 줄들. NULL 은 아직, 빈 문자열은 말소리 없음
+                     ("subtitle", "TEXT"), ("subtitle_model", "TEXT"), ("subtitle_error", "TEXT"), ("subtitle_at", "TEXT")):
         if col not in cols:
             conn.execute(f"ALTER TABLE photos ADD COLUMN {col} {typ}")
     flag_cols = {r[1] for r in conn.execute("PRAGMA table_info(photo_flags)")}
@@ -1402,24 +1404,28 @@ def start_transcode_background():
     systemd 를 못 쓰면 분리된 프로세스로 띄웁니다. 반환: "systemd" | "process" | None(이미 실행 중)"""
     if transcode_job() is not None:
         return None
-    script = str(Path(__file__).resolve())
-    TRANSCODE_LOG.parent.mkdir(parents=True, exist_ok=True)
+    return run_background(TRANSCODE_UNIT, TRANSCODE_LOG, [sys.executable, "-u", str(Path(__file__).resolve()), "transcode"])
+
+
+def run_background(unit, log_path, command):
+    """명령을 부른 쪽(스캔·대시보드)이 끝나거나 재시작해도 계속 도는 백그라운드 작업으로 띄웁니다.
+    systemd 를 못 쓰면 분리된 프로세스로 띄웁니다. 반환: "systemd" | "process" | None(같은 작업이 이미 실행 중)"""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         r = subprocess.run(
-            ["systemd-run", "--user", "--no-block", "--collect", f"--unit={TRANSCODE_UNIT}",
+            ["systemd-run", "--user", "--no-block", "--collect", f"--unit={unit}",
              "--property=Nice=10", "--property=IOSchedulingClass=idle",
-             f"--property=StandardOutput=append:{TRANSCODE_LOG}", f"--property=StandardError=append:{TRANSCODE_LOG}",
-             f"--working-directory={PROJECT_ROOT}", sys.executable, "-u", script, "transcode"],
+             f"--property=StandardOutput=append:{log_path}", f"--property=StandardError=append:{log_path}",
+             f"--working-directory={PROJECT_ROOT}", *command],
             capture_output=True, text=True, timeout=15)
         if r.returncode == 0:
             return "systemd"
         if "already" in (r.stderr or "") or "exists" in (r.stderr or ""):
-            return None  # 같은 이름의 변환 서비스가 이미 돌고 있음
+            return None
     except (OSError, subprocess.SubprocessError):
         pass
-    with open(TRANSCODE_LOG, "a") as log:
-        subprocess.Popen([sys.executable, "-u", script, "transcode"], cwd=str(PROJECT_ROOT),
-                         stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    with open(log_path, "a") as log:
+        subprocess.Popen(command, cwd=str(PROJECT_ROOT), stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     return "process"
 
 
@@ -1764,6 +1770,13 @@ def main():
             how = start_transcode_background()
             print(f"[i] 변환할 동영상 {todo}개: " + (f"백그라운드 변환 시작 ({how}, 로그 {TRANSCODE_LOG})" if how
                                                    else "이미 변환 중입니다"), flush=True)
+        # 새 사진의 AI 분석과 새 동영상의 음성 인식 (각자 잠금이 있어 이미 돌고 있으면 겹치지 않음)
+        import photo_ai
+        import photo_stt
+        if photo_ai.todo(conn, photo_ai.load_ai_config()):
+            print(f"[i] 새 사진 AI 분석 시작 ({photo_ai.start_background()})", flush=True)
+        if photo_stt.todo(conn, photo_stt.load_stt_config()):
+            print(f"[i] 새 동영상 음성 인식 시작 ({photo_stt.start_background()})", flush=True)
     elif args.cmd == "stats":
         cmd_stats(conn)
     elif args.cmd == "duplicates":

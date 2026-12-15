@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """대시보드 '사무실' API: 이 PC에서 도는 서비스를 직원으로 보여주기 위한 작업 상태.
 
+자리를 누르면 POST /api/office/call 로 직원을 부릅니다. 할 일이 있으면 그 서비스를 시작하고,
+없으면 와서 자다가 5분 뒤 퇴근합니다.
+
 상태는 세 가지입니다.
   working  지금 작업 중 (또는 방금 끝남)
   sleeping 작업이 끝나고 NAP_SECONDS(5분)가 지나지 않음 → 자리에서 취침
@@ -18,12 +21,13 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from flask import Blueprint, jsonify
+from flask import Blueprint, jsonify, request
 
 import crawl_runner
 import photo_ai
 import photo_index as pix
 import photo_share
+import photo_stt
 import photos
 
 NAP_SECONDS = 5 * 60       # 작업이 끝난 뒤 자리에서 자는 시간
@@ -35,14 +39,17 @@ TRANSCODE_LOG = pix.PROJECT_ROOT / "logs" / "video_transcode.log"
 VIDEO_COMPAT_DIR = pix.PROJECT_ROOT / ".runtime" / "video_compat"
 
 bp = Blueprint("office", __name__)
-_auth = {"is_authenticated": lambda: False}
+_auth = {"is_authenticated": lambda: False, "is_admin": lambda: False}
 _cache = {"at": 0.0, "data": None}
 _seen_busy = {}            # 직원 -> 마지막으로 작업 중인 것을 본 시각 (기록이 남지 않는 작업 보완)
+_called = {}               # 직원 -> 화면에서 부른 시각
+_medium = {"at": 0.0, "ok": True}
 _lock = threading.Lock()
 
 
-def register_office_routes(app, is_authenticated):
+def register_office_routes(app, is_authenticated, is_admin):
     _auth["is_authenticated"] = is_authenticated
+    _auth["is_admin"] = is_admin
     app.register_blueprint(bp)
 
 
@@ -100,6 +107,17 @@ def _tail_line(path, size=8192):
     return line.partition("]")[2].strip()[:120]
 
 
+def _medium_connected():
+    """사진 매체(SSD)가 하나라도 연결돼 있는지 (15초 캐시)."""
+    if time.time() - _medium["at"] > 15:
+        _medium["ok"] = any(pix.check_medium(m)[0] for m in pix.load_config()["media"])
+        _medium["at"] = time.time()
+    return _medium["ok"]
+
+
+NO_MEDIUM = "사진 SSD가 연결되지 않아 쉬는 중"
+
+
 # ---------------------------------------------------------------- 직원별 상태: (작업 중?, 마지막 작업 시각, 설명)
 
 def _crawler(conn):
@@ -110,13 +128,13 @@ def _crawler(conn):
 def _pixel(conn):
     busy = _is_locked(photo_ai.AI_LOCK, lambda: pix._lock_holder(photo_ai.AI_LOCK))
     last = conn.execute("SELECT MAX(analyzed_at) FROM photo_ai").fetchone()[0] if conn else None
-    return busy, _epoch(last), _tail_line(pix.PROJECT_ROOT / "logs" / "photo_ai.log") if busy else ""
+    return busy, _epoch(last), _tail_line(photo_ai.AI_LOG) if busy else "" if _medium_connected() else NO_MEDIUM
 
 
 def _scout(conn):
     busy = _is_locked(pix.SCAN_LOCK, pix.scan_running)
     last = conn.execute("SELECT MAX(last_scan_finished_at) FROM media").fetchone()[0] if conn else None
-    return busy, max(_epoch(last), _mtime(pix.SCAN_LOG)), _tail_line(pix.SCAN_LOG) if busy else ""
+    return busy, max(_epoch(last), _mtime(pix.SCAN_LOG)), _tail_line(pix.SCAN_LOG) if busy else "" if _medium_connected() else NO_MEDIUM
 
 
 def _reel(conn):
@@ -168,6 +186,12 @@ def _echo(conn):
     return False, last, ""
 
 
+def _scribe(conn):
+    busy = _is_locked(photo_stt.STT_LOCK, lambda: pix._lock_holder(photo_stt.STT_LOCK))
+    last = conn.execute("SELECT MAX(subtitle_at) FROM photos").fetchone()[0] if conn else None
+    return busy, _epoch(last), _tail_line(photo_stt.STT_LOG) if busy else ""
+
+
 STAFF = [
     ("crawler", "Crawler", "콘텐츠 수집", _crawler),
     ("pixel", "Pixel", "이미지 분석", _pixel),
@@ -176,6 +200,7 @@ STAFF = [
     ("cloud", "Cloud", "Drive 동기화", _cloud),
     ("porter", "Porter", "아이폰 사진 접수", _porter),
     ("echo", "Echo", "텔레그램 응대", _echo),
+    ("scribe", "Scribe", "음성 자막", _scribe),
 ]
 
 
@@ -202,7 +227,8 @@ def _collect():
             if busy:
                 _seen_busy[key] = now
             last = min(max(last, _seen_busy.get(key, 0.0)), now)
-            state, leave_in = staff_state(busy, last, now)
+            # 불려 온 직원은 할 일이 없으면 바로 자기 시작하므로 작업 중으로 보이는 시간을 뺍니다
+            state, leave_in = staff_state(busy, max(last, _called.get(key, 0.0) - LINGER_SECONDS), now)
             staff.append({
                 "key": key, "name": name, "role": role, "state": state, "detail": detail, "leave_in": leave_in,
                 "last_active": datetime.fromtimestamp(last).astimezone().isoformat(timespec="seconds") if last else None,
@@ -222,3 +248,104 @@ def api_office():
             _cache["data"] = _collect()
             _cache["at"] = time.time()
         return jsonify(_cache["data"])
+
+
+# ---------------------------------------------------------------- 자리를 눌러 출근시키기: (시작했나?, 안내)
+
+def _call_crawler(conn):
+    return crawl_runner.start_crawl("")
+
+
+def _call_pixel(conn):
+    if not _medium_connected():
+        return False, "사진 SSD가 연결되지 않아 분석할 수 없습니다."
+    cfg = photo_ai.load_ai_config()
+    count = len(photo_ai.todo(conn, cfg))
+    if not count:
+        return False, "분석할 새 사진이 없습니다."
+    photo_ai.pick_model(dict(cfg, timeout=5))
+    photo_ai.start_background()
+    return True, f"사진 {count:,}장 분석을 시작했습니다."
+
+
+def _call_scout(conn):
+    if not _medium_connected():
+        return False, "사진 SSD가 연결되지 않아 스캔할 수 없습니다."
+    photos._start_scan()
+    return True, "사진 스캔을 시작했습니다."
+
+
+def _call_reel(conn):
+    count = len(pix.transcode_todo(conn))
+    if not count:
+        return False, "변환할 동영상이 없습니다."
+    if not _medium_connected():
+        return False, "사진 SSD가 연결되지 않아 변환할 수 없습니다."
+    pix.start_transcode_background()
+    return True, f"동영상 {count:,}개 변환을 시작했습니다."
+
+
+def _call_cloud(conn):
+    script = pix.PROJECT_ROOT / "tools" / "gdrive" / "sync_gdrive.sh"
+    pix.run_background("myagent-gdrive-sync-once", pix.PROJECT_ROOT / "logs" / "gdrive_sync_manual.log", [str(script), "bisync"])
+    return True, "Drive 동기화를 시작했습니다."
+
+
+def _call_porter(conn):
+    return False, "아이폰 앱에서 사진을 보내면 일을 시작합니다."
+
+
+def _call_echo(conn):
+    return False, "텔레그램으로 말을 걸면 일을 시작합니다."
+
+
+def _call_scribe(conn):
+    cfg = photo_stt.load_stt_config()
+    count = len(photo_stt.todo(conn, cfg))
+    if not count:
+        return False, "음성 인식할 동영상이 없습니다."
+    photo_stt.check_model(dict(cfg, timeout=5))
+    photo_stt.start_background()
+    return True, f"동영상 {count:,}개 음성 인식을 시작했습니다."
+
+
+# 직원 -> (부르는 함수, 관리자만). 크롤러는 원래 화면에서 누구나 실행할 수 있는 작업입니다.
+CALLS = {
+    "crawler": (_call_crawler, False),
+    "pixel": (_call_pixel, True),
+    "scout": (_call_scout, True),
+    "reel": (_call_reel, True),
+    "cloud": (_call_cloud, True),
+    "porter": (_call_porter, False),
+    "echo": (_call_echo, False),
+    "scribe": (_call_scribe, True),
+}
+
+
+@bp.route("/api/office/call", methods=["POST"])
+def api_office_call():
+    if not _auth["is_authenticated"]():
+        return jsonify({"error": "Unauthorized"}), 403
+    key = (request.get_json(silent=True) or {}).get("key")
+    if key not in CALLS:
+        return jsonify({"error": "그런 직원이 없습니다."}), 404
+    call, admin_only = CALLS[key]
+    if admin_only and not _auth["is_admin"]():
+        return jsonify({"error": "관리자만 부를 수 있습니다.", "admin_required": True}), 403
+    with _lock:
+        working = next(s for s in _collect()["staff"] if s["key"] == key)["state"] == "working"
+        if working:
+            return jsonify({"started": False, "message": "이미 일하고 있습니다."})
+        conn, _ = photos._db()
+        try:
+            started, message = call(conn)
+        except photo_ai.LLMError as exc:
+            started, message = False, str(exc)
+        except Exception as exc:
+            return jsonify({"error": f"시작하지 못했습니다: {exc}"}), 500
+        finally:
+            if conn is not None:
+                conn.close()
+        _called[key] = time.time()
+        _cache["data"] = None
+    return jsonify({"started": started, "message": message})
