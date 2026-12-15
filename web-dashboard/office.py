@@ -15,6 +15,7 @@
 
 import json
 import os
+import re
 import shutil
 import threading
 import time
@@ -94,8 +95,36 @@ def _epoch(value):
     return dt.timestamp()
 
 
-def _tail_line(path, size=8192):
-    """로그에서 '[' 로 시작하는 마지막 줄 (진행 상황)."""
+_DONE_OF = re.compile(r"^\[\*\] (\d+)/(\d+)")                                             # [*] 40/275 완료 40 (...)
+_TOTAL = re.compile(r"^\[\*\] .*?(\d+)(?:장|개) (?:분석|음성 인식|H\.264 변환|만들기)")     # 시작할 때 적는 전체 개수
+_CHECKED = re.compile(r"^\[\*\] (\d+)개 확인")                                             # 사진 스캔
+_STARTED = re.compile(r"^\[\*\] \d{4}-\d\d-\d\dT\S+ \S+ 시작")
+
+
+def _progress(path, size=16384):
+    """로그에서 이번 작업의 진행률만 짧게 ("40/275 (15%)"). 안내·오류 줄은 길어서 보여주지 않습니다."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, 2)
+            fh.seek(max(0, fh.tell() - size))
+            lines = fh.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        if m := _DONE_OF.match(line):
+            done, total = int(m[1]), int(m[2])
+            return f"{done:,}/{total:,} ({done * 100 // max(total, 1)}%)"
+        if m := _TOTAL.match(line):
+            return f"0/{int(m[1]):,} (0%)"
+        if m := _CHECKED.match(line):
+            return f"{int(m[1]):,}개 확인"
+        if _STARTED.match(line):
+            break
+    return "준비 중"
+
+
+def _tail_line(path, size=8192, limit=40):
+    """로그에서 '[' 로 시작하는 마지막 줄 (진행률이 없는 크롤러용). 주소는 빼고 짧게 자릅니다."""
     try:
         with open(path, "rb") as fh:
             fh.seek(0, 2)
@@ -104,7 +133,8 @@ def _tail_line(path, size=8192):
     except OSError:
         return ""
     line = next((l for l in reversed(lines) if l.startswith("[")), "")
-    return line.partition("]")[2].strip()[:120]
+    text = re.sub(r"\s*\(?https?://\S+", "", line.partition("]")[2]).strip()
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
 
 
 def _medium_connected():
@@ -148,7 +178,7 @@ def _crawler(conn):
 def _pixel(conn):
     busy = _is_locked(photo_ai.AI_LOCK, lambda: pix._lock_holder(photo_ai.AI_LOCK))
     last = conn.execute("SELECT MAX(analyzed_at) FROM photo_ai").fetchone()[0] if conn else None
-    return busy, _epoch(last), _tail_line(photo_ai.AI_LOG) if busy else "" if _medium_connected() else NO_MEDIUM
+    return busy, _epoch(last), _progress(photo_ai.AI_LOG) if busy else "" if _medium_connected() else NO_MEDIUM
 
 
 def _pixel_photo(conn):
@@ -163,12 +193,12 @@ def _pixel_photo(conn):
 def _scout(conn):
     busy = _is_locked(pix.SCAN_LOCK, pix.scan_running)
     last = conn.execute("SELECT MAX(last_scan_finished_at) FROM media").fetchone()[0] if conn else None
-    return busy, max(_epoch(last), _mtime(pix.SCAN_LOG)), _tail_line(pix.SCAN_LOG) if busy else "" if _medium_connected() else NO_MEDIUM
+    return busy, max(_epoch(last), _mtime(pix.SCAN_LOG)), _progress(pix.SCAN_LOG) if busy else "" if _medium_connected() else NO_MEDIUM
 
 
 def _reel(conn):
     busy = _is_locked(pix.TRANSCODE_LOCK, pix.transcode_job)
-    detail = _tail_line(TRANSCODE_LOG) if busy else ""
+    detail = _progress(TRANSCODE_LOG) if busy else ""
     for job in list(photos._compat_jobs.values()):  # 동영상을 열 때 바로 하는 변환
         if job["state"] in ("queued", "converting"):
             busy, detail = True, f"재생용 변환 {round(job['progress'] * 100)}%"
@@ -217,7 +247,7 @@ def _echo(conn):
 def _scribe(conn):
     busy = _is_locked(photo_stt.STT_LOCK, lambda: pix._lock_holder(photo_stt.STT_LOCK))
     last = conn.execute("SELECT MAX(subtitle_at) FROM photos").fetchone()[0] if conn else None
-    return busy, _epoch(last), _tail_line(photo_stt.STT_LOG) if busy else ""
+    return busy, _epoch(last), _progress(photo_stt.STT_LOG) if busy else ""
 
 
 STAFF = [
