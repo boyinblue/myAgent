@@ -71,6 +71,7 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
     private var backgroundCompletion: (() -> Void)?
     private var idleWaiters: [CheckedContinuation<Void, Never>] = []
     private var libraryChangeWork: Task<Void, Never>?
+    private var remoteActive = false
 
     private lazy var session: URLSession = {
         let cfg = URLSessionConfiguration.background(withIdentifier: Self.sessionId)
@@ -130,7 +131,7 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
     func sync(reason: String) async {
         authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard isAuthorized else { message = "사진 접근 권한이 필요합니다"; return }
-        guard let cfg = AppSettings.shared.config else { message = "설정에서 서버 주소와 토큰을 입력하세요"; return }
+        guard let cfg = AppSettings.shared.config else { message = "설정에서 전송할 서버를 입력하세요"; return }
         guard !AppSettings.shared.paused else { message = "일시정지됨"; return }
         guard !syncing else { return }
         syncing = true
@@ -143,28 +144,37 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
             message = cfg.allowCellular ? "인터넷 연결을 기다리는 중" : "와이파이 연결을 기다리는 중 (설정에서 데이터 전송을 켤 수 있어요)"
             return
         }
-        if !UserDefaults.standard.bool(forKey: serverRestoreKey(cfg)) {
-            guard await restoreFromServer(cfg) else { return }
-            rebuildQueue(cfg)
+        if cfg.transport == .api, let endpoint = cfg.api {
+            if !UserDefaults.standard.bool(forKey: serverRestoreKey(endpoint)) {
+                guard await restoreFromServer(cfg, endpoint) else { return }
+                rebuildQueue(cfg)
+            }
+            message = queue.isEmpty && inFlight.isEmpty ? "모두 전송했습니다" : "전송 중"
+            fill()
+        } else if let remote = cfg.remote {
+            guard !remoteActive else { return }
+            message = queue.isEmpty ? "모두 전송했습니다" : "\(remote.kind.label)로 전송 중"
+            if !queue.isEmpty {
+                remoteActive = true
+                Task { await runRemote(cfg, remote) }
+            }
         }
-        message = queue.isEmpty && inFlight.isEmpty ? "모두 전송했습니다" : "전송 중"
-        fill()
     }
 
     /// 앱을 새로 깔았을 때: 서버가 이 기기에서 이미 받은 사진을 알려 주면 기록에 넣습니다.
-    private func restoreFromServer(_ cfg: UploadConfig) async -> Bool {
+    private func restoreFromServer(_ cfg: UploadConfig, _ endpoint: APIEndpoint) async -> Bool {
         message = "서버의 전송 기록을 확인하는 중"
         let candidates = queue
         do {
             for start in stride(from: 0, to: candidates.count, by: 2000) {
                 let part = Array(candidates[start..<min(start + 2000, candidates.count)])
                 let body = try JSONSerialization.data(withJSONObject: ["device_id": cfg.deviceId, "asset_ids": part])
-                let data = try await api(cfg, "api/phone/known", method: "POST", body: body)
+                let data = try await api(endpoint, "api/phone/known", method: "POST", body: body, cellular: cfg.allowCellular)
                 let known = (try JSONSerialization.jsonObject(with: data) as? [String: Any])?["known"] as? [String] ?? []
                 ledger.add(known)
             }
             uploadedCount = ledger.count
-            UserDefaults.standard.set(true, forKey: serverRestoreKey(cfg))
+            UserDefaults.standard.set(true, forKey: serverRestoreKey(endpoint))
             return true
         } catch {
             lastError = "서버 기록 확인 실패: \(error.localizedDescription)"
@@ -173,14 +183,14 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         }
     }
 
-    private func serverRestoreKey(_ cfg: UploadConfig) -> String {
-        "serverRestoreDone|\(cfg.serverURL.absoluteString)"
+    private func serverRestoreKey(_ endpoint: APIEndpoint) -> String {
+        "serverRestoreDone|\(endpoint.serverURL.absoluteString)"
     }
 
     /// 설정 화면의 "서버 기록과 다시 맞추기"
     func resyncWithServer() async {
-        guard let cfg = AppSettings.shared.config else { return }
-        UserDefaults.standard.removeObject(forKey: serverRestoreKey(cfg))
+        guard let endpoint = AppSettings.shared.apiEndpoint else { return }
+        UserDefaults.standard.removeObject(forKey: serverRestoreKey(endpoint))
         await sync(reason: "서버 기록 다시 맞추기")
     }
 
@@ -228,7 +238,8 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
 
     private func fill() {
         guard !stopped, !AppSettings.shared.paused, let cfg = AppSettings.shared.config,
-              UserDefaults.standard.bool(forKey: serverRestoreKey(cfg)),   // 새로 설치했으면 서버 기록부터 받은 뒤에
+              cfg.transport == .api, let endpoint = cfg.api,
+              UserDefaults.standard.bool(forKey: serverRestoreKey(endpoint)),   // 새로 설치했으면 서버 기록부터 받은 뒤에
               NetworkMonitor.shared.allows(cellular: cfg.allowCellular) else {
             checkIdle()
             return
@@ -238,13 +249,13 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
             if ledger.contains(id) || inFlight.contains(id) { continue }
             inFlight.insert(id)
             inFlightNames[id] = "준비 중…"
-            Task { await prepareAndSend(id, cfg) }
+            Task { await prepareAndSend(id, cfg, endpoint) }
         }
         updatePending()
         checkIdle()
     }
 
-    private func prepareAndSend(_ id: String, _ cfg: UploadConfig) async {
+    private func prepareAndSend(_ id: String, _ cfg: UploadConfig, _ endpoint: APIEndpoint) async {
         let bgTask = BackgroundTime()   // 내보내는 도중 앱이 백그라운드로 가도 조금 더 실행
         defer { bgTask.end() }
         guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else {
@@ -254,12 +265,12 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         do {
             let file = try await PhotoExporter.export(asset)
             inFlightNames[id] = file.fileName
-            var req = URLRequest(url: cfg.serverURL.appendingPathComponent("api/phone/upload"))
+            var req = URLRequest(url: endpoint.serverURL.appendingPathComponent("api/phone/upload"))
             req.httpMethod = "PUT"
             req.allowsCellularAccess = cfg.allowCellular
             req.allowsExpensiveNetworkAccess = cfg.allowCellular
             req.allowsConstrainedNetworkAccess = cfg.allowCellular
-            req.setValue("Bearer \(cfg.token)", forHTTPHeaderField: "Authorization")
+            req.setValue("Bearer \(endpoint.token)", forHTTPHeaderField: "Authorization")
             req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
             req.setValue(enc(cfg.deviceId), forHTTPHeaderField: "X-Device-Id")
             req.setValue(enc(cfg.deviceName), forHTTPHeaderField: "X-Device-Name")
@@ -319,19 +330,127 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
 
     private func checkIdle() {
         updatePending()
-        guard inFlight.isEmpty else { return }
+        guard inFlight.isEmpty, !remoteActive else { return }
         if queue.isEmpty && lastError == nil && tasksRestored { message = "모두 전송했습니다" }
-        if savedSinceReport > 0, let cfg = AppSettings.shared.config {
+        if savedSinceReport > 0, let endpoint = AppSettings.shared.apiEndpoint {
             let saved = savedSinceReport
             savedSinceReport = 0
-            Task {   // 서버가 새 파일을 스캔해 대시보드에 나오게
+            Task {   // 서버가 새 파일을 스캔해 대시보드에 나오게 (SMB 등으로 보냈어도 myAgent API 를 넣어 두었으면)
                 let body = try? JSONSerialization.data(withJSONObject: ["saved": saved])
-                _ = try? await api(cfg, "api/phone/sync-done", method: "POST", body: body)
+                _ = try? await api(endpoint, "api/phone/sync-done", method: "POST", body: body, cellular: nil)
             }
         }
         let waiters = idleWaiters
         idleWaiters.removeAll()
         waiters.forEach { $0.resume() }
+    }
+
+    // MARK: - SMB·SFTP·FTP 전송
+    // 백그라운드 URLSession 은 HTTP 만 되므로, 이 방식들은 앱이 실행 중일 때(화면에 있거나 iOS가 백그라운드 작업 시간을
+    // 줄 때)만 보냅니다. 연결 하나로 한 장씩 차례로 보냅니다.
+
+    private func runRemote(_ cfg: UploadConfig, _ remote: RemoteConfig) async {
+        remoteActive = true
+        var store: RemoteStore?
+        var consecutiveErrors = 0
+        while !stopped, !AppSettings.shared.paused, NetworkMonitor.shared.allows(cellular: cfg.allowCellular),
+              !queue.isEmpty {
+            let id = queue.removeFirst()
+            if ledger.contains(id) { continue }
+            guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else { continue }
+            inFlight = [id]
+            inFlightNames = [id: "준비 중…"]
+            updatePending()
+            let bgTask = BackgroundTime()
+            var exported: ExportedFile?
+            do {
+                if store == nil {
+                    message = "\(remote.kind.label) 서버에 연결하는 중"
+                    let fresh = try remote.makeStore()
+                    try await fresh.connect()
+                    store = fresh
+                    message = "\(remote.kind.label)로 전송 중"
+                }
+                let file = try await PhotoExporter.export(asset)
+                exported = file
+                inFlightNames[id] = file.fileName
+                let saved = try await sendRemote(file, asset: asset, store: store!, cfg: cfg, remote: remote)
+                ledger.add([id])
+                uploadedCount = ledger.count
+                failures[id] = nil
+                if saved {
+                    savedThisRun += 1
+                    savedSinceReport += 1
+                } else {
+                    duplicateThisRun += 1
+                }
+                consecutiveErrors = 0
+                lastError = nil
+            } catch {
+                failures[id, default: 0] += 1
+                consecutiveErrors += 1
+                lastError = "\(remote.kind.label) 전송 실패: \(error.localizedDescription)"
+                await store?.close()
+                store = nil   // 다음 사진에서 다시 연결
+            }
+            if let exported { try? FileManager.default.removeItem(at: exported.url) }
+            bgTask.end()
+            if consecutiveErrors >= 3 {   // 주소·비밀번호·권한 문제면 모든 사진이 실패하니 이번 차례는 멈춤
+                queue.removeAll()
+                message = "연달아 실패해 멈췄습니다. 설정을 확인하세요"
+            }
+        }
+        await store?.close()
+        inFlight.removeAll()
+        inFlightNames.removeAll()
+        remoteActive = false
+        checkIdle()
+    }
+
+    /// 저장 경로: <기본 폴더>/<기기 이름>/<연>/<월>/<원래 파일 이름>.
+    /// 같은 경로에 같은 크기의 파일이 이미 있으면 보낸 것으로 칩니다 (앱을 다시 깔았을 때 다시 보내지 않도록).
+    /// 크기가 다르면 다른 사진이 같은 이름을 쓰는 것이니 이름 뒤에 내용 해시 8자리를 붙입니다.
+    /// 반환: 새로 올렸으면 true, 이미 있었으면 false
+    private func sendRemote(_ file: ExportedFile, asset: PHAsset, store: RemoteStore, cfg: UploadConfig,
+                            remote: RemoteConfig) async throws -> Bool {
+        let date = asset.creationDate ?? Date()
+        let parts = Calendar.current.dateComponents([.year, .month], from: date)
+        let dir = [remote.basePath, safeName(cfg.deviceName, fallback: "iPhone"),
+                   String(format: "%04d", parts.year ?? 0), String(format: "%02d", parts.month ?? 0)].joined(separator: "/")
+        await store.makeDirectories(dir)
+        let name = safeName(file.fileName, fallback: "IMG_\(file.sha256.prefix(8))")
+        var path = dir + "/" + name
+        if let existing = await store.size(of: path) {
+            if existing == file.size { return false }
+            let ext = (name as NSString).pathExtension
+            let stem = (name as NSString).deletingPathExtension
+            let tag = String(file.sha256.prefix(8))
+            let renamed = ext.isEmpty ? "\(stem)_\(tag)" : "\(stem)_\(tag).\(ext)"
+            path = "\(dir)/\(renamed)"
+            if await store.size(of: path) != nil { return false }
+        }
+        try await store.upload(file.url, to: path)
+        return true
+    }
+
+    private func safeName(_ name: String, fallback: String) -> String {
+        let bad = CharacterSet(charactersIn: "\\/:*?\"<>|").union(.controlCharacters)
+        let cleaned = String(name.unicodeScalars.map { bad.contains($0) ? "_" : Character($0) })
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        return cleaned.isEmpty ? fallback : String(cleaned.prefix(120))
+    }
+
+    private func testRemote(_ remote: RemoteConfig) async -> String {
+        do {
+            let store = try remote.makeStore()
+            try await store.connect()
+            await store.makeDirectories(remote.basePath)
+            let ok = await store.size(of: remote.basePath) != nil || remote.kind == .ftp
+            await store.close()
+            return ok ? "연결됨 ✓ \(remote.basePath) 폴더를 쓸 수 있습니다" : "연결됨, 그러나 \(remote.basePath) 폴더를 만들지 못했습니다"
+        } catch {
+            return "실패: \(error.localizedDescription)"
+        }
     }
 
     // MARK: - 멈춤 / 백그라운드 작업
@@ -404,9 +523,13 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
     // MARK: - 서버 연결 확인
 
     func ping() async -> String {
-        guard let cfg = AppSettings.shared.config else { return "서버 주소와 토큰을 입력하세요" }
+        guard let cfg = AppSettings.shared.config else { return "전송할 서버 정보를 모두 입력하세요" }
+        if let remote = cfg.remote {
+            return await testRemote(remote)
+        }
+        guard let endpoint = cfg.api else { return "서버 주소와 토큰을 입력하세요" }
         do {
-            let data = try await api(cfg, "api/phone/ping", method: "GET", body: nil, anyNetwork: true)
+            let data = try await api(endpoint, "api/phone/ping", method: "GET", body: nil, cellular: nil)
             let json = (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
             if json["storage_ready"] as? Bool == true { return "연결됨 ✓ 서버 저장소 준비됨" }
             return "연결됨, 그러나 저장소를 쓸 수 없음: \(json["storage_error"] as? String ?? "?")"
@@ -417,17 +540,18 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
 
     // MARK: - 도우미
 
-    private func api(_ cfg: UploadConfig, _ path: String, method: String, body: Data?, anyNetwork: Bool = false) async throws -> Data {
-        var req = URLRequest(url: cfg.serverURL.appendingPathComponent(path))
+    /// cellular: nil 이면 어떤 네트워크든, false 면 와이파이에서만
+    private func api(_ endpoint: APIEndpoint, _ path: String, method: String, body: Data?, cellular: Bool?) async throws -> Data {
+        var req = URLRequest(url: endpoint.serverURL.appendingPathComponent(path))
         req.httpMethod = method
         req.timeoutInterval = 30
         req.httpBody = body
-        if !anyNetwork {
-            req.allowsCellularAccess = cfg.allowCellular
-            req.allowsExpensiveNetworkAccess = cfg.allowCellular
-            req.allowsConstrainedNetworkAccess = cfg.allowCellular
+        if let cellular {
+            req.allowsCellularAccess = cellular
+            req.allowsExpensiveNetworkAccess = cellular
+            req.allowsConstrainedNetworkAccess = cellular
         }
-        req.setValue("Bearer \(cfg.token)", forHTTPHeaderField: "Authorization")
+        req.setValue("Bearer \(endpoint.token)", forHTTPHeaderField: "Authorization")
         if body != nil { req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         let (data, response) = try await URLSession.shared.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0

@@ -23,7 +23,7 @@ struct ContentView: View {
                 }
                 if settings.config == nil {
                     Section {
-                        Button("서버 주소와 토큰 입력하기") { showSettings = true }
+                        Button("전송할 서버 정보 입력하기") { showSettings = true }
                     }
                 }
 
@@ -31,7 +31,7 @@ struct ContentView: View {
                     LabeledContent("네트워크") {
                         Text(network.label).foregroundStyle(networkOK ? Color.primary : Color.orange)
                     }
-                    LabeledContent("전송 방식", value: settings.allowCellular ? "와이파이 + 데이터" : "와이파이에서만")
+                    LabeledContent("전송 방식", value: "\(settings.transport.label) · " + (settings.allowCellular ? "와이파이 + 데이터" : "와이파이에서만"))
                     LabeledContent("보관함", value: "\(uploader.totalAssets)개")
                     LabeledContent("전송 완료", value: "\(uploader.uploadedCount)개")
                     LabeledContent("남은 사진", value: "\(uploader.pendingCount)개")
