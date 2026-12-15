@@ -15,7 +15,7 @@
 
 import json
 import os
-import tempfile
+import shutil
 import threading
 import time
 from datetime import datetime, timezone
@@ -23,7 +23,9 @@ from pathlib import Path
 
 from flask import Blueprint, jsonify, request
 
+import backup
 import crawl_runner
+import drive_backup
 import photo_ai
 import photo_index as pix
 import photo_share
@@ -33,8 +35,6 @@ import photos
 NAP_SECONDS = 5 * 60       # 작업이 끝난 뒤 자리에서 자는 시간
 LINGER_SECONDS = 20        # 몇 초 만에 끝나는 작업도 화면에 보이도록, 끝난 뒤 이만큼은 작업 중으로 봅니다
 CACHE_SECONDS = 2
-GDRIVE_LOCK = Path(tempfile.gettempdir()) / "myagent_gdrive_sync.lock"
-GDRIVE_LOG = pix.PROJECT_ROOT / "logs" / "gdrive_sync.log"
 TRANSCODE_LOG = pix.PROJECT_ROOT / "logs" / "video_transcode.log"
 VIDEO_COMPAT_DIR = pix.PROJECT_ROOT / ".runtime" / "video_compat"
 
@@ -43,7 +43,7 @@ _auth = {"is_authenticated": lambda: False, "is_admin": lambda: False}
 _cache = {"at": 0.0, "data": None}
 _seen_busy = {}            # 직원 -> 마지막으로 작업 중인 것을 본 시각 (기록이 남지 않는 작업 보완)
 _called = {}               # 직원 -> 화면에서 부른 시각
-_medium = {"at": 0.0, "ok": True}
+_medium = {"at": 0.0, "ok": True, "storage": []}
 _lock = threading.Lock()
 
 
@@ -110,9 +110,29 @@ def _tail_line(path, size=8192):
 def _medium_connected():
     """사진 매체(SSD)가 하나라도 연결돼 있는지 (15초 캐시)."""
     if time.time() - _medium["at"] > 15:
-        _medium["ok"] = any(pix.check_medium(m)[0] for m in pix.load_config()["media"])
+        _medium["storage"] = [_usage(m) for m in pix.load_config()["media"]]
+        _medium["ok"] = any(s["connected"] for s in _medium["storage"])
         _medium["at"] = time.time()
     return _medium["ok"]
+
+
+def _usage(m):
+    """사진 매체(SSD)의 용량. 연결되지 않았으면 SD카드의 용량을 잘못 보여주지 않도록 비워 둡니다."""
+    info = {"name": m.get("name") or "SSD", "connected": pix.check_medium(m)[0], "total": None, "used": None, "free": None}
+    if info["connected"]:
+        try:
+            info.update(shutil.disk_usage(m["path"])._asdict())
+        except OSError:
+            info["connected"] = False
+    return info
+
+
+def _storage():
+    try:
+        _medium_connected()
+    except Exception:   # 설정 파일이 깨져도 직원 상태는 보여줍니다
+        return []
+    return _medium["storage"]
 
 
 NO_MEDIUM = "사진 SSD가 연결되지 않아 쉬는 중"
@@ -131,6 +151,15 @@ def _pixel(conn):
     return busy, _epoch(last), _tail_line(photo_ai.AI_LOG) if busy else "" if _medium_connected() else NO_MEDIUM
 
 
+def _pixel_photo(conn):
+    """Pixel 이 지금 분석하는 사진 id (생각 말풍선에 넣을 미리보기). 민감 사진은 알려주지 않습니다."""
+    photo_id = photo_ai.current_photo()
+    if conn is None or photo_id is None:
+        return None
+    row = conn.execute(f"SELECT p.id FROM photos p WHERE p.id = ? AND NOT {photos.SENSITIVE_SQL}", (photo_id,)).fetchone()
+    return row["id"] if row else None
+
+
 def _scout(conn):
     busy = _is_locked(pix.SCAN_LOCK, pix.scan_running)
     last = conn.execute("SELECT MAX(last_scan_finished_at) FROM media").fetchone()[0] if conn else None
@@ -147,13 +176,12 @@ def _reel(conn):
 
 
 def _cloud(conn):
-    busy = False
-    try:
-        os.kill(int(GDRIVE_LOCK.read_text().strip()), 0)
-        busy = True
-    except (OSError, ValueError):
-        pass
-    return busy, _mtime(GDRIVE_LOG), "바뀐 파일을 맞추는 중" if busy else ""
+    info = drive_backup.read_json(drive_backup.STATUS) or {}
+    busy = _is_locked(drive_backup.LOCK, lambda: False)
+    detail = info.get("step") or "" if busy else ""
+    if detail and info.get("percent") is not None:
+        detail += f" {info['percent']}%"
+    return busy, _mtime(drive_backup.STATUS), detail
 
 
 def _porter(conn):
@@ -197,7 +225,7 @@ STAFF = [
     ("pixel", "Pixel", "이미지 분석", _pixel),
     ("scout", "Scout", "사진 스캔", _scout),
     ("reel", "Reel", "동영상 변환", _reel),
-    ("cloud", "Cloud", "Drive 동기화", _cloud),
+    ("cloud", "Cloud", "Drive 백업", _cloud),
     ("porter", "Porter", "아이폰 사진 접수", _porter),
     ("echo", "Echo", "텔레그램 응대", _echo),
     ("scribe", "Scribe", "음성 자막", _scribe),
@@ -232,11 +260,12 @@ def _collect():
             staff.append({
                 "key": key, "name": name, "role": role, "state": state, "detail": detail, "leave_in": leave_in,
                 "last_active": datetime.fromtimestamp(last).astimezone().isoformat(timespec="seconds") if last else None,
+                "photo_id": _pixel_photo(conn) if key == "pixel" and busy else None,
             })
     finally:
         if conn is not None:
             conn.close()
-    return {"staff": staff, "nap_seconds": NAP_SECONDS}
+    return {"staff": staff, "nap_seconds": NAP_SECONDS, "storage": _storage()}
 
 
 @bp.route("/api/office")
@@ -286,9 +315,8 @@ def _call_reel(conn):
 
 
 def _call_cloud(conn):
-    script = pix.PROJECT_ROOT / "tools" / "gdrive" / "sync_gdrive.sh"
-    pix.run_background("myagent-gdrive-sync-once", pix.PROJECT_ROOT / "logs" / "gdrive_sync_manual.log", [str(script), "bisync"])
-    return True, "Drive 동기화를 시작했습니다."
+    backup.start_backup()
+    return True, "Drive 백업을 시작했습니다."
 
 
 def _call_porter(conn):

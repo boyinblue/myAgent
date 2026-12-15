@@ -1,0 +1,189 @@
+# -*- coding: utf-8 -*-
+"""History 탭 API: 가족 인생 연표.
+
+사람마다 선 하나, 등록한 시점마다 점 하나입니다. 시점에는 대표사진을 붙일 수 있습니다.
+사진은 내용(sha256) 기준으로 기억하므로 파일을 옮기거나 다시 스캔해도 연결이 남습니다.
+저장 위치는 사진 DB(photo_index.db)입니다.
+"""
+
+import re
+import sqlite3
+from datetime import date, datetime
+
+from flask import Blueprint, jsonify, request
+
+import photos
+
+# 처음 한 번만 넣습니다. 이름과 생일은 화면의 '인물 설정'에서 고칩니다
+DEFAULT_PEOPLE = [("가족 1", "#2563eb"), ("가족 2", "#db2777"), ("가족 3", "#16a34a"), ("가족 4", "#ea580c")]
+TITLE_MAX, NOTE_MAX, NAME_MAX = 100, 2000, 20
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS history_people (
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL, birth TEXT, color TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS history_events (
+    id INTEGER PRIMARY KEY, date TEXT NOT NULL, title TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+    photo_sha256 TEXT, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS history_event_people (
+    event_id INTEGER NOT NULL, person_id INTEGER NOT NULL, PRIMARY KEY (event_id, person_id));
+"""
+
+bp = Blueprint("history", __name__)
+_auth = {"is_authenticated": lambda: False}
+
+
+class BadInput(ValueError):
+    pass
+
+
+def register_history_routes(app, is_authenticated):
+    _auth["is_authenticated"] = is_authenticated
+    app.register_blueprint(bp)
+
+
+@bp.before_request
+def _require_login():
+    if not _auth["is_authenticated"]():
+        return jsonify({"error": "Unauthorized"}), 403
+
+
+@bp.errorhandler(BadInput)
+def _bad_input(exc):
+    return jsonify({"error": str(exc)}), 400
+
+
+@bp.errorhandler(sqlite3.OperationalError)
+def _db_busy(exc):
+    return jsonify({"error": f"DB를 쓸 수 없습니다. 잠시 뒤 다시 시도하세요. ({exc})"}), 503
+
+
+def _connect():
+    conn, _ = photos._db()
+    if conn is None:
+        raise BadInput("사진 DB가 없습니다. 먼저 사진을 스캔하세요.")
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'history_event_people'").fetchone():
+        conn.executescript(SCHEMA)
+    if not conn.execute("SELECT 1 FROM history_people").fetchone():
+        conn.executemany("INSERT OR IGNORE INTO history_people (id, name, color) VALUES (?, ?, ?)",
+                         [(i, name, color) for i, (name, color) in enumerate(DEFAULT_PEOPLE, 1)])
+        conn.commit()
+    return conn
+
+
+def parse_date(value):
+    """'2015', '2015-3', '2015.03.01' → '2015', '2015-03', '2015-03-01'. 옛일은 연도나 달까지만 알아도 됩니다."""
+    m = re.fullmatch(r"(\d{4})(?:[-./년\s]+(\d{1,2}))?(?:[-./월\s]+(\d{1,2}))?[년월일.\s]*", str(value or "").strip())
+    if not m:
+        raise BadInput("날짜는 2015, 2015-03, 2015-03-01 중 한 가지 형식으로 적어 주세요.")
+    parts = [int(p) for p in m.groups() if p]
+    try:
+        day = date(*(parts + [1, 1])[:3])
+    except ValueError:
+        raise BadInput("없는 날짜입니다.")
+    if day.year < 1900 or day > date.today():
+        raise BadInput("1900년부터 오늘까지의 날짜만 넣을 수 있습니다.")
+    return day.isoformat()[:(4, 7, 10)[len(parts) - 1]]
+
+
+def _text(value, limit, label, required=False):
+    text = str(value or "").strip()
+    if required and not text:
+        raise BadInput(f"{label} 칸을 채워 주세요.")
+    if len(text) > limit:
+        raise BadInput(f"{label} 칸에는 {limit}자까지 쓸 수 있습니다.")
+    return text
+
+
+def _people(conn):
+    return [dict(r) for r in conn.execute("SELECT id, name, birth, color FROM history_people ORDER BY id")]
+
+
+def _snapshot(conn):
+    people_of = {}
+    for r in conn.execute("SELECT event_id, person_id FROM history_event_people ORDER BY person_id"):
+        people_of.setdefault(r["event_id"], []).append(r["person_id"])
+    # 민감 사진으로 지정됐거나 파일이 사라진 사진은 보내지 않습니다 (시점은 그대로 보임)
+    rows = conn.execute(
+        f"""SELECT e.id, e.date, e.title, e.note, p.id AS photo_id, {photos.ROTATION_SQL} AS rotation
+            FROM history_events e
+            LEFT JOIN photos p ON p.sha256 = e.photo_sha256 AND NOT {photos.SENSITIVE_SQL}
+                 AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
+            ORDER BY e.date, e.id""").fetchall()
+    return {"people": _people(conn), "events": [{
+        "id": r["id"], "date": r["date"], "title": r["title"], "note": r["note"], "people": people_of.get(r["id"], []),
+        "photo": {"id": r["photo_id"], "rotation": r["rotation"] or 0} if r["photo_id"] else None,
+    } for r in rows]}
+
+
+@bp.route("/api/history")
+def api_history():
+    conn = _connect()
+    try:
+        return jsonify(_snapshot(conn))
+    finally:
+        conn.close()
+
+
+@bp.route("/api/history/events", methods=["POST"])
+@bp.route("/api/history/events/<int:event_id>", methods=["PUT", "DELETE"])
+def api_history_event(event_id=None):
+    """시점 등록·수정·삭제. body: {date, title, note, people: [id], photo_id}.
+    photo_id 가 없으면 사진은 그대로 두고, null 이면 사진을 뺍니다."""
+    conn = _connect()
+    try:
+        if event_id is not None and not conn.execute("SELECT 1 FROM history_events WHERE id = ?", (event_id,)).fetchone():
+            return jsonify({"error": "이미 지워진 시점입니다."}), 404
+        if request.method == "DELETE":
+            conn.execute("DELETE FROM history_event_people WHERE event_id = ?", (event_id,))
+            conn.execute("DELETE FROM history_events WHERE id = ?", (event_id,))
+        else:
+            body = request.get_json(silent=True)
+            if not isinstance(body, dict):
+                raise BadInput("잘못된 요청입니다.")
+            fields = {
+                "date": parse_date(body.get("date")),
+                "title": _text(body.get("title"), TITLE_MAX, "제목", required=True),
+                "note": _text(body.get("note"), NOTE_MAX, "설명"),
+                "updated_at": datetime.now().isoformat(timespec="seconds"),
+            }
+            picked = body.get("people") if isinstance(body.get("people"), list) else []
+            people = [p["id"] for p in _people(conn) if p["id"] in picked]
+            if not people:
+                raise BadInput("누구의 시점인지 한 명 이상 골라 주세요.")
+            if "photo_id" in body:
+                photo = photos._get_visible_photo(conn, body["photo_id"]) if body["photo_id"] is not None else None
+                if body["photo_id"] is not None and (photo is None or photo["sensitive"]):
+                    raise BadInput("쓸 수 없는 사진입니다.")
+                fields["photo_sha256"] = photo["sha256"] if photo else None
+            if event_id is None:
+                event_id = conn.execute(
+                    f"INSERT INTO history_events ({', '.join(fields)}) VALUES ({', '.join('?' * len(fields))})",
+                    list(fields.values())).lastrowid
+            else:
+                conn.execute(f"UPDATE history_events SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
+                             [*fields.values(), event_id])
+                conn.execute("DELETE FROM history_event_people WHERE event_id = ?", (event_id,))
+            conn.executemany("INSERT INTO history_event_people (event_id, person_id) VALUES (?, ?)",
+                             [(event_id, p) for p in people])
+        conn.commit()
+        return jsonify({"id": event_id, **_snapshot(conn)})
+    finally:
+        conn.close()
+
+
+@bp.route("/api/history/people", methods=["PUT"])
+def api_history_people():
+    """이름·생일 고치기. body: {people: [{id, name, birth}]}"""
+    body = request.get_json(silent=True)
+    items = body.get("people") if isinstance(body, dict) else None
+    if not isinstance(items, list) or not all(isinstance(p, dict) for p in items):
+        raise BadInput("잘못된 요청입니다.")
+    rows = [(_text(p.get("name"), NAME_MAX, "이름", required=True),
+             parse_date(p["birth"]) if p.get("birth") else None, p.get("id")) for p in items]
+    conn = _connect()
+    try:
+        conn.executemany("UPDATE history_people SET name = ?, birth = ? WHERE id = ?", rows)
+        conn.commit()
+        return jsonify(_snapshot(conn))
+    finally:
+        conn.close()

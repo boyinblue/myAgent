@@ -206,9 +206,8 @@ python tools/archive_search_index.py --secret --query "자전거 사고"
 
 ### 백업
 - `tools/archive_backup.sh`: 매일 03:00 스냅샷(`~/backups/myAgent/`, 14일 보관, 하드링크로 용량 절약)
-- `tools/gdrive/sync_gdrive.sh`: 프로젝트 bisync에서 아카이브를 빼고, 아카이브는 Drive
-  `[Projects]/myAgent_archive`로 한 방향 백업(바뀌거나 지워진 파일은 `_history/`에 보관).
-  사진까지 Drive에 올리려면 `BACKUP_ARCHIVE_IMAGES=1`, 비공개 글은 `BACKUP_SECRET_ARCHIVE=1`.
+- `tools/drive_backup.py`: 매일 12:30에 글·비공개 글·DB·글 이미지를 Drive `[Projects]/myAgent_archive`로 한 방향 백업
+  (바뀌거나 지워진 파일은 `_history/`에 14일 보관). 복원은 대시보드 Settings 탭에서 합니다.
 
 ## Anniversary 기능 🎂
 

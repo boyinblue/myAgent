@@ -35,6 +35,7 @@ import photo_index as pix  # noqa: E402
 
 AI_LOCK = pix.PROJECT_ROOT / ".runtime" / "photo_ai.lock"
 AI_LOG = pix.PROJECT_ROOT / "logs" / "photo_ai.log"
+AI_CURRENT = pix.PROJECT_ROOT / ".runtime" / "photo_ai_current"   # 지금 분석 중인 사진 id (대시보드 사무실 화면용)
 RETRY_ERRORS_AFTER_DAYS = 1   # 실패한 사진을 다시 시도하기까지
 DEFAULTS = {
     "base_url": "http://192.168.0.52:8770/v1",
@@ -490,6 +491,24 @@ def acquire_ai_lock():
     return fh
 
 
+def set_current(photo_id):
+    """지금 분석하는 사진을 적어 둡니다. 화면 표시용이라 적지 못해도 분석은 계속합니다."""
+    tmp = AI_CURRENT.with_name(AI_CURRENT.name + ".tmp")
+    try:
+        tmp.write_text(str(photo_id))
+        os.replace(tmp, AI_CURRENT)
+    except OSError:
+        pass
+
+
+def current_photo():
+    """지금 분석하는 사진 id. 분석이 멈춘 뒤에도 마지막 값이 남으므로 AI_LOCK 이 잡혀 있을 때만 믿을 수 있습니다."""
+    try:
+        return int(AI_CURRENT.read_text())
+    except (OSError, ValueError):
+        return None
+
+
 def cmd_models(cfg):
     for m in list_models(cfg):
         state = "올라가 있음" if m.get("loaded") else "내려가 있음"
@@ -576,6 +595,7 @@ def _analyze_rows(conn, cfg, pcfg, args, model, rows):
         if src is None:
             no_source += 1
             continue
+        set_current(r["id"])
         try:
             res = _analyze_with_reconnect(conn, cfg, r["id"], src, model)
             done += 1
@@ -693,6 +713,7 @@ def main():
         if lock is None:
             print(f"[i] 사진 분석이 이미 실행 중이라 건너뜁니다 ({AI_LOCK})")
             return 0
+        AI_CURRENT.unlink(missing_ok=True)   # 지난번에 마지막으로 분석한 사진이 남아 있지 않게
         print(f"[*] {datetime.now().isoformat(timespec='seconds')} analyze 시작", flush=True)
     conn = pix.connect(pcfg["db_path"])
     conn.execute("PRAGMA busy_timeout = 30000")

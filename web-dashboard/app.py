@@ -160,6 +160,10 @@ from phone_upload import register_phone_routes  # 아이폰 앱 사진 업로드
 register_phone_routes(app, start_scan=_photos._start_scan, scan_running=_photos.pix.scan_running)
 from office import register_office_routes  # Dashboard 탭 사무실(서비스 작업 상태) API
 register_office_routes(app, is_authenticated, is_admin)
+from history import register_history_routes  # History 탭(가족 연표) API
+register_history_routes(app, is_authenticated)
+from backup import register_backup_routes  # Settings 탭 Drive 백업·복원 API
+register_backup_routes(app, is_authenticated, is_admin)
 
 
 @app.route('/api/admin/login', methods=['POST'])
@@ -295,11 +299,8 @@ def _collect_service_logs(service: str, lines: int = 120) -> dict:
             sources.append({'source': f'{title} ({file_path.relative_to(project_root)})', 'content': content})
 
     if normalized == 'google_drive':
-        add_log_file(log_dir / 'gdrive_sync.log', 'Google Drive Sync Log')
+        add_log_file(log_dir / 'drive_backup.log', 'Google Drive Backup Log')
         add_log_file(log_dir / 'gdrive.log', 'Google Drive Tool Log')
-        for p in sorted(log_dir.glob('*gdrive*.log')):
-            if p.name not in {'gdrive_sync.log', 'gdrive.log'}:
-                add_log_file(p, p.name)
         add_journal_unit('myagent-dashboard.service', 'Dashboard Service (journalctl)')
         add_journal_unit('myagent-telegram.service', 'Telegram Service (journalctl)')
     elif normalized == 'dashboard':

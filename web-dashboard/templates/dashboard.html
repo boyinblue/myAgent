@@ -89,7 +89,7 @@
 
     .primary-tabs {
       display: grid;
-      grid-template-columns: repeat(5, 1fr);
+      grid-template-columns: repeat(6, 1fr);
       gap: 8px;
       padding: 14px 20px;
       background: #f8fafc;
@@ -817,8 +817,8 @@
     .home-grid .discover-card { padding: 14px 16px; min-width: 0; }
     .home-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; }
     .home-head h4 { margin: 0; font-size: 15px; }
-    .home-head .btns { display: flex; gap: 6px; }
-    .home-head button, .keyword-head button { padding: 4px 10px; font-size: 12px; }
+    .home-head .btns { display: flex; flex: none; gap: 6px; }
+    .home-head button, .keyword-head button { padding: 4px 10px; font-size: 12px; white-space: nowrap; }
     .home-empty { color: #64748b; font-size: 13px; }
     .home-year { padding: 12px 0; border-top: 1px solid #e2e8f0; }
     .home-year:first-child { border-top: 0; padding-top: 0; }
@@ -827,7 +827,15 @@
     .home-year-head span { font-size: 12px; color: #64748b; }
     .home-year-head button { margin-left: auto; padding: 2px 8px; font-size: 12px; background: #e2e8f0; color: #334155; }
     .home-photos { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
-    .home-year .discover-list + .home-photos { margin-top: 8px; }
+    /* 글 대표 이미지를 사진 칸과 같은 크기로 (한 줄에 3개). 4번째 글부터는 더보기를 눌러야 보입니다 */
+    .home-posts { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 6px; }
+    .home-posts:not(.all) > li:nth-child(n+4) { display: none; }
+    .home-posts .home-post { display: block; padding: 0; border: 0; font-size: 12px; color: #495057; }
+    .home-posts .discover-thumb { width: 100%; height: auto; aspect-ratio: 1; margin-bottom: 4px; text-decoration: none; }
+    .home-posts .discover-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; color: inherit; text-decoration: none; }
+    .home-posts .discover-title:hover { text-decoration: underline; }
+    .home-posts-more { width: 100%; margin-top: 8px; padding: 5px; font-size: 12px; background: #e2e8f0; color: #334155; }
+    .home-posts-box + .home-photos { margin-top: 10px; }
 
     .home-grid .post-actions, .keyword-card .post-actions { margin-top: 4px; padding-top: 0; border-top: 0; }
     .home-grid .post-hide-btn, .keyword-card .post-hide-btn { padding: 1px 7px; font-size: 11px; }
@@ -850,6 +858,22 @@
     .office-dot.working { background: #16a34a; }
     .office-dot.sleeping { background: #f59e0b; }
 
+    .storage-list, .home-health { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; font-size: 13px; }
+    .storage-line { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 2px 10px; color: #64748b; }
+    .storage-line b, .storage-line strong, .home-health b { color: #1f2937; }
+    .storage-bar { height: 8px; margin-top: 5px; border-radius: 4px; background: #e2e8f0; overflow: hidden; }
+    .storage-bar i { display: block; height: 100%; background: #16a34a; }
+    .storage-bar.high i { background: #f59e0b; }
+    .storage-bar.full i { background: #dc2626; }
+    .home-health { display: flex; flex-wrap: wrap; gap: 6px 16px; }
+    .home-health li { display: flex; align-items: baseline; gap: 6px; color: #64748b; overflow-wrap: anywhere; }
+    .home-health li.bad { order: -1; flex-basis: 100%; color: #b91c1c; }
+    .home-health .office-dot { flex: none; }
+    .home-health .healthy { background: #16a34a; }
+    .home-health .unhealthy { background: #dc2626; }
+    .home-health .not_configured { background: #f59e0b; }
+    .home-health button { padding: 2px 10px; font-size: 12px; }
+
     /* Contents 탭: 랜덤 키워드 */
     .keyword-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
     .keyword-card-head { display: flex; align-items: baseline; gap: 8px; margin-bottom: 8px; }
@@ -857,6 +881,82 @@
     .keyword-card-head .keyword-name:hover { text-decoration: underline; }
     .keyword-card-head span { font-size: 12px; color: #64748b; }
     .keyword-card-head .keyword-next { margin-left: auto; padding: 2px 8px; font-size: 12px; background: #e2e8f0; color: #334155; }
+
+    /* History 탭: 사람마다 세로선, 시점은 점, 오른쪽에 대표사진 카드 (static/history.js) */
+    .history-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 0 30px 12px; }
+    .history-bar .people { display: flex; flex-wrap: wrap; gap: 6px; margin-right: auto; }
+    .history-bar button { padding: 6px 12px; font-size: 13px; }
+    .history-bar .history-person { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--c); border-radius: 999px; background: #fff; color: #1f2937; }
+    .history-person::before { content: ''; width: 10px; height: 10px; border-radius: 50%; background: var(--c); }
+    .history-person[aria-pressed="false"] { opacity: 0.45; text-decoration: line-through; }
+    .history-graph { padding: 0 30px 30px; }
+    .history-canvas { position: relative; }
+    .history-canvas svg { position: absolute; left: 0; top: 0; }
+    .history-canvas text { font-size: 12px; font-weight: 700; text-anchor: middle; }
+    .history-canvas text.tick { font-size: 11px; font-weight: 400; fill: #94a3b8; text-anchor: end; }
+    .history-canvas text.now { fill: #334155; font-weight: 700; }
+    .history-canvas line.tick { stroke: #eef2f7; }
+    .history-canvas line.lane { stroke-width: 3; }
+    .history-canvas line.unknown { opacity: 0.3; }
+    .history-canvas line.leader { stroke-width: 1.5; }
+    .history-canvas .dot { stroke: #fff; stroke-width: 2; }
+    .history-canvas .birth { fill: #fff; stroke-width: 3; }
+    .history-card { position: absolute; right: 0; max-width: 620px; display: flex; gap: 12px; padding: 8px; border: 1px solid #e2e8f0; border-left: 4px solid var(--c); border-radius: 8px; background: #fff; overflow: hidden; transition: box-shadow 0.4s; }
+    .history-card.flash { box-shadow: 0 0 0 3px var(--c); }
+    .history-card .history-photo { flex: 0 0 160px; height: 100%; padding: 0; border-radius: 6px; overflow: hidden; background: #f1f5f9; }
+    .history-photo img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .history-copy { flex: 1; min-width: 0; font-size: 13px; line-height: 1.45; color: #334155; }
+    .history-copy > b { display: block; font-size: 15px; color: #111827; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .history-copy p { margin: 2px 0 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+    .history-date { display: flex; justify-content: space-between; align-items: center; color: #64748b; font-size: 12px; }
+    .history-date button { padding: 2px 6px; font-size: 12px; background: none; }
+    .history-who { font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .history-empty { position: absolute; top: 40px; right: 0; color: #64748b; font-size: 13px; line-height: 1.6; }
+    .history-empty button { margin-top: 10px; padding: 8px 14px; font-size: 13px; }
+    .history-error { color: #b91c1c; font-size: 13px; }
+    .history-modal { position: fixed; inset: 0; z-index: 1050; display: flex; align-items: center; justify-content: center; background: rgba(15,23,42,0.58); }
+    .history-form { display: grid; gap: 12px; width: 560px; max-width: 94vw; max-height: 92vh; overflow-y: auto; padding: 22px; border-radius: 12px; background: #fff; }
+    .history-form h3 { margin: 0; }
+    .history-form label { display: grid; gap: 4px; font-size: 13px; color: #475569; }
+    .history-form input:not([type="checkbox"]), .history-form textarea { width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 6px; font: inherit; font-size: 14px; color: #111827; }
+    .history-form fieldset { display: flex; flex-wrap: wrap; gap: 6px 14px; border: 0; padding: 0; }
+    .history-form legend { font-size: 13px; color: #475569; margin-bottom: 4px; }
+    .history-form .history-check { display: inline-flex; align-items: center; gap: 5px; font-size: 14px; color: #1f2937; border-bottom: 3px solid var(--c); }
+    .history-form button { padding: 8px 14px; font-size: 13px; }
+    .history-form button.sub { background: #e2e8f0; color: #334155; }
+    .history-form button.danger { background: #dc2626; margin-right: auto; }
+    .history-buttons { display: flex; justify-content: flex-end; gap: 8px; }
+    .history-pick { display: grid; gap: 8px; }
+    .history-pick-head, .history-picked, .history-pick-search { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+    .history-picked { color: #64748b; }
+    .history-picked img { width: 56px; height: 56px; object-fit: cover; border-radius: 6px; }
+    .history-pick-search button { flex: none; }
+    .history-pick-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(76px, 1fr)); gap: 6px; max-height: 250px; overflow-y: auto; padding: 3px; }
+    .history-pick-grid > p { grid-column: 1 / -1; }
+    .history-pick-grid button { aspect-ratio: 1; padding: 0; border-radius: 6px; overflow: hidden; background: #f1f5f9; color: #334155; font-size: 11px; }
+    .history-pick-grid button.on { outline: 3px solid #2563eb; }
+    .history-pick-grid img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .history-person-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding-left: 10px; border-left: 4px solid var(--c); }
+
+    /* Settings 탭: Drive 백업·복원 (static/backup.js) */
+    .backup-panel { margin: 0 30px 24px; padding: 16px; border: 1px solid #e2e8f0; border-radius: 8px; background: #fff; font-size: 14px; color: #1f2937; }
+    .backup-top { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+    .backup-panel .sub { color: #64748b; font-size: 12px; }
+    .backup-panel .bad { color: #b91c1c; font-size: 13px; }
+    .backup-panel button { padding: 8px 14px; font-size: 13px; }
+    .backup-panel .sub-btn { background: #e2e8f0; color: #334155; }
+    .backup-panel .danger { background: #dc2626; }
+    .backup-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+    .backup-panel details { margin-top: 12px; border-top: 1px solid #e2e8f0; padding-top: 12px; }
+    .backup-panel summary { cursor: pointer; font-weight: 600; }
+    .backup-panel select { padding: 6px 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 14px; }
+    #backupRestore { margin-top: 12px; }
+    .backup-sets { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 8px; margin-top: 10px; }
+    .backup-sets label { display: flex; gap: 8px; align-items: flex-start; padding: 8px; border: 1px solid #e2e8f0; border-radius: 6px; cursor: pointer; }
+    .backup-sets .sub { display: block; }
+    .backup-preview { margin: 12px 0; padding: 12px; border: 1px solid #fecaca; border-radius: 8px; background: #fef2f2; font-size: 13px; }
+    .backup-preview ul { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
+    .backup-preview p { margin: 10px 0; }
 
     .calendar-header {
       display: flex;
@@ -1132,6 +1232,17 @@
       }
 
       .home-grid { padding: 16px; }
+      .history-bar { padding: 0 16px 12px; }
+      .history-graph { padding: 0 12px 20px 0; }
+      .history-card { gap: 8px; padding: 6px; }
+      .history-card .history-photo { flex-basis: 84px; }
+      .history-copy { line-height: 1.35; }
+      .history-copy > b { font-size: 13px; }
+      .history-who { font-size: 11px; white-space: normal; }
+      .history-date { font-size: 11px; }
+      .history-date button { padding: 2px 0; }
+      .history-who span { display: block; }
+      .history-copy p { -webkit-line-clamp: 1; }
       .home-side { order: -1; }
       .office-stage { aspect-ratio: 4 / 3; }
       .office-tag { font-size: 10px; padding: 1px 5px; }
@@ -1170,6 +1281,7 @@
       <button class="primary-tab active" data-tab="dashboard" onclick="switchTab('dashboard')">Dashboard</button>
       <button class="primary-tab" data-tab="contents" onclick="switchTab('contents')">Contents</button>
       <button class="primary-tab" data-tab="photos" onclick="switchTab('photos')">Photos</button>
+      <button class="primary-tab" data-tab="history" onclick="switchTab('history')">History</button>
       <button class="primary-tab" data-tab="statistics" onclick="switchTab('statistics')">Statistics</button>
       <button class="primary-tab" data-tab="settings" onclick="switchTab('settings')">Settings</button>
     </nav>
@@ -1185,6 +1297,16 @@
             <div class="home-head"><h4 title="자리를 누르면 직원을 부릅니다">🏢 사무실</h4><span class="home-empty" id="officeSummary"></span></div>
             <div class="office"><div class="office-stage" id="officeStage" role="img" aria-label="서비스 직원들이 일하는 3D 사무실. 직원별 상태는 아래 목록에 있습니다."></div><div class="office-toast" id="officeToast" role="status"></div></div>
             <ul class="office-staff" id="officeStaff"></ul>
+          </div>
+          <div class="discover-card">
+            <div class="home-head"><h4>💾 SSD 용량</h4></div>
+            <ul class="storage-list" id="storageList"><li class="home-empty">불러오는 중...</li></ul>
+          </div>
+          <div class="discover-card">
+            <div class="home-head"><h4>🩺 Health Check <span class="home-empty" id="homeHealthSummary"></span></h4>
+              <div class="btns"><button type="button" onclick="loadHomeHealth(true)">다시 검사</button>
+                <button type="button" onclick="switchTab('settings')">자세히</button></div></div>
+            <ul class="home-health" id="homeHealth"><li class="home-empty">검사하는 중...</li></ul>
           </div>
           <div class="discover-card">
             <div class="home-head"><h4>🎲 Random Post</h4>
@@ -1402,6 +1524,20 @@
       </div>
     </div>
 
+    <section class="tab-panel" id="tab-history">
+      <div class="tab-heading">
+        <h2>History</h2>
+        <p>우리 가족의 인생 연표입니다. 선은 한 사람의 시간, 점은 등록한 시점입니다.</p>
+      </div>
+      <div class="history-bar">
+        <div class="people" id="historyPeople" role="group" aria-label="보이는 사람"></div>
+        <button type="button" data-new>＋ 시점 등록</button>
+        <button type="button" data-people>👪 인물 설정</button>
+      </div>
+      <div class="history-graph" id="historyGraph"><p class="home-empty">불러오는 중...</p></div>
+    </section>
+    <div class="history-modal" id="historyModal" role="dialog" aria-modal="true" aria-label="History 편집" style="display:none;"></div>
+
     <section class="tab-panel" id="tab-statistics">
       <div class="tab-heading">
         <h2>Statistics</h2>
@@ -1444,6 +1580,17 @@
           </div>
           <div class="crawl-progress-log" id="crawlProgressLog">아직 실행 이력이 없습니다.</div>
         </div>
+      </div>
+      <div class="tab-heading" style="padding-top:8px;">
+        <h3>Drive 백업</h3>
+        <p>글·비공개 글·DB·글 이미지를 매일 Google Drive에 올립니다. 복원은 여기서 직접 할 때만 합니다.</p>
+      </div>
+      <div class="backup-panel" id="backupPanel">
+        <div class="backup-top"><div id="backupStatus">불러오는 중...</div>
+          <div><button type="button" id="backupRun" data-act="run">☁️ 지금 백업</button>
+            <button type="button" id="backupRefresh" class="sub-btn" data-act="refresh">목록 새로고침</button></div></div>
+        <div id="backupNote" class="sub" role="status"></div>
+        <details><summary>백업에서 복원하기</summary><div id="backupRestore"></div></details>
       </div>
       <div class="health-toolbar">
         <span id="healthCheckedAt">아직 검사하지 않았습니다.</span>
@@ -1544,16 +1691,20 @@
     if (window.office) window.office.setActive(tabName === 'dashboard');
     if (tabName === 'dashboard') {
       initHome();
+      loadHomeHealth();
     } else if (tabName === 'contents') {
       if (!keywordState.loaded) loadKeywords();
     } else if (tabName === 'photos') {
       initPhotos();
+    } else if (tabName === 'history') {
+      window.historyTab.open();
     } else if (tabName === 'statistics') {
       loadStats();
     } else if (tabName === 'settings') {
       loadHealth();
       loadCrawlStatus();
       loadCrawlProgress();
+      window.backupPanel.open();
     }
   }
 
@@ -1601,6 +1752,7 @@
       }
       window.dashboardAdminAuthenticated = true;
       closeAdminLogin(true);
+      loadHomeHealth(true);
     } catch (e) {
       error.textContent = e.message === 'Admin login requires HTTPS or localhost'
         ? '관리자 로그인은 localhost 또는 ngrok HTTPS 주소에서만 가능합니다.'
@@ -1650,6 +1802,49 @@
       checkedAt.textContent = '검사 실패';
     }
   }
+
+  // Dashboard 탭의 간략한 Health Check. 정상은 이름만, 문제가 있는 서비스는 이유까지 보여줍니다.
+  // Telegram·Google 에 실제로 물어보는 검사라 5분에 한 번만 합니다 (force: 바로 다시 검사).
+  const HOME_HEALTH_MS = 5 * 60 * 1000;
+  const homeHealth = { at: 0, busy: false };
+
+  async function loadHomeHealth(force = false) {
+    const active = document.getElementById('tab-dashboard').classList.contains('active');
+    if (homeHealth.busy || !active || document.hidden) return;
+    if (!force && Date.now() - homeHealth.at < HOME_HEALTH_MS) return;
+    homeHealth.busy = true;
+    const list = document.getElementById('homeHealth');
+    const summary = document.getElementById('homeHealthSummary');
+    summary.textContent = '· 검사하는 중...';
+    try {
+      const resp = await fetch('/api/health');
+      if (resp.status === 403) {
+        summary.textContent = '';
+        list.innerHTML = '<li>관리자만 볼 수 있습니다. <button type="button" onclick="adminLogin()">관리자 로그인</button></li>';
+        return;
+      }
+      const data = await readApiJson(resp);
+      if (!resp.ok || data.error) throw new Error(data.error || `HTTP ${resp.status}`);
+      const notes = { healthy: '정상', unhealthy: '이상', not_configured: '설정 안 됨' };
+      const services = data.services || [];
+      const healthy = services.filter((s) => s.status === 'healthy').length;
+      summary.textContent = `· ${healthy}/${services.length} 정상 · ${new Date(data.checked_at).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' })}`;
+      list.innerHTML = services.map((s) => {
+        const bad = s.status === 'unhealthy';
+        const note = notes[s.status] || s.status;
+        return `<li class="${bad ? 'bad' : ''}" title="${escapeHtml(s.detail || '')}"><span class="office-dot ${escapeHtml(s.status)}"></span>
+          <span><b>${escapeHtml(s.name)}</b> ${escapeHtml(note)}${bad && s.detail ? ` · ${escapeHtml(s.detail)}` : ''}</span></li>`;
+      }).join('');
+      homeHealth.at = Date.now();
+    } catch (e) {
+      summary.textContent = '';
+      list.innerHTML = `<li class="bad">검사하지 못했습니다: ${escapeHtml(e.message)}</li>`;
+    } finally {
+      homeHealth.busy = false;
+    }
+  }
+  setInterval(loadHomeHealth, 60 * 1000);
+  document.addEventListener('visibilitychange', () => loadHomeHealth());
 
   async function openServiceLog(serviceKey, labelText = '') {
     if (!serviceKey) return;
@@ -2355,13 +2550,40 @@
           <div class="home-year-head"><b>${y.years_ago}년 전</b>
             <span>${y.year}년${y.posts.length ? ` · 글 ${y.posts.length}개` : ''}${y.photo_total ? ` · 사진 ${y.photo_total.toLocaleString()}장` : ''}</span>
             <button type="button" onclick="openDayPage('${y.date}')">그날 보기</button></div>
-          ${y.posts.length ? `<ul class="discover-list">${y.posts.map(renderDiscoverItem).join('')}</ul>` : ''}
+          ${y.posts.length ? `<div class="home-posts-box"><ul class="home-posts">${y.posts.map(renderHomePost).join('')}</ul>${y.posts.length > HOME_POSTS ? `<button type="button" class="home-posts-more" onclick="toggleHomePosts(this)">더보기 (${y.posts.length - HOME_POSTS}개)</button>` : ''}</div>` : ''}
           ${y.photos.length ? `<div class="photo-grid home-photos">${y.photos.map((it) => photoCell(it)).join('')}</div>` : ''}
         </div>`).join('') || '<p class="home-empty">지난 해 오늘 남긴 글과 사진이 없습니다.</p>';
     } catch (e) {
       homeState.date = null;  // 탭을 다시 열면 다시 시도
       box.innerHTML = `<p style="color:#b91c1c;">불러오지 못했습니다: ${escapeHtml(e.message)}</p>`;
     }
+  }
+
+  const HOME_POSTS = 3;  // 해마다 처음에 보이는 글 수 (CSS .home-posts 의 nth-child 와 같아야 함)
+
+  function renderHomePost(post) {
+    const title = escapeHtml(post.title || '(제목 없음)');
+    const url = escapeHtml(post.url || '#');
+    return `<li class="discover-item home-post" data-post-id="${Number(post.id) || 0}">
+        <a class="discover-thumb" href="${url}" target="_blank" tabindex="-1" aria-hidden="true">${renderPostThumbnail(post.representative_image, post.title)}</a>
+        <a class="discover-title" href="${url}" target="_blank" title="${title}">${title}</a>
+        <span class="discover-meta">${escapeHtml(post.platform || '')}</span>
+        <div class="post-actions"><button class="post-hide-btn" onclick="togglePostHide(${Number(post.id) || 0}, this)" title="이 글 숨기기">🚫 숨김</button></div>
+      </li>`;
+  }
+
+  function toggleHomePosts(button) {
+    button.previousElementSibling.classList.toggle('all');
+    updateHomePosts(button.previousElementSibling);
+  }
+
+  // 글을 숨겨 개수가 줄었을 때도 더보기 표시를 맞춥니다
+  function updateHomePosts(list) {
+    const button = list.nextElementSibling;
+    const rest = list.children.length - HOME_POSTS;
+    if (!button) return;
+    if (rest <= 0) button.remove();
+    else button.textContent = list.classList.contains('all') ? '접기' : `더보기 (${rest}개)`;
   }
 
   async function loadRandomPosts(reset, limit = 3) {
@@ -2609,6 +2831,11 @@
   }
 
   async function togglePostHide(postId, buttonEl, retryAfterLogin = false) {
+    const unhide = hiddenPostsMode && !buttonEl.closest('.discover-item');  // '숨김 글 보기'에서 다시 표시하는 경우
+    if (!unhide && !retryAfterLogin) {
+      const title = buttonEl.closest('.discover-item, .post-item')?.querySelector('.discover-title, .post-title')?.textContent.trim();
+      if (!confirm(`이 글을 숨길까요?\n\n${title || ''}\n\n'숨김 글 보기'에서 다시 표시할 수 있습니다.`)) return;
+    }
     try {
       const resp = await fetch('/api/toggle-hide', {
         method: 'POST',
@@ -2629,7 +2856,9 @@
 
         if (discoverItem && data.is_hidden) {
           const inRandomList = document.getElementById('randomList').contains(discoverItem);
+          const homeList = discoverItem.closest('.home-posts');
           discoverItem.remove();
+          if (homeList) updateHomePosts(homeList);
           if (inRandomList) await loadRandomPosts(false, 1);
           return;
         }
@@ -3358,7 +3587,7 @@
       ? `<button type="button" data-key="${encodeURIComponent(liveFile.media_id + ':' + dirOf(liveFile.rel_path))}" data-label="${encodeURIComponent(folderLabel(liveFile.media, dirOf(liveFile.rel_path)))}" onclick="openPhotoFolderEl(this)" title="${escapeHtml(folderLabel(liveFile.media, dirOf(liveFile.rel_path)))}">📁 이 폴더 사진</button>` : '';
     const dateBtn = shotDate ? `<button type="button" onclick="closePhotoViewer(); openDayPage('${shotDate}')" title="그날 쓴 글·기록·사진을 한 페이지에서 봅니다">📅 ${shotDate} 하루 보기</button>` : '';
     const actions = `<div class="photo-viewer-actions">
-        <button type="button" id="photoViewerLike" class="photo-viewer-like${d.liked ? ' on' : ''}" onclick="toggleLike(${d.id})" title="좋아요">${heartSvg()} 좋아요</button>${folderBtn}${dateBtn}${photoState.admin && !d.sensitive ? `<button type="button" onclick="openPhotoShare([${d.id}])">📤 텔레그램으로 보내기</button>` : ''}</div>`;
+        <button type="button" id="photoViewerLike" class="photo-viewer-like${d.liked ? ' on' : ''}" onclick="toggleLike(${d.id})" title="좋아요">${heartSvg()} 좋아요</button>${folderBtn}${dateBtn}${photoState.admin && !d.sensitive ? `<button type="button" onclick="openPhotoShare([${d.id}])">📤 텔레그램으로 보내기</button>` : ''}${d.sensitive ? '' : `<button type="button" onclick="closePhotoViewer(); historyTab.add({ date: '${shotDate || ''}', photo: { id: ${d.id}, rotation: ${d.rotation || 0} } })" title="이 사진을 대표사진으로 가족 연표에 등록">📍 History에 등록</button>`}</div>`;
     photoState.liked = photoState.liked || {};
     photoState.liked[d.id] = !!d.liked;
     photoState.viewerAi = d.ai;
@@ -4178,6 +4407,8 @@
   loadCrawlProgress();
   crawlStatusTimer = setInterval(loadCrawlStatus, 15000);
 </script>
+<script src="{{ url_for('static', filename='history.js') }}"></script>
+<script src="{{ url_for('static', filename='backup.js') }}"></script>
 <script type="module" src="{{ url_for('static', filename='office.js') }}"></script>
 </body>
 </html>

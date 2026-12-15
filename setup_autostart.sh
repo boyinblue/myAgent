@@ -221,6 +221,37 @@ WantedBy=timers.target
 EOF
 
 # ─────────────────────────────────────────────
+# 7. Google Drive 백업 (매일 12:30, 새벽·아침 작업이 끝난 뒤). 복원은 대시보드 Settings 탭에서만 합니다.
+#    예전에 crontab 에 넣었던 sync_gdrive.sh 줄은 crontab -e 로 지우세요.
+# ─────────────────────────────────────────────
+echo "[*] Google Drive 백업 타이머 등록 중..."
+cat << EOF > "$SYSTEMD_USER_DIR/myagent-drive-backup.service"
+[Unit]
+Description=myAgent Google Drive Backup
+
+[Service]
+Type=oneshot
+WorkingDirectory=$PROJECT_ROOT
+ExecStart=$PYTHON_BIN -u tools/drive_backup.py backup --auto
+Nice=10
+IOSchedulingClass=idle
+StandardOutput=append:$PROJECT_ROOT/logs/drive_backup.log
+StandardError=append:$PROJECT_ROOT/logs/drive_backup.log
+EOF
+
+cat << EOF > "$SYSTEMD_USER_DIR/myagent-drive-backup.timer"
+[Unit]
+Description=Back up myAgent data to Google Drive daily at 12:30
+
+[Timer]
+OnCalendar=*-*-* 12:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+# ─────────────────────────────────────────────
 # systemd 데몬 리로드 및 서비스 활성화
 # ─────────────────────────────────────────────
 systemctl --user daemon-reload
@@ -232,6 +263,7 @@ systemctl --user enable --now myagent-crawler.timer
 systemctl --user enable --now myagent-digest.timer
 systemctl --user enable --now myagent-backup.timer
 systemctl --user enable --now myagent-photoscan.timer
+systemctl --user enable --now myagent-drive-backup.timer
 
 echo ""
 # 로그인하지 않아도 부팅 시 서비스가 켜지도록 (실패해도 나머지 설정은 유지)

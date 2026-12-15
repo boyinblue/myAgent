@@ -54,6 +54,10 @@ myAgent/
 | `launch_hidden.py` | 콘솔 창 없이 웹 서버를 백그라운드에서 실행하는 런처 |
 | `office.py` | Dashboard 탭 사무실 API (`/api/office`). 서비스별 작업 중·취침·퇴근 상태 |
 | `static/office.js` | 3D 사무실 화면 (three.js CDN 사용) |
+| `backup.py` | Settings 탭 Drive 백업·복원 API (`/api/backup`). 실제 작업은 `tools/drive_backup.py` |
+| `static/backup.js` | Settings 탭 Drive 백업·복원 화면 |
+| `history.py` | History 탭 API (`/api/history`). 가족 연표의 인물·시점 |
+| `static/history.js` | History 탭 화면 (연표 그래프, 시점 등록 창) |
 | `start.log` | 백그라운드 실행 시 시작 메시지, 서버 로그 및 오류 기록 |
 | `python.exe` | 일반 Python 실행 파일. 콘솔 창 표시 |
 | `pythonw.exe` | 콘솔 창 없이 Python 프로그램 실행 |
@@ -69,13 +73,35 @@ myAgent/
 | Pixel | 이미지 분석 | `.runtime/photo_ai.lock` |
 | Scout | 사진 스캔 | `.runtime/photo_scan.lock` |
 | Reel | 동영상 변환 | `.runtime/video_transcode.lock`, 재생용 변환 |
-| Cloud | Drive 동기화 | `sync_gdrive.sh` 실행 여부 |
+| Cloud | Drive 백업 | `.runtime/drive_backup.lock` |
 | Porter | 아이폰 사진 접수 | 최근 1분 안에 받은 사진 |
 | Echo | 텔레그램 응대 | 최근 20초 안의 챗봇 응답 |
 | Scribe | 동영상 음성 자막 | `.runtime/photo_stt.lock` |
 
+Pixel이 분석하는 동안에는 지금 보고 있는 사진을 작게 줄여 생각 말풍선에 보여줍니다 (`.runtime/photo_ai_current`에 적힌 사진, 민감 사진은 제외).
+
 자리(또는 목록의 "부르기")를 누르면 그 서비스를 바로 시작합니다. 할 일이 없으면 와서 자다가 5분 뒤 퇴근합니다.
 Crawler·Porter·Echo 외에는 관리자 로그인이 필요합니다. Porter와 Echo는 각각 아이폰 앱과 텔레그램에서 일이 들어와야 합니다.
+
+사무실 아래에는 사진 SSD(`config.json`의 `photo_index.media`)의 용량과 Health Check 결과를 간략하게 보여줍니다.
+SSD 용량 막대는 90%부터 노란색, 95%부터 빨간색입니다. Health Check는 관리자 로그인이 필요하고, 탭을 보고 있는 동안 5분마다 다시 검사합니다.
+
+## Drive 백업과 복원
+
+`tools/drive_backup.py`가 글·비공개 글·DB·글 이미지를 매일 12:30에 Google Drive `[Projects]/myAgent_archive`로 올립니다
+(`myagent-drive-backup.timer`, rclone의 `gdrive` 리모트 사용). 소스 코드는 GitHub가 맡으므로 올리지 않습니다.
+`.env`와 `credentials/`는 어디에도 백업되지 않으니 따로 보관하세요. 실패하면 텔레그램으로 알립니다.
+아이폰 사진을 받는 동안에는 전송이 느려지지 않게 기다렸다가 올립니다 (최대 6시간).
+
+복원은 Settings 탭의 "백업에서 복원하기"나 `python tools/drive_backup.py restore`로 직접 할 때만 합니다. 최근 14일의 시점을 고를 수 있고,
+복원 전 데이터는 `backups/restore/`에 보관되어 되돌릴 수 있습니다. 크롤링·사진 분석처럼 그 데이터를 쓰는 작업이 있으면 복원하지 않습니다.
+
+## History 탭 (가족 연표)
+
+사람마다 세로선 하나, 등록한 시점마다 점 하나이고, 점에서 오른쪽으로 선을 이어 대표사진을 보여줍니다.
+`＋ 시점 등록`이나 사진 크게 보기의 `📍 History에 등록`으로 넣습니다. 날짜는 `2015`, `2015-03`처럼 아는 데까지만 적어도 됩니다.
+이름과 생일은 `인물 설정`에서 고칩니다. `photo_index.db`의 `history_people`·`history_events`·`history_event_people`에 저장합니다.
+시점이 몰린 때는 간격을 벌리고 긴 공백은 줄이므로 연도 눈금 간격은 일정하지 않습니다.
 
 ## 동영상 음성 자막
 

@@ -1,7 +1,7 @@
 // Dashboard 탭의 3D 사무실.
 // /api/office 가 알려주는 서비스 상태(working·sleeping·off)를 직원의 행동으로 보여줍니다.
 //   off → working/sleeping  문으로 출근해서 자리에 앉음
-//   working                 타자를 치고 작업 아이콘이 떠오름
+//   working                 타자를 치고 작업 아이콘이 떠오름 (분석 중인 사진이 있으면 생각 말풍선에 사진)
 //   sleeping                책상에 엎드려 잠 (서버가 5분 뒤 off 로 바꿈)
 //   working/sleeping → off  일어나서 문으로 퇴근
 // 자리를 누르면 그 직원을 부릅니다 (POST /api/office/call): 할 일이 있으면 시작하고, 없으면 와서 자다가 퇴근합니다.
@@ -89,6 +89,22 @@ function toast(text) {
 
 const calling = new Set();
 
+// 사무실 아래의 SSD 용량
+const storageList = document.getElementById('storageList');
+const gb = (n) => (n >= 1e12 ? `${(n / 1e12).toFixed(2)}TB` : `${(n / 1e9).toFixed(1)}GB`);
+
+function renderStorage(storage) {
+  storageList.innerHTML = storage.map((s) => {
+    const name = escapeHtml(s.name);
+    if (!s.connected) return `<li><div class="storage-line"><b>${name}</b><span>연결되지 않음</span></div></li>`;
+    const percent = Math.round((s.used / s.total) * 100);
+    const level = percent >= 95 ? 'full' : percent >= 90 ? 'high' : '';
+    return `<li>
+      <div class="storage-line"><b>${name}</b><span><strong>${gb(s.free)}</strong> 남음 · ${gb(s.used)} / ${gb(s.total)} 사용 (${percent}%)</span></div>
+      <div class="storage-bar ${level}" role="img" aria-label="${percent}% 사용"><i style="width:${percent}%"></i></div></li>`;
+  }).join('') || '<li class="home-empty">등록된 SSD가 없습니다.</li>';
+}
+
 async function callStaff(key, name, afterLogin = false) {
   if (calling.has(key)) return;
   calling.add(key);
@@ -124,8 +140,9 @@ async function poll() {
   try {
     const resp = await fetch('/api/office');
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const { staff } = await resp.json();
+    const { staff, storage } = await resp.json();
     renderStaff(staff);
+    renderStorage(storage);
     if (!scenePromise) {
       stageMessage('사무실 문을 여는 중...');
       scenePromise = import(THREE_URL).then((THREE) => {
@@ -359,6 +376,59 @@ function createScene(THREE, initialStaff) {
     floaters.push({ sprite, age: 0, size, sway: Math.random() * 6 });
   }
 
+  // ---- 생각 말풍선: 지금 보고 있는 사진을 작게 보여줍니다
+  function makeBubble(x, y, z) {
+    const canvas = Object.assign(document.createElement('canvas'), { width: 256, height: 256 });
+    const g = canvas.getContext('2d');
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false }));
+    sprite.position.set(x, y, z);
+    sprite.scale.setScalar(1.5);
+    sprite.visible = false;
+    scene.add(sprite);
+
+    function draw(img) {
+      g.clearRect(0, 0, 256, 256);
+      g.fillStyle = '#ffffff';
+      // 구름 모양 몸통과, 왼쪽 아래 머리 쪽으로 작아지는 방울
+      for (const [cx, cy, r] of [[62, 62, 46], [128, 48, 46], [194, 62, 46], [212, 108, 42], [190, 150, 44],
+        [128, 160, 46], [66, 150, 44], [44, 108, 42], [52, 212, 15], [24, 240, 9]]) {
+        g.beginPath();
+        g.arc(cx, cy, r, 0, Math.PI * 2);
+        g.fill();
+      }
+      g.fillRect(50, 50, 156, 110);
+      // 사진은 가운데를 잘라 칸을 채웁니다
+      const [bx, by, bw, bh] = [48, 42, 160, 124];
+      const s = Math.max(bw / img.naturalWidth, bh / img.naturalHeight);
+      const [sw, sh] = [bw / s, bh / s];
+      g.save();
+      g.beginPath();
+      g.roundRect(bx, by, bw, bh, 18);
+      g.clip();
+      g.drawImage(img, (img.naturalWidth - sw) / 2, (img.naturalHeight - sh) / 2, sw, sh, bx, by, bw, bh);
+      g.restore();
+      texture.needsUpdate = true;
+    }
+
+    let wanted = null;
+    let ready = false;
+    return {
+      sprite,
+      get ready() { return ready; },
+      show(photoId) {   // 다음 사진을 다 받을 때까지는 앞 사진을 그대로 둡니다
+        if (photoId === wanted) return;
+        wanted = photoId;
+        if (photoId === null) { ready = false; return; }
+        const img = new Image();
+        img.onload = () => { if (wanted === photoId) { draw(img); ready = true; } };
+        img.onerror = () => { if (wanted === photoId) ready = false; };
+        img.src = `/api/photos/${photoId}/image?size=s`;
+      },
+    };
+  }
+
   class Worker {
     constructor(info, index) {
       this.key = info.key;
@@ -389,12 +459,19 @@ function createScene(THREE, initialStaff) {
       this.body.root.position.copy(this.place === 'desk' ? this.seat : this.path[0]);
       this.body.root.visible = this.place === 'desk';
       this.body.bag.visible = false;
+      this.bubble = null;    // 보여줄 사진이 처음 생길 때 만듭니다
+      this.think(info.photo_id ?? null);
       this.animate(10, 0);   // 처음 자세로 바로 맞춤
     }
 
     set(state, order) {
       if (state !== this.state) this.delay = order * 0.7;   // 여럿이 동시에 움직이면 문 앞에서 겹치지 않게
       this.state = state;
+    }
+
+    think(photoId) {
+      if (photoId !== null && !this.bubble) this.bubble = makeBubble(this.seat.x + 1.35, 2.5, this.seat.z);
+      this.bubble?.show(photoId);
     }
 
     start(place, points) {
@@ -483,7 +560,10 @@ function createScene(THREE, initialStaff) {
       this.desk.glow.color.set(working ? '#7dd3fc' : '#475569');
       this.desk.lamp.intensity = working ? 1.4 + (still ? 0 : Math.sin(t * 7) * 0.2) : 0;
 
-      if ((working || sleeping) && !still && (this.emit -= dt) < 0) {
+      const thinking = working && Boolean(this.bubble?.ready);
+      if (this.bubble) this.bubble.sprite.visible = thinking;
+
+      if ((working || sleeping) && !thinking && !still && (this.emit -= dt) < 0) {
         const at = root.position.clone().add(new THREE.Vector3(working ? 0.45 : 0.3, working ? 1.6 : 1.45, working ? 0.4 : 0.6));
         if (working) float(this.look.icons[Math.floor(Math.random() * this.look.icons.length)], at, 0.65);
         else float('Z', at, 0.4);
@@ -591,7 +671,10 @@ function createScene(THREE, initialStaff) {
       let order = 0;
       for (const w of workers) {
         const info = staff.find((s) => s.key === w.key);
-        if (info) w.set(info.state, info.state !== w.state ? order++ : 0);
+        if (info) {
+          w.set(info.state, info.state !== w.state ? order++ : 0);
+          w.think(info.photo_id ?? null);
+        }
       }
     },
     setRunning(on) {

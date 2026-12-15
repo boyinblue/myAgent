@@ -1,0 +1,341 @@
+// History 탭: 가족 인생 연표.
+// 왼쪽에 사람마다 세로선 하나(위가 옛날, 아래가 오늘), 등록한 시점은 선 위의 점.
+// 점에서 오른쪽 빈 공간으로 선을 이어 대표사진 카드를 놓습니다.
+// 카드가 겹치지 않도록 시점이 몰린 때는 간격을 벌리고, 긴 공백은 줄입니다. 그래서 연도 눈금 간격이 일정하지 않습니다.
+// dashboard.html 의 공용 함수(readApiJson, escapeHtml, photoImgUrl, openPhotoViewer, switchTab)를 씁니다.
+
+(() => {
+  const PX_PER_YEAR = 60;
+  const MAX_GAP = 220;
+  const narrow = window.matchMedia('(max-width: 768px)');
+  const $ = (id) => document.getElementById(id);
+
+  const state = { data: null, hidden: new Set(), form: null, pickToken: 0 };
+
+  async function api(path, method = 'GET', body) {
+    const resp = await fetch(`/api/history${path}`, body === undefined ? { method }
+      : { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const data = await readApiJson(resp);
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    return data;
+  }
+
+  async function load() {
+    try {
+      state.data = await api('');
+      render();
+    } catch (e) {
+      $('historyGraph').innerHTML = `<p class="history-error">불러오지 못했습니다: ${escapeHtml(e.message)}</p>`;
+    }
+  }
+
+  // ---------------------------------------------------------------- 날짜
+
+  // '2015', '2015-3', '2015.03.01' → [2015, 3, 1] 처럼 적힌 데까지만. 형식이 다르면 null
+  function dateParts(text) {
+    const m = String(text || '').trim().match(/^(\d{4})(?:[-./년\s]+(\d{1,2}))?(?:[-./월\s]+(\d{1,2}))?[년월일.\s]*$/);
+    return m && m.slice(1).filter(Boolean).map(Number);
+  }
+
+  // 소수 연도 (2015-07-01 → 약 2015.5)
+  function yearOf(text) {
+    const [y, m = 1, d = 1] = dateParts(text);
+    return y + (m - 1 + (d - 1) / 31) / 12;
+  }
+
+  function dateLabel(text) {
+    const [y, m, d] = dateParts(text);
+    return `${y}년${m ? ` ${m}월` : ''}${d ? ` ${d}일` : ''}`;
+  }
+
+  // 만 나이. 생일이나 시점을 연도까지만 알면 틀릴 수 있어 '약'을 붙입니다
+  function ageLabel(birth, when) {
+    if (!birth || yearOf(when) < yearOf(birth)) return '';
+    const [b, w] = [dateParts(birth), dateParts(when)];
+    const n = Math.min(b.length, w.length);
+    const before = b.slice(1, n).join() !== w.slice(1, n).join() && (w[1] < b[1] || (w[1] === b[1] && w[2] < b[2]));
+    const exact = n === 3 || (n === 2 && b[1] !== w[1]);
+    const age = Math.max(0, w[0] - b[0] - (before ? 1 : 0));
+    return ` · ${exact ? '만' : '약'} ${age}세`;
+  }
+
+  // ---------------------------------------------------------------- 그래프
+
+  function render() {
+    const { people, events } = state.data;
+    $('historyPeople').innerHTML = people.map((p) => `<button type="button" class="history-person" data-person="${p.id}"
+      style="--c:${p.color}" aria-pressed="${!state.hidden.has(p.id)}" title="눌러서 보이기·숨기기">${escapeHtml(p.name)}</button>`).join('');
+
+    const lanes = people.filter((p) => !state.hidden.has(p.id));
+    const shown = events.filter((e) => e.people.some((id) => !state.hidden.has(id)));
+    const box = $('historyGraph');
+    if (!lanes.length) {
+      box.innerHTML = '<p class="home-empty">위에서 볼 사람을 골라 주세요.</p>';
+      return;
+    }
+
+    const small = narrow.matches;
+    const cardH = small ? 116 : 136;
+    const laneGap = small ? 24 : 40;
+    const x0 = small ? 52 : 70;
+    const laneX = new Map(lanes.map((p, i) => [p.id, x0 + i * laneGap]));
+    const cardX = x0 + (lanes.length - 1) * laneGap + (small ? 24 : 64);
+    const headH = 30;
+
+    // 시각 → 세로 위치
+    const now = new Date();
+    const anchors = [
+      ...lanes.filter((p) => p.birth).map((p) => ({ t: yearOf(p.birth), birth: p.id })),
+      ...shown.map((e) => ({ t: yearOf(e.date), event: e })),
+    ].sort((a, b) => a.t - b.t || (a.event ? 1 : 0) - (b.event ? 1 : 0));
+    let y = headH + cardH / 2;
+    let prev = null;
+    let lastCard = -Infinity;
+    for (const a of anchors) {
+      if (prev) y += Math.min(MAX_GAP, (a.t - prev.t) * PX_PER_YEAR);
+      if (a.event) {
+        y = Math.max(y, lastCard + cardH + 14);
+        lastCard = y;
+      }
+      a.y = y;
+      prev = a;
+    }
+    const nowT = now.getFullYear() + (now.getMonth() + (now.getDate() - 1) / 31) / 12;
+    const end = { t: nowT, y: prev ? y + Math.max(cardH / 2 + 24, Math.min(MAX_GAP, (nowT - prev.t) * PX_PER_YEAR)) : headH + 220 };
+    anchors.push(end);
+    const height = end.y + 30;
+
+    const svg = [];
+    // 연도 눈금: 두 시점 사이를 고르게 나눕니다
+    let lastTick = -Infinity;
+    for (let i = 1; i < anchors.length; i++) {
+      const [a, b] = [anchors[i - 1], anchors[i]];
+      for (let yr = Math.ceil(a.t); yr <= b.t && b.t > a.t; yr++) {
+        const ty = a.y + (yr - a.t) / (b.t - a.t) * (b.y - a.y);
+        if (ty - lastTick < 24 || end.y - ty < 20) continue;
+        lastTick = ty;
+        svg.push(`<text class="tick" x="${small ? 34 : 44}" y="${ty + 4}">${yr}</text>
+          <line class="tick" x1="${small ? 37 : 49}" x2="${cardX - 14}" y1="${ty}" y2="${ty}"/>`);
+      }
+    }
+    svg.push(`<text class="tick now" x="${small ? 34 : 44}" y="${end.y + 4}">오늘</text>`);
+
+    for (const p of lanes) {
+      const x = laneX.get(p.id);
+      const start = anchors.find((a) => a.birth === p.id);
+      const top = start ? start.y : headH;
+      svg.push(`<text class="lane" x="${x}" y="18" fill="${p.color}">${escapeHtml(p.name.slice(-2))}</text>
+        <line class="lane${start ? '' : ' unknown'}" x1="${x}" x2="${x}" y1="${top}" y2="${end.y}" stroke="${p.color}"/>
+        <circle cx="${x}" cy="${end.y}" r="3" fill="${p.color}"/>`);
+      if (start) svg.push(`<circle class="birth" cx="${x}" cy="${top}" r="6" stroke="${p.color}"><title>${escapeHtml(p.name)} 태어남 ${dateLabel(p.birth)}</title></circle>`);
+    }
+
+    const person = new Map(people.map((p) => [p.id, p]));
+    const cards = [];
+    for (const { event: e, y: ey } of anchors.filter((a) => a.event)) {
+      const on = e.people.filter((id) => laneX.has(id));
+      const color = on.length === 1 ? person.get(on[0]).color : '#64748b';
+      svg.push(`<line class="leader" x1="${laneX.get(on[0])}" x2="${cardX}" y1="${ey}" y2="${ey}" stroke="${color}"/>`);
+      for (const id of on) svg.push(`<circle class="dot" cx="${laneX.get(id)}" cy="${ey}" r="7" fill="${person.get(id).color}"><title>${escapeHtml(e.title)}</title></circle>`);
+      const photo = e.photo
+        ? `<button type="button" class="history-photo" data-photo="${e.photo.id}" title="사진 크게 보기"><img loading="lazy" src="${photoImgUrl(e.photo.id, 's', e.photo.rotation)}" alt="${escapeHtml(e.title)} 대표사진"></button>` : '';
+      cards.push(`<article class="history-card" data-event="${e.id}" style="--c:${color};left:${cardX}px;top:${ey - cardH / 2}px;height:${cardH}px">
+        ${photo}<div class="history-copy">
+          <div class="history-date">${small ? dateParts(e.date).join('.') : dateLabel(e.date)}<button type="button" data-edit="${e.id}" aria-label="${escapeHtml(e.title)} 고치기">✏️</button></div>
+          <b title="${escapeHtml(e.title)}">${escapeHtml(e.title)}</b>
+          <div class="history-who">${e.people.map((id) => person.get(id)).map((p) => `<span style="color:${p.color}">${small ? escapeHtml(p.name.slice(-2)) + ageLabel(p.birth, e.date).replace(/ · (만|약)/, '') : escapeHtml(p.name) + ageLabel(p.birth, e.date)}</span>`).join(' ')}</div>
+          ${e.note ? `<p title="${escapeHtml(e.note)}">${escapeHtml(e.note)}</p>` : ''}</div></article>`);
+    }
+    const empty = shown.length ? '' : `<div class="history-empty" style="left:${cardX}px">
+      <p>아직 등록된 시점이 없습니다.</p><p>태어난 날, 결혼, 입학, 이사처럼 남기고 싶은 시점을 등록해 보세요.<br>Photos 탭에서 사진을 크게 열고 "📍 History에 등록"을 눌러도 됩니다.</p>
+      <button type="button" data-new>＋ 시점 등록</button></div>`;
+    box.innerHTML = `<div class="history-canvas" style="height:${height}px"><svg width="${cardX}" height="${height}" aria-hidden="true">${svg.join('')}</svg>${cards.join('')}${empty}</div>`;
+  }
+
+  function reveal(eventId) {
+    const card = document.querySelector(`.history-card[data-event="${eventId}"]`);
+    if (!card) return;
+    card.scrollIntoView({ block: 'center' });
+    card.classList.add('flash');
+    setTimeout(() => card.classList.remove('flash'), 1600);
+  }
+
+  // ---------------------------------------------------------------- 등록·수정 창
+
+  const modal = $('historyModal');
+
+  function openModal(html) {
+    modal.innerHTML = `<form class="history-form">${html}</form>`;
+    modal.style.display = 'flex';
+  }
+
+  function closeModal() {
+    modal.style.display = 'none';
+    modal.innerHTML = '';
+    state.form = null;
+    state.pickToken++;
+  }
+
+  function showError(message) {
+    const box = modal.querySelector('.history-error');
+    if (box) box.textContent = message;
+  }
+
+  // event: 고칠 시점. 새로 등록할 때는 { date, photo } 로 미리 채울 수 있습니다
+  async function openForm(event = {}) {
+    if (!state.data) {
+      try { state.data = await api(''); } catch (e) { alert('❌ 연표를 불러오지 못했습니다: ' + e.message); return; }
+    }
+    state.form = { id: event.id || null, photo: event.photo || null, photoChanged: !event.id && Boolean(event.photo) };
+    const picked = new Set(event.people || []);
+    openModal(`<h3>${event.id ? '시점 고치기' : '시점 등록'}</h3>
+      <label>날짜 <input name="date" required autocomplete="off" placeholder="2015-03-01 (2015-03, 2015도 됩니다)" value="${escapeHtml(event.date || '')}"></label>
+      <fieldset><legend>누구의 시점인가요?</legend>${state.data.people.map((p) => `<label class="history-check" style="--c:${p.color}">
+        <input type="checkbox" name="people" value="${p.id}"${picked.has(p.id) ? ' checked' : ''}> ${escapeHtml(p.name)}</label>`).join('')}</fieldset>
+      <label>제목 <input name="title" required maxlength="100" autocomplete="off" placeholder="결혼, 초등학교 입학" value="${escapeHtml(event.title || '')}"></label>
+      <label>설명 <textarea name="note" rows="2" maxlength="2000">${escapeHtml(event.note || '')}</textarea></label>
+      <div class="history-pick">
+        <div class="history-pick-head"><b>대표사진</b><span class="history-picked"></span></div>
+        <div class="history-pick-search"><input name="q" type="search" autocomplete="off" placeholder="비우면 위 날짜의 사진, 검색어를 넣으면 전체에서" aria-label="사진 검색어">
+          <button type="button" data-find>찾기</button></div>
+        <div class="history-pick-grid"><p class="home-empty">날짜를 적으면 그때 찍은 사진이 나옵니다.</p></div>
+      </div>
+      <p class="history-error" role="alert"></p>
+      <div class="history-buttons">${event.id ? '<button type="button" class="danger" data-delete>삭제</button>' : ''}
+        <button type="button" class="sub" data-close>취소</button><button type="submit">저장</button></div>`);
+    renderPicked();
+    modal.querySelector(event.date ? '[name=title]' : '[name=date]').focus();
+    if (event.date) findPhotos(1);
+  }
+
+  function renderPicked() {
+    const { photo } = state.form;
+    modal.querySelector('.history-picked').innerHTML = photo
+      ? `<img src="${photoImgUrl(photo.id, 's', photo.rotation)}" alt="고른 사진"><button type="button" class="sub" data-unpick>빼기</button>` : '고르지 않음';
+    modal.querySelectorAll('[data-pick]').forEach((b) => b.classList.toggle('on', Boolean(photo) && Number(b.dataset.pick) === photo.id));
+  }
+
+  async function findPhotos(page) {
+    const form = modal.querySelector('form');
+    const grid = modal.querySelector('.history-pick-grid');
+    const q = form.q.value.trim();
+    const params = new URLSearchParams({ sort: 'taken_asc', per_page: 24, page });
+    if (q) {
+      params.set('q', q);
+    } else {
+      const parts = dateParts(form.date.value);
+      if (!parts) { grid.innerHTML = '<p class="home-empty">날짜를 적으면 그때 찍은 사진이 나옵니다.</p>'; return; }
+      const [y, m, d] = parts;
+      const pad = (n) => String(n).padStart(2, '0');
+      params.set('from', `${y}-${pad(m || 1)}-${pad(d || 1)}`);
+      params.set('to', `${y}-${pad(m || 12)}-${pad(d || new Date(y, m || 12, 0).getDate())}`);
+    }
+    const token = ++state.pickToken;
+    if (page === 1) grid.innerHTML = '<p class="home-empty">찾는 중...</p>';
+    try {
+      const data = await readApiJson(await fetch(`/api/photos?${params}`));
+      if (token !== state.pickToken) return;
+      if (data.error) throw new Error(data.error);
+      if (page === 1) grid.innerHTML = data.items.length ? '' : '<p class="home-empty">사진이 없습니다. 검색어로 찾아보세요.</p>';
+      grid.querySelector('[data-more]')?.remove();
+      grid.insertAdjacentHTML('beforeend', data.items.map((it) => `<button type="button" data-pick="${it.id}" data-rotation="${it.rotation}"
+          title="${escapeHtml([it.taken_at?.slice(0, 10), it.file_name].filter(Boolean).join(' · '))}"><img loading="lazy" src="${photoImgUrl(it.id, 's', it.rotation)}" alt="${escapeHtml(it.file_name || '사진')}"></button>`).join('')
+        + (page * 24 < data.total ? `<button type="button" class="more" data-more="${page + 1}">더 보기<br>${page * 24} / ${data.total.toLocaleString()}</button>` : ''));
+      renderPicked();
+    } catch (e) {
+      if (token === state.pickToken) grid.innerHTML = `<p class="history-error">사진을 불러오지 못했습니다: ${escapeHtml(e.message)}</p>`;
+    }
+  }
+
+  async function saveEvent(form) {
+    const { id, photo, photoChanged } = state.form;
+    const body = {
+      date: form.date.value, title: form.title.value, note: form.note.value,
+      people: [...form.querySelectorAll('[name=people]:checked')].map((c) => Number(c.value)),
+    };
+    if (photoChanged) body.photo_id = photo ? photo.id : null;   // 바꾸지 않았으면 보내지 않아 지금 사진을 지킵니다
+    const data = await api(id ? `/events/${id}` : '/events', id ? 'PUT' : 'POST', body);
+    // 방금 저장한 시점이 걸러져 안 보이는 일이 없게
+    body.people.forEach((p) => state.hidden.delete(p));
+    closeModal();
+    state.data = data;
+    switchTab('history');
+    render();
+    reveal(data.id);
+  }
+
+  function openPeople() {
+    openModal(`<h3>인물 설정</h3><p class="home-empty">생일을 넣으면 선이 태어난 날부터 시작하고, 시점마다 나이가 나옵니다.</p>
+      ${state.data.people.map((p) => `<div class="history-person-row" data-id="${p.id}" style="--c:${p.color}">
+        <label>이름 <input name="name" required maxlength="20" autocomplete="off" value="${escapeHtml(p.name)}"></label>
+        <label>생일 <input name="birth" autocomplete="off" placeholder="2015-03-01" value="${escapeHtml(p.birth || '')}"></label></div>`).join('')}
+      <p class="history-error" role="alert"></p>
+      <div class="history-buttons"><button type="button" class="sub" data-close>취소</button><button type="submit">저장</button></div>`);
+  }
+
+  async function savePeople() {
+    const people = [...modal.querySelectorAll('.history-person-row')].map((r) => ({
+      id: Number(r.dataset.id), name: r.querySelector('[name=name]').value, birth: r.querySelector('[name=birth]').value.trim() || null }));
+    state.data = await api('/people', 'PUT', { people });
+    closeModal();
+    render();
+  }
+
+  modal.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const button = ev.target.querySelector('[type=submit]');
+    button.disabled = true;
+    showError('');
+    try {
+      await (state.form ? saveEvent(ev.target) : savePeople());
+    } catch (e) {
+      showError(e.message);
+      button.disabled = false;
+    }
+  });
+
+  modal.addEventListener('click', async (ev) => {
+    const b = ev.target.closest('button');
+    if (!b) return;
+    if ('close' in b.dataset) closeModal();
+    else if ('find' in b.dataset) findPhotos(1);
+    else if (b.dataset.more) findPhotos(Number(b.dataset.more));
+    else if (b.dataset.pick) {
+      Object.assign(state.form, { photo: { id: Number(b.dataset.pick), rotation: Number(b.dataset.rotation) }, photoChanged: true });
+      renderPicked();
+    } else if ('unpick' in b.dataset) {
+      Object.assign(state.form, { photo: null, photoChanged: true });
+      renderPicked();
+    } else if ('delete' in b.dataset) {
+      if (!confirm('이 시점을 연표에서 삭제할까요?\n사진 파일은 지워지지 않습니다.')) return;
+      try {
+        state.data = await api(`/events/${state.form.id}`, 'DELETE');
+        closeModal();
+        render();
+      } catch (e) { showError(e.message); }
+    }
+  });
+  modal.addEventListener('change', (ev) => { if (ev.target.name === 'date' && !ev.target.form.q.value.trim()) findPhotos(1); });
+  modal.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') closeModal();
+    if (ev.key === 'Enter' && ev.target.name === 'q') { ev.preventDefault(); findPhotos(1); }
+  });
+
+  // ---------------------------------------------------------------- 화면 연결
+
+  $('tab-history').addEventListener('click', (ev) => {
+    const b = ev.target.closest('button');
+    if (!b) return;
+    if (b.dataset.person) {
+      const id = Number(b.dataset.person);
+      if (!state.hidden.delete(id)) state.hidden.add(id);
+      render();
+    } else if (b.dataset.photo) openPhotoViewer(Number(b.dataset.photo));
+    else if (b.dataset.edit) openForm(state.data.events.find((e) => e.id === Number(b.dataset.edit)));
+    else if ('new' in b.dataset) openForm();
+    else if ('people' in b.dataset && state.data) openPeople();
+  });
+  narrow.addEventListener('change', () => { if (state.data) render(); });
+
+  window.historyTab = { open() { if (!state.data) load(); else render(); }, add: openForm };
+})();
