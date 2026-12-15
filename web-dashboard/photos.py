@@ -1,8 +1,7 @@
 """대시보드 사진 탭 API (tools/photo_index.py 가 만든 photo_index.db 를 읽습니다).
 
 민감 사진(photo_flags.sensitive = 1)은 목록·개수·썸네일·상세 어디에도 나오지 않습니다.
-관리자로 로그인하고 2차 비밀번호까지 입력한 동안(app.py sensitive_seconds_left) show_sensitive=1 을 줄 때만 보입니다.
-지정은 관리자만, 해제는 2차 비밀번호까지 입력한 관리자만 할 수 있습니다.
+관리자로 로그인하고 show_sensitive=1 을 줄 때만 보이고, 지정/해제도 관리자만 할 수 있습니다.
 """
 
 import json
@@ -29,7 +28,7 @@ THUMB_SIZES = pix.THUMB_SIZES
 PER_PAGE_MAX = 200
 
 bp = Blueprint("photos", __name__)
-_auth = {"is_authenticated": lambda: False, "is_admin": lambda: False, "sensitive_unlocked": lambda: False}
+_auth = {"is_authenticated": lambda: False, "is_admin": lambda: False}
 _mount_cache = {}
 _mount_lock = threading.Lock()
 _similar_cache = {}
@@ -43,8 +42,7 @@ UPDATED_SQL = ("(SELECT MAX(fu.changed_at) FROM photo_files fu WHERE fu.photo_id
 LIKED_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.liked = 1)"
 
 
-def register_photo_routes(app, is_authenticated, is_admin, sensitive_unlocked):
-    _auth["sensitive_unlocked"] = sensitive_unlocked
+def register_photo_routes(app, is_authenticated, is_admin):
     _auth["is_authenticated"] = is_authenticated
     _auth["is_admin"] = is_admin
     app.register_blueprint(bp)
@@ -69,7 +67,7 @@ def _unauthorized():
 
 
 def _show_sensitive():
-    return request.args.get("show_sensitive") == "1" and _auth["is_admin"]() and _auth["sensitive_unlocked"]()
+    return _auth["is_admin"]() and request.args.get("show_sensitive") == "1"
 
 
 def _visibility_clause():
@@ -680,8 +678,6 @@ def api_photo_sensitive():
         return jsonify({"error": "관리자 로그인이 필요합니다"}), 403
     body = request.get_json(silent=True) or {}
     sensitive = 1 if body.get("sensitive", True) else 0
-    if not sensitive and not _auth["sensitive_unlocked"]():  # 해제하면 누구나 볼 수 있게 되므로 보기와 같은 권한이 필요
-        return jsonify({"error": "민감 사진 비밀번호가 필요합니다", "sensitive_locked": True}), 403
     conn, _ = _db()
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
