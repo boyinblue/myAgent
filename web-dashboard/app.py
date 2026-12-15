@@ -15,6 +15,7 @@ import time
 from collections import defaultdict
 from datetime import datetime, timedelta
 from flask import Flask, render_template, request, jsonify, redirect, url_for, session
+from werkzeug.security import check_password_hash, generate_password_hash
 from pathlib import Path
 from contextlib import redirect_stdout
 
@@ -51,6 +52,13 @@ _admin_login_lock = threading.Lock()
 ADMIN_LOGIN_MAX_FAILURES = 5
 ADMIN_LOGIN_WINDOW_SECONDS = 15 * 60
 ADMIN_LOGIN_LOCK_SECONDS = 30 * 60
+# 민감 사진 2차 비밀번호 (해시). 잊었으면 이 파일을 지우고 화면에서 다시 정합니다
+SENSITIVE_PASSWORD_FILE = project_root / 'credentials' / 'dashboard_sensitive_password'
+SENSITIVE_PASSWORD_MIN = 4
+SENSITIVE_UNLOCK_MINUTES = int(os.getenv('DASHBOARD_SENSITIVE_MINUTES', '').strip() or 30)
+HEALTH_CACHE_SECONDS = 5 * 60   # Telegram·Google 에 실제로 물어보는 검사라 이만큼은 지난 결과를 보여줍니다
+_health_cache = {'at': 0.0, 'data': None}
+_health_lock = threading.Lock()
 
 # 토큰 저장 파일
 _TOKENS_FILE = Path(__file__).parent / '.access_tokens.json'
@@ -153,8 +161,15 @@ def is_admin() -> bool:
     return bool(session.get('admin_authenticated'))
 
 
+def sensitive_seconds_left() -> int:
+    """민감 사진을 볼 수 있는 남은 시간(초). 관리자가 아니거나 시간이 지났으면 0."""
+    if not is_admin():
+        return 0
+    return max(0, int(float(session.get('sensitive_until') or 0) - time.time()))
+
+
 from photos import register_photo_routes, monthly_photo_counts  # 사진 탭 API
-register_photo_routes(app, is_authenticated, is_admin)
+register_photo_routes(app, is_authenticated, is_admin, lambda: sensitive_seconds_left() > 0)
 import photos as _photos  # noqa: E402
 from phone_upload import register_phone_routes  # 아이폰 앱 사진 업로드 API
 register_phone_routes(app, start_scan=_photos._start_scan, scan_running=_photos.pix.scan_running)
@@ -166,47 +181,60 @@ from backup import register_backup_routes  # Settings 탭 Drive 백업·복원 A
 register_backup_routes(app, is_authenticated, is_admin)
 
 
+def _insecure_transport():
+    """비밀번호를 암호화되지 않은 연결로 받지 않습니다. 문제가 없으면 None."""
+    forwarded_https = request.headers.get('X-Forwarded-Proto', '').lower() == 'https'
+    loopback = (request.remote_addr or '') in {'127.0.0.1', '::1'}
+    if request.is_secure or forwarded_https or loopback:
+        return None
+    return jsonify({'error': 'Admin login requires HTTPS or localhost'}), 400
+
+
+def _too_many_attempts(retry_after):
+    response = jsonify({'error': 'Too many failed attempts', 'retry_after': retry_after})
+    response.status_code = 429
+    response.headers['Retry-After'] = str(retry_after)
+    return response
+
+
+def _password_denied(scope, matches):
+    """matches() 로 비밀번호를 확인합니다. 맞으면 None, 틀렸거나 여러 번 틀려 잠겼으면 응답. 잠금은 scope 마다 따로 셉니다."""
+    key = f"{scope}:{(request.remote_addr or 'unknown').strip()}"
+    now = time.time()
+    with _admin_login_lock:
+        locked_until = _admin_login_locked_until.get(key, 0)
+        if locked_until > now:
+            return _too_many_attempts(max(1, int(locked_until - now)))
+        _admin_login_locked_until.pop(key, None)
+    ok = matches()
+    with _admin_login_lock:
+        if ok:
+            _admin_login_failures.pop(key, None)
+            return None
+        failures = [stamp for stamp in _admin_login_failures.get(key, []) if now - stamp < ADMIN_LOGIN_WINDOW_SECONDS]
+        failures.append(now)
+        if len(failures) >= ADMIN_LOGIN_MAX_FAILURES:
+            _admin_login_locked_until[key] = now + ADMIN_LOGIN_LOCK_SECONDS
+            _admin_login_failures.pop(key, None)
+            return _too_many_attempts(ADMIN_LOGIN_LOCK_SECONDS)
+        _admin_login_failures[key] = failures
+    return jsonify({'error': 'Invalid password', 'remaining_attempts': ADMIN_LOGIN_MAX_FAILURES - len(failures)}), 401
+
+
 @app.route('/api/admin/login', methods=['POST'])
 def api_admin_login():
     if not is_authenticated():
         return jsonify({'error': 'Unauthorized'}), 403
-    forwarded_https = request.headers.get('X-Forwarded-Proto', '').lower() == 'https'
-    loopback = (request.remote_addr or '') in {'127.0.0.1', '::1'}
-    if not (request.is_secure or forwarded_https or loopback):
-        return jsonify({'error': 'Admin login requires HTTPS or localhost'}), 400
     expected = os.getenv('DASHBOARD_ADMIN_PASSWORD', '')
     supplied = str((request.get_json(silent=True) or {}).get('password', ''))
-    client_ip = (request.remote_addr or 'unknown').strip()
-    now = time.time()
-    with _admin_login_lock:
-        locked_until = _admin_login_locked_until.get(client_ip, 0)
-        if locked_until > now:
-            retry_after = max(1, int(locked_until - now))
-            response = jsonify({'error': 'Too many failed attempts', 'retry_after': retry_after})
-            response.status_code = 429
-            response.headers['Retry-After'] = str(retry_after)
-            return response
-        _admin_login_locked_until.pop(client_ip, None)
+    if denied := _insecure_transport():
+        return denied
     if not expected:
         return jsonify({'error': 'Admin password not configured'}), 503
-    if not hmac.compare_digest(supplied, expected):
-        with _admin_login_lock:
-            failures = [stamp for stamp in _admin_login_failures.get(client_ip, []) if now - stamp < ADMIN_LOGIN_WINDOW_SECONDS]
-            failures.append(now)
-            _admin_login_failures[client_ip] = failures
-            remaining = max(0, ADMIN_LOGIN_MAX_FAILURES - len(failures))
-            if len(failures) >= ADMIN_LOGIN_MAX_FAILURES:
-                _admin_login_locked_until[client_ip] = now + ADMIN_LOGIN_LOCK_SECONDS
-                _admin_login_failures.pop(client_ip, None)
-                response = jsonify({'error': 'Too many failed attempts', 'retry_after': ADMIN_LOGIN_LOCK_SECONDS})
-                response.status_code = 429
-                response.headers['Retry-After'] = str(ADMIN_LOGIN_LOCK_SECONDS)
-                return response
-        return jsonify({'error': 'Invalid admin password', 'remaining_attempts': remaining}), 401
-    with _admin_login_lock:
-        _admin_login_failures.pop(client_ip, None)
-        _admin_login_locked_until.pop(client_ip, None)
+    if denied := _password_denied('admin', lambda: hmac.compare_digest(supplied.encode(), expected.encode())):
+        return denied
     session['admin_authenticated'] = True
+    session.pop('sensitive_until', None)
     return jsonify({'success': True})
 
 
@@ -214,13 +242,51 @@ def api_admin_login():
 def api_admin_status():
     if not is_authenticated():
         return jsonify({'error': 'Unauthorized'}), 403
-    return jsonify({'authenticated': is_admin(), 'configured': bool(os.getenv('DASHBOARD_ADMIN_PASSWORD'))})
+    return jsonify({
+        'authenticated': is_admin(),
+        'configured': bool(os.getenv('DASHBOARD_ADMIN_PASSWORD')),
+        'sensitive_configured': SENSITIVE_PASSWORD_FILE.exists(),
+        'sensitive_seconds_left': sensitive_seconds_left(),
+    })
 
 
 @app.route('/api/admin/logout', methods=['POST'])
 def api_admin_logout():
     session.pop('admin_authenticated', None)
+    session.pop('sensitive_until', None)
     return jsonify({'success': True})
+
+
+@app.route('/api/admin/sensitive/unlock', methods=['POST'])
+def api_sensitive_unlock():
+    """민감 사진 2차 비밀번호 (관리자). 맞으면 SENSITIVE_UNLOCK_MINUTES 동안 민감 사진을 볼 수 있습니다.
+    아직 정하지 않았으면 {password, setup: true} 로 처음 한 번 정합니다. 해시만 저장합니다."""
+    if not is_authenticated() or not is_admin():
+        return jsonify({'error': '관리자 로그인이 필요합니다.'}), 403
+    body = request.get_json(silent=True) or {}
+    supplied = str(body.get('password', ''))
+    if denied := _insecure_transport():
+        return denied
+    if SENSITIVE_PASSWORD_FILE.exists():
+        stored = SENSITIVE_PASSWORD_FILE.read_text(encoding='utf-8').strip()
+        if denied := _password_denied('sensitive', lambda: check_password_hash(stored, supplied)):
+            return denied
+    elif body.get('setup') is not True:
+        return jsonify({'error': '민감 사진 비밀번호를 먼저 정해야 합니다.', 'setup_required': True}), 409
+    else:
+        if len(supplied) < SENSITIVE_PASSWORD_MIN:
+            return jsonify({'error': f'비밀번호는 {SENSITIVE_PASSWORD_MIN}자 이상이어야 합니다.'}), 400
+        if hmac.compare_digest(supplied.encode(), os.getenv('DASHBOARD_ADMIN_PASSWORD', '').encode()):
+            return jsonify({'error': '관리자 비밀번호와 다르게 정하세요.'}), 400
+        SENSITIVE_PASSWORD_FILE.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(SENSITIVE_PASSWORD_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:  # 그사이 다른 화면에서 정함
+            return jsonify({'error': '이미 정해진 비밀번호가 있습니다. 다시 시도하세요.'}), 409
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            fh.write(generate_password_hash(supplied))
+    session['sensitive_until'] = time.time() + SENSITIVE_UNLOCK_MINUTES * 60
+    return jsonify({'success': True, 'seconds_left': sensitive_seconds_left()})
 
 
 def _service_restart_command(service: str) -> list[str] | None:
@@ -738,12 +804,28 @@ def api_stats():
 
 @app.route('/api/health')
 def api_health():
-    """Return a secret-free health summary for dashboard dependencies."""
+    """서비스 상태. 5분 안의 결과는 다시 쓰고, ?refresh=1 (바로 다시 검사)은 관리자만 할 수 있습니다.
+    관리자가 아니면 정상인 서비스의 상세 내용(계정 이름 등)은 빼고 줍니다."""
     if not is_authenticated():
         return jsonify({'error': 'Unauthorized'}), 403
-    if not is_admin():
+    admin = is_admin()
+    refresh = request.args.get('refresh') == '1'
+    if refresh and not admin:
         return jsonify({'error': 'Admin authentication required'}), 403
+    with _health_lock:
+        if refresh or _health_cache['data'] is None or time.time() - _health_cache['at'] > HEALTH_CACHE_SECONDS:
+            _health_cache['data'] = _check_services()
+            _health_cache['at'] = time.time()
+        data = _health_cache['data']
+    if not admin:
+        data = {**data, 'services': [
+            {'name': s['name'], 'status': s['status'], 'detail': '' if s['status'] == 'healthy' else s['detail']}
+            for s in data['services']]}
+    return jsonify(data)
 
+
+def _check_services() -> dict:
+    """대시보드가 쓰는 서비스를 실제로 검사합니다 (몇 초 걸릴 수 있음)."""
     services = []
 
     services.append({
@@ -883,10 +965,10 @@ def api_health():
                     'log_key': 'ngrok',
                 })
 
-    return jsonify({
+    return {
         'checked_at': datetime.now().isoformat(timespec='seconds'),
         'services': services,
-    })
+    }
 
 
 @app.route('/api/posts')
