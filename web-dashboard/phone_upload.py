@@ -185,6 +185,7 @@ def api_phone_upload():
 
         incoming = root / sub / ".incoming"   # 점으로 시작하는 폴더는 사진 스캔에서 빠집니다
         incoming.mkdir(parents=True, exist_ok=True)
+        _remove_stale_parts(incoming)
         tmp = incoming / f"{uuid.uuid4().hex}.part"
         h, size = hashlib.sha256(), 0
         try:
@@ -262,6 +263,16 @@ def api_phone_sync_done():
         return jsonify({"scan": _scan_hook["start"]()})
     except Exception as exc:
         return jsonify({"scan": "failed", "error": str(exc)}), 500
+
+
+def _remove_stale_parts(incoming):
+    """받는 도중 서버가 재시작·종료되어 남은 임시 파일을 지웁니다 (하루 넘게 쓰이지 않은 것만, 앱은 그 사진을 처음부터 다시 보냄)."""
+    for part in incoming.glob("*.part"):
+        try:
+            if time.time() - part.stat().st_mtime > 86400:
+                part.unlink()
+        except OSError:
+            pass
 
 
 def _drain():

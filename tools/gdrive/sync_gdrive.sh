@@ -13,6 +13,46 @@ MODE="${1:-bisync}"
 shift || true
 EXTRA_ARGS=("$@")
 
+# 아이폰 사진을 받는 동안에는 자동 동기화를 다음 주기로 미룹니다 (같은 Wi-Fi를 써서 사진 전송이 10배 가까이 느려짐).
+#  - 터미널에서 직접 실행하거나 GDRIVE_SYNC_NOW=1 이면 미루지 않습니다.
+#  - 전송이 오래 이어져도 백업이 끊기지 않게, 처음 미룬 뒤 UPLOAD_DEFER_MAX_MIN 분이 지나면 한 번 실행합니다.
+UPLOAD_DEFER_MAX_MIN="${UPLOAD_DEFER_MAX_MIN:-360}"
+UPLOAD_QUIET_MIN="${UPLOAD_QUIET_MIN:-5}"   # 마지막으로 사진이 들어온 지 이만큼 지나야 전송이 끝난 것으로 봄
+DEFER_MARK="${PROJECT_ROOT}/.runtime/gdrive_deferred_since"
+AUTO_RUN=1
+if [[ -t 1 || "${GDRIVE_SYNC_NOW:-0}" == "1" ]]; then AUTO_RUN=0; fi
+
+phone_upload_dir() {
+  # config.json 의 저장 위치 (web-dashboard/phone_upload.py 와 같은 규칙)
+  python3 - "${PROJECT_ROOT}/config.json" <<'PY' 2>/dev/null || true
+import json, os, sys
+cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+up = cfg.get("phone_upload") or {}
+media = cfg.get("photo_index", {}).get("media", [])
+medium = next((m for m in media if m.get("name") == up.get("medium")), media[0])
+print(os.path.join(medium["path"], up.get("dir", "iPhone").strip("/") or "iPhone"))
+PY
+}
+
+# 미뤄야 하면 0(참)
+should_defer_for_upload() {
+  [[ "$AUTO_RUN" == "1" ]] || return 1
+  local dir recent
+  dir="$(phone_upload_dir)"
+  [[ -n "$dir" && -d "$dir" ]] || return 1
+  recent="$(find "$dir" -cmin "-${UPLOAD_QUIET_MIN}" -print -quit 2>/dev/null || true)"
+  [[ -n "$recent" ]] || return 1
+  if [[ -e "$DEFER_MARK" ]]; then
+    if [[ -n "$(find "$DEFER_MARK" -mmin "+${UPLOAD_DEFER_MAX_MIN}" 2>/dev/null)" ]]; then
+      return 1
+    fi
+  else
+    mkdir -p "$(dirname "$DEFER_MARK")"
+    touch "$DEFER_MARK"
+  fi
+  return 0
+}
+
 if [[ -e "$LOCK_FILE" ]]; then
   LOCK_PID="$(cat "$LOCK_FILE" 2>/dev/null || true)"
   if [[ -n "$LOCK_PID" ]] && kill -0 "$LOCK_PID" 2>/dev/null; then
@@ -29,6 +69,11 @@ fi
 
 echo "$$" > "$LOCK_FILE"
 trap 'rm -f "$LOCK_FILE"' EXIT
+
+if should_defer_for_upload; then
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] 아이폰 사진을 받는 중이라 동기화를 다음 주기로 미룹니다." >> "$LOG_FILE"
+  exit 0
+fi
 
 LOCAL_PATH="$PROJECT_ROOT"
 REMOTE_PATH="gdrive:[Projects]/myAgent"
@@ -106,6 +151,12 @@ run_archive_backup() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] 크롤러 실행 중이라 아카이브 백업을 다음 주기로 미룹니다."
     return 0
   fi
+  # 위의 bisync 가 도는 사이 사진 전송이 시작됐으면 큰 파일(DB)을 올리는 백업은 미룹니다.
+  if should_defer_for_upload; then
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] 아이폰 사진을 받는 중이라 아카이브 백업을 다음 주기로 미룹니다."
+    return 0
+  fi
+  rm -f "$DEFER_MARK"
   # 한 방향 백업이라 로컬에서 실수로 지워도 Drive의 _history에 남습니다.
   rclone sync "${LOCAL_PATH}/archive" "${ARCHIVE_REMOTE}/archive" \
     "${ARCHIVE_EXCLUDES[@]}" \
