@@ -33,7 +33,12 @@ struct ContentView: View {
                     }
                     LabeledContent("전송 방식", value: "\(settings.transport.label) · " + (settings.allowCellular ? "와이파이 + 데이터" : "와이파이에서만"))
                     LabeledContent("보관함", value: "\(uploader.totalAssets)개")
-                    LabeledContent("전송 완료", value: "\(uploader.uploadedCount)개")
+                    NavigationLink {
+                        LibraryView()
+                    } label: {
+                        LabeledContent("전송 완료", value: "\(uploader.uploadedCount)개")
+                    }
+                    .disabled(!uploader.isAuthorized)
                     LabeledContent("남은 사진", value: "\(uploader.pendingCount)개")
                     if uploader.totalAssets > 0 {
                         ProgressView(value: Double(min(uploader.uploadedCount, uploader.totalAssets)),
@@ -54,25 +59,20 @@ struct ContentView: View {
                 if !uploader.inFlightNames.isEmpty {
                     Section("보내는 중") {
                         ForEach(uploader.inFlightNames.sorted(by: { $0.key < $1.key }), id: \.key) { assetId, name in
-                            UploadingRow(assetId: assetId, fileName: name)
+                            UploadingRow(assetId: assetId, fileName: name, progress: uploader.progress[assetId])
                         }
                     }
                 }
 
                 Section {
                     Button {
-                        Task { await uploader.sync(reason: "직접") }
+                        Task { await uploader.toggle() }
                     } label: {
-                        Label("지금 확인하고 보내기", systemImage: "arrow.up.circle")
+                        uploader.isRunning
+                            ? Label("일시 정지", systemImage: "pause.circle")
+                            : Label("전송 시작", systemImage: "play.circle")
                     }
-                    .disabled(settings.paused || !uploader.isAuthorized)
-                    Button {
-                        Task { await uploader.setPaused(!settings.paused) }
-                    } label: {
-                        settings.paused
-                            ? Label("다시 시작", systemImage: "play.circle")
-                            : Label("일시정지", systemImage: "pause.circle")
-                    }
+                    .disabled(!uploader.isAuthorized || settings.config == nil)
                 } footer: {
                     Text("앱을 닫아도 맡긴 사진은 iOS가 이어서 보내고, 새 사진은 iOS가 틈날 때(주로 충전 중) 앱을 깨워 보냅니다. 앱 전환기에서 위로 쓸어 올려 강제 종료하면 다음에 열 때까지 멈춥니다.")
                 }

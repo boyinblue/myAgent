@@ -5,6 +5,27 @@ import Network
 import NIOCore
 import NIOSSH
 
+/// 지금까지 보낸 바이트 수를 알립니다. false 를 돌려주면 전송을 멈춥니다 (일시 정지).
+typealias TransferProgress = @Sendable (_ sentBytes: Int64) -> Bool
+
+/// 다른 스레드에서 진행 중인 전송을 멈추게 하는 표시
+final class TransferControl: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+}
+
 /// SMB·SFTP·FTP 서버에 파일을 올리는 공통 인터페이스.
 /// 올릴 때는 "<이름>.part" 로 쓴 뒤 이름을 바꿔, 중간에 끊긴 파일이 완성본으로 보이지 않게 합니다.
 protocol RemoteStore: AnyObject {
@@ -13,7 +34,8 @@ protocol RemoteStore: AnyObject {
     func size(of path: String) async -> Int64?
     /// 경로의 폴더들을 차례로 만듭니다 (이미 있으면 그대로)
     func makeDirectories(_ path: String) async
-    func upload(_ local: URL, to path: String) async throws
+    /// 중간에 멈추면 CancellationError 를 던지고, 완성된 이름의 파일은 남기지 않습니다
+    func upload(_ local: URL, to path: String, progress: @escaping TransferProgress) async throws
     func close() async
 }
 
@@ -91,11 +113,21 @@ final class SMBStore: RemoteStore {
         }
     }
 
-    func upload(_ local: URL, to path: String) async throws {
+    func upload(_ local: URL, to path: String, progress: @escaping TransferProgress) async throws {
         let dest = clean(path)
         let tmp = dest + ".part"
         try? await manager.removeItem(atPath: tmp)
-        try await manager.uploadItem(at: local, toPath: tmp, progress: nil)
+        // AMSMB2 는 progress 가 false 를 돌려주면 오류 없이 중간에 끝냅니다. 잘린 파일의 이름을 바꾸지 않도록 따로 기억합니다.
+        let aborted = TransferControl()
+        try await manager.uploadItem(at: local, toPath: tmp, progress: { sent in
+            let keepGoing = progress(sent)
+            if !keepGoing { aborted.cancel() }
+            return keepGoing
+        })
+        if aborted.isCancelled {
+            try? await manager.removeItem(atPath: tmp)
+            throw CancellationError()
+        }
         try await manager.moveItem(atPath: tmp, toPath: dest)
     }
 
@@ -165,7 +197,7 @@ final class SFTPStore: RemoteStore {
         }
     }
 
-    func upload(_ local: URL, to path: String) async throws {
+    func upload(_ local: URL, to path: String, progress: @escaping TransferProgress) async throws {
         guard let sftp else { throw RemoteError.notConnected }
         let tmp = path + ".part"
         try? await sftp.remove(at: tmp)
@@ -179,6 +211,7 @@ final class SFTPStore: RemoteStore {
                 if chunk.isEmpty { break }
                 try await file.write(ByteBuffer(bytes: chunk), at: offset)
                 offset += UInt64(chunk.count)
+                if !progress(Int64(offset)) { throw CancellationError() }
             }
             try await file.close()
         } catch {
@@ -240,7 +273,7 @@ final class FTPStore: RemoteStore {
         }
     }
 
-    func upload(_ local: URL, to path: String) async throws {
+    func upload(_ local: URL, to path: String, progress: @escaping TransferProgress) async throws {
         let tmp = path + ".part"
         _ = try? await command("DELE \(tmp)")
         let data = try await openDataConnection()
@@ -248,10 +281,13 @@ final class FTPStore: RemoteStore {
         try check(try await command("STOR \(tmp)"), [125, 150])
         let handle = try FileHandle(forReadingFrom: local)
         defer { try? handle.close() }
+        var sent: Int64 = 0
         while true {
             let chunk = try autoreleasepool { try handle.read(upToCount: 256 * 1024) } ?? Data()
             if chunk.isEmpty { break }
             try await send(chunk, on: data, final: false)
+            sent += Int64(chunk.count)
+            if !progress(sent) { throw CancellationError() }
         }
         try await send(nil, on: data, final: true)
         try check(try await readReply(), [226, 250])

@@ -2,10 +2,11 @@ import Photos
 import SwiftUI
 import UIKit
 
-/// 보내는 중인 사진 한 줄: 미리보기, 파일 이름, 촬영 날짜
+/// 보내는 중인 사진 한 줄: 미리보기, 파일 이름, 촬영 날짜, 진행률
 struct UploadingRow: View {
     let assetId: String
     let fileName: String
+    let progress: Double?   // nil = 준비 중
     @State private var image: UIImage?
     @State private var takenAt: Date?
     @State private var videoLength: String?
@@ -21,11 +22,18 @@ struct UploadingRow: View {
                     Text(takenAt, format: .dateTime.year().month().day().hour().minute())
                         .font(.footnote).foregroundStyle(.secondary)
                 }
+                HStack(spacing: 8) {
+                    ProgressView(value: progress ?? 0)
+                    Text(progressLabel).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                }
             }
-            Spacer(minLength: 0)
-            ProgressView()
         }
         .task(id: assetId) { await load() }
+    }
+
+    private var progressLabel: String {
+        guard let progress else { return "준비 중" }
+        return progress >= 1 ? "마무리 중" : "\(Int(progress * 100))%"
     }
 
     private var thumbnail: some View {
@@ -57,18 +65,20 @@ struct UploadingRow: View {
             let seconds = Int(asset.duration.rounded())
             videoLength = String(format: "%d:%02d", seconds / 60, seconds % 60)
         }
-        for await next in Self.thumbnails(of: asset) { image = next }
+        for await next in AssetImages.thumbnails(of: asset, pixels: Self.side * 3) { image = next }
     }
+}
 
+/// 화면에 보여 줄 작은 사진
+enum AssetImages {
     /// 흐린 미리보기가 먼저, 선명한 것이 뒤에 올 수 있어 여러 장을 차례로 돌려줍니다.
     /// 화면 표시만을 위해 iCloud에서 내려받지는 않습니다 (데이터 사용 방지).
-    private static func thumbnails(of asset: PHAsset) -> AsyncStream<UIImage> {
+    static func thumbnails(of asset: PHAsset, pixels: CGFloat) -> AsyncStream<UIImage> {
         AsyncStream { continuation in
             let options = PHImageRequestOptions()
             options.deliveryMode = .opportunistic
             options.resizeMode = .fast
             options.isNetworkAccessAllowed = false
-            let pixels = side * 3
             let request = PHImageManager.default().requestImage(
                 for: asset, targetSize: CGSize(width: pixels, height: pixels), contentMode: .aspectFill, options: options
             ) { image, info in

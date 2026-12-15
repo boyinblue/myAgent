@@ -8,6 +8,12 @@ final class SessionDelegate: NSObject, URLSessionDataDelegate {
     private var buffers: [Int: Data] = [:]
     var onComplete: (@Sendable (_ info: String?, _ status: Int, _ body: Data, _ error: Error?) -> Void)?
     var onFinishEvents: (@Sendable () -> Void)?
+    var onProgress: (@Sendable (_ info: String?, _ sent: Int64, _ total: Int64) -> Void)?
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
+                    totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
+        onProgress?(task.taskDescription, totalBytesSent, totalBytesExpectedToSend)
+    }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         lock.lock()
@@ -52,6 +58,8 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
     @Published private(set) var uploadedCount = 0
     @Published private(set) var pendingCount = 0
     @Published private(set) var inFlightNames: [String: String] = [:]
+    /// 사진별 전송 진행률 0~1. 값이 없으면 아직 준비 중(원본 꺼내기·iCloud 내려받기)
+    @Published private(set) var progress: [String: Double] = [:]
     @Published private(set) var message = ""
     @Published private(set) var lastError: String?
     @Published private(set) var savedThisRun = 0
@@ -64,14 +72,18 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
     private var inFlight = Set<String>()
     private var failures: [String: Int] = [:]
     private var savedSinceReport = 0
-    private var syncing = false
+    @Published private var syncing = false
+    @Published private var waitingRetry = false   // 서버가 잠시 응답하지 않아 조금 뒤 다시 시도하려고 기다리는 중
+    private var retryTask: Task<Void, Never>?
+    private var retryDelay: TimeInterval = 10
     private var stopped = false
     private var tasksRestored = false
     private var started = false
     private var backgroundCompletion: (() -> Void)?
     private var idleWaiters: [CheckedContinuation<Void, Never>] = []
     private var libraryChangeWork: Task<Void, Never>?
-    private var remoteActive = false
+    @Published private var remoteActive = false
+    private var remoteControl: TransferControl?   // SMB·SFTP·FTP 로 지금 보내는 파일을 멈추는 스위치
 
     private lazy var session: URLSession = {
         let cfg = URLSessionConfiguration.background(withIdentifier: Self.sessionId)
@@ -95,7 +107,19 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         delegate.onComplete = { [weak self] info, status, body, error in
             let errorText = error.map { ($0 as NSError).localizedDescription }
             let cancelled = (error as? URLError)?.code == .cancelled
-            Task { @MainActor in self?.finished(info: info, status: status, body: body, errorText: errorText, cancelled: cancelled) }
+            let offline: Set<URLError.Code> = [.cannotConnectToHost, .networkConnectionLost, .timedOut, .cannotFindHost,
+                                               .dnsLookupFailed, .notConnectedToInternet]
+            let unreachable = (error as? URLError).map { offline.contains($0.code) } ?? false
+            Task { @MainActor in
+                self?.finished(info: info, status: status, body: body, errorText: errorText, cancelled: cancelled,
+                               unreachable: unreachable)
+            }
+        }
+        delegate.onProgress = { [weak self] info, sent, total in
+            Task { @MainActor in
+                guard let self, let info, let id = self.decode(info)?.assetId else { return }
+                self.report(id, sent: sent, total: total)
+            }
         }
         delegate.onFinishEvents = { [weak self] in
             Task { @MainActor in
@@ -132,14 +156,15 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard isAuthorized else { message = "사진 접근 권한이 필요합니다"; return }
         guard let cfg = AppSettings.shared.config else { message = "설정에서 전송할 서버를 입력하세요"; return }
-        guard !AppSettings.shared.paused else { message = "일시정지됨"; return }
+        guard !AppSettings.shared.paused else { message = "일시 정지됨"; return }
         guard !syncing else { return }
         syncing = true
         defer { syncing = false }
         stopped = false
+        cancelRetry()
 
         await restoreTasks()
-        rebuildQueue(cfg)
+        rebuildQueue()
         guard NetworkMonitor.shared.allows(cellular: cfg.allowCellular) else {
             message = cfg.allowCellular ? "인터넷 연결을 기다리는 중" : "와이파이 연결을 기다리는 중 (설정에서 데이터 전송을 켤 수 있어요)"
             return
@@ -147,13 +172,13 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         if cfg.transport == .api, let endpoint = cfg.api {
             if !UserDefaults.standard.bool(forKey: serverRestoreKey(endpoint)) {
                 guard await restoreFromServer(cfg, endpoint) else { return }
-                rebuildQueue(cfg)
+                rebuildQueue()
             }
-            message = queue.isEmpty && inFlight.isEmpty ? "모두 전송했습니다" : "전송 중"
+            message = queue.isEmpty && inFlight.isEmpty ? finishedMessage : "전송 중"
             fill()
         } else if let remote = cfg.remote {
             guard !remoteActive else { return }
-            message = queue.isEmpty ? "모두 전송했습니다" : "\(remote.kind.label)로 전송 중"
+            message = queue.isEmpty ? finishedMessage : "\(remote.kind.label)로 전송 중"
             if !queue.isEmpty {
                 remoteActive = true
                 Task { await runRemote(cfg, remote) }
@@ -204,6 +229,7 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
             if task.state == .running || task.state == .suspended {
                 inFlight.insert(info.assetId)
                 inFlightNames[info.assetId] = info.fileName
+                report(info.assetId, sent: task.countOfBytesSent, total: task.countOfBytesExpectedToSend)
                 files.insert(info.file)
             }
         }
@@ -215,13 +241,21 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         tasksRestored = true
     }
 
-    private func rebuildQueue(_ cfg: UploadConfig) {
+    /// 서버가 받았다고 확인한 사진들의 ID
+    var sentIds: Set<String> { ledger.ids }
+
+    /// 보낼 대상인 사진·동영상 전체 (최근 것부터)
+    func fetchLibrary() -> PHFetchResult<PHAsset> {
         let options = PHFetchOptions()
-        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]   // 최근 사진부터
-        options.predicate = cfg.includeVideos
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+        options.predicate = AppSettings.shared.includeVideos
             ? NSPredicate(format: "mediaType == %d OR mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
             : NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
-        let result = PHAsset.fetchAssets(with: options)
+        return PHAsset.fetchAssets(with: options)
+    }
+
+    private func rebuildQueue() {
+        let result = fetchLibrary()
         let sent = ledger.ids, flying = inFlight, failed = failures
         var next: [String] = []
         result.enumerateObjects { asset, _, _ in
@@ -237,7 +271,7 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
     }
 
     private func fill() {
-        guard !stopped, !AppSettings.shared.paused, let cfg = AppSettings.shared.config,
+        guard !stopped, !waitingRetry, !AppSettings.shared.paused, let cfg = AppSettings.shared.config,
               cfg.transport == .api, let endpoint = cfg.api,
               UserDefaults.standard.bool(forKey: serverRestoreKey(endpoint)),   // 새로 설치했으면 서버 기록부터 받은 뒤에
               NetworkMonitor.shared.allows(cellular: cfg.allowCellular) else {
@@ -264,7 +298,14 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         }
         do {
             let file = try await PhotoExporter.export(asset)
+            if AppSettings.shared.paused {   // 준비하는 동안 일시 정지를 누른 경우
+                try? FileManager.default.removeItem(at: file.url)
+                requeue(id)
+                done(id)
+                return
+            }
             inFlightNames[id] = file.fileName
+            progress[id] = 0
             var req = URLRequest(url: endpoint.serverURL.appendingPathComponent("api/phone/upload"))
             req.httpMethod = "PUT"
             req.allowsCellularAccess = cfg.allowCellular
@@ -290,7 +331,8 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         }
     }
 
-    private func finished(info desc: String?, status: Int, body: Data, errorText: String?, cancelled: Bool) {
+    private func finished(info desc: String?, status: Int, body: Data, errorText: String?, cancelled: Bool,
+                          unreachable: Bool) {
         guard let desc, let info = decode(desc) else { return }
         try? FileManager.default.removeItem(at: PhotoExporter.outbox.appendingPathComponent(info.file))
         let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
@@ -299,6 +341,7 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
             ledger.add([info.assetId])
             uploadedCount = ledger.count
             failures[info.assetId] = nil
+            retryDelay = 10
             if result == "saved" {
                 savedThisRun += 1
                 savedSinceReport += 1
@@ -307,10 +350,15 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
             }
             lastError = nil
         } else if cancelled {
-            // 사용자가 멈춤 → 다음 동기화 때 다시 큐에 들어감
+            requeue(info.assetId)   // 일시 정지 → 다시 시작하면 맨 먼저 보냄
+        } else if unreachable || status == 502 || status == 504 || (status == 503 && json?["error"] == nil) {
+            // 서버가 재시작 중이거나 잠시 안 닿음: 사진 탓이 아니니 실패로 세지 않고 조금 뒤 다시 보냅니다
+            if !queue.contains(info.assetId) { queue.append(info.assetId) }
+            retryLater(status == 0 ? "연결 안 됨" : "오류 \(status)")
         } else if status == 401 || status == 503 {
             lastError = (json?["error"] as? String) ?? "서버 오류 \(status)"
             queue.removeAll()   // 토큰·저장 매체 문제는 다른 사진도 똑같이 실패하니 이번 차례는 멈춤
+            message = "오류로 멈췄습니다. 해결한 뒤 ‘전송 시작’을 누르세요"
         } else {
             failures[info.assetId, default: 0] += 1
             lastError = errorText ?? (json?["error"] as? String) ?? "서버 오류 \(status)"
@@ -321,7 +369,46 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
     private func done(_ id: String) {
         inFlight.remove(id)
         inFlightNames[id] = nil
+        progress[id] = nil
         fill()
+    }
+
+    /// 10초 뒤 다시 시도하고, 계속 안 되면 간격을 두 배씩 최대 5분까지 늘립니다.
+    private func retryLater(_ reason: String) {
+        guard !waitingRetry else { return }
+        let delay = retryDelay
+        retryDelay = min(delay * 2, 300)
+        waitingRetry = true
+        message = "서버가 잠시 응답하지 않습니다 (\(reason)). \(Int(delay))초 뒤 다시 시도합니다"
+        retryTask = Task {
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            waitingRetry = false
+            message = "전송 중"
+            fill()
+        }
+    }
+
+    private func cancelRetry() {
+        retryTask?.cancel()
+        retryTask = nil
+        waitingRetry = false
+    }
+
+    private func requeue(_ id: String) {
+        if !queue.contains(id) { queue.insert(id, at: 0) }
+    }
+
+    private func report(_ id: String, sent: Int64, total: Int64) {
+        guard inFlight.contains(id), total > 0 else { return }   // 끝난 뒤 늦게 온 알림은 버림
+        let value = min(1, max(0, Double(sent) / Double(total)))
+        let old = progress[id] ?? -1
+        if abs(value - old) >= 0.01 || (value >= 1 && old < 1) { progress[id] = value }   // 1% 단위로만 화면 갱신
+    }
+
+    private var finishedMessage: String {
+        let failed = failures.values.filter { $0 >= 3 }.count
+        return failed == 0 ? "모두 전송했습니다" : "\(failed)개는 전송하지 못했습니다. ‘전송 시작’을 누르면 다시 시도합니다"
     }
 
     private func updatePending() {
@@ -331,7 +418,13 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
     private func checkIdle() {
         updatePending()
         guard inFlight.isEmpty, !remoteActive else { return }
-        if queue.isEmpty && lastError == nil && tasksRestored { message = "모두 전송했습니다" }
+        if AppSettings.shared.paused {
+            message = "일시 정지됨"
+        } else if queue.isEmpty && lastError == nil && tasksRestored {
+            message = finishedMessage
+        } else if queue.isEmpty && message.hasSuffix("전송 중") {
+            message = "일부를 보내지 못했습니다. ‘전송 시작’을 누르면 다시 시도합니다"
+        }
         if savedSinceReport > 0, let endpoint = AppSettings.shared.apiEndpoint {
             let saved = savedSinceReport
             savedSinceReport = 0
@@ -360,7 +453,10 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
             guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else { continue }
             inFlight = [id]
             inFlightNames = [id: "준비 중…"]
+            progress = [:]
             updatePending()
+            let control = TransferControl()
+            remoteControl = control
             let bgTask = BackgroundTime()
             var exported: ExportedFile?
             do {
@@ -373,8 +469,14 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
                 }
                 let file = try await PhotoExporter.export(asset)
                 exported = file
+                if control.isCancelled { throw CancellationError() }
                 inFlightNames[id] = file.fileName
-                let saved = try await sendRemote(file, asset: asset, store: store!, cfg: cfg, remote: remote)
+                progress[id] = 0
+                let total = file.size
+                let saved = try await sendRemote(file, asset: asset, store: store!, cfg: cfg, remote: remote) { [weak self] sent in
+                    Task { @MainActor in self?.report(id, sent: sent, total: total) }
+                    return !control.isCancelled
+                }
                 ledger.add([id])
                 uploadedCount = ledger.count
                 failures[id] = nil
@@ -387,9 +489,13 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
                 consecutiveErrors = 0
                 lastError = nil
             } catch {
-                failures[id, default: 0] += 1
-                consecutiveErrors += 1
-                lastError = "\(remote.kind.label) 전송 실패: \(error.localizedDescription)"
+                if control.isCancelled {
+                    requeue(id)   // 일시 정지 → 실패로 세지 않고 다시 시작하면 맨 먼저 보냄
+                } else {
+                    failures[id, default: 0] += 1
+                    consecutiveErrors += 1
+                    lastError = "\(remote.kind.label) 전송 실패: \(error.localizedDescription)"
+                }
                 await store?.close()
                 store = nil   // 다음 사진에서 다시 연결
             }
@@ -403,8 +509,12 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         await store?.close()
         inFlight.removeAll()
         inFlightNames.removeAll()
+        progress.removeAll()
+        remoteControl = nil
         remoteActive = false
         checkIdle()
+        // 마무리하는 사이 '전송 시작'을 다시 누른 경우 이어서 보냅니다
+        if !stopped, !AppSettings.shared.paused, !queue.isEmpty { await sync(reason: "이어서 전송") }
     }
 
     /// 저장 경로: <기본 폴더>/<기기 이름>/<연>/<월>/<원래 파일 이름>.
@@ -412,7 +522,7 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
     /// 크기가 다르면 다른 사진이 같은 이름을 쓰는 것이니 이름 뒤에 내용 해시 8자리를 붙입니다.
     /// 반환: 새로 올렸으면 true, 이미 있었으면 false
     private func sendRemote(_ file: ExportedFile, asset: PHAsset, store: RemoteStore, cfg: UploadConfig,
-                            remote: RemoteConfig) async throws -> Bool {
+                            remote: RemoteConfig, progress: @escaping TransferProgress) async throws -> Bool {
         let date = asset.creationDate ?? Date()
         let parts = Calendar.current.dateComponents([.year, .month], from: date)
         let dir = [remote.basePath, safeName(cfg.deviceName, fallback: "iPhone"),
@@ -429,7 +539,7 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
             path = "\(dir)/\(renamed)"
             if await store.size(of: path) != nil { return false }
         }
-        try await store.upload(file.url, to: path)
+        try await store.upload(file.url, to: path, progress: progress)
         return true
     }
 
@@ -455,17 +565,34 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
 
     // MARK: - 멈춤 / 백그라운드 작업
 
-    /// 일시정지: 보내는 중인 것도 취소합니다 (취소된 사진은 다시 시작하면 보냄).
-    func setPaused(_ paused: Bool) async {
-        AppSettings.shared.paused = paused
-        if paused {
-            queue.removeAll()
-            for task in await session.allTasks { task.cancel() }
-            message = "일시정지됨"
-            checkIdle()
+    /// 보내는 중이거나, 와이파이가 되면 보내려고 기다리는 중인지 → 버튼이 '일시 정지'로 보임
+    var isRunning: Bool {
+        guard isAuthorized, !AppSettings.shared.paused, let cfg = AppSettings.shared.config else { return false }
+        return syncing || remoteActive || waitingRetry || !inFlightNames.isEmpty
+            || (pendingCount > 0 && !NetworkMonitor.shared.allows(cellular: cfg.allowCellular))
+    }
+
+    /// '전송 시작 / 일시 정지' 버튼
+    func toggle() async {
+        if isRunning {
+            await pause()
         } else {
-            await sync(reason: "다시 시작")
+            AppSettings.shared.paused = false
+            failures.removeAll()   // 여러 번 실패해 건너뛰던 사진도 다시 시도
+            lastError = nil
+            await sync(reason: "전송 시작")
         }
+    }
+
+    /// 보내는 중인 것도 취소합니다 (취소된 사진은 다시 시작하면 처음부터 보냄).
+    /// 앱을 다시 열거나 새 사진이 생겨도 '전송 시작'을 누를 때까지 보내지 않습니다.
+    private func pause() async {
+        AppSettings.shared.paused = true
+        message = "일시 정지됨"
+        cancelRetry()
+        remoteControl?.cancel()
+        for task in await session.allTasks { task.cancel() }
+        checkIdle()
     }
 
     /// BGTask 에서 부릅니다. 할 일이 없어지거나 timeout(초)이 지나면 돌아옵니다.
