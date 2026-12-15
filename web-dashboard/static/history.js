@@ -239,7 +239,7 @@
       if (page === 1) grid.innerHTML = data.items.length ? '' : '<p class="home-empty">사진이 없습니다. 검색어로 찾아보세요.</p>';
       grid.querySelector('[data-more]')?.remove();
       grid.insertAdjacentHTML('beforeend', data.items.map((it) => `<button type="button" data-pick="${it.id}" data-rotation="${it.rotation}"
-          title="${escapeHtml([it.taken_at?.slice(0, 10), it.file_name].filter(Boolean).join(' · '))}"><img loading="lazy" src="${photoImgUrl(it.id, 's', it.rotation)}" alt="${escapeHtml(it.file_name || '사진')}"></button>`).join('')
+          title="${escapeHtml([formatTakenAt(it.taken_at), it.file_name].filter(Boolean).join(' · '))}"><img loading="lazy" src="${photoImgUrl(it.id, 's', it.rotation)}" alt="${escapeHtml(it.file_name || '사진')}"></button>`).join('')
         + (page * 24 < data.total ? `<button type="button" class="more" data-more="${page + 1}">더 보기<br>${page * 24} / ${data.total.toLocaleString()}</button>` : ''));
       renderPicked();
     } catch (e) {

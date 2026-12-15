@@ -35,6 +35,8 @@
       text-align: center;
     }
 
+    header { position: relative; }
+    .session-btn { position: absolute; top: 14px; right: 16px; padding: 6px 12px; font-size: 13px; background: rgba(255,255,255,0.18); color: #fff; border: 1px solid rgba(255,255,255,0.45); border-radius: 8px; }
     .brand-title {
       display: inline-flex;
       align-items: center;
@@ -1244,7 +1246,9 @@
       .history-who span { display: block; }
       .history-copy p { -webkit-line-clamp: 1; }
       .home-side { order: -1; }
+      .home-photos .photo-cap span { white-space: normal; }   /* 좁은 칸: 날짜와 시간을 두 줄로 */
       .office-stage { aspect-ratio: 4 / 3; }
+      .session-btn { position: static; margin-top: 12px; }
       .office-tag { font-size: 10px; padding: 1px 5px; }
       .office-staff .st { white-space: normal; }
 
@@ -1275,6 +1279,7 @@
         </span>
       </h1>
       <p>콘텐츠 크롤링 관리 및 통계</p>
+      <button type="button" class="session-btn" id="sessionBtn" onclick="toggleAdminSession()">🔑 로그인</button>
     </header>
 
     <nav class="primary-tabs" aria-label="대시보드 메뉴">
@@ -1304,7 +1309,7 @@
           </div>
           <div class="discover-card">
             <div class="home-head"><h4>🩺 Health Check <span class="home-empty" id="homeHealthSummary"></span></h4>
-              <div class="btns"><button type="button" onclick="loadHomeHealth(true)">다시 검사</button>
+              <div class="btns"><button type="button" id="homeHealthRefresh" onclick="loadHomeHealth(true)" style="display:none;">다시 검사</button>
                 <button type="button" onclick="switchTab('settings')">자세히</button></div></div>
             <ul class="home-health" id="homeHealth"><li class="home-empty">검사하는 중...</li></ul>
           </div>
@@ -1633,10 +1638,12 @@
 
     <div id="adminLoginModal" style="display:none; position:fixed; inset:0; background:rgba(15,23,42,0.58); z-index:1100; align-items:center; justify-content:center;">
       <form id="adminLoginForm" style="background:#fff; border-radius:12px; padding:28px; width:420px; max-width:90vw; box-shadow:0 8px 32px rgba(0,0,0,0.25);">
-        <h3 style="margin:0 0 10px;">관리자 로그인</h3>
-        <p style="margin:0 0 16px; color:#64748b; font-size:13px;">Settings와 숨김 콘텐츠에 접근하려면 관리자 비밀번호가 필요합니다.</p>
+        <h3 id="adminLoginTitle" style="margin:0 0 10px;">관리자 로그인</h3>
+        <p id="adminLoginText" style="margin:0 0 16px; color:#64748b; font-size:13px;"></p>
         <input type="password" id="adminPasswordInput" autocomplete="current-password" placeholder="관리자 비밀번호"
           style="width:100%; padding:11px 12px; border:1px solid #cbd5e1; border-radius:8px; font-size:15px;">
+        <input type="password" id="adminPasswordConfirm" autocomplete="new-password" placeholder="한 번 더 입력"
+          style="display:none; width:100%; margin-top:8px; padding:11px 12px; border:1px solid #cbd5e1; border-radius:8px; font-size:15px;">
         <div id="adminLoginError" role="alert" style="display:none; margin-top:10px; color:#b91c1c; font-size:13px;"></div>
         <div style="display:flex; gap:10px; justify-content:flex-end; margin-top:18px;">
           <button type="button" onclick="closeAdminLogin(false)" style="background:#e2e8f0; color:#334155;">취소</button>
@@ -1728,21 +1735,69 @@
     }
   }
 
-  function adminLogin() {
-    const modal = document.getElementById('adminLoginModal');
+  // 비밀번호 창 하나로 관리자 로그인과 민감 사진 2차 비밀번호를 받습니다
+  const PASSWORD_KINDS = {
+    admin: { title: '관리자 로그인', text: 'Settings, 숨김 콘텐츠, 사진 관리에 관리자 비밀번호가 필요합니다.',
+      label: '관리자 비밀번호', submit: '로그인', autocomplete: 'current-password', url: '/api/admin/login' },
+    sensitive: { title: '🔒 민감 사진 비밀번호', text: '민감 사진을 보려면 2차 비밀번호를 입력하세요. 시간이 지나면 자동으로 다시 잠깁니다.',
+      label: '민감 사진 비밀번호', submit: '확인', autocomplete: 'off', url: '/api/admin/sensitive/unlock' },
+    setup: { title: '🔒 민감 사진 비밀번호 정하기', text: '처음이라 새로 정합니다. 4자 이상, 관리자 비밀번호와 다르게 정하세요.',
+      label: '새 비밀번호', submit: '정하기', autocomplete: 'new-password', url: '/api/admin/sensitive/unlock' },
+  };
+  let passwordKind = 'admin';
+
+  function askPassword(kind) {
+    const spec = PASSWORD_KINDS[kind];
     const input = document.getElementById('adminPasswordInput');
+    const confirmInput = document.getElementById('adminPasswordConfirm');
     const error = document.getElementById('adminLoginError');
+    passwordKind = kind;
+    document.getElementById('adminLoginTitle').textContent = spec.title;
+    document.getElementById('adminLoginText').textContent = spec.text;
+    document.getElementById('adminLoginSubmit').textContent = spec.submit;
     error.style.display = 'none';
     error.textContent = '';
-    input.value = '';
-    modal.style.display = 'flex';
+    input.value = confirmInput.value = '';
+    input.placeholder = spec.label;
+    input.autocomplete = spec.autocomplete;
+    confirmInput.style.display = kind === 'setup' ? '' : 'none';
+    document.getElementById('adminLoginModal').style.display = 'flex';
     setTimeout(() => input.focus(), 50);
     return new Promise((resolve) => { adminLoginResolver = resolve; });
+  }
+
+  function adminLogin() { return askPassword('admin'); }
+
+  // 민감 사진을 볼 수 있으면 true. 잠겨 있으면 관리자 로그인과 2차 비밀번호를 차례로 받습니다
+  async function unlockSensitive() {
+    await refreshPhotoAdmin();   // 대시보드가 다시 시작됐거나 시간이 지났을 수 있습니다
+    if (!photoState.admin && !(await adminLogin())) return false;
+    if (Date.now() < photoState.sensitiveUntil) return true;
+    return askPassword(photoState.sensitiveConfigured ? 'sensitive' : 'setup');
+  }
+
+  async function toggleAdminSession() {
+    if (!photoState.admin) {
+      await photoAdminLogin();
+      return;
+    }
+    await fetch('/api/admin/logout', { method: 'POST' });
+    if (hiddenPostsMode) toggleHiddenPosts();
+    const wasSensitive = photoState.showSensitive;
+    photoState.showSensitive = false;
+    await refreshPhotoAdmin();
+    closePhotoViewer();
+    closeServiceLog();
+    if (document.getElementById('tab-settings').classList.contains('active')) switchTab('dashboard');
+    loadHomeHealth();
+    if (wasSensitive) refreshSensitiveViews();
+    else if (photoState.initialized) reloadPhotos();
   }
 
   function closeAdminLogin(result) {
     document.getElementById('adminLoginModal').style.display = 'none';
     document.getElementById('adminPasswordInput').value = '';
+    document.getElementById('adminPasswordConfirm').value = '';
     if (adminLoginResolver) adminLoginResolver(Boolean(result));
     adminLoginResolver = null;
   }
@@ -1752,12 +1807,16 @@
     const input = document.getElementById('adminPasswordInput');
     const error = document.getElementById('adminLoginError');
     const submit = document.getElementById('adminLoginSubmit');
+    const kind = passwordKind;
     error.style.display = 'none';
     submit.disabled = true;
     try {
-      const resp = await fetch('/api/admin/login', {
+      if (kind === 'setup' && input.value !== document.getElementById('adminPasswordConfirm').value) {
+        throw new Error('두 비밀번호가 서로 다릅니다.');
+      }
+      const resp = await fetch(PASSWORD_KINDS[kind].url, {
         method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({password: input.value})
+        body: JSON.stringify({password: input.value, setup: kind === 'setup'})
       });
       const data = await readApiJson(resp);
       if (!resp.ok) {
@@ -1770,9 +1829,9 @@
         }
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
-      window.dashboardAdminAuthenticated = true;
+      await refreshPhotoAdmin();
       closeAdminLogin(true);
-      loadHomeHealth(true);
+      if (kind === 'admin') loadHomeHealth();
     } catch (e) {
       error.textContent = e.message === 'Admin login requires HTTPS or localhost'
         ? '관리자 로그인은 localhost 또는 ngrok HTTPS 주소에서만 가능합니다.'
@@ -1784,13 +1843,13 @@
     }
   });
 
-  async function loadHealth() {
+  async function loadHealth() {   // Settings 탭: 관리자라 항상 바로 검사합니다
     const grid = document.getElementById('healthGrid');
     const checkedAt = document.getElementById('healthCheckedAt');
     grid.innerHTML = '<div class="loading">서비스 상태를 검사하는 중...</div>';
 
     try {
-      const resp = await fetch('/api/health');
+      const resp = await fetch('/api/health?refresh=1');
       const data = await readApiJson(resp);
       if (!resp.ok || data.error) throw new Error(data.error || `HTTP ${resp.status}`);
 
@@ -1824,24 +1883,21 @@
   }
 
   // Dashboard 탭의 간략한 Health Check. 정상은 이름만, 문제가 있는 서비스는 이유까지 보여줍니다.
-  // Telegram·Google 에 실제로 물어보는 검사라 5분에 한 번만 합니다 (force: 바로 다시 검사).
-  const HOME_HEALTH_MS = 5 * 60 * 1000;
-  const homeHealth = { at: 0, busy: false };
+  // 서버가 5분마다 새로 검사한 결과를 누구나 봅니다. 바로 다시 검사(refresh)는 관리자만 할 수 있습니다.
+  let homeHealthBusy = false;
 
-  async function loadHomeHealth(force = false) {
+  async function loadHomeHealth(refresh = false) {
     const active = document.getElementById('tab-dashboard').classList.contains('active');
-    if (homeHealth.busy || !active || document.hidden) return;
-    if (!force && Date.now() - homeHealth.at < HOME_HEALTH_MS) return;
-    homeHealth.busy = true;
+    if (homeHealthBusy || !active || document.hidden) return;
+    homeHealthBusy = true;
     const list = document.getElementById('homeHealth');
     const summary = document.getElementById('homeHealthSummary');
-    summary.textContent = '· 검사하는 중...';
+    if (refresh) summary.textContent = '· 검사하는 중...';
     try {
-      const resp = await fetch('/api/health');
-      if (resp.status === 403) {
-        summary.textContent = '';
-        list.innerHTML = '<li>관리자만 볼 수 있습니다. <button type="button" onclick="adminLogin()">관리자 로그인</button></li>';
-        return;
+      let resp = await fetch(`/api/health${refresh ? '?refresh=1' : ''}`);
+      if (refresh && resp.status === 403) {   // 관리자 로그인이 풀림: 지난 결과를 보여줍니다
+        await refreshPhotoAdmin();
+        resp = await fetch('/api/health');
       }
       const data = await readApiJson(resp);
       if (!resp.ok || data.error) throw new Error(data.error || `HTTP ${resp.status}`);
@@ -1855,15 +1911,14 @@
         return `<li class="${bad ? 'bad' : ''}" title="${escapeHtml(s.detail || '')}"><span class="office-dot ${escapeHtml(s.status)}"></span>
           <span><b>${escapeHtml(s.name)}</b> ${escapeHtml(note)}${bad && s.detail ? ` · ${escapeHtml(s.detail)}` : ''}</span></li>`;
       }).join('');
-      homeHealth.at = Date.now();
     } catch (e) {
       summary.textContent = '';
       list.innerHTML = `<li class="bad">검사하지 못했습니다: ${escapeHtml(e.message)}</li>`;
     } finally {
-      homeHealth.busy = false;
+      homeHealthBusy = false;
     }
   }
-  setInterval(loadHomeHealth, 60 * 1000);
+  setInterval(() => loadHomeHealth(), 60 * 1000);
   document.addEventListener('visibilitychange', () => loadHomeHealth());
 
   async function openServiceLog(serviceKey, labelText = '') {
@@ -2922,33 +2977,45 @@
     return p.toString();
   }
 
-  // 민감 사진 함께 보기: 자물쇠(🔒/🔓) 버튼. 관리자만 켤 수 있고, 로그인 전이면 누를 때 로그인 창을 띄웁니다
-  function photoSensitiveOn() { return photoState.admin && !!photoState.showSensitive; }
+  // 민감 사진 함께 보기: 자물쇠(🔒/🔓) 버튼. 관리자 로그인과 2차 비밀번호가 필요하고, 시간이 지나면 저절로 잠깁니다
+  function photoSensitiveOn() { return photoState.admin && !!photoState.showSensitive && Date.now() < photoState.sensitiveUntil; }
 
   function renderPhotoLock() {
     const on = photoSensitiveOn();
     document.querySelectorAll('.photo-lock').forEach((b) => {
       b.textContent = on ? '🔓' : '🔒';
       b.classList.toggle('on', on);
-      b.title = on ? '민감 사진도 보는 중 — 누르면 다시 숨깁니다' : '민감 사진은 숨겨져 있습니다 — 누르면 함께 봅니다 (관리자)';
+      b.title = on ? `민감 사진도 보는 중 (${new Date(photoState.sensitiveUntil).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' })}까지) — 누르면 다시 숨깁니다`
+        : '민감 사진은 숨겨져 있습니다 — 누르면 함께 봅니다 (관리자, 2차 비밀번호)';
     });
   }
 
   async function togglePhotoSensitive() {
-    if (!photoState.admin) {
-      if (!(await adminLogin())) return;
-      await refreshPhotoAdmin();
-      if (!photoState.admin) return;
-      photoState.showSensitive = true;
-    } else {
-      photoState.showSensitive = !photoState.showSensitive;
-    }
+    if (photoSensitiveOn()) photoState.showSensitive = false;
+    else if (await unlockSensitive()) photoState.showSensitive = true;
+    else return;
+    await refreshSensitiveViews();
+  }
+
+  async function refreshSensitiveViews() {
     renderPhotoLock();
     photoState.folders = null;
     photoState.tags = null;
-    if (document.getElementById('tab-day').classList.contains('active')) { renderDayPhotos(true); return; }
-    if (photoState.initialized) { await loadPhotoFacets(); reloadPhotos(); }
+    if (document.getElementById('tab-day').classList.contains('active')) renderDayPhotos(true);
+    if (!photoState.initialized) return;
+    while (photoState.loading) await new Promise((r) => setTimeout(r, 100));   // 불러오던 목록이 나중에 덮어쓰지 않게
+    await loadPhotoFacets();
+    reloadPhotos();
   }
+
+  // 볼 수 있는 시간이 끝나면 화면에 떠 있는 민감 사진도 치웁니다. 잠자던 기기가 깨어났을 때도 확인합니다
+  function expireSensitive() {
+    if (!photoState.showSensitive || Date.now() < photoState.sensitiveUntil) return;
+    photoState.showSensitive = false;
+    closePhotoViewer();
+    refreshSensitiveViews();
+  }
+  document.addEventListener('visibilitychange', expireSensitive);
 
   function photoImgUrl(id, size = 's', rotation = 0) {
     const sens = photoSensitiveOn() ? '&show_sensitive=1' : '';
@@ -2960,8 +3027,14 @@
       const resp = await fetch('/api/admin/status');
       const data = await readApiJson(resp);
       photoState.admin = !!data.authenticated;
-    } catch (e) { photoState.admin = false; }
-    window.dashboardAdminAuthenticated = photoState.admin || window.dashboardAdminAuthenticated;
+      photoState.sensitiveConfigured = !!data.sensitive_configured;
+      photoState.sensitiveUntil = Date.now() + (data.sensitive_seconds_left || 0) * 1000;
+    } catch (e) { photoState.admin = false; photoState.sensitiveUntil = 0; }
+    clearTimeout(photoState.sensitiveTimer);
+    photoState.sensitiveTimer = setTimeout(expireSensitive, Math.max(0, photoState.sensitiveUntil - Date.now()) + 50);
+    window.dashboardAdminAuthenticated = photoState.admin;
+    document.getElementById('sessionBtn').textContent = photoState.admin ? '관리자 · 로그아웃' : '🔑 로그인';
+    document.getElementById('homeHealthRefresh').style.display = photoState.admin ? '' : 'none';
     document.getElementById('photoAdminBar').style.display = photoState.admin ? 'inline-flex' : 'none';
     document.getElementById('photoAdminLoginBtn').style.display = photoState.admin ? 'none' : '';
     document.getElementById('photoTrashModeBtn').style.display = photoState.admin ? '' : 'none';
@@ -2971,7 +3044,7 @@
 
   async function photoAdminLogin() {
     const ok = await adminLogin();
-    if (ok) { await refreshPhotoAdmin(); await loadPhotoFacets(); reloadPhotos(); }
+    if (ok && photoState.initialized) { await loadPhotoFacets(); reloadPhotos(); }
   }
 
   async function initPhotos() {
@@ -3129,7 +3202,7 @@
       const m = L.marker([lat, lon], { icon: L.divIcon({ className: '', iconSize: [44, 44],
         html: `<div class="photo-map-pin"><img src="/api/photos/${id}/image?size=s" loading="lazy" alt="">${video ? '<span class="v">▶</span>' : ''}</div>` }) });
       m.photo = { id, date };
-      m.bindTooltip(date || '촬영일 없음', { direction: 'top', offset: [0, -22] });
+      m.bindTooltip(formatTakenAt(date) || '촬영일 없음', { direction: 'top', offset: [0, -22] });
       m.on('click', () => openPhotoViewer(id));
       return m;
     }));
@@ -3151,7 +3224,7 @@
     const box = document.getElementById('photoMapPicked');
     box.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:6px;">이 자리에서 찍은 사진 ${items.length.toLocaleString()}장${items.length > shown.length ? ` (최근 ${shown.length}장만)` : ''}</p>
       <div class="photo-grid">${shown.map((p) => `<div class="photo-cell" onclick="openPhotoViewer(${p.id})"><img src="/api/photos/${p.id}/image?size=s" loading="lazy" alt="">
-        <div class="photo-cap">${p.date || ''}</div></div>`).join('')}</div>`;
+        <div class="photo-cap"><span>${formatTakenAt(p.date)}</span></div></div>`).join('')}</div>`;
     box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }
 
@@ -3350,13 +3423,18 @@
     loadMorePhotos(true);
   }
 
+  // 촬영 시각을 "2017-12-16 13:05:09"로. 촬영지 현지 시각 그대로 보여줍니다 (뒤에 붙은 +09:00 은 뺌)
+  function formatTakenAt(takenAt) {
+    return takenAt ? takenAt.slice(0, 19).replace('T', ' ') : '';
+  }
+
   function photoCell(item, bestId = null, extra = '') {
     const cls = ['photo-cell'];
     if (bestId !== null && item.id === bestId) cls.push('best');
     if (item.sensitive) cls.push('sensitive');
     if (photoState.selected.has(item.id)) cls.push('selected');
     if (item.liked) cls.push('liked');
-    const date = item.taken_at ? item.taken_at.slice(0, 10) : (item.file_name || '');
+    const date = formatTakenAt(item.taken_at) || item.file_name || '';
     const lb = item.label;
     const cap = lb ? `<b class="lb-${lb.kind}">${lb.kind === 'folder' ? '📁 ' : lb.kind === 'tag' ? '#' : ''}${escapeHtml(lb.text)}</b><span>${escapeHtml(date)}</span>` : `<span>${escapeHtml(date)}</span>`;
     const badge = (item.media_type === 'video' ? `<span class="photo-video-badge">▶ ${formatDuration(item.duration)}</span>` : '') +
@@ -3606,7 +3684,7 @@
     photoState.viewerNotes = { id: d.id, note: d.note || '', user_tags: d.user_tags || [], links: d.links || [] };
     showViewerVideo(d);
     info.innerHTML = actions + photoNotesHtml(photoState.viewerNotes) + photoAiHtml(d) + photoSubtitleHtml(d) + rotateBar + `<dl>
-      ${row('촬영일', d.taken_at)}${d.media_type === 'video' ? row('길이', formatDuration(d.duration)) + row('코덱', d.video_codec) : ''}${row('크기', d.width && `${d.width} × ${d.height}`)}${row('파일 크기', d.size_bytes && `${(d.size_bytes / 1e6).toFixed(2)}MB`)}
+      ${row('촬영일', formatTakenAt(d.taken_at))}${d.media_type === 'video' ? row('길이', formatDuration(d.duration)) + row('코덱', d.video_codec) : ''}${row('크기', d.width && `${d.width} × ${d.height}`)}${row('파일 크기', d.size_bytes && `${(d.size_bytes / 1e6).toFixed(2)}MB`)}
       ${row('형식', d.format)}${row('카메라', [d.camera_make, d.camera_model].filter(Boolean).join(' '))}${row('렌즈', d.lens_model)}
       ${row('노출', [d.exposure_time && d.exposure_time + 's', d.f_number && 'f/' + d.f_number, d.iso && 'ISO ' + d.iso, d.focal_length && d.focal_length + 'mm'].filter(Boolean).join(' · '))}
       ${row('GPS', gps)}${gps ? `<dd><a href="https://www.openstreetmap.org/?mlat=${d.gps_latitude}&mlon=${d.gps_longitude}#map=16/${d.gps_latitude}/${d.gps_longitude}" target="_blank" rel="noopener">지도에서 보기</a></dd>` : ''}
@@ -4263,6 +4341,7 @@
   }
 
   async function markPhotos(ids, sensitive, folder = null) {
+    if (!sensitive && !(await unlockSensitive())) return false;   // 해제하면 누구나 볼 수 있게 되므로 2차 비밀번호가 필요합니다
     const body = folder ? { folder, sensitive } : { ids, sensitive };
     const resp = await fetch('/api/photos/sensitive', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     const data = await readApiJson(resp);
@@ -4409,6 +4488,7 @@
     }
   });
 
+  refreshPhotoAdmin();   // 로그인 버튼과 관리자 메뉴
   loadStats();
   setCrawlProgressCollapsed(localStorage.getItem('crawlProgressCollapsed') === 'true', false);
   switchView('list');
