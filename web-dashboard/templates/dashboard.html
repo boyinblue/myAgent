@@ -1676,9 +1676,28 @@
     }
   }
 
-  function switchTab(tabName) {
+  // 주소의 # 뒤에 지금 탭을 적어 두어 새로고침·뒤로 가기·주소 복사 때 같은 화면이 열립니다.
+  // Dashboard 는 # 없음, 날짜 페이지는 #day=YYYY-MM-DD, 나머지는 #photos 처럼 탭 이름입니다.
+  function syncTabUrl(replace = false) {
+    const tab = document.querySelector('.tab-panel.active').id.replace('tab-', '');
+    const hash = tab === 'dashboard' ? '' : tab === 'day' ? `#day=${dayState.date}` : `#${tab}`;
+    if (location.hash === hash) return;
+    history[replace ? 'replaceState' : 'pushState'](null, '', location.pathname + location.search + hash);
+  }
+
+  async function showTabFromUrl() {
+    const day = location.hash.match(/^#day=(\d{4}-\d{2}-\d{2})$/);
+    if (day) return openDayPage(day[1], false);
+    const name = location.hash.slice(1);
+    const tab = [...document.querySelectorAll('.primary-tab')].some((b) => b.dataset.tab === name) ? name : 'dashboard';
+    // 새로고침 직후에는 이미 로그인한 관리자인지 먼저 확인해 비밀번호를 다시 묻지 않습니다
+    if (tab === 'settings' && !window.dashboardAdminAuthenticated) await refreshPhotoAdmin();
+    switchTab(tab, false);
+  }
+
+  function switchTab(tabName, push = true) {
     if (tabName === 'settings' && !window.dashboardAdminAuthenticated) {
-      adminLogin().then((ok) => { if (ok) switchTab('settings'); });
+      adminLogin().then((ok) => { if (ok) switchTab('settings', push); else syncTabUrl(true); });
       return;
     }
     document.querySelectorAll('.primary-tab').forEach((button) => {
@@ -1687,6 +1706,7 @@
     document.querySelectorAll('.tab-panel').forEach((panel) => {
       panel.classList.toggle('active', panel.id === `tab-${tabName}`);
     });
+    if (push) syncTabUrl();
 
     if (window.office) window.office.setActive(tabName === 'dashboard');
     if (tabName === 'dashboard') {
@@ -2339,11 +2359,8 @@
   async function openDayPage(date, push = true) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '')) return;
     dayState.date = date;
-    const from = document.querySelector('.tab-panel.active')?.id.replace('tab-', '');
-    if (from !== 'day') dayState.from = from;  // 브라우저 '뒤로'로 돌아갈 탭
-    switchTab('day');
+    switchTab('day', push);
     document.querySelector('.primary-tab[data-tab="contents"]').classList.add('active');
-    if (push && location.hash !== `#day=${date}`) history.pushState({ day: date }, '', `#day=${date}`);
     window.scrollTo(0, 0);
     const d = new Date(date + 'T00:00:00');
     document.getElementById('dayTitle').textContent =
@@ -2369,16 +2386,11 @@
     calendarMonth = d.getMonth() + 1;
     weekReferenceDate = dayState.date;
     selectedDate = dayState.date;
-    history.pushState(null, '', location.pathname + location.search);
     switchTab('contents');
     switchView('calendar');
   }
 
-  window.addEventListener('popstate', () => {
-    const m = location.hash.match(/^#day=(\d{4}-\d{2}-\d{2})$/);
-    if (m) openDayPage(m[1], false);
-    else if (document.getElementById('tab-day').classList.contains('active')) switchTab(dayState.from || 'contents');
-  });
+  window.addEventListener('popstate', showTabFromUrl);
 
   async function loadDayNote() {
     const date = dayState.date;
@@ -4399,16 +4411,15 @@
 
   loadStats();
   setCrawlProgressCollapsed(localStorage.getItem('crawlProgressCollapsed') === 'true', false);
-  switchTab('dashboard');
   switchView('list');
   loadPosts(1);
-  if (/^#day=\d{4}-\d{2}-\d{2}$/.test(location.hash)) openDayPage(location.hash.slice(5), false);
   loadCrawlStatus();
   loadCrawlProgress();
   crawlStatusTimer = setInterval(loadCrawlStatus, 15000);
 </script>
 <script src="{{ url_for('static', filename='history.js') }}"></script>
 <script src="{{ url_for('static', filename='backup.js') }}"></script>
+<script>showTabFromUrl();  // history.js·backup.js 가 준비된 뒤에 주소의 탭을 엽니다</script>
 <script type="module" src="{{ url_for('static', filename='office.js') }}"></script>
 </body>
 </html>
