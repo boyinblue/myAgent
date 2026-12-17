@@ -1485,6 +1485,7 @@
       <div class="day-section">
         <h3>📰 그날 쓴 글 <span class="count" id="dayPostCount"></span></h3>
         <div id="dayPosts"></div>
+        <div class="photo-more"><button type="button" id="dayPostMore" style="display:none;" onclick="showMoreDayPosts()">더 보기</button></div>
       </div>
       <div class="day-section">
         <h3>📷 그날의 사진 <span class="count" id="dayPhotoCount"></span>
@@ -2601,7 +2602,8 @@
   }
 
   // ---------------- 날짜 페이지 ----------------
-  const dayState = { date: null, note: '', photoPage: 1 };
+  const dayState = { date: null, note: '', photoPage: 1, posts: [], postShown: 0 };
+  const DAY_POSTS_PAGE = 5;   // 그날 쓴 글은 5개씩 보여 주고, 남은 글은 '더 보기'로 펼칩니다
 
   async function openDayPage(date, push = true) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '')) return;
@@ -2742,22 +2744,57 @@
     } catch (e) { alert('❌ 저장하지 못했습니다: ' + e.message); }
   }
 
+  function dayPostHtml(p) {
+    return `<div class="day-post">
+          <div class="thumb">${renderPostThumbnail(p.representative_image, p.title)}</div>
+          <div><a href="${escapeHtml(p.url)}" target="_blank" rel="noopener">${escapeHtml(p.title)}</a>
+            <div class="post-meta"><span class="platform-badge">${escapeHtml(p.platform)}</span> ${escapeHtml(p.media_name || '')}</div></div>
+        </div>`;
+  }
+
+  // 남은 글이 있으면 '더 보기 (N개 더)' 버튼을 보여 주고, 다 펼쳤으면 숨깁니다
+  function updateDayPostMore() {
+    const more = document.getElementById('dayPostMore');
+    if (!more) return;
+    const rest = Math.max(dayState.posts.length - dayState.postShown, 0);
+    more.style.display = rest ? '' : 'none';
+    more.textContent = rest ? `더 보기 (${rest.toLocaleString()}개 더)` : '더 보기';
+  }
+
+  function showMoreDayPosts() {
+    const box = document.getElementById('dayPosts');
+    if (!box) return;
+    const next = Math.min(dayState.postShown + DAY_POSTS_PAGE, dayState.posts.length);
+    if (next > dayState.postShown) {
+      box.insertAdjacentHTML('beforeend', dayState.posts.slice(dayState.postShown, next).map(dayPostHtml).join(''));
+      dayState.postShown = next;
+    }
+    updateDayPostMore();
+  }
+
   async function loadDayPosts() {
     const date = dayState.date;
     const box = document.getElementById('dayPosts');
     const count = document.getElementById('dayPostCount');
     box.innerHTML = '<p class="day-note-empty">불러오는 중...</p>';
     count.textContent = '';
+    dayState.posts = [];
+    dayState.postShown = 0;
+    updateDayPostMore();
     try {
       const data = await readApiJson(await fetch(`/api/posts?${new URLSearchParams({ published_on: date, per_page: 100 })}`));
       if (data.error) throw new Error(data.error);
       if (dayState.date !== date) return;
-      count.textContent = data.total ? `${data.total}개` : '';
-      box.innerHTML = data.posts.length ? data.posts.map((p) => `<div class="day-post">
-          <div class="thumb">${renderPostThumbnail(p.representative_image, p.title)}</div>
-          <div><a href="${escapeHtml(p.url)}" target="_blank" rel="noopener">${escapeHtml(p.title)}</a>
-            <div class="post-meta"><span class="platform-badge">${escapeHtml(p.platform)}</span> ${escapeHtml(p.media_name || '')}</div></div>
-        </div>`).join('') : '<p class="day-note-empty">이 날 쓴 글이 없습니다.</p>';
+      const posts = Array.isArray(data.posts) ? data.posts : [];
+      count.textContent = data.total ? `${Number(data.total).toLocaleString()}개` : '';
+      dayState.posts = posts;
+      if (!posts.length) {
+        box.innerHTML = '<p class="day-note-empty">이 날 쓴 글이 없습니다.</p>';
+        return;
+      }
+      dayState.postShown = Math.min(DAY_POSTS_PAGE, posts.length);
+      box.innerHTML = posts.slice(0, dayState.postShown).map(dayPostHtml).join('');
+      updateDayPostMore();
     } catch (e) {
       box.innerHTML = `<p style="color:#b91c1c;">글을 불러오지 못했습니다: ${escapeHtml(e.message)}</p>`;
     }
