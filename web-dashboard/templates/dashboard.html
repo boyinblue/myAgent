@@ -208,6 +208,13 @@
       display: none; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.7)); }
     .photo-cell:hover .photo-like-btn, .photo-cell .photo-like-btn.on { display: block; }
     @media (hover: none) { .photo-cell .photo-like-btn { display: block; } }
+    /* 민감 사진: 좋아요 하트 바로 옆 자물쇠. 누르면 한 장씩 지정/해제 (지정은 바로, 해제는 2차 비밀번호) — 관리자에게만 보입니다.
+       아직 지정 전에는 회색 자물쇠, 지정된 사진은 빨간 테두리와 함께 또렷한 자물쇠 */
+    .photo-cell .photo-sensitive-btn { position: absolute; left: 32px; bottom: 36px; border: none; background: none; padding: 2px; cursor: pointer;
+      display: none; font-size: 18px; line-height: 1; opacity: 0.65; filter: grayscale(1) drop-shadow(0 1px 2px rgba(0,0,0,0.7)); }
+    .photo-cell:hover .photo-sensitive-btn, .photo-cell .photo-sensitive-btn.on { display: block; }
+    @media (hover: none) { .photo-cell .photo-sensitive-btn { display: block; } }
+    .photo-cell .photo-sensitive-btn.on { opacity: 1; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.7)); }
     .photo-viewer-like { display: inline-flex; align-items: center; gap: 4px; background: #fff !important; color: #0f172a !important; border: 1px solid #cbd5e1 !important; }
     .photo-viewer-like .heart { width: 20px; height: 20px; }
     .photo-viewer-like .heart path { stroke: currentColor; }
@@ -1576,7 +1583,7 @@
           <button type="button" class="photo-mode" data-mode="duplicates" onclick="setPhotoMode('duplicates')">👯 같은 사진 정리</button>
           <button type="button" class="photo-mode" data-mode="similar" onclick="setPhotoMode('similar')">🪞 비슷한 사진 정리</button>
           <button type="button" class="photo-mode" data-mode="trash" id="photoManageTrashBtn" style="display:none;" onclick="setPhotoMode('trash')">🗑 휴지통</button>
-          <button type="button" class="photo-mode" data-mode="sensitive" id="photoManageSensitiveModeBtn" style="display:none;" onclick="openSensitiveManageMode()">🔒 민감 사진</button>
+          <button type="button" class="photo-mode" data-mode="sensitive" id="photoManageSensitiveModeBtn" onclick="openSensitiveManageMode()" title="민감 사진만 모아 봅니다 (관리자 · 2차 비밀번호)">🔒 민감 사진</button>
         </div>
         <div class="photo-filters" id="photoSimilarFilters" style="display:none;">
           <label>비슷한 정도
@@ -3261,6 +3268,7 @@
   // 잠금을 풀지 못하면 보던 화면을 그대로 둡니다 (이미 민감 사진이었다면 같은 사진 정리로 돌아갑니다)
   async function openSensitiveManageMode() {
     if (!photoSensitiveOn()) {
+      if (!photoState.admin && !(await adminLogin())) return;   // 로그인하지 않은 채 눌러도 바로 로그인 창부터 뜨게 합니다
       if (!(await unlockSensitive())) {
         if (photoState.mode === 'sensitive') setPhotoMode('duplicates');
         return;
@@ -3336,7 +3344,7 @@
     document.getElementById('photoAdminLoginBtn').style.display = photoState.admin ? 'none' : '';
     document.getElementById('photoManageAdminBtn').style.display = photoState.admin ? 'none' : '';
     document.getElementById('photoManageTrashBtn').style.display = photoState.admin ? '' : 'none';
-    document.getElementById('photoManageSensitiveModeBtn').style.display = photoState.admin ? '' : 'none';
+    // 🔒 민감 사진은 관리자가 아니어도 항상 보입니다 — 누르면 관리자 로그인·2차 비밀번호를 차례로 받습니다 (🔄 스캔과 같습니다)
     photoState.adminChecked = true;
     photoState.adminCheckedAt = Date.now();
     renderPhotoLock();
@@ -3777,6 +3785,15 @@
     loadMorePhotos(true);
   }
 
+  // 목록 머리의 장수(예: "1,234장", "🔒 민감 사진 12장")를 다시 불러오지 않고 ±만큼 맞춥니다 — 한 장을 화면에서 치웠을 때
+  function bumpPhotoTotal(delta) {
+    const head = photoResultsEl().querySelector('p');
+    const m = head && head.textContent.match(/([\d,]+)장/);
+    if (!m) return;
+    const n = Math.max(0, Number(m[1].replace(/,/g, '')) + delta);
+    head.textContent = head.textContent.replace(/([\d,]+)장/, `${n.toLocaleString()}장`);
+  }
+
   // 촬영 시각을 "2017-12-16 13:05:09"로. 촬영지 현지 시각 그대로 보여줍니다 (뒤에 붙은 +09:00 은 뺌)
   function formatTakenAt(takenAt) {
     return takenAt ? takenAt.slice(0, 19).replace('T', ' ') : '';
@@ -3798,7 +3815,7 @@
     return `<div class="${cls.join(' ')}" data-id="${item.id}" onclick="onPhotoClick(${item.id}, this, event)" ondblclick="onPhotoDblClick(${item.id}, this, event)" title="${escapeHtml((item.path || '') + sharp)}">
       <button type="button" class="photo-check" onclick="event.stopPropagation(); togglePhotoSelected(${item.id}, this.parentElement, event)" title="선택">✓</button>
       <img loading="lazy" src="${photoImgUrl(item.id, 's', item.rotation)}" alt="" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'photo-noimg',textContent:'미리보기 없음'}))">
-      ${badge}${extra}<button type="button" class="photo-like-btn${item.liked ? ' on' : ''}" onclick="event.stopPropagation(); toggleLike(${item.id})" title="좋아요" aria-pressed="${item.liked ? 'true' : 'false'}">${heartSvg()}</button><div class="photo-cap">${cap}</div></div>`;
+      ${badge}${extra}${photoState.admin ? `<button type="button" class="photo-sensitive-btn${item.sensitive ? ' on' : ''}" onclick="event.stopPropagation(); toggleSensitive(${item.id})" title="${item.sensitive ? '민감 해제' : '민감 사진으로 지정'}" aria-pressed="${item.sensitive ? 'true' : 'false'}">🔒</button>` : ''}<button type="button" class="photo-like-btn${item.liked ? ' on' : ''}" onclick="event.stopPropagation(); toggleLike(${item.id})" title="좋아요" aria-pressed="${item.liked ? 'true' : 'false'}">${heartSvg()}</button><div class="photo-cap">${cap}</div></div>`;
   }
 
   async function loadMorePhotos(reset = false) {
@@ -4306,10 +4323,10 @@
       + iconBtn('⇅', '180° 돌리기', `rotatePhoto(${d.id}, 180)`, '원본 파일은 그대로')
       + (hasFile ? iconBtn('✏️', '이름 변경', "viewerFileAction(this, 'rename')", '파일 이름을 바꿉니다')
         + iconBtn('📂', '폴더 이동', "viewerFileAction(this, 'move')", '같은 저장장치 안의 다른 폴더로 옮깁니다') : '')
-      + iconBtn(d.sensitive ? '🔓' : '🔒', d.sensitive ? '민감 해제' : '민감 사진으로 지정', `markPhotos([${d.id}], ${!d.sensitive}).then(closePhotoViewer)`)
+      + iconBtn(d.sensitive ? '🔓' : '🔒', d.sensitive ? '민감 해제' : '민감 사진으로 지정', `toggleSensitive(${d.id})`, '', 'photo-sensitive-toggle')
       + (hasFile ? iconBtn('🗑', '삭제', "viewerFileAction(this, 'delete')", '파일을 정리함으로 옮깁니다 (되돌릴 수 있음)', 'danger') : '');
     const actions = `<div class="photo-viewer-actions">
-        <button type="button" id="photoViewerLike" class="photo-viewer-like${d.liked ? ' on' : ''}" onclick="toggleLike(${d.id})" aria-label="좋아요" data-tip="좋아요">${heartSvg()}</button>${copyBtn}${folderBtn}${dateBtn}${photoState.admin && !d.sensitive ? `<button type="button" onclick="openPhotoShare([${d.id}])" aria-label="텔레그램으로 보내기" data-tip="텔레그램으로 보내기">📤</button>` : ''}${d.sensitive ? '' : `<button type="button" onclick="closePhotoViewer(); historyTab.add({ date: '${shotDate || ''}', photo: { id: ${d.id}, rotation: ${d.rotation || 0} } })" aria-label="History에 등록" data-tip="History에 등록" data-tip-sub="이 사진을 대표사진으로 가족 연표에 등록">📍</button>`}${photoState.admin ? adminBtns : ''}</div>`;
+        <button type="button" id="photoViewerLike" class="photo-viewer-like${d.liked ? ' on' : ''}" onclick="toggleLike(${d.id})" aria-label="좋아요" data-tip="좋아요">${heartSvg()}</button>${copyBtn}${folderBtn}${dateBtn}${photoState.admin ? `<button type="button" id="photoViewerShare" onclick="openPhotoShare([${d.id}])" aria-label="텔레그램으로 보내기" data-tip="텔레그램으로 보내기"${d.sensitive ? ' style="display:none;"' : ''}>📤</button>` : ''}<button type="button" id="photoViewerHistory" onclick="closePhotoViewer(); historyTab.add({ date: '${shotDate || ''}', photo: { id: ${d.id}, rotation: ${d.rotation || 0} } })" aria-label="History에 등록" data-tip="History에 등록" data-tip-sub="이 사진을 대표사진으로 가족 연표에 등록"${d.sensitive ? ' style="display:none;"' : ''}>📍</button>${photoState.admin ? adminBtns : ''}</div>`;
     photoState.liked = photoState.liked || {};
     photoState.liked[d.id] = !!d.liked;
     photoState.viewerAi = d.ai;
@@ -4502,8 +4519,8 @@
     const ai = d.ai || {};
     const tags = (ai.tags || []).map((t) => `<button type="button" class="photo-tag" data-tag="${encodeURIComponent(t)}" onclick="openPhotoTag(decodeURIComponent(this.dataset.tag))">#${escapeHtml(t)}</button>`).join('');
     const local = `<button type="button" onclick="${ai.caption ? `askPhotoAi(${d.id}, 'local')` : `analyzePhoto(${d.id}, 'local')`}">${ai.caption ? '🤖 다시 분석' : '🤖 AI 분석'}</button>`;
-    // 민감 사진은 외부로 보내지 않습니다
-    const gemini = photoState.viewerDetail?.sensitive ? '' : `<button type="button" onclick="askPhotoAi(${d.id}, 'gemini')">✨ 제미나이에게 물어보기</button>`;
+    // 민감 사진은 외부로 보내지 않습니다 (지정을 풀면 다시 보이도록 숨김만 합니다)
+    const gemini = `<button type="button"${photoState.viewerDetail?.sensitive ? ' style="display:none;"' : ''} onclick="askPhotoAi(${d.id}, 'gemini')">✨ 제미나이에게 물어보기</button>`;
     const btns = !photoState.admin ? '' : `<div class="photo-ai-buttons">${busy
       ? `<button type="button" disabled>${busy === 'gemini' ? '✨ 제미나이에게 묻는 중...' : '🤖 분석 중... (수십 초)'}</button>` : local + gemini}</div>`;
     if (!ai.caption && !tags && !ai.error && !btns) return '';
@@ -4812,6 +4829,71 @@
     });
     const vb = document.getElementById('photoViewerLike');
     if (vb && document.getElementById('photoViewer').style.display !== 'none') { vb.classList.toggle('on', data.liked); popHeart(vb, data.liked); }
+  }
+
+  // 사진 칸·크게 보기의 🔒: 한 장씩 민감 사진으로 지정하거나 해제합니다 (좋아요와 같은 원클릭).
+  // 지정은 바로 되고, 해제는 누구나 볼 수 있게 되므로 2차 비밀번호를 먼저 받습니다 (서버도 같은 규칙)
+  async function toggleSensitive(id) {
+    if (!photoState.admin) {   // 관리자만 바꿀 수 있습니다 (화면이 낡았으면 먼저 실제 상태를 확인)
+      await refreshPhotoAdmin();
+      if (!photoState.admin) { alert('관리자 로그인이 필요합니다.'); return; }
+    }
+    const cells = [...document.querySelectorAll(`.photo-cell[data-id="${id}"]`)];
+    const viewed = photoState.viewerDetail && photoState.viewerDetail.id === id ? photoState.viewerDetail : null;
+    const current = cells.length ? cells.some((c) => c.classList.contains('sensitive')) : !!viewed?.sensitive;
+    const next = !current;
+    if (!next && !photoSensitiveOn() && !(await unlockSensitive())) return;
+    const send = () => fetch('/api/photos/sensitive', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: [id], sensitive: next }) });
+    let resp = await send();
+    let data = await readApiJson(resp);
+    if (!resp.ok && data.sensitive_locked && (await unlockSensitive())) {   // 화면의 잠금 시간이 지난 사이 서버가 다시 잠갔을 때
+      resp = await send();
+      data = await readApiJson(resp);
+    }
+    if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
+    const on = !!data.sensitive;
+    if (viewed) viewed.sensitive = on;
+    // 지금 목록에 남을 수 없는 사진이면 칸을 치웁니다: 민감 사진을 숨긴 채 지정했거나, 민감 사진만 보기에서 해제했을 때
+    const gone = (on && !photoSensitiveOn()) || (photoState.mode === 'sensitive' && !on);
+    if (gone) {
+      if (photoState.mode === 'duplicates' || photoState.mode === 'similar') reloadPhotos();   // 묶음 장수·정리 버튼이 어긋나지 않게 다시 그립니다
+      else {
+        cells.forEach((c) => c.remove());
+        if (photoState.mode === 'all' || photoState.mode === 'sensitive') bumpPhotoTotal(-1);   // 머리의 장수만 고쳐 다시 불러오지 않습니다
+      }
+      if (viewed && document.getElementById('photoViewer').style.display !== 'none') closePhotoViewer();
+      return;
+    }
+    cells.forEach((c) => {
+      c.classList.toggle('sensitive', on);
+      syncSensitiveBtn(c.querySelector('.photo-sensitive-btn'), on);
+    });
+    if (viewed && document.getElementById('photoViewer').style.display !== 'none') syncViewerSensitive(on);
+  }
+
+  // 🔒 버튼의 겉모습(켜짐·이름표·누름 상태)을 상태에 맞춥니다
+  function syncSensitiveBtn(btn, on) {
+    if (!btn) return;
+    btn.classList.toggle('on', on);
+    btn.title = on ? '민감 해제' : '민감 사진으로 지정';
+    btn.setAttribute('aria-pressed', String(on));
+  }
+
+  // 크게 보기의 관리자 버튼(🔒/🔓, 📤, 📍, ✨ 제미나이)을 다시 그리지 않고 상태만 맞춥니다 (확대 배율·적던 메모를 잃지 않게)
+  function syncViewerSensitive(on) {
+    const v = document.querySelector('#photoViewerInfo .photo-sensitive-toggle');
+    if (v) {
+      v.textContent = on ? '🔓' : '🔒';
+      v.setAttribute('aria-label', on ? '민감 해제' : '민감 사진으로 지정');
+      v.setAttribute('data-tip', on ? '민감 해제' : '민감 사진으로 지정');
+    }
+    const share = document.getElementById('photoViewerShare');
+    if (share) share.style.display = on ? 'none' : '';   // 민감 사진은 밖으로 보내지 않습니다
+    const hist = document.getElementById('photoViewerHistory');
+    if (hist) hist.style.display = on ? 'none' : '';
+    document.querySelectorAll('#photoAiBox .photo-ai-buttons button').forEach((b) => {
+      if ((b.getAttribute('onclick') || '').includes("'gemini'")) b.style.display = on ? 'none' : '';   // 민감 사진은 외부(제미나이)로 보내지 않습니다
+    });
   }
 
   function popHeart(btn, liked) {
