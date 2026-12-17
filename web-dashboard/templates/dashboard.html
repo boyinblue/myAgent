@@ -1535,9 +1535,10 @@
           </select>
           <button type="button" onclick="reshufflePhotos()" title="다른 순서로 섞기">🔀</button>
           <label class="photo-date"><input type="checkbox" id="photoLiked" onchange="reloadPhotos()"> ♥ 좋아요만</label>
-          <select id="photoHas" onchange="reloadPhotos()" title="조건으로 거르기">
+          <select id="photoHas" onchange="onPhotoHasChange()" title="조건으로 거르기">
             <option value="">조건 없음</option><option value="no_tags">🏷 태그 없는 사진</option><option value="no_caption">📝 설명 없는 사진</option>
             <option value="duplicate">👯 같은 사진이 여러 곳에</option><option value="similar">🪞 비슷한 사진이 있는</option>
+            <option value="no_date">📅 날짜 없는 사진</option><option value="sensitive">🔒 민감 사진</option>
           </select>
           <select id="photoTag" onchange="reloadPhotos()" title="LLM 분석 키워드"><option value="">모든 키워드</option></select>
           <input type="search" id="photoQuery" placeholder="파일명·경로·설명 검색" onkeydown="if(event.key==='Enter') reloadPhotos()">
@@ -3247,6 +3248,26 @@
   // 민감 사진 함께 보기: 자물쇠(🔒/🔓) 버튼. 관리자 로그인과 2차 비밀번호가 필요하고, 시간이 지나면 저절로 잠깁니다
   function photoSensitiveOn() { return photoState.admin && !!photoState.showSensitive && Date.now() < photoState.sensitiveUntil; }
 
+  // 조건 필터의 🔒 민감 사진: 잠금을 풀어야 볼 수 있습니다. 풀지 못하면 조건을 '조건 없음'으로 되돌립니다
+  async function onPhotoHasChange() {
+    const sel = document.getElementById('photoHas');
+    if (sel.value === 'sensitive') {
+      if (!photoSensitiveOn()) {
+        if (!photoState.admin && !(await adminLogin())) { sel.value = ''; return; }
+        if (!(await unlockSensitive())) { sel.value = ''; return; }
+        photoState.showSensitive = true;
+        renderPhotoLock();
+      }
+    }
+    reloadPhotos();
+  }
+
+  // 다시 잠겼을 때(자물쇠를 누름·비밀번호 시간 끝남·관리자에서 내려감) 🔒 민감 사진 조건이 남아 403 으로 막힌 목록에 머물지 않게 풉니다
+  function resetSensitiveHasFilter() {
+    const sel = document.getElementById('photoHas');
+    if (sel && sel.value === 'sensitive' && !photoSensitiveOn()) sel.value = '';
+  }
+
   function renderPhotoLock() {
     const on = photoSensitiveOn();
     document.querySelectorAll('.photo-lock').forEach((b) => {
@@ -3281,6 +3302,7 @@
 
   async function refreshSensitiveViews() {
     renderPhotoLock();
+    resetSensitiveHasFilter();   // 조건이 🔒 민감 사진인 채로 다시 잠기면 서버가 403 으로 막습니다 — 조건을 먼저 풀어 둡니다
     photoState.folders = null;
     photoState.tags = null;
     // 민감 사진만 보던 화면은 다시 잠기면 바로 닫습니다 (비밀번호 시간이 끝났거나 자물쇠를 눌렀을 때)
@@ -3358,6 +3380,7 @@
     photoState.showSensitive = false;
     photoState.sensitiveUntil = 0;
     clearTimeout(photoState.sensitiveTimer);
+    resetSensitiveHasFilter();   // 관리자에서 내려가면 🔒 민감 사진 조건도 같이 풉니다
     photoState.adminStaleRender = true;
     closePhotoViewer();
     closeServiceLog();
@@ -3833,6 +3856,10 @@
         url = `/api/photos?${photoParams({ page: photoState.page, per_page: 60 })}`;
         const data = await readApiJson(await fetch(url));
         if (photoState.reloadPending) return;
+        if (!data.items) {   // 조건이 🔒 민감 사진인데 잠금이 풀리지 않았으면 서버가 403 으로 거절합니다 — 목록을 비우고 알립니다
+          if (reset) results.innerHTML = `<p style="color:#b91c1c;">${escapeHtml(data.error || '사진을 불러오지 못했습니다')}</p>`;
+          return;
+        }
         html = data.items.map((it) => photoCell(it)).join('');
         if (reset) results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">${data.total.toLocaleString()}장</p><div class="photo-grid" id="photoGrid"></div>`;
         document.getElementById('photoGrid').insertAdjacentHTML('beforeend', html);

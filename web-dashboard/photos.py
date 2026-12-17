@@ -3,6 +3,7 @@
 민감 사진(photo_flags.sensitive = 1)은 목록·개수·썸네일·상세 어디에도 나오지 않습니다.
 관리자로 로그인하고 2차 비밀번호까지 입력한 동안(app.py sensitive_seconds_left) show_sensitive=1 을 줄 때만 보입니다.
 민감 사진만 모아 보기는 같은 권한으로 sensitive_only=1 을 함께 줍니다 (아니면 403).
+조건 필터의 🔒 민감 사진(has=sensitive)도 잠금을 풀었을 때만 내줍니다 (아니면 403).
 지정은 관리자만, 해제는 2차 비밀번호까지 입력한 관리자만 할 수 있습니다.
 """
 
@@ -80,6 +81,11 @@ def _unauthorized():
 
 def _show_sensitive():
     return request.args.get("show_sensitive") == "1" and _auth["is_admin"]() and _auth["sensitive_unlocked"]()
+
+
+def _filters_sensitive():
+    """조건 필터(has)에 🔒 민감 사진(sensitive)이 들어 있는지. 이 조건은 잠금을 풀어야 볼 수 있습니다."""
+    return "sensitive" in [c.strip() for c in (request.args.get("has") or "").split(",")]
 
 
 def _visibility_clause():
@@ -181,8 +187,10 @@ def _filters():
     if a.get("liked") == "1":
         where.append(LIKED_SQL)
     # 조건 필터 (여러 개를 쉼표로): no_tags 태그 없음, no_caption 설명 없음 (AI 설명도 사람이 쓴 설명도 없음),
-    # duplicate 같은 사진이 여러 곳에 있음, similar 비슷한 사진이 있음
-    for cond in filter(None, (a.get("has") or "").split(",")):
+    # duplicate 같은 사진이 여러 곳에 있음, similar 비슷한 사진이 있음, no_date 촬영일 없음, sensitive 민감 사진
+    for cond in (c.strip() for c in (a.get("has") or "").split(",")):
+        if not cond:
+            continue
         if cond == "no_tags":
             where.append("NOT EXISTS (SELECT 1 FROM photo_tags t WHERE t.sha256 = p.sha256)")
         elif cond == "no_caption":
@@ -193,6 +201,10 @@ def _filters():
         elif cond == "similar":
             where.append(f"""(EXISTS (SELECT 1 FROM photo_similar_pairs sp WHERE sp.a = p.id AND sp.distance <= {SIMILAR_FILTER_DISTANCE})
                               OR EXISTS (SELECT 1 FROM photo_similar_pairs sp WHERE sp.b = p.id AND sp.distance <= {SIMILAR_FILTER_DISTANCE}))""")
+        elif cond == "no_date":
+            where.append("p.taken_at IS NULL")
+        elif cond == "sensitive":
+            where.append(SENSITIVE_SQL)   # 권한(잠금 해제)은 api_photos·api_photo_geo 가 먼저 확인합니다
     if a.get("gps") == "1":
         where.append("p.gps_latitude IS NOT NULL")
     return where, params
@@ -475,7 +487,8 @@ def _random_order_sql(seed):
 def api_photos():
     if not _auth["is_authenticated"]():
         return _unauthorized()
-    if request.args.get("sensitive_only") == "1" and not _show_sensitive():
+    # 민감 사진만 보기(sensitive_only=1)와 조건 필터의 🔒 민감 사진(has=sensitive)은 잠금 해제가 필요합니다
+    if (request.args.get("sensitive_only") == "1" or _filters_sensitive()) and not _show_sensitive():
         return jsonify({"error": "민감 사진 잠금 해제가 필요합니다", "sensitive_locked": True}), 403
     conn, _ = _db()
     if conn is None:
@@ -513,6 +526,9 @@ def api_photo_geo():
     """지도용: 지금 필터에 맞고 촬영 위치(GPS)가 있는 사진의 [id, 위도, 경도, 촬영일, 동영상 여부] 목록."""
     if not _auth["is_authenticated"]():
         return _unauthorized()
+    if _filters_sensitive() and not _show_sensitive():   # 조건: 🔒 민감 사진은 잠금 해제 없이는 지도에도 찍지 않습니다
+        return jsonify({"error": "민감 사진 잠금 해제가 필요합니다", "sensitive_locked": True,
+                        "total": 0, "points": [], "limited": False}), 403
     conn, _ = _db()
     if conn is None:
         return jsonify({"total": 0, "points": []})
