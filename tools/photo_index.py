@@ -1691,6 +1691,23 @@ def mark_sensitive(conn, shas):
                      [(s, ts) for s in shas])
 
 
+UNMARK_CHUNK = 500      # 한 번에 UPDATE 할 sha256 개수 (SQLite 문장 길이·변수 개수 제한을 피함)
+
+
+def unmark_sensitive(conn, shas):
+    """민감 표시를 풉니다 (AI 분석에서 사람이 안 찍힌 사진이라고 나왔을 때 등). 실제로 푼 사진 수를 돌려줍니다.
+    표시가 없던 사진에는 행을 만들지 않고, 커밋은 부르는 쪽에서 합니다 (mark_sensitive 와 같습니다)."""
+    ts = now_iso()
+    done = 0
+    shas = list(dict.fromkeys(s for s in shas if s))
+    for i in range(0, len(shas), UNMARK_CHUNK):
+        chunk = shas[i:i + UNMARK_CHUNK]
+        cur = conn.execute(f"UPDATE photo_flags SET sensitive = 0, updated_at = ? "
+                           f"WHERE sensitive = 1 AND sha256 IN ({','.join('?' * len(chunk))})", (ts, *chunk))
+        done += max(cur.rowcount, 0)
+    return done
+
+
 def cmd_mark_old(conn, cfg, apply):
     """설정한 해까지의 사진을 모두 민감 사진으로 지정합니다. 직접 민감 해제한 사진도 다시 지정되므로 자동으로 실행하지 않습니다."""
     until = cfg.get("sensitive_until_year")

@@ -1578,6 +1578,8 @@
         <span id="photoScanStatus" class="photo-scan-status" hidden></span>
         <button type="button" id="photoExifFillBtn" onclick="photoExifFillClick()" title="파일 이름이 YYYY-MM-DD-HH-MM-SS 인데 촬영일(EXIF)이 없는 사진의 원본 파일에 그 시각을 써 넣습니다 (픽셀은 그대로 · 관리자)">📅 파일명 날짜 채우기</button>
         <span id="photoExifFillStatus" class="photo-scan-status" hidden></span>
+        <button type="button" id="photoUnmarkNonPeopleBtn" onclick="photoUnmarkNonPeopleClick()" title="AI 분석에서 사람이 안 찍혔다고 나온 민감 사진의 잠금을 풀어 목록·검색에 다시 나오게 합니다 (인물·증명사진·나체·분석 안 된 사진은 그대로 · 관리자 · 2차 비밀번호)">🔓 비인물 민감 해제</button>
+        <span id="photoUnmarkNonPeopleStatus" class="photo-scan-status" hidden></span>
         <button type="button" id="photoManageSensitiveBtn" class="photo-lock" onclick="togglePhotoSensitive()">🔒</button>
         <button type="button" id="photoManageAdminBtn" onclick="photoAdminLogin()">관리자</button>
       </div>
@@ -5282,6 +5284,58 @@
       btn.textContent = '📅 파일명 날짜 채우기';
       btn.title = '파일 이름이 YYYY-MM-DD-HH-MM-SS 인데 촬영일(EXIF)이 없는 사진의 원본 파일에 그 시각을 써 넣습니다 (픽셀은 그대로 · 관리자)';
       status.hidden = true;
+    }
+  }
+
+  // AI 분석에서 사람이 안 찍혔다고 나온 사진의 민감 표시 풀기 (관리자 · 2차 비밀번호).
+  // 푼 사진은 바로 목록·검색에 보이게 되므로 먼저 몇 장인지 세어 보여 주고 확인을 받습니다.
+  async function photoUnmarkNonPeopleClick() {
+    if (!(await unlockSensitive())) return;
+    const btn = document.getElementById('photoUnmarkNonPeopleBtn');
+    const status = document.getElementById('photoUnmarkNonPeopleStatus');
+    btn.disabled = true;
+    status.hidden = false;
+    status.textContent = '찾는 중…';
+    try {
+      const previewResp = await fetch('/api/photos/unmark-non-people', {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({dry_run: true})
+      });
+      const preview = await readApiJson(previewResp);
+      if (!previewResp.ok) throw new Error(preview.error || `HTTP ${previewResp.status}`);
+      if (!preview.count) {
+        status.textContent = '풀 사진이 없습니다 (분석이 끝난 사진 중 사람이 안 찍힌 사진이 없음)';
+        return;
+      }
+      const sample = (preview.samples || []).slice(0, 3)
+        .map(s => '· ' + ((s.caption || s.path || '').slice(0, 40))).join('\n');
+      const msg = `AI 분석에서 사람이 안 찍혔다고 나온 민감 사진 ${preview.count.toLocaleString()}장의 잠금을 풉니다.\n\n`
+        + '· 사람(인물·증명사진·사람)이나 나체가 나온 사진은 그대로 둡니다\n'
+        + '· AI 분석이 안 된 사진도 그대로 둡니다\n'
+        + '· 푼 사진은 사진 목록·검색에 다시 나옵니다\n'
+        + '· 되돌리려면 그 사진을 골라 🔒 민감을 누르면 됩니다\n\n'
+        + (sample ? sample + '\n\n' : '') + '진행할까요?';
+      if (!confirm(msg)) {
+        status.hidden = true;
+        status.textContent = '';
+        return;
+      }
+      status.textContent = '푸는 중…';
+      const resp = await fetch('/api/photos/unmark-non-people', {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({dry_run: false})
+      });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      btn.textContent = '🔓 해제 완료';
+      status.textContent = `${Number(data.unmarked || 0).toLocaleString()}장의 민감 표시를 풀었습니다`;
+      setTimeout(() => { btn.textContent = '🔓 비인물 민감 해제'; }, 8000);
+      reloadPhotos();
+      loadPhotoFacets();
+    } catch (error) {
+      status.hidden = true;
+      status.textContent = '';
+      alert('❌ ' + (error && error.message ? error.message : error));
+    } finally {
+      btn.disabled = false;
     }
   }
 

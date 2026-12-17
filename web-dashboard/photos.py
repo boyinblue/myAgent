@@ -944,6 +944,31 @@ def api_photo_sensitive():
         conn.close()
 
 
+@bp.route("/api/photos/unmark-non-people", methods=["POST"])
+def api_photo_unmark_non_people():
+    """AI 분석에서 사람이 안 찍혔다고 나온 민감 사진의 표시를 풉니다 (관리자 + 민감 사진 비밀번호).
+    body: {dry_run: true} 면 풀 사진 수와 예만 돌려주고 DB 는 그대로 둡니다.
+    사람(인물·증명사진·사람)이 찍힌 사진·나체 사진·분석하지 못한 사진은 그대로 둡니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    if not _auth["sensitive_unlocked"]():  # 해제하면 누구나 볼 수 있게 되므로 보기와 같은 권한이 필요
+        return jsonify({"error": "민감 사진 비밀번호가 필요합니다", "sensitive_locked": True}), 403
+    body = request.get_json(silent=True) or {}
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        res = photo_ai.unmark_non_people_sensitive(conn, dry_run=bool(body.get("dry_run")))
+        if res["unmarked"]:
+            _invalidate_caches()
+        return jsonify({"success": True, **res})
+    except sqlite3.OperationalError as exc:   # 사진 스캔·분석이 DB 를 잠근 순간
+        return jsonify({"error": f"사진 DB 가 바쁩니다. 잠시 뒤 다시 누르세요 ({exc})"}), 503
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------- 정리 (관리자)
 # 파일을 지우지 않고 각 매체의 .photo_trash/<묶음>/ 으로 옮깁니다. 정리함에서 묶음 단위로 되돌릴 수 있습니다.
 
