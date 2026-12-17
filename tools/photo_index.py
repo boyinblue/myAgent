@@ -6,7 +6,8 @@
 - 비슷한 사진 판별: 지각 해시(pHash, dHash, 64비트). 해밍 거리가 작을수록 비슷합니다.
   (크기 변경·재압축·약한 보정은 거리 0~6 정도, 연사·같은 장면은 10 안팎)
 - 매체 식별: 파일시스템 UUID. 다른 경로로 마운트돼도 같은 매체로 인식합니다.
-- 다시 실행하면 크기·수정시각이 그대로인 파일은 건너뜁니다. 사라진 파일은 missing=1로 표시합니다.
+- 다시 실행하면 크기·수정시각이 그대로인 파일은 건너뜁니다. 사라진 파일은 DB에서 지웁니다.
+  (휴지통 .photo_trash 에서 되돌리기를 기다리는 파일만 missing=1 로 남겨 둡니다)
 - 루트 디렉토리("/")와 설정에 없는 경로는 절대 스캔하지 않습니다.
 
 사용법:
@@ -825,9 +826,23 @@ PHOTO_COLUMNS = [
 
 # ---------------------------------------------------------------- 스캔
 
-def iter_files(root, excludes, extensions):
+def iter_files(root, excludes, extensions, errors=None):
+    """root 아래의 사진·동영상 파일을 (경로, 확장자)로 하나씩 돌려줍니다.
+    errors 리스트를 주면 폴더를 열지 못한 오류를 모읍니다 (그 폴더의 사진을 못 본 것일 뿐일 수 있어,
+    부른 쪽에서 '사라진 파일' 정리를 미루는 데 씁니다)."""
     exclude_set = {e.lower() for e in excludes}
-    for dirpath, dirnames, filenames in os.walk(root, onerror=lambda e: print(f"[!] 접근 실패: {e}")):
+
+    def on_error(exc):
+        print(f"[!] 접근 실패: {exc}")
+        if errors is not None:
+            # 어느 폴더인지 (매체 루트 기준 상대 경로, 알 수 없으면 "" = 매체 전체)
+            name = getattr(exc, "filename", None)
+            try:
+                errors.append(str(Path(name).relative_to(root)) if name else "")
+            except (TypeError, ValueError):
+                errors.append("")
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=on_error):
         dirnames[:] = [d for d in dirnames if d.lower() not in exclude_set and not d.startswith(".")]
         for fn in filenames:
             ext = os.path.splitext(fn)[1].lower()
@@ -987,6 +1002,64 @@ def carry_flags(conn, old_photo_id, new_photo_id):
     return True
 
 
+# 매체에서 파일을 하나도 찾지 못했는데 DB 에는 파일이 남아 있을 때(마운트가 잘못됐거나 공유 폴더가 비었을 때)
+# DB 정리를 미룹니다. 지운 사진에 딸린 표시·메모·태그는 되돌릴 수 없으므로, 그냥 지우지 않고 missing=1 로만 두고
+# 다음 스캔에서 다시 봅니다.
+DELETE_GONE_GUARD_MIN = 50      # DB 에 이만큼 이상 있는데 한 개도 못 찾으면 삭제를 미룸
+
+
+def _delete_gone_photo_files(conn, media_id, rels):
+    """이 매체에서 사라진 파일의 photo_files 행을 지우고, 남은 위치가 하나도 없어진 사진(photos)을 정리합니다.
+
+    같은 사진(sha256)이 다른 매체(연결되지 않은 매체 포함)에 남아 있으면 photos 행은 그대로 둡니다.
+    사진이 DB에서 완전히 사라졌을 때만 사진 내용(sha256)에 딸린 photo_similar_pairs·photo_ai·photo_tags·
+    photo_flags·photo_links 도 지웁니다. 커밋은 부르는 쪽에서 합니다.
+    반환: {"deleted_missing": 지운 파일 행, "deleted_photos": 지운 사진, "deleted_extras": 지운 부속 행}
+    """
+    files = extras = 0
+    photo_ids = set()
+    for i in range(0, len(rels), 500):
+        chunk = rels[i:i + 500]
+        marks = ",".join("?" * len(chunk))
+        photo_ids.update(r[0] for r in conn.execute(
+            f"SELECT DISTINCT photo_id FROM photo_files WHERE media_id = ? AND rel_path IN ({marks}) "
+            "AND photo_id IS NOT NULL", [media_id, *chunk]))
+        files += conn.execute(f"DELETE FROM photo_files WHERE media_id = ? AND rel_path IN ({marks})",
+                              [media_id, *chunk]).rowcount
+    if not photo_ids:
+        return {"deleted_missing": files, "deleted_photos": 0, "deleted_extras": 0}
+    # 다른 위치(연결되지 않은 매체의 행도 포함)가 남아 있지 않은 사진만 고아입니다
+    ids = sorted(photo_ids)
+    orphans = []
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        marks = ",".join("?" * len(chunk))
+        alive = {r[0] for r in conn.execute(
+            f"SELECT DISTINCT photo_id FROM photo_files WHERE photo_id IN ({marks})", chunk)}
+        orphans += [pid for pid in chunk if pid not in alive]
+    if not orphans:
+        return {"deleted_missing": files, "deleted_photos": 0, "deleted_extras": 0}
+    shas = []
+    for i in range(0, len(orphans), 500):
+        chunk = orphans[i:i + 500]
+        marks = ",".join("?" * len(chunk))
+        shas += [r[0] for r in conn.execute(f"SELECT sha256 FROM photos WHERE id IN ({marks})", chunk)]
+        extras += conn.execute(f"DELETE FROM photo_similar_pairs WHERE a IN ({marks}) OR b IN ({marks})",
+                               chunk + chunk).rowcount
+        conn.execute(f"DELETE FROM photos WHERE id IN ({marks})", chunk)
+    # 사진 내용에 딸린 정보는 같은 사진이 나중에 다시 들어올 수도 있으므로, 같은 sha 가 DB에 없고
+    # 되돌릴 수 있는 정리함 기록도 없을 때만 지웁니다
+    for sha in shas:
+        if conn.execute("SELECT 1 FROM photos WHERE sha256 = ? LIMIT 1", (sha,)).fetchone():
+            continue
+        if conn.execute("SELECT 1 FROM photo_trash WHERE sha256 = ? AND restored_at IS NULL AND purged_at IS NULL LIMIT 1",
+                        (sha,)).fetchone():
+            continue
+        for table in ("photo_ai", "photo_flags", "photo_tags", "photo_links"):
+            extras += conn.execute(f"DELETE FROM {table} WHERE sha256 = ?", (sha,)).rowcount
+    return {"deleted_missing": files, "deleted_photos": len(shas), "deleted_extras": extras}
+
+
 def scan_medium(conn, m, cfg, limit=0, force=False):
     ok, reason, info = check_medium(m)
     if not ok:
@@ -1018,9 +1091,10 @@ def scan_medium(conn, m, cfg, limit=0, force=False):
         for r in conn.execute("SELECT rel_path, size_bytes, modified_at, photo_id FROM photo_files WHERE media_id = ?", (media_id,))
     }
     seen = set()
+    walk_errors = []   # 폴더를 열지 못한 오류 (이때는 사진이 사라진 것인지 못 본 것인지 알 수 없음)
     stats = defaultdict(int)
     t0 = time.time()
-    for n, (path, ext) in enumerate(iter_files(root, excludes, cfg["extensions"]), 1):
+    for n, (path, ext) in enumerate(iter_files(root, excludes, cfg["extensions"], walk_errors), 1):
         if limit and stats["processed"] >= limit:
             break
         rel = str(path.relative_to(root))
@@ -1086,17 +1160,43 @@ def scan_medium(conn, m, cfg, limit=0, force=False):
 
     if not limit:
         gone = [rel for rel in known if rel not in seen]
+        # .photo_trash 에서 되돌리기를 기다리는 파일은 restore_batch 가 photo_files 행을 되살리므로 남겨 둡니다
+        held = {r[0] for r in conn.execute(
+            "SELECT rel_path FROM photo_trash WHERE media_id = ? AND restored_at IS NULL AND purged_at IS NULL",
+            (media_id,))}
+        in_trash = [rel for rel in gone if rel in held]
+        # 폴더를 읽지 못한 곳(권한·I/O 오류)은 사진이 있는데 못 본 것일 수 있으니 그 아래 파일은 지우지 않습니다
+        hidden = [rel for rel in gone if rel not in held
+                  and ("" in walk_errors or any(rel.startswith(d + os.sep) for d in walk_errors))]
+        hidden_set = set(hidden)
+        cleared = [rel for rel in gone if rel not in held and rel not in hidden_set]
         newly = 0
-        for rel in gone:
+        for rel in in_trash + hidden:
             newly += conn.execute("UPDATE photo_files SET missing = 1 WHERE media_id = ? AND rel_path = ? AND missing = 0",
                                   (media_id, rel)).rowcount
         stats["missing"] = len(gone)
         stats["newly_missing"] = newly
+        stats["kept_in_trash"] = len(in_trash)
+        stats["kept_unreadable"] = len(hidden)
+        if hidden:
+            print(f"[!] {m['name']}: 읽지 못한 폴더가 있어 그 아래 사진 {len(hidden):,}개는 지우지 않았습니다: "
+                  + ", ".join(walk_errors[:5]), flush=True)
+        # 아무것도 찾지 못했는데 DB 에는 파일이 있으니(마운트가 잘못됐거나 공유 폴더가 빈 경우) 정리를 미룹니다
+        if cleared and not seen and len(known) >= DELETE_GONE_GUARD_MIN:
+            for rel in cleared:
+                newly += conn.execute("UPDATE photo_files SET missing = 1 WHERE media_id = ? AND rel_path = ? AND missing = 0",
+                                      (media_id, rel)).rowcount
+            stats["newly_missing"] = newly
+            stats["delete_deferred"] = len(cleared)
+            print(f"[!] {m['name']}: 파일을 하나도 찾지 못했는데 DB 에는 {len(known):,}개가 있습니다 — "
+                  f"DB 정리를 미루고 사라짐으로만 표시했습니다 (매체 연결 상태를 확인하세요: {root})", flush=True)
+        elif cleared:
+            stats.update(_delete_gone_photo_files(conn, media_id, cleared))
         conn.execute("UPDATE media SET last_scan_finished_at = ? WHERE id = ?", (now_iso(), media_id))
     conn.commit()
     print(f"[+] {m['name']} 완료 ({time.time() - t0:.0f}초): " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
-    # 비슷한 사진 쌍은 새 사진이 생기거나 파일이 새로 사라졌을 때만 다시 계산
-    return stats["new_photos"] > 0 or stats.get("newly_missing", 0) > 0
+    # 비슷한 사진 쌍은 사진이 새로 생기거나 없어졌을 때만 다시 계산
+    return stats["new_photos"] > 0 or stats.get("newly_missing", 0) > 0 or stats.get("deleted_photos", 0) > 0
 
 
 # ---------------------------------------------------------------- 정리 (격리 폴더로 이동 / 되돌리기)
@@ -1877,7 +1977,7 @@ def main():
     sub.add_parser("media")
     p_scan = sub.add_parser("scan")
     p_scan.add_argument("--media", action="append", help="이 이름의 매체만 (여러 번 가능)")
-    p_scan.add_argument("--limit", type=int, default=0, help="새로 처리할 최대 파일 수 (테스트용, 사라진 파일 표시는 생략)")
+    p_scan.add_argument("--limit", type=int, default=0, help="새로 처리할 최대 파일 수 (테스트용, 사라진 파일 정리·표시는 생략)")
     sub.add_parser("stats")
     p_dup = sub.add_parser("duplicates")
     p_dup.add_argument("--limit", type=int, default=20)

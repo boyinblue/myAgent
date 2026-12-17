@@ -5,6 +5,7 @@
 지정은 관리자만, 해제는 2차 비밀번호까지 입력한 관리자만 할 수 있습니다.
 """
 
+import io
 import json
 import os
 import re
@@ -775,6 +776,71 @@ def _source_path(conn, cfg, photo_id):
     return None
 
 
+def _cached_thumb_candidates(sha256, size_key):
+    """같은 사진(sha256)으로 이미 만들어 둔 미리보기 파일들을 고를 순서대로 돌려줍니다.
+    요청한 크기를 먼저 보고, 그다음 큰 것(l, x) → 작은 것(s) 순서입니다."""
+    seen = set()
+    for base_key in [size_key] + [k for k in ("l", "x", "s") if k != size_key]:
+        if base_key not in THUMB_SIZES:
+            continue
+        for base_rot in (0, 90, 270, 180):
+            path = pix.thumb_path(sha256, base_key, base_rot)
+            if path in seen:
+                continue
+            seen.add(path)
+            if path.exists():
+                yield base_key, base_rot, path
+
+
+def _render_thumb_from(base, base_rot, size_key, rotation):
+    """미리보기(base)를 열어 남은 각도만큼 돌리고 요청 크기로 줄인 이미지를 메모리로 돌려줍니다.
+    미리보기에는 이미 EXIF 방향과 그때의 보기 회전이 반영돼 있으므로 (rotation - base_rot) 만큼만
+    시계 방향으로 더 돌립니다 (pix.make_thumbnail 의 rotate(-rotation) 과 같은 방향)."""
+    from PIL import Image
+    with Image.open(base) as src:
+        img = src.convert("RGB")  # 복사본이라 파일을 닫아도 됩니다
+    delta = (rotation - base_rot) % 360
+    if delta:
+        img = img.rotate(-delta, expand=True)  # rotate() 는 반시계 방향
+    target = THUMB_SIZES[size_key]
+    img.thumbnail((target, target))
+    return img
+
+
+def _thumb_without_source(sha256, size_key, rotation, dest):
+    """원본이 있는 매체(외장하드 등)가 연결돼 있지 않을 때, 이미 만들어 둔 미리보기에서 새 미리보기를 만듭니다.
+    dest 에 저장하고 그 경로를 돌려줍니다. 더 작은 미리보기밖에 없으면 dest 에 굳히지 않고 JPEG 바이트를,
+    쓸 만한 미리보기가 하나도 없으면 None 을 돌려줍니다."""
+    quality = pix.THUMB_QUALITY[size_key]
+    out = Path(dest)
+    for base_key, base_rot, base in _cached_thumb_candidates(sha256, size_key):
+        try:
+            img = _render_thumb_from(base, base_rot, size_key, rotation)
+            try:
+                if THUMB_SIZES[base_key] < THUMB_SIZES[size_key]:
+                    # 작은 미리보기로는 큰 미리보기를 채울 수 없으니 캐시에 굳히지 않고 그때그때 만들어 보냅니다
+                    buf = io.BytesIO()
+                    img.save(buf, "JPEG", quality=quality)
+                    return buf.getvalue()
+                out.parent.mkdir(parents=True, exist_ok=True)
+                tmp = out.with_name(f"{out.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                try:
+                    img.save(tmp, "JPEG", quality=quality)
+                    os.replace(tmp, out)  # 동시에 만들어도 반쯤 쓴 파일이 보이지 않게
+                except Exception:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                    raise
+                return out
+            finally:
+                img.close()
+        except Exception:
+            continue  # 깨진 미리보기는 건너뛰고 다음 후보로
+    return None
+
+
 @bp.route("/api/photos/<int:photo_id>/image")
 def api_photo_image(photo_id):
     """썸네일(size=s) 또는 크게 보기(size=l). 처음 요청 때 만들어 .runtime/photo_thumbs 에 보관."""
@@ -793,16 +859,25 @@ def api_photo_image(photo_id):
         sensitive = bool(row["sensitive"])
         rotation = (row["rotation"] or 0) % 360
         cache = pix.thumb_path(row["sha256"], size_key, rotation)
+        cache_control = "no-store" if sensitive else "private, max-age=86400"
         if not cache.exists():
             src = _source_path(conn, cfg, photo_id)
             if src is None:
-                return jsonify({"error": "원본이 있는 매체가 연결되어 있지 않습니다"}), 404
-            try:
-                pix.make_thumbnail(src, cache, size_key, rotation)
-            except Exception as exc:
-                return jsonify({"error": f"이미지를 열 수 없습니다: {type(exc).__name__}"}), 415
+                # 원본이 있는 매체가 꺼져 있어도 이미 만들어 둔 미리보기에서 돌려 미리보기가 사라지지 않게 합니다.
+                made = _thumb_without_source(row["sha256"], size_key, rotation, cache)
+                if made is None:
+                    return jsonify({"error": "원본이 있는 매체가 연결되어 있지 않습니다"}), 404
+                if isinstance(made, bytes):
+                    resp = Response(made, mimetype="image/jpeg")
+                    resp.headers["Cache-Control"] = cache_control
+                    return resp
+            else:
+                try:
+                    pix.make_thumbnail(src, cache, size_key, rotation)
+                except Exception as exc:
+                    return jsonify({"error": f"이미지를 열 수 없습니다: {type(exc).__name__}"}), 415
         resp = send_file(cache, mimetype="image/jpeg")
-        resp.headers["Cache-Control"] = "no-store" if sensitive else "private, max-age=86400"
+        resp.headers["Cache-Control"] = cache_control
         return resp
     finally:
         conn.close()
