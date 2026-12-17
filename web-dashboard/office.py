@@ -16,7 +16,6 @@
 import json
 import os
 import re
-import shutil
 import threading
 import time
 from datetime import datetime, timezone
@@ -26,6 +25,7 @@ from flask import Blueprint, jsonify, request
 
 import backup
 import crawl_runner
+import disks
 import drive_backup
 import photo_ai
 import photo_index as pix
@@ -149,9 +149,11 @@ def _medium_connected():
 def _usage(m):
     """사진 매체(SSD)의 용량. 연결되지 않았으면 SD카드의 용량을 잘못 보여주지 않도록 비워 둡니다."""
     info = {"name": m.get("name") or "SSD", "connected": pix.check_medium(m)[0], "total": None, "used": None, "free": None}
+    info["state"], mount = disks.state(m)
+    info["auto"] = mount["auto"]   # 안 쓰면 저절로 꺼지는 디스크
     if info["connected"]:
         try:
-            info.update(shutil.disk_usage(m["path"])._asdict())
+            info.update(disks.usage(m) or {})
         except OSError:
             info["connected"] = False
     return info
@@ -163,6 +165,40 @@ def _storage():
     except Exception:   # 설정 파일이 깨져도 직원 상태는 보여줍니다
         return []
     return _medium["storage"]
+
+
+def _disk_blockers(m, action):
+    """끄면 안 되는, 지금 돌고 있는 작업 이름들. 여기 없는 것(파일 공유로 열어 둔 파일 등)은 마운트 해제가 실패해 알 수 있습니다."""
+    if action == "on":
+        return []
+    jobs = [("사진 스캔", pix.SCAN_LOCK)]
+    if not disks.mount_info(m["path"])["auto"]:   # SSD: 사진 작업이 계속 쓰는 디스크
+        jobs += [("AI 사진 분석", photo_ai.AI_LOCK), ("동영상 음성 인식", photo_stt.STT_LOCK), ("동영상 변환", pix.TRANSCODE_LOCK)]
+    return [name for name, path in jobs if _is_locked(path, lambda path=path: pix._lock_holder(path))]
+
+
+@bp.route("/api/disks", methods=["POST"])
+def api_disk_control():
+    """디스크 켜기/끄기 (관리자). body: {name: "MyPassport", action: "on"|"sleep"|"detach"}"""
+    if not _auth["is_authenticated"]() or not _auth["is_admin"]():
+        return jsonify({"error": "관리자 로그인이 필요합니다", "admin_required": True}), 403
+    body = request.get_json(silent=True) or {}
+    m = next((m for m in pix.load_config()["media"] if m.get("name") == body.get("name")), None)
+    action = body.get("action")
+    if m is None or action not in disks.ACTIONS:
+        return jsonify({"error": "잘못된 요청입니다"}), 400
+    blockers = _disk_blockers(m, action)
+    if blockers:
+        return jsonify({"error": f"작업 중이라 끌 수 없습니다: {', '.join(blockers)}"}), 409
+    try:
+        disks.control(m, action)
+    except disks.DiskError as exc:
+        return jsonify({"error": str(exc)}), 409
+    finally:
+        _medium["at"] = 0.0
+        _cache["at"] = 0.0
+        photos.forget_mounts()
+    return jsonify({"success": True, "state": disks.state(m)[0]})
 
 
 NO_MEDIUM = "사진 SSD가 연결되지 않아 쉬는 중"

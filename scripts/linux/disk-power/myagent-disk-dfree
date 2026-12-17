@@ -1,0 +1,12 @@
+#!/bin/bash
+# Samba 의 dfree command: "전체 남음 블록크기" 를 1KB 단위로 출력합니다 (공유 폴더의 용량 표시용).
+# 공유 맨 위를 물으면 MyPassport 를 깨우지 않고, 대시보드가 저장해 둔 값(.runtime/disk_usage.json)을 줍니다.
+PATH=/usr/bin:/bin
+CACHE=${MYAGENT_DISK_USAGE:-/home/parksejin/project/myAgent/.runtime/disk_usage.json}
+here=$(realpath -s -- "${1:-.}" 2>/dev/null)
+case "$(pwd -P)/ $here/" in
+  */mnt/mypassport/*) df -P -k . | awk 'NR == 2 { print $2, $4, 1024 }' ;;
+  *) python3 -I -c 'import json,sys
+d = json.load(open(sys.argv[1]))["MyPassport"]
+print(d["total"] // 1024, d["free"] // 1024, 1024)' "$CACHE" 2>/dev/null || echo "976726000 976726000 1024" ;;
+esac

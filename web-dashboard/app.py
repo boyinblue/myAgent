@@ -69,6 +69,7 @@ if str(tools_dir) not in sys.path:
     sys.path.insert(0, str(tools_dir))
 
 import crawl_runner  # 로컬 크롤러 실행/상태 조회
+import disks  # 사진 디스크 상태·SSD 수명
 import gemini_status  # Gemini 한도 도달 기록
 import photo_index
 
@@ -847,6 +848,25 @@ def _check_photo_dates() -> dict:
         f"{w['day']} {w['count']:,}장 ({', '.join(w['folders'])})" for w in found[:3])}
 
 
+def _check_ssd() -> dict:
+    """사진 SSD 의 수명 (SMART). 디스크 관리자가 읽어 둔 값이라 디스크에 부담을 주지 않습니다."""
+    service = {'name': 'SSD 수명'}
+    try:
+        h = disks.ssd_health(photo_index.load_config()['media'][0])
+    except Exception as exc:
+        return {**service, 'status': 'not_configured', 'detail': f'SMART 정보를 읽지 못함 ({type(exc).__name__})'}
+    parts = []
+    if h['wear_left'] is not None:
+        parts.append(f"남은 수명 지표 {h['wear_left']}%")
+    worn = h['wear_left'] is not None and h['wear_left'] <= 10
+    if h['written_tb'] is not None:
+        parts.append(f"누적 쓰기 {h['written_tb']:.1f}TB / 보증 {h['rated_tb']}TB ({h['written_tb'] / h['rated_tb'] * 100:.0f}%)")
+        worn = worn or h['written_tb'] >= h['rated_tb'] * 0.9
+    if h['hours'] is not None:
+        parts.append(f"사용 {h['hours']:,}시간")
+    parts.append(f"오류 {h['errors']}")
+    status = 'unhealthy' if h['failing'] else 'warning' if worn or h['errors'] else 'healthy'
+    return {**service, 'status': status, 'detail': ('고장 예고 · ' if h['failing'] else '') + ' · '.join(parts)}
 
 
 def _check_services() -> dict:
@@ -930,6 +950,8 @@ def _check_services() -> dict:
     gemini_state, gemini_detail = gemini_status.summary(bool(os.getenv('GEMINI_API_KEY', '').strip()))
     services.append({'name': 'Gemini API', 'status': gemini_state, 'detail': gemini_detail})
 
+    services.append(_check_photo_dates())
+    services.append(_check_ssd())
 
     credentials_dir = project_root / 'credentials' / 'google'
     drive_credentials = credentials_dir / 'google_oauth2_credentials.json'

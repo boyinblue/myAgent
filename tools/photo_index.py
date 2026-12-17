@@ -41,6 +41,8 @@ from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from pathlib import Path
 
+import disks
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = Path(os.environ.get("PHOTO_INDEX_CONFIG", PROJECT_ROOT / "config.json"))
 SCAN_LOCK = PROJECT_ROOT / ".runtime" / "photo_scan.lock"
@@ -410,6 +412,14 @@ def check_medium(m):
     path = Path(raw).resolve()
     if str(path) == "/" or path == Path(path.anchor):
         return False, "루트 디렉토리는 인덱싱하지 않습니다", {}
+    # 필요할 때만 켜지는 디스크: 경로를 건드리지 않고 봅니다 (건드리면 켜지거나 꺼지는 시간이 미뤄짐).
+    # 꺼져 있어도(standby) 쓸 수 있는 것으로 치고, 실제로 파일을 열 때 켜집니다
+    state, mount = disks.state(m)
+    if mount["auto"]:
+        info = {"target": raw, "fs_type": mount["fs_type"], "uuid": m.get("fs_uuid"), "label": None}
+        if state in ("on", "standby"):
+            return True, "", info
+        return False, f"연결되어 있지 않습니다 ({path})", info
     if not path.is_dir():
         return False, f"연결되어 있지 않습니다 ({path} 없음)", {}
     info = device_info(path)
@@ -433,7 +443,7 @@ def upsert_medium(conn, m, info, path):
         """INSERT INTO media (name, fs_uuid, fs_type, label, capacity_bytes, last_mount_path)
            VALUES (?, ?, ?, ?, ?, ?)
            ON CONFLICT(name) DO UPDATE SET fs_uuid=COALESCE(excluded.fs_uuid, fs_uuid),
-             fs_type=excluded.fs_type, label=excluded.label, capacity_bytes=excluded.capacity_bytes,
+             fs_type=COALESCE(excluded.fs_type, fs_type), label=COALESCE(excluded.label, label), capacity_bytes=excluded.capacity_bytes,
              last_mount_path=excluded.last_mount_path""",
         (m["name"], info.get("uuid") or m.get("fs_uuid"), info.get("fs_type"), info.get("label"), capacity, str(path)),
     )
@@ -974,11 +984,24 @@ def carry_flags(conn, old_photo_id, new_photo_id):
     return True
 
 
-def scan_medium(conn, m, cfg, limit=0):
+def scan_medium(conn, m, cfg, limit=0, force=False):
     ok, reason, info = check_medium(m)
     if not ok:
         print(f"[i] {m.get('name')}: 건너뜀 — {reason}")
         return
+    if disks.state(m)[0] == "standby":
+        every = m.get("scan_every_days")
+        last = conn.execute("SELECT last_scan_finished_at FROM media WHERE name = ?", (m["name"],)).fetchone()
+        if every and not force and last and last[0]:
+            age = datetime.now(timezone.utc) - datetime.fromisoformat(last[0])
+            if age < timedelta(days=every, hours=-12):   # 매일 같은 시각에 도는 스캔이 조금 일찍 시작해도 거르지 않게
+                print(f"[i] {m['name']}: 꺼져 있어 건너뜀 ({every}일마다 스캔, 마지막 {last[0][:10]})")
+                return
+        # 켜지 못한 채 훑으면 모든 파일이 사라진 것으로 기록되므로 반드시 확인합니다
+        if not disks.wake(m):
+            print(f"[!] {m['name']}: 디스크를 켜지 못해 건너뜁니다")
+            return
+        info = check_medium(m)[2]
     root = Path(m["path"]).resolve()
     media_id = upsert_medium(conn, m, info, root)
     started = now_iso()
@@ -1751,9 +1774,20 @@ def _connected_roots(cfg):
     return roots
 
 
+def awake_first(files, media):
+    """같은 사진이 여러 디스크에 있으면 켜져 있는 디스크의 파일부터 (꺼진 HDD 를 괜히 깨우지 않게). files: name 을 가진 행."""
+    files = list(files)
+    if len({f["name"] for f in files}) < 2:
+        return files
+    by_name = {m.get("name"): m for m in media}
+    # 저절로 꺼지는 디스크는 켜져 있어도 뒤로 (계속 쓰면 꺼지지 않음)
+    return sorted(files, key=lambda f: f["name"] in by_name and disks.state(by_name[f["name"]])[1]["auto"])
+
+
 def _find_source(conn, roots, photo_id):
-    for f in conn.execute("""SELECT m.name, f.rel_path FROM photo_files f JOIN media m ON m.id = f.media_id
-                             WHERE f.photo_id = ? AND f.missing = 0""", (photo_id,)):
+    files = conn.execute("""SELECT m.name, f.rel_path FROM photo_files f JOIN media m ON m.id = f.media_id
+                            WHERE f.photo_id = ? AND f.missing = 0""", (photo_id,)).fetchall()
+    for f in awake_first(files, [{"name": n, "path": str(r)} for n, r in roots.items()]):
         root = roots.get(f["name"])
         if root and (root / f["rel_path"]).is_file():
             return root / f["rel_path"]
@@ -1889,7 +1923,7 @@ def main():
             return 1
         changed = False
         for m in targets:
-            changed = bool(scan_medium(conn, m, cfg, args.limit)) or changed
+            changed = bool(scan_medium(conn, m, cfg, args.limit, force=bool(args.media))) or changed
         if changed:
             compute_similar_pairs(conn)
         apply_day_tags(conn)  # 날짜 태그를 새로 들어온 그날 사진에도 붙임

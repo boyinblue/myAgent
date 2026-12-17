@@ -1,0 +1,90 @@
+#!/bin/bash
+# 사진 디스크 켜기/끄기 (root 로 실행). 대시보드가 sudo 로 부르므로 정해진 디스크와 동작만 받습니다.
+#   myagent-disk on|sleep|detach|standby|links ssd|mypassport
+#     on       다시 쓸 수 있게 연결 (mypassport 는 접근하면 저절로 켜지는 상태로)
+#     sleep    마운트를 풀고 회전을 멈춤. 다시 접근하면 저절로 켜짐 (mypassport 만)
+#     detach   디스크를 뽑을 수 있게 완전히 분리. on 을 하거나 재부팅할 때까지 켜지지 않음
+#     standby  마운트가 풀려 있을 때 회전만 멈춤 (myagent-hdd-standby.service 가 부름)
+#     links    파일 공유 폴더의 링크를 디스크 맨 위 항목과 맞춤 (켜질 때마다 myagent-hdd-links.service 가 부름)
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+case "${2:-}" in
+  ssd)        MP=/mnt/ssd;        UNIT=mnt-ssd;        UUID=1FCF736B24D3F566; HDD=0 ;;
+  mypassport) MP=/mnt/mypassport; UNIT=mnt-mypassport; UUID=D674AA3E74AA20EB; HDD=1 ;;
+  *) echo "알 수 없는 디스크입니다" >&2; exit 2 ;;
+esac
+
+mounted() { awk -v mp="$MP" '$5 == mp { for (i = 6; i <= NF; i++) if ($i == "-") { if ($(i+1) != "autofs") f = 1; break } } END { exit !f }' /proc/self/mountinfo; }
+
+spin_down() {
+  [ "$HDD" = 1 ] || return 0
+  mounted && return 0
+  local part disk count before
+  part=$(readlink -e "/dev/disk/by-uuid/$UUID") || return 0
+  disk=$(lsblk -no PKNAME "$part" | head -1)
+  [ -n "$disk" ] || return 0
+  count=/sys/block/$disk/device/iorequest_cnt
+  # 마운트가 풀리면 udev·UDisks 가 디스크를 한 번 더 읽어 다시 돌게 하므로, 그 뒤에 멈추고 깨어났으면 다시 합니다
+  for _ in 1 2 3 4; do
+    udevadm settle -t 10
+    sleep 2
+    mounted && return 0
+    hdparm -y "/dev/$disk" >/dev/null 2>&1
+    before=$(cat "$count")
+    sleep 4
+    [ "$(cat "$count")" = "$before" ] && return 0
+  done
+}
+
+unmount() {
+  local users
+  # 막 켜졌을 때의 링크 갱신처럼 잠깐 쓰는 것은 기다렸다 다시 합니다
+  for _ in 1 2 3 4; do
+    mounted || return 0
+    sync -f "$MP"
+    systemctl stop "$UNIT.mount" >/dev/null 2>&1
+    mounted || return 0
+    users=$(fuser -m "$MP" 2>/dev/null | xargs -r -n1 ps -o comm= -p 2>/dev/null | sort -u | paste -sd, -)
+    sleep 1
+  done
+  echo "사용 중이라 끌 수 없습니다: ${users:-잠시 뒤 다시 시도하세요}" >&2
+  exit 3
+}
+
+# 공유 맨 위에는 디스크가 아니라 디스크 안 각 폴더로 가는 링크를 둡니다. 윈도우가 용량을 물어볼 때는 디스크에 닿지 않고,
+# 폴더를 열면 켜집니다. (마운트 지점 자체로 가는 링크는 꺼져 있을 때 열면 켜지지 않고 빈 폴더로 보임)
+sync_links() {
+  local share=/srv/mypassport-share item name link
+  [ "$HDD" = 1 ] && [ -d "$share" ] && mounted || return 0
+  for item in "$MP"/*; do
+    name=${item##*/}
+    case "$name" in '*'|'$RECYCLE.BIN'|'System Volume Information') continue ;; esac
+    [ "$(readlink "$share/$name" 2>/dev/null)" = "$item" ] || ln -sfn -- "$item" "$share/$name"
+  done
+  for link in "$share"/*; do
+    [ -L "$link" ] && [ ! -e "$MP/${link##*/}" ] && mounted && rm -f -- "$link"
+  done
+  return 0
+}
+
+case "${1:-}" in
+  on)
+    [ -e "/dev/disk/by-uuid/$UUID" ] || { echo "디스크가 꽂혀 있지 않습니다" >&2; exit 4; }
+    if [ "$HDD" = 1 ]; then
+      systemctl start "$UNIT.automount" && ls "$MP/" >/dev/null
+    else
+      systemctl start "$UNIT.mount"
+    fi
+    mounted || { echo "마운트하지 못했습니다" >&2; exit 1; } ;;
+  sleep)
+    [ "$HDD" = 1 ] || { echo "이 디스크는 sleep 을 쓰지 않습니다" >&2; exit 2; }
+    unmount ;;   # 회전은 마운트가 풀릴 때 myagent-hdd-standby.service 가 멈춥니다
+  detach)
+    unmount
+    [ "$HDD" = 1 ] && systemctl stop "$UNIT.automount"
+    unmount; spin_down ;;
+  standby) spin_down ;;
+  links) sync_links ;;
+  *) echo "사용법: $0 on|sleep|detach|standby|links ssd|mypassport" >&2; exit 2 ;;
+esac
+exit 0

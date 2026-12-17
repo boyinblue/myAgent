@@ -89,20 +89,65 @@ function toast(text) {
 
 const calling = new Set();
 
-// 사무실 아래의 SSD 용량
+// 사무실 아래의 디스크 용량과 켜기/끄기 (버튼은 관리자에게만)
 const storageList = document.getElementById('storageList');
 const gb = (n) => (n >= 1e12 ? `${(n / 1e12).toFixed(2)}TB` : `${(n / 1e9).toFixed(1)}GB`);
 
+let lastStorage = [];
+let diskBusy = null;   // 켜거나 끄는 중인 디스크 이름
+const DISK_STATES = { on: '켜짐', standby: '꺼짐 · 쓰면 켜짐', off: '분리됨', absent: '꽂혀 있지 않음' };
+const DISK_ACTIONS = {
+  on: ['켜기', ''],
+  sleep: ['끄기', ''],
+  detach: ['분리', '디스크를 뽑을 수 있게 분리합니다. 다시 켜기를 누르거나 재부팅할 때까지 이 디스크의 사진 원본을 볼 수 없습니다. 분리할까요?'],
+};
+
+function diskButtons(s) {
+  if (!window.dashboardAdminAuthenticated || s.state === 'absent') return '';
+  if (diskBusy === s.name) return '<span class="disk-buttons">처리하는 중...</span>';
+  const actions = { on: s.auto ? ['sleep', 'detach'] : ['detach'], standby: ['on', 'detach'], off: ['on'] }[s.state] || [];
+  return `<span class="disk-buttons">${actions.map((a) =>
+    `<button type="button" data-disk="${escapeHtml(s.name)}" data-action="${a}" ${diskBusy ? 'disabled' : ''}>${DISK_ACTIONS[a][0]}</button>`).join('')}</span>`;
+}
+
+storageList.addEventListener('click', async (event) => {
+  const button = event.target.closest('button[data-disk]');
+  if (!button || diskBusy) return;
+  const { disk, action } = button.dataset;
+  const [label, question] = DISK_ACTIONS[action];
+  if (question && !confirm(`${disk}: ${question}`)) return;
+  diskBusy = disk;
+  renderStorage(lastStorage);
+  try {
+    const resp = await fetch('/api/disks', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: disk, action }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    lastStorage = lastStorage.map((s) => (s.name === disk
+      ? { ...s, state: data.state, connected: data.state === 'on' || data.state === 'standby' } : s));
+  } catch (e) {
+    alert(`${disk} ${label} 실패: ${e.message}`);
+  } finally {
+    diskBusy = null;
+    renderStorage(lastStorage);
+    poll();
+  }
+});
+
 function renderStorage(storage) {
+  lastStorage = storage;
   storageList.innerHTML = storage.map((s) => {
-    const name = escapeHtml(s.name);
-    if (!s.connected) return `<li><div class="storage-line"><b>${name}</b><span>연결되지 않음</span></div></li>`;
+    const name = `${escapeHtml(s.name)} <small>${DISK_STATES[s.state] || ''}</small>`;
+    if (!s.connected || !s.total) {
+      return `<li><div class="storage-line"><b>${name}</b><span>${s.connected ? '용량은 켜지면 표시됩니다' : ''}</span></div>${diskButtons(s)}</li>`;
+    }
     const percent = Math.round((s.used / s.total) * 100);
     const level = percent >= 95 ? 'full' : percent >= 90 ? 'high' : '';
     return `<li>
       <div class="storage-line"><b>${name}</b><span><strong>${gb(s.free)}</strong> 남음 · ${gb(s.used)} / ${gb(s.total)} 사용 (${percent}%)</span></div>
-      <div class="storage-bar ${level}" role="img" aria-label="${percent}% 사용"><i style="width:${percent}%"></i></div></li>`;
-  }).join('') || '<li class="home-empty">등록된 SSD가 없습니다.</li>';
+      <div class="storage-bar ${level}" role="img" aria-label="${percent}% 사용"><i style="width:${percent}%"></i></div>${diskButtons(s)}</li>`;
+  }).join('') || '<li class="home-empty">등록된 디스크가 없습니다.</li>';
 }
 
 async function callStaff(key, name, afterLogin = false) {

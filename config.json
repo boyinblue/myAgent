@@ -157,6 +157,7 @@
         "name": "MyPassport",
         "path": "/mnt/mypassport",
         "fs_uuid": "D674AA3E74AA20EB",
+        "scan_every_days": 7,
         "exclude": ["CnCRemastered"]
       }
     ]

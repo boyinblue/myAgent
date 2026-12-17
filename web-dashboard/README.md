@@ -83,9 +83,10 @@ Pixel이 분석하는 동안에는 지금 보고 있는 사진을 작게 줄여 
 자리(또는 목록의 "부르기")를 누르면 그 서비스를 바로 시작합니다. 할 일이 없으면 와서 자다가 5분 뒤 퇴근합니다.
 Crawler·Porter·Echo 외에는 관리자 로그인이 필요합니다. Porter와 Echo는 각각 아이폰 앱과 텔레그램에서 일이 들어와야 합니다.
 
-사무실 아래에는 사진 SSD(`config.json`의 `photo_index.media`)의 용량과 Health Check 결과를 간략하게 보여줍니다.
+사무실 아래에는 사진 디스크(`config.json`의 `photo_index.media`)의 용량·상태와 Health Check 결과를 간략하게 보여줍니다.
 SSD 용량 막대는 90%부터 노란색, 95%부터 빨간색입니다. Health Check는 서버가 5분마다 새로 검사한 결과를 누구나 보고, "다시 검사"는 관리자만 할 수 있습니다.
 
+- **Gemini API**: 챗봇과 사진 정리가 Gemini를 부를 때 받은 응답(`tools/gemini_status.py`, `.runtime/gemini_status.json`)으로 한도 도달·인증 실패를 보여줍니다. 검사하려고 따로 호출하지 않으므로 마지막 실제 호출 때의 상태입니다. 다른 모델로 넘어가 성공했으면 "주의"입니다.
 - **SSD 수명**: 디스크 관리자(UDisks)가 읽어 둔 SMART 값입니다. 남은 수명 지표가 10% 이하이거나 누적 쓰기가 보증량의 90%를 넘거나 오류가 있으면 "주의"입니다.
 - **사진 날짜**: 최근 7일 동안 들어온 촬영일 없는 사진이 연도를 알 수 없는 폴더에 있고 수정일이 같은 1분 안에 20장 이상 몰려 있으면 "주의"입니다. 복사한 날이 사진 날짜로 쓰인 것이니, `22년도/2211`이나 `2022/11`처럼 연·월이 있는 폴더로 옮기면 그 날짜에서 빠집니다.
 
@@ -118,6 +119,21 @@ SSD 용량 막대는 90%부터 노란색, 95%부터 빨간색입니다. Health C
 `config.json`의 `photo_index.sensitive_until_year`(지금 2015) 해까지 찍은 사진은 스캔할 때 민감 사진으로 지정합니다.
 촬영일이 없으면 파일 이름의 날짜, `15년도` 같은 폴더 이름, 파일 수정일로 판단합니다. 직접 민감 해제한 사진은 다음 스캔에도 그대로 둡니다.
 이미 있는 사진에 한꺼번에 적용하려면 `python tools/photo_index.py mark-old --apply`를 실행합니다 (`--apply`가 없으면 몇 장인지만 보여줍니다).
+
+## 디스크 켜기/끄기
+
+HDD인 MyPassport는 접근할 때만 저절로 켜지고, 10분 동안 안 쓰면 마운트를 푼 뒤 회전을 멈춥니다. 처음 열 때는 6초쯤 걸립니다.
+
+```bash
+sudo scripts/linux/disk-power/install.sh   # 처음 한 번 (/etc/fstab 원본은 /etc/fstab.before-disk-power 에 보관)
+sudo scripts/linux/disk-power/share.sh     # 처음 한 번 (/etc/samba/smb.conf 원본은 smb.conf.before-disk-power 에 보관)
+```
+
+- Dashboard 탭의 디스크 목록에서 관리자가 **켜기**, **끄기**(MyPassport만, 쓰면 다시 켜짐), **분리**(디스크를 뽑을 때, 켜기를 누르거나 재부팅할 때까지 꺼짐)를 할 수 있습니다. 작업 중이거나 열린 파일이 있으면 거절합니다.
+- USB 전원을 끊는 것은 아닙니다.
+- 윈도우는 네트워크 드라이브의 용량을 계속 물어보므로, MyPassport 공유는 디스크가 아니라 `/srv/mypassport-share`를 가리킵니다. 그 안에는 디스크의 각 폴더로 가는 링크가 있어 PC에서 보는 경로는 그대로이고, 폴더를 열 때 디스크가 켜집니다. 링크는 디스크가 켜질 때마다 맞춥니다. 공유 맨 위에는 새 폴더나 파일을 만들 수 없으니(서버의 `/mnt/mypassport`에서 만듦) 기존 폴더 안에 넣으세요. 공유 맨 위의 용량은 마지막으로 켜졌을 때의 값입니다.
+- 꺼져 있는 동안 용량은 마지막으로 켜졌을 때의 값입니다. 같은 사진이 SSD에도 있으면 SSD의 파일을 씁니다.
+- 매일 스캔은 꺼져 있는 MyPassport를 7일에 한 번만 켭니다(`photo_index.media`의 `scan_every_days`). 바로 하려면 `python tools/photo_index.py scan --media MyPassport`.
 
 ## 동영상 음성 자막
 

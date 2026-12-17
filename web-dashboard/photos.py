@@ -77,6 +77,12 @@ def _visibility_clause():
     return "1=1" if _show_sensitive() else f"NOT {SENSITIVE_SQL}"
 
 
+def forget_mounts():
+    """디스크를 켜거나 끈 뒤 연결 상태를 바로 다시 보게 합니다."""
+    with _mount_lock:
+        _mount_cache.clear()
+
+
 def _media_root(cfg, media_row):
     """매체가 지금 연결돼 있으면 루트 경로, 아니면 None (60초 캐시)."""
     name = media_row["name"]
@@ -629,9 +635,9 @@ def api_share_send():
 
 def _source_path(conn, cfg, photo_id):
     """연결된 매체에 있는 이 사진의 원본 파일 경로 (DB에 기록된 경로만 사용)."""
-    for f in conn.execute(
-            """SELECT f.rel_path, m.* FROM photo_files f JOIN media m ON m.id = f.media_id
-               WHERE f.photo_id = ? AND f.missing = 0""", (photo_id,)):
+    files = conn.execute("""SELECT f.rel_path, m.* FROM photo_files f JOIN media m ON m.id = f.media_id
+                            WHERE f.photo_id = ? AND f.missing = 0""", (photo_id,)).fetchall()
+    for f in pix.awake_first(files, cfg["media"]):
         root = _media_root(cfg, f)
         if root is None:
             continue
