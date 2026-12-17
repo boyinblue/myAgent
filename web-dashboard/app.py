@@ -74,6 +74,80 @@ import gemini_status  # Gemini 한도 도달 기록
 import photo_index
 
 
+# ── 서버 버전(배포 확인) ────────────────────────────────────────────
+# Settings 탭에 '지금 서버가 어느 커밋으로 떠 있는지'를 보여 줍니다.
+# BOOT_GIT_INFO 는 이 Flask 프로세스가 시작할 때 읽은 커밋이라, 그 뒤에 받아 둔
+# 커밋(디스크의 HEAD)과 다르면 화면에서 '재시작 필요'로 알려 줄 수 있습니다.
+GIT_INFO_MEMO_SECONDS = 30   # 대시보드가 자주 물어봐도 git 을 매번 부르지 않게
+_git_info_memo = {'at': 0.0, 'data': None}
+
+
+def _read_git_info(root: Path | None = None) -> dict:
+    """`root`(기본: 프로젝트 루트)의 HEAD 커밋 정보 한 건.
+    git 이 없거나 저장소가 아니어도 예외를 던지지 않고 available=False 로 돌려줍니다."""
+    target = str(root or project_root)
+    try:
+        out = subprocess.run(
+            ['git', '-C', target, '-c', 'core.quotepath=false', 'log', '-1',
+             '--format=%h%n%H%n%ci%n%D%n%s'],
+            capture_output=True, text=True, timeout=3,
+        )
+    except FileNotFoundError:
+        return {'available': False, 'error': 'git 명령을 찾을 수 없음'}
+    except subprocess.TimeoutExpired:
+        return {'available': False, 'error': 'git 응답 없음(3초 초과)'}
+    except Exception as exc:
+        return {'available': False, 'error': f'{type(exc).__name__}: {exc}'}
+
+    if out.returncode != 0:
+        lines = [line for line in (out.stderr or '').strip().splitlines() if line.strip()]
+        detail = lines[-1] if lines else f'git 종료 코드 {out.returncode}'
+        if 'not a git repository' in detail or 'filesystem boundary' in detail:
+            detail = 'git 저장소 아님'
+        elif 'cannot change to' in detail or 'No such file or directory' in detail:
+            detail = '프로젝트 폴더를 찾을 수 없음'
+        elif 'dubious ownership' in detail:
+            detail = 'git 저장소 소유자가 달라 읽을 수 없음'
+        return {'available': False, 'error': detail}
+
+    parts = (out.stdout or '').strip('\n').split('\n', 4)
+    if len(parts) < 5 or not parts[0].strip():
+        return {'available': False, 'error': 'git log 출력을 해석하지 못함'}
+
+    short, full, committed, refs, subject = (
+        parts[0].strip(), parts[1].strip(), parts[2].strip(), parts[3].strip(), parts[4].strip())
+    branch = ''
+    for ref in refs.split(','):
+        ref = ref.strip()
+        if ref.startswith('HEAD -> '):
+            branch = ref[len('HEAD -> '):].strip()
+        elif not branch and ref and 'tag: ' not in ref:
+            branch = ref
+    return {
+        'available': True,
+        'short': short,
+        'full': full,
+        'committed': committed,                     # 2026-12-18 01:36:44 +0900
+        'committed_display': committed[:16],        # 2026-12-18 01:36
+        'subject': subject,
+        'branch': branch,
+    }
+
+
+def _current_git_info(force: bool = False) -> dict:
+    """디스크에 있는 지금 HEAD (pull 로 새 커밋이 왔는지 보려는 용도). 짧게 캐시합니다."""
+    now = time.time()
+    memo = _git_info_memo
+    if not force and memo['data'] is not None and now - memo['at'] < GIT_INFO_MEMO_SECONDS:
+        return memo['data']
+    data = _read_git_info()
+    memo['data'], memo['at'] = data, now
+    return data
+
+
+BOOT_GIT_INFO = _read_git_info()   # 이 프로세스가 시작할 때의 커밋 (배포 확인 기준)
+
+
 def _parse_iso_datetime(iso_str: str) -> datetime | None:
     value = (iso_str or '').strip()
     if not value:
@@ -763,7 +837,7 @@ def dashboard():
     if not is_authenticated():
         return redirect(url_for('index'))
 
-    return render_template('dashboard.html')
+    return render_template('dashboard.html', server_git=BOOT_GIT_INFO)
 
 
 @app.route('/api/stats')
@@ -829,6 +903,8 @@ def api_health():
             _health_cache['data'] = _check_services()
             _health_cache['at'] = time.time()
         data = _health_cache['data']
+    # 5분 캐시와 상관없이 서버 버전은 항상 최신으로 붙입니다 (배포 확인용)
+    data = {**data, 'git': BOOT_GIT_INFO, 'git_head': _current_git_info()}
     if not admin:
         data = {**data, 'services': [
             {'name': s['name'], 'status': s['status'], 'detail': '' if s['status'] in ('healthy', 'warning') else s['detail']}

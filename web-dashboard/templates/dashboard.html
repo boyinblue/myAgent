@@ -421,6 +421,53 @@
       font-size: 13px;
     }
 
+    /* Settings 탭: 서버 버전(배포 확인) */
+    .git-info {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      padding: 2px 30px 6px;
+      color: #475569;
+      font-size: 13px;
+    }
+
+    .git-info .git-label { color: #64748b; }
+
+    .git-info .git-hash {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      color: #3730a3;
+      background: #eef2ff;
+      border: 1px solid #c7d2fe;
+      border-radius: 6px;
+      padding: 1px 7px;
+    }
+
+    .git-info .git-branch {
+      font-size: 11px;
+      color: #334155;
+      background: #e2e8f0;
+      border-radius: 8px;
+      padding: 1px 7px;
+    }
+
+    .git-info .git-meta {
+      font-size: 12px;
+      color: #64748b;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+
+    .git-info .git-warn {
+      font-size: 12px;
+      color: #b45309;
+      background: #fef3c7;
+      border: 1px solid #fde68a;
+      border-radius: 8px;
+      padding: 1px 8px;
+    }
+
     .health-toolbar {
       display: flex;
       justify-content: space-between;
@@ -1611,6 +1658,13 @@
         <h2>Settings</h2>
         <p>연결된 서비스와 로컬 데이터 저장소의 상태를 확인합니다.</p>
       </div>
+      <div class="git-info" id="gitInfo" data-server-git="{{ (server_git or {}) | tojson | forceescape }}">
+        <span class="git-label">서버 버전</span>
+        <code class="git-hash" id="gitHash">…</code>
+        <span class="git-branch" id="gitBranch" hidden></span>
+        <span class="git-meta" id="gitMeta">커밋 정보를 읽는 중...</span>
+        <span class="git-warn" id="gitWarn" hidden></span>
+      </div>
       <div class="tab-heading" style="padding-top:8px;">
         <h3>Crawling</h3>
         <p>콘텐츠 수집을 실행하고 진행 로그를 확인합니다.</p>
@@ -1888,6 +1942,44 @@
     }
   });
 
+  // Settings 탭: 지금 서버가 어느 커밋으로 떠 있는지 (배포 확인용)
+  // boot = 서버가 시작할 때의 커밋, head = 디스크에 지금 있는 커밋
+  function renderServerGit(boot, head) {
+    const box = document.getElementById('gitInfo');
+    if (!box) return;
+    const hash = document.getElementById('gitHash');
+    const branch = document.getElementById('gitBranch');
+    const meta = document.getElementById('gitMeta');
+    const warn = document.getElementById('gitWarn');
+
+    if (!boot || !boot.available) {
+      hash.textContent = '?';
+      hash.removeAttribute('title');
+      branch.hidden = true;
+      meta.textContent = '커밋 정보를 읽지 못했습니다' + (boot && boot.error ? ` · ${boot.error}` : '');
+      warn.hidden = true;
+      return;
+    }
+
+    hash.textContent = boot.short;
+    hash.title = boot.full || '';
+    branch.hidden = !boot.branch;
+    branch.textContent = boot.branch || '';
+    meta.textContent = [boot.committed_display, boot.subject].filter(Boolean).join(' · ');
+
+    const newer = head && head.available && boot.short && head.short !== boot.short;
+    warn.hidden = !newer;
+    warn.textContent = newer ? `새 커밋 있음 (${head.short}) — 서버 재시작 필요` : '';
+  }
+
+  function initServerGit() {
+    try {
+      renderServerGit(JSON.parse(document.getElementById('gitInfo').dataset.serverGit || '{}'), null);
+    } catch (e) {
+      renderServerGit(null, null);
+    }
+  }
+
   async function loadHealth() {   // Settings 탭: 관리자라 항상 바로 검사합니다
     const grid = document.getElementById('healthGrid');
     const checkedAt = document.getElementById('healthCheckedAt');
@@ -1922,6 +2014,7 @@
         </article>
       `).join('') || '<div class="no-results">검사할 서비스가 없습니다.</div>';
       checkedAt.textContent = `마지막 검사: ${formatDateTime(data.checked_at)}`;
+      renderServerGit(data.git, data.git_head);
     } catch (e) {
       grid.innerHTML = `<div class="no-results">Health Check 실패: ${escapeHtml(e.message)}</div>`;
       checkedAt.textContent = '검사 실패';
@@ -5027,6 +5120,7 @@
   });
 
   refreshPhotoAdmin();   // 로그인 버튼과 관리자 메뉴
+  initServerGit();
   loadStats();
   setCrawlProgressCollapsed(localStorage.getItem('crawlProgressCollapsed') === 'true', false);
   switchView('list');
