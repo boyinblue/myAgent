@@ -276,6 +276,12 @@
     .photo-overlaps td { border-top: 1px solid #f1f5f9; padding: 5px 4px; vertical-align: top; }
     .photo-overlaps a { color: #4338ca; cursor: pointer; text-decoration: underline; word-break: break-all; }
     .photo-overlaps .photo-cleanup-btn { margin: 2px 0 0; }
+    .photo-viewer-info .photo-viewer-actions button { display: inline-flex; align-items: center; justify-content: center; width: 38px; height: 36px; padding: 0; font-size: 18px; line-height: 1;
+      background: #fff; color: #0f172a; border: 1px solid #cbd5e1; }
+    .photo-viewer-info .photo-viewer-actions button:hover { background: #f1f5f9; }
+    .photo-tip { position: fixed; z-index: 1250; display: none; max-width: min(280px, calc(100vw - 12px)); padding: 5px 9px; border-radius: 6px; background: #0f172a; color: #fff;
+      font-size: 12px; font-weight: 600; line-height: 1.4; text-align: center; word-break: break-word; pointer-events: none; box-shadow: 0 2px 8px rgba(15,23,42,0.35); }
+    .photo-tip small { display: block; font-size: 11px; font-weight: 400; color: #cbd5e1; }
     .photo-viewer-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
     .photo-ai { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; font-size: 13px; }
     .photo-ai p { margin: 0 0 6px; line-height: 1.5; }
@@ -324,6 +330,7 @@
     .photo-zoom-ctl { position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); display: flex; align-items: center; gap: 2px;
       background: rgba(15,23,42,0.7); border-radius: 999px; padding: 3px 6px; z-index: 2; }
     .photo-zoom-ctl button { background: none; color: #fff; width: 30px; height: 28px; padding: 0; font-size: 17px; line-height: 1; border-radius: 999px; }
+    .photo-zoom-ctl button.copy { font-size: 15px; }
     .photo-zoom-ctl button:hover { background: rgba(255,255,255,0.15); opacity: 1; }
     .photo-zoom-ctl span { color: #e2e8f0; font-size: 12px; min-width: 42px; text-align: center; font-variant-numeric: tabular-nums; }
     .photo-viewer-image.video .photo-zoom-ctl { display: none; }
@@ -1501,6 +1508,7 @@
             <span id="photoZoomLabel" title="휠·두 손가락으로 확대, 끌어서 이동, 두 번 눌러 확대/맞춤">100%</span>
             <button type="button" onclick="zoomViewerBy(1.5)" title="확대 (+)" aria-label="확대">＋</button>
             <button type="button" onclick="resetViewerZoom()" title="화면에 맞추기 (0)" aria-label="화면에 맞추기">⤢</button>
+            <button type="button" class="copy" onclick="copyPhotoImage(this, viewerZoom.id)" aria-label="이미지 복사" data-tip="이미지 복사" data-tip-sub="채팅·문서·글에 바로 붙여넣을 수 있습니다">📋</button>
           </div>
           <video id="photoViewerVideo" controls playsinline preload="metadata" style="display:none;"></video></div>
         <div class="photo-viewer-info" id="photoViewerInfo"></div>
@@ -3678,10 +3686,10 @@
     const dirOf = (rel) => (rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '');
     const shotDate = d.day;
     const folderBtn = liveFile
-      ? `<button type="button" data-key="${encodeURIComponent(liveFile.media_id + ':' + dirOf(liveFile.rel_path))}" data-label="${encodeURIComponent(folderLabel(liveFile.media, dirOf(liveFile.rel_path)))}" onclick="openPhotoFolderEl(this)" title="${escapeHtml(folderLabel(liveFile.media, dirOf(liveFile.rel_path)))}">📁 이 폴더 사진</button>` : '';
-    const dateBtn = shotDate ? `<button type="button" onclick="closePhotoViewer(); openDayPage('${shotDate}')" title="그날 쓴 글·기록·사진을 한 페이지에서 봅니다">📅 ${shotDate} 하루 보기</button>` : '';
+      ? `<button type="button" data-key="${encodeURIComponent(liveFile.media_id + ':' + dirOf(liveFile.rel_path))}" data-label="${encodeURIComponent(folderLabel(liveFile.media, dirOf(liveFile.rel_path)))}" onclick="openPhotoFolderEl(this)" aria-label="이 폴더 사진" data-tip="이 폴더 사진" data-tip-sub="${escapeHtml(folderLabel(liveFile.media, dirOf(liveFile.rel_path)))}">📁</button>` : '';
+    const dateBtn = shotDate ? `<button type="button" onclick="closePhotoViewer(); openDayPage('${shotDate}')" aria-label="${shotDate} 하루 보기" data-tip="${shotDate} 하루 보기" data-tip-sub="그날 쓴 글·기록·사진을 한 페이지에서 봅니다">📅</button>` : '';
     const actions = `<div class="photo-viewer-actions">
-        <button type="button" id="photoViewerLike" class="photo-viewer-like${d.liked ? ' on' : ''}" onclick="toggleLike(${d.id})" title="좋아요">${heartSvg()} 좋아요</button>${d.media_type === 'video' ? '' : `<button type="button" onclick="copyPhotoImage(this, ${d.id})" title="이미지를 클립보드에 복사합니다. 채팅·문서·글에 바로 붙여넣을 수 있습니다">📋 이미지 복사</button>`}${folderBtn}${dateBtn}${photoState.admin && !d.sensitive ? `<button type="button" onclick="openPhotoShare([${d.id}])">📤 텔레그램으로 보내기</button>` : ''}${d.sensitive ? '' : `<button type="button" onclick="closePhotoViewer(); historyTab.add({ date: '${shotDate || ''}', photo: { id: ${d.id}, rotation: ${d.rotation || 0} } })" title="이 사진을 대표사진으로 가족 연표에 등록">📍 History에 등록</button>`}</div>`;
+        <button type="button" id="photoViewerLike" class="photo-viewer-like${d.liked ? ' on' : ''}" onclick="toggleLike(${d.id})" aria-label="좋아요" data-tip="좋아요">${heartSvg()}</button>${folderBtn}${dateBtn}${photoState.admin && !d.sensitive ? `<button type="button" onclick="openPhotoShare([${d.id}])" aria-label="텔레그램으로 보내기" data-tip="텔레그램으로 보내기">📤</button>` : ''}${d.sensitive ? '' : `<button type="button" onclick="closePhotoViewer(); historyTab.add({ date: '${shotDate || ''}', photo: { id: ${d.id}, rotation: ${d.rotation || 0} } })" aria-label="History에 등록" data-tip="History에 등록" data-tip-sub="이 사진을 대표사진으로 가족 연표에 등록">📍</button>`}</div>`;
     photoState.liked = photoState.liked || {};
     photoState.liked[d.id] = !!d.liked;
     photoState.viewerAi = d.ai;
@@ -3853,6 +3861,42 @@
     big.src = photoImgUrl(id, 'l', rotation);
   }
 
+  // 아이콘 버튼의 이름 팝업. 정보 패널·사진 틀은 넘치는 부분을 자르므로 body 에 띄우고 화면 안으로 맞춥니다
+  function showPhotoTip(btn) {
+    let tip = document.getElementById('photoTip');
+    if (!tip) {
+      tip = document.createElement('div');
+      tip.id = 'photoTip';
+      tip.className = 'photo-tip';
+      document.body.appendChild(tip);
+    }
+    tip.textContent = btn.dataset.tip;
+    if (btn.dataset.tipSub && !btn.disabled) {
+      const sub = document.createElement('small');
+      sub.textContent = btn.dataset.tipSub;
+      tip.appendChild(sub);
+    }
+    tip.style.display = 'block';
+    const b = btn.getBoundingClientRect(), t = tip.getBoundingClientRect();
+    tip.style.left = `${Math.max(6, Math.min(document.documentElement.clientWidth - t.width - 6, b.left + b.width / 2 - t.width / 2))}px`;
+    tip.style.top = `${b.top - t.height - 6 >= 6 ? b.top - t.height - 6 : b.bottom + 6}px`;
+  }
+  function hidePhotoTip() {
+    const tip = document.getElementById('photoTip');
+    if (tip) tip.style.display = 'none';
+  }
+  function setupPhotoTips() {
+    const viewer = document.getElementById('photoViewer');
+    if (!viewer) return;
+    const target = (ev) => ev.target.closest('[data-tip]');
+    // 터치는 pointerover 가 누를 때 오므로 마우스일 때만 (누르면 바로 동작)
+    viewer.addEventListener('pointerover', (ev) => { const b = target(ev); if (b && ev.pointerType === 'mouse') showPhotoTip(b); });
+    viewer.addEventListener('pointerout', (ev) => { const b = target(ev); if (b && !b.contains(ev.relatedTarget)) hidePhotoTip(); });
+    viewer.addEventListener('focusin', (ev) => { const b = target(ev); if (b && b.matches(':focus-visible')) showPhotoTip(b); });
+    viewer.addEventListener('focusout', hidePhotoTip);
+    viewer.addEventListener('click', hidePhotoTip, true);   // 눌러서 창이 닫히면 pointerout 이 오지 않음
+  }
+
   // 사진을 클립보드에 복사 (크게 보기 크기, 돌린 방향 그대로). 클립보드는 PNG만 받는 브라우저가 많아 PNG로 바꿔 넣습니다
   async function copyPhotoImage(btn, id) {
     if (!window.isSecureContext || !navigator.clipboard || !navigator.clipboard.write || !window.ClipboardItem) {
@@ -3861,9 +3905,10 @@
         : '이미지 복사 버튼은 https 주소(또는 localhost)로 접속했을 때만 쓸 수 있습니다 (브라우저 보안 제한).\n지금은 사진을 마우스 오른쪽 버튼으로 누르거나 길게 눌러 "이미지 복사"를 선택하세요.');
       return;
     }
-    const label = btn.textContent;
+    const label = btn.textContent, tip = btn.dataset.tip;
+    const status = (icon, text) => { btn.textContent = icon; btn.dataset.tip = text; showPhotoTip(btn); };
     btn.disabled = true;
-    btn.textContent = '⏳ 복사 중…';
+    status('⏳', '복사 중…');
     const toPng = async () => {
       const resp = await fetch(photoImgUrl(id, 'l', photoState.rot[id] || 0));
       if (!resp.ok) throw new Error((await resp.json().catch(() => ({}))).error || `이미지를 받지 못했습니다 (${resp.status})`);
@@ -3879,13 +3924,13 @@
     const png = toPng();
     try {
       await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
-      btn.textContent = '✅ 복사됨';
+      status('✅', '복사됨');
     } catch (e) {
       const cause = await png.then(() => e, (err) => err);   // 이미지를 못 받은 것이면 그 이유를 보여줌
-      btn.textContent = '❌ 복사 실패';
+      status('❌', '복사 실패');
       alert('이미지를 복사하지 못했습니다: ' + cause.message);
     }
-    setTimeout(() => { btn.textContent = label; btn.disabled = false; }, 1500);
+    setTimeout(() => { btn.textContent = label; btn.dataset.tip = tip; btn.disabled = false; hidePhotoTip(); }, 1500);
   }
 
   // ---- 상세보기 확대·축소 ----
@@ -4011,6 +4056,7 @@
     window.addEventListener('resize', () => applyViewerZoom());
   }
   setupViewerZoom();
+  setupPhotoTips();
 
   async function toggleLike(id) {
     photoState.liked = photoState.liked || {};
