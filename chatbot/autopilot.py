@@ -23,6 +23,8 @@ MODEL_STATE_PATH = Path(PROJECT_ROOT) / ".runtime" / "autopilot_model_state.json
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
+import gemini_status
+
 # Load environment variables
 load_dotenv(os.path.join(PROJECT_ROOT, '.env'))
 
@@ -202,6 +204,7 @@ def ask_gemini(prompt: str, system_prompt: str, model: str = "gemini-1.5-flash")
                     json=data,
                     timeout=120,
                 )
+                gemini_status.record(target_model, response)
                 if response.status_code in (429, 500, 502, 503, 504):
                     if attempt < max_retries - 1:
                         time.sleep(2 ** attempt)

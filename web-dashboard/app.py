@@ -69,6 +69,7 @@ if str(tools_dir) not in sys.path:
     sys.path.insert(0, str(tools_dir))
 
 import crawl_runner  # 로컬 크롤러 실행/상태 조회
+import gemini_status  # Gemini 한도 도달 기록
 
 
 def _parse_iso_datetime(iso_str: str) -> datetime | None:
@@ -805,7 +806,7 @@ def api_stats():
 @app.route('/api/health')
 def api_health():
     """서비스 상태. 5분 안의 결과는 다시 쓰고, ?refresh=1 (바로 다시 검사)은 관리자만 할 수 있습니다.
-    관리자가 아니면 정상인 서비스의 상세 내용(계정 이름 등)은 빼고 줍니다."""
+    관리자가 아니면 정상·주의인 서비스의 상세 내용(계정·폴더 이름 등)은 빼고 줍니다."""
     if not is_authenticated():
         return jsonify({'error': 'Unauthorized'}), 403
     admin = is_admin()
@@ -819,7 +820,7 @@ def api_health():
         data = _health_cache['data']
     if not admin:
         data = {**data, 'services': [
-            {'name': s['name'], 'status': s['status'], 'detail': '' if s['status'] == 'healthy' else s['detail']}
+            {'name': s['name'], 'status': s['status'], 'detail': '' if s['status'] in ('healthy', 'warning') else s['detail']}
             for s in data['services']]}
     return jsonify(data)
 
@@ -901,6 +902,9 @@ def _check_services() -> dict:
                 'restart_key': 'telegram',
                 'log_key': 'telegram',
             })
+
+    gemini_state, gemini_detail = gemini_status.summary(bool(os.getenv('GEMINI_API_KEY', '').strip()))
+    services.append({'name': 'Gemini API', 'status': gemini_state, 'detail': gemini_detail})
 
     credentials_dir = project_root / 'credentials' / 'google'
     drive_credentials = credentials_dir / 'google_oauth2_credentials.json'

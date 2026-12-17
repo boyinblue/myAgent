@@ -1,8 +1,12 @@
 import json
 import os
+import sys
 import time
 from pathlib import Path
 import requests
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import gemini_status
 
 try:
     from .gemini_code_editor import (
@@ -79,6 +83,7 @@ def call_gemini(contents: list[dict], system_prompt: str, primary_model: str) ->
                     json=payload,
                     timeout=120,
                 )
+                gemini_status.record(model, resp)
                 if resp.status_code in (429, 500, 502, 503, 504):
                     if attempt < max_retries - 1:
                         time.sleep(2 ** attempt)

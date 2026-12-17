@@ -27,6 +27,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gemini_status  # noqa: E402
 import photo_index as pix  # noqa: E402
 
 SCHEMA = """
@@ -243,6 +244,7 @@ def _gemini(prompt, models):
                 last = f"{model}: {type(exc).__name__}"
                 time.sleep(2 ** attempt)
                 continue
+            gemini_status.record(model, resp)
             if resp.status_code in (401, 403):
                 raise DedupeError(f"Gemini 인증 실패 ({resp.status_code}). GEMINI_API_KEY 를 확인하세요")
             if resp.status_code in (429, 500, 502, 503, 504):
