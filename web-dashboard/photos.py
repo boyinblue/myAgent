@@ -1086,6 +1086,67 @@ def api_photo_notes(photo_id):
         conn.close()
 
 
+# ---------------------------------------------------------------- 촬영일 (사람이 고침)
+
+# 2024-05-01 / 2024-05-01 13:05 / 2024-05-01T13:05:09 / 뒤에 +09:00·Z 가 붙은 ISO
+TAKEN_AT_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?(?:Z|[+-]\d{2}:?\d{2})?$")
+TAKEN_AT_MAX = 40
+
+
+def _clean_taken_at(raw):
+    """촬영일 입력을 DB에 넣을 값으로 다듬습니다. None·빈 값은 None(촬영일 없음).
+    'YYYY-MM-DD' 는 날짜만, 'YYYY-MM-DD HH:MM(:SS)' · ISO('T') 는 'YYYY-MM-DDTHH:MM:SS' 로 저장합니다.
+    달력에 없는 날짜·시각이면 ValueError. 원본 파일의 EXIF 는 건드리지 않습니다."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if len(text) > TAKEN_AT_MAX:
+        raise ValueError("촬영일이 너무 깁니다")
+    m = TAKEN_AT_RE.match(text)
+    if not m:
+        raise ValueError("촬영일은 2024-05-01 또는 2024-05-01 13:05(:09) 형식으로 넣어 주세요")
+    y, mo, d, hh, mi, ss = m.groups()
+    try:
+        datetime(int(y), int(mo), int(d), int(hh or 0), int(mi or 0), int(ss or 0))
+    except ValueError:  # 2월 30일, 25시처럼 달력에 없는 값
+        raise ValueError(f"달력에 없는 촬영일입니다: {text}") from None
+    if hh is None:
+        return f"{y}-{mo}-{d}"
+    return f"{y}-{mo}-{d}T{hh}:{mi}:{ss or '00'}"
+
+
+@bp.route("/api/photos/<int:photo_id>/taken-at", methods=["POST"])
+def api_photo_taken_at(photo_id):
+    """촬영일 고치기·지우기 (로그인한 사용자: 설명·태그와 같은 권한).
+    body: {taken_at: null | "" | "YYYY-MM-DD" | "YYYY-MM-DD HH:MM(:SS)"}. null·빈 값이면 촬영일을 지웁니다.
+    사진 index DB 의 값만 바꾸고 원본 파일 EXIF 는 그대로 둡니다. 사진 내용(sha256) 기준이라 사본 모두에 적용됩니다."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    body = request.get_json(silent=True) or {}
+    if "taken_at" not in body:
+        return jsonify({"error": "taken_at 값을 보내 주세요 (지우려면 null)"}), 400
+    try:
+        taken_at = _clean_taken_at(body.get("taken_at"))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        row = _get_visible_photo(conn, photo_id)
+        if row is None:
+            return jsonify({"error": "not found"}), 404
+        conn.execute("UPDATE photos SET taken_at = ? WHERE id = ?", (taken_at, photo_id))
+        conn.commit()
+        # 달력·하루씩 보기에서 이 사진이 들어가는 날짜 (촬영일이 없으면 파일 이름·수정일로 짐작한 날)
+        day = conn.execute(f"SELECT {pix.PHOTO_DAY_SQL} FROM photos p WHERE p.id = ?", (photo_id,)).fetchone()[0]
+        return jsonify({"success": True, "taken_at": taken_at, "day": day})
+    finally:
+        conn.close()
+
+
 def _visible_live_ids(conn):
     return {r[0] for r in conn.execute(
         f"""SELECT p.id FROM photos p WHERE {_visibility_clause()}
