@@ -36,7 +36,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from pathlib import Path
@@ -377,6 +377,7 @@ def connect(db_path):
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
     migrate(conn)
+    register_functions(conn)
     return conn
 
 
@@ -822,8 +823,81 @@ def iter_files(root, excludes, extensions):
 
 
 _NAME_DATE = re.compile(r"(?<!\d)((?:19|20)\d{2})[-_.]?(?:0[1-9]|1[0-2])[-_.]?(?:[0-2]\d|3[01])(?!\d)")
+_NAME_DAY = re.compile(r"(?<!\d)((?:19|20)\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?([0-2]\d|3[01])(?!\d)")
 _NAME_EPOCH_MS = re.compile(r"^(1\d{12})(?!\d)")          # 카카오톡 등이 붙이는 이름 (1436140918314.jpeg)
 _YEAR_FOLDER = re.compile(r"(?:^|/)(\d{2})년도")           # Pictures/15년도/...
+_YEAR_MONTH_FOLDER = re.compile(r"(?:^|/)((?:19|20)\d{2})/(0[1-9]|1[0-2])/")   # iPhone/<기기>/2026/12/ (아이폰 앱이 만드는 폴더)
+
+
+def name_day(name):
+    """파일 이름에 있는 날짜(YYYY-MM-DD). 없으면 None."""
+    m = _NAME_DAY.search(name)
+    if m:
+        try:
+            return datetime(*map(int, m.groups())).date().isoformat()
+        except ValueError:
+            pass
+    m = _NAME_EPOCH_MS.match(name)
+    return datetime.fromtimestamp(int(m[1]) / 1000).date().isoformat() if m else None
+
+
+def folder_year_month(folder):
+    """폴더 이름이 알려주는 (연, 월). 22년도/2211/, 22년도/221105_여행/, iPhone/2026/12/ 형식. 모르는 값은 None."""
+    m = _YEAR_FOLDER.search(folder)
+    if m:
+        month = re.search(rf"/(?:20)?{m[1]}(0[1-9]|1[0-2])(?:\d\d)?(?!\d)", folder)
+        return 2000 + int(m[1]), int(month[1]) if month else None
+    m = _YEAR_MONTH_FOLDER.search(folder)
+    if m:
+        return int(m[1]), int(m[2])
+    return None, None
+
+
+def file_day(rel_path, modified_at):
+    """촬영일(EXIF)이 없는 파일의 날짜(YYYY-MM-DD). 파일 이름의 날짜 → 파일 수정일(이 기기 시간대) 순으로 봅니다.
+    수정일이 폴더 이름의 연·월과 맞지 않으면 한꺼번에 복사한 날이므로 None (날짜 모름)."""
+    name = rel_path.rsplit("/", 1)[-1]
+    named = name_day(name)
+    if named or not modified_at:
+        return named
+    day = datetime.fromisoformat(modified_at).astimezone().date()
+    year, month = folder_year_month(rel_path[:-len(name)])
+    if month:  # 그달이나 다음 달 (월말에 찍고 며칠 뒤 옮긴 경우) 까지만 믿습니다
+        if not 0 <= (day.year - year) * 12 + day.month - month <= 1:
+            return None
+    elif year and day.year != year:
+        return None
+    return day.isoformat()
+
+
+BULK_MIN = 20          # 수정일이 같은 1분 안에 이만큼 몰리면 찍은 날이 아니라 복사한 날로 의심
+BULK_RECENT_DAYS = 7   # 새로 들어온 지 이만큼 지난 파일은 더 알리지 않음
+
+
+def bulk_date_warnings(conn, days=BULK_RECENT_DAYS):
+    """최근 들어온 사진 가운데 날짜를 수정일로만 짐작했고 폴더 이름으로 확인할 수도 없는데, 수정일이 한꺼번에 몰린 것.
+    [{"day", "count", "folders": [많은 순 3개]}] (많은 순)."""
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+    minutes = defaultdict(list)
+    for r in conn.execute("""SELECT f.photo_id, f.rel_path, f.modified_at FROM photo_files f JOIN photos p ON p.id = f.photo_id
+                             WHERE p.taken_at IS NULL AND f.missing = 0 AND f.modified_at IS NOT NULL AND f.first_seen_at >= ?""",
+                          (since,)):
+        folder, _, name = r["rel_path"].rpartition("/")
+        if not name_day(name) and folder_year_month(folder + "/")[0] is None:
+            minutes[r["modified_at"][:16]].append((r["photo_id"], folder, file_day(r["rel_path"], r["modified_at"])))
+    found = defaultdict(lambda: (set(), Counter()))
+    for files in minutes.values():
+        if len({f[0] for f in files}) >= BULK_MIN:
+            for photo_id, folder, day in files:
+                found[day][0].add(photo_id)
+                found[day][1][folder] += 1
+    return sorted(({"day": day, "count": len(ids), "folders": [f for f, _ in folders.most_common(3)]}
+                   for day, (ids, folders) in found.items()), key=lambda w: -w["count"])
+
+
+def register_functions(conn):
+    """PHOTO_DAY_SQL 이 쓰는 SQL 함수를 연결에 등록합니다."""
+    conn.create_function("file_day", 2, file_day)
 
 
 def is_old_photo(taken_at, files, until_year):
@@ -1087,9 +1161,10 @@ def trash_files(conn, cfg, file_ids, reason, batch, kept=None):
     return {"moved": moved, "skipped": skipped}
 
 
-# 사진의 날짜: 촬영일, 없으면 (사라지지 않은) 파일의 가장 이른 수정일. 대시보드의 기간 필터·달력과 같은 기준
-PHOTO_DAY_SQL = ("substr(COALESCE(p.taken_at, (SELECT MIN(f3.modified_at) FROM photo_files f3 "
-                 "WHERE f3.photo_id = p.id AND f3.missing = 0)), 1, 10)")
+# 사진의 날짜: 촬영일, 없으면 (사라지지 않은) 파일의 이름·수정일로 짐작한 날 중 가장 이른 날 (file_day), 모르면 NULL.
+# 대시보드의 기간 필터·달력·하루씩 보기도 이것을 씁니다. register_functions 를 부른 연결에서만 동작합니다
+PHOTO_DAY_SQL = ("COALESCE(substr(p.taken_at, 1, 10), (SELECT MIN(file_day(f3.rel_path, f3.modified_at)) "
+                 "FROM photo_files f3 WHERE f3.photo_id = p.id AND f3.missing = 0))")
 
 
 def apply_day_tags(conn, date=None):
@@ -1819,6 +1894,9 @@ def main():
             compute_similar_pairs(conn)
         apply_day_tags(conn)  # 날짜 태그를 새로 들어온 그날 사진에도 붙임
         cmd_thumbs(conn, cfg, quiet=True)  # 새 사진의 미리보기를 미리 만들어 둠
+        for w in bulk_date_warnings(conn):
+            print(f"[!] 촬영일 없는 사진 {w['count']:,}장의 수정일이 {w['day']} 에 몰려 있습니다 (복사한 날일 수 있음): "
+                  + ", ".join(w["folders"]), flush=True)
         # 새 HEVC·AVI 동영상의 브라우저용 변환본은 오래 걸리니 스캔과 따로 백그라운드에서 (스캔 잠금을 잡지 않음)
         todo = len(transcode_todo(conn))
         if todo:

@@ -56,6 +56,7 @@ def _db():
         return None, cfg
     conn = sqlite3.connect(cfg["db_path"], timeout=10)
     conn.row_factory = sqlite3.Row
+    pix.register_functions(conn)
     conn.create_function("shuffle_key", 2, pix.shuffle_key, deterministic=True)
     if not _schema_ready.get(str(cfg["db_path"])):
         conn.executescript(pix.SCHEMA)  # photo_flags 등 새 테이블 보장 (프로세스당 1회)
@@ -135,9 +136,7 @@ def _filters():
     if a.get("tag"):
         where.append("EXISTS (SELECT 1 FROM photo_tags t WHERE t.sha256 = p.sha256 AND t.tag = ?)")
         params.append(a["tag"].strip().lower())
-    # 날짜 범위 (YYYY-MM-DD). 촬영일이 없으면 파일 수정일로 대신 찾습니다.
-    date_expr = ("substr(COALESCE(p.taken_at, (SELECT MIN(f3.modified_at) FROM photo_files f3 "
-                 "WHERE f3.photo_id = p.id AND f3.missing = 0)), 1, 10)")
+    # 날짜 범위 (YYYY-MM-DD). 촬영일이 없으면 파일 이름·수정일로 짐작한 날짜로 찾습니다.
     for key, op in (("from", ">="), ("to", "<=")):
         v = (a.get(key) or "").strip()
         if v:
@@ -145,7 +144,7 @@ def _filters():
                 v = datetime.strptime(v, "%Y-%m-%d").date().isoformat()
             except ValueError:
                 continue
-            where.append(f"{date_expr} {op} ?")
+            where.append(f"{pix.PHOTO_DAY_SQL} {op} ?")
             params.append(v)
     if a.get("dir") is not None and ":" in a.get("dir", ""):
         # 정확히 그 폴더 바로 아래 파일 (하위 폴더 제외). 값: "<media_id>:<폴더>" (매체 루트는 "<media_id>:")
@@ -508,6 +507,8 @@ def api_photo_detail(photo_id):
             return jsonify({"error": "not found"}), 404
         detail = {k: row[k] for k in row.keys() if k not in ("exif_json", "sensitive")}
         detail["liked"] = bool(row["liked"])
+        # 달력·하루 보기에서 이 사진이 들어가는 날짜 (모르면 null)
+        detail["day"] = conn.execute(f"SELECT {pix.PHOTO_DAY_SQL} FROM photos p WHERE p.id = ?", (photo_id,)).fetchone()[0]
         try:
             detail["exif"] = json.loads(row["exif_json"]) if row["exif_json"] else {}
         except ValueError:
@@ -1285,7 +1286,7 @@ def api_photo_day_tags(day):
 @bp.route("/api/photos/daily-counts")
 def api_photo_daily_counts():
     """달력용: 날짜(YYYY-MM-DD)별 사진·동영상 수. ?from=YYYY-MM-DD&to=YYYY-MM-DD (최대 62일).
-    날짜는 사진 목록의 기간 필터와 같게 촬영일, 없으면 파일 수정일을 씁니다."""
+    날짜는 사진 목록의 기간 필터와 같게 촬영일, 없으면 파일 이름·수정일로 짐작한 날짜를 씁니다."""
     if not _auth["is_authenticated"]():
         return _unauthorized()
     try:
@@ -1299,21 +1300,15 @@ def api_photo_daily_counts():
     if conn is None:
         return jsonify({"days": {}})
     try:
-        day = ("substr(COALESCE(p.taken_at, (SELECT MIN(f3.modified_at) FROM photo_files f3 "
-               "WHERE f3.photo_id = p.id AND f3.missing = 0)), 1, 10)")
         rows = conn.execute(
             f"""SELECT d, COUNT(*) AS count FROM (
-                    SELECT {day} AS d FROM photos p
+                    SELECT {pix.PHOTO_DAY_SQL} AS d FROM photos p
                     WHERE {_visibility_clause()}
                       AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0))
                 WHERE d BETWEEN ? AND ? GROUP BY d""", (start.isoformat(), end.isoformat())).fetchall()
         return jsonify({"days": {r["d"]: r["count"] for r in rows}})
     finally:
         conn.close()
-
-
-DAY_SQL = ("substr(COALESCE(p.taken_at, (SELECT MIN(f3.modified_at) FROM photo_files f3 "
-           "WHERE f3.photo_id = p.id AND f3.missing = 0)), 1, 10)")
 
 
 @bp.route("/api/photos/days")
@@ -1331,7 +1326,7 @@ def api_photo_days():
         where, params = _filters()
         where += [_visibility_clause(), "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"]
         direction = "ASC" if request.args.get("sort") == "taken_asc" else "DESC"
-        base = f"""SELECT p.id, {DAY_SQL} AS d, {LIKED_SQL} AS liked, COALESCE(p.media_type, 'image') AS media_type,
+        base = f"""SELECT p.id, {pix.PHOTO_DAY_SQL} AS d, {LIKED_SQL} AS liked, COALESCE(p.media_type, 'image') AS media_type,
                           p.sharpness, p.taken_at, {ROTATION_SQL} AS rotation
                    FROM photos p WHERE {" AND ".join(where)}"""
         total = conn.execute(f"SELECT COUNT(DISTINCT d) FROM ({base}) WHERE d IS NOT NULL", params).fetchone()[0]

@@ -70,6 +70,7 @@ if str(tools_dir) not in sys.path:
 
 import crawl_runner  # 로컬 크롤러 실행/상태 조회
 import gemini_status  # Gemini 한도 도달 기록
+import photo_index
 
 
 def _parse_iso_datetime(iso_str: str) -> datetime | None:
@@ -825,6 +826,29 @@ def api_health():
     return jsonify(data)
 
 
+def _check_photo_dates() -> dict:
+    """촬영일 없는 사진이 복사한 날짜로 잘못 들어갔는지 (photo_index.bulk_date_warnings)."""
+    service = {'name': '사진 날짜'}
+    try:
+        db_path = photo_index.load_config()['db_path']
+        if not db_path.exists():
+            return {**service, 'status': 'not_configured', 'detail': '사진 DB 없음'}
+        conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=10)
+        conn.row_factory = sqlite3.Row
+        try:
+            found = photo_index.bulk_date_warnings(conn)
+        finally:
+            conn.close()
+    except Exception as exc:
+        return {**service, 'status': 'unhealthy', 'detail': f'{type(exc).__name__}: {exc}'}
+    if not found:
+        return {**service, 'status': 'healthy', 'detail': f'최근 {photo_index.BULK_RECENT_DAYS}일 동안 들어온 사진에 날짜 몰림 없음'}
+    return {**service, 'status': 'warning', 'detail': '복사한 날로 보이는 날짜: ' + ' / '.join(
+        f"{w['day']} {w['count']:,}장 ({', '.join(w['folders'])})" for w in found[:3])}
+
+
+
+
 def _check_services() -> dict:
     """대시보드가 쓰는 서비스를 실제로 검사합니다 (몇 초 걸릴 수 있음)."""
     services = []
@@ -905,6 +929,7 @@ def _check_services() -> dict:
 
     gemini_state, gemini_detail = gemini_status.summary(bool(os.getenv('GEMINI_API_KEY', '').strip()))
     services.append({'name': 'Gemini API', 'status': gemini_state, 'detail': gemini_detail})
+
 
     credentials_dir = project_root / 'credentials' / 'google'
     drive_credentials = credentials_dir / 'google_oauth2_credentials.json'
