@@ -3681,7 +3681,7 @@
       ? `<button type="button" data-key="${encodeURIComponent(liveFile.media_id + ':' + dirOf(liveFile.rel_path))}" data-label="${encodeURIComponent(folderLabel(liveFile.media, dirOf(liveFile.rel_path)))}" onclick="openPhotoFolderEl(this)" title="${escapeHtml(folderLabel(liveFile.media, dirOf(liveFile.rel_path)))}">📁 이 폴더 사진</button>` : '';
     const dateBtn = shotDate ? `<button type="button" onclick="closePhotoViewer(); openDayPage('${shotDate}')" title="그날 쓴 글·기록·사진을 한 페이지에서 봅니다">📅 ${shotDate} 하루 보기</button>` : '';
     const actions = `<div class="photo-viewer-actions">
-        <button type="button" id="photoViewerLike" class="photo-viewer-like${d.liked ? ' on' : ''}" onclick="toggleLike(${d.id})" title="좋아요">${heartSvg()} 좋아요</button>${folderBtn}${dateBtn}${photoState.admin && !d.sensitive ? `<button type="button" onclick="openPhotoShare([${d.id}])">📤 텔레그램으로 보내기</button>` : ''}${d.sensitive ? '' : `<button type="button" onclick="closePhotoViewer(); historyTab.add({ date: '${shotDate || ''}', photo: { id: ${d.id}, rotation: ${d.rotation || 0} } })" title="이 사진을 대표사진으로 가족 연표에 등록">📍 History에 등록</button>`}</div>`;
+        <button type="button" id="photoViewerLike" class="photo-viewer-like${d.liked ? ' on' : ''}" onclick="toggleLike(${d.id})" title="좋아요">${heartSvg()} 좋아요</button>${d.media_type === 'video' ? '' : `<button type="button" onclick="copyPhotoImage(this, ${d.id})" title="이미지를 클립보드에 복사합니다. 채팅·문서·글에 바로 붙여넣을 수 있습니다">📋 이미지 복사</button>`}${folderBtn}${dateBtn}${photoState.admin && !d.sensitive ? `<button type="button" onclick="openPhotoShare([${d.id}])">📤 텔레그램으로 보내기</button>` : ''}${d.sensitive ? '' : `<button type="button" onclick="closePhotoViewer(); historyTab.add({ date: '${shotDate || ''}', photo: { id: ${d.id}, rotation: ${d.rotation || 0} } })" title="이 사진을 대표사진으로 가족 연표에 등록">📍 History에 등록</button>`}</div>`;
     photoState.liked = photoState.liked || {};
     photoState.liked[d.id] = !!d.liked;
     photoState.viewerAi = d.ai;
@@ -3851,6 +3851,41 @@
     const big = new Image();
     big.onload = () => { if (img.dataset.token === token && !viewerZoom.sharp) img.src = big.src; };
     big.src = photoImgUrl(id, 'l', rotation);
+  }
+
+  // 사진을 클립보드에 복사 (크게 보기 크기, 돌린 방향 그대로). 클립보드는 PNG만 받는 브라우저가 많아 PNG로 바꿔 넣습니다
+  async function copyPhotoImage(btn, id) {
+    if (!window.isSecureContext || !navigator.clipboard || !navigator.clipboard.write || !window.ClipboardItem) {
+      alert(window.isSecureContext
+        ? '이 브라우저는 이미지 복사 버튼을 지원하지 않습니다.\n사진을 마우스 오른쪽 버튼으로 누르거나 길게 눌러 "이미지 복사"를 선택하세요.'
+        : '이미지 복사 버튼은 https 주소(또는 localhost)로 접속했을 때만 쓸 수 있습니다 (브라우저 보안 제한).\n지금은 사진을 마우스 오른쪽 버튼으로 누르거나 길게 눌러 "이미지 복사"를 선택하세요.');
+      return;
+    }
+    const label = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '⏳ 복사 중…';
+    const toPng = async () => {
+      const resp = await fetch(photoImgUrl(id, 'l', photoState.rot[id] || 0));
+      if (!resp.ok) throw new Error((await resp.json().catch(() => ({}))).error || `이미지를 받지 못했습니다 (${resp.status})`);
+      const bmp = await createImageBitmap(await resp.blob());
+      const canvas = document.createElement('canvas');
+      canvas.width = bmp.width;
+      canvas.height = bmp.height;
+      canvas.getContext('2d').drawImage(bmp, 0, 0);
+      bmp.close();
+      return new Promise((ok, fail) => canvas.toBlob((b) => (b ? ok(b) : fail(new Error('PNG로 바꾸지 못했습니다'))), 'image/png'));
+    };
+    // Safari 는 누른 순간 바로 write 를 불러야 허용하므로, 다 받은 이미지 대신 Promise 를 넘깁니다
+    const png = toPng();
+    try {
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
+      btn.textContent = '✅ 복사됨';
+    } catch (e) {
+      const cause = await png.then(() => e, (err) => err);   // 이미지를 못 받은 것이면 그 이유를 보여줌
+      btn.textContent = '❌ 복사 실패';
+      alert('이미지를 복사하지 못했습니다: ' + cause.message);
+    }
+    setTimeout(() => { btn.textContent = label; btn.disabled = false; }, 1500);
   }
 
   // ---- 상세보기 확대·축소 ----
