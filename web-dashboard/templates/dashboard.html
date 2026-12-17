@@ -1576,6 +1576,7 @@
           <button type="button" class="photo-mode" data-mode="duplicates" onclick="setPhotoMode('duplicates')">👯 같은 사진 정리</button>
           <button type="button" class="photo-mode" data-mode="similar" onclick="setPhotoMode('similar')">🪞 비슷한 사진 정리</button>
           <button type="button" class="photo-mode" data-mode="trash" id="photoManageTrashBtn" style="display:none;" onclick="setPhotoMode('trash')">🗑 휴지통</button>
+          <button type="button" class="photo-mode" data-mode="sensitive" id="photoManageSensitiveModeBtn" style="display:none;" onclick="openSensitiveManageMode()">🔒 민감 사진</button>
         </div>
         <div class="photo-filters" id="photoSimilarFilters" style="display:none;">
           <label>비슷한 정도
@@ -1872,7 +1873,10 @@
       placeFirstPhotoCursor(photoResultsEl().id);   // 이미 불러 둔 목록으로 돌아온 경우
     } else if (tabName === 'photo-manage') {
       photoState.adminStaleRender = false;   // 아래 setPhotoMode 가 항상 새로 그립니다
-      setPhotoMode(PHOTO_MANAGE_MODES.includes(photoState.manageMode) ? photoState.manageMode : 'duplicates');
+      // 민감 사진 보기는 잠금이 풀린 동안에만 열립니다 (비밀번호 시간이 끝난 채로는 같은 사진 정리로)
+      const manageMode = PHOTO_MANAGE_MODES.includes(photoState.manageMode) && (photoState.manageMode !== 'sensitive' || photoSensitiveOn())
+        ? photoState.manageMode : 'duplicates';
+      setPhotoMode(manageMode);
       initPhotos();
       placeFirstPhotoCursor(photoResultsEl().id);
     } else if (tabName === 'history') {
@@ -3197,8 +3201,8 @@
   const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates' };
 
   // 사진은 두 화면에 그립니다. 사진 탭(#tab-photos)은 보기(전체·하루씩·폴더·태그·지도),
-  // 사진 관리 페이지(#tab-photo-manage)는 정리(같은 사진·비슷한 사진·휴지통). 지금 보이는 쪽에만 그립니다
-  const PHOTO_MANAGE_MODES = ['duplicates', 'similar', 'trash'];
+  // 사진 관리 페이지(#tab-photo-manage)는 정리(같은 사진·비슷한 사진·휴지통)와 민감 사진만 보기. 지금 보이는 쪽에만 그립니다
+  const PHOTO_MANAGE_MODES = ['duplicates', 'similar', 'trash', 'sensitive'];
   function onPhotoManagePage() { return document.getElementById('tab-photo-manage').classList.contains('active'); }
   function photoResultsEl() { return document.getElementById(onPhotoManagePage() ? 'photoManageResults' : 'photoResults'); }
   function photoMoreBtnEl() { return document.getElementById(onPhotoManagePage() ? 'photoManageMoreBtn' : 'photoMoreBtn'); }
@@ -3253,10 +3257,26 @@
     await refreshSensitiveViews();
   }
 
+  // 사진 관리 페이지의 '🔒 민감 사진': 2차 비밀번호로 잠금을 풀고 민감 사진만 모아 봅니다.
+  // 잠금을 풀지 못하면 보던 화면을 그대로 둡니다 (이미 민감 사진이었다면 같은 사진 정리로 돌아갑니다)
+  async function openSensitiveManageMode() {
+    if (!photoSensitiveOn()) {
+      if (!(await unlockSensitive())) {
+        if (photoState.mode === 'sensitive') setPhotoMode('duplicates');
+        return;
+      }
+      photoState.showSensitive = true;
+      renderPhotoLock();
+    }
+    setPhotoMode('sensitive');
+  }
+
   async function refreshSensitiveViews() {
     renderPhotoLock();
     photoState.folders = null;
     photoState.tags = null;
+    // 민감 사진만 보던 화면은 다시 잠기면 바로 닫습니다 (비밀번호 시간이 끝났거나 자물쇠를 눌렀을 때)
+    if (photoState.mode === 'sensitive' && !photoSensitiveOn()) { setPhotoMode('duplicates'); return; }
     if (document.getElementById('tab-day').classList.contains('active')) renderDayPhotos(true);
     if (!photoState.initialized) return;
     while (photoState.loading) await new Promise((r) => setTimeout(r, 100));   // 불러오던 목록이 나중에 덮어쓰지 않게
@@ -3316,6 +3336,7 @@
     document.getElementById('photoAdminLoginBtn').style.display = photoState.admin ? 'none' : '';
     document.getElementById('photoManageAdminBtn').style.display = photoState.admin ? 'none' : '';
     document.getElementById('photoManageTrashBtn').style.display = photoState.admin ? '' : 'none';
+    document.getElementById('photoManageSensitiveModeBtn').style.display = photoState.admin ? '' : 'none';
     photoState.adminChecked = true;
     photoState.adminCheckedAt = Date.now();
     renderPhotoLock();
@@ -3344,7 +3365,7 @@
     if (document.getElementById('tab-day').classList.contains('active')) { renderDayPhotos(true); return; }
     if (!document.getElementById('tab-photos').classList.contains('active') && !onPhotoManagePage()) return;   // 다음에 열 때 다시 그립니다
     photoState.adminStaleRender = false;
-    if (photoState.mode === 'trash') setPhotoMode('duplicates');
+    if (photoState.mode === 'trash' || photoState.mode === 'sensitive') setPhotoMode('duplicates');
     else reloadPhotos();
   }
 
@@ -3818,6 +3839,19 @@
         html = data.groups.map(similarGroupHtml).join('');
         results.insertAdjacentHTML('beforeend', html);
         hasMore = photoState.page * 15 < data.total;
+      } else if (photoState.mode === 'sensitive') {
+        // 민감 사진만 모아 보기: 관리자 + 2차 비밀번호가 풀린 동안에만 서버가 내줍니다 (아니면 403)
+        url = `/api/photos?${photoParams({ page: photoState.page, per_page: 60, sensitive_only: 1 })}`;
+        const data = await readApiJson(await fetch(url));
+        if (photoState.reloadPending) return;
+        if (!data.items) {   // 잠금이 풀리지 않았거나 서버가 거절했습니다 — 사진은 화면에 남기지 않습니다
+          if (reset) results.innerHTML = `<p style="color:#b91c1c;">${escapeHtml(data.error || '민감 사진을 불러오지 못했습니다')}</p>`;
+          return;
+        }
+        html = data.items.map((it) => photoCell(it)).join('');
+        if (reset) results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">🔒 민감 사진 ${data.total.toLocaleString()}장 — 최신 촬영 순. 비밀번호 시간이 끝나면 이 화면은 저절로 닫힙니다</p><div class="photo-grid" id="photoGrid"></div>`;
+        document.getElementById('photoGrid').insertAdjacentHTML('beforeend', html);
+        hasMore = data.page * data.per_page < data.total;
       } else if (photoState.mode === 'trash') {
         await renderPhotoTrash(results);
       } else if (photoState.mode === 'folders') {

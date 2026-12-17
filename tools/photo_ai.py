@@ -70,14 +70,20 @@ USER_PROMPT = """이 사진을 보고 아래 JSON 형식으로만 답해줘. 설
   "place": "장소 한 단어 (예: 바다, 해변, 산, 숲, 공원, 놀이터, 집, 식당, 카페, 학교, 도시, 거리, 차 안 / 모르겠으면 빈 문자열)",
   "activity": "활동·행사 한 단어 (예: 식사, 여행, 생일, 놀이, 그림그리기, 등산, 수영, 캠핑, 운동, 공연, 졸업식 / 없으면 빈 문자열)",
   "tags": ["사진을 다시 찾을 때 떠올릴 만한 핵심 대상 2~5개"],
-  "text": "사진 속에 보이는 글자 (없으면 빈 문자열)"
+  "text": "사진 속에 보이는 글자 (없으면 빈 문자열)",
+  "sensitive": "나체·알몸(목욕·탈의·성기·가슴 등 신체 노출)이 보이면 true, 평범한 옷차림이나 일상 사진이면 false"
 }
 
 tags 규칙:
 - 이 사진만의 특징이 되는 대상을 한국어 명사 한두 단어로 (예: 케이크, 강아지, 레고, 자전거, 눈사람, 바베큐, 단풍, 기차)
 - 탁자·의자·바닥·벽·창문·손·옷·조명 같은 어느 사진에나 있는 것, 색깔, 분위기·감정(미소, 행복 등), '사진'·'모습' 같은 말은 쓰지 말 것
 - category·people·place·activity 에 이미 쓴 단어는 다시 쓰지 말 것
-- 증명사진·여권사진·신분증사진처럼 한 사람의 얼굴이 정면으로 화면에 크게 클로즈업되어 있으면 tags 에 반드시 '증명사진' 을 포함할 것"""
+- 증명사진·여권사진·신분증사진처럼 한 사람의 얼굴이 정면으로 화면에 크게 클로즈업되어 있으면 tags 에 반드시 '증명사진' 을 포함할 것
+
+sensitive 규칙:
+- 사진에 나체·알몸이 보이면 true 로 답해 (목욕·탈의·수영장·침실에서 옷을 벗은 모습, 성기·가슴·엉덩이 같은 신체 노출이 보이는 경우).
+- 평범한 옷차림이나 일상 사진이면 false. 얼굴·팔·다리·어깨처럼 흔히 보이는 피부만으로는 true 로 하지 마.
+- 나체인지 확실하지 않으면 false 로 두고, 분명히 보일 때만 true 로 답해."""
 
 
 HINT_PROMPT = """
@@ -479,8 +485,15 @@ def _ask_gemini(cfg, jpeg, prompt):
     raise LLMError(f"Gemini 요청 실패 ({last})", fatal=True)
 
 
+def _parsed_sensitive(value):
+    """모델이 sensitive 에 true(불리언) 또는 "true"(글자)로 답했을 때만 참. 그 밖의 값·빈 값은 거짓."""
+    if value is True:
+        return True
+    return isinstance(value, str) and value.strip().lower() == "true"
+
+
 def analyze_bytes(cfg, model, jpeg, hints=None, comment=None, previous=None, want_location=False):
-    """이미지 바이트를 모델에 보내 {"caption", "tags", "text", "raw", "model"} 을 돌려줍니다 (want_location 이면 "location" 도).
+    """이미지 바이트를 모델에 보내 {"caption", "tags", "text", "sensitive", "raw", "model"} 을 돌려줍니다 (want_location 이면 "location" 도).
     model 이 GEMINI 면 Gemini 에, 아니면 LLM Dashboard 에 묻습니다. 해석 실패는 LLMError."""
     prompt = build_prompt(hints, comment, previous, want_location)
     if model == GEMINI:
@@ -494,6 +507,7 @@ def analyze_bytes(cfg, model, jpeg, hints=None, comment=None, previous=None, wan
         "caption": str(parsed.get("caption")).strip(),
         "tags": tags_from_parsed(parsed, cfg["max_tags"]),
         "text": str(parsed.get("text") or "").strip() or None,
+        "sensitive": _parsed_sensitive(parsed.get("sensitive")),
         "raw": raw,
         "model": model,
     }
@@ -531,6 +545,9 @@ def save_result(conn, sha256, model, result=None, error=None):
         conn.execute("DELETE FROM photo_tags WHERE sha256 = ? AND source = 'ai'", (sha256,))
         conn.executemany("INSERT OR IGNORE INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'ai')",
                          [(sha256, t) for t in result["tags"]])
+        # 나체 사진으로 나오면 민감 사진으로 표시해 목록·썸네일에서 숨깁니다 (관리자 2차 비밀번호로만 보임)
+        if result.get("sensitive") is True:
+            pix.mark_sensitive(conn, [sha256])
     conn.commit()
 
 

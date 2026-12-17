@@ -2,6 +2,7 @@
 
 민감 사진(photo_flags.sensitive = 1)은 목록·개수·썸네일·상세 어디에도 나오지 않습니다.
 관리자로 로그인하고 2차 비밀번호까지 입력한 동안(app.py sensitive_seconds_left) show_sensitive=1 을 줄 때만 보입니다.
+민감 사진만 모아 보기는 같은 권한으로 sensitive_only=1 을 함께 줍니다 (아니면 403).
 지정은 관리자만, 해제는 2차 비밀번호까지 입력한 관리자만 할 수 있습니다.
 """
 
@@ -474,6 +475,8 @@ def _random_order_sql(seed):
 def api_photos():
     if not _auth["is_authenticated"]():
         return _unauthorized()
+    if request.args.get("sensitive_only") == "1" and not _show_sensitive():
+        return jsonify({"error": "민감 사진 잠금 해제가 필요합니다", "sensitive_locked": True}), 403
     conn, _ = _db()
     if conn is None:
         return jsonify({"items": [], "total": 0})
@@ -482,6 +485,8 @@ def api_photos():
         per_page = min(PER_PAGE_MAX, max(1, request.args.get("per_page", 60, type=int)))
         where, params = _filters()
         where += [_visibility_clause(), "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"]
+        if request.args.get("sensitive_only") == "1":
+            where.append(SENSITIVE_SQL)   # 민감 사진만 모아 보기 (권한은 위에서 확인했습니다)
         where_sql = " AND ".join(where)
         seed = request.args.get("seed", 0, type=int) & 0xFFFFFFFF
         order = {
