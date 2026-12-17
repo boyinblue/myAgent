@@ -6,6 +6,7 @@
 """
 
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -34,6 +35,12 @@ _mount_cache = {}
 _mount_lock = threading.Lock()
 _similar_cache = {}
 _schema_ready = {}
+# 필터 선택지·요약 숫자(facets)는 전체 표를 훑는 무거운 집계라 잠깐 재사용합니다.
+# DB 파일(WAL 포함)이 바뀌면 키가 달라져 바로 새로 세고, 쓰기 API 에서도 비웁니다.
+_facets_cache = {}       # (민감 사진 포함 여부, DB 서명) -> (만료 시각, 집계 결과)
+_facets_lock = threading.Lock()
+FACETS_TTL = 30          # 초
+FACETS_KEEP = 8          # 캐시에 남겨 둘 항목 수
 
 SENSITIVE_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.sensitive = 1)"
 ROTATION_SQL = "COALESCE((SELECT fl.rotation FROM photo_flags fl WHERE fl.sha256 = p.sha256), 0)"
@@ -193,11 +200,10 @@ _LABEL_SKIP_TAGS = set(photo_ai.CATEGORIES) | set(photo_ai.PEOPLE)
 _DIR_DATE_PREFIX = re.compile(r"^\d{4,8}[_\-. ]+")
 
 
-def _photo_label(conn, sha256, rel_path):
+def _label_from(note, rel_path, tags=None):
     """썸네일에 붙일 짧은 제목: 사람이 쓴 설명 첫 줄 → 뜻 있는 폴더 이름 (앞 날짜 뗌) → 첫 키워드."""
-    note = conn.execute("SELECT note FROM photo_flags WHERE sha256 = ?", (sha256,)).fetchone()
-    if note and (note[0] or "").strip():
-        line = note[0].strip().splitlines()[0].strip()
+    if note and note.strip():
+        line = note.strip().splitlines()[0].strip()
         return {"text": line[:40], "kind": "note"}
     if rel_path:
         for d in reversed(rel_path.split("/")[:-1]):
@@ -205,36 +211,82 @@ def _photo_label(conn, sha256, rel_path):
             if photo_ai._descriptive_dir(d):
                 text = _DIR_DATE_PREFIX.sub("", d).replace("_", " ").strip() or d
                 return {"text": text[:40], "kind": "folder"}
-    for (tag,) in conn.execute("SELECT tag FROM photo_tags WHERE sha256 = ? ORDER BY source = 'user' DESC, rowid", (sha256,)):
+    for tag in tags or ():
         if tag not in _LABEL_SKIP_TAGS:
             return {"text": tag, "kind": "tag"}
     return None
 
 
+def _photo_label(conn, sha256, rel_path):
+    """한 장만 볼 때 쓰는 제목 (목록은 _photo_summaries 가 한꺼번에 읽습니다)."""
+    note = conn.execute("SELECT note FROM photo_flags WHERE sha256 = ?", (sha256,)).fetchone()
+    tags = [t for (t,) in conn.execute(
+        "SELECT tag FROM photo_tags WHERE sha256 = ? ORDER BY source = 'user' DESC, rowid", (sha256,))]
+    return _label_from(note[0] if note else None, rel_path, tags)
+
+
+BATCH_IN = 400   # IN (...) 에 한 번에 넣을 ID 수 (SQLite 바인드 변수 한도보다 넉넉히 작게)
+
+
+def _chunks(seq, size=BATCH_IN):
+    for i in range(0, len(seq), size):
+        yield seq[i:i + size]
+
+
+def _photo_summaries(conn, rows, admin):
+    """목록에 쓸 요약을 사진 묶음 단위로. 사진마다 3번씩(파일·설명·태그) 조회하던 것을 묶음당 3번으로 줄입니다.
+    결과는 _photo_summary 와 같습니다 (SUMMARY_SELECT 행을 받습니다)."""
+    rows = list(rows)
+    if not rows:
+        return []
+    ids = [r["id"] for r in rows]
+    shas = list({r["sha256"] for r in rows})
+    first_file = {}   # 사진마다 살아 있는 파일 중 id 가 가장 작은 것 (기존 ORDER BY f.id LIMIT 1 과 같은 파일)
+    for chunk in _chunks(ids):
+        for f in conn.execute(
+                f"""SELECT f.photo_id, f.rel_path, m.name AS media FROM photo_files f JOIN media m ON m.id = f.media_id
+                    WHERE f.missing = 0 AND f.photo_id IN ({','.join('?' * len(chunk))}) ORDER BY f.id""", chunk):
+            first_file.setdefault(f["photo_id"], (f["media"], f["rel_path"]))
+    notes = {}
+    for chunk in _chunks(shas):
+        for sha, note in conn.execute(
+                f"SELECT sha256, note FROM photo_flags WHERE sha256 IN ({','.join('?' * len(chunk))})", chunk):
+            notes[sha] = note
+    tags = {}
+    for chunk in _chunks(shas):
+        for sha, tag in conn.execute(
+                f"""SELECT sha256, tag FROM photo_tags WHERE sha256 IN ({','.join('?' * len(chunk))})
+                    ORDER BY sha256, source = 'user' DESC, rowid""", chunk):
+            tags.setdefault(sha, []).append(tag)
+    items = []
+    for row in rows:
+        media, rel_path = first_file.get(row["id"], (None, None))
+        item = {
+            "id": row["id"],
+            "taken_at": row["taken_at"],
+            "width": row["width"],
+            "height": row["height"],
+            "camera": row["camera_model"],
+            "size_bytes": row["size_bytes"],
+            "file_count": row["file_count"],
+            "path": f"{media}:{rel_path}" if media is not None else None,
+            "file_name": rel_path.rsplit("/", 1)[-1] if rel_path else None,
+            "sharpness": row["sharpness"],
+            "rotation": row["rotation"] or 0,
+            "liked": bool(row["liked"]),
+            "media_type": row["media_type"],
+            "duration": row["duration"],
+            "label": _label_from(notes.get(row["sha256"]), rel_path, tags.get(row["sha256"])),
+        }
+        if admin:
+            item["sensitive"] = bool(row["sensitive"])
+        items.append(item)
+    return items
+
+
 def _photo_summary(conn, row, admin):
-    f = conn.execute(
-        """SELECT m.name AS media, f.rel_path FROM photo_files f JOIN media m ON m.id = f.media_id
-           WHERE f.photo_id = ? AND f.missing = 0 ORDER BY f.id LIMIT 1""", (row["id"],)).fetchone()
-    item = {
-        "id": row["id"],
-        "taken_at": row["taken_at"],
-        "width": row["width"],
-        "height": row["height"],
-        "camera": row["camera_model"],
-        "size_bytes": row["size_bytes"],
-        "file_count": row["file_count"],
-        "path": f"{f['media']}:{f['rel_path']}" if f else None,
-        "file_name": f["rel_path"].rsplit("/", 1)[-1] if f else None,
-        "sharpness": row["sharpness"],
-        "rotation": row["rotation"] or 0,
-        "liked": bool(row["liked"]),
-        "media_type": row["media_type"],
-        "duration": row["duration"],
-        "label": _photo_label(conn, row["sha256"], f["rel_path"] if f else None),
-    }
-    if admin:
-        item["sensitive"] = bool(row["sensitive"])
-    return item
+    """한 장 요약 (같은 모양을 한 장 묶음으로 만듭니다)."""
+    return _photo_summaries(conn, [row], admin)[0]
 
 
 SUMMARY_SELECT = f"""
@@ -292,62 +344,129 @@ def photos_on_this_day(today):
 def api_photo_facets():
     if not _auth["is_authenticated"]():
         return _unauthorized()
-    conn, _ = _db()
+    conn, cfg = _db()
     if conn is None:
         return jsonify({"available": False})
     try:
-        vis = _visibility_clause()
-        live = "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"
-        base = f"FROM photos p WHERE {vis} AND {live}"
-        years = [dict(r) for r in conn.execute(
-            f"SELECT COALESCE(substr(p.taken_at, 1, 4), 'none') AS value, COUNT(*) AS count {base} GROUP BY 1 ORDER BY 1 DESC")]
-        cameras = [dict(r) for r in conn.execute(
-            f"SELECT COALESCE(p.camera_model, 'none') AS value, COUNT(*) AS count {base} GROUP BY 1 ORDER BY 2 DESC LIMIT 50")]
-        media = [dict(r) for r in conn.execute(
-            f"""SELECT m.id AS value, m.name AS label, COUNT(DISTINCT p.id) AS count
-                FROM photos p JOIN photo_files f ON f.photo_id = p.id AND f.missing = 0 JOIN media m ON m.id = f.media_id
-                WHERE {vis} GROUP BY m.id ORDER BY m.name""")]
-        folders = {}
-        for r in conn.execute(
-                f"""SELECT f.rel_path FROM photos p JOIN photo_files f ON f.photo_id = p.id AND f.missing = 0
-                    WHERE {vis}"""):
-            parts = r["rel_path"].split("/")[:-1]
-            for depth in (1, 2):
-                if len(parts) >= depth:
-                    key = "/".join(parts[:depth])
-                    folders[key] = folders.get(key, 0) + 1
-        total = conn.execute(f"SELECT COUNT(*) {base}").fetchone()[0]
-        dup = conn.execute(
-            f"""SELECT COUNT(*) FROM (SELECT p.id FROM photos p JOIN photo_files f ON f.photo_id = p.id AND f.missing = 0
-                WHERE {vis} GROUP BY p.id HAVING COUNT(*) > 1)""").fetchone()[0]
+        key = (_show_sensitive(), _db_signature(cfg["db_path"]))
+        now = time.time()
+        with _facets_lock:
+            hit = _facets_cache.get(key)
+        if hit and hit[0] > now:
+            heavy = hit[1]
+        else:
+            heavy = _facets_heavy(conn)
+            with _facets_lock:
+                for stale in [k for k, v in _facets_cache.items() if v[0] <= now]:
+                    _facets_cache.pop(stale, None)
+                _facets_cache[key] = (now + FACETS_TTL, heavy)
+                while len(_facets_cache) > FACETS_KEEP:
+                    _facets_cache.pop(next(iter(_facets_cache)))
         scan = pix.scan_job()
+        # 진행 상태(스캔·변환·AI 분석)는 메모리만 보면 되므로 항상 새로 담습니다
         return jsonify({
             "available": True,
-            "total": total,
-            "duplicates": dup,
-            "years": years,
-            "cameras": cameras,
-            "media": media,
-            "folders": [{"value": k, "count": v} for k, v in sorted(folders.items())],
+            **heavy,
             "admin": _auth["is_admin"](),
-            "last_scan": conn.execute("SELECT MAX(last_scan_finished_at) FROM media").fetchone()[0],
-            "liked": conn.execute(f"SELECT COUNT(*) {base} AND {LIKED_SQL}").fetchone()[0],
-            "videos": conn.execute(f"SELECT COUNT(*) {base} AND p.media_type = 'video'").fetchone()[0],
             "scan_running": scan is not None,
             "scan_job": scan and scan["job"],
             "transcode": pix.transcode_job(),
             "ai_running": pix._lock_holder(photo_ai.AI_LOCK) is not None,
-            "ai_models": [dict(r) for r in conn.execute(
-                "SELECT model, COUNT(*) AS count FROM photo_ai WHERE caption IS NOT NULL GROUP BY model ORDER BY count DESC")],
-            "ai_analyzed": conn.execute(
-                f"SELECT COUNT(*) {base} AND EXISTS (SELECT 1 FROM photo_ai ai WHERE ai.sha256 = p.sha256 AND ai.caption IS NOT NULL)"
-            ).fetchone()[0],
-            "tags": [dict(r) for r in conn.execute(
-                f"""SELECT t.tag AS value, COUNT(*) AS count FROM photo_tags t JOIN photos p ON p.sha256 = t.sha256
-                    WHERE {vis} AND {live} GROUP BY t.tag ORDER BY count DESC, t.tag LIMIT 200""")],
         })
     finally:
         conn.close()
+
+
+def _db_signature(db_path):
+    """DB 파일과 WAL/SHM 의 mtime·크기. 스캔·정리처럼 다른 프로세스가 쓴 것도 알아챕니다."""
+    sig = []
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            st = os.stat(str(db_path) + suffix)
+            sig.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.append(None)
+    return tuple(sig)
+
+
+def _invalidate_facets():
+    """사진 index DB 를 바꿔서 집계 숫자가 달라졌을 때 부릅니다."""
+    with _facets_lock:
+        _facets_cache.clear()
+
+
+def _invalidate_caches():
+    """DB 를 바꿈: 비슷한 사진 목록과 필터 숫자·선택지 캐시를 함께 비웁니다."""
+    _similar_cache.clear()
+    _invalidate_facets()
+
+
+def _facets_heavy(conn):
+    """필터 선택지·요약 숫자 (전체 표를 훑는 부분이라 캐시합니다)."""
+    vis = _visibility_clause()
+    live = "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"
+    base = f"FROM photos p WHERE {vis} AND {live}"
+    years = [dict(r) for r in conn.execute(
+        f"SELECT COALESCE(substr(p.taken_at, 1, 4), 'none') AS value, COUNT(*) AS count {base} GROUP BY 1 ORDER BY 1 DESC")]
+    cameras = [dict(r) for r in conn.execute(
+        f"SELECT COALESCE(p.camera_model, 'none') AS value, COUNT(*) AS count {base} GROUP BY 1 ORDER BY 2 DESC LIMIT 50")]
+    media = [dict(r) for r in conn.execute(
+        f"""SELECT m.id AS value, m.name AS label, COUNT(DISTINCT p.id) AS count
+            FROM photos p JOIN photo_files f ON f.photo_id = p.id AND f.missing = 0 JOIN media m ON m.id = f.media_id
+            WHERE {vis} GROUP BY m.id ORDER BY m.name""")]
+    folders = {}
+    for r in conn.execute(
+            f"""SELECT f.rel_path FROM photos p JOIN photo_files f ON f.photo_id = p.id AND f.missing = 0
+                WHERE {vis}"""):
+        parts = r["rel_path"].split("/")[:-1]
+        for depth in (1, 2):
+            if len(parts) >= depth:
+                key = "/".join(parts[:depth])
+                folders[key] = folders.get(key, 0) + 1
+    dup = conn.execute(
+        f"""SELECT COUNT(*) FROM (SELECT p.id FROM photos p JOIN photo_files f ON f.photo_id = p.id AND f.missing = 0
+            WHERE {vis} GROUP BY p.id HAVING COUNT(*) > 1)""").fetchone()[0]
+    # 전체·좋아요·동영상·AI 분석 수는 같은 범위라 한 번의 집계로 함께 셉니다
+    counts = conn.execute(
+        f"""SELECT COUNT(*) AS total,
+                   SUM(CASE WHEN {LIKED_SQL} THEN 1 ELSE 0 END) AS liked,
+                   SUM(CASE WHEN p.media_type = 'video' THEN 1 ELSE 0 END) AS videos,
+                   SUM(CASE WHEN EXISTS (SELECT 1 FROM photo_ai ai WHERE ai.sha256 = p.sha256 AND ai.caption IS NOT NULL)
+                            THEN 1 ELSE 0 END) AS ai_analyzed
+            {base}""").fetchone()
+    return {
+        "total": counts["total"] or 0,
+        "duplicates": dup,
+        "years": years,
+        "cameras": cameras,
+        "media": media,
+        "folders": [{"value": k, "count": v} for k, v in sorted(folders.items())],
+        "last_scan": conn.execute("SELECT MAX(last_scan_finished_at) FROM media").fetchone()[0],
+        "liked": counts["liked"] or 0,
+        "videos": counts["videos"] or 0,
+        "ai_models": [dict(r) for r in conn.execute(
+            "SELECT model, COUNT(*) AS count FROM photo_ai WHERE caption IS NOT NULL GROUP BY model ORDER BY count DESC")],
+        "ai_analyzed": counts["ai_analyzed"] or 0,
+        "tags": [dict(r) for r in conn.execute(
+            f"""SELECT t.tag AS value, COUNT(*) AS count FROM photo_tags t JOIN photos p ON p.sha256 = t.sha256
+                WHERE {vis} AND {live} GROUP BY t.tag ORDER BY count DESC, t.tag LIMIT 200""")],
+    }
+
+
+def _random_order_sql(seed):
+    """'무작위 순서' 정렬 키를 SQLite 정수 연산만으로 만듭니다 (행마다 파이썬 함수를 부르지 않게).
+    같은 seed 면 늘 같은 순서라 '더 보기'의 다음 페이지가 이어집니다.
+    곱하는 수를 2^31 미만으로 두고 단계마다 32비트로 잘라 64비트 범위를 넘지 않습니다.
+    SQLite 에는 ^ 연산자가 없어서 XOR 은 (a | b) - (a & b) 로 씁니다."""
+    s = int(seed) & 0xFFFFFFFF
+
+    def xor_shift(expr, shift):
+        return f"(({expr} | ({expr} >> {shift})) - ({expr} & ({expr} >> {shift})))"
+
+    h1 = f"((p.id * 2654435761 + {s}) & 4294967295)"
+    h2 = xor_shift(h1, 16)
+    h3 = f"({h2} * 1103515245 & 4294967295)"
+    return xor_shift(h3, 13)
 
 
 @bp.route("/api/photos")
@@ -368,14 +487,14 @@ def api_photos():
             "taken_asc": "p.taken_at IS NULL, p.taken_at ASC, p.id",
             "size_desc": "p.size_bytes DESC",
             "updated": UPDATED_SQL,
-            "random": f"shuffle_key(p.id, {seed})",
+            "random": _random_order_sql(seed),
         }.get(request.args.get("sort"), "p.taken_at IS NULL, p.taken_at DESC, p.id DESC")
         total = conn.execute(f"SELECT COUNT(*) FROM photos p WHERE {where_sql}", params).fetchone()[0]
         rows = conn.execute(f"{SUMMARY_SELECT} WHERE {where_sql} ORDER BY {order} LIMIT ? OFFSET ?",
                             params + [per_page, (page - 1) * per_page]).fetchall()
         admin = _auth["is_admin"]()
         return jsonify({"total": total, "page": page, "per_page": per_page,
-                        "items": [_photo_summary(conn, r, admin) for r in rows]})
+                        "items": _photo_summaries(conn, rows, admin)})
     finally:
         conn.close()
 
@@ -427,6 +546,7 @@ def api_photo_duplicates():
         rows = conn.execute(f"{SUMMARY_SELECT} WHERE p.id IN ({sub}) ORDER BY p.size_bytes DESC LIMIT ? OFFSET ?",
                             [per_page, (page - 1) * per_page]).fetchall()
         admin = _auth["is_admin"]()
+        summaries = {it["id"]: it for it in _photo_summaries(conn, rows, admin)}
         groups = []
         for r in rows:
             frows = conn.execute(
@@ -437,7 +557,7 @@ def api_photo_duplicates():
             keep = _default_keepers(frows, ai)
             files = [{"id": f["id"], "media": f["name"], "rel_path": f["rel_path"], "path": f"{f['name']}:{f['rel_path']}",
                       "keep": f["id"] in keep} for f in frows]
-            groups.append({"photo": _photo_summary(conn, r, admin), "files": files,
+            groups.append({"photo": summaries[r["id"]], "files": files,
                            "ai": [{"file_id": v[0], "reason": v[1], "model": v[2]} for v in ai.values()]})
         return jsonify({"total": total, "page": page, "groups": groups})
     finally:
@@ -481,7 +601,7 @@ def api_photo_similar():
                 ids = [best] + g[:23]
             rows = conn.execute(f"{SUMMARY_SELECT} WHERE p.id IN ({','.join('?' * len(ids))}) ORDER BY p.taken_at",
                                 ids).fetchall()
-            photos = [_photo_summary(conn, r, admin) for r in rows]
+            photos = _photo_summaries(conn, rows, admin)
             photos.sort(key=lambda it: it["id"] != best)  # 추천 사진을 맨 앞에
             out.append({"count": len(g), "best_id": best, "photos": photos})
         return jsonify({"total": len(groups), "page": page, "groups": out, "max_distance": max_distance})
@@ -565,6 +685,7 @@ def api_photo_analyze(photo_id):
             photo_ai.analyze_photo(conn, ai_cfg, photo_id, src, model, comment)
         except photo_ai.LLMError as exc:
             return jsonify({"error": str(exc), "ai": photo_ai.photo_ai_info(conn, row["sha256"])}), 502
+        _invalidate_caches()
         return jsonify({"ai": photo_ai.photo_ai_info(conn, row["sha256"])})
     finally:
         conn.close()
@@ -721,7 +842,7 @@ def api_photo_sensitive():
                ON CONFLICT(sha256) DO UPDATE SET sensitive = excluded.sensitive, updated_at = excluded.updated_at""",
             [(s, sensitive, now) for s in shas])
         conn.commit()
-        _similar_cache.clear()
+        _invalidate_caches()
         return jsonify({"success": True, "updated": len(shas), "sensitive": bool(sensitive)})
     finally:
         conn.close()
@@ -746,7 +867,7 @@ def _default_keepers(frows, ai=None):
 
 
 def _cleanup_result(res, batch):
-    _similar_cache.clear()
+    _invalidate_caches()
     return jsonify({"success": True, "batch": batch, "moved": res["moved"],
                     "skipped": [{"path": p, "reason": r} for p, r in res["skipped"]]})
 
@@ -867,7 +988,7 @@ def api_photo_trash_restore():
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
         res = pix.restore_batch(conn, cfg, batch)
-        _similar_cache.clear()
+        _invalidate_caches()
         return jsonify({"success": True, "restored": res["restored"],
                         "skipped": [{"path": p, "reason": r} for p, r in res["skipped"]]})
     finally:
@@ -900,6 +1021,7 @@ def api_photo_rotate(photo_id):
                ON CONFLICT(sha256) DO UPDATE SET rotation = excluded.rotation, updated_at = excluded.updated_at""",
             (row["sha256"], rotation, datetime.now(timezone.utc).isoformat(timespec="seconds")))
         conn.commit()
+        _invalidate_caches()
         return jsonify({"success": True, "rotation": rotation})
     finally:
         conn.close()
@@ -988,6 +1110,7 @@ def api_photo_like(photo_id):
                ON CONFLICT(sha256) DO UPDATE SET liked = excluded.liked, updated_at = excluded.updated_at""",
             (row["sha256"], liked, datetime.now(timezone.utc).isoformat(timespec="seconds")))
         conn.commit()
+        _invalidate_caches()
         return jsonify({"success": True, "liked": bool(liked)})
     finally:
         conn.close()
@@ -1081,6 +1204,7 @@ def api_photo_notes(photo_id):
         conn.executemany("INSERT INTO photo_links (sha256, url, title, created_at) VALUES (?, ?, ?, ?)",
                          [(sha, u, t, now) for u, t in links])
         conn.commit()
+        _invalidate_caches()
         return jsonify({"success": True, **_user_notes(conn, sha)})
     finally:
         conn.close()
@@ -1140,6 +1264,7 @@ def api_photo_taken_at(photo_id):
             return jsonify({"error": "not found"}), 404
         conn.execute("UPDATE photos SET taken_at = ? WHERE id = ?", (taken_at, photo_id))
         conn.commit()
+        _invalidate_caches()
         # 달력·하루씩 보기에서 이 사진이 들어가는 날짜 (촬영일이 없으면 파일 이름·수정일로 짐작한 날)
         day = conn.execute(f"SELECT {pix.PHOTO_DAY_SQL} FROM photos p WHERE p.id = ?", (photo_id,)).fetchone()[0]
         return jsonify({"success": True, "taken_at": taken_at, "day": day})
@@ -1199,6 +1324,7 @@ def api_photo_bulk_tags():
                          [(s, t) for s in shas for t in add])
         conn.executemany("DELETE FROM photo_tags WHERE sha256 = ? AND tag = ?", [(s, t) for s in shas for t in remove])
         conn.commit()
+        _invalidate_caches()
         return jsonify({"success": True, "photos": len(shas), "added": add, "removed": remove})
     finally:
         conn.close()
@@ -1225,6 +1351,7 @@ def api_photo_bulk_like():
                             ON CONFLICT(sha256) DO UPDATE SET liked = excluded.liked, updated_at = excluded.updated_at""",
                          [(s, liked, now) for s in shas])
         conn.commit()
+        _invalidate_caches()
         return jsonify({"success": True, "photos": len(shas), "liked": bool(liked)})
     finally:
         conn.close()
@@ -1293,6 +1420,7 @@ def api_photo_file_rename(file_id):
             return jsonify({"error": str(exc)}), 400
         except OSError as exc:
             return jsonify({"error": f"이름을 바꾸지 못했습니다: {exc}"}), 500
+        _invalidate_caches()
         return jsonify({"success": True, "rel_path": new_rel})
     finally:
         conn.close()
@@ -1317,6 +1445,7 @@ def api_photo_file_move(file_id):
             return jsonify({"error": str(exc)}), 400
         except OSError as exc:
             return jsonify({"error": f"옮기지 못했습니다: {exc}"}), 500
+        _invalidate_caches()
         return jsonify({"success": True, "rel_path": new_rel})
     finally:
         conn.close()
@@ -1349,6 +1478,7 @@ def api_photo_day_tags(day):
             now = datetime.now(timezone.utc).isoformat(timespec="seconds")
             conn.executemany("INSERT INTO day_tags (date, tag, created_at) VALUES (?, ?, ?)", [(day, t, now) for t in tags])
             conn.commit()
+            _invalidate_caches()
             applied = pix.apply_day_tags(conn, day)
         tags = [r[0] for r in conn.execute("SELECT tag FROM day_tags WHERE date = ? ORDER BY rowid", (day,))]
         photos = conn.execute(f"SELECT COUNT(*) FROM photos p WHERE {pix.PHOTO_DAY_SQL} = ?", (day,)).fetchone()[0]
