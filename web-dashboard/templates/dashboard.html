@@ -1576,6 +1576,8 @@
         <h2>🛠 사진 관리</h2>
         <button type="button" id="photoScanBtn" onclick="photoScanClick()" title="외장하드를 다시 읽어 새로 생기거나 지워진 사진을 반영 (매일 04:30 자동 · 관리자)">🔄 스캔</button>
         <span id="photoScanStatus" class="photo-scan-status" hidden></span>
+        <button type="button" id="photoExifFillBtn" onclick="photoExifFillClick()" title="파일 이름이 YYYY-MM-DD-HH-MM-SS 인데 촬영일(EXIF)이 없는 사진의 원본 파일에 그 시각을 써 넣습니다 (픽셀은 그대로 · 관리자)">📅 파일명 날짜 채우기</button>
+        <span id="photoExifFillStatus" class="photo-scan-status" hidden></span>
         <button type="button" id="photoManageSensitiveBtn" class="photo-lock" onclick="togglePhotoSensitive()">🔒</button>
         <button type="button" id="photoManageAdminBtn" onclick="photoAdminLogin()">관리자</button>
       </div>
@@ -5153,6 +5155,7 @@
     return {
       scan: '스캔 중', transcode: '동영상 변환 중', thumbs: '미리보기 만드는 중',
       rehash: '해시 다시 계산 중', quality: '화질 분석 중', pairs: '비슷한 사진 계산 중',
+      'fill-exif': '파일명 날짜 채우는 중',
     }[job] || '스캔 중';
   }
 
@@ -5219,6 +5222,66 @@
       status.textContent = '';
       btn.textContent = '🔄 스캔';
       btn.title = '외장하드를 다시 읽어 새로 생기거나 지워진 사진을 반영 (매일 04:30 자동)';
+    }
+  }
+
+  // 파일 이름의 시각을 원본 파일 EXIF(DateTimeOriginal)로 채우기 (관리자).
+  // 매체에 있는 원본 파일을 고치는 작업이라 무엇을 하는지 알리고 확인을 받습니다. 오래 걸릴 수 있어 백그라운드로 돌립니다.
+  async function photoExifFillClick() {
+    if (!photoState.admin) {
+      const ok = await adminLogin();
+      if (!ok) return;
+    }
+    const msg = '파일 이름에 시각이 있는데 촬영일(EXIF)이 없는 사진의 원본 파일을 고칩니다.\n\n'
+      + '· 파일 이름의 시각을 촬영일(EXIF DateTimeOriginal)로 넣습니다\n'
+      + '· 사진 화질(픽셀)은 그대로이고 날짜 정보만 추가됩니다\n'
+      + '· 고친 파일은 SHA-256 이 바뀌므로 태그·좋아요·설명도 함께 옮깁니다\n'
+      + '· 한 번 고친 파일은 되돌릴 수 없습니다\n\n'
+      + '진행할까요?';
+    if (!confirm(msg)) return;
+    const resp = await fetch('/api/photos/fill-exif-dates', { method: 'POST' });
+    const data = await readApiJson(resp);
+    if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
+    if (data.already_running || data.started === null) {
+      alert('지금 사진 스캔·정리 작업이 돌고 있습니다. 끝난 뒤 다시 눌러 주세요.');
+      return;
+    }
+    photoState.exifFillStartedAt = Date.now();
+    pollPhotoExifFill();
+  }
+
+  async function pollPhotoExifFill() {
+    clearTimeout(photoState.exifFillTimer);
+    const btn = document.getElementById('photoExifFillBtn');
+    const status = document.getElementById('photoExifFillStatus');
+    let data;
+    try { data = await readApiJson(await fetch('/api/photos/fill-exif-dates/status')); }
+    catch (e) { data = { running: false, log: [] }; }
+    // 시작 직후 몇 초는 잠금을 잡기 전이라 running=false 일 수 있어 기다립니다
+    const starting = photoState.exifFillStartedAt && Date.now() - photoState.exifFillStartedAt < 8000;
+    const last = (data.log || []).slice(-1)[0] || '';
+    if (data.running || starting) {
+      btn.disabled = true;
+      btn.textContent = data.job && data.job !== 'fill-exif' ? '📅 다른 작업 중…' : '📅 채우는 중…';
+      btn.title = last.replace(/^\[.\]\s*/, '').slice(0, 120);
+      status.textContent = '';
+      photoState.exifFillTimer = setTimeout(pollPhotoExifFill, 3000);
+      return;
+    }
+    btn.disabled = false;
+    photoState.exifFillTimer = null;
+    if (photoState.exifFillStartedAt) {
+      photoState.exifFillStartedAt = null;
+      btn.textContent = '✅ 채우기 끝';
+      status.hidden = false;
+      status.textContent = last.replace(/^\[.\]\s*/, '').slice(0, 90);
+      setTimeout(() => { if (!photoState.exifFillTimer) btn.textContent = '📅 파일명 날짜 채우기'; }, 8000);
+      reloadPhotos();
+      loadPhotoFacets();
+    } else {
+      btn.textContent = '📅 파일명 날짜 채우기';
+      btn.title = '파일 이름이 YYYY-MM-DD-HH-MM-SS 인데 촬영일(EXIF)이 없는 사진의 원본 파일에 그 시각을 써 넣습니다 (픽셀은 그대로 · 관리자)';
+      status.hidden = true;
     }
   }
 

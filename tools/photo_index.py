@@ -24,6 +24,9 @@
                                                       # (scan 이 끝나면 별도 백그라운드 작업으로 자동 시작, 로그 logs/video_transcode.log)
     python tools/photo_index.py thumbs [--workers 3]   # 미리보기 썸네일 미리 만들기 (scan 끝에 자동 실행)
     python tools/photo_index.py quality               # 선명도·노출 점수 계산 (비슷한 사진 추천용)
+    python tools/photo_index.py fill-exif-dates [--media SSD] [--dry-run] [--limit N]
+                                                      # 파일 이름에 시각이 있는데 촬영일(EXIF)이 없는 사진의
+                                                      # 원본 파일에 그 시각을 써 넣기 (JPEG·PNG·WebP, 픽셀은 그대로)
     python tools/photo_index.py mark-old [--apply]    # 설정한 해(sensitive_until_year)까지의 사진을 모두 민감 사진으로
 """
 
@@ -33,10 +36,12 @@ import json
 import os
 import re
 import sqlite3
+import struct
 import subprocess
 import sys
 import threading
 import time
+import zlib
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
@@ -706,6 +711,741 @@ def _name_datetime(name):
         return None
 
 
+# ---------------------------------------------------------------- 파일 이름 시각 → EXIF 촬영일
+# 편집 도구·메신저를 거치며 촬영일(EXIF DateTimeOriginal)이 사라져도 파일 이름에는 찍은 시각이 남아 있는
+# 사진이 많습니다 (예: 2019-08-01-15-07-42.jpg). 그 시각을 원본 파일의 EXIF 에 넣습니다.
+#
+# 화질 손실 없이 쓰려고 이미지를 다시 압축하지 않고 메타데이터만 바꿔 끼웁니다.
+#   JPEG : EXIF(APP1) 세그먼트만 새 TIFF 로 바꿈 (없으면 SOI 뒤에 추가). SOS 뒤 픽셀 데이터는 바이트 그대로
+#   PNG  : eXIf 청크만 새 TIFF 로 바꿈 (없으면 IDAT 앞에 추가). IDAT 는 그대로
+#   WebP : EXIF 청크가 이미 있을 때만 그 내용을 바꿈 (없는 파일에 새로 넣으려면 구조를 크게 고쳐야 해 건너뜀)
+#   그 밖(HEIC·TIFF·RAW·GIF 등): 건너뛰고 사유를 알립니다
+# 기존 EXIF(제조사·회전·GPS·MakerNote·썸네일)는 값 그대로 옮기고 위치(오프셋)만 다시 계산합니다.
+EXIF_DATE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+EXIF_DATE_FORMAT = "%Y:%m:%d %H:%M:%S"
+TIFF_TYPE_SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4}
+TAG_IFD_EXIF, TAG_IFD_GPS, TAG_IFD_INTEROP = 0x8769, 0x8825, 0xA005
+TAG_DATETIME_ORIGINAL, TAG_OFFSET_TIME_ORIGINAL = 0x9003, 0x9011
+TAG_THUMB_OFFSET, TAG_THUMB_LENGTH = 0x0201, 0x0202
+_POINTER_TAGS = {TAG_IFD_EXIF, TAG_IFD_GPS, TAG_IFD_INTEROP, TAG_THUMB_OFFSET, TAG_THUMB_LENGTH}
+
+
+def exif_taken_at(path):
+    """파일 EXIF 의 DateTimeOriginal. {"has": 태그가 있는지, "raw": 값, "taken_at": ISO(+오프셋), "error": 사유}.
+    읽는 데는 Pillow 를 씁니다 (JPEG·PNG·WebP·HEIC 모두)."""
+    from PIL import Image, ExifTags
+    try:
+        import pillow_heif
+        pillow_heif.register_heif_opener()
+    except ImportError:
+        pass
+    out = {"has": False, "raw": None, "taken_at": None, "error": None}
+    try:
+        with Image.open(path) as img:
+            exif = img.getexif()
+            try:
+                ifd = exif.get_ifd(ExifTags.IFD.Exif) if exif else {}
+            except Exception:
+                ifd = {}
+            root = exif if exif else {}
+    except Exception as exc:
+        out["error"] = f"{type(exc).__name__}: {exc}"[:200]
+        return out
+    # analyze_image 와 같게 Exif IFD 를 먼저, 없으면 IFD0 의 값도 봅니다 (도구에 따라 IFD0 에 넣기도 합니다)
+    raw = ifd.get(TAG_DATETIME_ORIGINAL)
+    offset = ifd.get(TAG_OFFSET_TIME_ORIGINAL)
+    if raw in (None, b"", ""):
+        raw = root.get(TAG_DATETIME_ORIGINAL)
+    if raw in (None, b"", ""):
+        return out
+    out["has"] = True
+    out["raw"] = _text(raw)
+    out["taken_at"] = _exif_date(raw, offset)
+    return out
+
+
+def _tiff_entries(raw, endian, offset):
+    """TIFF 의 IFD 하나를 읽어 ([{tag, type, count, value(바이트)}], 다음 IFD 오프셋) 을 돌려줍니다."""
+    if offset <= 0 or offset + 2 > len(raw):
+        return [], 0
+    n = struct.unpack_from(endian + "H", raw, offset)[0]
+    entries = []
+    for i in range(n):
+        pos = offset + 2 + 12 * i
+        if pos + 12 > len(raw):
+            break
+        tag, typ, count = struct.unpack_from(endian + "HHI", raw, pos)
+        if typ not in TIFF_TYPE_SIZES or count > (1 << 24):
+            continue  # 알 수 없는 형식의 태그는 옮기지 않습니다
+        size = TIFF_TYPE_SIZES[typ] * count
+        if size <= 4:
+            value = raw[pos + 8:pos + 8 + size]
+        else:
+            voff = struct.unpack_from(endian + "I", raw, pos + 8)[0]
+            value = raw[voff:voff + size] if 0 < voff < len(raw) else b""
+        entries.append({"tag": tag, "type": typ, "count": count, "value": value.ljust(size, b"\x00")})
+    nxt_pos = offset + 2 + 12 * n
+    nxt = struct.unpack_from(endian + "I", raw, nxt_pos)[0] if nxt_pos + 4 <= len(raw) else 0
+    return entries, nxt
+
+
+def _ifd_pointer(entries, tag, endian):
+    """IFD 항목 중 다른 IFD 를 가리키는 태그(0x8769 등)의 오프셋. 없으면 0."""
+    for e in entries:
+        if e["tag"] == tag and e["type"] in (4, 13) and len(e["value"]) >= 4:
+            return struct.unpack(endian + "I", e["value"][:4])[0]
+    return 0
+
+
+def _tiff_tag_map(tiff):
+    """TIFF 의 태그를 {(IFD 이름, 태그): 값 바이트} 로. EXIF 를 다시 만들 때 값이 그대로인지 확인하는 데 씁니다."""
+    if not tiff or tiff[:2] not in (b"II", b"MM"):
+        return {}
+    endian = "<" if tiff[:2] == b"II" else ">"
+    try:
+        if struct.unpack_from(endian + "H", tiff, 2)[0] != 42:
+            return {}
+        ifd0, nxt = _tiff_entries(tiff, endian, struct.unpack_from(endian + "I", tiff, 4)[0])
+        out = {("ifd0", e["tag"]): e["value"] for e in ifd0}
+        exif_ifd, _ = _tiff_entries(tiff, endian, _ifd_pointer(ifd0, TAG_IFD_EXIF, endian))
+        out.update({("exif", e["tag"]): e["value"] for e in exif_ifd})
+        gps_ifd, _ = _tiff_entries(tiff, endian, _ifd_pointer(ifd0, TAG_IFD_GPS, endian))
+        out.update({("gps", e["tag"]): e["value"] for e in gps_ifd})
+        interop_ifd, _ = _tiff_entries(tiff, endian, _ifd_pointer(exif_ifd, TAG_IFD_INTEROP, endian))
+        out.update({("interop", e["tag"]): e["value"] for e in interop_ifd})
+        ifd1, _ = _tiff_entries(tiff, endian, nxt)
+        out.update({("ifd1", e["tag"]): e["value"] for e in ifd1})
+        return out
+    except (struct.error, IndexError, ValueError):
+        return {}
+
+
+def _compose_tiff(endian, ifd0, exif_ifd, gps_ifd, interop_ifd, ifd1, thumb):
+    """IFD 들을 TIFF 바이트로 다시 씁니다. 값이 4바이트보다 긴 태그와 썸네일은 IFD 뒤에 모으고,
+    가리키는 태그(Exif/GPS/Interop IFD, 썸네일)의 오프셋은 새 위치로 채웁니다."""
+    def u32(v):
+        return struct.pack(endian + "I", v)
+
+    ifds = {
+        "ifd0": [e for e in ifd0 if e["tag"] not in (TAG_IFD_EXIF, TAG_IFD_GPS)],
+        "exif": [e for e in exif_ifd if e["tag"] != TAG_IFD_INTEROP],
+        "gps": list(gps_ifd),
+        "interop": list(interop_ifd),
+        "ifd1": [e for e in ifd1 if e["tag"] not in (TAG_THUMB_OFFSET, TAG_THUMB_LENGTH)],
+    }
+    if thumb:
+        ifds["ifd1"].append({"tag": TAG_THUMB_OFFSET, "type": 4, "count": 1, "value": u32(0)})
+        ifds["ifd1"].append({"tag": TAG_THUMB_LENGTH, "type": 4, "count": 1, "value": u32(len(thumb))})
+    if ifds["exif"]:
+        ifds["ifd0"].append({"tag": TAG_IFD_EXIF, "type": 4, "count": 1, "value": u32(0)})
+    if ifds["gps"]:
+        ifds["ifd0"].append({"tag": TAG_IFD_GPS, "type": 4, "count": 1, "value": u32(0)})
+    if ifds["interop"]:
+        ifds["exif"].append({"tag": TAG_IFD_INTEROP, "type": 4, "count": 1, "value": u32(0)})
+    order = ["ifd0", "exif", "gps", "interop", "ifd1"]
+    for key in order:
+        ifds[key].sort(key=lambda e: e["tag"])
+    offsets, pos = {}, 8
+    for key in order:
+        if key != "ifd0" and not ifds[key]:
+            offsets[key] = 0
+            continue
+        offsets[key] = pos
+        pos += 2 + 12 * len(ifds[key]) + 4
+
+    def set_pointer(entries, tag, target):
+        for e in entries:
+            if e["tag"] == tag:
+                e["value"] = u32(target)
+
+    if ifds["exif"]:
+        set_pointer(ifds["ifd0"], TAG_IFD_EXIF, offsets["exif"])
+    if ifds["gps"]:
+        set_pointer(ifds["ifd0"], TAG_IFD_GPS, offsets["gps"])
+    if ifds["interop"]:
+        set_pointer(ifds["exif"], TAG_IFD_INTEROP, offsets["interop"])
+    data = bytearray()
+    data_start = pos
+    for key in order:
+        for e in ifds[key]:
+            if len(e["value"]) > 4:
+                e["offset"] = pos
+                data.extend(e["value"])
+                if len(e["value"]) % 2:
+                    data.extend(b"\x00")
+                pos += len(e["value"]) + len(e["value"]) % 2
+    if thumb:
+        set_pointer(ifds["ifd1"], TAG_THUMB_OFFSET, data_start + len(data))
+        data.extend(thumb)
+    out = bytearray(b"II" if endian == "<" else b"MM")
+    out.extend(struct.pack(endian + "H", 42))
+    out.extend(u32(offsets["ifd0"]))
+    for key in order:
+        entries = ifds[key]
+        if key != "ifd0" and not entries:
+            continue
+        out.extend(struct.pack(endian + "H", len(entries)))
+        for e in entries:
+            out.extend(struct.pack(endian + "HHI", e["tag"], e["type"], e["count"]))
+            if len(e["value"]) <= 4:
+                out.extend(e["value"] + b"\x00" * (4 - len(e["value"])))
+            else:
+                out.extend(u32(e["offset"]))
+        out.extend(u32(offsets["ifd1"] if key == "ifd0" and ifds["ifd1"] else 0))
+    if len(out) != data_start:
+        raise ValueError("EXIF 구조를 다시 만드는 데 실패했습니다")
+    out.extend(data)
+    return bytes(out)
+
+
+def _tiff_with_date(tiff, value):
+    """TIFF(APP1 의 'Exif\\0\\0' 뒤) 에 DateTimeOriginal(value: 'YYYY:MM:DD HH:MM:SS')을 넣은 새 TIFF.
+    tiff 가 비어 있으면 최소 EXIF 를 새로 만듭니다."""
+    if tiff[:2] == b"MM":
+        endian = ">"
+    elif tiff[:2] == b"II":
+        endian = "<"
+    else:
+        endian, tiff = "<", b""
+    thumb = b""
+    if tiff:
+        if struct.unpack_from(endian + "H", tiff, 2)[0] != 42:
+            raise ValueError("EXIF 구조를 이해하지 못했습니다 (TIFF 헤더)")
+        ifd0, nxt = _tiff_entries(tiff, endian, struct.unpack_from(endian + "I", tiff, 4)[0])
+        exif_ifd, _ = _tiff_entries(tiff, endian, _ifd_pointer(ifd0, TAG_IFD_EXIF, endian))
+        gps_ifd, _ = _tiff_entries(tiff, endian, _ifd_pointer(ifd0, TAG_IFD_GPS, endian))
+        interop_ifd, _ = _tiff_entries(tiff, endian, _ifd_pointer(exif_ifd, TAG_IFD_INTEROP, endian))
+        ifd1, _ = _tiff_entries(tiff, endian, nxt)
+        t_off = _ifd_pointer(ifd1, TAG_THUMB_OFFSET, endian)
+        t_len = _ifd_pointer(ifd1, TAG_THUMB_LENGTH, endian)
+        if t_off and t_len and t_off + t_len <= len(tiff):
+            thumb = tiff[t_off:t_off + t_len]
+        else:
+            ifd1 = []   # 썸네일이 없으면 IFD1 도 필요 없습니다
+    else:
+        ifd0, exif_ifd, gps_ifd, interop_ifd, ifd1 = [], [], [], [], []
+    exif_ifd = [e for e in exif_ifd if e["tag"] != TAG_DATETIME_ORIGINAL]
+    exif_ifd.append({"tag": TAG_DATETIME_ORIGINAL, "type": 2, "count": len(value) + 1,
+                     "value": value.encode("ascii", "replace") + b"\x00"})
+    return _compose_tiff(endian, ifd0, exif_ifd, gps_ifd, interop_ifd, ifd1, thumb)
+
+
+def _jpeg_segments(data):
+    """JPEG 의 마커 세그먼트 [(marker, 시작, 끝)] 과 픽셀 데이터(SOS) 시작 위치. SOS 는 마커+길이 바이트부터."""
+    if data[:2] != b"\xff\xd8":
+        raise ValueError("JPEG 파일이 아닙니다")
+    segs, i, sos = [], 2, None
+    while i < len(data):
+        if data[i] != 0xFF:
+            raise ValueError("JPEG 구조를 이해하지 못했습니다")
+        start = i
+        while i < len(data) and data[i] == 0xFF:
+            i += 1
+        if i >= len(data):
+            break
+        marker = data[i]
+        i += 1
+        if marker == 0xDA:      # SOS: 여기서부터 압축된 픽셀 데이터
+            sos = start
+            break
+        if marker == 0xD9:      # EOI
+            segs.append((marker, start, i))
+            break
+        if marker == 0x01 or 0xD0 <= marker <= 0xD8:
+            segs.append((marker, start, i))
+            continue
+        if i + 2 > len(data):
+            raise ValueError("JPEG 세그먼트가 잘렸습니다")
+        ln = struct.unpack_from(">H", data, i)[0]
+        end = i + ln
+        if ln < 2 or end > len(data):
+            raise ValueError("JPEG 세그먼트 길이가 잘못되었습니다")
+        segs.append((marker, start, end))
+        i = end
+    if sos is None:
+        raise ValueError("JPEG 픽셀 데이터(SOS)를 찾지 못했습니다")
+    return segs, sos
+
+
+def _jpeg_exif_tiff(data):
+    """JPEG 의 EXIF(APP1) 세그먼트에서 TIFF 부분. 없으면 b""."""
+    segs, _ = _jpeg_segments(data)
+    for marker, start, end in segs:
+        if marker == 0xE1 and data[start + 4:start + 10] == b"Exif\x00\x00":
+            return data[start + 10:end]
+    return b""
+
+
+def _jpeg_with_exif(data, tiff):
+    """JPEG 의 EXIF(APP1) 세그먼트만 새 TIFF 로 바꿔 끼운 새 바이트. SOS 뒤 픽셀 데이터는 그대로입니다."""
+    segs, sos = _jpeg_segments(data)
+    payload = b"Exif\x00\x00" + tiff
+    if len(payload) + 2 > 0xFFFF:
+        raise ValueError("EXIF 가 너무 커서 JPEG 에 넣을 수 없습니다")
+    seg = b"\xff\xe1" + struct.pack(">H", len(payload) + 2) + payload
+    old = [i for i, (marker, start, end) in enumerate(segs)
+           if marker == 0xE1 and data[start + 4:start + 10] == b"Exif\x00\x00"]
+    out = bytearray(data[:2])
+    if old:
+        first = old[0]
+        for idx, (marker, start, end) in enumerate(segs):
+            if idx == first:
+                out.extend(seg)
+            elif idx not in old:
+                out.extend(data[start:end])
+            # EXIF 세그먼트가 여럿이면 첫 자리에만 새로 씁니다
+    else:
+        insert_at = 0
+        for idx, (marker, start, end) in enumerate(segs):
+            if marker == 0xE0:      # JFIF(APP0) 바로 뒤가 EXIF 의 자리
+                insert_at = idx + 1
+                break
+        placed = False
+        if insert_at >= len(segs):
+            out.extend(seg)
+            placed = True
+        for idx, (marker, start, end) in enumerate(segs):
+            if not placed and idx == insert_at:
+                out.extend(seg)
+                placed = True
+            out.extend(data[start:end])
+    out.extend(data[sos:])
+    return bytes(out)
+
+
+def _png_chunks(data):
+    """PNG 청크 [(종류, 시작, 끝, 본문 시작, 본문 끝)]. 시그니처가 아니면 ValueError."""
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("PNG 파일이 아닙니다")
+    chunks, pos = [], 8
+    while pos + 8 <= len(data):
+        ln = struct.unpack_from(">I", data, pos)[0]
+        typ = data[pos + 4:pos + 8]
+        end = pos + 8 + ln + 4
+        if end > len(data):
+            raise ValueError("PNG 청크가 잘렸습니다")
+        chunks.append((typ, pos, end, pos + 8, pos + 8 + ln))
+        if typ == b"IEND":
+            break
+        pos = end
+    if not chunks:
+        raise ValueError("PNG 청크를 찾지 못했습니다")
+    return chunks
+
+
+def _png_exif_tiff(data):
+    for typ, start, end, ds, de in _png_chunks(data):
+        if typ == b"eXIf":
+            return data[ds:de]
+    return b""
+
+
+def _png_with_exif(data, tiff):
+    """PNG 의 eXIf 청크만 새 TIFF 로 바꿔 끼운 새 바이트. IDAT(픽셀)는 그대로입니다."""
+    chunks = _png_chunks(data)
+
+    def chunk(typ, body):
+        return struct.pack(">I", len(body)) + typ + body + struct.pack(">I", zlib.crc32(typ + body) & 0xFFFFFFFF)
+
+    exif_at = next((i for i, c in enumerate(chunks) if c[0] == b"eXIf"), None)
+    out = bytearray(data[:8])
+    placed = False
+    if exif_at is not None:
+        for i, (typ, start, end, ds, de) in enumerate(chunks):
+            out.extend(chunk(b"eXIf", tiff) if i == exif_at else data[start:end])
+        placed = True
+    else:
+        for typ, start, end, ds, de in chunks:
+            if not placed and typ == b"IDAT":
+                out.extend(chunk(b"eXIf", tiff))
+                placed = True
+            out.extend(data[start:end])
+        if not placed:
+            out.extend(chunk(b"eXIf", tiff))
+    out.extend(data[chunks[-1][2]:])   # IEND 뒤에 남은 바이트
+    return bytes(out)
+
+
+def _webp_chunks(data):
+    if data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        raise ValueError("WebP 파일이 아닙니다")
+    chunks, pos = [], 12
+    while pos + 8 <= len(data):
+        fourcc = data[pos:pos + 4]
+        ln = struct.unpack_from("<I", data, pos + 4)[0]
+        end = pos + 8 + ln + (ln & 1)
+        if end > len(data):
+            raise ValueError("WebP 청크가 잘렸습니다")
+        chunks.append((fourcc, pos, end, pos + 8, pos + 8 + ln))
+        pos = end
+    return chunks
+
+
+def _webp_exif_tiff(data):
+    for fourcc, start, end, ds, de in _webp_chunks(data):
+        if fourcc == b"EXIF":
+            return data[ds:de]
+    return b""
+
+
+def _webp_with_exif(data, tiff):
+    """WebP 의 EXIF 청크를 새 TIFF 로 바꿉니다 (이미 EXIF 가 있는 파일만 — 없으면 구조를 새로 만들어야 함)."""
+    chunks = _webp_chunks(data)
+    if not any(c[0] == b"EXIF" for c in chunks):
+        raise ValueError("WebP 에는 EXIF 를 새로 넣지 않습니다 (이미 있는 파일만 고칩니다)")
+    out = bytearray(data[:12])
+    for fourcc, start, end, ds, de in chunks:
+        if fourcc == b"EXIF":
+            out.extend(b"EXIF" + struct.pack("<I", len(tiff)) + tiff + (b"\x00" if len(tiff) & 1 else b""))
+        else:
+            out.extend(data[start:end])
+    out[4:8] = struct.pack("<I", len(out) - 8)
+    return bytes(out)
+
+
+def _image_format(data):
+    """파일 내용으로 본 형식 (jpeg · png · webp). 확장자가 틀린 파일도 바로 잡습니다."""
+    if data[:2] == b"\xff\xd8":
+        return "jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    raise ValueError("JPEG·PNG·WebP 파일이 아닙니다")
+
+
+def _exif_tiff(data):
+    fmt = _image_format(data)
+    if fmt == "jpeg":
+        return _jpeg_exif_tiff(data)
+    if fmt == "png":
+        return _png_exif_tiff(data)
+    return _webp_exif_tiff(data)
+
+
+def _pixel_fingerprint(data):
+    """픽셀(압축) 데이터만 골라낸 지문. EXIF 를 넣은 뒤 이 값이 같으면 화질 손실이 없습니다."""
+    h = hashlib.sha256()
+    fmt = _image_format(data)
+    if fmt == "jpeg":
+        _, sos = _jpeg_segments(data)
+        h.update(data[sos:])
+    elif fmt == "png":
+        for typ, start, end, ds, de in _png_chunks(data):
+            if typ == b"IDAT":
+                h.update(data[ds:de])
+    else:
+        for fourcc, start, end, ds, de in _webp_chunks(data):
+            if fourcc != b"EXIF":
+                h.update(data[start:end])
+    return h.hexdigest()
+
+
+def write_datetime_original(path, taken_at):
+    """원본 사진 파일의 EXIF DateTimeOriginal 을 taken_at(ISO)으로 씁니다. 픽셀은 다시 압축하지 않습니다.
+    쓰기 전에 확인하고(값 보존·픽셀 동일·다시 읽기) 통과할 때만 임시 파일에서 바꿔 끼웁니다(os.replace).
+    성공하면 {"format", "size", "mtime", "ctime", "taken_at"} — 실패는 ValueError(사유)."""
+    import io as _io
+    from PIL import Image, ExifTags
+    path = Path(path)
+    ext = path.suffix.lower()
+    if ext not in EXIF_DATE_EXTENSIONS:
+        raise ValueError(f"{ext or '확장자 없음'} 형식에는 EXIF 를 직접 쓸 수 없습니다")
+    try:
+        dt = datetime.fromisoformat(taken_at)
+    except ValueError:
+        raise ValueError(f"쓸 수 없는 촬영일입니다: {taken_at}") from None
+    value = dt.strftime(EXIF_DATE_FORMAT)
+    st = path.stat()
+    data = path.read_bytes()
+    fmt = _image_format(data)
+    before = _pixel_fingerprint(data)
+    tiff = _exif_tiff(data)
+    old_tags = _tiff_tag_map(tiff)
+    new_tiff = _tiff_with_date(tiff, value)
+    if fmt == "jpeg":
+        new_data = _jpeg_with_exif(data, new_tiff)
+    elif fmt == "png":
+        new_data = _png_with_exif(data, new_tiff)
+    else:
+        new_data = _webp_with_exif(data, new_tiff)
+    if _pixel_fingerprint(new_data) != before:
+        raise ValueError("픽셀 데이터가 달라져 쓰지 않았습니다")
+    new_tags = _tiff_tag_map(new_tiff)
+    lost = [k for k, v in old_tags.items() if k[1] not in _POINTER_TAGS and new_tags.get(k) != v]
+    if lost:
+        raise ValueError("EXIF 태그를 그대로 옮기지 못해 쓰지 않았습니다: "
+                         + ", ".join(f"0x{t:04x}" for _, t in lost[:5]))
+    try:
+        with Image.open(path) as img:
+            orig = (img.size, img.mode)
+        with Image.open(_io.BytesIO(new_data)) as img:
+            after = (img.size, img.mode)
+            got = _text(img.getexif().get_ifd(ExifTags.IFD.Exif).get(TAG_DATETIME_ORIGINAL))
+    except Exception as exc:
+        raise ValueError(f"EXIF 를 넣은 파일을 다시 읽지 못해 쓰지 않았습니다 ({type(exc).__name__}: {exc})"[:200]) from None
+    if orig != after:
+        raise ValueError("EXIF 를 넣은 뒤 이미지 크기·색상 모드가 달라져 쓰지 않았습니다")
+    if got != value:
+        raise ValueError(f"EXIF 를 넣었지만 촬영일이 {got or '없음'} 으로 읽혀 쓰지 않았습니다")
+    tmp = path.with_name(path.name + ".exif-tmp")
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(new_data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.chmod(tmp, st.st_mode & 0o7777)   # FAT 처럼 권한이 없는 매체는 그대로 둡니다
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    mtime = time.time()
+    os.utime(path, (st.st_atime, mtime))   # 읽은 시각은 그대로, 수정 시각은 내용이 바뀐 지금
+    st2 = path.stat()
+    return {"format": fmt.upper(), "size": st2.st_size,
+            "mtime": datetime.fromtimestamp(st2.st_mtime, timezone.utc).isoformat(timespec="seconds"),
+            "ctime": datetime.fromtimestamp(st2.st_ctime, timezone.utc).isoformat(timespec="seconds"),
+            "taken_at": dt.isoformat()}
+
+
+def _move_content_rows(conn, old_sha, new_sha, copy_only=False):
+    """사진 내용(sha256)에 딸린 기록(태그·AI 분석·좋아요·민감·설명·회전·링크)을 새 내용으로 옮깁니다.
+    copy_only=True 면 옛 기록을 지우지 않습니다 (옛 내용이 다른 사본에도 남아 있을 때). 커밋은 부르는 쪽에서."""
+    if old_sha == new_sha:
+        return
+    old = conn.execute("SELECT sensitive, rotation, liked, note FROM photo_flags WHERE sha256 = ?", (old_sha,)).fetchone()
+    if old:
+        conn.execute(
+            """INSERT INTO photo_flags (sha256, sensitive, rotation, liked, note, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(sha256) DO UPDATE SET
+                   sensitive = MAX(COALESCE(photo_flags.sensitive, 0), COALESCE(excluded.sensitive, 0)),
+                   rotation = COALESCE(photo_flags.rotation, excluded.rotation),
+                   liked = MAX(COALESCE(photo_flags.liked, 0), COALESCE(excluded.liked, 0)),
+                   note = COALESCE(photo_flags.note, excluded.note), updated_at = excluded.updated_at""",
+            (new_sha, old["sensitive"] or 0, old["rotation"] or 0, old["liked"] or 0, old["note"], now_iso()))
+    conn.execute(
+        """INSERT INTO photo_tags (sha256, tag, source) SELECT ?, tag, source FROM photo_tags WHERE sha256 = ?
+           ON CONFLICT(sha256, tag) DO UPDATE SET source =
+               CASE WHEN excluded.source = 'user' THEN 'user' ELSE photo_tags.source END""",
+        (new_sha, old_sha))
+    ai_cols = [r[1] for r in conn.execute("PRAGMA table_info(photo_ai)") if r[1] != "sha256"]
+    conn.execute(
+        f"""INSERT INTO photo_ai (sha256, {', '.join(ai_cols)})
+            SELECT ?, {', '.join(ai_cols)} FROM photo_ai WHERE sha256 = ? ON CONFLICT(sha256) DO NOTHING""",
+        (new_sha, old_sha))
+    conn.execute(
+        """INSERT INTO photo_links (sha256, url, title, created_at)
+           SELECT ?, url, title, created_at FROM photo_links o WHERE o.sha256 = ?
+             AND NOT EXISTS (SELECT 1 FROM photo_links n WHERE n.sha256 = ? AND n.url = o.url) ORDER BY o.id""",
+        (new_sha, old_sha, new_sha))
+    if not copy_only:
+        for table in ("photo_ai", "photo_flags", "photo_tags", "photo_links"):
+            conn.execute(f"DELETE FROM {table} WHERE sha256 = ?", (old_sha,))
+
+
+def _clone_photo_row(conn, src_id, **overrides):
+    """photos 행을 그대로 복사해 새 행을 만듭니다 (overrides 의 컬럼만 바꿈). 새 id 를 돌려줍니다."""
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(photos)") if r[1] != "id"]
+    exprs, params = [], []
+    for c in cols:
+        if c in overrides:
+            exprs.append("?")
+            params.append(overrides[c])
+        else:
+            exprs.append(c)
+    cur = conn.execute(f"INSERT INTO photos ({', '.join(cols)}) SELECT {', '.join(exprs)} FROM photos WHERE id = ?",
+                       params + [src_id])
+    return cur.lastrowid
+
+
+def _drop_photo_if_unreferenced(conn, photo_id):
+    """그 사진을 가리키는 파일 위치가 하나도 없으면 photos 행과 딸린 기록을 지웁니다 (지웠으면 True).
+    같은 내용이 정리함에서 되돌려질 수 있으면 기록은 남겨 둡니다 (지운 사진의 태그·메모는 되돌릴 수 없으므로)."""
+    row = conn.execute("SELECT sha256 FROM photos WHERE id = ?", (photo_id,)).fetchone()
+    if row is None:
+        return False
+    if conn.execute("SELECT 1 FROM photo_files WHERE photo_id = ? LIMIT 1", (photo_id,)).fetchone():
+        return False
+    sha = row["sha256"]
+    conn.execute("DELETE FROM photo_similar_pairs WHERE a = ? OR b = ?", (photo_id, photo_id))
+    conn.execute("DELETE FROM photos WHERE id = ?", (photo_id,))
+    if not conn.execute("SELECT 1 FROM photo_trash WHERE sha256 = ? AND restored_at IS NULL AND purged_at IS NULL",
+                        (sha,)).fetchone():
+        for table in ("photo_ai", "photo_flags", "photo_tags", "photo_links"):
+            conn.execute(f"DELETE FROM {table} WHERE sha256 = ?", (sha,))
+    return True
+
+
+def migrate_content(conn, old_photo_id, new_photo_id):
+    """내용이 바뀐 사진(픽셀은 같고 EXIF 만 바뀐 경우 등)의 기록을 새 내용으로 옮기고,
+    옛 사진 행을 아무 파일도 쓰지 않으면 지웁니다. 커밋은 부르는 쪽에서. 지웠으면 True."""
+    old = conn.execute("SELECT sha256 FROM photos WHERE id = ?", (old_photo_id,)).fetchone()
+    new = conn.execute("SELECT sha256 FROM photos WHERE id = ?", (new_photo_id,)).fetchone()
+    if not old or not new:
+        return False
+    _move_content_rows(conn, old["sha256"], new["sha256"], copy_only=True)
+    return _drop_photo_if_unreferenced(conn, old_photo_id)
+
+
+def sync_exif_change(conn, row, new_sha, size, mtime, ctime, taken_at):
+    """EXIF 를 써서 파일 내용(sha256)이 바뀐 뒤 photos·photo_files 와 내용 기준 표를 맞춥니다 (커밋함).
+    row: photo_files 행(id=file_id, photo_id, sha256). 반환 {"photos": updated|split|merged, "pairs_dirty": bool}
+
+    - 이 파일이 그 내용의 유일한 사본이면 photos 행의 내용·촬영일만 바꿉니다 (사진 id·비슷한 사진 쌍 유지)
+    - 같은 내용의 사진이 이미 DB 에 있으면 그 사진으로 합칩니다 (태그·좋아요·설명은 합쳐서)
+    - 옛 내용이 다른 사본(정리함·연결 안 된 매체)에도 있으면 그 사본의 사진 행은 그대로 두고 이 파일만 새 행으로 뺍니다
+    """
+    old_photo_id, old_sha, fid = row["photo_id"], row["sha256"], row["file_id"]
+    ts = now_iso()
+    same = conn.execute("SELECT id FROM photos WHERE sha256 = ?", (new_sha,)).fetchone()
+    others = conn.execute("SELECT 1 FROM photo_files WHERE photo_id = ? AND id != ? LIMIT 1",
+                          (old_photo_id, fid)).fetchone() is not None
+    pairs_dirty = False
+    if same is not None and same["id"] != old_photo_id:
+        target = same["id"]
+        conn.execute("UPDATE photos SET taken_at = COALESCE(taken_at, ?) WHERE id = ?", (taken_at, target))
+        _move_content_rows(conn, old_sha, new_sha, copy_only=True)
+        new_photo_id, action, pairs_dirty = target, "merged", True
+    elif others:
+        new_photo_id = _clone_photo_row(conn, old_photo_id, sha256=new_sha, size_bytes=size, taken_at=taken_at)
+        _move_content_rows(conn, old_sha, new_sha, copy_only=True)
+        action, pairs_dirty = "split", True
+    else:
+        conn.execute("UPDATE photos SET sha256 = ?, size_bytes = ?, taken_at = ? WHERE id = ?",
+                     (new_sha, size, taken_at, old_photo_id))
+        _move_content_rows(conn, old_sha, new_sha, copy_only=False)
+        new_photo_id, action = old_photo_id, "updated"
+    conn.execute("""UPDATE photo_files SET photo_id = ?, size_bytes = ?, modified_at = ?, changed_at = ?, last_seen_at = ?
+                    WHERE id = ?""", (new_photo_id, size, mtime, ctime, ts, fid))
+    if action == "merged":
+        _drop_photo_if_unreferenced(conn, old_photo_id)   # 합친 뒤 남은 옛 사진 행 정리 (파일 행을 옮긴 뒤에)
+    conn.commit()
+    return {"photos": action, "pairs_dirty": pairs_dirty}
+
+
+def _fill_exif_before_hash(path, ext, db_taken_at=None):
+    """스캔 중 새 파일·바뀐 파일: 촬영일(EXIF)이 없고 이름에 시각이 있으면 그 시각을 EXIF 로 씁니다.
+    채웠으면 write_datetime_original 결과, 아니면 None."""
+    name_dt = _name_datetime(path.name)
+    if not name_dt:
+        return None
+    if db_taken_at and db_taken_at[:19] != name_dt:
+        return None         # DB 에 다른 촬영일이 있으면(사람이 고친 값 등) 파일을 건드리지 않습니다
+    cur = exif_taken_at(path)
+    if cur["error"] or cur["taken_at"]:
+        return None
+    try:
+        return write_datetime_original(path, name_dt)
+    except ValueError as exc:
+        if ext == ".webp" and "EXIF 를 새로 넣지 않습니다" in str(exc):
+            return None     # WebP 는 EXIF 가 이미 있는 파일만 고칩니다 (스캔 로그를 채우지 않게 조용히 건너뜀)
+        print(f"[!] {path.name}: EXIF 촬영일을 쓰지 못했습니다 — {exc}", flush=True)
+        return None
+    except OSError as exc:
+        print(f"[!] {path.name}: EXIF 촬영일을 쓰지 못했습니다 — {exc}", flush=True)
+        return None
+
+
+def fill_exif_file(conn, roots, file_id, dry_run=False):
+    """photo_files 한 행의 파일에 파일 이름의 시각을 EXIF 로 채우고 DB 를 맞춥니다.
+    roots: {매체 이름: 연결된 루트 경로}. 반환 {"status", "reason", "media", "rel_path", "taken_at"}.
+    status: filled | planned | db_only | skipped (사유는 reason)"""
+    row = conn.execute(
+        """SELECT f.id AS file_id, f.photo_id, f.rel_path, f.file_name, f.size_bytes, m.name AS media,
+                  p.sha256, p.taken_at
+           FROM photo_files f JOIN media m ON m.id = f.media_id JOIN photos p ON p.id = f.photo_id
+           WHERE f.id = ?""", (file_id,)).fetchone()
+    if row is None:
+        return {"status": "skipped", "reason": "파일 기록이 없습니다"}
+    out = {"media": row["media"], "rel_path": row["rel_path"]}
+    name = row["file_name"] or row["rel_path"].rsplit("/", 1)[-1]
+    name_dt = _name_datetime(name)
+    if not name_dt:
+        return {**out, "status": "skipped", "reason": "파일 이름에 날짜·시각이 없습니다"}
+    if row["taken_at"]:
+        return {**out, "status": "skipped", "reason": "이미 촬영일이 있습니다"}
+    root = roots.get(row["media"])
+    if root is None:
+        return {**out, "status": "skipped", "reason": "매체가 연결되어 있지 않습니다"}
+    path = (root / row["rel_path"]).resolve()
+    if not _inside(root, path) or not path.is_file():
+        return {**out, "status": "skipped", "reason": "파일이 없습니다"}
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        return {**out, "status": "skipped", "reason": f"파일을 읽지 못했습니다: {exc}"}
+    if row["size_bytes"] is not None and size != row["size_bytes"]:
+        return {**out, "status": "skipped", "reason": "인덱싱 후 파일이 바뀌었습니다 (다시 스캔 필요)"}
+    ext = path.suffix.lower()
+    if ext not in EXIF_DATE_EXTENSIONS:
+        return {**out, "status": "skipped", "reason": f"{ext or '확장자 없음'} 형식에는 EXIF 를 쓸 수 없습니다"}
+    cur = exif_taken_at(path)
+    if cur["error"]:
+        return {**out, "status": "skipped", "reason": f"EXIF 를 읽지 못했습니다 ({cur['error']})"}
+    if cur["taken_at"]:
+        # 파일에는 촬영일이 있는데 DB 에만 없습니다 → 파일은 두고 DB 만 고칩니다
+        if not dry_run:
+            conn.execute("UPDATE photos SET taken_at = ? WHERE id = ?", (cur["taken_at"], row["photo_id"]))
+            conn.commit()
+        return {**out, "status": "db_only", "taken_at": cur["taken_at"]}
+    if dry_run:
+        return {**out, "status": "planned", "taken_at": name_dt}
+    try:
+        res = write_datetime_original(path, name_dt)
+    except (ValueError, OSError) as exc:
+        return {**out, "status": "skipped", "reason": str(exc)[:200]}
+    new_sha = sha256_file(path)
+    sync = sync_exif_change(conn, row, new_sha, res["size"], res["mtime"], res["ctime"], res["taken_at"])
+    return {**out, "status": "filled", "taken_at": res["taken_at"], "format": res["format"],
+            "pairs_dirty": sync["pairs_dirty"]}
+
+
+def cmd_fill_exif_dates(conn, cfg, media_names=None, dry_run=False, limit=0):
+    """촬영일(EXIF DateTimeOriginal)이 없는데 파일 이름에 시각이 있는 사진에 그 시각을 원본 파일에 씁니다.
+    이미 색인된 사진을 대상으로 하며, 원본 파일을 고치므로 --dry-run 으로 먼저 확인하는 것이 좋습니다."""
+    roots = _connected_roots(cfg)
+    if media_names:
+        roots = {name: path for name, path in roots.items() if name in media_names}
+    if not roots:
+        print("[!] 연결된 매체가 없습니다 (config.json 의 photo_index.media 와 연결 상태를 확인하세요)")
+        return 0
+    rows = conn.execute(
+        """SELECT f.id AS file_id FROM photos p JOIN photo_files f ON f.photo_id = p.id
+           JOIN media m ON m.id = f.media_id
+           WHERE p.taken_at IS NULL AND COALESCE(p.media_type, 'image') = 'image' AND f.missing = 0
+           ORDER BY p.id, f.id""").fetchall()
+    print(f"[*] 촬영일 없는 사진의 파일 {len(rows):,}개를 봅니다 (매체: {', '.join(sorted(roots))})"
+          + (" — 미리보기" if dry_run else ""))
+    stats, reasons = Counter(), Counter()
+    dirty = False       # 사진 행이 새로 생기거나 합쳐졌으면 비슷한 사진 쌍을 다시 계산합니다
+    t0 = time.time()
+    for r in rows:
+        if limit and stats["filled"] + stats["planned"] + stats["db_only"] >= limit:
+            break
+        res = fill_exif_file(conn, roots, r["file_id"], dry_run=dry_run)
+        stats[res["status"]] += 1
+        dirty = dirty or bool(res.get("pairs_dirty"))
+        if res["status"] in ("filled", "planned", "db_only"):
+            print(f"  [{res['status']}] {res.get('media')}:{res.get('rel_path')} → {res.get('taken_at')}", flush=True)
+        else:
+            reasons[res.get("reason") or "?"] += 1
+            if sum(reasons.values()) <= 15:
+                print(f"  [건너뜀] {res.get('media')}:{res.get('rel_path')} — {res.get('reason')}", flush=True)
+    print(f"[+] {'미리보기' if dry_run else '완료'} ({time.time() - t0:.0f}초): "
+          + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
+    for reason, n in reasons.most_common(6):
+        print(f"    건너뜀 {n:,}개 — {reason}")
+    if dirty:
+        compute_similar_pairs(conn)   # 내용이 바뀌어 사진 행이 나뉘거나 합쳐졌습니다
+    return 0
+
+
 def ffprobe(path):
     """ffprobe 결과(dict). ffprobe 가 없거나 실패하면 None."""
     import shutil
@@ -1115,6 +1855,20 @@ def scan_medium(conn, m, cfg, limit=0, force=False):
             stats["unchanged"] += 1
         else:
             conn.commit()  # 해시·분석(큰 동영상은 수십 초) 동안 쓰기 잠금을 잡지 않게 → 대시보드의 좋아요·정리가 막히지 않음
+            # 촬영일(EXIF)이 없는데 파일 이름에 시각이 있으면 원본에 그 시각을 먼저 써 넣고 해시합니다
+            # (픽셀은 그대로라 다시 분석할 필요 없이 analyze_image 가 촬영일을 읽어 갑니다)
+            filled = None
+            if ext in EXIF_DATE_EXTENSIONS and cfg.get("fill_exif_dates", True):
+                db_taken = None
+                if prev and prev[2]:
+                    got = conn.execute("SELECT taken_at FROM photos WHERE id = ?", (prev[2],)).fetchone()
+                    db_taken = got["taken_at"] if got else None
+                filled = _fill_exif_before_hash(path, ext, db_taken)
+                if filled:
+                    stats["exif_filled"] += 1
+                    st = path.stat()
+                    mtime = datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(timespec="seconds")
+                    ctime = datetime.fromtimestamp(st.st_ctime, timezone.utc).isoformat(timespec="seconds")
             try:
                 digest = sha256_file(path)
             except OSError as exc:
@@ -1148,8 +1902,16 @@ def scan_medium(conn, m, cfg, limit=0, force=False):
                        changed_at=excluded.changed_at, missing=0, last_seen_at=excluded.last_seen_at""",
                 (photo_id, media_id, rel, path.name, ext, st.st_size, mtime, ctime, ts, ts),
             )
-            if prev and prev[2] and prev[2] != photo_id and carry_flags(conn, prev[2], photo_id):
-                stats["flags_carried"] += 1
+            if prev and prev[2] and prev[2] != photo_id:
+                if filled:
+                    # 픽셀은 그대로고 EXIF 만 바뀐 경우: 태그·AI 분석·좋아요·설명·회전까지 새 내용으로 옮깁니다
+                    if migrate_content(conn, prev[2], photo_id):
+                        stats["restructured"] += 1
+                    # 같은 내용이 이미 있던 사진에 합쳐진 경우 그 사진의 촬영일도 채워 둡니다
+                    conn.execute("UPDATE photos SET taken_at = COALESCE(taken_at, ?) WHERE id = ?",
+                                 (filled["taken_at"], photo_id))
+                elif carry_flags(conn, prev[2], photo_id):
+                    stats["flags_carried"] += 1
             conn.commit()
             stats["processed"] += 1
         if n % 200 == 0:
@@ -1196,7 +1958,8 @@ def scan_medium(conn, m, cfg, limit=0, force=False):
     conn.commit()
     print(f"[+] {m['name']} 완료 ({time.time() - t0:.0f}초): " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
     # 비슷한 사진 쌍은 사진이 새로 생기거나 없어졌을 때만 다시 계산
-    return stats["new_photos"] > 0 or stats.get("newly_missing", 0) > 0 or stats.get("deleted_photos", 0) > 0
+    return (stats["new_photos"] > 0 or stats.get("newly_missing", 0) > 0 or stats.get("deleted_photos", 0) > 0
+            or stats.get("restructured", 0) > 0)
 
 
 # ---------------------------------------------------------------- 정리 (격리 폴더로 이동 / 되돌리기)
@@ -1990,6 +2753,10 @@ def main():
     p_v.add_argument("--limit", type=int, default=0)
     p_q = sub.add_parser("quality", help="선명도·노출 점수가 없는 사진을 계산 (비슷한 사진 추천용)")
     p_q.add_argument("--limit", type=int, default=0)
+    p_fill = sub.add_parser("fill-exif-dates", help="파일 이름의 시각을 원본 사진 EXIF(DateTimeOriginal)로 채우기")
+    p_fill.add_argument("--media", action="append", help="이 이름의 매체만 (여러 번 가능)")
+    p_fill.add_argument("--dry-run", action="store_true", help="바꿀 파일만 보여 주고 원본은 건드리지 않음")
+    p_fill.add_argument("--limit", type=int, default=0, help="최대 처리 수 (테스트용)")
     p_sim = sub.add_parser("similar")
     p_sim.add_argument("--max-distance", type=int, default=6)
     p_sim.add_argument("--limit", type=int, default=20)
@@ -2010,8 +2777,8 @@ def main():
             print(f"[i] 동영상 변환이 이미 실행 중이라 건너뜁니다 ({TRANSCODE_LOCK})")
             return 0
         print(f"[*] {datetime.now().isoformat(timespec='seconds')} {args.cmd} 시작", flush=True)
-    elif args.cmd in ("scan", "rehash", "quality", "pairs", "thumbs"):
-        lock = acquire_scan_lock(args.cmd)
+    elif args.cmd in ("scan", "rehash", "quality", "pairs", "thumbs") or (args.cmd == "fill-exif-dates" and not args.dry_run):
+        lock = acquire_scan_lock("fill-exif" if args.cmd == "fill-exif-dates" else args.cmd)
         if lock is None:
             print(f"[i] 다른 사진 스캔이 실행 중이라 건너뜁니다 ({SCAN_LOCK})")
             return 0
@@ -2055,6 +2822,8 @@ def main():
         cmd_rehash(conn, cfg, args.limit)
     elif args.cmd == "quality":
         cmd_quality(conn, cfg, args.limit)
+    elif args.cmd == "fill-exif-dates":
+        cmd_fill_exif_dates(conn, cfg, args.media, args.dry_run, args.limit)
     elif args.cmd == "thumbs":
         cmd_thumbs(conn, cfg, args.workers, args.limit)
     elif args.cmd == "transcode":

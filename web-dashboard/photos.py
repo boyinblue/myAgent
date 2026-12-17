@@ -1186,6 +1186,49 @@ def api_photo_scan_status():
                     "ai_running": pix._lock_holder(photo_ai.AI_LOCK) is not None})
 
 
+# ---------------------------------------------------------------- 파일 이름 시각 → EXIF 촬영일
+# 파일 이름이 YYYY-MM-DD-HH-MM-SS 인데 촬영일(EXIF)이 없는 사진의 *원본 파일*에 그 시각을 써 넣습니다.
+# 픽셀은 다시 압축하지 않지만 매체의 파일 자체를 고치는 작업이라 관리자만, 확인을 받고 실행합니다.
+EXIF_FILL_LOG = PROJECT_ROOT / "logs" / "photo_exif_fill.log"
+
+
+def _exif_fill_log_tail(n=6):
+    try:
+        with open(EXIF_FILL_LOG, "rb") as fh:
+            fh.seek(0, 2)
+            fh.seek(max(0, fh.tell() - 8192))
+            lines = fh.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return []
+    return [l for l in lines if l.startswith("[")][-n:]
+
+
+@bp.route("/api/photos/fill-exif-dates", methods=["POST"])
+def api_photo_fill_exif_dates():
+    """파일 이름의 시각을 원본 파일 EXIF(DateTimeOriginal)로 채우는 작업을 백그라운드로 시작 (관리자)."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    if pix.scan_running():
+        return jsonify({"success": True, "already_running": True})
+    try:
+        how = pix.run_background("myagent-photo-exif", EXIF_FILL_LOG,
+                                 [sys.executable, "-u", str(Path(pix.__file__).resolve()), "fill-exif-dates"])
+    except Exception as exc:
+        return jsonify({"error": f"EXIF 촬영일 채우기를 시작하지 못했습니다: {exc}"}), 500
+    return jsonify({"success": True, "started": how})
+
+
+@bp.route("/api/photos/fill-exif-dates/status")
+def api_photo_fill_exif_status():
+    denied = _require_admin()
+    if denied:
+        return denied
+    job = pix.scan_job()
+    return jsonify({"running": job is not None, "job": job and job["job"], "since": job and job["since"],
+                    "log": _exif_fill_log_tail()})
+
+
 # ---------------------------------------------------------------- 좋아요 · 폴더별 보기 · 중복 폴더
 
 @bp.route("/api/photos/<int:photo_id>/like", methods=["POST"])
