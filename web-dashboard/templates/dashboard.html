@@ -261,6 +261,13 @@
     .photo-lock { margin-left: auto; font-size: 16px; padding: 2px 8px; background: #fff; border: 1px solid #cbd5e1; border-radius: 6px; cursor: pointer; }
     .photo-lock.on { background: #fef3c7; border-color: #f59e0b; }
     .photo-lock + #photoAdminLoginBtn { margin-left: 0 !important; }
+    .photo-lock + #photoManageAdminBtn { margin-left: 0 !important; }
+    /* 사진 관리 페이지(같은 사진·비슷한 사진 정리, 휴지통, 스캔): 사진 탭의 🛠 사진 관리 버튼으로 엽니다 */
+    #tab-photo-manage { background: #f8fafc; padding-bottom: 30px; }
+    .photo-manage-head { padding: 20px 30px 0; margin-bottom: 10px; }
+    .photo-manage-head h2 { margin: 0 8px; font-size: 22px; }
+    .photo-manage-open { background: #0f172a; color: #fff; }
+    .photo-manage-open:hover { background: #1e293b; }
     .photo-tag-card .cover { position: relative; }
     .photo-tag-card .mine { display: inline-block; background: #dcfce7; color: #166534; border-radius: 8px; padding: 0 6px; font-size: 11px; margin-left: 4px; }
     #tab-day { padding: 20px 30px 30px; background: #f8fafc; }
@@ -1498,17 +1505,13 @@
       <div class="photo-panel">
         <div class="photo-modes">
           <button type="button" class="photo-mode active" data-mode="all" onclick="setPhotoMode('all')">전체</button>
-          <button type="button" class="photo-mode" data-mode="duplicates" onclick="setPhotoMode('duplicates')">같은 사진</button>
-          <button type="button" class="photo-mode" data-mode="similar" onclick="setPhotoMode('similar')">비슷한 사진</button>
           <button type="button" class="photo-mode" data-mode="days" onclick="setPhotoMode('days')">📅 하루씩</button>
           <button type="button" class="photo-mode" data-mode="folders" onclick="setPhotoMode('folders')">📁 폴더</button>
           <button type="button" class="photo-mode" data-mode="tags" onclick="setPhotoMode('tags')">🏷 태그</button>
           <button type="button" class="photo-mode" data-mode="map" onclick="setPhotoMode('map')">🗺 지도</button>
-          <button type="button" class="photo-mode" data-mode="trash" id="photoTrashModeBtn" style="display:none;" onclick="setPhotoMode('trash')">🗑 정리함</button>
+          <button type="button" class="photo-manage-open" id="photoManageOpenBtn" onclick="openPhotoManagePage()" title="같은 사진 정리 · 비슷한 사진 정리 · 휴지통 · 스캔">🛠 사진 관리</button>
           <span class="photo-admin" id="photoAdminBar" style="display:none;">
             <button type="button" id="photoFolderMarkBtn" onclick="markFolderSensitive()" title="선택한 폴더의 모든 사진">🔒 폴더 전체 민감 지정</button>
-            <button type="button" id="photoScanBtn" onclick="startPhotoScan()" title="외장하드를 다시 읽어 새로 생기거나 지워진 사진을 반영 (매일 04:30 자동)">🔄 스캔</button>
-            <span id="photoScanStatus" class="photo-scan-status" hidden></span>
           </span>
           <button type="button" id="photoSensitiveBtn" class="photo-lock" onclick="togglePhotoSensitive()">🔒</button>
           <button type="button" id="photoAdminLoginBtn" onclick="photoAdminLogin()" style="margin-left:auto;">관리자</button>
@@ -1552,6 +1555,27 @@
           </select>
           <label class="photo-date"><input type="checkbox" id="photoTagMine" onchange="renderTagList()"> 내가 붙인 태그만</label>
         </div>
+        <div id="photoResults"></div>
+        <div class="photo-more"><button type="button" id="photoMoreBtn" style="display:none;" onclick="loadMorePhotos()">더 보기</button></div>
+      </div>
+    </section>
+
+    <!-- 사진 관리 페이지: 사진 탭의 🛠 사진 관리 버튼으로 엽니다. 같은 사진 정리·비슷한 사진 정리·휴지통·스캔 -->
+    <section class="tab-panel" id="tab-photo-manage">
+      <div class="day-header photo-manage-head">
+        <button type="button" onclick="backToPhotos()">← 사진으로</button>
+        <h2>🛠 사진 관리</h2>
+        <button type="button" id="photoScanBtn" onclick="photoScanClick()" title="외장하드를 다시 읽어 새로 생기거나 지워진 사진을 반영 (매일 04:30 자동 · 관리자)">🔄 스캔</button>
+        <span id="photoScanStatus" class="photo-scan-status" hidden></span>
+        <button type="button" id="photoManageSensitiveBtn" class="photo-lock" onclick="togglePhotoSensitive()">🔒</button>
+        <button type="button" id="photoManageAdminBtn" onclick="photoAdminLogin()">관리자</button>
+      </div>
+      <div class="photo-panel" style="padding-top:0;">
+        <div class="photo-modes">
+          <button type="button" class="photo-mode" data-mode="duplicates" onclick="setPhotoMode('duplicates')">👯 같은 사진 정리</button>
+          <button type="button" class="photo-mode" data-mode="similar" onclick="setPhotoMode('similar')">🪞 비슷한 사진 정리</button>
+          <button type="button" class="photo-mode" data-mode="trash" id="photoManageTrashBtn" style="display:none;" onclick="setPhotoMode('trash')">🗑 휴지통</button>
+        </div>
         <div class="photo-filters" id="photoSimilarFilters" style="display:none;">
           <label>비슷한 정도
             <select id="photoDistance" onchange="reloadPhotos()">
@@ -1559,8 +1583,8 @@
             </select>
           </label>
         </div>
-        <div id="photoResults"></div>
-        <div class="photo-more"><button type="button" id="photoMoreBtn" style="display:none;" onclick="loadMorePhotos()">더 보기</button></div>
+        <div id="photoManageResults"></div>
+        <div class="photo-more"><button type="button" id="photoManageMoreBtn" style="display:none;" onclick="loadMorePhotos()">더 보기</button></div>
       </div>
     </section>
 
@@ -1792,7 +1816,9 @@
     const day = location.hash.match(/^#day=(\d{4}-\d{2}-\d{2})$/);
     if (day) return openDayPage(day[1], false);
     const name = location.hash.slice(1);
-    const tab = [...document.querySelectorAll('.primary-tab')].some((b) => b.dataset.tab === name) ? name : 'dashboard';
+    // 사진 관리 페이지(#photo-manage)는 메뉴에는 없지만 주소로 바로 열 수 있습니다
+    const known = [...document.querySelectorAll('.primary-tab')].map((b) => b.dataset.tab).concat(['photo-manage']);
+    const tab = known.includes(name) ? name : 'dashboard';
     // 새로고침 직후에는 이미 로그인한 관리자인지 먼저 확인해 비밀번호를 다시 묻지 않습니다
     if (tab === 'settings' && !window.dashboardAdminAuthenticated) await refreshPhotoAdmin();
     switchTab(tab, false);
@@ -1811,6 +1837,9 @@
     document.querySelectorAll('.tab-panel').forEach((panel) => {
       panel.classList.toggle('active', panel.id === `tab-${tabName}`);
     });
+    // 날짜 페이지·사진 관리 페이지는 메뉴에서 들어간 하위 화면이라, 그 메뉴(Contents·Photos)를 켜 둡니다
+    const primaryFor = { day: 'contents', 'photo-manage': 'photos' }[tabName];
+    if (primaryFor) document.querySelector(`.primary-tab[data-tab="${primaryFor}"]`)?.classList.add('active');
     if (push) syncTabUrl();
 
     if (window.office) window.office.setActive(tabName === 'dashboard');
@@ -1820,8 +1849,14 @@
     } else if (tabName === 'contents') {
       if (!keywordState.loaded) loadKeywords();
     } else if (tabName === 'photos') {
+      // 사진 관리 페이지에서 돌아왔으면 그 전에 보던 보기(전체·하루씩 등)로
+      if (PHOTO_MANAGE_MODES.includes(photoState.mode)) setPhotoMode(photoBrowseMode());
       initPhotos();
-      placeFirstPhotoCursor('photoResults');   // 이미 불러 둔 목록으로 돌아온 경우
+      placeFirstPhotoCursor(photoResultsEl().id);   // 이미 불러 둔 목록으로 돌아온 경우
+    } else if (tabName === 'photo-manage') {
+      setPhotoMode(PHOTO_MANAGE_MODES.includes(photoState.manageMode) ? photoState.manageMode : 'duplicates');
+      initPhotos();
+      placeFirstPhotoCursor(photoResultsEl().id);
     } else if (tabName === 'history') {
       window.historyTab.open();
     } else if (tabName === 'statistics') {
@@ -1890,7 +1925,8 @@
     if (document.getElementById('tab-settings').classList.contains('active')) switchTab('dashboard');
     loadHomeHealth();
     if (wasSensitive) refreshSensitiveViews();
-    else if (photoState.initialized) reloadPhotos();
+    // 휴지통은 관리자만 볼 수 있으므로, 로그아웃했으면 같은 사진 정리로 돌아갑니다
+    else if (photoState.initialized) { if (photoState.mode === 'trash') setPhotoMode('duplicates'); else reloadPhotos(); }
   }
 
   function closeAdminLogin(result) {
@@ -3104,7 +3140,26 @@
   }
 
   // ---------------- Photos 탭 ----------------
-  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, selecting: false, selected: new Set(), facets: null, groups: [], rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, folders: null, overlaps: [] };
+  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, selecting: false, selected: new Set(), facets: null, groups: [], rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates' };
+
+  // 사진은 두 화면에 그립니다. 사진 탭(#tab-photos)은 보기(전체·하루씩·폴더·태그·지도),
+  // 사진 관리 페이지(#tab-photo-manage)는 정리(같은 사진·비슷한 사진·휴지통). 지금 보이는 쪽에만 그립니다
+  const PHOTO_MANAGE_MODES = ['duplicates', 'similar', 'trash'];
+  function onPhotoManagePage() { return document.getElementById('tab-photo-manage').classList.contains('active'); }
+  function photoResultsEl() { return document.getElementById(onPhotoManagePage() ? 'photoManageResults' : 'photoResults'); }
+  function photoMoreBtnEl() { return document.getElementById(onPhotoManagePage() ? 'photoManageMoreBtn' : 'photoMoreBtn'); }
+  // 사진 탭으로 돌아갈 때 보던 보기 방식 (정리 모드였으면 그 전에 보던 보기로)
+  function photoBrowseMode() {
+    const m = photoState.prevBrowseMode;
+    return !m || PHOTO_MANAGE_MODES.includes(m) ? 'all' : m;
+  }
+  function openPhotoManagePage(mode = null) {
+    if (PHOTO_MANAGE_MODES.includes(mode)) photoState.manageMode = mode;
+    else photoState.manageMode = photoState.manageMode || 'duplicates';
+    switchTab('photo-manage');
+    window.scrollTo(0, 0);
+  }
+  function backToPhotos() { switchTab('photos'); }
 
   function photoParams(extra = {}) {
     const p = new URLSearchParams();
@@ -3184,14 +3239,18 @@
     document.getElementById('homeHealthRefresh').style.display = photoState.admin ? '' : 'none';
     document.getElementById('photoAdminBar').style.display = photoState.admin ? 'inline-flex' : 'none';
     document.getElementById('photoAdminLoginBtn').style.display = photoState.admin ? 'none' : '';
-    document.getElementById('photoTrashModeBtn').style.display = photoState.admin ? '' : 'none';
+    document.getElementById('photoManageAdminBtn').style.display = photoState.admin ? 'none' : '';
+    document.getElementById('photoManageTrashBtn').style.display = photoState.admin ? '' : 'none';
     photoState.adminChecked = true;
     renderPhotoLock();
   }
 
   async function photoAdminLogin() {
     const ok = await adminLogin();
-    if (ok && photoState.initialized) { await loadPhotoFacets(); reloadPhotos(); }
+    if (!ok) return;
+    if (!photoState.initialized) { initPhotos(); return; }
+    await loadPhotoFacets();
+    reloadPhotos();
   }
 
   async function initPhotos() {
@@ -3386,6 +3445,12 @@
   }
 
   function setPhotoMode(mode) {
+    if (PHOTO_MANAGE_MODES.includes(mode)) {
+      if (!PHOTO_MANAGE_MODES.includes(photoState.mode)) photoState.prevBrowseMode = photoState.mode;
+      photoState.manageMode = mode;
+    } else {
+      photoState.prevBrowseMode = mode;
+    }
     photoState.mode = mode;
     document.querySelectorAll('.photo-mode').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
     document.getElementById('photoFilters').style.display = ['all', 'map', 'days'].includes(mode) ? 'flex' : 'none';
@@ -3462,7 +3527,7 @@
   }
 
   async function renderFolderList() {
-    const results = document.getElementById('photoResults');
+    const results = photoResultsEl();
     if (!photoState.folders) {
       const data = await readApiJson(await fetch(`/api/photos/folders?${photoParams()}`));
       photoState.folders = data.folders || [];
@@ -3486,7 +3551,7 @@
 
   // 태그별 보기: 태그마다 표지 사진과 사진 수. 누르면 그 태그 사진만 봅니다
   async function renderTagList() {
-    const results = document.getElementById('photoResults');
+    const results = photoResultsEl();
     if (!photoState.tags) {
       const data = await readApiJson(await fetch(`/api/photos/tags?${photoParams()}`));
       photoState.tags = data.tags || [];
@@ -3562,11 +3627,12 @@
   }
 
   function reloadPhotos() {
-    document.getElementById('photoMoreBtn').style.display = 'none';
+    const results = photoResultsEl();
+    photoMoreBtnEl().style.display = 'none';
     photoState.page = 1;
     photoState.groups = [];
     clearPhotoSelection();
-    document.getElementById('photoResults').innerHTML = '<p style="color:#64748b;">불러오는 중...</p>';
+    results.innerHTML = '<p style="color:#64748b;">불러오는 중...</p>';
     if (photoState.admin) loadPhotoFacets();
     loadMorePhotos(true);
   }
@@ -3602,8 +3668,8 @@
     }
     photoState.loading = true;
     document.getElementById('photoLoadError')?.remove();
-    const results = document.getElementById('photoResults');
-    const moreBtn = document.getElementById('photoMoreBtn');
+    const results = photoResultsEl();
+    const moreBtn = photoMoreBtnEl();
     try {
       let url, html = '', hasMore = false;
       if (photoState.mode === 'all') {
@@ -3619,7 +3685,7 @@
         const data = await readApiJson(await fetch(url));
         if (photoState.reloadPending) return;
         if (reset) results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">내용이 완전히 같은 사진(SHA-256) ${data.total.toLocaleString()}장 — 큰 파일부터</p>` +
-          (photoState.admin ? `<p class="photo-cleanup-note">● 표시한 파일을 남기고 나머지를 정리함(🗑)으로 옮깁니다. 매체마다 한 개는 항상 남고, 정리함에서 되돌릴 수 있습니다.
+          (photoState.admin ? `<p class="photo-cleanup-note">● 표시한 파일을 남기고 나머지를 휴지통(🗑)으로 옮깁니다. 매체마다 한 개는 항상 남고, 휴지통에서 되돌릴 수 있습니다.
             <button type="button" onclick="cleanupAllDuplicates()">보이는 묶음 모두 정리</button></p>` : '');
         html = data.groups.map(duplicateGroupHtml).join('');
         results.insertAdjacentHTML('beforeend', html);
@@ -3655,7 +3721,7 @@
       if (photoState.reloadPending) return;
       photoState.page += 1;
       moreBtn.style.display = hasMore ? '' : 'none';
-      if (reset) placeFirstPhotoCursor('photoResults');
+      if (reset) placeFirstPhotoCursor(results.id);
       // 불러온 뒤에도 '더 보기'가 화면 가까이 있으면 (큰 화면) 이어서 더 불러옵니다
       if (isMoreBtnNear(moreBtn)) setTimeout(() => loadMorePhotos(), 0);
     } catch (e) {
@@ -3696,7 +3762,7 @@
 
   function setupPhotoAutoMore() {
     if (!('IntersectionObserver' in window)) return;
-    [['photoMoreBtn', () => loadMorePhotos()], ['dayPhotoMore', () => renderDayPhotos(false)]].forEach(([id, load]) => {
+    [['photoMoreBtn', () => loadMorePhotos()], ['photoManageMoreBtn', () => loadMorePhotos()], ['dayPhotoMore', () => renderDayPhotos(false)]].forEach(([id, load]) => {
       new IntersectionObserver((entries) => {
         if (entries[entries.length - 1].isIntersecting) load();
       }, { rootMargin: `${PHOTO_MORE_MARGIN}px 0px` }).observe(document.getElementById(id));
@@ -4048,7 +4114,7 @@
 
   async function bulkDeleteSelected() {
     const ids = [...photoState.selected];
-    if (!confirm(`고른 사진 ${ids.length}장을 삭제할까요?\n\n사진의 모든 사본 파일을 각 매체의 정리함(.photo_trash)으로 옮깁니다.\n사진 탭의 🗑 정리함에서 되돌릴 수 있습니다.`)) return;
+    if (!confirm(`고른 사진 ${ids.length}장을 삭제할까요?\n\n사진의 모든 사본 파일을 각 매체의 정리함(.photo_trash)으로 옮깁니다.\n🛠 사진 관리 → 🗑 휴지통에서 되돌릴 수 있습니다.`)) return;
     try {
       const data = await postJson('/api/photos/bulk/delete', { ids });
       alert(cleanupSummary(data));
@@ -4720,7 +4786,7 @@
     const last = liveCount <= 1;
     if (!confirm(`${label}\n\n이 파일을 정리함(.photo_trash)으로 옮길까요?` +
       (last ? '\n이 사진의 마지막 파일이라 사진이 목록에서 사라집니다.' : `\n같은 사진의 다른 사본 ${liveCount - 1}개는 그대로 남습니다.`) +
-      '\n사진 탭의 🗑 정리함에서 되돌릴 수 있습니다.')) return;
+      '\n🛠 사진 관리 → 🗑 휴지통에서 되돌릴 수 있습니다.')) return;
     try {
       await postJson(`/api/photos/files/${fileId}/delete`, {});
     } catch (e) { alert('❌ ' + e.message); return; }
@@ -4840,6 +4906,16 @@
     if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
     photoState.scanStartedAt = Date.now();
     pollPhotoScan();
+  }
+
+  // 스캔 버튼: 관리자가 아니면 먼저 관리자 로그인을 받습니다 (스캔은 서버 쪽 파일을 다시 읽는 관리자 작업)
+  async function photoScanClick() {
+    if (!photoState.admin) {
+      const ok = await adminLogin();
+      if (!ok) return;
+    }
+    if (!photoState.initialized) await initPhotos();
+    startPhotoScan();
   }
 
   async function pollPhotoScan() {
