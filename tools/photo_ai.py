@@ -9,6 +9,9 @@
 - 이미 분석한 사진은 건너뛰므로 중간에 멈춰도 다시 실행하면 이어서 합니다.
 - config.json 의 photo_ai.skip_sensitive 가 true(기본)면 민감 사진(photo_flags.sensitive)은 건너뜁니다.
 - 분석 결과 사람이 안 찍힌 사진(키워드에 인물·증명사진·사람이 없음)이면 AI 가 붙은 민감 표시를 풉니다.
+- AI 로 만든 이미지·동영상이면 키워드에 'AI생성' 이 붙습니다 (EXIF Software·XMP 에 ComfyUI·Stable Diffusion
+  같은 도구 이름이 남아 있으면 모델이 빠뜨려도 반드시 붙입니다).
+- AI 가 민감 표시를 붙이거나 푼 일은 자동 처리 기록(photo_auto_log, logs/photo_auto.log)에 남습니다.
 
 사용법:
     python tools/photo_ai.py models                      # LLM Dashboard 모델 목록과 상태
@@ -84,6 +87,7 @@ tags 규칙:
 - 탁자·의자·바닥·벽·창문·손·옷·조명 같은 어느 사진에나 있는 것, 색깔, 분위기·감정(미소, 행복 등), '사진'·'모습' 같은 말은 쓰지 말 것
 - category·people·place·activity 에 이미 쓴 단어는 다시 쓰지 말 것
 - 증명사진·여권사진·신분증사진처럼 한 사람의 얼굴이 정면으로 화면에 크게 클로즈업되어 있으면 tags 에 반드시 '증명사진' 을 포함할 것
+- AI로 생성·합성한 이미지나 동영상(AI 특유의 질감·구도·문자 왜곡·메타데이터·워터마크 등으로 AI 생성물로 보이면) tags 에 반드시 'AI생성' 을 포함할 것
 
 sensitive 규칙:
 - 사진에 나체·알몸이 보이면 true 로 답해 (목욕·탈의·수영장·침실에서 옷을 벗은 모습, 성기·가슴·엉덩이 같은 신체 노출이 보이는 경우).
@@ -96,6 +100,7 @@ HINT_PROMPT = """
 참고 정보 (사진을 보관한 폴더·파일 이름과 사람이 남긴 메모. 틀리거나 다른 사진 이야기일 수 있음):
 %(hints)s
 - 사진에 보이는 내용과 맞을 때만 caption·tags 에 반영해 (예: 폴더 이름의 여행지·행사 이름, 메모 속 장소·사람 관계).
+- "AI 생성 도구 흔적" 이 있으면 화면에 안 보여도 AI 로 만든 파일이니, tags 에 'AI생성' 을 넣고 caption 에도 AI 로 만든 이미지·영상임을 밝혀.
 - 사진에 보이지 않는 내용을 지어내지 말고, 맞지 않으면 무시해."""
 
 
@@ -175,11 +180,75 @@ def _descriptive_name(stem):
     return False
 
 
+# AI 로 만든 이미지·동영상의 흔적. EXIF Software·XMP·파일 이름에 이것이 남아 있으면 모델에게 알려 주고,
+# EXIF 에 있으면 화면에 안 보이더라도 확실한 근거로 보고 'AI생성' 태그를 반드시 붙입니다.
+AI_TOOL_MARKERS = [
+    ("comfyui", "ComfyUI"),
+    ("stable diffusion", "Stable Diffusion"), ("stable-diffusion", "Stable Diffusion"),
+    ("stablediffusion", "Stable Diffusion"), ("sdxl", "Stable Diffusion XL"),
+    ("automatic1111", "AUTOMATIC1111"), ("invokeai", "InvokeAI"), ("novelai", "NovelAI"),
+    ("midjourney", "Midjourney"),
+    ("dall-e", "DALL·E"), ("dall·e", "DALL·E"), ("dall e", "DALL·E"), ("dalle", "DALL·E"),
+    ("sora", "Sora"), ("wan2", "Wan 2.x"), ("ltx-video", "LTX-Video"), ("ltxvideo", "LTX-Video"),
+    ("hunyuan", "HunyuanVideo"), ("kling", "Kling"), ("runway", "Runway"), ("imagen", "Imagen"),
+    ("firefly", "Firefly"), ("nano banana", "Nano Banana"),
+]
+# 파일 이름에서 찾을 때는 우연히 겹치기 쉬운 이름(runway·kling·sora·imagen 등 — 여행 사진 이름에도 나옵니다)을 뺍니다
+AI_NAME_MARKERS = {"comfyui", "stable diffusion", "stable-diffusion", "stablediffusion", "sdxl", "automatic1111",
+                   "invokeai", "novelai", "midjourney", "dall-e", "dall·e", "dall e", "dalle", "wan2",
+                   "ltx-video", "ltxvideo", "hunyuan", "nano banana"}
+_AI_TOOL_NAMES = dict(AI_TOOL_MARKERS)
+
+
+def ai_tool_evidence(software=None, exif_json=None, rel_paths=()):
+    """EXIF Software·XMP(exif_json)·파일 이름에서 AI 생성 도구 흔적을 찾습니다.
+    돌려주는 값: [(도구 이름, 근거)] — 근거는 'EXIF Software' | 'EXIF 정보' | '파일 이름'.
+    근거가 '파일 이름' 뿐이면 짐작일 수 있으니 모델에게 알려 주기만 하고, EXIF 에 있으면 확실한 근거로 봅니다."""
+    found = []
+
+    def add(name, where):
+        if name and name not in [n for n, _ in found]:
+            found.append((name, where))
+
+    sw = (software or "").lower()
+    rest = (exif_json or "").lower()
+    for marker, name in AI_TOOL_MARKERS:
+        if marker in sw:
+            add(name, "EXIF Software")
+        elif marker in rest:
+            add(name, "EXIF 정보")
+    for rel in rel_paths or ():
+        stem = os.path.splitext(str(rel).rsplit("/", 1)[-1])[0].lower()
+        for marker in AI_NAME_MARKERS:
+            if re.search(r"(?<![a-z0-9])" + re.escape(marker) + r"(?![a-z0-9])", stem):
+                add(_AI_TOOL_NAMES[marker], "파일 이름")
+                break
+    return found
+
+
+def ai_generated_evidence(conn, photo_id):
+    """사진 한 장의 AI 생성 근거 [(도구 이름, 근거), ...] — photo_hints 와 태그를 붙일 때 같이 봅니다."""
+    p = conn.execute("SELECT software, exif_json FROM photos WHERE id = ?", (photo_id,)).fetchone()
+    if p is None:
+        return []
+    paths = [r[0] for r in conn.execute(
+        "SELECT rel_path FROM photo_files WHERE photo_id = ? AND missing = 0 ORDER BY id", (photo_id,))]
+    return ai_tool_evidence(p["software"], p["exif_json"], paths)
+
+
+def with_ai_tag(tags, evidence, max_tags=DEFAULTS["max_tags"]):
+    """EXIF Software·XMP 에 AI 생성 도구 이름이 있으면 'AI생성' 태그를 반드시 넣습니다.
+    근거가 파일 이름뿐이면(우연히 겹칠 수 있음) 모델 판단에 맡기고 그대로 둡니다."""
+    if not any(where != "파일 이름" for _, where in evidence or ()):
+        return list(tags or [])
+    return (["AI생성"] + [t for t in tags or [] if t != "AI생성"])[:max_tags]
+
+
 def photo_hints(conn, photo_id, with_gps=False):
-    """모델에 함께 보낼 참고 정보 목록. 뜻 있는 폴더·파일 이름, EXIF 설명, 사람이 쓴 설명·태그, 그날 태그.
+    """모델에 함께 보낼 참고 정보 목록. 뜻 있는 폴더·파일 이름, EXIF 설명, AI 생성 도구 흔적, 사람이 쓴 설명·태그, 그날 태그.
     with_gps: 위치를 물을 때만 GPS 좌표도 넣습니다."""
-    p = conn.execute("SELECT sha256, taken_at, image_description, gps_latitude, gps_longitude FROM photos WHERE id = ?",
-                     (photo_id,)).fetchone()
+    p = conn.execute("SELECT sha256, taken_at, image_description, gps_latitude, gps_longitude, software, exif_json "
+                     "FROM photos WHERE id = ?", (photo_id,)).fetchone()
     if p is None:
         return []
     hints, seen = [], set()
@@ -203,6 +272,10 @@ def photo_hints(conn, photo_id, with_gps=False):
     desc = _fix_mojibake((p["image_description"] or "").strip())
     if desc and not _AUTO_DESC.match(desc):
         add("사진에 저장된 설명", desc)
+    # EXIF Software·XMP·파일 이름에 AI 생성 도구 이름이 남아 있으면 알려 줍니다 (화면에 안 보이는 근거)
+    tools = ai_tool_evidence(p["software"], p["exif_json"], paths)
+    if tools:
+        add("AI 생성 도구 흔적", ", ".join(f"{name} ({where})" for name, where in tools))
     flags = conn.execute("SELECT note FROM photo_flags WHERE sha256 = ?", (p["sha256"],)).fetchone()
     if flags and (flags["note"] or "").strip():
         add("사람이 쓴 설명", flags["note"])
@@ -244,8 +317,13 @@ TAG_SYNONYMS = {
     "생일": ["생일파티", "생일 파티", "생일잔치"],
     "인물": ["셀카", "인물사진", "인물 사진"],
     "증명사진": ["증명 사진", "여권사진", "여권 사진", "반명함", "반명함사진", "반명함 사진", "민증사진", "신분증사진", "신분증 사진"],
+    # AI 로 만든 이미지·동영상. 모델이 여러 말로 답해도 한 태그로 모읍니다 (영문 대소문자는 _clean_tag 가 맞춥니다)
+    "AI생성": ["AI 생성", "AI생성물", "AI 생성물", "AI이미지", "AI 이미지", "AI영상", "AI 영상", "AI그림", "AI 그림",
+             "생성형AI", "생성형 AI", "인공지능 생성", "인공지능생성", "AI아트", "AI 아트", "AI합성", "AI 합성"],
 }
-TAG_SYNONYM_MAP = {alias: canon for canon, aliases in TAG_SYNONYMS.items() for alias in aliases}
+# 찾을 때는 소문자로 (모델이 "AI 생성"·"ai생성" 처럼 섞어 답해도 같은 태그가 되게). 값(canonical)은 화면에 보일 그대로.
+TAG_SYNONYM_MAP = {**{canon.lower(): canon for canon in TAG_SYNONYMS},
+                   **{alias.lower(): canon for canon, aliases in TAG_SYNONYMS.items() for alias in aliases}}
 
 # 너무 흔하거나 뜻이 없어 찾는 데 도움이 안 되는 단어
 TAG_STOPWORDS = {
@@ -545,9 +623,11 @@ def analyze_bytes(cfg, model, jpeg, hints=None, comment=None, previous=None, wan
 
 # ---------------------------------------------------------------- DB 기록
 
-def save_result(conn, sha256, model, result=None, error=None):
+def save_result(conn, sha256, model, result=None, error=None, photo_id=None):
     """분석 결과(또는 실패 사유)를 기록합니다. 사람이 붙인 키워드(source=user)는 그대로 둡니다.
-    위치를 묻지 않은 결과(location 키 없음)면 전에 알아낸 위치를 남겨 둡니다."""
+    위치를 묻지 않은 결과(location 키 없음)면 전에 알아낸 위치를 남겨 둡니다.
+    AI 가 민감 표시를 붙이거나 풀었으면 자동 처리 기록(photo_auto_log)에도 남깁니다 — 아래 커밋에 함께 들어갑니다.
+    photo_id: 기록에 남길 사진 id (없으면 sha256 으로 찾습니다)."""
     now = pix.now_iso()
     if result is None:
         conn.execute(
@@ -573,11 +653,36 @@ def save_result(conn, sha256, model, result=None, error=None):
         # 나체 사진으로 나오면 민감 사진으로 표시해 목록·썸네일에서 숨깁니다 (관리자 2차 비밀번호로만 보임).
         # 사람이 안 찍힌 사진(키워드에 인물·증명사진·사람이 없음)이면 AI 가 붙여 둔 민감 표시를 풉니다.
         # 사람이 직접 붙인 태그에 인물이 있으면 그대로 둡니다. 분석에 실패한 경우는 위에서 갈라 처리합니다.
+        # 두 경우 모두 자동 처리 기록에 남겨 나중에 "이 사진 왜 잠겼지/풀렸지" 를 되짚어 볼 수 있게 합니다.
         if result.get("sensitive") is True:
+            was_sensitive = bool(conn.execute(
+                "SELECT 1 FROM photo_flags WHERE sha256 = ? AND sensitive = 1", (sha256,)).fetchone())
             pix.mark_sensitive(conn, [sha256])
+            if not was_sensitive:       # 이미 민감이던 사진은 새로 한 일이 아니므로 남기지 않습니다
+                pid, target = _photo_ref(conn, sha256, photo_id)
+                pix.record_auto_log(conn, "auto_mark_sensitive", target=target, photo_id=pid, sha256=sha256,
+                                    detail="AI 분석에서 나체로 보인다고 나와 민감 지정")
         elif not _has_person_tag(result.get("tags")) and not _user_has_person_tag(conn, sha256):
-            pix.unmark_sensitive(conn, [sha256])
+            if pix.unmark_sensitive(conn, [sha256]):
+                pid, target = _photo_ref(conn, sha256, photo_id)
+                pix.record_auto_log(conn, "auto_unmark_sensitive", target=target, photo_id=pid, sha256=sha256,
+                                    detail="AI 비인물 사진 민감 해제")
     conn.commit()
+
+
+def _photo_ref(conn, sha256, photo_id=None):
+    """자동 처리 기록에 남길 (photo_id, 표시할 경로). 다른 기록과 같이 '매체:상대경로' 로 적고, 없으면 '사진 #id'."""
+    row = conn.execute("SELECT id FROM photos WHERE id = ?", (photo_id,)).fetchone() if photo_id else None
+    if row is None:
+        row = conn.execute("SELECT id FROM photos WHERE sha256 = ? ORDER BY id LIMIT 1", (sha256,)).fetchone()
+    pid = row["id"] if row else photo_id
+    path = None
+    if pid:
+        got = conn.execute(
+            """SELECT m.name AS media, f.rel_path FROM photo_files f JOIN media m ON m.id = f.media_id
+               WHERE f.photo_id = ? AND f.missing = 0 ORDER BY f.id LIMIT 1""", (pid,)).fetchone()
+        path = f"{got['media']}:{got['rel_path']}" if got else None
+    return pid, path or (f"사진 #{pid}" if pid else sha256[:16])
 
 
 def photo_ai_info(conn, sha256):
@@ -612,7 +717,7 @@ def analyze_photo(conn, cfg, photo_id, src, model, comment=None):
         jpeg = prepare_image(src, int(cfg["gemini_max_side" if model == GEMINI else "max_side"]), row["rotation"])
     except Exception as exc:
         err = f"이미지를 읽지 못했습니다: {type(exc).__name__}: {exc}"
-        save_result(conn, row["sha256"], model, error=err)
+        save_result(conn, row["sha256"], model, error=err, photo_id=photo_id)
         raise LLMError(err)
     hints = photo_hints(conn, photo_id, with_gps=want_location) if cfg.get("use_hints", True) else []
     try:
@@ -620,9 +725,11 @@ def analyze_photo(conn, cfg, photo_id, src, model, comment=None):
         result.update(hints=hints, comment=comment)
     except LLMError as exc:
         if not exc.fatal:   # 서버·설정 문제는 사진 탓이 아니니 기록하지 않음 (다음에 다시 시도)
-            save_result(conn, row["sha256"], model, error=str(exc))
+            save_result(conn, row["sha256"], model, error=str(exc), photo_id=photo_id)
         raise
-    save_result(conn, row["sha256"], result["model"], result)
+    # EXIF Software·XMP 에 AI 생성 도구 이름이 남아 있으면 모델이 빠뜨려도 'AI생성' 태그를 넣습니다
+    result["tags"] = with_ai_tag(result["tags"], ai_generated_evidence(conn, photo_id), cfg["max_tags"])
+    save_result(conn, row["sha256"], result["model"], result, photo_id=photo_id)
     return result
 
 
@@ -815,6 +922,9 @@ def cmd_retag(conn, cfg):
         if not isinstance(parsed, dict):
             continue
         new = tags_from_parsed(parsed, cfg["max_tags"])
+        pid = conn.execute("SELECT id FROM photos WHERE sha256 = ? ORDER BY id LIMIT 1", (r["sha256"],)).fetchone()
+        if pid:     # EXIF 에 AI 생성 도구 이름이 있으면 'AI생성' 태그를 다시 넣습니다
+            new = with_ai_tag(new, ai_generated_evidence(conn, pid["id"]), cfg["max_tags"])
         old = [t[0] for t in conn.execute("SELECT tag FROM photo_tags WHERE sha256 = ? AND source = 'ai' ORDER BY rowid",
                                           (r["sha256"],))]
         if new != old:
@@ -889,11 +999,17 @@ def _sensitive_samples(conn, shas, limit=SAMPLE_LIMIT):
 def unmark_non_people_sensitive(conn, dry_run=False):
     """사람이 안 찍힌 사진의 민감 표시를 한꺼번에 풉니다 (예전에 촬영 연도로 지정해 둔 사진 등).
     dry_run=True 면 풀 사진만 골라 알려 주고 DB 는 그대로 둡니다.
-    {"dry_run", "count"(풀 대상 수), "unmarked"(실제로 푼 수), "samples"(예: id·경로·설명)} 을 돌려줍니다."""
+    {"dry_run", "count"(풀 대상 수), "unmarked"(실제로 푼 수), "samples"(예: id·경로·설명)} 을 돌려줍니다.
+    dry_run 이 아니면 푼 사진을 자동 처리 기록(photo_auto_log)에 한 장씩 남깁니다."""
     targets = non_people_sensitive(conn)
     changed = 0
     if not dry_run and targets:
         changed = pix.unmark_sensitive(conn, targets)
+        entries = []
+        for sha in targets:
+            pid, target = _photo_ref(conn, sha)
+            entries.append(("auto_unmark_sensitive", pid, sha, target, "AI 분석에서 사람이 안 찍혔다고 나와 민감 해제 (비인물 일괄)"))
+        pix.record_auto_log_many(conn, entries)   # 아래 커밋에 함께 들어감
         conn.commit()
     return {"dry_run": dry_run, "count": len(targets), "unmarked": changed,
             "samples": _sensitive_samples(conn, targets)}

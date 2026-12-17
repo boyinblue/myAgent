@@ -1254,6 +1254,64 @@ def api_photo_fill_exif_status():
                     "log": _exif_fill_log_tail()})
 
 
+# ---------------------------------------------------------------- 자동 처리 히스토리 (관리자)
+# 스캔·AI 분석이 사람 손 없이 처리한 일 (EXIF 촬영일 채우기, 오래된 사진 민감 지정, 사진이 없어져 DB에서 지운 파일,
+# AI 가 붙이거나 푼 민감 표시)을 photo_auto_log 에서 읽어 옵니다. tools/photo_index.py 와 tools/photo_ai.py 가 적습니다.
+AUTO_LOG_LABELS = {"exif_fill": "📅 EXIF 날짜", "auto_unmark_sensitive": "🔓 민감 해제",
+                   "auto_mark_sensitive": "🔒 AI 민감 지정", "old_mark_sensitive": "🔒 오래된 사진 지정",
+                   "missing_delete": "🗑 누락 삭제"}
+
+
+@bp.route("/api/photos/auto-log")
+def api_photo_auto_log():
+    """자동 처리 히스토리 최근 기록 (관리자). ?action=exif_fill&limit=100
+    민감 사진의 경로는 건드면 안 되므로, 2차 비밀번호로 잠금을 풀지 않았으면 그 사진의 경로·설명을 가립니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    try:
+        limit = int(request.args.get("limit") or 100)
+    except ValueError:
+        limit = 100
+    limit = max(1, min(limit, 500))
+    action = (request.args.get("action") or "").strip()
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"available": False, "entries": [], "counts": []})
+    try:
+        where, params = ("WHERE action = ?", [action]) if action else ("", [])
+        rows = conn.execute(
+            f"""SELECT id, created_at, action, photo_id, sha256, target, detail FROM photo_auto_log
+                {where} ORDER BY id DESC LIMIT ?""", (*params, limit)).fetchall()
+        counts = conn.execute("SELECT action, COUNT(*) AS count FROM photo_auto_log GROUP BY action ORDER BY count DESC").fetchall()
+        entries = [dict(r) for r in rows]
+        # 지금은 쓰지 않는 예전 기록 이름도 화면에서 알아볼 수 있게 이름만 붙여 줍니다
+        for e in entries:
+            e["label"] = AUTO_LOG_LABELS.get(e["action"], e["action"])
+        if not _show_sensitive() and entries:   # 민감 사진은 잠금을 풀었을 때만 경로를 보여 줍니다
+            shas = [e["sha256"] for e in entries if e["sha256"]]
+            hidden = set()
+            for i in range(0, len(shas), 500):
+                chunk = shas[i:i + 500]
+                hidden.update(r[0] for r in conn.execute(
+                    f"SELECT sha256 FROM photo_flags WHERE sensitive = 1 AND sha256 IN ({','.join('?' * len(chunk))})", chunk))
+            for e in entries:
+                if e["sha256"] in hidden:
+                    e["sensitive"] = True
+                    e["target"] = "🔒 민감 사진"
+                    e["detail"] = "민감 사진이라 잠금을 풀어야 경로가 보입니다"
+        return jsonify({"available": True, "entries": entries,
+                        "counts": [dict(r) for r in counts],
+                        "total": sum(r["count"] for r in counts),
+                        "labels": AUTO_LOG_LABELS})
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc):     # 예전 DB (아직 스캔을 한 번도 안 돌림)
+            return jsonify({"available": False, "entries": [], "counts": [], "labels": AUTO_LOG_LABELS})
+        return jsonify({"error": f"사진 DB 가 바쁩니다. 잠시 뒤 다시 누르세요 ({exc})"}), 503
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------- 좋아요 · 폴더별 보기 · 중복 폴더
 
 @bp.route("/api/photos/<int:photo_id>/like", methods=["POST"])

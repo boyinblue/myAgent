@@ -275,6 +275,32 @@
     .photo-manage-head h2 { margin: 0 8px; font-size: 22px; }
     .photo-manage-open { background: #0f172a; color: #fff; }
     .photo-manage-open:hover { background: #1e293b; }
+    /* 📜 자동 처리 히스토리 (사진 관리 페이지): 접어 두는 목록. 종류 배지·경로·내용을 한 줄씩 보여 줍니다 */
+    .photo-auto { border: 1px solid #e2e8f0; border-radius: 10px; background: #fff; margin-bottom: 12px; }
+    .photo-auto > summary { cursor: pointer; padding: 10px 12px; font-weight: 600; font-size: 14px; color: #334155; display: flex; align-items: center; gap: 8px; }
+    .photo-auto > summary:hover { background: #f8fafc; border-radius: 10px; }
+    .photo-auto[open] > summary { border-bottom: 1px solid #f1f5f9; border-radius: 10px 10px 0 0; }
+    .photo-auto-count { color: #64748b; font-size: 12px; font-weight: 500; }
+    .photo-auto-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid #f1f5f9; }
+    .photo-auto-bar select, .photo-auto-bar input { font: inherit; font-size: 12px; padding: 4px 6px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; }
+    .photo-auto-bar input { flex: 1; min-width: 140px; }
+    .photo-auto-bar button { font-size: 12px; padding: 4px 10px; background: #fff; color: #334155; border: 1px solid #cbd5e1; border-radius: 6px; cursor: pointer; }
+    .photo-auto-status { font-size: 12px; color: #64748b; }
+    .photo-auto-list { max-height: 360px; overflow-y: auto; font-size: 12px; }
+    .photo-auto-row { display: flex; gap: 8px; align-items: baseline; padding: 6px 12px; border-top: 1px solid #f8fafc; }
+    .photo-auto-row:first-child { border-top: none; }
+    .photo-auto-row:hover { background: #f8fafc; }
+    .photo-auto-when { flex: none; width: 92px; color: #64748b; font-variant-numeric: tabular-nums; }
+    .photo-auto-badge { flex: none; border-radius: 999px; padding: 1px 8px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+    .photo-auto-badge.exif { background: #e0e7ff; color: #3730a3; }
+    .photo-auto-badge.unmark { background: #dcfce7; color: #166534; }
+    .photo-auto-badge.mark { background: #fef3c7; color: #92400e; }
+    .photo-auto-badge.del { background: #fee2e2; color: #991b1b; }
+    .photo-auto-badge.etc { background: #f1f5f9; color: #475569; }
+    .photo-auto-target { flex: 1; min-width: 0; word-break: break-all; color: #0f172a; }
+    .photo-auto-detail { flex: 1; min-width: 0; color: #64748b; word-break: break-word; }
+    .photo-auto-empty { padding: 12px; color: #64748b; }
+    .photo-auto-hint { margin: 0; padding: 8px 12px; border-top: 1px solid #f1f5f9; color: #94a3b8; font-size: 11px; }
     .photo-tag-card .cover { position: relative; }
     .photo-tag-card .mine { display: inline-block; background: #dcfce7; color: #166534; border-radius: 8px; padding: 0 6px; font-size: 11px; margin-left: 4px; }
     #tab-day { padding: 20px 30px 30px; background: #f8fafc; }
@@ -1597,6 +1623,25 @@
             </select>
           </label>
         </div>
+        <!-- 📜 자동 처리 히스토리: 스캔·AI 분석이 저절로 한 일(EXIF 채우기·민감 지정/해제·누락 삭제)의 기록. 관리자만 -->
+        <details class="photo-auto" id="photoAutoLogBox" ontoggle="if(this.open) loadPhotoAutoLog()">
+          <summary>📜 자동 처리 히스토리 <span class="photo-auto-count" id="photoAutoLogCount"></span></summary>
+          <div class="photo-auto-bar">
+            <select id="photoAutoLogAction" onchange="loadPhotoAutoLog(true)" title="처리 종류로 거르기">
+              <option value="">모든 처리</option>
+              <option value="exif_fill">📅 EXIF 날짜</option>
+              <option value="auto_unmark_sensitive">🔓 민감 해제</option>
+              <option value="auto_mark_sensitive">🔒 AI 민감 지정</option>
+              <option value="old_mark_sensitive">🔒 오래된 사진 지정</option>
+              <option value="missing_delete">🗑 누락 삭제</option>
+            </select>
+            <input type="search" id="photoAutoLogQuery" placeholder="경로·내용 검색" oninput="renderPhotoAutoLog()">
+            <button type="button" onclick="loadPhotoAutoLog(true)">🔄 새로고침</button>
+            <span class="photo-auto-status" id="photoAutoLogStatus"></span>
+          </div>
+          <div class="photo-auto-list" id="photoAutoLogList"></div>
+          <p class="photo-auto-hint">스캔·AI 분석이 저절로 한 일만 남깁니다 (사람이 직접 한 변경은 남지 않음). 같은 내용이 <code>logs/photo_auto.log</code> 에도 한 줄씩 쌓입니다.</p>
+        </details>
         <div id="photoManageResults"></div>
         <div class="photo-more"><button type="button" id="photoManageMoreBtn" style="display:none;" onclick="loadMorePhotos()">더 보기</button></div>
       </div>
@@ -1890,6 +1935,7 @@
         ? photoState.manageMode : 'duplicates';
       setPhotoMode(manageMode);
       initPhotos();
+      loadPhotoAutoLog();   // 📜 자동 처리 히스토리 (관리자면 지난 기록을 바로 보여 줍니다)
       placeFirstPhotoCursor(photoResultsEl().id);
     } else if (tabName === 'history') {
       window.historyTab.open();
@@ -3374,6 +3420,9 @@
     photoState.adminChecked = true;
     photoState.adminCheckedAt = Date.now();
     renderPhotoLock();
+    // 사진 관리 페이지를 보는 중에 관리자 확인이 끝났으면 📜 자동 처리 히스토리도 이어서 읽습니다
+    // (처음 들어갈 때는 관리자 여부를 확인하기 전에 히스토리 요청이 나갈 수 있어, 여기서 한 번 더 맞춥니다)
+    if (photoState.admin && onPhotoManagePage()) loadPhotoAutoLog();
     // 로그인해 둔 채로 서버가 다시 시작됐거나 세션이 끝나면, 관리자 전용 화면이 그대로 남지 않게 정리합니다
     if (wasAdmin && !photoState.admin && !skipViews) onPhotoAdminLost();
   }
@@ -3402,6 +3451,7 @@
     photoState.adminStaleRender = false;
     if (photoState.mode === 'trash' || photoState.mode === 'sensitive') setPhotoMode('duplicates');
     else reloadPhotos();
+    loadPhotoAutoLog();   // 관리자 전용 기록이라, 내려오면 지우고 올라오면 다시 읽습니다
   }
 
   async function photoAdminLogin() {
@@ -3410,6 +3460,7 @@
     if (!photoState.initialized) { initPhotos(); return; }
     loadPhotoFacets();
     reloadPhotos();
+    loadPhotoAutoLog(true);   // 관리자로 올라오면 자동 처리 히스토리도 바로 읽습니다
   }
 
   async function initPhotos() {
@@ -5220,6 +5271,7 @@
       setTimeout(() => { if (!photoState.scanTimer) btn.textContent = '🔄 스캔'; }, 6000);
       reloadPhotos();
       loadPhotoFacets();
+      loadPhotoAutoLog(true);   // 스캔이 남긴 자동 처리 기록(EXIF 채우기·민감 지정·누락 삭제)을 바로 반영
     } else {
       status.textContent = '';
       btn.textContent = '🔄 스캔';
@@ -5330,6 +5382,7 @@
       setTimeout(() => { btn.textContent = '🔓 비인물 민감 해제'; }, 8000);
       reloadPhotos();
       loadPhotoFacets();
+      loadPhotoAutoLog(true);
     } catch (error) {
       status.hidden = true;
       status.textContent = '';
@@ -5337,6 +5390,84 @@
     } finally {
       btn.disabled = false;
     }
+  }
+
+  // ---------------- 📜 자동 처리 히스토리 (사진 관리 페이지) ----------------
+  // 스캔·AI 분석이 저절로 한 일(EXIF 촬영일 채우기·민감 지정/해제·누락 삭제)의 기록. 관리자만 볼 수 있습니다.
+  const PHOTO_AUTO_BADGE = {
+    exif_fill: { label: '📅 EXIF 날짜', cls: 'exif' },
+    auto_unmark_sensitive: { label: '🔓 민감 해제', cls: 'unmark' },
+    auto_mark_sensitive: { label: '🔒 AI 민감 지정', cls: 'mark' },
+    old_mark_sensitive: { label: '🔒 오래된 사진 지정', cls: 'mark' },
+    missing_delete: { label: '🗑 누락 삭제', cls: 'del' },
+  };
+  let photoAutoLog = { loaded: false, loading: false, entries: [], counts: [], loadedKey: '', total: 0 };
+
+  function photoAutoLogTime(iso) {
+    const d = new Date(iso);
+    if (isNaN(d)) return iso || '';
+    const p2 = (n) => String(n).padStart(2, '0');
+    return `${d.getMonth() + 1}/${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
+  }
+
+  async function loadPhotoAutoLog(force = false) {
+    const list = document.getElementById('photoAutoLogList');
+    const status = document.getElementById('photoAutoLogStatus');
+    const countEl = document.getElementById('photoAutoLogCount');
+    if (!list) return;
+    if (!photoState.admin) {   // 관리자 전용 기록입니다 (스캔·민감 설정과 같은 권한)
+      photoAutoLog = { loaded: false, loading: false, entries: [], counts: [], loadedKey: '', total: 0 };
+      list.innerHTML = '<p class="photo-auto-empty">관리자로 로그인하면 볼 수 있습니다.</p>';
+      countEl.textContent = '';
+      status.textContent = '';
+      return;
+    }
+    const action = document.getElementById('photoAutoLogAction').value;
+    if (!force && photoAutoLog.loaded && photoAutoLog.loadedKey === action) { renderPhotoAutoLog(); return; }
+    if (photoAutoLog.loading) return;
+    photoAutoLog.loading = true;
+    status.textContent = '불러오는 중…';
+    try {
+      const p = new URLSearchParams({ limit: '100' });
+      if (action) p.set('action', action);
+      const resp = await fetch(`/api/photos/auto-log?${p}`, { cache: 'no-store' });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      photoAutoLog = { loaded: true, loading: false, entries: data.entries || [], counts: data.counts || [],
+        loadedKey: action, total: data.total || 0 };
+      status.textContent = data.available === false ? '아직 기록이 없습니다' : `최근 ${(data.entries || []).length}건`;
+      renderPhotoAutoLog();
+    } catch (error) {
+      photoAutoLog.loading = false;
+      status.textContent = '';
+      list.innerHTML = `<p class="photo-auto-empty">${escapeHtml('불러오지 못했습니다: ' + (error && error.message ? error.message : error))}</p>`;
+    }
+  }
+
+  function renderPhotoAutoLog() {
+    const list = document.getElementById('photoAutoLogList');
+    const countEl = document.getElementById('photoAutoLogCount');
+    if (!list) return;
+    const q = (document.getElementById('photoAutoLogQuery').value || '').trim().toLowerCase();
+    const rows = photoAutoLog.entries.filter((e) => !q
+      || `${e.target || ''} ${e.detail || ''} ${e.action || ''}`.toLowerCase().includes(q));
+    if (countEl) {
+      countEl.textContent = photoAutoLog.loaded
+        ? (q ? `· ${rows.length}건 찾음` : (photoAutoLog.total ? `· 전체 ${Number(photoAutoLog.total).toLocaleString()}건` : '')) : '';
+    }
+    if (!rows.length) {
+      list.innerHTML = `<p class="photo-auto-empty">${photoAutoLog.loaded ? '기록이 없습니다.' : '불러오는 중…'}</p>`;
+      return;
+    }
+    list.innerHTML = rows.map((e) => {
+      const badge = PHOTO_AUTO_BADGE[e.action] || { label: e.label || e.action, cls: 'etc' };
+      return `<div class="photo-auto-row">
+        <span class="photo-auto-when" title="${escapeHtml(e.created_at || '')}">${escapeHtml(photoAutoLogTime(e.created_at))}</span>
+        <span class="photo-auto-badge ${badge.cls}">${escapeHtml(badge.label)}</span>
+        <span class="photo-auto-target" title="${escapeHtml(e.target || '')}">${escapeHtml(e.target || '-')}</span>
+        <span class="photo-auto-detail">${escapeHtml(e.detail || '')}</span>
+      </div>`;
+    }).join('');
   }
 
   function closePhotoViewer() {

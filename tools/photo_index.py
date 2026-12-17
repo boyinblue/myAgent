@@ -27,7 +27,11 @@
     python tools/photo_index.py fill-exif-dates [--media SSD] [--dry-run] [--limit N]
                                                       # 파일 이름에 시각이 있는데 촬영일(EXIF)이 없는 사진의
                                                       # 원본 파일에 그 시각을 써 넣기 (JPEG·PNG·WebP, 픽셀은 그대로)
+                                                      # 이름은 20190823_212041·2019-08-01-15-07-42·"2024-05-10 14-30-22" 모두 읽습니다
     python tools/photo_index.py mark-old [--apply]    # 설정한 해(sensitive_until_year)까지의 사진을 모두 민감 사진으로
+
+스캔이 사람 손 없이 처리한 일(위의 EXIF 채우기, 오래된 사진 민감 지정, 사진이 없어져 DB에서 지운 파일)은
+photo_auto_log 표와 logs/photo_auto.log 에 남습니다 (대시보드 🛠 사진 관리 → 📜 자동 처리 히스토리).
 """
 
 import argparse
@@ -328,6 +332,20 @@ CREATE TABLE IF NOT EXISTS day_tags (
     PRIMARY KEY (date, tag)
 );
 
+-- 자동으로 처리한 일의 기록 (EXIF 촬영일 채우기, 오래된 사진 민감 지정, 사진이 없어져 DB에서 지운 파일,
+-- AI 분석이 붙이거나 푼 민감 표시). 사람이 직접 한 일은 여기에 남기지 않습니다.
+-- 대시보드 🛠 사진 관리 → 📜 자동 처리 히스토리에서 봅니다 (logs/photo_auto.log 에도 같은 내용이 한 줄씩 쌓입니다).
+CREATE TABLE IF NOT EXISTS photo_auto_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,           -- 실행 시각 (UTC ISO, now_iso())
+    action TEXT NOT NULL,               -- exif_fill | old_mark_sensitive | missing_delete | auto_mark_sensitive | auto_unmark_sensitive
+    photo_id INTEGER,                   -- 그때의 photos.id (사진이 지워졌으면 남는 값일 뿐 가리키는 행은 없음)
+    sha256 TEXT,
+    target TEXT,                        -- 파일 경로 ("매체:상대경로") 또는 사진 설명
+    detail TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_photo_auto_log_created ON photo_auto_log(created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_photo_tags_tag ON photo_tags(tag);
 CREATE INDEX IF NOT EXISTS idx_photo_links_sha ON photo_links(sha256);
 CREATE INDEX IF NOT EXISTS idx_photo_trash_batch ON photo_trash(batch);
@@ -349,6 +367,65 @@ PROMOTED_EXIF = {
 
 def now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# ---------------------------------------------------------------- 자동 처리 기록 (DB + logs/photo_auto.log)
+# 스캔·AI 분석이 사람 손 없이 처리한 일을 남깁니다. 나중에 "이 사진 왜 민감으로 잠겼지?"·"파일이 언제
+# DB에서 빠졌지?" 를 되짚어 볼 수 있게 하는 기록입니다.
+AUTO_LOG_PATH = PROJECT_ROOT / "logs" / "photo_auto.log"
+AUTO_LOG_MAX_BYTES = 5 * 1024 ** 2      # 이보다 커지면 .1 로 한 번 돌려 둡니다 (계속 쌓여도 열어 보기 좋게)
+
+
+def _auto_log_line(created_at, action, target, detail):
+    """로그 파일 한 줄: `2026-12-18 09:12:33 [exif_fill] SSD:/Pictures/a.jpg — 파일명 시각 기록 (2026-05-01T12:00:00)`
+    DB 에는 UTC(now_iso)로 넣고, 사람이 여는 파일에는 이 기기 시각으로 적습니다."""
+    try:
+        stamp = datetime.fromisoformat(created_at).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        stamp = str(created_at).replace("T", " ")[:19]
+    line = f"{stamp} [{action}] {target or '-'}"
+    return line + (f" — {detail}" if detail else "")
+
+
+def _append_auto_log(lines):
+    """자동 처리 기록을 logs/photo_auto.log 에 덧붙입니다. 로그 파일을 못 써도 DB 기록은 그대로 둡니다."""
+    if not lines:
+        return
+    try:
+        AUTO_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if AUTO_LOG_PATH.stat().st_size > AUTO_LOG_MAX_BYTES:
+                os.replace(AUTO_LOG_PATH, AUTO_LOG_PATH.with_name(AUTO_LOG_PATH.name + ".1"))
+        except OSError:
+            pass
+        with open(AUTO_LOG_PATH, "a", encoding="utf-8") as fh:
+            fh.write("".join(line + "\n" for line in lines))
+    except OSError:
+        pass
+
+
+def record_auto_log(conn, action, target=None, detail="", photo_id=None, sha256=None, created_at=None):
+    """자동으로 처리한 일 한 건을 photo_auto_log 와 logs/photo_auto.log 에 남깁니다.
+
+    action: exif_fill | old_mark_sensitive | missing_delete | auto_mark_sensitive | auto_unmark_sensitive
+    target: 파일 경로("매체:상대경로")나 사진 설명 — 화면에서 무엇에 대한 기록인지 보여 줍니다.
+
+    커밋은 부르는 쪽에서 합니다. 그 처리가 들어가는 같은 트랜잭션에 기록이 함께 남도록 일부러 여기서
+    commit 하지 않습니다 (예: EXIF 를 쓴 파일 행 갱신과 같은 커밋). 파일 로그는 바로 씁니다."""
+    return record_auto_log_many(conn, [(action, photo_id, sha256, target, detail)], created_at=created_at)
+
+
+def record_auto_log_many(conn, entries, created_at=None):
+    """자동 처리 기록 여러 건을 한꺼번에 남깁니다 (수만 개 파일이 한 스캔에 빠질 때 줄마다 INSERT·파일 열기를
+    하지 않도록). entries: [(action, photo_id, sha256, target, detail), ...] — 커밋은 부르는 쪽에서."""
+    ts = created_at or now_iso()
+    rows = [(ts, str(action), photo_id, sha256, target, detail or "") for action, photo_id, sha256, target, detail in entries]
+    if not rows:
+        return 0
+    conn.executemany("INSERT INTO photo_auto_log (created_at, action, photo_id, sha256, target, detail) "
+                     "VALUES (?, ?, ?, ?, ?, ?)", rows)
+    _append_auto_log([_auto_log_line(t, a, target, d) for t, a, _, _, target, d in rows])
+    return len(rows)
 
 
 def load_config():
@@ -378,6 +455,10 @@ def migrate(conn):
     for col in ("hints", "comment", "location"):
         if ai_cols and col not in ai_cols:
             conn.execute(f"ALTER TABLE photo_ai ADD COLUMN {col} TEXT")
+    # 자동 처리 기록은 새 테이블이라 SCHEMA 의 IF NOT EXISTS 로 이미 만들어집니다.
+    # 예전 SCHEMA 로 만들어진 DB 를 만나도 여기서 한 번 더 확인합니다 (기존 DB 도 손대지 않고 그대로 쓰게).
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'photo_auto_log'").fetchone():
+        conn.executescript(SCHEMA)
     conn.commit()
 
 
@@ -696,7 +777,9 @@ def analyze_image(path, ext):
     return r
 
 
-_NAME_DATETIME = re.compile(r"(?<!\d)((?:19|20)\d{2})[-_.]?(\d{2})[-_.]?(\d{2})[-_ .T]?(\d{2})[-_.:]?(\d{2})[-_.:]?(\d{2})(?!\d)")
+# 파일 이름의 날짜·시각: 20190823_212041 · 2019-08-01-15-07-42 · "2024-05-10 14-30-22" · 2024-05-10T14:30:22
+# 날짜와 시각 사이는 -, _, ., 공백, T 중 하나나 둘(공백이 두 개인 이름도 있음)까지 받습니다.
+_NAME_DATETIME = re.compile(r"(?<!\d)((?:19|20)\d{2})[-_.]?(\d{2})[-_.]?(\d{2})[-_ .T]{0,2}(\d{2})[-_.:]?(\d{2})[-_.:]?(\d{2})(?!\d)")
 _ISO6709 = re.compile(r"^([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)?")
 
 
@@ -1400,6 +1483,9 @@ def fill_exif_file(conn, roots, file_id, dry_run=False):
         res = write_datetime_original(path, name_dt)
     except (ValueError, OSError) as exc:
         return {**out, "status": "skipped", "reason": str(exc)[:200]}
+    # 자동 처리 기록은 아래 sync_exif_change 의 커밋에 함께 들어갑니다 (파일을 고쳤으니 기록도 남김)
+    record_auto_log(conn, "exif_fill", target=f"{row['media']}:{row['rel_path']}", photo_id=row["photo_id"],
+                    sha256=row["sha256"], detail=f"파일명 시각 기록 ({res['taken_at']})")
     new_sha = sha256_file(path)
     sync = sync_exif_change(conn, row, new_sha, res["size"], res["mtime"], res["ctime"], res["taken_at"])
     return {**out, "status": "filled", "taken_at": res["taken_at"], "format": res["format"],
@@ -1771,18 +1857,27 @@ def _delete_gone_photo_files(conn, media_id, rels):
     같은 사진(sha256)이 다른 매체(연결되지 않은 매체 포함)에 남아 있으면 photos 행은 그대로 둡니다.
     사진이 DB에서 완전히 사라졌을 때만 사진 내용(sha256)에 딸린 photo_similar_pairs·photo_ai·photo_tags·
     photo_flags·photo_links 도 지웁니다. 커밋은 부르는 쪽에서 합니다.
+    지운 파일은 자동 처리 기록(photo_auto_log, action="missing_delete")에 남깁니다.
     반환: {"deleted_missing": 지운 파일 행, "deleted_photos": 지운 사진, "deleted_extras": 지운 부속 행}
     """
     files = extras = 0
     photo_ids = set()
+    gone = []       # 기록에 남길 (rel_path, photo_id, sha256)
     for i in range(0, len(rels), 500):
         chunk = rels[i:i + 500]
         marks = ",".join("?" * len(chunk))
+        gone += [(r["rel_path"], r["photo_id"], r["sha256"]) for r in conn.execute(
+            f"SELECT f.rel_path, f.photo_id, p.sha256 FROM photo_files f LEFT JOIN photos p ON p.id = f.photo_id "
+            f"WHERE f.media_id = ? AND f.rel_path IN ({marks})", [media_id, *chunk])]
         photo_ids.update(r[0] for r in conn.execute(
             f"SELECT DISTINCT photo_id FROM photo_files WHERE media_id = ? AND rel_path IN ({marks}) "
             "AND photo_id IS NOT NULL", [media_id, *chunk]))
         files += conn.execute(f"DELETE FROM photo_files WHERE media_id = ? AND rel_path IN ({marks})",
                               [media_id, *chunk]).rowcount
+    media_name = conn.execute("SELECT name FROM media WHERE id = ?", (media_id,)).fetchone()
+    media_name = media_name[0] if media_name else str(media_id)
+    record_auto_log_many(conn, [("missing_delete", pid, sha, f"{media_name}:{rel}", "스캔에서 파일이 보이지 않아 DB에서 지움")
+                                for rel, pid, sha in gone])
     if not photo_ids:
         return {"deleted_missing": files, "deleted_photos": 0, "deleted_extras": 0}
     # 다른 위치(연결되지 않은 매체의 행도 포함)가 남아 있지 않은 사진만 고아입니다
@@ -1890,6 +1985,9 @@ def scan_medium(conn, m, cfg, limit=0, force=False):
                 digest = sha256_file(path)
             except OSError as exc:
                 print(f"[!] {rel}: {exc}")
+                if filled:   # EXIF 는 썼는데 파일을 다시 읽지 못했습니다 — 쓴 사실은 남겨 둡니다
+                    record_auto_log(conn, "exif_fill", target=f"{m['name']}:{rel}",
+                                    detail=f"파일명 시각 기록 ({filled['taken_at']}) — 파일을 다시 읽지 못해 DB 반영은 못함")
                 stats["errors"] += 1
                 continue
             row = conn.execute("SELECT id FROM photos WHERE sha256 = ?", (digest,)).fetchone()
@@ -1909,6 +2007,9 @@ def scan_medium(conn, m, cfg, limit=0, force=False):
                 until = cfg.get("sensitive_until_year")
                 if until and is_old_photo(meta.get("taken_at"), [(rel, mtime)], until):
                     mark_sensitive(conn, [digest])
+                    record_auto_log(conn, "old_mark_sensitive", target=f"{m['name']}:{rel}",
+                                    photo_id=photo_id, sha256=digest,
+                                    detail=f"{until}년까지 찍은 사진이라 민감 지정")
                     stats["marked_sensitive"] += 1
             conn.execute(
                 """INSERT INTO photo_files (photo_id, media_id, rel_path, file_name, extension, size_bytes,
@@ -1919,6 +2020,9 @@ def scan_medium(conn, m, cfg, limit=0, force=False):
                        changed_at=excluded.changed_at, missing=0, last_seen_at=excluded.last_seen_at""",
                 (photo_id, media_id, rel, path.name, ext, st.st_size, mtime, ctime, ts, ts),
             )
+            if filled:   # 자동으로 EXIF 촬영일을 쓴 사실을 사진 id·sha256 과 함께 남깁니다 (아래 커밋에 같이)
+                record_auto_log(conn, "exif_fill", target=f"{m['name']}:{rel}", photo_id=photo_id, sha256=digest,
+                                detail=f"파일명 시각 기록 ({filled['taken_at']})")
             if prev and prev[2] and prev[2] != photo_id:
                 if filled:
                     # 픽셀은 그대로고 EXIF 만 바뀐 경우: 태그·AI 분석·좋아요·설명·회전까지 새 내용으로 옮깁니다
