@@ -1796,11 +1796,22 @@
 
   async function readApiJson(response) {
     const text = await response.text();
+    // 관리자로 알고 있는 화면에서 401·403 이 오면 서버 쪽 세션이 끊긴 것입니다(재시작·시간 만료).
+    // 받은 화면을 그대로 두면 '관리자 · 로그아웃' 과 관리자 버튼이 남으므로 실제 상태를 다시 읽습니다.
+    if (response.status === 401 || response.status === 403) noteApiAuthExpired(response);
     try {
       return text ? JSON.parse(text) : {};
     } catch (e) {
       throw new Error(`서버가 JSON 대신 HTML을 반환했습니다 (HTTP ${response.status}). 대시보드를 재시작하고 새로고침하세요.`);
     }
+  }
+
+  // 관리자 요청이 거절됐다는 것은 화면이 아는 상태가 낡았다는 뜻입니다.
+  // 상태 확인(/api/admin/status) 자신과, 이미 관리자가 아닌 화면은 건드리지 않습니다(되부름·군더더기 요청 방지).
+  function noteApiAuthExpired(response) {
+    if ((response.url || '').includes('/api/admin/status')) return;
+    if (!window.dashboardAdminAuthenticated) return;
+    schedulePhotoAdminResync();
   }
 
   // 주소의 # 뒤에 지금 탭을 적어 두어 새로고침·뒤로 가기·주소 복사 때 같은 화면이 열립니다.
@@ -1843,6 +1854,9 @@
     if (push) syncTabUrl();
 
     if (window.office) window.office.setActive(tabName === 'dashboard');
+    // 사진·설정 화면의 버튼은 관리자 상태에 따라 달라집니다. 다른 기기에서 로그아웃했거나 서버가 다시 시작됐을 수 있으니
+    // 이 화면에 들어올 때 실제 상태를 다시 확인합니다 (30초에 한 번까지만 나갑니다)
+    if (['photos', 'photo-manage', 'settings'].includes(tabName)) syncPhotoAdminIfStale();
     if (tabName === 'dashboard') {
       initHome();
       loadHomeHealth();
@@ -1852,8 +1866,11 @@
       // 사진 관리 페이지에서 돌아왔으면 그 전에 보던 보기(전체·하루씩 등)로
       if (PHOTO_MANAGE_MODES.includes(photoState.mode)) setPhotoMode(photoBrowseMode());
       initPhotos();
+      // 그사이 관리자에서 내려왔으면, 남아 있던 목록의 관리자 버튼을 지우려고 다시 그립니다
+      if (photoState.adminStaleRender) { photoState.adminStaleRender = false; reloadPhotos(); }
       placeFirstPhotoCursor(photoResultsEl().id);   // 이미 불러 둔 목록으로 돌아온 경우
     } else if (tabName === 'photo-manage') {
+      photoState.adminStaleRender = false;   // 아래 setPhotoMode 가 항상 새로 그립니다
       setPhotoMode(PHOTO_MANAGE_MODES.includes(photoState.manageMode) ? photoState.manageMode : 'duplicates');
       initPhotos();
       placeFirstPhotoCursor(photoResultsEl().id);
@@ -1919,7 +1936,7 @@
     if (hiddenPostsMode) toggleHiddenPosts();
     const wasSensitive = photoState.showSensitive;
     photoState.showSensitive = false;
-    await refreshPhotoAdmin();
+    await refreshPhotoAdmin({ skipViews: true });   // 아래에서 로그아웃 마무리를 합니다
     closePhotoViewer();
     closeServiceLog();
     if (document.getElementById('tab-settings').classList.contains('active')) switchTab('dashboard');
@@ -3140,7 +3157,7 @@
   }
 
   // ---------------- Photos 탭 ----------------
-  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, selecting: false, selected: new Set(), facets: null, groups: [], rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates' };
+  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates' };
 
   // 사진은 두 화면에 그립니다. 사진 탭(#tab-photos)은 보기(전체·하루씩·폴더·태그·지도),
   // 사진 관리 페이지(#tab-photo-manage)는 정리(같은 사진·비슷한 사진·휴지통). 지금 보이는 쪽에만 그립니다
@@ -3224,9 +3241,30 @@
     return `/api/photos/${id}/image?size=${size}${sens}${rotation ? `&r=${rotation}` : ''}`;
   }
 
-  async function refreshPhotoAdmin() {
+  // 관리자 상태 다시 읽기: 403 을 여러 요청이 한꺼번에 맞아도 상태 확인은 한 번만 나가게 겹침을 막습니다
+  let photoAdminSyncPromise = null;
+  function schedulePhotoAdminResync() {
+    if (photoAdminSyncPromise) return photoAdminSyncPromise;
+    photoAdminSyncPromise = Promise.resolve().then(() => refreshPhotoAdmin()).finally(() => { photoAdminSyncPromise = null; });
+    return photoAdminSyncPromise;
+  }
+
+  // 탭으로 돌아왔을 때·사진 화면을 열 때: 낡은 상태를 오래 들고 있지 않도록 30초에 한 번만 다시 확인합니다
+  const PHOTO_ADMIN_SYNC_MS = 30000;
+  function syncPhotoAdminIfStale() {
+    if (Date.now() - (photoState.adminCheckedAt || 0) < PHOTO_ADMIN_SYNC_MS) return null;
+    return schedulePhotoAdminResync();
+  }
+
+  // 휴대폰에서 앱을 다시 열었거나 다른 탭을 보다 돌아왔을 때도 실제 관리자 상태로 맞춥니다
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') syncPhotoAdminIfStale();
+  });
+
+  async function refreshPhotoAdmin({ skipViews = false } = {}) {
+    const wasAdmin = photoState.admin;
     try {
-      const resp = await fetch('/api/admin/status');
+      const resp = await fetch('/api/admin/status', { cache: 'no-store' });
       const data = await readApiJson(resp);
       photoState.admin = !!data.authenticated;
       photoState.sensitiveConfigured = !!data.sensitive_configured;
@@ -3242,7 +3280,35 @@
     document.getElementById('photoManageAdminBtn').style.display = photoState.admin ? 'none' : '';
     document.getElementById('photoManageTrashBtn').style.display = photoState.admin ? '' : 'none';
     photoState.adminChecked = true;
+    photoState.adminCheckedAt = Date.now();
     renderPhotoLock();
+    // 로그인해 둔 채로 서버가 다시 시작됐거나 세션이 끝나면, 관리자 전용 화면이 그대로 남지 않게 정리합니다
+    if (wasAdmin && !photoState.admin && !skipViews) onPhotoAdminLost();
+  }
+
+  // 관리자에서 내려왔을 때의 화면 정리: 숨김 글·휴지통·상세보기·서비스 로그처럼 관리자만 보던 것을 닫고,
+  // 남아 있는 사진 목록은 관리자 버튼을 지우도록 다시 그립니다
+  function onPhotoAdminLost() {
+    photoState.showSensitive = false;
+    photoState.sensitiveUntil = 0;
+    clearTimeout(photoState.sensitiveTimer);
+    photoState.adminStaleRender = true;
+    closePhotoViewer();
+    closeServiceLog();
+    if (hiddenPostsMode) {
+      hiddenPostsMode = false;
+      const btn = document.getElementById('hiddenPostsToggleBtn');
+      if (btn) { btn.textContent = '🙈 숨김 글 보기'; btn.classList.remove('active'); }
+      loadPosts(1);
+    }
+    // Settings 탭도 관리자 전용 화면이라 대시보드로 돌려보냅니다 (로그아웃할 때와 같습니다)
+    if (document.getElementById('tab-settings').classList.contains('active')) switchTab('dashboard');
+    if (!photoState.initialized) return;
+    if (document.getElementById('tab-day').classList.contains('active')) { renderDayPhotos(true); return; }
+    if (!document.getElementById('tab-photos').classList.contains('active') && !onPhotoManagePage()) return;   // 다음에 열 때 다시 그립니다
+    photoState.adminStaleRender = false;
+    if (photoState.mode === 'trash') setPhotoMode('duplicates');
+    else reloadPhotos();
   }
 
   async function photoAdminLogin() {
