@@ -132,13 +132,13 @@ def _filters():
         # 파일 경로, LLM 분석 설명·사진 속 글자, 키워드, 사람이 쓴 설명, 동영상 자막, 관련 링크 제목·주소에서 찾습니다
         where.append("""(EXISTS (SELECT 1 FROM photo_files f2 WHERE f2.photo_id = p.id AND f2.missing = 0 AND f2.rel_path LIKE ?)
                          OR EXISTS (SELECT 1 FROM photo_ai ai WHERE ai.sha256 = p.sha256
-                                    AND (ai.caption LIKE ? OR ai.text_in_image LIKE ?))
+                                    AND (ai.caption LIKE ? OR ai.text_in_image LIKE ? OR ai.location LIKE ?))
                          OR EXISTS (SELECT 1 FROM photo_tags t WHERE t.sha256 = p.sha256 AND t.tag LIKE ?)
                          OR EXISTS (SELECT 1 FROM photo_flags fq WHERE fq.sha256 = p.sha256 AND fq.note LIKE ?)
                          OR EXISTS (SELECT 1 FROM photo_links lq WHERE lq.sha256 = p.sha256
                                     AND (lq.title LIKE ? OR lq.url LIKE ?))
                          OR p.subtitle LIKE ?)""")
-        params += [f"%{a['q']}%"] * 8
+        params += [f"%{a['q']}%"] * 9
     if a.get("tag"):
         where.append("EXISTS (SELECT 1 FROM photo_tags t WHERE t.sha256 = p.sha256 AND t.tag = ?)")
         params.append(a["tag"].strip().lower())
@@ -539,9 +539,14 @@ def api_photo_detail(photo_id):
 
 @bp.route("/api/photos/<int:photo_id>/analyze", methods=["POST"])
 def api_photo_analyze(photo_id):
-    """LLM Dashboard 비전 모델로 이 사진을 지금 분석 (관리자). 수십 초 걸릴 수 있습니다."""
+    """이 사진을 지금 분석 (관리자). 수십 초 걸릴 수 있습니다.
+    body: {engine: "local"(LLM Dashboard, 기본) | "gemini", comment: 분석에 반영할 사용자 의견}"""
     if not _auth["is_admin"]():
         return _unauthorized()
+    body = request.get_json(silent=True) or {}
+    engine, comment = body.get("engine") or "local", body.get("comment") or ""
+    if engine not in ("local", "gemini") or not isinstance(comment, str):
+        return jsonify({"error": "잘못된 요청입니다"}), 400
     conn, cfg = _db()
     if conn is None:
         return jsonify({"error": "not found"}), 404
@@ -549,13 +554,15 @@ def api_photo_analyze(photo_id):
         row = _get_visible_photo(conn, photo_id)
         if row is None:
             return jsonify({"error": "not found"}), 404
+        if engine == "gemini" and row["sensitive"]:
+            return jsonify({"error": "민감 사진은 외부(제미나이)로 보내지 않습니다"}), 403
         src = _source_path(conn, cfg, photo_id)
         if src is None:
             return jsonify({"error": "원본이 있는 매체가 연결되어 있지 않습니다"}), 409
         ai_cfg = photo_ai.load_ai_config()
         try:
-            model = photo_ai.pick_model(ai_cfg)
-            photo_ai.analyze_photo(conn, ai_cfg, photo_id, src, model)
+            model = photo_ai.GEMINI if engine == "gemini" else photo_ai.pick_model(ai_cfg)
+            photo_ai.analyze_photo(conn, ai_cfg, photo_id, src, model, comment)
         except photo_ai.LLMError as exc:
             return jsonify({"error": str(exc), "ai": photo_ai.photo_ai_info(conn, row["sha256"])}), 502
         return jsonify({"ai": photo_ai.photo_ai_info(conn, row["sha256"])})

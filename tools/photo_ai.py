@@ -5,6 +5,7 @@
 - LLM Dashboard: OpenAI 호환 /v1/chat/completions 에 이미지를 base64 로 보냅니다.
   주소·모델은 config.json 의 photo_ai, 토큰은 .env 의 LLM_DASHBOARD_TOKEN.
 - 모델은 LLM Dashboard 관리자가 미리 올려 두어야 합니다 (안 올라가 있으면 409).
+- 대시보드에서 사진 한 장을 골라 Gemini(GEMINI_API_KEY)에게 물어볼 수도 있습니다. 이때만 사진이 Google 로 나갑니다.
 - 이미 분석한 사진은 건너뛰므로 중간에 멈춰도 다시 실행하면 이어서 합니다.
 - config.json 의 photo_ai.skip_sensitive 가 true(기본)면 민감 사진(photo_flags.sensitive)은 건너뜁니다.
 
@@ -45,7 +46,13 @@ DEFAULTS = {
     "max_tags": 12,
     "skip_sensitive": True,
     "use_hints": True,      # 폴더·파일 이름, 사람이 쓴 설명을 참고 정보로 함께 보냄
+    "gemini_models": ["gemini-3.8-flash", "gemini-flash-lite-latest"],   # 대시보드의 '제미나이에게 물어보기'. 앞에서부터 시도
+    "gemini_max_side": 1536,   # 간판·지형지물로 위치를 알아볼 수 있게 조금 크게
 }
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+MAX_COMMENT_LEN = 1000
+GEMINI = "gemini"   # analyze_photo 의 model 에 넣으면 Gemini 에 물어봅니다
+_EMPTY_LOCATION = {"", "없음", "모름", "알 수 없음", "빈 문자열", "불명", "n/a", "none", "null", "unknown"}
 MAX_TAG_LEN = 20
 STOP_AFTER_CONSECUTIVE_FAILURES = 5
 
@@ -81,10 +88,32 @@ HINT_PROMPT = """
 - 사진에 보이지 않는 내용을 지어내지 말고, 맞지 않으면 무시해."""
 
 
-def build_prompt(hints=None):
+LOCATION_PROMPT = """
+
+위 JSON 에 "location" 항목을 하나 더 넣어줘: 사진을 찍은 곳의 실제 지명 (예: "제주 서귀포시 성산일출봉").
+- 간판·건물·지형, GPS 좌표, 참고 정보, 사용자 의견을 근거로 알 수 있는 데까지만 적어 (예: 시·군까지만 알면 거기까지).
+- 짐작이면 끝에 "(추정)" 을 붙이고, 근거가 없으면 빈 문자열로 둬. "집"·"식당" 같은 일반 장소는 location 이 아니라 place 에 적어."""
+
+COMMENT_PROMPT = """
+
+이 사진은 전에 분석한 적이 있고, 사용자가 아래 의견을 줬어.
+%(previous)s사용자 의견: %(comment)s
+- 사용자는 이 사진을 직접 아는 사람이니, 사진만 보고 한 짐작이나 이전 결과와 다르면 의견을 따라.
+- 의견을 반영해서 모든 항목을 처음부터 다시 작성해. caption 에 "사용자 의견에 따르면" 같은 말은 쓰지 마."""
+
+
+def build_prompt(hints=None, comment=None, previous=None, want_location=False):
+    """previous: 의견과 함께 보여줄 이전 분석 결과 (photo_ai_info 형식)."""
     prompt = USER_PROMPT % {"categories": "·".join(CATEGORIES), "people": "·".join(PEOPLE)}
+    if want_location:
+        prompt += LOCATION_PROMPT
     if hints:
         prompt += HINT_PROMPT % {"hints": "\n".join(f"- {h}" for h in hints)}
+    if comment:
+        prev = previous or {}
+        lines = [("이전 설명", prev.get("caption")), ("이전 키워드", ", ".join(prev.get("tags") or [])),
+                 ("이전 위치", prev.get("location"))]
+        prompt += COMMENT_PROMPT % {"previous": "".join(f"{k}: {v}\n" for k, v in lines if v), "comment": comment}
     return prompt
 
 
@@ -135,9 +164,11 @@ def _descriptive_name(stem):
     return False
 
 
-def photo_hints(conn, photo_id):
-    """모델에 함께 보낼 참고 정보 목록. 뜻 있는 폴더·파일 이름, EXIF 설명, 사람이 쓴 설명·태그, 그날 태그."""
-    p = conn.execute("SELECT sha256, taken_at, image_description FROM photos WHERE id = ?", (photo_id,)).fetchone()
+def photo_hints(conn, photo_id, with_gps=False):
+    """모델에 함께 보낼 참고 정보 목록. 뜻 있는 폴더·파일 이름, EXIF 설명, 사람이 쓴 설명·태그, 그날 태그.
+    with_gps: 위치를 물을 때만 GPS 좌표도 넣습니다."""
+    p = conn.execute("SELECT sha256, taken_at, image_description, gps_latitude, gps_longitude FROM photos WHERE id = ?",
+                     (photo_id,)).fetchone()
     if p is None:
         return []
     hints, seen = [], set()
@@ -172,6 +203,9 @@ def photo_hints(conn, photo_id):
         day_tags = [r[0] for r in conn.execute("SELECT tag FROM day_tags WHERE date = ? ORDER BY tag", (p["taken_at"][:10],))]
         if day_tags:
             add("그날 기록한 태그", ", ".join(day_tags))
+    lat, lon = p["gps_latitude"], p["gps_longitude"]
+    if with_gps and lat is not None and lon is not None and (abs(lat) > 0.0001 or abs(lon) > 0.0001):
+        add("GPS 좌표 (위도, 경도)", f"{lat:.6f}, {lon:.6f}")
     return hints
 
 
@@ -338,7 +372,7 @@ def _extract_json(text):
 def _salvage_json(text):
     """깨진 JSON(같은 글자를 되풀이하다 끊김, 쉼표 대신 세미콜론 등)에서 온전한 항목만 건집니다. caption 이 없으면 None."""
     out = {}
-    for key, value in re.findall(r'"(caption|category|place|activity|text)"\s*:\s*("(?:[^"\\]|\\.)*")', text, flags=re.S):
+    for key, value in re.findall(r'"(caption|category|place|activity|text|location)"\s*:\s*("(?:[^"\\]|\\.)*")', text, flags=re.S):
         try:
             out.setdefault(key, json.loads(value, strict=False))
         except ValueError:
@@ -377,8 +411,8 @@ def tags_from_parsed(parsed, max_tags):
     return normalize_tags(ordered + as_list(parsed.get("tags")), max_tags)
 
 
-def analyze_bytes(cfg, model, jpeg, hints=None):
-    """이미지 바이트를 모델에 보내 {"caption", "tags", "text", "raw"} 를 돌려줍니다. 해석 실패는 LLMError."""
+def _ask_local(cfg, model, jpeg, prompt):
+    """LLM Dashboard 의 비전 모델에 물어 응답 글자를 돌려줍니다."""
     data_url = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
     body = {
         "model": model,
@@ -387,31 +421,94 @@ def analyze_bytes(cfg, model, jpeg, hints=None):
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": [
-                {"type": "text", "text": build_prompt(hints)},
+                {"type": "text", "text": prompt},
                 {"type": "image_url", "image_url": {"url": data_url}},
             ]},
         ],
     }
     resp = _request(cfg, "POST", "/chat/completions", json=body)
     try:
-        raw = resp["choices"][0]["message"]["content"] or ""
+        return resp["choices"][0]["message"]["content"] or ""
     except (KeyError, IndexError, TypeError):
         raise LLMError(f"응답 형식이 예상과 다릅니다: {json.dumps(resp, ensure_ascii=False)[:300]}")
+
+
+def _ask_gemini(cfg, jpeg, prompt):
+    """Gemini 에 물어 (응답 글자, 답한 모델). 한도에 걸리거나 없는 모델이면 다음 모델로 넘어갑니다."""
+    import requests
+    import gemini_status
+    key = os.environ.get("GEMINI_API_KEY", "").strip()   # load_ai_config 가 .env 를 읽어 둠
+    if not key:
+        raise LLMError(".env 에 GEMINI_API_KEY 가 없습니다", fatal=True)
+    body = {
+        "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+        "contents": [{"role": "user", "parts": [
+            {"inlineData": {"mimeType": "image/jpeg", "data": base64.b64encode(jpeg).decode("ascii")}},
+            {"text": prompt},
+        ]}],
+        "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
+    }
+    models = cfg["gemini_models"]
+    last = "모델이 설정되지 않았습니다"
+    for model in [models] if isinstance(models, str) else models:
+        resp = None
+        for wait in (2, 0):   # 서버 오류면 한 번만 더
+            try:
+                resp = requests.post(GEMINI_URL.format(model=model), headers={"x-goog-api-key": key}, json=body, timeout=90)
+            except requests.RequestException as exc:
+                resp, last = None, f"{model}: {type(exc).__name__}"
+                break
+            gemini_status.record(model, resp)
+            if resp.status_code < 500:
+                break
+            time.sleep(wait)
+        if resp is None:
+            continue
+        if resp.status_code in (401, 403):
+            raise LLMError(f"Gemini 인증 실패 ({resp.status_code}). GEMINI_API_KEY 를 확인하세요", fatal=True)
+        if resp.status_code != 200:
+            last = f"{model}: " + ("한도 도달" if resp.status_code == 429 else f"HTTP {resp.status_code} {resp.text[:120]}")
+            continue
+        data = resp.json()
+        parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+        text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+        if text:
+            return text, model
+        reason = (data.get("promptFeedback") or {}).get("blockReason") or (data.get("candidates") or [{}])[0].get("finishReason")
+        last = f"{model}: 답이 비어 있습니다 ({reason or '이유 모름'})"
+    raise LLMError(f"Gemini 요청 실패 ({last})", fatal=True)
+
+
+def analyze_bytes(cfg, model, jpeg, hints=None, comment=None, previous=None, want_location=False):
+    """이미지 바이트를 모델에 보내 {"caption", "tags", "text", "raw", "model"} 을 돌려줍니다 (want_location 이면 "location" 도).
+    model 이 GEMINI 면 Gemini 에, 아니면 LLM Dashboard 에 묻습니다. 해석 실패는 LLMError."""
+    prompt = build_prompt(hints, comment, previous, want_location)
+    if model == GEMINI:
+        raw, model = _ask_gemini(cfg, jpeg, prompt)
+    else:
+        raw = _ask_local(cfg, model, jpeg, prompt)
     parsed = _extract_json(raw)
     if not isinstance(parsed, dict) or not str(parsed.get("caption") or "").strip():
         raise LLMError(f"응답에서 JSON 을 찾지 못했습니다: {raw[:300]}")
-    return {
+    out = {
         "caption": str(parsed.get("caption")).strip(),
         "tags": tags_from_parsed(parsed, cfg["max_tags"]),
         "text": str(parsed.get("text") or "").strip() or None,
         "raw": raw,
+        "model": model,
     }
+    if want_location:
+        loc = parsed.get("location")
+        loc = " ".join(loc.split())[:200] if isinstance(loc, str) else ""
+        out["location"] = None if loc.lower() in _EMPTY_LOCATION else loc
+    return out
 
 
 # ---------------------------------------------------------------- DB 기록
 
 def save_result(conn, sha256, model, result=None, error=None):
-    """분석 결과(또는 실패 사유)를 기록합니다. 사람이 붙인 키워드(source=user)는 그대로 둡니다."""
+    """분석 결과(또는 실패 사유)를 기록합니다. 사람이 붙인 키워드(source=user)는 그대로 둡니다.
+    위치를 묻지 않은 결과(location 키 없음)면 전에 알아낸 위치를 남겨 둡니다."""
     now = pix.now_iso()
     if result is None:
         conn.execute(
@@ -422,13 +519,15 @@ def save_result(conn, sha256, model, result=None, error=None):
             (sha256, model, error[:500], now))
     else:
         conn.execute(
-            """INSERT INTO photo_ai (sha256, model, caption, text_in_image, raw, error, analyzed_at, hints)
-               VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
+            """INSERT INTO photo_ai (sha256, model, caption, text_in_image, raw, error, analyzed_at, hints, comment, location)
+               VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
                ON CONFLICT(sha256) DO UPDATE SET model = excluded.model, caption = excluded.caption,
                    text_in_image = excluded.text_in_image, raw = excluded.raw, error = NULL,
-                   analyzed_at = excluded.analyzed_at, hints = excluded.hints""",
+                   analyzed_at = excluded.analyzed_at, hints = excluded.hints, comment = excluded.comment,
+                   location = CASE WHEN ? THEN excluded.location ELSE photo_ai.location END""",
             (sha256, model, result["caption"], result["text"], result["raw"], now,
-             "\n".join(result.get("hints") or []) or None))
+             "\n".join(result.get("hints") or []) or None, result.get("comment") or None, result.get("location"),
+             "location" in result))
         conn.execute("DELETE FROM photo_tags WHERE sha256 = ? AND source = 'ai'", (sha256,))
         conn.executemany("INSERT OR IGNORE INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'ai')",
                          [(sha256, t) for t in result["tags"]])
@@ -436,7 +535,7 @@ def save_result(conn, sha256, model, result=None, error=None):
 
 
 def photo_ai_info(conn, sha256):
-    """대시보드 상세용: {"caption", "text", "model", "analyzed_at", "error", "tags"} 또는 None."""
+    """대시보드 상세용: {"caption", "text", "model", "analyzed_at", "error", "hints", "comment", "location", "tags"} 또는 None."""
     row = conn.execute("SELECT * FROM photo_ai WHERE sha256 = ?", (sha256,)).fetchone()
     tags = [r[0] for r in conn.execute("SELECT tag FROM photo_tags WHERE sha256 = ? ORDER BY rowid", (sha256,))]
     if row is None and not tags:
@@ -448,28 +547,36 @@ def photo_ai_info(conn, sha256):
         "analyzed_at": row["analyzed_at"] if row else None,
         "error": row["error"] if row else None,
         "hints": (row["hints"] if row and "hints" in row.keys() else None),
+        "comment": row["comment"] if row else None,
+        "location": row["location"] if row else None,
         "tags": tags,
     }
 
 
-def analyze_photo(conn, cfg, photo_id, src, model):
-    """사진 하나를 분석해 기록하고 결과 dict 를 돌려줍니다. 실패하면 기록 후 LLMError 를 다시 올립니다."""
+def analyze_photo(conn, cfg, photo_id, src, model, comment=None):
+    """사진 하나를 분석해 기록하고 결과 dict 를 돌려줍니다. 실패하면 기록 후 LLMError 를 다시 올립니다.
+    comment: 사용자 의견. None 이면 전에 준 의견을 다시 쓰고(--redo 로 한꺼번에 다시 분석할 때), 빈 글자면 의견 없이 분석합니다."""
     row = conn.execute(f"SELECT p.sha256, {_ROTATION_SQL} AS rotation FROM photos p WHERE p.id = ?", (photo_id,)).fetchone()
+    previous = photo_ai_info(conn, row["sha256"]) or {}
+    if comment is None:
+        comment = previous.get("comment")
+    comment = (comment or "").strip()[:MAX_COMMENT_LEN]
+    want_location = model == GEMINI or bool(comment)
     try:
-        jpeg = prepare_image(src, int(cfg["max_side"]), row["rotation"])
+        jpeg = prepare_image(src, int(cfg["gemini_max_side" if model == GEMINI else "max_side"]), row["rotation"])
     except Exception as exc:
         err = f"이미지를 읽지 못했습니다: {type(exc).__name__}: {exc}"
         save_result(conn, row["sha256"], model, error=err)
         raise LLMError(err)
-    hints = photo_hints(conn, photo_id) if cfg.get("use_hints", True) else []
+    hints = photo_hints(conn, photo_id, with_gps=want_location) if cfg.get("use_hints", True) else []
     try:
-        result = analyze_bytes(cfg, model, jpeg, hints)
-        result["hints"] = hints
+        result = analyze_bytes(cfg, model, jpeg, hints, comment, previous, want_location)
+        result.update(hints=hints, comment=comment)
     except LLMError as exc:
         if not exc.fatal:   # 서버·설정 문제는 사진 탓이 아니니 기록하지 않음 (다음에 다시 시도)
             save_result(conn, row["sha256"], model, error=str(exc))
         raise
-    save_result(conn, row["sha256"], model, result)
+    save_result(conn, row["sha256"], result["model"], result)
     return result
 
 

@@ -291,7 +291,9 @@ CREATE TABLE IF NOT EXISTS photo_ai (
     raw TEXT,                           -- 모델 응답 원문
     error TEXT,                         -- 분석 실패 사유 (있으면 caption 없음)
     analyzed_at TEXT,
-    hints TEXT                          -- 함께 보낸 참고 정보 (폴더·파일 이름, 사람이 쓴 설명 등)
+    hints TEXT,                         -- 함께 보낸 참고 정보 (폴더·파일 이름, 사람이 쓴 설명 등)
+    comment TEXT,                       -- 다시 분석시킬 때 사용자가 준 의견
+    location TEXT                       -- 모델이 알려 준 촬영 위치 (지명). EXIF GPS 는 photos 에 따로 있음
 );
 
 -- 사진 키워드 레이블. source: ai(LLM 분석) | user(사람이 붙임)
@@ -367,8 +369,9 @@ def migrate(conn):
         if flag_cols and col not in flag_cols:
             conn.execute(f"ALTER TABLE photo_flags ADD COLUMN {col} INTEGER DEFAULT 0")
     ai_cols = {r[1] for r in conn.execute("PRAGMA table_info(photo_ai)")}
-    if ai_cols and "hints" not in ai_cols:
-        conn.execute("ALTER TABLE photo_ai ADD COLUMN hints TEXT")
+    for col in ("hints", "comment", "location"):
+        if ai_cols and col not in ai_cols:
+            conn.execute(f"ALTER TABLE photo_ai ADD COLUMN {col} TEXT")
     conn.commit()
 
 

@@ -152,13 +152,6 @@
         "path": "/mnt/ssd",
         "fs_uuid": "1FCF736B24D3F566",
         "exclude": ["CnCRemastered"]
-      },
-      {
-        "name": "MyPassport",
-        "path": "/mnt/mypassport",
-        "fs_uuid": "D674AA3E74AA20EB",
-        "scan_every_days": 7,
-        "exclude": ["CnCRemastered"]
       }
     ]
   },

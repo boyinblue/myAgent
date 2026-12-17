@@ -30,6 +30,8 @@ content-crawler/raw/
 crawler_output.log
 
 # Application logs
+/log/
+/logs/
 *.log
 
 # Python virtual environment

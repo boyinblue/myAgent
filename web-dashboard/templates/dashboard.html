@@ -175,9 +175,6 @@
     .photo-cloud .photo-cloud-tag.user { color: #15803d; }
     .photo-cloud .photo-cloud-tag:hover { background: #eef2ff; opacity: 1; }
     .photo-cloud .photo-cloud-tag .n { font-size: 10px; color: #94a3b8; margin-left: 2px; font-weight: 400; vertical-align: super; }
-    .photo-rotate { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
-    .photo-viewer-info .photo-rotate button { width: 30px; height: 28px; padding: 0; font-size: 16px; line-height: 1; background: #fff; color: #334155; border: 1px solid #cbd5e1; }
-    .photo-viewer-info .photo-rotate button:hover { background: #f1f5f9; }
     .photo-ai-hints { margin-top: 6px; font-size: 11px; color: #475569; }
     .photo-ai-hints summary { cursor: pointer; color: #64748b; }
     .photo-ai-hints p { margin: 4px 0 0; white-space: pre-wrap; word-break: break-word; }
@@ -215,12 +212,16 @@
     .photo-viewer-like .heart { width: 20px; height: 20px; }
     .photo-viewer-like .heart path { stroke: currentColor; }
     .photo-viewer-like.on .heart path { stroke: #ef4444; }
-    /* 여러 장 선택: 사진 왼쪽 위 동그라미. 하나라도 고르면 사진을 누를 때마다 선택/해제 (Shift 로 범위 선택) */
+    /* 사진 선택: 클릭 = 그 사진만 (다시 클릭하면 해제), Ctrl+클릭·왼쪽 위 동그라미 = 추가/해제, Shift+클릭·Shift+방향키 = 범위. .cursor 는 키보드 커서가 있는 사진 */
+    .photo-cell { user-select: none; -webkit-user-select: none; scroll-margin: 12px 0 84px; }
+    .photo-cell.cursor { box-shadow: 0 0 0 6px #0f172a; }
     .photo-cell .photo-check { position: absolute; top: 4px; left: 4px; width: 24px; height: 24px; border-radius: 50%; padding: 0;
       border: 2px solid #fff; background: rgba(15,23,42,0.35); color: transparent; font-size: 14px; line-height: 20px; cursor: pointer;
       display: none; z-index: 2; box-shadow: 0 1px 3px rgba(0,0,0,0.4); }
     .photo-cell:hover .photo-check, .selecting .photo-cell .photo-check, .photo-cell.selected .photo-check { display: block; }
     @media (hover: none) { .photo-cell .photo-check { display: block; } }
+    /* 한 장만 골랐을 때는 동그라미를 모두 숨깁니다 (두 장째부터 다시 보임) */
+    body.selecting-one .photo-cell .photo-check { display: none; }
     .photo-cell.selected .photo-check { background: #2563eb; border-color: #2563eb; color: #fff; }
     .photo-cell.selected img { transform: scale(0.9); border-radius: 6px; transition: transform 0.1s; }
     .photo-sel-bar { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 900; display: none; flex-wrap: wrap;
@@ -232,10 +233,6 @@
     .photo-sel-bar button:hover { background: #334155; }
     .photo-sel-bar button.danger { background: #b91c1c; border-color: #b91c1c; }
     .photo-viewer-info button:not(.photo-tag) { padding: 6px 12px; font-size: 13px; }
-    .photo-file-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 8px; }
-    .photo-viewer-info .photo-file-actions button { font-size: 13px; padding: 7px 11px; white-space: nowrap; }
-    .photo-viewer-info .photo-file-actions button.danger { background: #fff; color: #b91c1c; border: 1px solid #dc2626; }
-    .photo-viewer-info .photo-file-actions button.danger:hover { background: #fef2f2; }
     .day-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-bottom: 10px; font-size: 13px; }
     .day-tags input { flex: 1; min-width: 200px; padding: 4px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font: inherit; }
     .photo-chip { display: inline-flex; align-items: center; gap: 6px; background: #eef2ff; color: #3730a3; border-radius: 14px; padding: 3px 10px; font-size: 12px; }
@@ -279,12 +276,33 @@
     .photo-viewer-info .photo-viewer-actions button { display: inline-flex; align-items: center; justify-content: center; width: 38px; height: 36px; padding: 0; font-size: 18px; line-height: 1;
       background: #fff; color: #0f172a; border: 1px solid #cbd5e1; }
     .photo-viewer-info .photo-viewer-actions button:hover { background: #f1f5f9; }
+    .photo-viewer-info .photo-viewer-actions button.danger { border-color: #dc2626; }
+    .photo-viewer-info .photo-viewer-actions button.danger:hover { background: #fef2f2; }
+    /* 사진 오른쪽 클릭 메뉴. 사본이 여러 개일 때 어느 파일인지 고르는 목록으로도 씁니다 */
+    .photo-menu { position: fixed; z-index: 1260; min-width: 190px; max-width: min(420px, calc(100vw - 12px)); max-height: calc(100vh - 12px); overflow-y: auto; box-sizing: border-box;
+      padding: 5px; background: #fff; border: 1px solid #cbd5e1; border-radius: 10px; box-shadow: 0 10px 28px rgba(15,23,42,0.3); outline: none; font-size: 13px; }
+    .photo-menu .head { padding: 5px 10px 6px; color: #64748b; font-size: 12px; font-weight: 600; }
+    .photo-menu hr { border: none; border-top: 1px solid #e2e8f0; margin: 4px 6px; }
+    .photo-menu button { display: flex; align-items: center; gap: 10px; width: 100%; padding: 6px 10px; background: none; color: #0f172a; border-radius: 6px;
+      font-size: 13px; font-weight: 500; text-align: left; word-break: break-all; }
+    .photo-menu button:hover, .photo-menu button:focus { background: #eef2ff; opacity: 1; outline: none; }
+    .photo-menu button.danger { color: #b91c1c; }
+    .photo-menu button.danger:hover, .photo-menu button.danger:focus { background: #fef2f2; }
+    .photo-menu .ic { flex: none; width: 20px; display: inline-flex; justify-content: center; font-size: 15px; line-height: 1; }
+    .photo-menu .ic svg { width: 16px; height: 16px; }
+    .photo-menu .heart path { stroke: currentColor; }
     .photo-tip { position: fixed; z-index: 1250; display: none; max-width: min(280px, calc(100vw - 12px)); padding: 5px 9px; border-radius: 6px; background: #0f172a; color: #fff;
       font-size: 12px; font-weight: 600; line-height: 1.4; text-align: center; word-break: break-word; pointer-events: none; box-shadow: 0 2px 8px rgba(15,23,42,0.35); }
     .photo-tip small { display: block; font-size: 11px; font-weight: 400; color: #cbd5e1; }
     .photo-viewer-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
     .photo-ai { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; font-size: 13px; }
     .photo-ai p { margin: 0 0 6px; line-height: 1.5; }
+    .photo-ai .photo-ai-comment { color: #475569; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+    .photo-ai-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+    .photo-ai-ask label { width: 100%; font-weight: 600; font-size: 12px; margin-top: 4px; }
+    .photo-ai-ask textarea { width: 100%; box-sizing: border-box; font: inherit; font-size: 12px; padding: 4px 6px; border: 1px solid #cbd5e1; border-radius: 6px; resize: vertical; }
+    .photo-ai-ask .photo-ai-meta { width: 100%; margin: 0; }
+    .photo-viewer-info .photo-ai-ask button.cancel { background: #fff; color: #334155; border: 1px solid #cbd5e1; }
     .photo-ai .photo-ai-meta { color: #64748b; font-size: 11px; margin: 6px 0 0; }
     .photo-tag { display: inline-block; background: #e0e7ff; color: #3730a3; border: none; border-radius: 12px; padding: 2px 9px; margin: 0 4px 4px 0; font-size: 12px; cursor: pointer; }
     .photo-tag:hover { background: #c7d2fe; }
@@ -330,10 +348,10 @@
     .photo-zoom-ctl { position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); display: flex; align-items: center; gap: 2px;
       background: rgba(15,23,42,0.7); border-radius: 999px; padding: 3px 6px; z-index: 2; }
     .photo-zoom-ctl button { background: none; color: #fff; width: 30px; height: 28px; padding: 0; font-size: 17px; line-height: 1; border-radius: 999px; }
-    .photo-zoom-ctl button.copy { font-size: 15px; }
     .photo-zoom-ctl button:hover { background: rgba(255,255,255,0.15); opacity: 1; }
     .photo-zoom-ctl span { color: #e2e8f0; font-size: 12px; min-width: 42px; text-align: center; font-variant-numeric: tabular-nums; }
     .photo-viewer-image.video .photo-zoom-ctl { display: none; }
+    .copy-icon { width: 20px; height: 20px; display: block; fill: none; stroke: currentColor; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
     .photo-viewer-image img { width: 100%; height: 100%; object-fit: contain; }
     .photo-viewer-info { width: 320px; padding: 42px 16px 16px; overflow-y: auto; font-size: 12px; color: #334155; }
     .photo-viewer-info dt { font-weight: 600; margin-top: 6px; }
@@ -1508,7 +1526,6 @@
             <span id="photoZoomLabel" title="휠·두 손가락으로 확대, 끌어서 이동, 두 번 눌러 확대/맞춤">100%</span>
             <button type="button" onclick="zoomViewerBy(1.5)" title="확대 (+)" aria-label="확대">＋</button>
             <button type="button" onclick="resetViewerZoom()" title="화면에 맞추기 (0)" aria-label="화면에 맞추기">⤢</button>
-            <button type="button" class="copy" onclick="copyPhotoImage(this, viewerZoom.id)" aria-label="이미지 복사" data-tip="이미지 복사" data-tip-sub="채팅·문서·글에 바로 붙여넣을 수 있습니다">📋</button>
           </div>
           <video id="photoViewerVideo" controls playsinline preload="metadata" style="display:none;"></video></div>
         <div class="photo-viewer-info" id="photoViewerInfo"></div>
@@ -1718,6 +1735,8 @@
       adminLogin().then((ok) => { if (ok) switchTab('settings', push); else syncTabUrl(true); });
       return;
     }
+    // 클릭만으로도 사진이 선택되므로, 다른 탭으로 가면 선택과 아래쪽 작업 막대를 치웁니다
+    if (!document.getElementById(`tab-${tabName}`)?.classList.contains('active')) clearPhotoSelection();
     document.querySelectorAll('.primary-tab').forEach((button) => {
       button.classList.toggle('active', button.dataset.tab === tabName);
     });
@@ -1734,6 +1753,7 @@
       if (!keywordState.loaded) loadKeywords();
     } else if (tabName === 'photos') {
       initPhotos();
+      placeFirstPhotoCursor('photoResults');   // 이미 불러 둔 목록으로 돌아온 경우
     } else if (tabName === 'history') {
       window.historyTab.open();
     } else if (tabName === 'statistics') {
@@ -2587,21 +2607,29 @@
     const date = dayState.date;
     const grid = document.getElementById('dayPhotos');
     const more = document.getElementById('dayPhotoMore');
-    if (reset) { dayState.photoPage = 1; grid.innerHTML = ''; document.getElementById('dayPhotoCount').textContent = ''; clearPhotoSelection(); }
+    if (!reset && dayState.photoLoading) return;
+    const token = dayState.photoLoading = {};   // 새로 불러오기 시작하면 앞의 요청 결과는 버립니다
+    document.getElementById('dayPhotoError')?.remove();
+    if (reset) { dayState.photoPage = 1; grid.innerHTML = ''; more.style.display = 'none'; document.getElementById('dayPhotoCount').textContent = ''; clearPhotoSelection(); }
     const PER = 120;
     const q = new URLSearchParams({ from: date, to: date, sort: 'taken_asc', page: dayState.photoPage, per_page: PER });
     if (photoSensitiveOn()) q.set('show_sensitive', '1');
     try {
       const data = await readApiJson(await fetch(`/api/photos?${q}`));
       if (data.error) throw new Error(data.error);
-      if (dayState.date !== date) return;
+      if (dayState.date !== date || dayState.photoLoading !== token) return;
       document.getElementById('dayPhotoCount').textContent = data.total ? `${data.total.toLocaleString()}장` : '';
       if (reset && !data.items.length) grid.innerHTML = '<p class="day-note-empty" style="grid-column:1/-1;">이 날 찍은 사진이 없습니다.</p>';
       grid.insertAdjacentHTML('beforeend', data.items.map((it) => photoCell(it)).join(''));
       more.style.display = data.page * data.per_page < data.total ? '' : 'none';
       dayState.photoPage += 1;
+      if (reset) placeFirstPhotoCursor('dayPhotos');
+      if (isMoreBtnNear(more)) setTimeout(() => renderDayPhotos(false), 0);
     } catch (e) {
-      grid.innerHTML = `<p style="color:#b91c1c;grid-column:1/-1;">사진을 불러오지 못했습니다: ${escapeHtml(e.message)}</p>`;
+      if (dayState.photoLoading !== token) return;
+      grid.insertAdjacentHTML('beforeend', `<p id="dayPhotoError" style="color:#b91c1c;grid-column:1/-1;">사진을 불러오지 못했습니다: ${escapeHtml(e.message)}</p>`);
+    } finally {
+      if (dayState.photoLoading === token) dayState.photoLoading = null;
     }
   }
 
@@ -3235,7 +3263,7 @@
     const shown = items.slice(0, 300);
     const box = document.getElementById('photoMapPicked');
     box.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:6px;">이 자리에서 찍은 사진 ${items.length.toLocaleString()}장${items.length > shown.length ? ` (최근 ${shown.length}장만)` : ''}</p>
-      <div class="photo-grid">${shown.map((p) => `<div class="photo-cell" onclick="openPhotoViewer(${p.id})"><img src="/api/photos/${p.id}/image?size=s" loading="lazy" alt="">
+      <div class="photo-grid">${shown.map((p) => `<div class="photo-cell" data-id="${p.id}" onclick="onPhotoClick(${p.id}, this, event)" ondblclick="onPhotoDblClick(${p.id}, this, event)"><img src="/api/photos/${p.id}/image?size=s" loading="lazy" alt="">
         <div class="photo-cap"><span>${formatTakenAt(p.date)}</span></div></div>`).join('')}</div>`;
     box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }
@@ -3427,6 +3455,7 @@
   }
 
   function reloadPhotos() {
+    document.getElementById('photoMoreBtn').style.display = 'none';
     photoState.page = 1;
     photoState.groups = [];
     clearPhotoSelection();
@@ -3453,15 +3482,19 @@
       (item.file_count > 1 ? `<span class="photo-badge">${item.file_count}곳</span>` : '') +
       (bestId !== null && item.id === bestId ? '<span class="photo-best">⭐ 추천</span>' : '');
     const sharp = item.sharpness != null ? ` · 선명도 ${Math.round(item.sharpness)}` : '';
-    return `<div class="${cls.join(' ')}" data-id="${item.id}" onclick="onPhotoClick(${item.id}, this, event)" title="${escapeHtml((item.path || '') + sharp)}">
+    return `<div class="${cls.join(' ')}" data-id="${item.id}" onclick="onPhotoClick(${item.id}, this, event)" ondblclick="onPhotoDblClick(${item.id}, this, event)" title="${escapeHtml((item.path || '') + sharp)}">
       <button type="button" class="photo-check" onclick="event.stopPropagation(); togglePhotoSelected(${item.id}, this.parentElement, event)" title="선택">✓</button>
       <img loading="lazy" src="${photoImgUrl(item.id, 's', item.rotation)}" alt="" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'photo-noimg',textContent:'미리보기 없음'}))">
       ${badge}${extra}<button type="button" class="photo-like-btn${item.liked ? ' on' : ''}" onclick="event.stopPropagation(); toggleLike(${item.id})" title="좋아요" aria-pressed="${item.liked ? 'true' : 'false'}">${heartSvg()}</button><div class="photo-cap">${cap}</div></div>`;
   }
 
   async function loadMorePhotos(reset = false) {
-    if (photoState.loading) return;
+    if (photoState.loading) {
+      if (reset) photoState.reloadPending = true;   // 불러오던 것이 끝나면 새 조건으로 처음부터 다시
+      return;
+    }
     photoState.loading = true;
+    document.getElementById('photoLoadError')?.remove();
     const results = document.getElementById('photoResults');
     const moreBtn = document.getElementById('photoMoreBtn');
     try {
@@ -3469,13 +3502,15 @@
       if (photoState.mode === 'all') {
         url = `/api/photos?${photoParams({ page: photoState.page, per_page: 60 })}`;
         const data = await readApiJson(await fetch(url));
-        html = data.items.map(photoCell).join('');
+        if (photoState.reloadPending) return;
+        html = data.items.map((it) => photoCell(it)).join('');
         if (reset) results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">${data.total.toLocaleString()}장</p><div class="photo-grid" id="photoGrid"></div>`;
         document.getElementById('photoGrid').insertAdjacentHTML('beforeend', html);
         hasMore = data.page * data.per_page < data.total;
       } else if (photoState.mode === 'duplicates') {
         url = `/api/photos/duplicates?${photoParams({ page: photoState.page, per_page: 30 })}`;
         const data = await readApiJson(await fetch(url));
+        if (photoState.reloadPending) return;
         if (reset) results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">내용이 완전히 같은 사진(SHA-256) ${data.total.toLocaleString()}장 — 큰 파일부터</p>` +
           (photoState.admin ? `<p class="photo-cleanup-note">● 표시한 파일을 남기고 나머지를 정리함(🗑)으로 옮깁니다. 매체마다 한 개는 항상 남고, 정리함에서 되돌릴 수 있습니다.
             <button type="button" onclick="cleanupAllDuplicates()">보이는 묶음 모두 정리</button></p>` : '');
@@ -3486,6 +3521,7 @@
       } else if (photoState.mode === 'similar') {
         url = `/api/photos/similar?${photoParams({ page: photoState.page, per_page: 15 })}`;
         const data = await readApiJson(await fetch(url));
+        if (photoState.reloadPending) return;
         if (reset) results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">비슷한 사진 묶음 ${data.total.toLocaleString()}개 — 큰 묶음부터</p>`;
         html = data.groups.map(similarGroupHtml).join('');
         results.insertAdjacentHTML('beforeend', html);
@@ -3501,6 +3537,7 @@
       } else if (photoState.mode === 'days') {
         const per = 70;   // 7 칸 × 10 줄
         const data = await readApiJson(await fetch(`/api/photos/days?${photoParams({ page: photoState.page, per_page: per })}`));
+        if (photoState.reloadPending) return;
         if (reset) {
           photoState.dayMonth = null;
           results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">사진이 있는 날 ${data.total.toLocaleString()}일 — 날마다 대표 사진 한 장 (좋아요 → 선명한 사진 순). 누르면 그날 하루를 봅니다</p><div class="photo-days" id="photoDays"></div>`;
@@ -3508,16 +3545,23 @@
         document.getElementById('photoDays').insertAdjacentHTML('beforeend', data.days.map(photoDayCell).join(''));
         hasMore = data.page * data.per_page < data.total;
       }
+      if (photoState.reloadPending) return;
       photoState.page += 1;
       moreBtn.style.display = hasMore ? '' : 'none';
+      if (reset) placeFirstPhotoCursor('photoResults');
       // 불러온 뒤에도 '더 보기'가 화면 가까이 있으면 (큰 화면) 이어서 더 불러옵니다
-      if (photoState.mode === 'days' && hasMore && moreBtn.getBoundingClientRect().top < window.innerHeight + 600) {
-        setTimeout(() => loadMorePhotos(), 0);
-      }
+      if (isMoreBtnNear(moreBtn)) setTimeout(() => loadMorePhotos(), 0);
     } catch (e) {
-      results.insertAdjacentHTML('beforeend', `<p style="color:#b91c1c;">불러오기 실패: ${escapeHtml(e.message)}</p>`);
+      if (photoState.reloadPending) return;
+      results.insertAdjacentHTML('beforeend', `<p id="photoLoadError" style="color:#b91c1c;">불러오기 실패: ${escapeHtml(e.message)}</p>`);
     } finally {
       photoState.loading = false;
+      if (photoState.reloadPending) {
+        photoState.reloadPending = false;
+        photoState.page = 1;
+        photoState.groups = [];
+        loadMorePhotos(true);
+      }
     }
   }
 
@@ -3537,58 +3581,296 @@
       ${d.count > 1 ? `<span class="photo-day-count">${d.count.toLocaleString()}</span>` : ''}</div>`;
   }
 
-  // 하루씩 보기는 '더 보기' 버튼이 화면에 들어오면 저절로 다음 날짜들을 불러옵니다 (무한 스크롤)
+  // 무한 스크롤: '더 보기' 버튼이 화면 가까이 오면 저절로 다음 사진을 불러옵니다. 버튼은 불러오지 못했을 때 다시 시도하는 용도로 남겨 둡니다
+  const PHOTO_MORE_MARGIN = 600;
+  function isMoreBtnNear(btn) {
+    return btn.getClientRects().length > 0 && btn.getBoundingClientRect().top < window.innerHeight + PHOTO_MORE_MARGIN;
+  }
+
   function setupPhotoAutoMore() {
-    const btn = document.getElementById('photoMoreBtn');
-    if (!btn || !('IntersectionObserver' in window)) return;
-    new IntersectionObserver((entries) => {
-      if (entries.some((e) => e.isIntersecting) && photoState.mode === 'days' && btn.style.display !== 'none' && !photoState.loading) {
-        loadMorePhotos();
-      }
-    }, { rootMargin: '600px 0px' }).observe(btn);
+    if (!('IntersectionObserver' in window)) return;
+    [['photoMoreBtn', () => loadMorePhotos()], ['dayPhotoMore', () => renderDayPhotos(false)]].forEach(([id, load]) => {
+      new IntersectionObserver((entries) => {
+        if (entries[entries.length - 1].isIntersecting) load();
+      }, { rootMargin: `${PHOTO_MORE_MARGIN}px 0px` }).observe(document.getElementById(id));
+    });
   }
   document.addEventListener('DOMContentLoaded', setupPhotoAutoMore);
+
+  function copySvg() {
+    return '<svg class="copy-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></svg>';
+  }
 
   function heartSvg() {
     return '<svg class="heart" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>';
   }
 
+  // 마우스: 클릭 = 그 사진만 선택(커서), 고른 사진을 다시 클릭 = 해제, Ctrl+클릭 = 추가/해제, Shift+클릭 = 범위, 더블클릭·Enter = 크게 보기.
+  // 터치: 키보드가 없으므로 한 번 누르면 바로 크게 보고, 동그라미로 고르기 시작한 뒤에는 누를 때마다 선택/해제
   function onPhotoClick(id, el, ev) {
-    if (photoState.selected.size || (ev && (ev.shiftKey || ev.ctrlKey || ev.metaKey))) {
-      togglePhotoSelected(id, el, ev);
-      return;
-    }
+    const touch = ev.pointerType ? ev.pointerType === 'touch' : matchMedia('(hover: none)').matches;
+    photoState.lastClickTouch = touch;
+    if (ev.shiftKey || ev.ctrlKey || ev.metaKey || (touch && photoState.selected.size)) togglePhotoSelected(id, el, ev);
+    else if (touch) openPhotoViewer(id);
+    else if (ev.detail > 1) return;   // 더블클릭의 두 번째 클릭
+    else if (!photoState.selected.has(id)) selectOnlyPhoto(el);
+    else if (photoState.selected.size === 1) clearPhotoSelection();
+    else togglePhotoSelected(id, el, ev);
+  }
+
+  function onPhotoDblClick(id, el, ev) {
+    if (photoState.lastClickTouch || ev.shiftKey || ev.ctrlKey || ev.metaKey || ev.target.closest('button')) return;
+    // 이미 고른 사진이면 첫 클릭에 풀렸으므로 다시 고릅니다
+    if (!photoState.selected.has(id)) togglePhotoSelected(id, el, ev);
     openPhotoViewer(id);
   }
 
-  // ---- 여러 장 선택 ----
-  function togglePhotoSelected(id, el, ev) {
-    const on = !photoState.selected.has(id);
-    let ids = [id];
-    // Shift: 마지막으로 고른 사진부터 이 사진까지 (같은 화면 안에서) 모두 선택
-    if (ev && ev.shiftKey && photoState.lastSelected != null && el) {
-      const cells = [...(el.closest('.photo-grid, #photoResults, .day-section') || document).querySelectorAll('.photo-cell')];
-      const a = cells.findIndex((c) => Number(c.dataset.id) === photoState.lastSelected);
-      const b = cells.indexOf(el);
-      if (a >= 0 && b >= 0) ids = cells.slice(Math.min(a, b), Math.max(a, b) + 1).map((c) => Number(c.dataset.id));
-    }
-    ids.forEach((i) => { if (on || (ev && ev.shiftKey)) photoState.selected.add(i); else photoState.selected.delete(i); });
-    photoState.lastSelected = id;
-    ids.forEach((i) => document.querySelectorAll(`.photo-cell[data-id="${i}"]`).forEach((c) => c.classList.toggle('selected', photoState.selected.has(i))));
+  // ---- 사진 선택 ----
+  // cursor: 커서가 있는 사진 칸, anchor: 범위 선택의 시작 칸, selBase: 범위를 잡기 전에 이미 골라 둔 사진들
+  function setPhotoCursor(el) {
+    document.querySelectorAll('.photo-cell.cursor').forEach((c) => c.classList.remove('cursor'));
+    photoState.cursor = el;
+    if (!el) return;
+    el.classList.add('cursor');
+    // 동그라미 버튼에 포커스가 남아 있으면 Enter 가 크게 보기 대신 그 버튼을 다시 누릅니다
+    if (document.activeElement?.closest('.photo-cell')) document.activeElement.blur();
+  }
+
+  // 목록을 새로 열면 맨 윗줄 맨 왼쪽 사진에 커서만 둡니다 (선택은 하지 않음). 바로 방향키·Enter·Shift+방향키를 쓸 수 있습니다
+  function placeFirstPhotoCursor(listId) {
+    if (photoState.cursor || photoState.selected.size) return;
+    const first = document.querySelector(`.tab-panel.active #${listId} .photo-cell[data-id]`);
+    if (!first) return;
+    setPhotoAnchor(first);
+    setPhotoCursor(first);
+  }
+
+  function setPhotoAnchor(el) {
+    photoState.anchor = el;
+    photoState.selBase = new Set(photoState.selected);
+  }
+
+  function renderPhotoSelection() {
+    document.querySelectorAll('.photo-cell[data-id]').forEach((c) => c.classList.toggle('selected', photoState.selected.has(Number(c.dataset.id))));
     updatePhotoSelBar();
+  }
+
+  function selectOnlyPhoto(el) {
+    photoState.selected.clear();
+    setPhotoAnchor(el);
+    photoState.selected.add(Number(el.dataset.id));
+    setPhotoCursor(el);
+    renderPhotoSelection();
+  }
+
+  // 시작 칸부터 el 까지 선택합니다. 범위를 줄이면 빠진 사진은 풀리고, 그 전에 Ctrl 로 골라 둔 사진은 남습니다
+  function selectPhotoRange(el) {
+    const cells = visiblePhotoCells();
+    const b = cells.indexOf(el);
+    let a = cells.indexOf(photoState.anchor);
+    if (a < 0) { setPhotoAnchor(el); a = b; }
+    photoState.selected = new Set(photoState.selBase);
+    cells.slice(Math.min(a, b), Math.max(a, b) + 1).forEach((c) => photoState.selected.add(Number(c.dataset.id)));
+    setPhotoCursor(el);
+    renderPhotoSelection();
+  }
+
+  function togglePhotoSelected(id, el, ev) {
+    if (ev && ev.shiftKey) { selectPhotoRange(el); return; }
+    if (!photoState.selected.delete(id)) photoState.selected.add(id);
+    setPhotoAnchor(el);
+    setPhotoCursor(el);
+    renderPhotoSelection();
   }
 
   function clearPhotoSelection() {
     photoState.selected.clear();
-    photoState.lastSelected = null;
-    document.querySelectorAll('.photo-cell.selected').forEach((c) => c.classList.remove('selected'));
-    updatePhotoSelBar();
+    setPhotoAnchor(null);
+    setPhotoCursor(null);
+    renderPhotoSelection();
+  }
+
+  // 방향키로 갈 칸. 위·아래는 화면에서 가장 가까운 줄의 가장 가까운 칸 (묶음마다 칸 배치가 달라도 되게 실제 위치로 계산)
+  function photoCellToward(cur, key) {
+    const cells = visiblePhotoCells().filter((c) => c.getClientRects().length);
+    const i = cells.indexOf(cur);
+    if (i < 0) return null;
+    if (key === 'ArrowLeft') return cells[i - 1] || null;
+    if (key === 'ArrowRight') return cells[i + 1] || null;
+    const down = key === 'ArrowDown';
+    const from = cur.getBoundingClientRect();
+    let best = null, bestRow = 0, bestDx = 0;
+    for (let k = i + (down ? 1 : -1); k >= 0 && k < cells.length; k += down ? 1 : -1) {
+      const r = cells[k].getBoundingClientRect();
+      if (down ? r.top < from.bottom : r.bottom > from.top) continue;   // 같은 줄
+      if (best && Math.abs(r.top - bestRow) > 4) break;                 // 다음 줄을 다 봤음
+      const dx = Math.abs(r.left + r.width / 2 - from.left - from.width / 2);
+      if (!best || dx < bestDx) { best = cells[k]; bestRow = r.top; bestDx = dx; }
+    }
+    return best;
+  }
+
+  function onPhotoKeydown(ev) {
+    if (ev.defaultPrevented || ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    if (ev.target.closest?.('input, textarea, select, video, [contenteditable]')) return;
+    const shown = (id) => document.getElementById(id).style.display !== 'none';
+    if (['photoShare', 'historyModal', 'crawlModal', 'adminLoginModal'].some(shown)) return;
+    if (shown('photoViewer')) {
+      if (ev.key === 'Escape') closePhotoViewer();
+      return;
+    }
+    const cur = photoState.cursor;
+    if (!cur || !visiblePhotoCells().includes(cur)) return;   // 커서가 없으면 방향키는 원래대로 화면 스크롤
+    if (ev.key === 'Enter') {
+      if (ev.repeat || ev.shiftKey || ev.target.closest?.('button, a, summary')) return;
+      ev.preventDefault();
+      openPhotoViewer(Number(cur.dataset.id));
+    } else if (ev.key === 'Escape') {
+      clearPhotoSelection();
+    } else if (/^Arrow(Left|Right|Up|Down)$/.test(ev.key)) {
+      ev.preventDefault();
+      const next = photoCellToward(cur, ev.key);
+      if (!next) return;
+      if (ev.shiftKey) selectPhotoRange(next); else selectOnlyPhoto(next);
+      next.scrollIntoView({ block: 'nearest' });
+    }
+  }
+  document.addEventListener('keydown', onPhotoKeydown);
+
+  // ---- 사진 메뉴 (오른쪽 클릭) ----
+  // items: { icon, text, run, danger } 또는 '-' (구분선). at: 화면 좌표
+  function openPhotoMenu(at, items, head = '') {
+    closePhotoMenu();
+    const menu = document.createElement('div');
+    menu.id = 'photoMenu';
+    menu.className = 'photo-menu';
+    menu.tabIndex = -1;
+    menu.setAttribute('role', 'menu');
+    if (head) menu.appendChild(Object.assign(document.createElement('div'), { className: 'head', textContent: head }));
+    items.forEach((it) => {
+      if (it === '-') { menu.appendChild(document.createElement('hr')); return; }
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.setAttribute('role', 'menuitem');
+      if (it.danger) b.className = 'danger';
+      b.innerHTML = `<span class="ic">${it.icon}</span><span>${escapeHtml(it.text)}</span>`;
+      b.onclick = () => { closePhotoMenu(); it.run(); };
+      menu.appendChild(b);
+    });
+    menu.addEventListener('contextmenu', (ev) => ev.preventDefault());
+    menu.addEventListener('keydown', (ev) => {
+      ev.stopPropagation();   // 방향키가 뒤의 사진 커서를 움직이지 않게
+      if (ev.key === 'Escape' || ev.key === 'Tab') { ev.preventDefault(); closePhotoMenu(); return; }
+      if (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp') return;
+      ev.preventDefault();
+      const btns = [...menu.querySelectorAll('button')];
+      const i = btns.indexOf(document.activeElement);
+      const next = ev.key === 'ArrowDown' ? i + 1 : (i < 0 ? btns.length : i) - 1;
+      btns[(next + btns.length) % btns.length].focus();
+    });
+    document.body.appendChild(menu);
+    const r = menu.getBoundingClientRect();
+    menu.style.left = `${Math.max(6, Math.min(at.x, document.documentElement.clientWidth - r.width - 6))}px`;
+    menu.style.top = `${Math.max(6, Math.min(at.y, window.innerHeight - r.height - 6))}px`;
+    menu.focus({ preventScroll: true });
+  }
+
+  function closePhotoMenu() { document.getElementById('photoMenu')?.remove(); }
+
+  // 고르지 않은 사진에서 누르면 그 사진만 고르고, 고른 사진에서 누르면 고른 사진 모두에 적용합니다
+  function onPhotoContextMenu(ev) {
+    const cell = ev.target.closest?.('.photo-cell[data-id]');
+    if (!cell || ev.pointerType === 'touch') return;   // 터치로 길게 누르면 브라우저 메뉴 그대로
+    ev.preventDefault();
+    hidePhotoTip();
+    const id = Number(cell.dataset.id);
+    if (photoState.selected.has(id)) setPhotoCursor(cell); else selectOnlyPhoto(cell);
+    const ids = [...photoState.selected];
+    const one = ids.length === 1;
+    const admin = photoState.admin;
+    const sensitive = cell.classList.contains('sensitive');
+    const at = { x: ev.clientX, y: ev.clientY };
+    const items = [];
+    if (one) {
+      items.push({ icon: '🔍', text: '크게 보기', run: () => openPhotoViewer(id) },
+        { icon: copySvg(), text: cell.querySelector('.photo-video-badge') ? '대표 장면 복사' : '이미지 복사', run: () => copyPhotoImage(cell, id) }, '-');
+    }
+    items.push({ icon: heartSvg(), text: allPhotosLiked(ids) ? '좋아요 취소' : '좋아요', run: bulkLikeSelected },
+      { icon: '🏷', text: '태그 붙이기·떼기', run: bulkTagSelected });
+    if (one) {
+      items.push('-', { icon: '📁', text: '이 폴더 사진 보기', run: () => withPhotoDetail(id, (d) => {
+        const f = photoMainFile(d);
+        if (f) openPhotoFolder(`${f.media_id}:${photoDirOf(f.rel_path)}`, folderLabel(f.media, photoDirOf(f.rel_path)));
+      }) }, { icon: '📅', text: '이날 하루 보기', run: () => withPhotoDetail(id, (d) => {
+        if (d.day) openDayPage(d.day); else alert('찍은 날짜를 모르는 사진입니다.');
+      }) });
+      if (!sensitive) items.push({ icon: '📍', text: 'History에 등록', run: () => withPhotoDetail(id, (d) =>
+        historyTab.add({ date: d.day || '', photo: { id, rotation: d.rotation || 0 } })) });
+    }
+    if (admin) {
+      items.push('-');
+      if (one && !sensitive) items.push({ icon: '✨', text: '제미나이에게 물어보기', run: async () => {
+        await openPhotoViewer(id);   // 의견 입력칸과 결과는 크게 보기의 AI 칸에 있습니다
+        if (photoState.viewerDetail?.id === id) askPhotoAi(id, 'gemini');
+      } });
+      if (!one || !sensitive) items.push({ icon: '📤', text: '텔레그램으로 보내기', run: shareSelectedPhotos });
+      if (one) {
+        items.push({ icon: '⟲', text: '왼쪽으로 90° 돌리기', run: () => rotatePhoto(id, -90) },
+          { icon: '⟳', text: '오른쪽으로 90° 돌리기', run: () => rotatePhoto(id, 90) },
+          { icon: '✏️', text: '이름 변경', run: () => withPhotoDetail(id, (d) => pickPhotoFile(d, '이름을 변경', at,
+            (f) => renamePhotoFile(id, f.id, f.rel_path.split('/').pop(), (name) => showRenamedPhoto(id, f.rel_path.split('/').pop(), name)))) },
+          { icon: '📂', text: '폴더 이동', run: () => withPhotoDetail(id, (d) => pickPhotoFile(d, '이동', at, async (f) => {
+            await openPhotoViewer(id);   // 옮길 폴더 입력칸은 크게 보기의 정보 칸에 있습니다
+            startMovePhotoFile(id, f);
+          })) });
+      }
+      if (!one || !sensitive) items.push({ icon: '🔒', text: '민감 사진으로 지정', run: () => markSelectedPhotos(true) });
+      if (!one || sensitive) items.push({ icon: '🔓', text: '민감 해제', run: () => markSelectedPhotos(false) });
+      items.push('-', { icon: '🗑', text: '삭제', danger: true, run: bulkDeleteSelected });
+    }
+    openPhotoMenu(at, items, one ? '' : `${ids.length.toLocaleString()}장 선택`);
+  }
+  document.addEventListener('contextmenu', onPhotoContextMenu);
+
+  // 크게 보기의 사진. 제미나이에게 물어볼 수 없는 사진(민감, 관리자 아님)과 동영상에서는 브라우저 메뉴 그대로
+  function onViewerContextMenu(ev) {
+    const area = ev.target.closest?.('.photo-viewer-image');
+    const d = photoState.viewerDetail;
+    if (!area || ev.pointerType === 'touch' || area.classList.contains('video') || ev.target.closest('.photo-zoom-ctl')) return;
+    if (!photoState.admin || !d || d.id !== viewerZoom.id || d.sensitive) return;
+    ev.preventDefault();
+    openPhotoMenu({ x: ev.clientX, y: ev.clientY }, [
+      { icon: '✨', text: '제미나이에게 물어보기', run: () => askPhotoAi(d.id, 'gemini') },
+      { icon: copySvg(), text: '이미지 복사', run: () => copyPhotoImage(area, d.id) },
+      { icon: '🖼', text: '새 탭에서 이미지 열기', run: () => window.open(photoImgUrl(d.id, 'x', viewerZoom.rotation), '_blank', 'noopener') },
+    ]);
+  }
+  document.addEventListener('contextmenu', onViewerContextMenu);
+  document.addEventListener('pointerdown', (ev) => { if (!ev.target.closest?.('#photoMenu')) closePhotoMenu(); }, true);
+  document.addEventListener('scroll', (ev) => { if (ev.target.id !== 'photoMenu') closePhotoMenu(); }, true);
+  window.addEventListener('resize', closePhotoMenu);
+  window.addEventListener('blur', closePhotoMenu);
+
+  // 목록을 다시 불러오면 보던 위치를 잃으므로, 칸에 적힌 이름만 바꿉니다
+  function showRenamedPhoto(id, from, to) {
+    document.querySelectorAll(`.photo-cell[data-id="${id}"]`).forEach((c) => {
+      c.title = c.title.replace(from, () => to);
+      c.querySelectorAll('.photo-cap span').forEach((s) => { if (s.textContent === from) s.textContent = to; });
+    });
+  }
+
+  async function withPhotoDetail(id, run) {
+    let d;
+    try { d = await readApiJson(await fetch(`/api/photos/${id}${photoSensitiveOn() ? '?show_sensitive=1' : ''}`)); } catch (e) { d = { error: e.message }; }
+    if (d.error) { alert('❌ ' + d.error); return; }
+    run(d);
   }
 
   function updatePhotoSelBar() {
     const n = photoState.selected.size;
     document.getElementById('photoSelBar').classList.toggle('show', n > 0);
-    document.body.classList.toggle('selecting', n > 0);
+    document.body.classList.toggle('selecting', n > 1);
+    document.body.classList.toggle('selecting-one', n === 1);
     document.getElementById('photoSelCount').textContent = `${n.toLocaleString()}장 선택`;
     document.getElementById('photoSelAdmin').style.display = photoState.admin ? 'contents' : 'none';
   }
@@ -3599,8 +3881,8 @@
   }
 
   function selectAllVisiblePhotos() {
-    visiblePhotoCells().forEach((c) => { photoState.selected.add(Number(c.dataset.id)); c.classList.add('selected'); });
-    updatePhotoSelBar();
+    visiblePhotoCells().forEach((c) => photoState.selected.add(Number(c.dataset.id)));
+    renderPhotoSelection();
   }
 
   // 선택한 사진을 바꾼 뒤 지금 보고 있는 화면을 다시 불러옵니다
@@ -3618,9 +3900,13 @@
     return data;
   }
 
+  function allPhotosLiked(ids) {
+    return ids.every((id) => document.querySelector(`.photo-cell[data-id="${id}"] .photo-like-btn.on`));
+  }
+
   async function bulkLikeSelected() {
     const ids = [...photoState.selected];
-    const allLiked = ids.every((id) => document.querySelector(`.photo-cell[data-id="${id}"] .photo-like-btn.on`));
+    const allLiked = allPhotosLiked(ids);
     try {
       const data = await postJson('/api/photos/bulk/like', { ids, liked: !allLiked });
       photoState.liked = photoState.liked || {};
@@ -3678,33 +3964,40 @@
     }
     const row = (k, v) => (v === null || v === undefined || v === '') ? '' : `<dt>${k}</dt><dd>${escapeHtml(String(v))}</dd>`;
     const gps = d.gps_latitude != null ? `${d.gps_latitude.toFixed(6)}, ${d.gps_longitude.toFixed(6)}` : null;
-    const rotateBar = photoState.admin ? `<p class="photo-rotate">
-        <button type="button" onclick="rotatePhoto(${d.id}, -90)" title="왼쪽으로 90° 돌리기 (원본 파일은 그대로)" aria-label="왼쪽으로 90도 돌리기">⟲</button>
-        <button type="button" onclick="rotatePhoto(${d.id}, 90)" title="오른쪽으로 90° 돌리기 (원본 파일은 그대로)" aria-label="오른쪽으로 90도 돌리기">⟳</button>
-        <button type="button" onclick="rotatePhoto(${d.id}, 180)" title="180° 뒤집기 (원본 파일은 그대로)" aria-label="180도 돌리기">⇅</button></p>` : '';
-    const liveFile = (d.files || []).find((f) => !f.missing) || (d.files || [])[0];
-    const dirOf = (rel) => (rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '');
+    const liveFile = photoMainFile(d);
     const shotDate = d.day;
     const folderBtn = liveFile
-      ? `<button type="button" data-key="${encodeURIComponent(liveFile.media_id + ':' + dirOf(liveFile.rel_path))}" data-label="${encodeURIComponent(folderLabel(liveFile.media, dirOf(liveFile.rel_path)))}" onclick="openPhotoFolderEl(this)" aria-label="이 폴더 사진" data-tip="이 폴더 사진" data-tip-sub="${escapeHtml(folderLabel(liveFile.media, dirOf(liveFile.rel_path)))}">📁</button>` : '';
+      ? `<button type="button" data-key="${encodeURIComponent(liveFile.media_id + ':' + photoDirOf(liveFile.rel_path))}" data-label="${encodeURIComponent(folderLabel(liveFile.media, photoDirOf(liveFile.rel_path)))}" onclick="openPhotoFolderEl(this)" aria-label="이 폴더 사진" data-tip="이 폴더 사진" data-tip-sub="${escapeHtml(folderLabel(liveFile.media, photoDirOf(liveFile.rel_path)))}">📁</button>` : '';
     const dateBtn = shotDate ? `<button type="button" onclick="closePhotoViewer(); openDayPage('${shotDate}')" aria-label="${shotDate} 하루 보기" data-tip="${shotDate} 하루 보기" data-tip-sub="그날 쓴 글·기록·사진을 한 페이지에서 봅니다">📅</button>` : '';
+    // 동영상은 대표 장면(미리보기 이미지)을 복사합니다
+    const copyName = d.media_type === 'video' ? '대표 장면 복사' : '이미지 복사';
+    const copyBtn = `<button type="button" onclick="copyPhotoImage(this, ${d.id})" aria-label="${copyName}" data-tip="${copyName}" data-tip-sub="채팅·문서·글에 바로 붙여넣을 수 있습니다">${copySvg()}</button>`;
+    const iconBtn = (icon, name, onclick, sub = '', cls = '') =>
+      `<button type="button"${cls ? ` class="${cls}"` : ''} onclick="${onclick}" aria-label="${name}" data-tip="${name}"${sub ? ` data-tip-sub="${sub}"` : ''}>${icon}</button>`;
+    const hasFile = d.files.some((f) => !f.missing);
+    const adminBtns = iconBtn('⟲', '왼쪽으로 90° 돌리기', `rotatePhoto(${d.id}, -90)`, '원본 파일은 그대로')
+      + iconBtn('⟳', '오른쪽으로 90° 돌리기', `rotatePhoto(${d.id}, 90)`, '원본 파일은 그대로')
+      + iconBtn('⇅', '180° 돌리기', `rotatePhoto(${d.id}, 180)`, '원본 파일은 그대로')
+      + (hasFile ? iconBtn('✏️', '이름 변경', "viewerFileAction(this, 'rename')", '파일 이름을 바꿉니다')
+        + iconBtn('📂', '폴더 이동', "viewerFileAction(this, 'move')", '같은 저장장치 안의 다른 폴더로 옮깁니다') : '')
+      + iconBtn(d.sensitive ? '🔓' : '🔒', d.sensitive ? '민감 해제' : '민감 사진으로 지정', `markPhotos([${d.id}], ${!d.sensitive}).then(closePhotoViewer)`)
+      + (hasFile ? iconBtn('🗑', '삭제', "viewerFileAction(this, 'delete')", '파일을 정리함으로 옮깁니다 (되돌릴 수 있음)', 'danger') : '');
     const actions = `<div class="photo-viewer-actions">
-        <button type="button" id="photoViewerLike" class="photo-viewer-like${d.liked ? ' on' : ''}" onclick="toggleLike(${d.id})" aria-label="좋아요" data-tip="좋아요">${heartSvg()}</button>${folderBtn}${dateBtn}${photoState.admin && !d.sensitive ? `<button type="button" onclick="openPhotoShare([${d.id}])" aria-label="텔레그램으로 보내기" data-tip="텔레그램으로 보내기">📤</button>` : ''}${d.sensitive ? '' : `<button type="button" onclick="closePhotoViewer(); historyTab.add({ date: '${shotDate || ''}', photo: { id: ${d.id}, rotation: ${d.rotation || 0} } })" aria-label="History에 등록" data-tip="History에 등록" data-tip-sub="이 사진을 대표사진으로 가족 연표에 등록">📍</button>`}</div>`;
+        <button type="button" id="photoViewerLike" class="photo-viewer-like${d.liked ? ' on' : ''}" onclick="toggleLike(${d.id})" aria-label="좋아요" data-tip="좋아요">${heartSvg()}</button>${copyBtn}${folderBtn}${dateBtn}${photoState.admin && !d.sensitive ? `<button type="button" onclick="openPhotoShare([${d.id}])" aria-label="텔레그램으로 보내기" data-tip="텔레그램으로 보내기">📤</button>` : ''}${d.sensitive ? '' : `<button type="button" onclick="closePhotoViewer(); historyTab.add({ date: '${shotDate || ''}', photo: { id: ${d.id}, rotation: ${d.rotation || 0} } })" aria-label="History에 등록" data-tip="History에 등록" data-tip-sub="이 사진을 대표사진으로 가족 연표에 등록">📍</button>`}${photoState.admin ? adminBtns : ''}</div>`;
     photoState.liked = photoState.liked || {};
     photoState.liked[d.id] = !!d.liked;
     photoState.viewerAi = d.ai;
+    photoState.viewerDetail = d;
     photoState.viewerNotes = { id: d.id, note: d.note || '', user_tags: d.user_tags || [], links: d.links || [] };
     showViewerVideo(d);
-    info.innerHTML = actions + photoNotesHtml(photoState.viewerNotes) + photoAiHtml(d) + photoSubtitleHtml(d) + rotateBar + `<dl>
+    info.innerHTML = actions + photoNotesHtml(photoState.viewerNotes) + photoAiHtml(d) + photoSubtitleHtml(d) + `<dl>
       ${row('촬영일', formatTakenAt(d.taken_at))}${d.media_type === 'video' ? row('길이', formatDuration(d.duration)) + row('코덱', d.video_codec) : ''}${row('크기', d.width && `${d.width} × ${d.height}`)}${row('파일 크기', d.size_bytes && `${(d.size_bytes / 1e6).toFixed(2)}MB`)}
       ${row('형식', d.format)}${row('카메라', [d.camera_make, d.camera_model].filter(Boolean).join(' '))}${row('렌즈', d.lens_model)}
       ${row('노출', [d.exposure_time && d.exposure_time + 's', d.f_number && 'f/' + d.f_number, d.iso && 'ISO ' + d.iso, d.focal_length && d.focal_length + 'mm'].filter(Boolean).join(' · '))}
       ${row('GPS', gps)}${gps ? `<dd><a href="https://www.openstreetmap.org/?mlat=${d.gps_latitude}&mlon=${d.gps_longitude}#map=16/${d.gps_latitude}/${d.gps_longitude}" target="_blank" rel="noopener">지도에서 보기</a></dd>` : ''}
       ${row('선명도', d.sharpness != null ? `${Math.round(d.sharpness)} (노출 클리핑 ${((d.clipped_ratio || 0) * 100).toFixed(1)}%, 밝기 ${d.brightness})` : null)}${row('SHA-256', d.sha256)}${row('pHash', d.phash)}${row('해석 오류', d.error)}
-      <dt>파일 위치 (${d.files.length})</dt>${d.files.map((f) => `<dd>${escapeHtml(f.media + ':' + f.rel_path)}${f.missing ? ' (사라짐)' : ''}${photoState.admin && !f.missing
-        ? `<span class="photo-file-actions"><button type="button" data-name="${encodeURIComponent(f.rel_path.split('/').pop())}" onclick="renamePhotoFile(${d.id}, ${f.id}, decodeURIComponent(this.dataset.name))" title="파일 이름 바꾸기">✏️ 이름 변경</button><button type="button" data-dir="${encodeURIComponent(dirOf(f.rel_path))}" onclick="startMovePhotoFile(this, ${d.id}, ${f.id}, ${f.media_id}, decodeURIComponent(this.dataset.dir))" title="같은 외장하드 안의 다른 폴더로 옮기기">📂 이동</button><button type="button" class="danger" data-label="${encodeURIComponent(f.media + ':' + f.rel_path)}" onclick="deletePhotoFile(${d.id}, ${f.id}, decodeURIComponent(this.dataset.label), ${d.files.filter((x) => !x.missing).length})" title="이 파일을 정리함으로 옮기기">🗑 삭제</button></span>` : ''}</dd>`).join('')}
+      <dt>파일 위치 (${d.files.length})</dt>${d.files.map((f) => `<dd>${escapeHtml(f.media + ':' + f.rel_path)}${f.missing ? ' (사라짐)' : ''}</dd>`).join('')}
     </dl>
-    ${photoState.admin ? `<p style="margin-top:12px;"><button type="button" onclick="markPhotos([${d.id}], ${!d.sensitive}).then(closePhotoViewer)">${d.sensitive ? '민감 해제' : '🔒 민감 사진으로 지정'}</button></p>` : ''}
     <details style="margin-top:10px;"><summary>EXIF 전체 (${Object.keys(d.exif || {}).length})</summary><pre style="white-space:pre-wrap;font-size:11px;">${escapeHtml(JSON.stringify(d.exif, null, 1))}</pre></details>`;
   }
 
@@ -3805,34 +4098,71 @@
     v.play().catch(() => {});
   }
 
-  function photoAiHtml(d, busy = false) {
+  // busy: 분석 중인 엔진 ('local' | 'gemini'), 없으면 ''
+  function photoAiHtml(d, busy = '') {
     const ai = d.ai || {};
     const tags = (ai.tags || []).map((t) => `<button type="button" class="photo-tag" data-tag="${encodeURIComponent(t)}" onclick="openPhotoTag(decodeURIComponent(this.dataset.tag))">#${escapeHtml(t)}</button>`).join('');
-    const btn = photoState.admin
-      ? `<button type="button" onclick="analyzePhoto(${d.id})" ${busy ? 'disabled' : ''}>${busy ? '🤖 분석 중... (수십 초)' : (ai.caption ? '🤖 다시 분석' : '🤖 AI 분석')}</button>` : '';
-    if (!ai.caption && !tags && !ai.error && !btn) return '';
+    const local = `<button type="button" onclick="${ai.caption ? `askPhotoAi(${d.id}, 'local')` : `analyzePhoto(${d.id}, 'local')`}">${ai.caption ? '🤖 다시 분석' : '🤖 AI 분석'}</button>`;
+    // 민감 사진은 외부로 보내지 않습니다
+    const gemini = photoState.viewerDetail?.sensitive ? '' : `<button type="button" onclick="askPhotoAi(${d.id}, 'gemini')">✨ 제미나이에게 물어보기</button>`;
+    const btns = !photoState.admin ? '' : `<div class="photo-ai-buttons">${busy
+      ? `<button type="button" disabled>${busy === 'gemini' ? '✨ 제미나이에게 묻는 중...' : '🤖 분석 중... (수십 초)'}</button>` : local + gemini}</div>`;
+    if (!ai.caption && !tags && !ai.error && !btns) return '';
+    const place = (ai.location || '').replace(/\(추정\)/g, '').trim();
     return `<div class="photo-ai" id="photoAiBox">
       ${ai.caption ? `<p>${escapeHtml(ai.caption)}</p>` : (busy ? '' : '<p style="color:#64748b;">아직 AI 분석 전입니다.</p>')}
+      ${ai.location ? `<p>📍 ${escapeHtml(ai.location)} <a href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(place)}" target="_blank" rel="noopener noreferrer">지도에서 찾기</a></p>` : ''}
       ${tags ? `<div>${tags}</div>` : ''}
       ${ai.text ? `<p style="margin-top:4px;"><b>사진 속 글자:</b> ${escapeHtml(ai.text)}</p>` : ''}
       ${ai.error && !ai.caption ? `<p style="color:#b91c1c;">분석 실패: ${escapeHtml(ai.error)}</p>` : ''}
-      ${btn}${ai.analyzed_at && ai.caption ? `<p class="photo-ai-meta">${escapeHtml(ai.model || '')} · ${escapeHtml(ai.analyzed_at.slice(0, 16).replace('T', ' '))}${ai.hints ? '' : ' · 참고 정보 없이 사진만 보고 분석'}</p>` : ''}
+      ${ai.comment && ai.caption ? `<p class="photo-ai-comment"><b>반영한 내 의견:</b> ${escapeHtml(ai.comment)}</p>` : ''}
+      ${btns}${ai.analyzed_at && ai.caption ? `<p class="photo-ai-meta">${escapeHtml(ai.model || '')} · ${escapeHtml(ai.analyzed_at.slice(0, 16).replace('T', ' '))}${ai.hints ? '' : ' · 참고 정보 없이 사진만 보고 분석'}</p>` : ''}
       ${ai.hints && ai.caption ? `<details class="photo-ai-hints"><summary>분석할 때 함께 준 참고 정보</summary><p>${escapeHtml(ai.hints)}</p></details>` : ''}
     </div>`;
   }
 
-  async function analyzePhoto(id) {
+  // 분석 버튼 자리에 의견 입력칸을 엽니다. 비워 두고 시켜도 됩니다
+  function askPhotoAi(id, engine, comment = photoState.viewerAi?.comment || '') {
+    const btns = document.querySelector('#photoAiBox .photo-ai-buttons');
+    if (!btns) return;
+    const gemini = engine === 'gemini';
+    btns.outerHTML = `<div class="photo-ai-buttons photo-ai-ask">
+      <label for="photoAiComment">AI에게 줄 의견 (선택)</label>
+      <textarea id="photoAiComment" rows="3" maxlength="1000" placeholder="예: 바다가 아니라 호수야. 2019년 춘천 가족여행 사진이야.">${escapeHtml(comment)}</textarea>
+      <p class="photo-ai-meta">지금 있는 AI 설명·태그${gemini ? '·위치' : ''}를 새 결과로 바꿉니다.${gemini
+        ? ' 사진과 폴더·파일 이름, 내 설명·태그, GPS 좌표를 Google에 보냅니다.' : ''}</p>
+      <button type="button" onclick="analyzePhoto(${id}, '${engine}', document.getElementById('photoAiComment').value)">${gemini ? '✨ 물어보기' : '🤖 분석'}</button>
+      <button type="button" class="cancel" onclick="redrawPhotoAi(${id})">취소</button>
+    </div>`;
+    const input = document.getElementById('photoAiComment');
+    input.focus();
+    input.scrollIntoView({ block: 'nearest' });
+  }
+
+  function redrawPhotoAi(id, busy = '') {
     const box = document.getElementById('photoAiBox');
-    if (box) box.outerHTML = photoAiHtml({ id, ai: photoState.viewerAi }, true);
+    if (box) box.outerHTML = photoAiHtml({ id, ai: photoState.viewerAi }, busy);
+  }
+
+  async function analyzePhoto(id, engine = 'local', comment = '') {
+    redrawPhotoAi(id, engine);
     let data;
     try {
-      data = await readApiJson(await fetch(`/api/photos/${id}/analyze`, { method: 'POST' }));
+      data = await readApiJson(await fetch(`/api/photos/${id}/analyze${photoSensitiveOn() ? '?show_sensitive=1' : ''}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ engine, comment }) }));
     } catch (e) { data = { error: e.message }; }
+    if (!data.error) photoState.tags = null;   // 태그 목록을 다음에 열 때 다시 불러오게
+    // 기다리는 동안 다른 사진을 열었으면 그 사진의 칸을 건드리지 않습니다
+    const here = photoState.viewerDetail?.id === id;
+    if (here) {
+      if (data.ai) {
+        const mine = photoState.viewerNotes?.user_tags || [];
+        photoState.viewerAi = { ...data.ai, tags: (data.ai.tags || []).filter((t) => !mine.includes(t)) };
+      }
+      redrawPhotoAi(id);
+      if (data.error && comment) askPhotoAi(id, engine, comment);   // 쓴 의견이 사라지지 않게
+    }
     if (data.error) alert(`AI 분석 실패: ${data.error}`);
-    const ai = data.ai || photoState.viewerAi;
-    photoState.viewerAi = ai;
-    const cur = document.getElementById('photoAiBox');
-    if (cur) cur.outerHTML = photoAiHtml({ id, ai });
   }
 
   function openPhotoTag(tag) {
@@ -3898,15 +4228,21 @@
   }
 
   // 사진을 클립보드에 복사 (크게 보기 크기, 돌린 방향 그대로). 클립보드는 PNG만 받는 브라우저가 많아 PNG로 바꿔 넣습니다
+  // btn: 진행 상태를 보여줄 곳. 아이콘 버튼이면 아이콘을 바꾸고, 사진 칸(오른쪽 클릭 메뉴)이면 팝업에만 보여줍니다
   async function copyPhotoImage(btn, id) {
     if (!window.isSecureContext || !navigator.clipboard || !navigator.clipboard.write || !window.ClipboardItem) {
       alert(window.isSecureContext
-        ? '이 브라우저는 이미지 복사 버튼을 지원하지 않습니다.\n사진을 마우스 오른쪽 버튼으로 누르거나 길게 눌러 "이미지 복사"를 선택하세요.'
-        : '이미지 복사 버튼은 https 주소(또는 localhost)로 접속했을 때만 쓸 수 있습니다 (브라우저 보안 제한).\n지금은 사진을 마우스 오른쪽 버튼으로 누르거나 길게 눌러 "이미지 복사"를 선택하세요.');
+        ? '이 브라우저는 이미지 복사 기능을 지원하지 않습니다.\n사진을 크게 연 뒤 오른쪽 클릭해 "새 탭에서 이미지 열기"로 연 다음, 그 이미지를 오른쪽 클릭하거나 길게 눌러 복사하세요.'
+        : '이미지 복사는 https 주소(또는 localhost)로 접속했을 때만 쓸 수 있습니다 (브라우저 보안 제한).\n지금은 사진을 크게 연 뒤 오른쪽 클릭해 "새 탭에서 이미지 열기"로 연 다음, 그 이미지를 오른쪽 클릭하거나 길게 눌러 복사하세요.');
       return;
     }
-    const label = btn.textContent, tip = btn.dataset.tip;
-    const status = (icon, text) => { btn.textContent = icon; btn.dataset.tip = text; showPhotoTip(btn); };
+    const isBtn = btn.tagName === 'BUTTON';
+    const label = btn.innerHTML, tip = btn.dataset.tip;
+    const status = (icon, text) => {
+      if (isBtn) btn.textContent = icon;
+      btn.dataset.tip = isBtn ? text : `${icon} ${text}`;
+      showPhotoTip(btn);
+    };
     btn.disabled = true;
     status('⏳', '복사 중…');
     const toPng = async () => {
@@ -3930,7 +4266,11 @@
       status('❌', '복사 실패');
       alert('이미지를 복사하지 못했습니다: ' + cause.message);
     }
-    setTimeout(() => { btn.textContent = label; btn.dataset.tip = tip; btn.disabled = false; hidePhotoTip(); }, 1500);
+    setTimeout(() => {
+      if (isBtn) { btn.innerHTML = label; btn.dataset.tip = tip; } else delete btn.dataset.tip;
+      btn.disabled = false;
+      hidePhotoTip();
+    }, 1500);
   }
 
   // ---- 상세보기 확대·축소 ----
@@ -4126,27 +4466,52 @@
     markSimilarKeep(gi);
   }
 
-  async function renamePhotoFile(photoId, fileId, current) {
+  function photoDirOf(rel) { return rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : ''; }
+  function photoMainFile(d) { return (d.files || []).find((f) => !f.missing) || (d.files || [])[0]; }
+
+  // 이름 변경·이동·삭제는 파일 하나에 하는 일이라, 사본이 여러 개면 어느 파일인지 먼저 고르게 합니다
+  function pickPhotoFile(d, what, at, run) {
+    const files = d.files.filter((f) => !f.missing);
+    if (!files.length) { alert('파일을 찾을 수 없는 사진입니다.'); return; }
+    if (files.length === 1) { run(files[0]); return; }
+    openPhotoMenu(at, files.map((f) => ({ icon: '📄', text: `${f.media}:${f.rel_path}`, run: () => run(f) })), `${what}할 파일 (사본 ${files.length}개)`);
+  }
+
+  function viewerFileAction(btn, act) {
+    const d = photoState.viewerDetail;
+    const r = btn.getBoundingClientRect();
+    const what = { rename: '이름을 변경', move: '이동', delete: '삭제' }[act];
+    pickPhotoFile(d, what, { x: r.left, y: r.bottom + 4 }, (f) => {
+      if (act === 'rename') renamePhotoFile(d.id, f.id, f.rel_path.split('/').pop());
+      else if (act === 'move') startMovePhotoFile(d.id, f);
+      else deletePhotoFile(d.id, f.id, `${f.media}:${f.rel_path}`, d.files.filter((x) => !x.missing).length);
+    });
+  }
+
+  async function renamePhotoFile(photoId, fileId, current, after = () => openPhotoViewer(photoId)) {
     const dot = current.lastIndexOf('.');
     const ext = dot > 0 ? current.slice(dot) : '';
     const name = prompt(`새 파일 이름 (확장자 ${ext}는 그대로 둡니다)`, dot > 0 ? current.slice(0, dot) : current);
     if (name === null || !name.trim() || name.trim() + ext === current) return;
     try {
       await postJson(`/api/photos/files/${fileId}/rename`, { name: name.trim() });
-      openPhotoViewer(photoId);
+      after(name.trim() + ext);
     } catch (e) { alert('❌ ' + e.message); }
   }
 
-  // 폴더 이동: 파일 줄 아래에 폴더 입력칸을 열고, 같은 매체의 기존 폴더를 자동완성으로 보여줍니다. 없는 폴더면 새로 만듭니다
-  async function startMovePhotoFile(btn, photoId, fileId, mediaId, currentDir) {
-    const box = btn.closest('.photo-file-actions');
-    if (!box || box.nextElementSibling?.classList.contains('photo-move')) return;
+  // 폴더 이동: 아이콘 줄 아래에 폴더 입력칸을 열고, 같은 매체의 기존 폴더를 자동완성으로 보여줍니다. 없는 폴더면 새로 만듭니다
+  async function startMovePhotoFile(photoId, file) {
+    const mediaId = file.media_id, fileId = file.id, currentDir = photoDirOf(file.rel_path);
     if (!photoState.allFolders) {
       try { photoState.allFolders = (await readApiJson(await fetch('/api/photos/folders'))).folders || []; } catch (e) { photoState.allFolders = []; }
     }
     const dirs = [...new Set(photoState.allFolders.filter((f) => f.key.startsWith(`${mediaId}:`)).map((f) => f.dir))].sort((a, b) => a.localeCompare(b, 'ko'));
+    const box = document.querySelector('#photoViewerInfo .photo-viewer-actions');
+    if (!box || photoState.viewerDetail?.id !== photoId) return;   // 폴더 목록을 받는 동안 다른 사진으로 넘어감
+    if (box.nextElementSibling?.classList.contains('photo-move')) box.nextElementSibling.remove();
     box.insertAdjacentHTML('afterend', `<div class="photo-move">
-      <label>옮길 폴더 <span>(외장하드 최상위 기준, 없는 폴더는 새로 만듭니다)</span></label>
+      <label>${escapeHtml(file.rel_path.split('/').pop())}</label>
+      <label>옮길 폴더 <span>(${escapeHtml(file.media)} 최상위 기준, 없는 폴더는 새로 만듭니다)</span></label>
       <input type="text" list="photoMoveDirs" value="${escapeHtml(currentDir)}" spellcheck="false">
       <datalist id="photoMoveDirs">${dirs.map((d) => `<option value="${escapeHtml(d)}">`).join('')}</datalist>
       <div class="photo-move-buttons"><button type="button" class="go">옮기기</button><button type="button" class="cancel">취소</button></div></div>`);
@@ -4182,6 +4547,7 @@
     if (last) {
       closePhotoViewer();
       document.querySelectorAll(`.photo-cell[data-id="${photoId}"]`).forEach((c) => c.remove());
+      clearPhotoSelection();   // 지운 사진이 선택에 남지 않게
     } else {
       openPhotoViewer(photoId);
     }
