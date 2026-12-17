@@ -184,11 +184,20 @@ from backup import register_backup_routes  # Settings 탭 Drive 백업·복원 A
 register_backup_routes(app, is_authenticated, is_admin)
 
 
+def _client_ip() -> str:
+    """접속한 기기의 주소. Apache·ngrok 을 거치면 remote_addr 은 늘 127.0.0.1 이라 X-Forwarded-For 의 마지막 값
+    (프록시가 직접 본 주소)을 씁니다. 프록시를 거치지 않은 요청의 헤더는 지어낼 수 있으므로 믿지 않습니다."""
+    peer = (request.remote_addr or 'unknown').strip()
+    if peer in {'127.0.0.1', '::1'}:
+        return request.headers.get('X-Forwarded-For', '').split(',')[-1].strip() or peer
+    return peer
+
+
 def _insecure_transport():
     """비밀번호를 암호화되지 않은 연결로 받지 않습니다. 문제가 없으면 None."""
-    forwarded_https = request.headers.get('X-Forwarded-Proto', '').lower() == 'https'
-    loopback = (request.remote_addr or '') in {'127.0.0.1', '::1'}
-    if request.is_secure or forwarded_https or loopback:
+    loopback = {'127.0.0.1', '::1'}
+    proxied_https = request.remote_addr in loopback and request.headers.get('X-Forwarded-Proto', '').lower() == 'https'
+    if request.is_secure or proxied_https or _client_ip() in loopback:
         return None
     return jsonify({'error': 'Admin login requires HTTPS or localhost'}), 400
 
@@ -202,7 +211,7 @@ def _too_many_attempts(retry_after):
 
 def _password_denied(scope, matches):
     """matches() 로 비밀번호를 확인합니다. 맞으면 None, 틀렸거나 여러 번 틀려 잠겼으면 응답. 잠금은 scope 마다 따로 셉니다."""
-    key = f"{scope}:{(request.remote_addr or 'unknown').strip()}"
+    key = f"{scope}:{_client_ip()}"
     now = time.time()
     with _admin_login_lock:
         locked_until = _admin_login_locked_until.get(key, 0)
@@ -1594,4 +1603,4 @@ if __name__ == '__main__':
 
     print(f"[*] startup auto-crawl check: {auto_trigger_crawl_if_due()}")
 
-    app.run(host='0.0.0.0', port=5000, debug=True)
+    app.run(host='127.0.0.1', port=5000, debug=True)

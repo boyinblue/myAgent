@@ -51,13 +51,10 @@ if __name__ == '__main__':
     from ngrok_manager import generate_access_token
 
     dashboard_port = int(os.getenv('DASHBOARD_LOCAL_PORT', '5000'))
+    # 라즈베리파이에서는 Apache(https)를 거쳐서만 접속합니다. Apache 가 없는 Windows 는 LAN 에 직접 엽니다 (토큰 필요)
+    dashboard_host = os.getenv('DASHBOARD_LOCAL_HOST', '').strip() or ('0.0.0.0' if os.name == 'nt' else '127.0.0.1')
     token_minutes = int(os.getenv('DASHBOARD_LAN_TOKEN_MINUTES', '720'))
     token_max_uses = int(os.getenv('DASHBOARD_LAN_TOKEN_MAX_USES', '20'))
-    lan_token = generate_access_token(
-        expires_minutes=token_minutes,
-        max_uses=token_max_uses,
-    )
-    lan_url = f'http://{get_lan_ip()}:{dashboard_port}/?token={lan_token}'
     
     # DB 마이그레이션 실행
     if not os.environ.get('WERKZEUG_RUN_MAIN'):
@@ -77,9 +74,14 @@ if __name__ == '__main__':
             print(f"[!] startup auto-crawl check failed: {exc}")
 
     print(f'[*] 로컬 접속: http://127.0.0.1:{dashboard_port}')
-    print(f'[*] LAN 접속 ({token_minutes}분, 최대 {token_max_uses}회 인증): {lan_url}')
+    if dashboard_host == '127.0.0.1':
+        print(f'[*] LAN 접속 (Apache): https://{get_lan_ip()}')
+    else:
+        lan_token = generate_access_token(expires_minutes=token_minutes, max_uses=token_max_uses)
+        print(f'[*] LAN 접속 ({token_minutes}분, 최대 {token_max_uses}회 인증): '
+              f'http://{get_lan_ip()}:{dashboard_port}/?token={lan_token}')
     dashboard_app.app.run(
-        host='0.0.0.0',
+        host=dashboard_host,
         port=dashboard_port,
         debug=False,
         use_reloader=False,

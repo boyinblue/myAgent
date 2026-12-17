@@ -1845,7 +1845,7 @@
       if (kind === 'admin') loadHomeHealth();
     } catch (e) {
       error.textContent = e.message === 'Admin login requires HTTPS or localhost'
-        ? '관리자 로그인은 localhost 또는 ngrok HTTPS 주소에서만 가능합니다.'
+        ? '비밀번호는 https:// 주소로 접속했을 때만 입력할 수 있습니다.'
         : e.message;
       error.style.display = 'block';
       input.select();

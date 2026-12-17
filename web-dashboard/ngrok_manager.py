@@ -250,7 +250,7 @@ def main():
     import app as flask_app
 
     def run_flask():
-        flask_app.app.run(host='0.0.0.0', port=remote_port, debug=False, use_reloader=False)
+        flask_app.app.run(host='127.0.0.1', port=remote_port, debug=False, use_reloader=False)
 
     flask_thread = threading.Thread(target=run_flask, daemon=True)
     flask_thread.start()
