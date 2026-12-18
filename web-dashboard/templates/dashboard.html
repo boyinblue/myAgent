@@ -1557,7 +1557,7 @@
           <select id="photoCamera" onchange="reloadPhotos()"><option value="">모든 카메라</option></select>
           <select id="photoFolder" onchange="reloadPhotos()"><option value="">모든 폴더</option></select>
           <select id="photoSort" onchange="reloadPhotos()">
-            <option value="random">🔀 섞어서</option><option value="updated">🆕 최근 업데이트순</option><option value="">최신 촬영순</option><option value="taken_asc">오래된 촬영순</option><option value="size_desc">큰 파일순</option>
+            <option value="random">🔀 섞어서</option><option value="weight">⭐ 선호순</option><option value="updated">🆕 최근 업데이트순</option><option value="">최신 촬영순</option><option value="taken_asc">오래된 촬영순</option><option value="size_desc">큰 파일순</option>
           </select>
           <button type="button" onclick="reshufflePhotos()" title="다른 순서로 섞기">🔀</button>
           <label class="photo-date"><input type="checkbox" id="photoLiked" onchange="reloadPhotos()"> ♥ 좋아요만</label>
@@ -2880,6 +2880,7 @@
       document.getElementById('dayPhotoCount').textContent = data.total ? `${data.total.toLocaleString()}장` : '';
       if (reset && !data.items.length) grid.innerHTML = '<p class="day-note-empty" style="grid-column:1/-1;">이 날 찍은 사진이 없습니다.</p>';
       grid.insertAdjacentHTML('beforeend', data.items.map((it) => photoCell(it)).join(''));
+      observePhotoImpressions(grid);
       more.style.display = data.page * data.per_page < data.total ? '' : 'none';
       dayState.photoPage += 1;
       if (reset) placeFirstPhotoCursor('dayPhotos');
@@ -3896,6 +3897,67 @@
       ${badge}${extra}${photoState.admin ? `<button type="button" class="photo-sensitive-btn${item.sensitive ? ' on' : ''}" onclick="event.stopPropagation(); toggleSensitive(${item.id})" title="${item.sensitive ? '민감 해제' : '민감 사진으로 지정'}" aria-pressed="${item.sensitive ? 'true' : 'false'}">🔒</button>` : ''}<button type="button" class="photo-like-btn${item.liked ? ' on' : ''}" onclick="event.stopPropagation(); toggleLike(${item.id})" title="좋아요" aria-pressed="${item.liked ? 'true' : 'false'}">${heartSvg()}</button><div class="photo-cap">${cap}</div></div>`;
   }
 
+  // ---- 사진 노출·클릭 추적 (선호순 가중치) ----
+  // 그리드 썸네일이 화면에 50% 이상 보이고 600ms 이상 머문 사진만 세션당 1회 노출수로 셉니다.
+  // 빠른 스크롤로 지나간 사진은 타이머가 취소되어 세지 않습니다.
+  const PHOTO_IMPRESSION_RATIO = 0.5;
+  const PHOTO_IMPRESSION_MS = 600;
+  const PHOTO_IMPRESSION_DEBOUNCE_MS = 800;
+  const photoImpressions = { seen: new Set(), queue: new Set(), timer: null, observer: null, timers: new WeakMap() };
+
+  function flushPhotoImpressions() {
+    photoImpressions.timer = null;
+    if (!photoImpressions.queue.size) return;
+    const ids = [...photoImpressions.queue];
+    photoImpressions.queue.clear();
+    fetch('/api/photos/impressions', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids }), keepalive: true }).catch(() => {});
+  }
+
+  function queuePhotoImpression(id) {
+    if (!id || photoImpressions.seen.has(id)) return;
+    photoImpressions.seen.add(id);
+    photoImpressions.queue.add(id);
+    clearTimeout(photoImpressions.timer);
+    photoImpressions.timer = setTimeout(flushPhotoImpressions, PHOTO_IMPRESSION_DEBOUNCE_MS);
+  }
+
+  function observePhotoImpressions(root) {
+    if (!root || !('IntersectionObserver' in window)) return;
+    const cells = root.matches?.('.photo-cell[data-id]') ? [root] : root.querySelectorAll('.photo-cell[data-id]');
+    if (!photoImpressions.observer) {
+      photoImpressions.observer = new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+          const el = entry.target;
+          const id = Number(el.dataset.id);
+          if (!id || photoImpressions.seen.has(id)) continue;
+          const old = photoImpressions.timers.get(el);
+          if (entry.isIntersecting && entry.intersectionRatio >= PHOTO_IMPRESSION_RATIO) {
+            if (!old) photoImpressions.timers.set(el, setTimeout(() => {
+              photoImpressions.timers.delete(el);
+              if (el.isConnected) queuePhotoImpression(id);   // 빠르게 지나갔으면 600ms 전에 취소됩니다
+            }, PHOTO_IMPRESSION_MS));
+          } else if (old) {
+            clearTimeout(old);
+            photoImpressions.timers.delete(el);
+          }
+        }
+      }, { threshold: [0, PHOTO_IMPRESSION_RATIO] });
+    }
+    cells.forEach((el) => {
+      const id = Number(el.dataset.id);
+      if (!id || photoImpressions.seen.has(id)) return;
+      photoImpressions.observer.observe(el);
+    });
+  }
+
+  // 그리드 썸네일을 눌러 상세보기를 열 때 클릭수로 셉니다
+  function trackPhotoClick(id) {
+    if (!id) return;
+    fetch(`/api/photos/${id}/click`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: '{}', keepalive: true }).catch(() => {});
+  }
+
   async function loadMorePhotos(reset = false) {
     if (photoState.loading) {
       if (reset) photoState.reloadPending = true;   // 불러오던 것이 끝나면 새 조건으로 처음부터 다시
@@ -3918,6 +3980,7 @@
         html = data.items.map((it) => photoCell(it)).join('');
         if (reset) results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">${data.total.toLocaleString()}장</p><div class="photo-grid" id="photoGrid"></div>`;
         document.getElementById('photoGrid').insertAdjacentHTML('beforeend', html);
+        observePhotoImpressions(document.getElementById('photoGrid'));
         hasMore = data.page * data.per_page < data.total;
       } else if (photoState.mode === 'duplicates') {
         url = `/api/photos/duplicates?${photoParams({ page: photoState.page, per_page: 30 })}`;
@@ -3950,6 +4013,7 @@
         html = data.items.map((it) => photoCell(it)).join('');
         if (reset) results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">🔒 민감 사진 ${data.total.toLocaleString()}장 — 최신 촬영 순. 비밀번호 시간이 끝나면 이 화면은 저절로 닫힙니다</p><div class="photo-grid" id="photoGrid"></div>`;
         document.getElementById('photoGrid').insertAdjacentHTML('beforeend', html);
+        observePhotoImpressions(document.getElementById('photoGrid'));
         hasMore = data.page * data.per_page < data.total;
       } else if (photoState.mode === 'trash') {
         await renderPhotoTrash(results);
@@ -4036,7 +4100,7 @@
     const touch = ev.pointerType ? ev.pointerType === 'touch' : matchMedia('(hover: none)').matches;
     photoState.lastClickTouch = touch;
     if (ev.shiftKey || ev.ctrlKey || ev.metaKey || (touch && photoState.selected.size)) togglePhotoSelected(id, el, ev);
-    else if (touch) openPhotoViewer(id);
+    else if (touch) { trackPhotoClick(id); openPhotoViewer(id); }
     else if (ev.detail > 1) return;   // 더블클릭의 두 번째 클릭
     else if (!photoState.selected.has(id)) selectOnlyPhoto(el);
     else if (photoState.selected.size === 1) clearPhotoSelection();
@@ -4047,6 +4111,7 @@
     if (photoState.lastClickTouch || ev.shiftKey || ev.ctrlKey || ev.metaKey || ev.target.closest('button')) return;
     // 이미 고른 사진이면 첫 클릭에 풀렸으므로 다시 고릅니다
     if (!photoState.selected.has(id)) togglePhotoSelected(id, el, ev);
+    trackPhotoClick(id);
     openPhotoViewer(id);
   }
 
@@ -4149,6 +4214,7 @@
     if (ev.key === 'Enter') {
       if (ev.repeat || ev.shiftKey || ev.target.closest?.('button, a, summary')) return;
       ev.preventDefault();
+      trackPhotoClick(Number(cur.dataset.id));
       openPhotoViewer(Number(cur.dataset.id));
     } else if (ev.key === 'Escape') {
       clearPhotoSelection();

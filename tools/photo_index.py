@@ -262,6 +262,8 @@ CREATE TABLE IF NOT EXISTS photo_flags (
     rotation INTEGER DEFAULT 0,         -- 보여줄 때 시계 방향으로 더 돌릴 각도 (0/90/180/270). 원본 파일은 그대로
     liked INTEGER DEFAULT 0,            -- 좋아요
     note TEXT,                          -- 사람이 쓴 설명 (대시보드 사진 보기에서 입력)
+    view_count INTEGER DEFAULT 0,       -- 사진 목록에서 노출된 횟수 (선호도 가중치)
+    click_count INTEGER DEFAULT 0,      -- 상세보기를 연 횟수 (선호도 가중치)
     updated_at TEXT
 );
 
@@ -448,7 +450,7 @@ def migrate(conn):
         if col not in cols:
             conn.execute(f"ALTER TABLE photos ADD COLUMN {col} {typ}")
     flag_cols = {r[1] for r in conn.execute("PRAGMA table_info(photo_flags)")}
-    for col in ("rotation", "liked"):
+    for col in ("rotation", "liked", "view_count", "click_count"):
         if flag_cols and col not in flag_cols:
             conn.execute(f"ALTER TABLE photo_flags ADD COLUMN {col} INTEGER DEFAULT 0")
     ai_cols = {r[1] for r in conn.execute("PRAGMA table_info(photo_ai)")}
@@ -1302,16 +1304,23 @@ def _move_content_rows(conn, old_sha, new_sha, copy_only=False):
     copy_only=True 면 옛 기록을 지우지 않습니다 (옛 내용이 다른 사본에도 남아 있을 때). 커밋은 부르는 쪽에서."""
     if old_sha == new_sha:
         return
-    old = conn.execute("SELECT sensitive, rotation, liked, note FROM photo_flags WHERE sha256 = ?", (old_sha,)).fetchone()
+    old = conn.execute(
+        "SELECT sensitive, rotation, liked, note, view_count, click_count FROM photo_flags WHERE sha256 = ?",
+        (old_sha,)).fetchone()
     if old:
         conn.execute(
-            """INSERT INTO photo_flags (sha256, sensitive, rotation, liked, note, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+            """INSERT INTO photo_flags (sha256, sensitive, rotation, liked, note, view_count, click_count, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(sha256) DO UPDATE SET
                    sensitive = MAX(COALESCE(photo_flags.sensitive, 0), COALESCE(excluded.sensitive, 0)),
                    rotation = COALESCE(photo_flags.rotation, excluded.rotation),
                    liked = MAX(COALESCE(photo_flags.liked, 0), COALESCE(excluded.liked, 0)),
-                   note = COALESCE(photo_flags.note, excluded.note), updated_at = excluded.updated_at""",
-            (new_sha, old["sensitive"] or 0, old["rotation"] or 0, old["liked"] or 0, old["note"], now_iso()))
+                   note = COALESCE(photo_flags.note, excluded.note),
+                   view_count = COALESCE(photo_flags.view_count, 0) + COALESCE(excluded.view_count, 0),
+                   click_count = COALESCE(photo_flags.click_count, 0) + COALESCE(excluded.click_count, 0),
+                   updated_at = excluded.updated_at""",
+            (new_sha, old["sensitive"] or 0, old["rotation"] or 0, old["liked"] or 0, old["note"],
+             old["view_count"] or 0, old["click_count"] or 0, now_iso()))
     conn.execute(
         """INSERT INTO photo_tags (sha256, tag, source) SELECT ?, tag, source FROM photo_tags WHERE sha256 = ?
            ON CONFLICT(sha256, tag) DO UPDATE SET source =
@@ -1832,16 +1841,22 @@ def carry_flags(conn, old_photo_id, new_photo_id):
                      (new_sha, old_sha, new_sha))
         moved = True
     old = conn.execute(
-        """SELECT sensitive, liked, note FROM photo_flags
-           WHERE sha256 = ? AND (sensitive = 1 OR liked = 1 OR COALESCE(note, '') != '')""", (old_sha,)).fetchone()
+        """SELECT sensitive, liked, note, view_count, click_count FROM photo_flags
+           WHERE sha256 = ? AND (sensitive = 1 OR liked = 1 OR COALESCE(note, '') != ''
+                                 OR COALESCE(view_count, 0) > 0 OR COALESCE(click_count, 0) > 0)""", (old_sha,)).fetchone()
     if not old:
         return moved
     conn.execute(
-        """INSERT INTO photo_flags (sha256, sensitive, liked, note, updated_at) VALUES (?, ?, ?, ?, ?)
+        """INSERT INTO photo_flags (sha256, sensitive, liked, note, view_count, click_count, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(sha256) DO UPDATE SET sensitive = MAX(COALESCE(photo_flags.sensitive, 0), excluded.sensitive),
                liked = MAX(COALESCE(photo_flags.liked, 0), excluded.liked),
-               note = COALESCE(photo_flags.note, excluded.note), updated_at = excluded.updated_at""",
-        (new_sha, old["sensitive"] or 0, old["liked"] or 0, old["note"], now_iso()))
+               note = COALESCE(photo_flags.note, excluded.note),
+               view_count = COALESCE(photo_flags.view_count, 0) + COALESCE(excluded.view_count, 0),
+               click_count = COALESCE(photo_flags.click_count, 0) + COALESCE(excluded.click_count, 0),
+               updated_at = excluded.updated_at""",
+        (new_sha, old["sensitive"] or 0, old["liked"] or 0, old["note"],
+         old["view_count"] or 0, old["click_count"] or 0, now_iso()))
     return True
 
 

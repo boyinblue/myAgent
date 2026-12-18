@@ -45,6 +45,23 @@ _facets_lock = threading.Lock()
 FACETS_TTL = 30          # 초
 FACETS_KEEP = 8          # 캐시에 남겨 둘 항목 수
 
+# ---- 선호도 가중치 (노출수·클릭수·좋아요 → 베이지안 평균) ----
+# 흔한 태그가 단순 합산으로 1등이 되거나, 사진 1장짜리 희귀 태그가 클릭 1번으로 100% 1등이 되지 않도록
+# 전체 평균 클릭률(global_ctr) 쪽으로 끌어당기는 사전값(prior)을 더합니다.
+GLOBAL_CTR_DEFAULT = 0.05    # 데이터가 거의 없을 때 쓰는 기본 클릭률
+GLOBAL_CTR_MIN_SAMPLES = 10  # 유효 노출 합계가 이보다 적으면 기본 클릭률을 씁니다
+TAG_PRIOR_C = 20.0           # 태그 weight 의 베이지안 사전 가중치 (노출 수 단위)
+PHOTO_PRIOR_C = 10.0         # 사진 자체 weight 의 베이지안 사전 가중치
+PHOTO_TAG_ALPHA = 0.5        # 최종 점수에서 태그 weight 가 차지하는 비율
+PHOTO_TAG_TOP = 3            # 한 사진의 태그 중 상위 몇 개까지 평균낼지
+LIKED_BONUS = 3              # 좋아요 1개를 유효 클릭 몇 개로 칠지
+# 태그 weight 는 전체 태그·사진을 훑어야 해서 facets 처럼 잠깐 재사용합니다. DB 가 바뀌면 키가 달라져 바로 새로 셉니다.
+_tag_weights_cache = {}      # (민감 사진 포함 여부, DB 서명) -> (만료 시각, {"global_ctr", "weights"})
+_tag_weights_lock = threading.Lock()
+TAG_WEIGHTS_TTL = 30         # 초
+TAG_WEIGHTS_KEEP = 8
+IMPRESSIONS_MAX = 500        # 한 요청에 받을 최대 사진 수
+
 SENSITIVE_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.sensitive = 1)"
 ROTATION_SQL = "COALESCE((SELECT fl.rotation FROM photo_flags fl WHERE fl.sha256 = p.sha256), 0)"
 SIMILAR_FILTER_DISTANCE = 6   # '비슷한 사진 있음' 필터 기준 (비슷한 사진 화면의 기본값과 같음)
@@ -247,9 +264,10 @@ def _chunks(seq, size=BATCH_IN):
         yield seq[i:i + size]
 
 
-def _photo_summaries(conn, rows, admin):
+def _photo_summaries(conn, rows, admin, weights=None):
     """목록에 쓸 요약을 사진 묶음 단위로. 사진마다 3번씩(파일·설명·태그) 조회하던 것을 묶음당 3번으로 줄입니다.
-    결과는 _photo_summary 와 같습니다 (SUMMARY_SELECT 행을 받습니다)."""
+    결과는 _photo_summary 와 같습니다 (SUMMARY_SELECT 행을 받습니다). weights 를 주면 항목에 추천 점수를 담습니다."""
+    weights = weights or {}
     rows = list(rows)
     if not rows:
         return []
@@ -294,6 +312,8 @@ def _photo_summaries(conn, rows, admin):
         }
         if admin:
             item["sensitive"] = bool(row["sensitive"])
+        if row["id"] in weights:
+            item["weight"] = round(weights[row["id"]], 6)
         items.append(item)
     return items
 
@@ -409,10 +429,85 @@ def _invalidate_facets():
         _facets_cache.clear()
 
 
+def _invalidate_weight_cache():
+    """노출·클릭·좋아요·태그가 바뀌어 선호도 가중치가 달라졌을 때 부릅니다."""
+    with _tag_weights_lock:
+        _tag_weights_cache.clear()
+
+
 def _invalidate_caches():
     """DB 를 바꿈: 비슷한 사진 목록과 필터 숫자·선택지 캐시를 함께 비웁니다."""
     _similar_cache.clear()
     _invalidate_facets()
+    _invalidate_weight_cache()
+
+
+def _global_ctr(conn):
+    """전체 평균 클릭률: SUM(click_count + 3*liked) / SUM(MAX(view_count, click_count)).
+    유효 노출이 거의 없으면 기본값(0.05)을 씁니다."""
+    row = conn.execute(
+        f"""SELECT COALESCE(SUM(COALESCE(f.click_count, 0) + {LIKED_BONUS} * COALESCE(f.liked, 0)), 0) AS clicks,
+                   COALESCE(SUM(MAX(COALESCE(f.view_count, 0), COALESCE(f.click_count, 0))), 0) AS views
+            FROM photo_flags f JOIN photos p ON p.sha256 = f.sha256""").fetchone()
+    if not row or (row["views"] or 0) < GLOBAL_CTR_MIN_SAMPLES:
+        return GLOBAL_CTR_DEFAULT
+    return max(0.0, min(1.0, row["clicks"] / row["views"]))
+
+
+def _compute_tag_weights(conn):
+    """태그별 베이지안 평균 weight: (tag_clicks + C * global_ctr) / (tag_views + C).
+    tag_clicks = 해당 태그 사진들의 click_count + 3 * liked 합, tag_views = view_count 합."""
+    global_ctr = _global_ctr(conn)
+    vis = "" if _show_sensitive() else f" AND NOT {SENSITIVE_SQL}"
+    rows = conn.execute(
+        f"""SELECT t.tag AS tag,
+                   COALESCE(SUM(COALESCE(f.click_count, 0) + {LIKED_BONUS} * COALESCE(f.liked, 0)), 0) AS clicks,
+                   COALESCE(SUM(COALESCE(f.view_count, 0)), 0) AS views
+            FROM photo_tags t
+            JOIN photos p ON p.sha256 = t.sha256
+            LEFT JOIN photo_flags f ON f.sha256 = t.sha256
+            WHERE 1=1{vis}
+            GROUP BY t.tag""").fetchall()
+    weights = {r["tag"]: (r["clicks"] + TAG_PRIOR_C * global_ctr) / (r["views"] + TAG_PRIOR_C) for r in rows}
+    return {"global_ctr": global_ctr, "weights": weights}
+
+
+def _tag_weight_data(conn, cfg):
+    """태그 weight 집계(facets 와 같은 방식으로 DB 서명 키·짧은 TTL 캐시)."""
+    key = (_show_sensitive(), _db_signature(cfg["db_path"]))
+    now = time.time()
+    with _tag_weights_lock:
+        hit = _tag_weights_cache.get(key)
+    if hit and hit[0] > now:
+        return hit[1]
+    data = _compute_tag_weights(conn)
+    with _tag_weights_lock:
+        for stale in [k for k, v in _tag_weights_cache.items() if v[0] <= now]:
+            _tag_weights_cache.pop(stale, None)
+        _tag_weights_cache[key] = (now + TAG_WEIGHTS_TTL, data)
+        while len(_tag_weights_cache) > TAG_WEIGHTS_KEEP:
+            _tag_weights_cache.pop(next(iter(_tag_weights_cache)))
+    return data
+
+
+def _photo_weight(click_count, liked, view_count, global_ctr):
+    """사진 자체 weight: (click_count + 3*liked + C_photo * global_ctr) / (view_count + C_photo)."""
+    clicks = (click_count or 0) + LIKED_BONUS * (liked or 0)
+    views = max(view_count or 0, click_count or 0)
+    return (clicks + PHOTO_PRIOR_C * global_ctr) / (views + PHOTO_PRIOR_C)
+
+
+def _tag_component(tags, tag_weights, global_ctr):
+    """소속 태그 중 weight 상위 PHOTO_TAG_TOP 개의 평균. 태그가 없으면 중립값(global_ctr)."""
+    if not tags:
+        return global_ctr
+    top = sorted((tag_weights.get(t, global_ctr) for t in tags), reverse=True)[:PHOTO_TAG_TOP]
+    return sum(top) / len(top)
+
+
+def _recommend_score(click_count, liked, view_count, tags, tag_weights, global_ctr):
+    return _photo_weight(click_count, liked, view_count, global_ctr) + PHOTO_TAG_ALPHA * _tag_component(
+        tags, tag_weights, global_ctr)
 
 
 def _facets_heavy(conn):
@@ -483,6 +578,44 @@ def _random_order_sql(seed):
     return xor_shift(h3, 13)
 
 
+def _weight_sorted_photos(conn, cfg, where_sql, params, page, per_page):
+    """선호도(추천)순: 사진 자체 weight + alpha * 소속 태그 상위 N개 평균 weight 내림차순.
+    가중치는 필터에 걸린 사진 전체를 점수 매겨야 하므로 파이썬에서 계산하고, 그 페이지의 사진만 요약을 만듭니다.
+    같은 점수면 촬영일 최신 → id 큰 순."""
+    data = _tag_weight_data(conn, cfg)
+    global_ctr, tag_weights = data["global_ctr"], data["weights"]
+    rows = conn.execute(
+        f"""SELECT p.id, p.sha256, p.taken_at,
+                   COALESCE(f.view_count, 0) AS view_count, COALESCE(f.click_count, 0) AS click_count,
+                   COALESCE(f.liked, 0) AS liked
+            FROM photos p LEFT JOIN photo_flags f ON f.sha256 = p.sha256
+            WHERE {where_sql}""", params).fetchall()
+    total = len(rows)
+    tags_by_sha = {}
+    for r in conn.execute(
+            f"""SELECT t.sha256, t.tag FROM photo_tags t JOIN photos p ON p.sha256 = t.sha256
+                WHERE {where_sql}""", params):
+        tags_by_sha.setdefault(r["sha256"], []).append(r["tag"])
+    weights = {}
+    for r in rows:
+        weights[r["id"]] = _recommend_score(
+            r["click_count"], r["liked"], r["view_count"], tags_by_sha.get(r["sha256"]),
+            tag_weights, global_ctr)
+    ranked = sorted(rows, key=lambda r: (r["taken_at"] is not None, r["taken_at"] or "", r["id"]), reverse=True)
+    ranked.sort(key=lambda r: weights[r["id"]], reverse=True)
+    page_rows = ranked[(page - 1) * per_page: page * per_page]
+    order = {r["id"]: i for i, r in enumerate(page_rows)}
+    ids = list(order)
+    if not ids:
+        return [], total, weights
+    fetched = []
+    for chunk in _chunks(ids):
+        fetched += conn.execute(
+            f"{SUMMARY_SELECT} WHERE p.id IN ({','.join('?' * len(chunk))})", chunk).fetchall()
+    fetched.sort(key=lambda r: order[r["id"]])
+    return fetched, total, weights
+
+
 @bp.route("/api/photos")
 def api_photos():
     if not _auth["is_authenticated"]():
@@ -490,7 +623,7 @@ def api_photos():
     # 민감 사진만 보기(sensitive_only=1)와 조건 필터의 🔒 민감 사진(has=sensitive)은 잠금 해제가 필요합니다
     if (request.args.get("sensitive_only") == "1" or _filters_sensitive()) and not _show_sensitive():
         return jsonify({"error": "민감 사진 잠금 해제가 필요합니다", "sensitive_locked": True}), 403
-    conn, _ = _db()
+    conn, cfg = _db()
     if conn is None:
         return jsonify({"items": [], "total": 0})
     try:
@@ -501,19 +634,123 @@ def api_photos():
         if request.args.get("sensitive_only") == "1":
             where.append(SENSITIVE_SQL)   # 민감 사진만 모아 보기 (권한은 위에서 확인했습니다)
         where_sql = " AND ".join(where)
+        admin = _auth["is_admin"]()
+        sort = request.args.get("sort")
+        if sort == "weight":
+            rows, total, weights = _weight_sorted_photos(conn, cfg, where_sql, params, page, per_page)
+            return jsonify({"total": total, "page": page, "per_page": per_page,
+                            "items": _photo_summaries(conn, rows, admin, weights)})
         seed = request.args.get("seed", 0, type=int) & 0xFFFFFFFF
         order = {
             "taken_asc": "p.taken_at IS NULL, p.taken_at ASC, p.id",
             "size_desc": "p.size_bytes DESC",
             "updated": UPDATED_SQL,
             "random": _random_order_sql(seed),
-        }.get(request.args.get("sort"), "p.taken_at IS NULL, p.taken_at DESC, p.id DESC")
+        }.get(sort, "p.taken_at IS NULL, p.taken_at DESC, p.id DESC")
         total = conn.execute(f"SELECT COUNT(*) FROM photos p WHERE {where_sql}", params).fetchone()[0]
         rows = conn.execute(f"{SUMMARY_SELECT} WHERE {where_sql} ORDER BY {order} LIMIT ? OFFSET ?",
                             params + [per_page, (page - 1) * per_page]).fetchall()
-        admin = _auth["is_admin"]()
         return jsonify({"total": total, "page": page, "per_page": per_page,
                         "items": _photo_summaries(conn, rows, admin)})
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/impressions", methods=["POST"])
+def api_photo_impressions():
+    """목록에서 썸네일이 일정 시간 보인 사진의 노출수(view_count)를 +1 (로그인한 사용자).
+    body: {ids: [사진 id...]} 또는 {sha256s: [sha256...]}. 중복은 한 번만 셉니다."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "JSON 본문이 필요합니다"}), 400
+    raw_ids, raw_shas = body.get("ids") or [], body.get("sha256s") or []
+    if not isinstance(raw_ids, list) or not isinstance(raw_shas, list):
+        return jsonify({"error": "ids·sha256s 는 배열이어야 합니다"}), 400
+    ids = []
+    for v in raw_ids:
+        if isinstance(v, bool):
+            continue
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            continue
+        if n > 0 and n not in ids:
+            ids.append(n)
+    shas = []
+    for v in raw_shas:
+        s = str(v or "").strip().lower()
+        if re.fullmatch(r"[0-9a-f]{64}", s) and s not in shas:
+            shas.append(s)
+    if not ids and not shas:
+        return jsonify({"success": True, "updated": 0})
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        targets = []
+        if ids:
+            for chunk in _chunks(ids[:IMPRESSIONS_MAX]):
+                for (sha,) in conn.execute(
+                        f"SELECT sha256 FROM photos WHERE id IN ({','.join('?' * len(chunk))}) ORDER BY id", chunk):
+                    if sha not in targets:
+                        targets.append(sha)
+        for sha in shas[:IMPRESSIONS_MAX]:
+            if sha not in targets:
+                targets.append(sha)
+        # DB 에 있는 사진(photos)의 sha256 만 기록합니다 (없는 주소로 photo_flags 가 생기지 않게)
+        existing = set()
+        for chunk in _chunks(targets):
+            for (sha,) in conn.execute(
+                    f"SELECT sha256 FROM photos WHERE sha256 IN ({','.join('?' * len(chunk))})", chunk):
+                existing.add(sha)
+        targets = [sha for sha in targets if sha in existing][:IMPRESSIONS_MAX]
+        if not targets:
+            return jsonify({"success": True, "updated": 0})
+        ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        conn.executemany(
+            """INSERT INTO photo_flags (sha256, view_count, updated_at) VALUES (?, 1, ?)
+               ON CONFLICT(sha256) DO UPDATE SET
+                   view_count = COALESCE(photo_flags.view_count, 0) + 1, updated_at = excluded.updated_at""",
+            [(sha, ts) for sha in targets])
+        conn.commit()
+        _invalidate_weight_cache()
+        return jsonify({"success": True, "updated": len(targets)})
+    except sqlite3.Error as exc:
+        return jsonify({"error": f"사진 DB 오류: {exc}"}), 503
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/<int:photo_id>/click", methods=["POST"])
+def api_photo_click(photo_id):
+    """목록에서 사진을 열어 상세보기를 본 횟수(click_count) +1 (로그인한 사용자).
+    view_count 가 click_count 보다 작아지지 않게 함께 맞춥니다."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        row = _get_visible_photo(conn, photo_id)
+        if row is None:
+            return jsonify({"error": "not found"}), 404
+        ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        conn.execute(
+            """INSERT INTO photo_flags (sha256, click_count, view_count, updated_at) VALUES (?, 1, 1, ?)
+               ON CONFLICT(sha256) DO UPDATE SET
+                   click_count = COALESCE(photo_flags.click_count, 0) + 1,
+                   view_count = MAX(COALESCE(photo_flags.view_count, 0), COALESCE(photo_flags.click_count, 0) + 1),
+                   updated_at = excluded.updated_at""",
+            (row["sha256"], ts))
+        conn.commit()
+        _invalidate_weight_cache()
+        st = conn.execute("SELECT view_count, click_count FROM photo_flags WHERE sha256 = ?",
+                          (row["sha256"],)).fetchone()
+        return jsonify({"success": True, "view_count": st["view_count"], "click_count": st["click_count"]})
+    except sqlite3.Error as exc:
+        return jsonify({"error": f"사진 DB 오류: {exc}"}), 503
     finally:
         conn.close()
 
