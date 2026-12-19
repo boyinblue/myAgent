@@ -28,7 +28,6 @@
     python tools/photo_ai.py tags [--limit 50]           # 많이 붙은 키워드
     python tools/photo_ai.py unmark-non-people [--dry-run | --apply]   # 비인물 민감 해제 미리보기(기본) · --apply 로 실행
     python tools/photo_ai.py restore-auto-unmarked [--dry-run | --apply]  # 예전에 자동 해제된 민감 사진 다시 잠그기
-    python tools/photo_ai.py sensitive-to-hidden [--dry-run | --apply]    # 민감 사진을 모두 숨김 사진으로 바꾸고 민감 표시 해제 (일회성)
 
 다른 도구(tools/post_hide_ai.py 등)는 ask_text(cfg, prompt, engine='gemini'|'local')로 글만 있는 프롬프트를 보냅니다.
 """
@@ -1336,9 +1335,19 @@ def unmark_candidate_photos(conn, limit=50, offset=0):
     return {"total": total, "limit": limit, "offset": offset, "items": items}
 
 
+def dismissed_auto_unmarked_shas(conn):
+    """자동 해제 복구 목록에서 '검토 완료(목록에서 빼기)'로 뺀 사진의 sha256 집합.
+    예전 DB(auto_unmarked_dismissed 테이블 없음)면 빈 집합."""
+    try:
+        return {r[0] for r in conn.execute("SELECT sha256 FROM auto_unmarked_dismissed")}
+    except sqlite3.OperationalError:
+        return set()
+
+
 def auto_unmarked_photos(conn):
     """photo_auto_log 에 auto_unmark_sensitive(예전 자동 민감 해제) 기록이 있고 지금은 풀린 상태
     (photo_flags.sensitive != 1 또는 표시 행 없음)인 사진 목록. 최근에 풀린 순.
+    '검토 완료(목록에서 빼기)'로 auto_unmarked_dismissed 에 남긴 사진은 뺍니다.
     항목: _photo_cards 와 같은 정보 + {logged_at, detail}. photos 에서 지워진 사진은 뺍니다."""
     rows = conn.execute(
         """SELECT l.sha256 AS sha256, l.created_at AS logged_at, l.detail AS detail
@@ -1348,6 +1357,8 @@ def auto_unmarked_photos(conn):
                     GROUP BY sha256) m ON m.max_id = l.id
             WHERE NOT EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = l.sha256 AND fl.sensitive = 1)
             ORDER BY l.id DESC""").fetchall()
+    dismissed = dismissed_auto_unmarked_shas(conn)
+    rows = [r for r in rows if r["sha256"] not in dismissed]
     by_sha = {c["sha256"]: c for c in _photo_cards(conn, [r["sha256"] for r in rows])}
     out = []
     for r in rows:
@@ -1384,6 +1395,25 @@ def restore_auto_unmarked(conn, shas=None, dry_run=False):
         restored = len(targets)
     return {"dry_run": dry_run, "count": len(targets), "restored": restored,
             "samples": _sensitive_samples(conn, targets)}
+
+
+def dismiss_auto_unmarked(conn, shas):
+    """자동 해제된 민감 사진 복구 목록에서 '검토 완료(목록에서 빼기)': 민감 표시는 풀린 상태(sensitive != 1)
+    그대로 두고 복구 목록에서만 영구히 뺍니다. auto_unmarked_dismissed 에 사진 내용(sha256) 기준으로 남깁니다.
+    돌려줌: {"requested", "dismissed", "skipped"}"""
+    wanted = list(dict.fromkeys(
+        s.strip().lower() for s in (shas or []) if isinstance(s, str) and s.strip()))
+    allowed = {c["sha256"] for c in auto_unmarked_photos(conn)}
+    targets = [s for s in wanted if s in allowed]
+    skipped = [s for s in wanted if s not in allowed]
+    if targets:
+        now = pix.now_iso()
+        conn.executemany(
+            """INSERT INTO auto_unmarked_dismissed (sha256, dismissed_at) VALUES (?, ?)
+               ON CONFLICT(sha256) DO UPDATE SET dismissed_at = excluded.dismissed_at""",
+            [(s, now) for s in targets])
+        conn.commit()
+    return {"requested": len(wanted), "dismissed": len(targets), "skipped": skipped}
 
 
 def approve_unmark_sensitive(conn, shas):
@@ -1490,52 +1520,6 @@ def cmd_restore_auto_unmarked(conn, apply):
         print(f"[+] 자동으로 풀렸던 민감 사진 {res['restored']:,}장을 다시 잠갔습니다.")
 
 
-SENSITIVE_TO_HIDDEN_ACTION = "sensitive_to_hidden"
-
-
-def convert_sensitive_to_hidden(conn, dry_run=True):
-    """일회성 작업: 지금 민감 사진(photo_flags.sensitive = 1)을 모두 숨김 사진(hidden = 1)으로 바꾸고
-    민감 표시를 해제합니다 (sensitive = 0). 숨김 사진은 관리자만 '🙈 숨김 보기'로 볼 수 있습니다.
-    dry_run=True(기본)면 DB 를 바꾸지 않고 대상만 알려 줍니다.
-    돌려줌: {"dry_run", "count"(대상 수), "converted"(실제로 바꾼 수), "sha256s", "samples"}
-    dry_run 이 아니면 한 트랜잭션으로 바꾸고 photo_auto_log 에 sensitive_to_hidden 으로 한 장씩 남깁니다."""
-    shas = [r[0] for r in conn.execute(
-        "SELECT sha256 FROM photo_flags WHERE sensitive = 1 ORDER BY sha256")]
-    converted = 0
-    if not dry_run and shas:
-        ts = pix.now_iso()
-        for i in range(0, len(shas), pix.UNMARK_CHUNK):
-            chunk = shas[i:i + pix.UNMARK_CHUNK]
-            cur = conn.execute(
-                f"UPDATE photo_flags SET hidden = 1, sensitive = 0, updated_at = ? "
-                f"WHERE sensitive = 1 AND sha256 IN ({','.join('?' * len(chunk))})", (ts, *chunk))
-            converted += max(cur.rowcount, 0)
-        entries = []
-        for sha in shas:
-            pid, target = _photo_ref(conn, sha)
-            entries.append((SENSITIVE_TO_HIDDEN_ACTION, pid, sha, target,
-                            "민감 사진을 숨김 사진으로 일괄 전환 (일회성 작업 — 민감 지정 해제)"))
-        pix.record_auto_log_many(conn, entries)   # 아래 커밋에 함께 들어감
-        conn.commit()
-    return {"dry_run": dry_run, "count": len(shas), "converted": converted,
-            "sha256s": shas, "samples": _sensitive_samples(conn, shas)}
-
-
-def cmd_sensitive_to_hidden(conn, apply):
-    res = convert_sensitive_to_hidden(conn, dry_run=not apply)
-    for s in res["samples"]:
-        print(f"    예) {s['photo_id']}  {s['path'] or '(경로 없음)'}  {s['caption'] or ''}".rstrip())
-    if res["count"] > len(res["samples"]):
-        print(f"    ... 그 밖에 {res['count'] - len(res['samples']):,}장")
-    if not res["count"]:
-        print("[i] 민감 사진으로 지정된 사진이 없습니다.")
-    elif not apply:
-        print(f"[i] 숨김 사진으로 바꿀 민감 사진이 {res['count']:,}장입니다 (미리보기 — DB 는 그대로). "
-              "대시보드 🛠 사진 관리 → 🛡️ 민감 사진 검토의 '🙈 민감 사진 전부 숨김으로 전환' 버튼이나 --apply 로 실행하세요.")
-    else:
-        print(f"[+] 민감 사진 {res['converted']:,}장을 숨김 사진으로 바꾸고 민감 지정을 해제했습니다.")
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1561,9 +1545,6 @@ def main():
     p_r = sub.add_parser("restore-auto-unmarked", help="예전에 자동으로 풀린 민감 사진(auto_unmark_sensitive)을 다시 잠급니다 (기본은 미리보기)")
     p_r.add_argument("--apply", action="store_true", help="미리보기가 아니라 실제로 다시 잠급니다")
     p_r.add_argument("--dry-run", action="store_true", help="(기본값) 대상만 확인하고 DB 는 그대로 둡니다")
-    p_s = sub.add_parser("sensitive-to-hidden", help="민감 사진(sensitive)을 모두 숨김 사진(hidden)으로 바꾸고 민감 지정을 해제합니다 (일회성 작업, 기본은 미리보기)")
-    p_s.add_argument("--apply", action="store_true", help="미리보기가 아니라 실제로 숨김 사진으로 전환합니다")
-    p_s.add_argument("--dry-run", action="store_true", help="(기본값) 대상만 확인하고 DB 는 그대로 둡니다")
     args = parser.parse_args()
 
     cfg = load_ai_config()
@@ -1600,8 +1581,6 @@ def main():
             cmd_unmark_non_people(conn, apply=args.apply and not args.dry_run)
         elif args.cmd == "restore-auto-unmarked":
             cmd_restore_auto_unmarked(conn, apply=args.apply and not args.dry_run)
-        elif args.cmd == "sensitive-to-hidden":
-            cmd_sensitive_to_hidden(conn, apply=args.apply and not args.dry_run)
     except LLMError as exc:
         print(f"[!] {exc}")
         return 1

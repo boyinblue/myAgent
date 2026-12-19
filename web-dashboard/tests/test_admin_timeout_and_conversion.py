@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""관리자 5분 무활동 타임아웃 · 민감 사진 회전 버그 · 민감→숨김 일회성 전환 회귀 테스트
+"""관리자 5분 무활동 타임아웃 · 민감 사진 회전 버그 · 민감→숨김 일회성 전환 제거 회귀 테스트
 
 - 관리자 변경 API(회전·투표·좋아요·메모·촬영일·AI 분석)는 관리자이면 민감 사진도
   show_sensitive=1 없이 다룹니다 (회전 not found 버그 수정). 비관리자는 그대로 403.
@@ -10,10 +10,12 @@
   · 5분이 지나면 관리자 권한이 풀리고(role=admin 세션은 통째로 비움) 403 admin_required.
   · /api/admin/status · /api/health 같은 저절로 되풀이되는 폴링은 시간을 늘리지 않습니다.
   · 관리자 로그인은 admin_last_active 를 기록합니다.
-- convert_sensitive_to_hidden: dry-run 은 DB 를 바꾸지 않고, apply 는 sensitive=1 → hidden=1·sensitive=0,
-  photo_auto_log 에 sensitive_to_hidden 기록, 민감 아닌 사진은 그대로.
-- POST /api/photos/sensitive-to-hidden: 관리자 전용, dry-run 기본, apply 시 실제 전환.
-- dashboard.html: 👍 → 👎 → 🔒 → 🙈 순서, 관리자만 🙈/🔒, 회전 시 show_sensitive=1, 일회성 전환 버튼.
+- 일회성 '민감 사진 전부 숨김으로 전환' 기능은 없어졌습니다:
+  · POST /api/photos/sensitive-to-hidden 없음 (404/405), photo_ai.convert_sensitive_to_hidden·CLI 없음,
+    dashboard.html 의 #photoSensitiveToHiddenBtn·applySensitiveToHidden() 없음.
+  · 이미 남아 있는 photo_auto_log 기록(sensitive_to_hidden)을 읽을 수 있게 AUTO_LOG_LABELS 와
+    자동 처리 히스토리 필터·배지는 그대로 둡니다.
+- dashboard.html: 👍 → 👎 → 🔒 → 🙈 순서, 관리자만 🙈/🔒, 회전 시 show_sensitive=1.
 
 실행: python3 -m unittest discover -s web-dashboard/tests -v
 """
@@ -298,121 +300,44 @@ class AdminTimeoutTest(_PhotoDbCase):
             self.assertNotIn("admin_last_active", sess)
 
 
-class SensitiveToHiddenTest(_PhotoDbCase):
-    """민감 사진 → 숨김 사진 일회성 전환 (함수 + API)."""
+class SensitiveToHiddenRemovedTest(_PhotoDbCase):
+    """일회성 '민감 사진 전부 숨김으로 전환' 기능은 없어졌습니다 — 다시 생기지 않게 막는 회귀 테스트."""
 
-    def test_convert_dry_run_then_apply(self):
-        a = self.add_photo(sensitive=True)
-        b = self.add_photo(sensitive=True)
-        normal = self.add_photo()
-        hidden_only = self.add_photo(hidden=True)
-        conn = pix.connect(self.db_path)
-        try:
-            dry = photo_ai.convert_sensitive_to_hidden(conn, dry_run=True)
-            self.assertTrue(dry["dry_run"])
-            self.assertEqual(dry["count"], 2)
-            self.assertEqual(set(dry["sha256s"]), {a["sha256"], b["sha256"]})
-            self.assertEqual(dry["converted"], 0)
-            self.assertEqual(self.flags(a["sha256"]), (1, 0))       # dry-run 은 그대로
-            self.assertEqual(self.flags(b["sha256"]), (1, 0))
-            self.assertEqual(self.auto_log("sensitive_to_hidden"), [])
-
-            res = photo_ai.convert_sensitive_to_hidden(conn, dry_run=False)
-            self.assertFalse(res["dry_run"])
-            self.assertEqual(res["count"], 2)
-            self.assertEqual(res["converted"], 2)
-        finally:
-            conn.close()
-        self.assertEqual(self.flags(a["sha256"]), (0, 1))          # 민감 해제 + 숨김
-        self.assertEqual(self.flags(b["sha256"]), (0, 1))
-        self.assertEqual(self.flags(normal["sha256"]), (0, 0))     # 민감 아닌 사진은 그대로
-        self.assertEqual(self.flags(hidden_only["sha256"]), (0, 1))
-        logs = self.auto_log("sensitive_to_hidden")
-        self.assertEqual({row["sha256"] for row in logs}, {a["sha256"], b["sha256"]})
-        self.assertTrue(all(row["target"] for row in logs))
-        # 다시 돌리면 바꿀 민감 사진이 없습니다
-        conn = pix.connect(self.db_path)
-        try:
-            again = photo_ai.convert_sensitive_to_hidden(conn, dry_run=False)
-            self.assertEqual(again["count"], 0)
-            self.assertEqual(again["converted"], 0)
-        finally:
-            conn.close()
-
-    def test_api_requires_admin(self):
+    def test_api_endpoint_is_gone(self):
         self.add_photo(sensitive=True)
-        self.make_admin(False)
-        resp = self.call("post", "/api/photos/sensitive-to-hidden", json={"dry_run": True})
-        self.assertEqual(resp.status_code, 403)
-        self.assertEqual(resp.get_json().get("code"), "admin_required")
-        self.assertEqual(resp.get_json().get("error"), ADMIN_ERROR)
-        # role=user + admin_authenticated 여도 거부
-        with self.client.session_transaction() as sess:
-            sess["authenticated"] = True
-            sess["username"] = "viewer"
-            sess["role"] = "user"
-            sess["admin_authenticated"] = True
-        resp = self.call("post", "/api/photos/sensitive-to-hidden", json={"dry_run": False})
-        self.assertEqual(resp.status_code, 403)
-        self.assertEqual(resp.get_json().get("code"), "admin_required")
-
-    def test_api_dry_run_default_and_apply(self):
-        a = self.add_photo(sensitive=True)
-        normal = self.add_photo()
         self.make_admin(True)
+        for method in ("post", "get", "put", "delete"):
+            with self.subTest(method=method):
+                resp = self.call(method, "/api/photos/sensitive-to-hidden", json={})
+                self.assertIn(resp.status_code, (404, 405))
+                self.assertNotEqual(resp.status_code, 200)
 
-        resp = self.call("post", "/api/photos/sensitive-to-hidden", json={})
-        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:200])
-        data = resp.get_json()
-        self.assertTrue(data["ok"])
-        self.assertTrue(data["dry_run"])                 # 기본은 미리보기
-        self.assertEqual(data["count"], 1)
-        self.assertEqual(data["converted"], 0)
-        self.assertIn(a["sha256"], data["sha256s"])
-        self.assertEqual(self.flags(a["sha256"]), (1, 0))
+    def test_photo_ai_helper_and_cli_are_gone(self):
+        self.assertFalse(hasattr(photo_ai, "convert_sensitive_to_hidden"))
+        self.assertFalse(hasattr(photo_ai, "cmd_sensitive_to_hidden"))
+        self.assertFalse(hasattr(photo_ai, "SENSITIVE_TO_HIDDEN_ACTION"))
+        source = Path(photo_ai.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("sensitive-to-hidden", source)
+        self.assertNotIn("convert_sensitive_to_hidden", source)
 
-        resp = self.call("post", "/api/photos/sensitive-to-hidden", json={"dry_run": False})
-        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:200])
-        data = resp.get_json()
-        self.assertFalse(data["dry_run"])
-        self.assertEqual(data["converted"], 1)
-        self.assertEqual(self.flags(a["sha256"]), (0, 1))
-        self.assertEqual(self.flags(normal["sha256"]), (0, 0))
-        self.assertEqual(len(self.auto_log("sensitive_to_hidden")), 1)
-
-        # apply: true 도 실제 전환으로 인식합니다
-        b = self.add_photo(sensitive=True)
-        resp = self.call("post", "/api/photos/sensitive-to-hidden", json={"apply": True})
-        self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.get_json()["converted"], 1)
-        self.assertEqual(self.flags(b["sha256"]), (0, 1))
-
-    def test_auto_log_labels_include_sensitive_to_hidden(self):
+    def test_historical_auto_log_label_stays_readable(self):
+        # 이미 남아 있는 예전 기록(photo_auto_log.action = 'sensitive_to_hidden')을 읽을 수 있게 라벨·필터·배지는 남깁니다
         self.assertIn("sensitive_to_hidden", photos.AUTO_LOG_LABELS)
         self.assertIn("숨김", photos.AUTO_LOG_LABELS["sensitive_to_hidden"])
+        self.assertIn('id="photoAutoLogAction"', TEMPLATE)
+        self.assertIn('<option value="sensitive_to_hidden">', TEMPLATE)
+        self.assertIn("sensitive_to_hidden: { label:", TEMPLATE)
 
-    def test_cli_command_defaults_to_preview_and_applies_with_flag(self):
-        import io
-        from contextlib import redirect_stdout
-        a = self.add_photo(sensitive=True)
-        conn = pix.connect(self.db_path)
-        try:
-            out = io.StringIO()
-            with redirect_stdout(out):
-                photo_ai.cmd_sensitive_to_hidden(conn, apply=False)   # 기본: 미리보기
-            self.assertIn("미리보기", out.getvalue())
-            self.assertEqual(self.flags(a["sha256"]), (1, 0))
-            out = io.StringIO()
-            with redirect_stdout(out):
-                photo_ai.cmd_sensitive_to_hidden(conn, apply=True)
-            self.assertIn("숨김 사진으로", out.getvalue())
-        finally:
-            conn.close()
-        self.assertEqual(self.flags(a["sha256"]), (0, 1))
+    def test_template_has_no_conversion_button_or_function(self):
+        self.assertNotIn('id="photoSensitiveToHiddenBtn"', TEMPLATE)
+        self.assertNotIn("applySensitiveToHidden", TEMPLATE)
+        self.assertNotIn("🙈 민감 사진 전부 숨김으로 전환", TEMPLATE)
+        self.assertNotIn("/api/photos/sensitive-to-hidden", TEMPLATE)
+        self.assertIn("photoSensitiveReviewBox", TEMPLATE)
 
 
 class DashboardTemplateOrderTest(unittest.TestCase):
-    """dashboard.html: 👍 → 👎 → 🔒 → 🙈 순서 · 관리자 전용 · 일회성 전환 버튼 · 회전 show_sensitive."""
+    """dashboard.html: 👍 → 👎 → 🔒 → 🙈 순서 · 관리자 전용 · 회전 show_sensitive."""
 
     def _fn(self, name):
         m = re.search(rf"(?:async\s+)?function\s+{name}\s*\(.*?\n  \}}", TEMPLATE, flags=re.S)
@@ -467,23 +392,10 @@ class DashboardTemplateOrderTest(unittest.TestCase):
         self.assertIn("show_sensitive=1", body)
         self.assertIn("/rotate${sens}", body)
 
-    def test_one_time_conversion_button_and_function(self):
-        self.assertIn('id="photoSensitiveToHiddenBtn"', TEMPLATE)
-        self.assertIn("🙈 민감 사진 전부 숨김으로 전환", TEMPLATE)
-        self.assertIn("photoSensitiveReviewBox", TEMPLATE)
-        body = self._fn("applySensitiveToHidden")
-        self.assertIn("/api/photos/sensitive-to-hidden", body)
-        self.assertIn("dry_run: true", body)
-        self.assertIn("dry_run: false", body)
-        self.assertIn("confirm(", body)
-        self.assertIn("일회성 작업", body)
-        self.assertIn("reloadPhotos()", body)
-        # 버튼은 민감 사진 검토 상자 안에 있습니다
-        box = TEMPLATE.index('id="photoSensitiveReviewBox"')
-        btn = TEMPLATE.index('id="photoSensitiveToHiddenBtn"')
-        self.assertGreater(btn, box)
-        self.assertLess(btn, TEMPLATE.index("</details>", box))
-        # 자동 처리 히스토리 배지·필터에도 새 기록 이름이 있습니다
+    def test_one_time_conversion_ui_is_removed_but_history_filter_remains(self):
+        # 버튼·함수는 없어졌고, 예전 기록을 읽는 자동 처리 히스토리 필터·배지만 남습니다
+        self.assertNotIn('id="photoSensitiveToHiddenBtn"', TEMPLATE)
+        self.assertNotIn("applySensitiveToHidden", TEMPLATE)
         self.assertIn("sensitive_to_hidden", TEMPLATE)
 
 

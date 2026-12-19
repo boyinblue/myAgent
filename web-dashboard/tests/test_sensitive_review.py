@@ -40,6 +40,7 @@ NEW_ENDPOINTS = (
     ("get", "/api/photos/sensitive/auto-unmarked"),
     ("get", "/api/photos/sensitive/unmark-candidates"),
     ("post", "/api/photos/sensitive/restore"),
+    ("post", "/api/photos/sensitive/auto-unmarked-dismiss"),
     ("post", "/api/photos/sensitive/unmark-approve"),
     ("post", "/api/photos/sensitive/unmark-dismiss"),
 )
@@ -256,6 +257,58 @@ class SensitiveReviewApiTest(unittest.TestCase):
         data = self.call("get", "/api/photos/sensitive/auto-unmarked").get_json()
         self.assertEqual(data["total"], 0)
 
+    def test_auto_unmarked_dismiss_endpoint_validation_and_persistent_removal(self):
+        p = self.add_photo("바다 풍경", ai_tags=["바다"], sensitive=False)
+        other = self.add_photo("파스타", ai_tags=["파스타"], sensitive=False)
+        self.record_auto_unmark_log(p)
+        self.record_auto_unmark_log(other)
+        self.make_admin(True)
+
+        # 잘못된 목록·빈 목록은 400 (암묵 전체 처리 없음)
+        for body in ({}, {"sha256s": []}, {"sha256s": "all"}, {"all": True}, {"sha256s": ["not-a-sha"]}):
+            with self.subTest(body=body):
+                resp = self.call("post", "/api/photos/sensitive/auto-unmarked-dismiss", json=body)
+                self.assertEqual(resp.status_code, 400)
+        data = self.call("get", "/api/photos/sensitive/auto-unmarked").get_json()
+        self.assertEqual(data["total"], 2)
+
+        resp = self.call("post", "/api/photos/sensitive/auto-unmarked-dismiss", json={"sha256s": [p["sha256"]]})
+        self.assertEqual(resp.status_code, 200)
+        out = resp.get_json()
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["dismissed"], 1)
+        self.assertFalse(self.is_sensitive(p["sha256"]))          # 민감 표시는 풀린 상태 그대로
+        # 다시 불러와도 빠져 있습니다 (sensitive 가 0 인데도)
+        data = self.call("get", "/api/photos/sensitive/auto-unmarked").get_json()
+        self.assertEqual([it["sha256"] for it in data["items"]], [other["sha256"]])
+        conn = pix.connect(self.db_path)
+        try:
+            self.assertIn(p["sha256"], photo_ai.dismissed_auto_unmarked_shas(conn))
+            self.assertEqual([it["sha256"] for it in photo_ai.auto_unmarked_photos(conn)], [other["sha256"]])
+        finally:
+            conn.close()
+        # 이미 뺀 사진을 또 뺴도 오류 없이 dismissed 0
+        resp = self.call("post", "/api/photos/sensitive/auto-unmarked-dismiss", json={"sha256s": [p["sha256"]]})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["dismissed"], 0)
+
+    def test_restore_and_dismiss_remove_auto_unmarked_items_on_reload(self):
+        restore_me = self.add_photo("바다 풍경", ai_tags=["바다"], sensitive=False)
+        dismiss_me = self.add_photo("파스타", ai_tags=["파스타"], sensitive=False)
+        self.record_auto_unmark_log(restore_me)
+        self.record_auto_unmark_log(dismiss_me)
+        self.make_admin(True)
+        resp = self.call("post", "/api/photos/sensitive/restore", json={"sha256s": [restore_me["sha256"]]})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["restored"], 1)
+        resp = self.call("post", "/api/photos/sensitive/auto-unmarked-dismiss",
+                         json={"sha256s": [dismiss_me["sha256"]]})
+        self.assertEqual(resp.status_code, 200)
+        data = self.call("get", "/api/photos/sensitive/auto-unmarked").get_json()
+        self.assertEqual(data["total"], 0)
+        self.assertEqual(data["items"], [])
+        self.assertTrue(self.is_sensitive(restore_me["sha256"]))
+
     # ---- 3. 권한: 비관리자 → 403 admin_required ----
 
     def test_all_new_endpoints_require_admin(self):
@@ -450,6 +503,27 @@ class SensitiveReviewApiTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_unmark_approve_and_dismiss_remove_items_from_candidates_on_reload(self):
+        sea = self.add_photo("바다 풍경", ai_tags=["바다"], sensitive=True)
+        food = self.add_photo("파스타", ai_tags=["파스타"], sensitive=True)
+        self.make_admin(True)
+        data = self.call("get", "/api/photos/sensitive/unmark-candidates").get_json()
+        self.assertEqual(data["total"], 2)
+
+        resp = self.call("post", "/api/photos/sensitive/unmark-approve", json={"sha256s": [sea["sha256"]]})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["unmarked"], 1)
+        data = self.call("get", "/api/photos/sensitive/unmark-candidates").get_json()
+        self.assertEqual([it["sha256"] for it in data["items"]], [food["sha256"]])
+        self.assertEqual(data["total"], 1)
+
+        resp = self.call("post", "/api/photos/sensitive/unmark-dismiss", json={"sha256s": [food["sha256"]]})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["dismissed"], 1)
+        data = self.call("get", "/api/photos/sensitive/unmark-candidates").get_json()
+        self.assertEqual(data["items"], [])
+        self.assertEqual(data["total"], 0)
+
     def test_candidates_pagination(self):
         items = [self.add_photo(f"바다 풍경 {i}", ai_tags=["바다"], sensitive=True) for i in range(3)]
         self.make_admin(True)
@@ -484,15 +558,35 @@ class SensitiveReviewApiTest(unittest.TestCase):
 
     def test_dashboard_template_has_sensitive_review_ui(self):
         html = (WEB_DASHBOARD_DIR / "templates" / "dashboard.html").read_text(encoding="utf-8")
-        for needle in ("photoSensitiveReviewBox", "photoRestoreList", "photoRestoreApply",
+        for needle in ("photoSensitiveReviewBox", "photoRestoreList", "photoRestoreApply", "photoRestoreDismiss",
                        "photoUnmarkCandidatesList", "photoUnmarkApprove", "photoUnmarkDismiss",
                        "/api/photos/sensitive/auto-unmarked", "/api/photos/sensitive/unmark-candidates",
                        "/api/photos/sensitive/restore", "/api/photos/sensitive/unmark-approve",
-                       "/api/photos/sensitive/unmark-dismiss"):
+                       "/api/photos/sensitive/unmark-dismiss", "/api/photos/sensitive/auto-unmarked-dismiss",
+                       "검토 완료 (목록에서 빼기)", "applyAutoUnmarkedDismiss", "applyAutoUnmarkedDismissOne",
+                       "applyUnmarkDismissOne", "removeSensitiveReviewItems", "남은 검토 대상이 없습니다."):
             self.assertIn(needle, html)
         # 예전 '전체 비인물 민감 해제' 버튼·엔드포인트는 없어졌습니다 (승인 없이 모두 풀던 경로)
         self.assertNotIn("photoUnmarkNonPeopleBtn", html)
         self.assertNotIn("/api/photos/unmark-non-people", html)
+        # 일회성 '민감 사진 전부 숨김으로 전환' 버튼·함수는 없어졌습니다
+        self.assertNotIn("photoSensitiveToHiddenBtn", html)
+        self.assertNotIn("applySensitiveToHidden", html)
+
+    def test_dashboard_template_removes_reviewed_items_immediately(self):
+        html = (WEB_DASHBOARD_DIR / "templates" / "dashboard.html").read_text(encoding="utf-8")
+        m = re.search(r"function removeSensitiveReviewItems\(.*?\n  \}", html, flags=re.S)
+        self.assertIsNotNone(m, "removeSensitiveReviewItems 함수를 찾지 못했습니다")
+        self.assertIn("renderSensitiveReview()", m.group(0))
+        # 복구(restore) · 검토 완료(auto-unmarked-dismiss) · 승인(unmark-approve) · 추천 제외(unmark-dismiss)
+        # 모두 처리한 항목을 같은 도우미로 즉시 화면에서 뺍니다 (서버에도 반영되어 다시 불러와도 없음)
+        for fn in ("applyRestoreSensitive", "dismissAutoUnmarkedShas", "applyUnmarkApprove", "dismissUnmarkCandidatesShas"):
+            fm = re.search(rf"async function {fn}\(.*?\n  \}}", html, flags=re.S)
+            self.assertIsNotNone(fm, f"{fn} 함수를 찾지 못했습니다")
+            self.assertIn("removeSensitiveReviewItems(", fm.group(0), fn)
+        # 항목별 빠른 버튼(검토 완료 / 제외)도 있습니다
+        self.assertIn("applyAutoUnmarkedDismissOne('", html)
+        self.assertIn("applyUnmarkDismissOne('", html)
 
     def test_dashboard_template_has_no_second_sensitive_password_prompt(self):
         html = (WEB_DASHBOARD_DIR / "templates" / "dashboard.html").read_text(encoding="utf-8")

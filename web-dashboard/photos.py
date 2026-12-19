@@ -1369,41 +1369,6 @@ def api_photo_sensitive():
         conn.close()
 
 
-@bp.route("/api/photos/sensitive-to-hidden", methods=["POST"])
-def api_photo_sensitive_to_hidden():
-    """🙈 일회성 작업: 지금 민감 사진(sensitive=1)을 모두 숨김 사진(hidden=1)으로 바꾸고 민감 지정을 해제합니다 (관리자).
-    body: {"dry_run": true|false} (기본 true) 또는 {"apply": true} — dry_run 이 false 면 실제로 바꿉니다.
-    돌려줄: {ok, dry_run, count, converted} (+ dry_run 이면 sha256s)"""
-    denied = _require_admin()
-    if denied:
-        return denied
-    body = request.get_json(silent=True) or {}
-    if not isinstance(body, dict):
-        return jsonify({"error": "잘못된 요청입니다"}), 400
-    if "dry_run" in body:
-        dry_run = bool(body.get("dry_run", True))
-    elif "apply" in body:
-        dry_run = not bool(body.get("apply"))
-    else:
-        dry_run = True
-    conn, _ = _db()
-    if conn is None:
-        return jsonify({"error": "photo index DB가 없습니다"}), 404
-    try:
-        res = photo_ai.convert_sensitive_to_hidden(conn, dry_run=dry_run)
-        if not dry_run and res["converted"]:
-            _invalidate_caches()
-        out = {"ok": True, "success": True, "dry_run": dry_run,
-               "count": res["count"], "converted": res["converted"]}
-        if dry_run:
-            out["sha256s"] = res["sha256s"]
-        return jsonify(out)
-    except sqlite3.OperationalError as exc:
-        return jsonify({"error": f"사진 DB 가 바쁩니다. 잠시 뒤 다시 시도하세요 ({exc})"}), 503
-    finally:
-        conn.close()
-
-
 # ---------------------------------------------------------------- 🙈 숨김 사진 (관리자 — 민감 사진과 별개, 2차 비밀번호 없음)
 
 def _strict_day(raw):
@@ -1541,6 +1506,30 @@ def api_photo_sensitive_auto_unmarked():
     try:
         items = photo_ai.auto_unmarked_photos(conn)
         return jsonify({"success": True, "total": len(items), "items": items})
+    except sqlite3.OperationalError as exc:
+        return jsonify({"error": f"사진 DB 가 바쁩니다. 잠시 뒤 다시 시도하세요 ({exc})"}), 503
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/sensitive/auto-unmarked-dismiss", methods=["POST"])
+def api_photo_sensitive_auto_unmarked_dismiss():
+    """자동 해제된 민감 사진 복구 목록에서 '검토 완료(목록에서 빼기)' (관리자).
+    body: {sha256s: [...]} — 반드시 목록을 명시해야 합니다 (빈 목록·잘못된 값은 400).
+    민감 표시는 풀린 상태(sensitive != 1) 그대로 두고 복구 목록(auto_unmarked_photos)에서만 영구히 뺍니다.
+    돌려줄: {ok, success, requested, dismissed, skipped}"""
+    denied = _sensitive_admin_required()
+    if denied:
+        return denied
+    shas = _body_sha_list(request.get_json(silent=True) or {})
+    if not shas:
+        return jsonify({"error": "목록에서 뺄 사진(sha256) 목록을 지정하세요"}), 400
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        res = photo_ai.dismiss_auto_unmarked(conn, shas)
+        return jsonify({"ok": True, "success": True, **res})
     except sqlite3.OperationalError as exc:
         return jsonify({"error": f"사진 DB 가 바쁩니다. 잠시 뒤 다시 시도하세요 ({exc})"}), 503
     finally:
@@ -1938,6 +1927,7 @@ AUTO_LOG_LABELS = {"exif_fill": "📅 EXIF 날짜", "auto_unmark_sensitive": "�
                    "auto_mark_sensitive": "🔒 AI 민감 지정", "old_mark_sensitive": "🔒 오래된 사진 지정",
                    "missing_delete": "🗑 누락 삭제", "restore_sensitive": "🔒 자동 해제 복구",
                    "manual_approve_unmark_sensitive": "🔓 승인 민감 해제",
+                   # 예전 일회성 작업의 기록 이름 — 지금은 기능이 없어졌지만 예전 기록을 읽으려고 남겨 둡니다
                    "sensitive_to_hidden": "🙈 민감→숨김 일괄 전환"}
 
 
