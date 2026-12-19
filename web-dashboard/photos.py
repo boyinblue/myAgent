@@ -1,14 +1,14 @@
 """대시보드 사진 탭 API (tools/photo_index.py 가 만든 photo_index.db 를 읽습니다).
 
 민감 사진(photo_flags.sensitive = 1)은 목록·개수·썸네일·상세 어디에도 나오지 않습니다.
-관리자로 로그인하고 2차 비밀번호까지 입력한 동안(app.py sensitive_seconds_left) show_sensitive=1 을 줄 때만 보입니다.
-민감 사진만 모아 보기는 같은 권한으로 sensitive_only=1 을 함께 줍니다 (아니면 403).
-조건 필터의 🔒 민감 사진(has=sensitive)도 잠금을 풀었을 때만 내줍니다 (아니면 403).
-지정은 관리자만, 해제는 2차 비밀번호까지 입력한 관리자만 할 수 있습니다.
+관리자로 로그인하면(is_admin) 2차 비밀번호 없이 show_sensitive=1 을 줄 때만 보입니다.
+민감 사진만 모아 보기는 같은 권한으로 sensitive_only=1 을 함께 줍니다 (비관리자는 403 admin_required).
+조건 필터의 🔒 민감 사진(has=sensitive)도 관리자만 고를 수 있습니다 (비관리자는 403 admin_required).
+지정·해제는 관리자만 할 수 있습니다 (2차 비밀번호 없음).
 
 숨김 사진(photo_flags.hidden = 1)은 민감 사진(sensitive)과 별개입니다. 기본 목록·개수·검색 어디에도 나오지 않고,
-관리자가 show_hidden=1 · hidden_only=1 · has=hidden 으로 명시했을 때만 보입니다 (2차 비밀번호 없음).
-숨김 지정·해제는 관리자만 할 수 있고 2차 비밀번호는 필요 없습니다.
+관리자가 show_hidden=1 · hidden_only=1 · has=hidden 으로 명시했을 때만 보입니다.
+숨김 지정·해제는 관리자만 할 수 있습니다.
 """
 
 import io
@@ -112,11 +112,17 @@ def _admin_required():
 
 
 def _show_sensitive():
-    return request.args.get("show_sensitive") == "1" and _auth["is_admin"]() and _auth["sensitive_unlocked"]()
+    """민감 사진 함께 보기 (관리자 전용). 2차 비밀번호는 없어졌고 관리자 로그인(is_admin)만 있으면 됩니다.
+    show_sensitive=1 이나 민감 사진만 보기(sensitive_only=1)·조건 필터(has=sensitive) 요청이면 포함합니다."""
+    if not _auth["is_admin"]() or not has_request_context():
+        return False
+    return (request.args.get("show_sensitive") == "1"
+            or request.args.get("sensitive_only") == "1"
+            or _filters_sensitive())
 
 
 def _filters_sensitive():
-    """조건 필터(has)에 🔒 민감 사진(sensitive)이 들어 있는지. 이 조건은 잠금을 풀어야 볼 수 있습니다."""
+    """조건 필터(has)에 🔒 민감 사진(sensitive)이 들어 있는지. 이 조건은 관리자만 쓸 수 있습니다."""
     return "sensitive" in [c.strip() for c in (request.args.get("has") or "").split(",")]
 
 
@@ -152,6 +158,15 @@ def _hidden_forbidden():
     if not has_request_context():
         return None
     if (request.args.get("hidden_only") == "1" or _filters_hidden()) and not _auth["is_admin"]():
+        return _admin_required()
+    return None
+
+
+def _sensitive_forbidden():
+    """sensitive_only=1 · has=sensitive 요청은 관리자만 (2차 비밀번호 없음). 비관리자는 403 admin_required."""
+    if not has_request_context():
+        return None
+    if (request.args.get("sensitive_only") == "1" or _filters_sensitive()) and not _auth["is_admin"]():
         return _admin_required()
     return None
 
@@ -279,7 +294,7 @@ def _filters():
         elif cond == "no_date":
             where.append("p.taken_at IS NULL")
         elif cond == "sensitive":
-            where.append(SENSITIVE_SQL)   # 권한(잠금 해제)은 api_photos·api_photo_geo 가 먼저 확인합니다
+            where.append(SENSITIVE_SQL)   # 권한(관리자)은 api_photos·api_photo_geo 가 먼저 확인합니다
         elif cond == "hidden":
             where.append(HIDDEN_SQL)      # 권한(관리자)은 api_photos·api_photo_neighbors·api_photo_geo·api_photo_days 가 먼저 확인합니다
     if a.get("gps") == "1":
@@ -695,9 +710,10 @@ def api_photos():
     denied = _hidden_forbidden()
     if denied:
         return denied
-    # 민감 사진만 보기(sensitive_only=1)와 조건 필터의 🔒 민감 사진(has=sensitive)은 잠금 해제가 필요합니다
-    if (request.args.get("sensitive_only") == "1" or _filters_sensitive()) and not _show_sensitive():
-        return jsonify({"error": "민감 사진 잠금 해제가 필요합니다", "sensitive_locked": True}), 403
+    # 민감 사진만 보기(sensitive_only=1)와 조건 필터의 🔒 민감 사진(has=sensitive)은 관리자만 (2차 비밀번호 없음)
+    denied = _sensitive_forbidden()
+    if denied:
+        return denied
     conn, cfg = _db()
     if conn is None:
         return jsonify({"items": [], "total": 0})
@@ -786,8 +802,9 @@ def api_photo_neighbors(photo_id):
     denied = _hidden_forbidden()
     if denied:
         return denied
-    if (request.args.get("sensitive_only") == "1" or _filters_sensitive()) and not _show_sensitive():
-        return jsonify({"error": "민감 사진 잠금 해제가 필요합니다", "sensitive_locked": True}), 403
+    denied = _sensitive_forbidden()
+    if denied:
+        return denied
     order = "desc" if request.args.get("order") == "desc" else "asc"
     conn, _ = _db()
     if conn is None:
@@ -925,9 +942,9 @@ def api_photo_geo():
     denied = _hidden_forbidden()
     if denied:
         return denied
-    if _filters_sensitive() and not _show_sensitive():   # 조건: 🔒 민감 사진은 잠금 해제 없이는 지도에도 찍지 않습니다
-        return jsonify({"error": "민감 사진 잠금 해제가 필요합니다", "sensitive_locked": True,
-                        "total": 0, "points": [], "limited": False}), 403
+    denied = _sensitive_forbidden()   # 조건: 🔒 민감 사진은 관리자만 지도에도 표시합니다
+    if denied:
+        return denied
     conn, _ = _db()
     if conn is None:
         return jsonify({"total": 0, "points": []})
@@ -1318,8 +1335,6 @@ def api_photo_sensitive():
         return _admin_required()
     body = request.get_json(silent=True) or {}
     sensitive = 1 if body.get("sensitive", True) else 0
-    if not sensitive and not _auth["sensitive_unlocked"]():  # 해제하면 누구나 볼 수 있게 되므로 보기와 같은 권한이 필요
-        return jsonify({"error": "민감 사진 비밀번호가 필요합니다", "sensitive_locked": True}), 403
     conn, _ = _db()
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
@@ -1364,9 +1379,8 @@ def _strict_day(raw):
 
 
 def _hidden_target_clause():
-    """숨김 지정/해제 대상으로 삼을 수 있는 사진 조건. 2차 민감 비밀번호가 잠겨 있으면 민감 사진은 건드리지 않습니다
-    (민감 표시는 어느 경우든 그대로 두고, 잠긴 동안에는 민감 사진의 존재도 드러내지 않습니다)."""
-    if _auth["is_admin"]() and _auth["sensitive_unlocked"]():
+    """숨김 지정/해제 대상으로 삼을 수 있는 사진 조건. 민감 사진도 관리자면 함께 대상이 됩니다 (민감 표시는 그대로 둔 채 숨김만 바꿉니다)."""
+    if _auth["is_admin"]():
         return "1=1"
     return f"NOT {SENSITIVE_SQL}"
 
@@ -1432,7 +1446,7 @@ def api_photo_hidden():
 @bp.route("/api/photos/day-hidden-count")
 def api_photo_day_hidden_count():
     """그날 하루 보기 화면용: 보이는 사진 수(visible_count)와, 관리자에게만 숨김 사진 수(hidden_count).
-    민감 사진은 2차 잠금이 풀렸을 때만 hidden_count 에 포함합니다 (잠긴 민감 사진의 존재를 드러내지 않게)."""
+    관리자는 민감 사진도 hidden_count 에 포함합니다 (민감 사진은 비관리자에게 보이지 않습니다)."""
     if not _auth["is_authenticated"]():
         return _unauthorized()
     day = _strict_day(request.args.get("day"))
@@ -1442,8 +1456,8 @@ def api_photo_day_hidden_count():
     if conn is None:
         return jsonify({"date": day, "visible_count": 0, "admin": bool(_auth["is_admin"]())})
     try:
-        # 2차 민감 비밀번호가 풀린 관리자는 민감 사진도 셈에 넣고, 아니면 뺍니다 (잠긴 민감 사진의 존재를 드러내지 않게)
-        sens_clause = "1=1" if _auth["sensitive_unlocked"]() else f"NOT {SENSITIVE_SQL}"
+        # 관리자는 민감 사진도 셈에 넣고, 아니면 뺍니다 (민감 사진의 존재는 비관리자에게 보이지 않게)
+        sens_clause = "1=1" if _auth["is_admin"]() else f"NOT {SENSITIVE_SQL}"
         live = "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"
         base = f"FROM photos p WHERE {pix.PHOTO_DAY_SQL} = ? AND {live}"
         visible = conn.execute(f"SELECT COUNT(*) {base} AND NOT {HIDDEN_SQL} AND {sens_clause}", (day,)).fetchone()[0]
@@ -1456,19 +1470,14 @@ def api_photo_day_hidden_count():
         conn.close()
 
 
-# ---------------------------------------------------------------- 민감 사진 검토 (관리자 + 민감 사진 2차 비밀번호)
+# ---------------------------------------------------------------- 민감 사진 검토 (관리자 — 2차 비밀번호 없음)
 # 예전에 자동으로 풀린 민감 사진을 다시 잠그고(restore), 사람이 안 찍힌 민감 사진은 해제를 '추천'만 합니다.
 # 추천된 사진도 관리자가 명시적으로 고른 것(sha256 목록)만 풉니다 — '전체 해제' 같은 암묵적 처리는 없습니다.
-# 추천 목록·경로·설명·썸네일은 관리자이면서 민감 사진 비밀번호를 푼 동안에만 보입니다.
+# 추천 목록·경로·설명·썸네일은 관리자에게만 보입니다.
 
 def _sensitive_admin_required():
-    """민감 사진 검토 API 공통 권한: 관리자(403 admin_required) → 민감 사진 2차 비밀번호(403 sensitive_locked)."""
-    denied = _require_admin()
-    if denied:
-        return denied
-    if not _auth["sensitive_unlocked"]():  # 해제하면 누구나 볼 수 있게 되므로 보기와 같은 권한이 필요
-        return jsonify({"error": "민감 사진 비밀번호가 필요합니다", "sensitive_locked": True}), 403
-    return None
+    """민감 사진 검토 API 공통 권한: 관리자만 (아니면 403 admin_required). 2차 비밀번호는 없습니다."""
+    return _require_admin()
 
 
 def _body_sha_list(body):
@@ -1482,7 +1491,7 @@ def _body_sha_list(body):
 
 @bp.route("/api/photos/sensitive/auto-unmarked")
 def api_photo_sensitive_auto_unmarked():
-    """예전에 자동으로 풀린 민감 사진 목록 (관리자 + 민감 사진 비밀번호).
+    """예전에 자동으로 풀린 민감 사진 목록 (관리자).
     photo_auto_log 의 auto_unmark_sensitive 기록 중 지금 sensitive != 1 인 사진만 돌려줍니다.
     항목: photo_id, sha256, path, caption, tags, ai_tags, user_tags, logged_at, detail"""
     denied = _sensitive_admin_required()
@@ -1502,7 +1511,7 @@ def api_photo_sensitive_auto_unmarked():
 
 @bp.route("/api/photos/sensitive/restore", methods=["POST"])
 def api_photo_sensitive_restore():
-    """자동으로 풀린 민감 사진을 다시 잠급니다 (관리자 + 민감 사진 비밀번호).
+    """자동으로 풀린 민감 사진을 다시 잠급니다 (관리자).
     body: {sha256s: [...]} — 반드시 목록을 명시해야 합니다 (빈 목록·누락은 400).
     photo_flags.sensitive = 1 로 되돌리고 photo_auto_log 에 restore_sensitive 로 남깁니다."""
     denied = _sensitive_admin_required()
@@ -1527,7 +1536,7 @@ def api_photo_sensitive_restore():
 
 @bp.route("/api/photos/sensitive/unmark-candidates")
 def api_photo_sensitive_unmark_candidates():
-    """민감 해제 추천 목록 (관리자 + 민감 사진 비밀번호). ?limit=50&offset=0
+    """민감 해제 추천 목록 (관리자). ?limit=50&offset=0
     사람·나체가 아니라고 AI 가 본 민감 사진 중 '유지(추천 제외)'로 뺀 것을 뺀 목록입니다.
     항목: photo_id, sha256, path, caption, taken_at, ai_tags, user_tags, tags"""
     denied = _sensitive_admin_required()
@@ -1554,7 +1563,7 @@ def api_photo_sensitive_unmark_candidates():
 
 @bp.route("/api/photos/sensitive/unmark-approve", methods=["POST"])
 def api_photo_sensitive_unmark_approve():
-    """관리자가 승인한 비인물 민감 사진만 잠금을 풉니다 (관리자 + 민감 사진 비밀번호).
+    """관리자가 승인한 비인물 민감 사진만 잠금을 풉니다 (관리자).
     body: {sha256s: [...]} — 명시한 목록만 처리합니다 (빈 목록·누락 400).
     아직 sensitive = 1 이고 비인물 판정인 사진만 풀고, photo_auto_log 에 manual_approve_unmark_sensitive 로 남깁니다."""
     denied = _sensitive_admin_required()
@@ -1579,7 +1588,7 @@ def api_photo_sensitive_unmark_approve():
 
 @bp.route("/api/photos/sensitive/unmark-dismiss", methods=["POST"])
 def api_photo_sensitive_unmark_dismiss():
-    """민감 해제 추천에서 '유지(추천 제외)' (관리자 + 민감 사진 비밀번호).
+    """민감 해제 추천에서 '유지(추천 제외)' (관리자).
     body: {sha256s: [...]} — 잠금(sensitive = 1)은 그대로 두고 추천 목록에서만 뺍니다."""
     denied = _sensitive_admin_required()
     if denied:
@@ -1896,7 +1905,7 @@ AUTO_LOG_LABELS = {"exif_fill": "📅 EXIF 날짜", "auto_unmark_sensitive": "�
 @bp.route("/api/photos/auto-log")
 def api_photo_auto_log():
     """자동 처리 히스토리 최근 기록 (관리자). ?action=exif_fill&limit=100
-    민감 사진의 경로는 건드면 안 되므로, 2차 비밀번호로 잠금을 풀지 않았으면 그 사진의 경로·설명을 가립니다."""
+    민감 사진 경로도 관리자에게는 그대로 보여 줍니다."""
     denied = _require_admin()
     if denied:
         return denied
@@ -1919,18 +1928,6 @@ def api_photo_auto_log():
         # 지금은 쓰지 않는 예전 기록 이름도 화면에서 알아볼 수 있게 이름만 붙여 줍니다
         for e in entries:
             e["label"] = AUTO_LOG_LABELS.get(e["action"], e["action"])
-        if not _show_sensitive() and entries:   # 민감 사진은 잠금을 풀었을 때만 경로를 보여 줍니다
-            shas = [e["sha256"] for e in entries if e["sha256"]]
-            hidden = set()
-            for i in range(0, len(shas), 500):
-                chunk = shas[i:i + 500]
-                hidden.update(r[0] for r in conn.execute(
-                    f"SELECT sha256 FROM photo_flags WHERE sensitive = 1 AND sha256 IN ({','.join('?' * len(chunk))})", chunk))
-            for e in entries:
-                if e["sha256"] in hidden:
-                    e["sensitive"] = True
-                    e["target"] = "🔒 민감 사진"
-                    e["detail"] = "민감 사진이라 잠금을 풀어야 경로가 보입니다"
         return jsonify({"available": True, "entries": entries,
                         "counts": [dict(r) for r in counts],
                         "total": sum(r["count"] for r in counts),
@@ -2558,6 +2555,9 @@ def api_photo_days():
     if not _auth["is_authenticated"]():
         return _unauthorized()
     denied = _hidden_forbidden()
+    if denied:
+        return denied
+    denied = _sensitive_forbidden()
     if denied:
         return denied
     conn, _ = _db()

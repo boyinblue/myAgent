@@ -10,6 +10,7 @@
   - POST /api/auth/login, POST /api/auth/logout, POST /api/admin/login, POST /api/admin/logout : 로그인 자체
   - POST /api/photos/impressions, POST /api/photos/<id>/click : 열람하며 자동으로 쌓는 노출·클릭 수
   - /api/phone/... : 아이폰 앱 전용 기기 토큰 인증 체계
+  (POST /api/admin/restart · /api/admin/restart-service · /api/admin/sensitive/unlock 모두 관리자 전용으로 잠금)
 
 실행: python3 -m unittest discover -s web-dashboard/tests -v
 """
@@ -192,6 +193,9 @@ class AdminLockTest(unittest.TestCase):
             "/api/backup/run",
             "/api/admin/users",
             "/api/admin/users/<int:user_id>",
+            "/api/admin/restart",
+            "/api/admin/restart-service",
+            "/api/admin/sensitive/unlock",
         ):
             self.assertIn(must, locked, f"{must} 가 잠금 목록에 없습니다")
 

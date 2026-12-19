@@ -212,18 +212,23 @@ class PhotoNeighborsTest(unittest.TestCase):
         resp = self.call(f"/api/photos/{self.a}/neighbors")
         self.assertEqual(resp.status_code, 200)
 
-    def test_sensitive_photo_is_hidden_from_neighbors_until_unlocked(self):
+    def test_sensitive_photo_is_hidden_from_neighbors_until_admin(self):
         secret = self.add_photo("2026-12-18T09:30:00", file_name="SECRET.JPG", sensitive=True)
-        # 잠겨 있으면 민감 사진은 이웃에서 빠지고, 현재 사진도 보이지 않아 404
+        # 관리자가 아니면 민감 사진은 이웃에서 빠지고, 현재 사진도 보이지 않아 404 · has=sensitive 는 403 admin_required
         self.assertEqual(self.nb(self.a)["next"]["id"], self.b)
         resp = self.call(f"/api/photos/{secret}/neighbors")
         self.assertEqual(resp.status_code, 404)
         resp = self.call(f"/api/photos/{self.a}/neighbors?has=sensitive")
         self.assertEqual(resp.status_code, 403)
-        # 관리자 + 2차 비밀번호 해제 + show_sensitive=1 이면 이웃에 나옵니다
-        self.make_admin(True, sensitive=True)
+        self.assertEqual(resp.get_json().get("code"), "admin_required")
+        # 관리자이면 2차 비밀번호 없이 show_sensitive=1 로 이웃에 나옵니다
+        self.make_admin(True)
         self.assertEqual(self.nb(self.a, "show_sensitive=1")["next"]["id"], secret)
         self.assertEqual(self.nb(secret, "show_sensitive=1")["next"]["id"], self.b)
+        # 조건 필터 has=sensitive 도 관리자는 200 으로 받고, 민감 사진만 범위에 듭니다
+        scoped = self.nb(secret, "has=sensitive")
+        self.assertTrue(scoped["in_scope"])
+        self.assertIsNone(scoped["next"])
 
     def test_unknown_photo_returns_404(self):
         resp = self.call("/api/photos/999999/neighbors")

@@ -11,7 +11,7 @@
 - show_hidden=1 은 관리자에게만 통하고, 비관리자에게는 그냥 무시됩니다.
 - 비관리자는 숨김 사진 상세·이미지를 404 로 받고, 관리자는 2차 비밀번호 없이 열 수 있습니다.
 - POST /api/photos/hidden: 관리자 전용 (2차 비밀번호 없음), ids 또는 day,
-  민감 2차 잠금 중에는 민감 사진을 건드리지 않고 존재도 드러내지 않습니다.
+  민감 표시(sensitive)는 그대로 두고 숨김만 바꿉니다 (관리자는 민감 사진도 숨김/해제 대상).
 - 템플릿 배선: 그날 전체 숨김·숨김 보기·전체 숨김 해제·has=hidden 필터·뱃지·뷰어/일괄 버튼,
   그리고 민감 2차 비밀번호(unlockSensitive)와 섞이지 않았는지 확인합니다.
 
@@ -143,26 +143,25 @@ class PhotoHiddenApiTest(unittest.TestCase):
 
     def test_marking_hidden_does_not_touch_sensitive_flag_via_api(self):
         p = self.add_photo()
-        self.make_admin(True, sensitive=False)
+        self.make_admin(True)
         resp = self.call("post", "/api/photos/hidden", json={"ids": [p["id"]], "hidden": True})
         self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
         self.assertEqual(self.flags(p["sha256"]), (0, 1))
         resp = self.call("post", "/api/photos/sensitive", json={"ids": [p["id"]], "sensitive": True})
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(self.flags(p["sha256"]), (1, 1))
-        # 민감 해제(2차 비밀번호)는 숨김을 그대로 둔다
-        self.make_admin(True, sensitive=True)
+        # 민감 해제(관리자 — 2차 비밀번호 없음)는 숨김을 그대로 둔다
         resp = self.call("post", "/api/photos/sensitive", json={"ids": [p["id"]], "sensitive": False})
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(self.flags(p["sha256"]), (0, 1))
-        # 숨김 해제는 민감을 그대로 둔다
-        self.make_admin(True, sensitive=False)
+        # 숨김 해제는 민감을 그대로 둔다 (관리자는 민감 사진도 숨김 해제할 수 있음)
         self.call("post", "/api/photos/sensitive", json={"ids": [p["id"]], "sensitive": True})
         self.call("post", "/api/photos/hidden", json={"ids": [p["id"]], "hidden": True})
         self.assertEqual(self.flags(p["sha256"]), (1, 1))
         resp = self.call("post", "/api/photos/hidden", json={"ids": [p["id"]], "hidden": False})
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(self.flags(p["sha256"]), (1, 1))   # 잠긴 동안 민감 사진은 숨김 해제 대상이 아님
+        self.assertEqual(resp.get_json()["updated"], 1)
+        self.assertEqual(self.flags(p["sha256"]), (1, 0))   # 민감 표시는 그대로, 숨김만 해제
 
     # ---- 2. 스키마 마이그레이션 ----
 
@@ -345,36 +344,28 @@ class PhotoHiddenApiTest(unittest.TestCase):
         p2 = self.add_photo(f"{DAY}T10:00:00")
         sens = self.add_photo(f"{DAY}T11:00:00", sensitive=True)
         other = self.add_photo(f"{OTHER_DAY}T09:00:00")
-        self.make_admin(True, sensitive=False)   # 2차 민감 비밀번호 잠김
+        self.make_admin(True)   # 관리자는 2차 비밀번호 없이 민감 사진도 함께 숨김 대상
 
         resp = self.call("post", "/api/photos/hidden", json={"day": DAY, "hidden": True})
         self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:200])
         data = resp.get_json()
-        self.assertEqual(data["updated"], 2)
+        self.assertEqual(data["updated"], 3)
         self.assertEqual(data["day"], DAY)
         self.assertTrue(data["hidden"])
         self.assertTrue(data["ok"])
-        # 민감 사진은 건드리지 않고 존재도 드러내지 않음
-        self.assertEqual(self.flags(sens["sha256"]), (1, 0))
+        # 민감 표시(sensitive)는 그대로 두고 숨김만 바꿉니다
+        self.assertEqual(self.flags(sens["sha256"]), (1, 1))
         self.assertEqual(self.flags(p1["sha256"]), (0, 1))
         self.assertEqual(self.flags(p2["sha256"]), (0, 1))
         self.assertEqual(self.flags(other["sha256"]), (0, 0))
 
-        # 잠금 중 '전체 숨김 해제' 도 민감 사진은 그대로 둠
+        # '전체 숨김 해제'도 민감 표시는 그대로 두고 숨김만 되돌립니다
         resp = self.call("post", "/api/photos/hidden", json={"day": DAY, "hidden": False})
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.get_json()["updated"], 2)
+        self.assertEqual(resp.get_json()["updated"], 3)
         self.assertEqual(self.flags(sens["sha256"]), (1, 0))
         self.assertEqual(self.flags(p1["sha256"]), (0, 0))
         self.assertEqual(self.flags(p2["sha256"]), (0, 0))
-
-        # 2차 비밀번호를 풀면 민감 사진도 함께 숨길 수 있지만 sensitive 값은 그대로
-        self.make_admin(True, sensitive=True)
-        resp = self.call("post", "/api/photos/hidden", json={"day": DAY, "hidden": True})
-        self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.get_json()["updated"], 3)
-        self.assertEqual(self.flags(sens["sha256"]), (1, 1))
-        self.assertEqual(self.flags(p1["sha256"]), (0, 1))
 
     def test_post_hidden_day_validates_strict_yyyy_mm_dd(self):
         self.add_photo(f"{DAY}T09:00:00")
@@ -385,19 +376,19 @@ class PhotoHiddenApiTest(unittest.TestCase):
         resp = self.call("post", "/api/photos/hidden", json={"hidden": True})
         self.assertEqual(resp.status_code, 400)
 
-    def test_post_hidden_ids_skips_sensitive_while_locked(self):
+    def test_post_hidden_ids_includes_sensitive_for_admin(self):
         v = self.add_photo()
         sens = self.add_photo(sensitive=True)
-        self.make_admin(True, sensitive=False)
+        self.make_admin(True)   # 2차 비밀번호 없이도 민감 사진이 숨김 대상
         resp = self.call("post", "/api/photos/hidden", json={"ids": [v["id"], sens["id"]], "hidden": True})
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.get_json()["updated"], 1)
+        self.assertEqual(resp.get_json()["updated"], 2)
         self.assertEqual(self.flags(v["sha256"]), (0, 1))
-        self.assertEqual(self.flags(sens["sha256"]), (1, 0))
-        self.make_admin(True, sensitive=True)
-        resp = self.call("post", "/api/photos/hidden", json={"ids": [sens["id"]], "hidden": True})
+        self.assertEqual(self.flags(sens["sha256"]), (1, 1))   # 민감 표시는 유지
+        resp = self.call("post", "/api/photos/hidden", json={"ids": [sens["id"]], "hidden": False})
+        self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.get_json()["updated"], 1)
-        self.assertEqual(self.flags(sens["sha256"]), (1, 1))
+        self.assertEqual(self.flags(sens["sha256"]), (1, 0))
 
     def test_day_hidden_count_endpoint_admin_only_hidden_count(self):
         self.add_photo(f"{DAY}T09:00:00")
@@ -415,14 +406,11 @@ class PhotoHiddenApiTest(unittest.TestCase):
         resp = self.call("get", "/api/photos/day-hidden-count?day=2026-1-1")
         self.assertEqual(resp.status_code, 400)
 
-        self.make_admin(True, sensitive=False)   # 2차 잠금 중 — 민감 사진은 숨김 개수에도 넣지 않음
+        self.make_admin(True)   # 관리자 — 2차 비밀번호 없이 민감 사진도 hidden_count 에 포함
         data = self.call("get", f"/api/photos/day-hidden-count?day={DAY}").get_json()
         self.assertEqual(data["visible_count"], 2)
-        self.assertEqual(data["hidden_count"], 1)
-        self.assertTrue(data["admin"])
-        self.make_admin(True, sensitive=True)
-        data = self.call("get", f"/api/photos/day-hidden-count?day={DAY}").get_json()
         self.assertEqual(data["hidden_count"], 2)
+        self.assertTrue(data["admin"])
 
 
 class PhotoHiddenTemplateTest(unittest.TestCase):

@@ -5,7 +5,8 @@
 - AI 분석(save_result)은 민감 표시를 1 → 0 으로 자동으로 풀지 않습니다 (auto_unmark_sensitive 기록도 없음)
 - AI 분석이 sensitive=true 이면 지금처럼 sensitive=1 로 잠급니다 (auto_mark_sensitive)
 - restore_auto_unmarked: dry-run 은 DB 를 바꾸지 않고, apply 는 sensitive=1 로 되돌리고 restore_sensitive 기록
-- 새 API(/api/photos/sensitive/...) 는 모두 관리자 + 민감 사진 2차 비밀번호가 필요 (비관리자 403 admin_required)
+- 새 API(/api/photos/sensitive/...) 는 관리자(is_admin)만 부를 수 있습니다 — 2차 비밀번호 없음 (비관리자·일반 role → 403 admin_required)
+- 관리자는 아무 2차 잠금 해제 없이도 민감 사진 보기·필터·검토·복구·승인·해제를 할 수 있습니다
 - unmark-approve 는 명시한 sha256 만 풀고 나머지는 sensitive=1 로 둠 (빈 목록 400)
 - unmark-dismiss 는 sensitive=1 을 유지하고 추천 목록에서 뺌
 - 사람 사진 판정 강화: 복합 category('풍경·인물'), has_person, caption fallback, 사람 관련 태그(셀카·커플·웨딩·아내·친구들)
@@ -16,6 +17,7 @@
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -108,16 +110,13 @@ class SensitiveReviewApiTest(unittest.TestCase):
         finally:
             conn.close()
 
-    def make_admin(self, on=True, sensitive=False):
+    def make_admin(self, on=True):
         with self.client.session_transaction() as sess:
             if on:
                 sess["admin_authenticated"] = True
             else:
                 sess.pop("admin_authenticated", None)
-            if sensitive:
-                sess["sensitive_until"] = time.time() + 600
-            else:
-                sess.pop("sensitive_until", None)
+            sess.pop("sensitive_until", None)   # 2차 비밀번호는 없어졌습니다 — 세션에 남아 있어도 쓰지 않습니다
 
     def call(self, method, path, **kw):
         with mock.patch.dict(os.environ, {"DASHBOARD_LOCAL_MODE": "1"}):
@@ -232,7 +231,7 @@ class SensitiveReviewApiTest(unittest.TestCase):
     def test_auto_unmarked_api_and_restore_endpoint(self):
         p = self.add_photo("바다 풍경", ai_tags=["바다"], sensitive=False)
         self.record_auto_unmark_log(p)
-        self.make_admin(True, sensitive=True)
+        self.make_admin(True)
         data = self.call("get", "/api/photos/sensitive/auto-unmarked").get_json()
         self.assertEqual(data["total"], 1)
         item = data["items"][0]
@@ -273,19 +272,114 @@ class SensitiveReviewApiTest(unittest.TestCase):
         self.assertTrue(self.is_sensitive(cand["sha256"]))   # 아무것도 바뀌지 않음
         self.assertEqual(self.auto_log(), [])
 
-    def test_admin_without_sensitive_unlock_gets_sensitive_locked(self):
+    def test_role_user_is_rejected_even_with_admin_flag(self):
+        """역할이 'user' 인 계정은 admin_authenticated 가 True 여도 관리자가 아닙니다."""
         cand = self.add_photo("바다 풍경", ai_tags=["바다"], sensitive=True)
-        self.make_admin(True, sensitive=False)
+        with self.client.session_transaction() as sess:
+            sess["authenticated"] = True
+            sess["username"] = "viewer"
+            sess["role"] = "user"
+            sess["admin_authenticated"] = True
         for method, path in NEW_ENDPOINTS:
             kw = {"json": {"sha256s": [cand["sha256"]]}} if method == "post" else {}
             with self.subTest(method=method, path=path):
                 resp = self.call(method, path, **kw)
                 self.assertEqual(resp.status_code, 403)
-                data = resp.get_json() or {}
-                self.assertTrue(data.get("sensitive_locked"))
-                self.assertNotEqual(data.get("admin_required"), True)
+                self.assertEqual((resp.get_json() or {}).get("code"), "admin_required")
         self.assertTrue(self.is_sensitive(cand["sha256"]))
         self.assertEqual(self.auto_log(), [])
+
+    def test_admin_without_any_second_password_can_use_all_sensitive_endpoints(self):
+        """관리자(is_admin)이기만 하면 2차 비밀번호 없이 검토 API 를 모두 쓸 수 있습니다."""
+        cand = self.add_photo("바다 풍경", ai_tags=["바다"], sensitive=True)
+        cand2 = self.add_photo("파스타", ai_tags=["파스타"], sensitive=True)
+        p = self.add_photo("바다 풍경 2", ai_tags=["바다"], sensitive=False)
+        self.record_auto_unmark_log(p)
+        self.make_admin(True)   # 2차 비밀번호 잠금 해제(sensitive_until) 없이 관리자 로그인만
+
+        resp = self.call("get", "/api/photos/sensitive/auto-unmarked")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual([it["sha256"] for it in resp.get_json()["items"]], [p["sha256"]])
+
+        resp = self.call("post", "/api/photos/sensitive/restore", json={"sha256s": [p["sha256"]]})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["restored"], 1)
+        self.assertTrue(self.is_sensitive(p["sha256"]))
+
+        resp = self.call("get", "/api/photos/sensitive/unmark-candidates")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn(cand["sha256"], [it["sha256"] for it in resp.get_json()["items"]])
+
+        resp = self.call("post", "/api/photos/sensitive/unmark-approve", json={"sha256s": [cand["sha256"]]})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["unmarked"], 1)
+        self.assertFalse(self.is_sensitive(cand["sha256"]))
+
+        resp = self.call("post", "/api/photos/sensitive/unmark-dismiss", json={"sha256s": [cand2["sha256"]]})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["dismissed"], 1)
+        self.assertTrue(self.is_sensitive(cand2["sha256"]))
+
+    def test_sensitive_unlock_endpoint_is_admin_only_compat_shim(self):
+        self.make_admin(False)
+        resp = self.call("post", "/api/admin/sensitive/unlock", json={})
+        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(resp.get_json().get("code"), "admin_required")
+        self.make_admin(True)
+        resp = self.call("post", "/api/admin/sensitive/unlock", json={})
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.get_json()["success"])
+        self.assertGreater(resp.get_json()["seconds_left"], 0)
+
+    def test_admin_views_and_filters_sensitive_photos_without_second_password(self):
+        secret = self.add_photo("바다 풍경", ai_tags=["바다"], sensitive=True)
+        normal = self.add_photo("공원 풍경", ai_tags=["공원"], sensitive=False)
+
+        # 비관리자: 민감 사진은 목록·상세·이미지 어디에도 없고, 민감 필터는 403 admin_required
+        self.make_admin(False)
+        status = self.call("get", "/api/admin/status").get_json()
+        self.assertFalse(status["sensitive_unlocked"])
+        self.assertEqual(status["sensitive_seconds_left"], 0)
+        ids = [it["id"] for it in self.call("get", "/api/photos?per_page=60").get_json()["items"]]
+        self.assertEqual(ids, [normal["id"]])
+        ids = [it["id"] for it in self.call("get", "/api/photos?show_sensitive=1&per_page=60").get_json()["items"]]
+        self.assertEqual(ids, [normal["id"]])   # 비관리자의 show_sensitive=1 은 무시
+        for path in ("/api/photos?sensitive_only=1", "/api/photos?has=sensitive",
+                     "/api/photos/geo?has=sensitive", "/api/photos/days?has=sensitive",
+                     f"/api/photos/{normal['id']}/neighbors?has=sensitive"):
+            with self.subTest(path=path):
+                resp = self.call("get", path)
+                self.assertEqual(resp.status_code, 403)
+                self.assertEqual((resp.get_json() or {}).get("code"), "admin_required")
+        resp = self.call("get", f"/api/photos/{secret['id']}")
+        self.assertEqual(resp.status_code, 404)
+        resp = self.call("get", f"/api/photos/{secret['id']}/image?size=s")
+        self.assertEqual(resp.status_code, 404)
+        resp = self.call("post", "/api/photos/sensitive", json={"ids": [secret["id"]], "sensitive": False})
+        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(resp.get_json().get("code"), "admin_required")
+        self.assertTrue(self.is_sensitive(secret["sha256"]))
+
+        # 관리자: 2차 비밀번호(잠금 해제) 없이 보기·필터·상세·해제 모두 허용
+        self.make_admin(True)
+        status = self.call("get", "/api/admin/status").get_json()
+        self.assertTrue(status["sensitive_unlocked"])
+        self.assertTrue(status["sensitive_configured"])
+        self.assertGreater(status["sensitive_seconds_left"], 0)
+        ids = [it["id"] for it in self.call("get", "/api/photos?sensitive_only=1&per_page=60").get_json()["items"]]
+        self.assertEqual(ids, [secret["id"]])
+        ids = [it["id"] for it in self.call("get", "/api/photos?has=sensitive&per_page=60").get_json()["items"]]
+        self.assertEqual(ids, [secret["id"]])
+        ids = [it["id"] for it in self.call("get", "/api/photos?show_sensitive=1&per_page=60").get_json()["items"]]
+        self.assertIn(secret["id"], ids)
+        self.assertEqual(self.call("get", "/api/photos/geo?has=sensitive").status_code, 200)
+        self.assertEqual(self.call("get", "/api/photos/days?has=sensitive").status_code, 200)
+        self.assertEqual(self.call("get", f"/api/photos/{secret['id']}?show_sensitive=1").status_code, 200)
+        resp = self.call("get", f"/api/photos/{secret['id']}/image?size=s&show_sensitive=1")
+        self.assertNotEqual((resp.get_json() or {}).get("error"), "not found")
+        resp = self.call("post", "/api/photos/sensitive", json={"ids": [secret["id"]], "sensitive": False})
+        self.assertEqual(resp.status_code, 200)
+        self.assertFalse(self.is_sensitive(secret["sha256"]))
 
     # ---- 4. 추천 목록 · 승인 · 유지 ----
 
@@ -294,7 +388,7 @@ class SensitiveReviewApiTest(unittest.TestCase):
         food = self.add_photo("테이블 위의 파스타와 커피", ai_tags=["파스타", "커피"], sensitive=True)
         person = self.add_photo("웃고 있는 두 남자", ai_tags=["공원"], raw=_raw("웃고 있는 두 남자", tags=["공원"]),
                                 sensitive=True)
-        self.make_admin(True, sensitive=True)
+        self.make_admin(True)
 
         data = self.call("get", "/api/photos/sensitive/unmark-candidates").get_json()
         shas = [it["sha256"] for it in data["items"]]
@@ -330,7 +424,7 @@ class SensitiveReviewApiTest(unittest.TestCase):
         self.assertEqual([it["sha256"] for it in data["items"]], [food["sha256"]])
 
     def test_unmark_approve_and_restore_require_explicit_sha_list(self):
-        self.make_admin(True, sensitive=True)
+        self.make_admin(True)
         for path in ("/api/photos/sensitive/unmark-approve", "/api/photos/sensitive/restore",
                      "/api/photos/sensitive/unmark-dismiss"):
             for body in ({}, {"sha256s": []}, {"sha256s": "all"}, {"all": True}, {"sha256s": ["not-a-sha"]}):
@@ -341,7 +435,7 @@ class SensitiveReviewApiTest(unittest.TestCase):
     def test_unmark_dismiss_keeps_locked_and_hides_from_candidates(self):
         sea = self.add_photo("바다 풍경", ai_tags=["바다"], sensitive=True)
         food = self.add_photo("파스타", ai_tags=["파스타"], sensitive=True)
-        self.make_admin(True, sensitive=True)
+        self.make_admin(True)
         resp = self.call("post", "/api/photos/sensitive/unmark-dismiss", json={"sha256s": [sea["sha256"]]})
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.get_json()["dismissed"], 1)
@@ -358,7 +452,7 @@ class SensitiveReviewApiTest(unittest.TestCase):
 
     def test_candidates_pagination(self):
         items = [self.add_photo(f"바다 풍경 {i}", ai_tags=["바다"], sensitive=True) for i in range(3)]
-        self.make_admin(True, sensitive=True)
+        self.make_admin(True)
         data = self.call("get", "/api/photos/sensitive/unmark-candidates?limit=2&offset=0").get_json()
         self.assertEqual(data["total"], 3)
         self.assertEqual(len(data["items"]), 2)
@@ -399,6 +493,18 @@ class SensitiveReviewApiTest(unittest.TestCase):
         # 예전 '전체 비인물 민감 해제' 버튼·엔드포인트는 없어졌습니다 (승인 없이 모두 풀던 경로)
         self.assertNotIn("photoUnmarkNonPeopleBtn", html)
         self.assertNotIn("/api/photos/unmark-non-people", html)
+
+    def test_dashboard_template_has_no_second_sensitive_password_prompt(self):
+        html = (WEB_DASHBOARD_DIR / "templates" / "dashboard.html").read_text(encoding="utf-8")
+        m = re.search(r"async function unlockSensitive\(\)\s*\{.*?\n  \}", html, flags=re.S)
+        self.assertIsNotNone(m, "unlockSensitive 함수를 찾지 못했습니다")
+        body = m.group(0)
+        self.assertNotIn("askPassword", body)        # 2차 비밀번호 창을 띄우지 않습니다
+        self.assertNotIn("sensitive_configured", body)
+        self.assertIn("adminLogin", body)            # 관리자가 아니면 일반 관리자 로그인 창만
+        self.assertNotIn("민감 사진 비밀번호", html)
+        self.assertNotIn("/api/admin/sensitive/unlock", html)
+        self.assertIn('id="restartServerBtn"', html)
 
 
 class PersonDetectionTest(unittest.TestCase):

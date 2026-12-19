@@ -262,7 +262,7 @@
     .photo-cell .photo-dislike-btn.on { background: #dc2626; opacity: 1; box-shadow: 0 0 0 2px rgba(220,38,38,0.35); }
     .photo-cell .photo-like-btn.pop, .photo-cell .photo-dislike-btn.pop,
     .photo-viewer-like.pop, .photo-viewer-dislike.pop { animation: heart-pop 0.35s ease-out; }
-    /* 민감 사진: 투표 버튼 오른쪽 자물쇠. 누르면 한 장씩 지정/해제 (지정은 바로, 해제는 2차 비밀번호) — 관리자에게만 보입니다.
+    /* 민감 사진: 투표 버튼 오른쪽 자물쇠. 누르면 한 장씩 지정/해제 (2차 비밀번호 없음) — 관리자에게만 보입니다.
        아직 지정 전에는 회색 자물쇠, 지정된 사진은 빨간 테두리와 함께 또렷한 자물쇠 */
     .photo-cell .photo-sensitive-btn { position: absolute; left: 60px; bottom: 36px; border: none; background: none; padding: 2px; cursor: pointer;
       display: none; font-size: 18px; line-height: 1; opacity: 0.65; filter: grayscale(1) drop-shadow(0 1px 2px rgba(0,0,0,0.7)); }
@@ -631,6 +631,25 @@
       border-radius: 8px;
       padding: 1px 8px;
     }
+
+    /* Settings 탭: 서버 재시작 버튼 (관리자) */
+    .git-info .restart-server-btn,
+    .git-info .git-warn-restart {
+      font-size: 12px;
+      font-weight: 600;
+      padding: 3px 10px;
+      border: 1px solid #f59e0b;
+      border-radius: 8px;
+      background: #fff7ed;
+      color: #9a3412;
+      cursor: pointer;
+    }
+    .git-info .restart-server-btn:hover,
+    .git-info .git-warn-restart:hover { background: #ffedd5; }
+    .git-info .restart-server-btn:disabled,
+    .git-info .git-warn-restart:disabled { opacity: 0.6; cursor: default; }
+    .git-info .git-warn-restart[hidden] { display: none; }
+    .git-info .restart-server-status { font-size: 12px; color: #0f766e; }
 
     .health-toolbar {
       display: flex;
@@ -2011,7 +2030,7 @@
           <button type="button" class="photo-mode" data-mode="duplicates" onclick="setPhotoMode('duplicates')">👯 같은 사진 정리</button>
           <button type="button" class="photo-mode" data-mode="similar" onclick="setPhotoMode('similar')">🪞 비슷한 사진 정리</button>
           <button type="button" class="photo-mode" data-mode="trash" id="photoManageTrashBtn" style="display:none;" onclick="setPhotoMode('trash')">🗑 휴지통</button>
-          <button type="button" class="photo-mode" data-mode="sensitive" id="photoManageSensitiveModeBtn" onclick="openSensitiveManageMode()" title="민감 사진만 모아 봅니다 (관리자 · 2차 비밀번호)">🔒 민감 사진</button>
+          <button type="button" class="photo-mode" data-mode="sensitive" id="photoManageSensitiveModeBtn" onclick="openSensitiveManageMode()" title="민감 사진만 모아 봅니다 (관리자)">🔒 민감 사진</button>
         </div>
         <div class="photo-filters" id="photoSimilarFilters" style="display:none;">
           <label>비슷한 정도
@@ -2020,7 +2039,7 @@
             </select>
           </label>
         </div>
-        <!-- 🛡️ 민감 사진 검토: 예전에 자동으로 풀린 사진 복구 · 비인물 민감 사진의 해제 추천 → 관리자 승인 (관리자 · 2차 비밀번호) -->
+        <!-- 🛡️ 민감 사진 검토: 예전에 자동으로 풀린 사진 복구 · 비인물 민감 사진의 해제 추천 → 관리자 승인 (관리자) -->
         <details class="photo-auto photo-review" id="photoSensitiveReviewBox" ontoggle="if(this.open) loadSensitiveReview()">
           <summary>🛡️ 민감 사진 검토 <span class="photo-auto-count" id="photoSensitiveReviewCount"></span></summary>
           <div class="photo-review-block">
@@ -2091,7 +2110,7 @@
         <button type="button" onclick="shareSelectedPhotos()">📤 보내기</button>
         <button type="button" onclick="markSelectedPhotos(true)">🔒 민감</button>
         <button type="button" onclick="markSelectedPhotos(false)">민감 해제</button>
-        <button type="button" onclick="markSelectedHidden(true)" title="숨김 사진으로 지정 (민감 사진과 별개 · 2차 비밀번호 없음)">🙈 숨김</button>
+        <button type="button" onclick="markSelectedHidden(true)" title="숨김 사진으로 지정 (민감 사진과 별개)">🙈 숨김</button>
         <button type="button" onclick="markSelectedHidden(false)" title="숨김 해제">👁 숨김 해제</button>
         <button type="button" class="danger" onclick="bulkDeleteSelected()">🗑 삭제</button>
       </span>
@@ -2186,6 +2205,11 @@
         <span class="git-branch" id="gitBranch" hidden></span>
         <span class="git-meta" id="gitMeta">커밋 정보를 읽는 중...</span>
         <span class="git-warn" id="gitWarn" hidden></span>
+        {% if is_admin_user %}
+        <button type="button" class="git-warn-restart" id="gitWarnRestartBtn" onclick="restartDashboardServer(this)" hidden title="새 커밋으로 대시보드 서버를 재시작합니다 (관리자)">🔄 서버 재시작</button>
+        <button type="button" class="restart-server-btn" id="restartServerBtn" onclick="restartDashboardServer(this)" title="대시보드 서버(myagent-dashboard)를 재시작합니다 (관리자)">🔄 서버 재시작</button>
+        <span class="restart-server-status" id="restartServerStatus" role="status"></span>
+        {% endif %}
       </div>
       <div class="tab-heading" style="padding-top:8px;">
         <h3>Crawling</h3>
@@ -2440,7 +2464,7 @@
       placeFirstPhotoCursor(photoResultsEl().id);   // 이미 불러 둔 목록으로 돌아온 경우
     } else if (tabName === 'photo-manage') {
       photoState.adminStaleRender = false;   // 아래 setPhotoMode 가 항상 새로 그립니다
-      // 민감 사진 보기는 잠금이 풀린 동안에만 열립니다 (비밀번호 시간이 끝난 채로는 같은 사진 정리로)
+      // 민감 사진 보기는 관리자이면서 🔒 보기를 켰을 때만 열립니다 (아니면 같은 사진 정리로)
       const manageMode = PHOTO_MANAGE_MODES.includes(photoState.manageMode) && (photoState.manageMode !== 'sensitive' || photoSensitiveOn())
         ? photoState.manageMode : 'duplicates';
       setPhotoMode(manageMode);
@@ -2475,38 +2499,35 @@
     location.href = '/';
   }
 
-  // 비밀번호 창 하나로 관리자 로그인과 민감 사진 2차 비밀번호를 받습니다
+  // 비밀번호 창은 관리자 로그인 하나만 받습니다 (민감 사진 2차 비밀번호는 없앴습니다)
   const PASSWORD_KINDS = {
     admin: { title: '관리자 로그인', text: 'Settings, 숨김 콘텐츠, 사진 관리에 관리자 아이디·비밀번호가 필요합니다.',
       label: '관리자 비밀번호', submit: '로그인', autocomplete: 'off', url: '/api/admin/login' },
-    sensitive: { title: '🔒 민감 사진 비밀번호', text: '민감 사진을 보려면 2차 비밀번호를 입력하세요. 시간이 지나면 자동으로 다시 잠깁니다.',
-      label: '민감 사진 비밀번호', submit: '확인', autocomplete: 'off', url: '/api/admin/sensitive/unlock' },
-    setup: { title: '🔒 민감 사진 비밀번호 정하기', text: '처음이라 새로 정합니다. 4자 이상, 관리자 비밀번호와 다르게 정하세요.',
-      label: '새 비밀번호', submit: '정하기', autocomplete: 'new-password', url: '/api/admin/sensitive/unlock' },
   };
   let passwordKind = 'admin';
 
   function askPassword(kind, text) {
-    const spec = PASSWORD_KINDS[kind];
+    const spec = PASSWORD_KINDS[kind] || PASSWORD_KINDS.admin;
     const input = document.getElementById('adminLoginPw');
     const confirmInput = document.getElementById('adminPasswordConfirm');
     const userRow = document.getElementById('adminLoginUserRow');
     const userInput = document.getElementById('adminLoginUser');
     const error = document.getElementById('adminLoginError');
-    passwordKind = kind;
+    passwordKind = 'admin';
     document.getElementById('adminLoginTitle').textContent = spec.title;
     document.getElementById('adminLoginText').textContent = text || spec.text;
     document.getElementById('adminLoginSubmit').textContent = spec.submit;
     error.style.display = 'none';
     error.textContent = '';
-    input.value = confirmInput.value = '';
+    input.value = '';
+    confirmInput.value = '';
     input.placeholder = spec.label;
     input.autocomplete = spec.autocomplete;
-    if (userRow) userRow.style.display = kind === 'admin' ? '' : 'none';
+    if (userRow) userRow.style.display = '';
     if (userInput && !userInput.value) userInput.value = {{ (current_user.username if current_user else '') | tojson }};
-    confirmInput.style.display = kind === 'setup' ? '' : 'none';
+    confirmInput.style.display = 'none';
     document.getElementById('adminLoginModal').style.display = 'flex';
-    setTimeout(() => (kind === 'admin' && userInput && !userInput.value.trim() ? userInput : input).focus(), 50);
+    setTimeout(() => (userInput && !userInput.value.trim() ? userInput : input).focus(), 50);
     return new Promise((resolve) => { adminLoginResolver = resolve; });
   }
 
@@ -2540,12 +2561,13 @@
   // 로그인에 성공하면 true 를 돌려주어 누른 동작을 그대로 이어서 실행합니다.
   function ensureAdmin(text) { return ensurePhotoAdmin(text); }
 
-  // 민감 사진을 볼 수 있으면 true. 잠겨 있으면 관리자 로그인과 2차 비밀번호를 차례로 받습니다
+  // 민감 사진을 볼 수 있으면 true — 관리자 로그인(is_admin)만 있으면 됩니다 (2차 비밀번호 없음).
+  // 관리자가 아니면 일반 관리자 로그인 창을 띄웁니다.
   async function unlockSensitive() {
     await refreshPhotoAdmin();   // 대시보드가 다시 시작됐거나 시간이 지났을 수 있습니다
-    if (!photoState.admin && !(await adminLogin())) return false;
-    if (Date.now() < photoState.sensitiveUntil) return true;
-    return askPassword(photoState.sensitiveConfigured ? 'sensitive' : 'setup');
+    if (photoState.admin) return true;
+    if (!(await adminLogin('민감 사진은 관리자만 볼 수 있습니다. 관리자 계정으로 로그인하면 바로 볼 수 있습니다.'))) return false;
+    return photoState.admin;
   }
 
   async function toggleAdminSession() {
@@ -2586,24 +2608,16 @@
     const userInput = document.getElementById('adminLoginUser');
     const error = document.getElementById('adminLoginError');
     const submit = document.getElementById('adminLoginSubmit');
-    const kind = passwordKind;
-    const username = kind === 'admin' ? ((userInput && userInput.value.trim().toLowerCase()) || '') : '';
+    const username = (userInput && userInput.value.trim().toLowerCase()) || '';
     const password = input.value;
-    const confirmValue = confirmInput.value;
     input.value = '';            // 제출 즉시 비밀번호를 DOM에서 지웁니다
     confirmInput.value = '';
     error.style.display = 'none';
     submit.disabled = true;
     try {
-      if (kind === 'setup' && password !== confirmValue) {
-        throw new Error('두 비밀번호가 서로 다릅니다.');
-      }
-      const body = kind === 'admin'
-        ? { username: username, password: password }
-        : { password: password, setup: kind === 'setup' };
-      const resp = await fetch(PASSWORD_KINDS[kind].url, {
+      const resp = await fetch(PASSWORD_KINDS.admin.url, {
         method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(body)
+        body: JSON.stringify({ username: username, password: password })
       });
       const data = await readApiJson(resp);
       if (!resp.ok) {
@@ -2616,14 +2630,14 @@
         }
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
-      if (kind === 'admin' && !SERVER_IS_ADMIN) {
+      if (!SERVER_IS_ADMIN) {
         // 일반 사용자가 관리자 계정으로 다시 로그인하면, 관리자 전용 메뉴(사진 관리·계정 관리)가 있는 화면으로 새로 그립니다
         location.reload();
         return;
       }
       await refreshPhotoAdmin();
       closeAdminLogin(true);
-      if (kind === 'admin') loadHomeHealth();
+      loadHomeHealth();
     } catch (e) {
       error.textContent = e.message === 'Admin login requires HTTPS or localhost'
         ? '비밀번호는 https:// 주소로 접속했을 때만 입력할 수 있습니다.'
@@ -2802,6 +2816,7 @@
     const branch = document.getElementById('gitBranch');
     const meta = document.getElementById('gitMeta');
     const warn = document.getElementById('gitWarn');
+    const warnBtn = document.getElementById('gitWarnRestartBtn');
 
     if (!boot || !boot.available) {
       hash.textContent = '?';
@@ -2809,6 +2824,7 @@
       branch.hidden = true;
       meta.textContent = '커밋 정보를 읽지 못했습니다' + (boot && boot.error ? ` · ${boot.error}` : '');
       warn.hidden = true;
+      if (warnBtn) warnBtn.hidden = true;
       return;
     }
 
@@ -2821,6 +2837,7 @@
     const newer = head && head.available && boot.short && head.short !== boot.short;
     warn.hidden = !newer;
     warn.textContent = newer ? `새 커밋 있음 (${head.short}) — 서버 재시작 필요` : '';
+    if (warnBtn) warnBtn.hidden = !newer;   // 경고 배지 옆의 🔄 서버 재시작 버튼
   }
 
   function initServerGit() {
@@ -2975,6 +2992,45 @@
       alert(`재시작 실패: ${e.message}`);
       button.disabled = false;
     }
+  }
+
+  // 🔄 서버 재시작 (관리자 전용): 재시작을 예약하고, 몇 초 끊긴 뒤 /api/admin/status 가 다시 응답하면 새로고침합니다.
+  function setRestartServerStatus(text) {
+    const el = document.getElementById('restartServerStatus');
+    if (el) el.textContent = text || '';
+  }
+
+  async function restartDashboardServer(button) {
+    if (!confirm('대시보드 서버를 재시작할까요? 몇 초 동안 연결이 끊겼다가 자동으로 돌아옵니다.')) return;
+    const buttons = [...document.querySelectorAll('#restartServerBtn, #gitWarnRestartBtn')];
+    buttons.forEach((b) => { b.disabled = true; });
+    setRestartServerStatus('재시작 중...');
+    try {
+      const { resp, data } = await adminSend('/api/admin/restart', { method: 'POST' },
+        '서버를 재시작하려면 관리자 로그인이 필요합니다.');
+      if (!resp.ok || data.ok === false) throw new Error(data.error || `HTTP ${resp.status}`);
+    } catch (e) {
+      setRestartServerStatus('');
+      buttons.forEach((b) => { b.disabled = false; });
+      alert(`재시작 실패: ${e.message}`);
+      return;
+    }
+    // 응답을 받은 뒤 잠시 기다렸다가 1.5초마다 상태를 물어, 다시 200 OK 가 오면 화면을 새로고칩니다 (최대 30초)
+    await new Promise((r) => setTimeout(r, 2000));
+    const deadline = Date.now() + 30000;
+    const poll = async () => {
+      try {
+        const resp = await fetch('/api/admin/status', { cache: 'no-store' });
+        if (resp.ok) { location.reload(); return; }
+      } catch (e) { /* 재시작 중이라 연결이 끊긴 것 — 계속 확인합니다 */ }
+      if (Date.now() > deadline) {
+        setRestartServerStatus('재시작 확인 실패 — 잠시 뒤 새로고침해 주세요.');
+        buttons.forEach((b) => { b.disabled = false; });
+        return;
+      }
+      setTimeout(poll, 1500);
+    };
+    setTimeout(poll, 1500);
   }
 
   async function loadStats() {
@@ -3707,7 +3763,7 @@
     const PER = 120;
     const q = new URLSearchParams({ from: date, to: date, sort: 'taken_asc', page: dayState.photoPage, per_page: PER });
     if (photoSensitiveOn()) q.set('show_sensitive', '1');
-    // 관리자가 '숨김 보기'를 켰을 때만 숨김 사진까지 함께 (2차 민감 비밀번호와는 무관)
+    // 관리자가 '숨김 보기'를 켰을 때만 숨김 사진까지 함께 (민감 사진과는 무관)
     if (photoState.admin && dayState.showHidden) q.set('show_hidden', '1');
     try {
       const data = await readApiJson(await fetch(`/api/photos?${q}`));
@@ -3736,7 +3792,7 @@
     }
   }
 
-  // ---------------- 🙈 숨김 사진 (그날 전체 숨김) — 🔒 민감 사진(2차 비밀번호)과 별개 ----------------
+  // ---------------- 🙈 숨김 사진 (그날 전체 숨김) — 🔒 민감 사진과 별개 ----------------
   async function loadDayHiddenStatus() {
     const date = dayState.date;
     if (!date) return;
@@ -3761,7 +3817,7 @@
     const viewing = admin && !!dayState.showHidden;
     const parts = [];
     if (visible > 0) {
-      parts.push('<button type="button" class="day-hidden-primary" onclick="hideWholeDay()" title="이 날 사진을 모두 숨김 사진으로 처리합니다 (민감 사진과 별개 · 2차 비밀번호 없음)">🙈 그날 전체 숨김</button>');
+      parts.push('<button type="button" class="day-hidden-primary" onclick="hideWholeDay()" title="이 날 사진을 모두 숨김 사진으로 처리합니다 (민감 사진과 별개)">🙈 그날 전체 숨김</button>');
     }
     if (admin && (hidden > 0 || viewing)) {
       parts.push(`<span class="day-hidden-info">🙈 숨김 사진 ${hidden.toLocaleString()}장</span>`);
@@ -3783,7 +3839,7 @@
   async function hideWholeDay() {
     const date = dayState.date;
     if (!(await ensurePhotoAdmin('사진을 숨김 처리하려면 관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.'))) return;
-    if (!confirm(`${date}의 사진을 모두 숨김 사진으로 처리할까요?\n\n숨김 사진은 사진 목록·검색·개수 어디에도 나오지 않습니다.\n민감 사진(🔒 2차 비밀번호)과는 별개이고, 관리자는 이 날 '숨김 보기'로 다시 보고 '전체 숨김 해제'로 되돌릴 수 있습니다.`)) return;
+    if (!confirm(`${date}의 사진을 모두 숨김 사진으로 처리할까요?\n\n숨김 사진은 사진 목록·검색·개수 어디에도 나오지 않습니다.\n민감 사진(🔒)과는 별개이고, 관리자는 이 날 '숨김 보기'로 다시 보고 '전체 숨김 해제'로 되돌릴 수 있습니다.`)) return;
     try {
       const data = await postDayHidden(true);
       if (dayState.date !== date) return;
@@ -4361,28 +4417,27 @@
     return p.toString();
   }
 
-  // 민감 사진 함께 보기: 자물쇠(🔒/🔓) 버튼. 관리자 로그인과 2차 비밀번호가 필요하고, 시간이 지나면 저절로 잠깁니다
-  function photoSensitiveOn() { return photoState.admin && !!photoState.showSensitive && Date.now() < photoState.sensitiveUntil; }
+  // 민감 사진 함께 보기: 자물쇠(🔒/🔓) 버튼. 관리자 로그인만 있으면 됩니다 (2차 비밀번호 없음)
+  function photoSensitiveOn() { return photoState.admin && !!photoState.showSensitive; }
 
-  // 조건 필터의 🔒 민감 사진: 잠금을 풀어야 볼 수 있습니다. 풀지 못하면 조건을 '조건 없음'으로 되돌립니다
+  // 조건 필터의 🔒 민감 사진: 관리자만 고를 수 있습니다. 관리자가 아니면 조건을 '조건 없음'으로 되돌립니다
   async function onPhotoHasChange() {
     const sel = document.getElementById('photoHas');
     if (sel.value === 'sensitive') {
       if (!photoSensitiveOn()) {
-        if (!photoState.admin && !(await adminLogin())) { sel.value = ''; return; }
         if (!(await unlockSensitive())) { sel.value = ''; return; }
         photoState.showSensitive = true;
         renderPhotoLock();
       }
     }
-    // 🙈 숨김 사진 조건은 관리자 로그인만 필요합니다 (2차 민감 비밀번호를 받지 않습니다)
+    // 🙈 숨김 사진 조건은 관리자 로그인만 필요합니다
     if (sel.value === 'hidden' && !photoState.admin) {
       if (!(await ensurePhotoAdmin('숨김 사진을 보려면 관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.'))) { sel.value = ''; return; }
     }
     reloadPhotos();
   }
 
-  // 다시 잠겼을 때(자물쇠를 누름·비밀번호 시간 끝남·관리자에서 내려감) 🔒 민감 사진 조건이 남아 403 으로 막힌 목록에 머물지 않게 풉니다
+  // 민감 사진 숨기기로 바꿨거나 관리자에서 내려갔을 때 🔒 민감 사진 조건이 남지 않게 풉니다
   function resetSensitiveHasFilter() {
     const sel = document.getElementById('photoHas');
     if (sel && sel.value === 'sensitive' && !photoSensitiveOn()) sel.value = '';
@@ -4399,8 +4454,8 @@
     document.querySelectorAll('.photo-lock').forEach((b) => {
       b.textContent = on ? '🔓' : '🔒';
       b.classList.toggle('on', on);
-      b.title = on ? `민감 사진도 보는 중 (${new Date(photoState.sensitiveUntil).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' })}까지) — 누르면 다시 숨깁니다`
-        : '민감 사진은 숨겨져 있습니다 — 누르면 함께 봅니다 (관리자, 2차 비밀번호)';
+      b.title = on ? '민감 사진도 보는 중 — 누르면 다시 숨깁니다'
+        : '민감 사진은 숨겨져 있습니다 — 누르면 함께 봅니다 (관리자)';
     });
   }
 
@@ -4411,11 +4466,10 @@
     await refreshSensitiveViews();
   }
 
-  // 사진 관리 페이지의 '🔒 민감 사진': 2차 비밀번호로 잠금을 풀고 민감 사진만 모아 봅니다.
-  // 잠금을 풀지 못하면 보던 화면을 그대로 둡니다 (이미 민감 사진이었다면 같은 사진 정리로 돌아갑니다)
+  // 사진 관리 페이지의 '🔒 민감 사진': 관리자 로그인만 확인하고 민감 사진만 모아 봅니다.
+  // 관리자 로그인을 하지 않으면 보던 화면을 그대로 둡니다
   async function openSensitiveManageMode() {
     if (!photoSensitiveOn()) {
-      if (!photoState.admin && !(await adminLogin())) return;   // 로그인하지 않은 채 눌러도 바로 로그인 창부터 뜨게 합니다
       if (!(await unlockSensitive())) {
         if (photoState.mode === 'sensitive') setPhotoMode('duplicates');
         return;
@@ -4428,10 +4482,10 @@
 
   async function refreshSensitiveViews() {
     renderPhotoLock();
-    resetSensitiveHasFilter();   // 조건이 🔒 민감 사진인 채로 다시 잠기면 서버가 403 으로 막습니다 — 조건을 먼저 풀어 둡니다
+    resetSensitiveHasFilter();   // 조건이 🔒 민감 사진인 채로 숨기면 서버가 민감 사진을 빼고 보여 줍니다 — 조건을 먼저 풀어 둡니다
     photoState.folders = null;
     photoState.tags = null;
-    // 민감 사진만 보던 화면은 다시 잠기면 바로 닫습니다 (비밀번호 시간이 끝났거나 자물쇠를 눌렀을 때)
+    // 민감 사진만 보던 화면은 숨기기로 바꾸거나 관리자에서 내려가면 바로 닫습니다
     if (photoState.mode === 'sensitive' && !photoSensitiveOn()) { setPhotoMode('duplicates'); return; }
     if (document.getElementById('tab-day').classList.contains('active')) { renderDayPhotos(true); loadDayHiddenStatus(); }
     if (!photoState.initialized) return;
@@ -4440,15 +4494,15 @@
     reloadPhotos();
   }
 
-  // 볼 수 있는 시간이 끝나면 화면에 떠 있는 민감 사진도 치웁니다. 잠자던 기기가 깨어났을 때도 확인합니다
+  // 예전 2차 비밀번호처럼 시간이 지나 자동으로 잠기지 않습니다 — 관리자 상태가 풀렸을 때만 남은 민감 사진을 치웁니다.
   function expireSensitive() {
-    if (Date.now() < photoState.sensitiveUntil) return;
+    if (photoState.admin) return;
     if (photoState.showSensitive) {
       photoState.showSensitive = false;
       closePhotoViewer();
       refreshSensitiveViews();
     }
-    clearSensitiveReview();   // 민감 사진 비밀번호 시간이 끝나면 검토 목록도 치웁니다
+    clearSensitiveReview();   // 관리자에서 내려가면 검토 목록도 치웁니다
   }
   document.addEventListener('visibilitychange', expireSensitive);
 
@@ -4483,11 +4537,10 @@
       const resp = await fetch('/api/admin/status', { cache: 'no-store' });
       const data = await readApiJson(resp);
       photoState.admin = !!data.authenticated;
-      photoState.sensitiveConfigured = !!data.sensitive_configured;
-      photoState.sensitiveUntil = Date.now() + (data.sensitive_seconds_left || 0) * 1000;
+      photoState.sensitiveConfigured = true;
+      photoState.sensitiveUntil = photoState.admin ? Number.MAX_SAFE_INTEGER : 0;
     } catch (e) { photoState.admin = false; photoState.sensitiveUntil = 0; }
     clearTimeout(photoState.sensitiveTimer);
-    photoState.sensitiveTimer = setTimeout(expireSensitive, Math.max(0, photoState.sensitiveUntil - Date.now()) + 50);
     window.dashboardAdminAuthenticated = photoState.admin;
     document.getElementById('homeHealthRefresh').style.display = photoState.admin ? '' : 'none';
     document.getElementById('photoAdminBar').style.display = photoState.admin ? 'inline-flex' : 'none';
@@ -4497,7 +4550,7 @@
     if (manageAdminBtn) manageAdminBtn.style.display = photoState.admin ? 'none' : '';
     const manageTrashBtn = document.getElementById('photoManageTrashBtn');
     if (manageTrashBtn) manageTrashBtn.style.display = photoState.admin ? '' : 'none';
-    // 🔒 민감 사진은 관리자가 아니어도 항상 보입니다 — 누르면 관리자 로그인·2차 비밀번호를 차례로 받습니다 (🔄 스캔과 같습니다)
+    // 🔒 민감 사진은 관리자가 아니어도 항상 보입니다 — 누르면 관리자 로그인 창이 뜹니다 (🔄 스캔과 같습니다)
     photoState.adminChecked = true;
     photoState.adminCheckedAt = Date.now();
     renderPhotoLock();
@@ -5209,7 +5262,7 @@
         results.insertAdjacentHTML('beforeend', html);
         hasMore = photoState.page * 15 < data.total;
       } else if (photoState.mode === 'sensitive') {
-        // 민감 사진만 모아 보기: 관리자 + 2차 비밀번호가 풀린 동안에만 서버가 내줍니다 (아니면 403)
+        // 민감 사진만 모아 보기: 관리자만 서버가 내줍니다 (비관리자는 403 admin_required)
         url = `/api/photos?${photoParams({ page: photoState.page, per_page: 60, sensitive_only: 1 })}`;
         const data = await readApiJson(await fetch(url));
         if (photoState.reloadPending) return;
@@ -5218,7 +5271,7 @@
           return;
         }
         html = data.items.map((it) => photoCell(it)).join('');
-        if (reset) results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">🔒 민감 사진 ${data.total.toLocaleString()}장 — 최신 촬영 순. 비밀번호 시간이 끝나면 이 화면은 저절로 닫힙니다</p><div class="photo-grid" id="photoGrid"></div>`;
+        if (reset) results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">🔒 민감 사진 ${data.total.toLocaleString()}장 — 최신 촬영 순.</p><div class="photo-grid" id="photoGrid"></div>`;
         document.getElementById('photoGrid').insertAdjacentHTML('beforeend', html);
         observePhotoImpressions(document.getElementById('photoGrid'));
         hasMore = data.page * data.per_page < data.total;
@@ -5835,7 +5888,7 @@
       + (hasFile ? iconBtn('✏️', '이름 변경', "viewerFileAction(this, 'rename')", '파일 이름을 바꿉니다')
         + iconBtn('📂', '폴더 이동', "viewerFileAction(this, 'move')", '같은 저장장치 안의 다른 폴더로 옮깁니다') : '')
       + iconBtn(d.sensitive ? '🔓' : '🔒', d.sensitive ? '민감 해제' : '민감 사진으로 지정', `toggleSensitive(${d.id})`, '', 'photo-sensitive-toggle')
-      + iconBtn(d.hidden ? '👁' : '🙈', d.hidden ? '숨김 해제' : '숨김 사진으로 지정', `toggleHidden(${d.id})`, '숨김 사진과 별개 · 2차 비밀번호 없음', 'photo-hidden-toggle')
+      + iconBtn(d.hidden ? '👁' : '🙈', d.hidden ? '숨김 해제' : '숨김 사진으로 지정', `toggleHidden(${d.id})`, '숨김 사진과 별개', 'photo-hidden-toggle')
       + (hasFile ? iconBtn('🗑', '삭제', "viewerFileAction(this, 'delete')", '파일을 정리함으로 옮깁니다 (되돌릴 수 있음)', 'danger') : '');
     const actions = `<div class="photo-viewer-actions">
         <button type="button" id="photoViewerLike" class="photo-viewer-like${d.liked ? ' on' : ''}" onclick="toggleLike(${d.id})" aria-label="좋아요" data-tip="좋아요" aria-pressed="${d.liked ? 'true' : 'false'}">👍</button><button type="button" id="photoViewerDislike" class="photo-viewer-dislike${d.disliked ? ' on' : ''}" onclick="toggleDislike(${d.id})" aria-label="비추천" data-tip="비추천" aria-pressed="${d.disliked ? 'true' : 'false'}">👎</button>${copyBtn}${folderBtn}${dateBtn}<button type="button" id="photoViewerShare" onclick="openPhotoShare([${d.id}])" aria-label="텔레그램으로 보내기" data-tip="텔레그램으로 보내기"${d.sensitive ? ' style="display:none;"' : ''}>📤</button><button type="button" id="photoViewerHistory" onclick="closePhotoViewer(); historyTab.add({ date: '${shotDate || ''}', photo: { id: ${d.id}, rotation: ${d.rotation || 0} } })" aria-label="History에 등록" data-tip="History에 등록" data-tip-sub="이 사진을 대표사진으로 가족 연표에 등록"${d.sensitive ? ' style="display:none;"' : ''}>📍</button>${adminBtns}</div>`;
@@ -6395,21 +6448,15 @@
   function toggleDislike(id) { return toggleVote(id, -1); }
 
   // 사진 칸·크게 보기의 🔒: 한 장씩 민감 사진으로 지정하거나 해제합니다 (좋아요와 같은 원클릭).
-  // 지정은 바로 되고, 해제는 누구나 볼 수 있게 되므로 2차 비밀번호를 먼저 받습니다 (서버도 같은 규칙)
+  // 지정·해제 모두 관리자 로그인만 있으면 됩니다 (2차 비밀번호 없음)
   async function toggleSensitive(id) {
     if (!(await ensurePhotoAdmin())) return;   // 관리자만 바꿀 수 있습니다 (로그인 전이면 로그인 창부터)
     const cells = [...document.querySelectorAll(`.photo-cell[data-id="${id}"]`)];
     const viewed = photoState.viewerDetail && photoState.viewerDetail.id === id ? photoState.viewerDetail : null;
     const current = cells.length ? cells.some((c) => c.classList.contains('sensitive')) : !!viewed?.sensitive;
     const next = !current;
-    if (!next && !photoSensitiveOn() && !(await unlockSensitive())) return;
-    const send = () => fetch('/api/photos/sensitive', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: [id], sensitive: next }) });
-    let resp = await send();
-    let data = await readApiJson(resp);
-    if (!resp.ok && data.sensitive_locked && (await unlockSensitive())) {   // 화면의 잠금 시간이 지난 사이 서버가 다시 잠갔을 때
-      resp = await send();
-      data = await readApiJson(resp);
-    }
+    const resp = await fetch('/api/photos/sensitive', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: [id], sensitive: next }) });
+    const data = await readApiJson(resp);
     if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
     const on = !!data.sensitive;
     if (viewed) viewed.sensitive = on;
@@ -6456,7 +6503,7 @@
     });
   }
 
-  // 🙈 숨김 사진 토글 (관리자 · 2차 민감 비밀번호 없음 — 민감 사진 🔒 과 별개)
+  // 🙈 숨김 사진 토글 (관리자 — 민감 사진 🔒 과 별개)
   // 숨김 사진을 숨긴 채로 지정하면 칸을 치우고, 숨김 사진만 보기에서 해제해도 칸을 치웁니다
   async function toggleHidden(id) {
     if (!(await ensurePhotoAdmin('숨김 사진은 관리자만 바꿀 수 있습니다. 로그인한 뒤 다시 시도해 주세요.'))) return;
@@ -6468,7 +6515,7 @@
       body: JSON.stringify({ ids: [id], hidden: next }) }, '숨김 사진은 관리자만 바꿀 수 있습니다. 로그인한 뒤 다시 시도해 주세요.');
     if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
     if (!Number(data.updated || 0)) {
-      alert('바꿀 수 없는 사진입니다 (민감 사진은 2차 비밀번호를 먼저 풀어 주세요).');
+      alert('바꿀 수 없는 사진입니다.');
       return;
     }
     const on = !!data.hidden;
@@ -6865,10 +6912,10 @@
     }
   }
 
-  // ---------------- 🛡️ 민감 사진 검토 (사진 관리 페이지 · 관리자 + 2차 비밀번호) ----------------
+  // ---------------- 🛡️ 민감 사진 검토 (사진 관리 페이지 · 관리자) ----------------
   // 1) 예전에 자동으로 풀린 민감 사진(auto_unmark_sensitive)을 골라 다시 잠그기 (복구)
   // 2) 사람이 안 찍힌 민감 사진은 관리자에게 추천만 하고, 관리자가 고른 사진만 해제 승인 · '유지'는 추천 제외
-  // 목록·경로·설명·썸네일은 관리자이면서 민감 사진 비밀번호를 푼 동안에만 받습니다 (서버도 같은 조건을 확인).
+  // 목록·경로·설명·썸네일은 관리자에게만 보입니다 (서버도 관리자인지 확인합니다).
   const SENSITIVE_REVIEW_PAGE = 50;
   const sensitiveReview = {
     restore: { items: [], loaded: false, loading: false },
@@ -6876,11 +6923,11 @@
   };
 
   function sensitiveReviewUnlocked() {
-    return photoState.admin && Date.now() < (photoState.sensitiveUntil || 0);
+    return photoState.admin;
   }
 
   function sensitiveReviewImgUrl(photoId) {
-    // 민감 사진 비밀번호 시간이 살아 있을 때만 썸네일 주소를 만듭니다 (아니면 잠금 표시만)
+    // 관리자일 때만 썸네일 주소를 만듭니다 (아니면 잠금 표시만)
     if (!sensitiveReviewUnlocked()) return null;
     return `/api/photos/${photoId}/image?size=s&show_sensitive=1`;
   }
@@ -6892,7 +6939,7 @@
   }
 
   async function loadSensitiveReview() {
-    // details 를 펼치면 관리자 로그인 + 민감 사진 비밀번호를 먼저 받은 뒤 두 목록을 읽습니다
+    // details 를 펼치면 관리자 로그인을 먼저 확인한 뒤 두 목록을 읽습니다 (2차 비밀번호 없음)
     const box = document.getElementById('photoSensitiveReviewBox');
     if (!box || !box.open) return;
     if (!(await unlockSensitive())) { renderSensitiveReview(); return; }
@@ -6905,7 +6952,7 @@
     const url = item.photo_id ? sensitiveReviewImgUrl(item.photo_id) : null;
     const thumb = url
       ? `<span class="photo-review-thumb"><img src="${url}" alt="" loading="lazy" onerror="this.parentElement.textContent='🔒'"></span>`
-      : '<span class="photo-review-thumb" title="민감 사진 비밀번호를 풀면 썸네일이 보입니다">🔒</span>';
+      : '<span class="photo-review-thumb" title="관리자로 로그인하면 썸네일이 보입니다">🔒</span>';
     const tags = (item.tags || []).slice(0, 8).map((t) => '#' + t).join(' ');
     const when = item.logged_at ? ('자동 해제 ' + photoAutoLogTime(item.logged_at)) : '';
     return `<label class="photo-review-row" title="${sha}">
@@ -6942,7 +6989,7 @@
       ? `추천 ${Number(c.total).toLocaleString()}장 · ${c.items.length}장 표시` : '';
 
     if (!unlocked) {
-      const msg = '<p class="photo-review-empty">관리자 로그인과 민감 사진 비밀번호를 입력하면 불러옵니다.</p>';
+      const msg = '<p class="photo-review-empty">관리자로 로그인하면 불러옵니다.</p>';
       restoreList.innerHTML = msg;
       candList.innerHTML = msg;
       if (more) more.style.display = 'none';
@@ -7039,7 +7086,7 @@
   async function applyRestoreSensitive() {
     const shas = sensitiveReviewChecked('restore');
     if (!shas.length) return;
-    if (!confirm(`고른 사진 ${shas.length}장을 다시 민감 사진으로 잠글까요?\n\n다시 잠긴 사진은 목록·검색에서 숨겨지고 관리자 2차 비밀번호로만 보입니다.`)) return;
+    if (!confirm(`고른 사진 ${shas.length}장을 다시 민감 사진으로 잠글까요?\n\n다시 잠긴 사진은 목록·검색에서 숨겨지고 관리자만 볼 수 있습니다.`)) return;
     const btn = document.getElementById('photoRestoreApply');
     if (btn) btn.disabled = true;
     try {
@@ -7285,8 +7332,7 @@
   }
 
   async function markPhotos(ids, sensitive, folder = null) {
-    if (!(await ensurePhotoAdmin())) return false;   // 민감 지정·해제는 관리자만
-    if (!sensitive && !(await unlockSensitive())) return false;   // 해제하면 누구나 볼 수 있게 되므로 2차 비밀번호가 필요합니다
+    if (!(await ensurePhotoAdmin())) return false;   // 민감 지정·해제는 관리자만 (2차 비밀번호 없음)
     const body = folder ? { folder, sensitive } : { ids, sensitive };
     const resp = await fetch('/api/photos/sensitive', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     const data = await readApiJson(resp);
@@ -7300,13 +7346,13 @@
     if (await markPhotos([...photoState.selected], sensitive)) refreshAfterBulk();
   }
 
-  // 🙈 고른 사진 숨김/숨김 해제 (관리자 · 2차 민감 비밀번호 없음 — 민감 사진 🔒 과 별개)
+  // 🙈 고른 사진 숨김/숨김 해제 (관리자 — 민감 사진 🔒 과 별개)
   async function markSelectedHidden(hidden) {
     if (!photoState.selected.size) { alert('사진을 먼저 선택하세요.'); return; }
     if (!(await ensurePhotoAdmin('숨김 사진은 관리자만 바꿀 수 있습니다. 로그인한 뒤 다시 시도해 주세요.'))) return;
     const ids = [...photoState.selected];
     const msg = hidden
-      ? `고른 사진 ${ids.length}장을 숨김 사진으로 처리할까요?\n\n숨김 사진은 사진 목록·검색·개수 어디에도 나오지 않습니다.\n민감 사진(🔒 2차 비밀번호)과는 별개이고, 관리자는 숨김 사진 보기에서 되돌릴 수 있습니다.`
+      ? `고른 사진 ${ids.length}장을 숨김 사진으로 처리할까요?\n\n숨김 사진은 사진 목록·검색·개수 어디에도 나오지 않습니다.\n민감 사진(🔒)과는 별개이고, 관리자는 숨김 사진 보기에서 되돌릴 수 있습니다.`
       : `고른 사진 ${ids.length}장의 숨김을 해제할까요?\n\n다시 목록·검색에 보입니다.`;
     if (!confirm(msg)) return;
     const { resp, data } = await adminSend('/api/photos/hidden', { method: 'POST', headers: { 'Content-Type': 'application/json' },

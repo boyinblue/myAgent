@@ -10,14 +10,12 @@ import subprocess
 import sys
 import sqlite3
 import io
-import hmac
 import ipaddress
 import threading
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta
 from flask import Flask, render_template, request, jsonify, redirect, url_for, session
-from werkzeug.security import check_password_hash, generate_password_hash
 from pathlib import Path
 from contextlib import redirect_stdout
 
@@ -97,10 +95,7 @@ AUTH_LOGIN_WINDOW_SECONDS = 5 * 60
 AUTH_LOGIN_LOCK_SECONDS = 5 * 60
 AUTH_INVALID_MESSAGE = '아이디 또는 비밀번호가 올바르지 않습니다.'
 ADMIN_INVALID_MESSAGE = '아이디 또는 비밀번호가 올바르지 않습니다.'
-# 민감 사진 2차 비밀번호 (해시). 잊었으면 이 파일을 지우고 화면에서 다시 정합니다
-SENSITIVE_PASSWORD_FILE = project_root / 'credentials' / 'dashboard_sensitive_password'
-SENSITIVE_PASSWORD_MIN = 4
-SENSITIVE_UNLOCK_MINUTES = int(os.getenv('DASHBOARD_SENSITIVE_MINUTES', '').strip() or 30)
+# 민감 사진은 관리자 로그인(is_admin)만으로 볼 수 있습니다 — 예전 2차 비밀번호는 없앴습니다.
 HEALTH_CACHE_SECONDS = 5 * 60   # Telegram·Google 에 실제로 물어보는 검사라 이만큼은 지난 결과를 보여줍니다
 _health_cache = {'at': 0.0, 'data': None}
 _health_lock = threading.Lock()
@@ -447,17 +442,22 @@ def require_admin():
     return None
 
 
+SENSITIVE_VIEW_SECONDS = 24 * 60 * 60
+
+
 def sensitive_seconds_left() -> int:
-    """민감 사진을 볼 수 있는 남은 시간(초). 관리자가 아니거나 시간이 지났으면 0."""
+    """민감 사진을 볼 수 있는 남은 시간(초). 관리자 로그인(is_admin)만 있으면 됩니다 (2차 비밀번호 없음).
+    관리자가 아니면 0, 관리자면 양수를 돌려줘 예전 화면의 상태 확인과도 호환됩니다."""
     if not is_admin():
         return 0
-    return max(0, int(float(session.get('sensitive_until') or 0) - time.time()))
+    return SENSITIVE_VIEW_SECONDS
 
 
 import users  # 사용자 계정 저장소 (credentials/users.db · 비밀번호는 단방향 해시만)
 
 from photos import register_photo_routes, monthly_photo_counts  # 사진 탭 API
-register_photo_routes(app, is_authenticated, is_admin, lambda: sensitive_seconds_left() > 0)
+# 민감 사진 권한은 관리자(is_admin) 하나만 봅니다 — 2차 비밀번호 잠금 해제 함수도 같은 is_admin 을 넘깁니다.
+register_photo_routes(app, is_authenticated, is_admin, is_admin)
 import photos as _photos  # noqa: E402
 from phone_upload import register_phone_routes  # 아이폰 앱 사진 업로드 API
 register_phone_routes(app, start_scan=_photos._start_scan, scan_running=_photos.pix.scan_running)
@@ -643,7 +643,8 @@ def api_admin_status():
         'configured': _admin_users_enabled(),
         'username': current['username'] if current else None,
         'role': current['role'] if current else None,
-        'sensitive_configured': SENSITIVE_PASSWORD_FILE.exists(),
+        'sensitive_unlocked': is_admin(),
+        'sensitive_configured': True,
         'sensitive_seconds_left': sensitive_seconds_left(),
     })
 
@@ -728,34 +729,11 @@ def api_admin_logout():
 
 @app.route('/api/admin/sensitive/unlock', methods=['POST'])
 def api_sensitive_unlock():
-    """민감 사진 2차 비밀번호 (관리자). 맞으면 SENSITIVE_UNLOCK_MINUTES 동안 민감 사진을 볼 수 있습니다.
-    아직 정하지 않았으면 {password, setup: true} 로 처음 한 번 정합니다. 해시만 저장합니다."""
+    """예전 민감 사진 2차 비밀번호 잠금 해제 자리. 이제 2차 비밀번호 없이 관리자 로그인만으로 볼 수 있어
+    관리자에게는 성공만 돌려줍니다 (예전 화면과의 호환용)."""
     denied = require_admin()
     if denied:
         return denied
-    body = request.get_json(silent=True) or {}
-    supplied = str(body.get('password', ''))
-    if denied := _insecure_transport():
-        return denied
-    if SENSITIVE_PASSWORD_FILE.exists():
-        stored = SENSITIVE_PASSWORD_FILE.read_text(encoding='utf-8').strip()
-        if denied := _password_denied('sensitive', lambda: check_password_hash(stored, supplied)):
-            return denied
-    elif body.get('setup') is not True:
-        return jsonify({'error': '민감 사진 비밀번호를 먼저 정해야 합니다.', 'setup_required': True}), 409
-    else:
-        if len(supplied) < SENSITIVE_PASSWORD_MIN:
-            return jsonify({'error': f'비밀번호는 {SENSITIVE_PASSWORD_MIN}자 이상이어야 합니다.'}), 400
-        if hmac.compare_digest(supplied.encode(), os.getenv('DASHBOARD_ADMIN_PASSWORD', '').encode()):
-            return jsonify({'error': '관리자 비밀번호와 다르게 정하세요.'}), 400
-        SENSITIVE_PASSWORD_FILE.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            fd = os.open(SENSITIVE_PASSWORD_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:  # 그사이 다른 화면에서 정함
-            return jsonify({'error': '이미 정해진 비밀번호가 있습니다. 다시 시도하세요.'}), 409
-        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
-            fh.write(generate_password_hash(supplied))
-    session['sensitive_until'] = time.time() + SENSITIVE_UNLOCK_MINUTES * 60
     return jsonify({'success': True, 'seconds_left': sensitive_seconds_left()})
 
 
@@ -797,6 +775,54 @@ def api_admin_restart_service():
     timer.daemon = True
     timer.start()
     return jsonify({'success': True, 'service': service, 'message': 'Restart scheduled'})
+
+
+DASHBOARD_SERVICE_UNIT = 'myagent-dashboard.service'
+RESTART_DELAY_SECONDS = 0.4
+
+
+def _run_dashboard_restart() -> None:
+    """대시보드 서비스(myagent-dashboard.service)를 재시작합니다.
+    systemctl 이 없거나 0 이 아닌 코드로 끝나도 예외를 밖으로 던지지 않고 로그만 남깁니다."""
+    try:
+        proc = subprocess.Popen(
+            ['systemctl', '--user', 'restart', DASHBOARD_SERVICE_UNIT],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+    except FileNotFoundError:
+        app.logger.error('Dashboard restart failed: systemctl not found')
+        return
+    except Exception:
+        app.logger.exception('Dashboard restart failed')
+        return
+    try:
+        _, err = proc.communicate(timeout=30)
+        if proc.returncode != 0:
+            app.logger.error('Dashboard restart failed (%s): %s', proc.returncode, (err or '').strip())
+    except Exception:
+        # 재시작으로 이 프로세스가 먼저 종료될 수 있습니다 — 그 자체는 실패가 아닙니다.
+        app.logger.exception('Dashboard restart command did not finish cleanly')
+
+
+def _schedule_restart(delay: float = RESTART_DELAY_SECONDS) -> None:
+    """응답을 보낸 뒤 잠시 기다렸다가 대시보드 서비스를 재시작합니다 (daemon 스레드). 테스트에서 mock 합니다."""
+    timer = threading.Timer(delay, _run_dashboard_restart)
+    timer.daemon = True
+    timer.start()
+
+
+@app.route('/api/admin/restart', methods=['POST'])
+def api_admin_restart():
+    """대시보드 서버 재시작 (관리자 전용). 응답을 바로 보낸 뒤 백그라운드에서 서비스를 재시작합니다."""
+    denied = require_admin()
+    if denied:
+        return denied
+    try:
+        _schedule_restart()
+    except Exception:
+        app.logger.exception('Failed to schedule dashboard restart')
+        return jsonify({'ok': False, 'error': '서버 재시작을 예약하지 못했습니다.'}), 500
+    return jsonify({'ok': True, 'message': '서버를 재시작하고 있습니다.'})
 
 
 def _tail_text_file(path: Path, lines: int = 120) -> str:
