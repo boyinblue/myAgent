@@ -3,7 +3,8 @@
 
 - 결과는 photo_ai(설명·사진 속 글자)와 photo_tags(키워드 레이블)에 사진 내용(sha256) 기준으로 저장합니다.
 - LLM Dashboard: OpenAI 호환 /v1/chat/completions 에 이미지를 base64 로 보냅니다.
-  주소·모델은 config.json 의 photo_ai, 토큰은 .env 의 LLM_DASHBOARD_TOKEN.
+  주소는 config.json 의 photo_ai.base_url(없으면 환경 변수 PHOTO_AI_BASE_URL), 모델은 photo_ai.model,
+  토큰은 .env 의 LLM_DASHBOARD_TOKEN.
 - 모델은 LLM Dashboard 관리자가 미리 올려 두어야 합니다 (안 올라가 있으면 409).
 - 대시보드에서 사진 한 장을 골라 Gemini(GEMINI_API_KEY)에게 물어볼 수도 있습니다. 이때만 사진이 Google 로 나갑니다.
 - 이미 분석한 사진은 건너뛰므로 중간에 멈춰도 다시 실행하면 이어서 합니다.
@@ -55,7 +56,7 @@ AI_LOG = pix.PROJECT_ROOT / "logs" / "photo_ai.log"
 AI_CURRENT = pix.PROJECT_ROOT / ".runtime" / "photo_ai_current"   # 지금 분석 중인 사진 id (대시보드 사무실 화면용)
 RETRY_ERRORS_AFTER_DAYS = 1   # 실패한 사진을 다시 시도하기까지
 DEFAULTS = {
-    "base_url": "http://192.168.0.52:8770/v1",
+    "base_url": "",        # 비우면 config.json photo_ai.base_url → 환경 변수 PHOTO_AI_BASE_URL (예: http://<llm-dashboard-host>:8770/v1)
     "model": "",            # 비우면 올라가 있는 비전 모델 중 첫 번째
     "max_side": 1024,       # 모델에 보낼 이미지의 긴 변(px)
     "timeout": 180,
@@ -481,12 +482,13 @@ class LLMError(Exception):
 def load_ai_config():
     with open(pix.CONFIG_PATH, encoding="utf-8") as f:
         cfg = dict(DEFAULTS, **(json.load(f).get("photo_ai") or {}))
-    cfg["base_url"] = cfg["base_url"].rstrip("/")
     try:
         from shared_credentials import load_shared_environment
         load_shared_environment()
     except Exception:
         pass
+    # 주소는 config.json photo_ai.base_url → 환경 변수 PHOTO_AI_BASE_URL 순으로 봅니다 (기본값 없음)
+    cfg["base_url"] = str(cfg.get("base_url") or os.environ.get("PHOTO_AI_BASE_URL", "") or "").strip().rstrip("/")
     cfg["token"] = os.environ.get("LLM_DASHBOARD_TOKEN", "").strip()
     return cfg
 
@@ -512,6 +514,8 @@ def wake_llm_pc(cfg=None, poll_interval=wol.POLL_INTERVAL, log=None):
     if not wol.is_configured(wcfg):
         return False
     base = (cfg or {}).get("base_url") or DEFAULTS["base_url"]
+    if not base:
+        return False
     say = log if log is not None else (lambda msg: print(msg, flush=True))
     return wol.wake_and_wait(lambda: llm_host_reachable(base), timeout=wcfg.get("wait_seconds"),
                              poll_interval=poll_interval, cfg=wcfg, cooldown=WOL_COOLDOWN, log=say)
@@ -526,6 +530,10 @@ def _is_connection_failure(exc):
 
 def _request(cfg, method, path, **kw):
     import requests
+    if not cfg.get("base_url"):
+        raise LLMError("photo_ai.base_url 이 설정되지 않았습니다. config.json 의 photo_ai.base_url "
+                       "(또는 환경 변수 PHOTO_AI_BASE_URL)에 LLM Dashboard 주소를 적어 주세요 "
+                       "(예: http://<llm-dashboard-host>:8770/v1)", fatal=True)
     if not cfg["token"]:
         raise LLMError(".env 에 LLM_DASHBOARD_TOKEN 이 없습니다 (LLM Dashboard 관리자 탭에서 발급)", fatal=True)
     url = cfg["base_url"] + path

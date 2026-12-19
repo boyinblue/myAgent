@@ -6,11 +6,19 @@
 #     detach   디스크를 뽑을 수 있게 완전히 분리. on 을 하거나 재부팅할 때까지 켜지지 않음
 #     standby  마운트가 풀려 있을 때 회전만 멈춤 (myagent-hdd-standby.service 가 부름)
 #     links    파일 공유 폴더의 링크를 디스크 맨 위 항목과 맞춤 (켜질 때마다 myagent-hdd-links.service 가 부름)
+#
+# 디스크 파일시스템 UUID 는 기계마다 다르므로 /etc/myagent-disk.conf 에 적어 둡니다 (lsblk -no UUID /dev/sdX2 로 확인):
+#   SSD_UUID=<ssd 파티션의 파일시스템 UUID>
+#   MYPASSPORT_UUID=<mypassport 파티션의 파일시스템 UUID>
+# 파일이 없으면 환경 변수 SSD_UUID·MYPASSPORT_UUID 를 보고, 그것도 없으면 자리표시자(YOUR_...)가 남아 동작하지 않습니다.
 set -u
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
+[ -r /etc/myagent-disk.conf ] && . /etc/myagent-disk.conf
+SSD_UUID=${SSD_UUID:-YOUR_SSD_FS_UUID}
+MYPASSPORT_UUID=${MYPASSPORT_UUID:-YOUR_MYPASSPORT_FS_UUID}
 case "${2:-}" in
-  ssd)        MP=/mnt/ssd;        UNIT=mnt-ssd;        UUID=1FCF736B24D3F566; HDD=0 ;;
-  mypassport) MP=/mnt/mypassport; UNIT=mnt-mypassport; UUID=D674AA3E74AA20EB; HDD=1 ;;
+  ssd)        MP=/mnt/ssd;        UNIT=mnt-ssd;        UUID=$SSD_UUID; HDD=0 ;;
+  mypassport) MP=/mnt/mypassport; UNIT=mnt-mypassport; UUID=$MYPASSPORT_UUID; HDD=1 ;;
   *) echo "알 수 없는 디스크입니다" >&2; exit 2 ;;
 esac
 
@@ -69,6 +77,7 @@ sync_links() {
 
 case "${1:-}" in
   on)
+    case "$UUID" in YOUR_*) echo "/etc/myagent-disk.conf 에 SSD_UUID / MYPASSPORT_UUID 를 설정하세요" >&2; exit 2 ;; esac
     [ -e "/dev/disk/by-uuid/$UUID" ] || { echo "디스크가 꽂혀 있지 않습니다" >&2; exit 4; }
     if [ "$HDD" = 1 ]; then
       systemctl start "$UNIT.automount" && ls "$MP/" >/dev/null
