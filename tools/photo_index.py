@@ -1927,6 +1927,111 @@ def _delete_gone_photo_files(conn, media_id, rels):
     return {"deleted_missing": files, "deleted_photos": len(shas), "deleted_extras": extras}
 
 
+def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None):
+    """파일 하나를 photos·photo_files 에 반영합니다 (스캔과 아이폰 업로드 접수에서 함께 씁니다).
+
+    prev: 이 경로의 이전 photo_files 기록 (size_bytes, modified_at, photo_id) 또는 None.
+    stats: scan_medium 이 모으는 결과 딕셔너리 (없으면 이 파일 결과만 새로 담습니다).
+    반환: photos.id. 파일을 읽지 못해 반영하지 못했으면 None.
+    """
+    stats = stats if stats is not None else defaultdict(int)
+    root, path = Path(root), Path(path)
+    rel = str(path.relative_to(root))
+    ext = path.suffix.lower()
+    try:
+        st = path.stat()
+    except OSError as exc:
+        print(f"[!] {rel}: {exc}")
+        stats["errors"] += 1
+        return None
+    mtime = datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(timespec="seconds")
+    ctime = datetime.fromtimestamp(st.st_ctime, timezone.utc).isoformat(timespec="seconds")
+    ts = now_iso()
+    if prev and prev[0] == st.st_size and prev[1] == mtime and prev[2]:
+        conn.execute("UPDATE photo_files SET last_seen_at = ?, missing = 0 WHERE media_id = ? AND rel_path = ?",
+                     (ts, media_id, rel))
+        stats["unchanged"] += 1
+        return prev[2]
+    conn.commit()  # 해시·분석(큰 동영상은 수십 초) 동안 쓰기 잠금을 잡지 않게 → 대시보드의 좋아요·정리가 막히지 않음
+    # 촬영일(EXIF)이 없는데 파일 이름에 시각이 있으면 원본에 그 시각을 먼저 써 넣고 해시합니다
+    # (픽셀은 그대로라 다시 분석할 필요 없이 analyze_image 가 촬영일을 읽어 갑니다)
+    filled = None
+    if ext in EXIF_DATE_EXTENSIONS and cfg.get("fill_exif_dates", True):
+        db_taken = None
+        if prev and prev[2]:
+            got = conn.execute("SELECT taken_at FROM photos WHERE id = ?", (prev[2],)).fetchone()
+            db_taken = got["taken_at"] if got else None
+        filled = _fill_exif_before_hash(path, ext, db_taken)
+        if filled:
+            stats["exif_filled"] += 1
+            st = path.stat()
+            mtime = datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(timespec="seconds")
+            ctime = datetime.fromtimestamp(st.st_ctime, timezone.utc).isoformat(timespec="seconds")
+    try:
+        digest = sha256_file(path)
+    except OSError as exc:
+        print(f"[!] {rel}: {exc}")
+        if filled:   # EXIF 는 썼는데 파일을 다시 읽지 못했습니다 — 쓴 사실은 남겨 둡니다
+            record_auto_log(conn, "exif_fill", target=f"{m['name']}:{rel}",
+                            detail=f"파일명 시각 기록 ({filled['taken_at']}) — 파일을 다시 읽지 못해 DB 반영은 못함")
+        stats["errors"] += 1
+        return None
+    row = conn.execute("SELECT id FROM photos WHERE sha256 = ?", (digest,)).fetchone()
+    if row:
+        photo_id = row["id"]
+        stats["duplicate_content"] += 1
+    else:
+        meta = analyze_video(path, ext) if ext in VIDEO_EXTENSIONS else analyze_image(path, ext)
+        cols = ["sha256", "size_bytes", "first_indexed_at", "analyzed_at"] + [c for c in PHOTO_COLUMNS if c in meta]
+        vals = [digest, st.st_size, ts, ts] + [meta[c] for c in PHOTO_COLUMNS if c in meta]
+        try:
+            cur = conn.execute(f"INSERT INTO photos ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", vals)
+        except sqlite3.IntegrityError:   # 그사이 다른 스캔·업로드가 같은 사진을 먼저 넣은 경우
+            row = conn.execute("SELECT id FROM photos WHERE sha256 = ?", (digest,)).fetchone()
+            if row is None:
+                raise
+            photo_id = row["id"]
+            stats["duplicate_content"] += 1
+        else:
+            photo_id = cur.lastrowid
+            stats["new_photos"] += 1
+            if meta.get("error"):
+                stats["analyze_errors"] += 1
+            # 새로 들어온 사진만 봅니다. 나중에 사람이 민감 해제하면 다음 스캔에도 그대로 둡니다
+            until = cfg.get("sensitive_until_year")
+            if until and is_old_photo(meta.get("taken_at"), [(rel, mtime)], until):
+                mark_sensitive(conn, [digest])
+                record_auto_log(conn, "old_mark_sensitive", target=f"{m['name']}:{rel}",
+                                photo_id=photo_id, sha256=digest,
+                                detail=f"{until}년까지 찍은 사진이라 민감 지정")
+                stats["marked_sensitive"] += 1
+    conn.execute(
+        """INSERT INTO photo_files (photo_id, media_id, rel_path, file_name, extension, size_bytes,
+               modified_at, changed_at, missing, first_seen_at, last_seen_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+           ON CONFLICT(media_id, rel_path) DO UPDATE SET photo_id=excluded.photo_id,
+               size_bytes=excluded.size_bytes, modified_at=excluded.modified_at,
+               changed_at=excluded.changed_at, missing=0, last_seen_at=excluded.last_seen_at""",
+        (photo_id, media_id, rel, path.name, ext, st.st_size, mtime, ctime, ts, ts),
+    )
+    if filled:   # 자동으로 EXIF 촬영일을 쓴 사실을 사진 id·sha256 과 함께 남깁니다 (아래 커밋에 같이)
+        record_auto_log(conn, "exif_fill", target=f"{m['name']}:{rel}", photo_id=photo_id, sha256=digest,
+                        detail=f"파일명 시각 기록 ({filled['taken_at']})")
+    if prev and prev[2] and prev[2] != photo_id:
+        if filled:
+            # 픽셀은 그대로고 EXIF 만 바뀐 경우: 태그·AI 분석·좋아요·설명·회전까지 새 내용으로 옮깁니다
+            if migrate_content(conn, prev[2], photo_id):
+                stats["restructured"] += 1
+            # 같은 내용이 이미 있던 사진에 합쳐진 경우 그 사진의 촬영일도 채워 둡니다
+            conn.execute("UPDATE photos SET taken_at = COALESCE(taken_at, ?) WHERE id = ?",
+                         (filled["taken_at"], photo_id))
+        elif carry_flags(conn, prev[2], photo_id):
+            stats["flags_carried"] += 1
+    conn.commit()
+    stats["processed"] += 1
+    return photo_id
+
+
 def scan_medium(conn, m, cfg, limit=0, force=False):
     ok, reason, info = check_medium(m)
     if not ok:
@@ -1966,90 +2071,8 @@ def scan_medium(conn, m, cfg, limit=0, force=False):
             break
         rel = str(path.relative_to(root))
         seen.add(rel)
-        try:
-            st = path.stat()
-        except OSError as exc:
-            print(f"[!] {rel}: {exc}")
-            stats["errors"] += 1
+        if index_file(conn, cfg, m, root, media_id, path, prev=known.get(rel), stats=stats) is None:
             continue
-        mtime = datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(timespec="seconds")
-        ctime = datetime.fromtimestamp(st.st_ctime, timezone.utc).isoformat(timespec="seconds")
-        ts = now_iso()
-        prev = known.get(rel)
-        if prev and prev[0] == st.st_size and prev[1] == mtime and prev[2]:
-            conn.execute("UPDATE photo_files SET last_seen_at = ?, missing = 0 WHERE media_id = ? AND rel_path = ?",
-                         (ts, media_id, rel))
-            stats["unchanged"] += 1
-        else:
-            conn.commit()  # 해시·분석(큰 동영상은 수십 초) 동안 쓰기 잠금을 잡지 않게 → 대시보드의 좋아요·정리가 막히지 않음
-            # 촬영일(EXIF)이 없는데 파일 이름에 시각이 있으면 원본에 그 시각을 먼저 써 넣고 해시합니다
-            # (픽셀은 그대로라 다시 분석할 필요 없이 analyze_image 가 촬영일을 읽어 갑니다)
-            filled = None
-            if ext in EXIF_DATE_EXTENSIONS and cfg.get("fill_exif_dates", True):
-                db_taken = None
-                if prev and prev[2]:
-                    got = conn.execute("SELECT taken_at FROM photos WHERE id = ?", (prev[2],)).fetchone()
-                    db_taken = got["taken_at"] if got else None
-                filled = _fill_exif_before_hash(path, ext, db_taken)
-                if filled:
-                    stats["exif_filled"] += 1
-                    st = path.stat()
-                    mtime = datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(timespec="seconds")
-                    ctime = datetime.fromtimestamp(st.st_ctime, timezone.utc).isoformat(timespec="seconds")
-            try:
-                digest = sha256_file(path)
-            except OSError as exc:
-                print(f"[!] {rel}: {exc}")
-                if filled:   # EXIF 는 썼는데 파일을 다시 읽지 못했습니다 — 쓴 사실은 남겨 둡니다
-                    record_auto_log(conn, "exif_fill", target=f"{m['name']}:{rel}",
-                                    detail=f"파일명 시각 기록 ({filled['taken_at']}) — 파일을 다시 읽지 못해 DB 반영은 못함")
-                stats["errors"] += 1
-                continue
-            row = conn.execute("SELECT id FROM photos WHERE sha256 = ?", (digest,)).fetchone()
-            if row:
-                photo_id = row["id"]
-                stats["duplicate_content"] += 1
-            else:
-                meta = analyze_video(path, ext) if ext in VIDEO_EXTENSIONS else analyze_image(path, ext)
-                cols = ["sha256", "size_bytes", "first_indexed_at", "analyzed_at"] + [c for c in PHOTO_COLUMNS if c in meta]
-                vals = [digest, st.st_size, ts, ts] + [meta[c] for c in PHOTO_COLUMNS if c in meta]
-                cur = conn.execute(f"INSERT INTO photos ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", vals)
-                photo_id = cur.lastrowid
-                stats["new_photos"] += 1
-                if meta.get("error"):
-                    stats["analyze_errors"] += 1
-                # 새로 들어온 사진만 봅니다. 나중에 사람이 민감 해제하면 다음 스캔에도 그대로 둡니다
-                until = cfg.get("sensitive_until_year")
-                if until and is_old_photo(meta.get("taken_at"), [(rel, mtime)], until):
-                    mark_sensitive(conn, [digest])
-                    record_auto_log(conn, "old_mark_sensitive", target=f"{m['name']}:{rel}",
-                                    photo_id=photo_id, sha256=digest,
-                                    detail=f"{until}년까지 찍은 사진이라 민감 지정")
-                    stats["marked_sensitive"] += 1
-            conn.execute(
-                """INSERT INTO photo_files (photo_id, media_id, rel_path, file_name, extension, size_bytes,
-                       modified_at, changed_at, missing, first_seen_at, last_seen_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-                   ON CONFLICT(media_id, rel_path) DO UPDATE SET photo_id=excluded.photo_id,
-                       size_bytes=excluded.size_bytes, modified_at=excluded.modified_at,
-                       changed_at=excluded.changed_at, missing=0, last_seen_at=excluded.last_seen_at""",
-                (photo_id, media_id, rel, path.name, ext, st.st_size, mtime, ctime, ts, ts),
-            )
-            if filled:   # 자동으로 EXIF 촬영일을 쓴 사실을 사진 id·sha256 과 함께 남깁니다 (아래 커밋에 같이)
-                record_auto_log(conn, "exif_fill", target=f"{m['name']}:{rel}", photo_id=photo_id, sha256=digest,
-                                detail=f"파일명 시각 기록 ({filled['taken_at']})")
-            if prev and prev[2] and prev[2] != photo_id:
-                if filled:
-                    # 픽셀은 그대로고 EXIF 만 바뀐 경우: 태그·AI 분석·좋아요·설명·회전까지 새 내용으로 옮깁니다
-                    if migrate_content(conn, prev[2], photo_id):
-                        stats["restructured"] += 1
-                    # 같은 내용이 이미 있던 사진에 합쳐진 경우 그 사진의 촬영일도 채워 둡니다
-                    conn.execute("UPDATE photos SET taken_at = COALESCE(taken_at, ?) WHERE id = ?",
-                                 (filled["taken_at"], photo_id))
-                elif carry_flags(conn, prev[2], photo_id):
-                    stats["flags_carried"] += 1
-            conn.commit()
-            stats["processed"] += 1
         if n % 200 == 0:
             conn.commit()
             rate = n / max(time.time() - t0, 1e-6)

@@ -24,7 +24,10 @@ from urllib.parse import unquote
 
 from flask import Blueprint, jsonify, request
 
+import office
+import photo_ai
 import photo_index as pix
+import photo_stt
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CHUNK = 1 << 20
@@ -235,7 +238,13 @@ def api_phone_upload():
                     (device_id, asset_id, digest, rel, file_name, size,
                      created.isoformat(timespec="seconds") if created else None, now))
                 conn.commit()
-            return jsonify({"status": "duplicate" if dup else "saved", "sha256": digest, "path": rel})
+            status = "duplicate" if dup else "saved"
+            if status == "saved":   # 새로 저장한 파일은 바로 인덱싱해 Pixel·Scribe 에게 건넵니다
+                try:
+                    _after_upload_saved(conn, root, rel)
+                except Exception as exc:   # 이 단계가 어려도 저장 성공 응답은 그대로 돌려줍니다
+                    print(f"[!] 업로드 후 처리 실패 ({rel}): {type(exc).__name__}: {exc}", flush=True)
+            return jsonify({"status": status, "sha256": digest, "path": rel})
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         except OSError as exc:
@@ -263,6 +272,94 @@ def api_phone_sync_done():
         return jsonify({"scan": _scan_hook["start"]()})
     except Exception as exc:
         return jsonify({"scan": "failed", "error": str(exc)}), 500
+
+
+def _photo_schema(conn):
+    """사진 DB 스키마를 준비합니다 (앱이 처음 사진을 보내는 날에도 인덱싱·분석 대상을 판단할 수 있게)."""
+    if not _has_photos(conn):
+        conn.executescript(pix.SCHEMA)
+    pix.migrate(conn)
+
+
+def _index_saved(conn, root, rel):
+    """방금 저장한 파일 하나를 photos·photo_files 에 반영하고 photos.id 를 돌려줍니다."""
+    cfg = pix.load_config()
+    m = _settings()["medium"]
+    ok, reason, info = pix.check_medium(m)
+    if not ok:
+        raise RuntimeError(f"매체를 인덱싱할 수 없습니다: {reason}")
+    _photo_schema(conn)
+    media_id = pix.upsert_medium(conn, m, info, root)
+    conn.commit()
+    prev_row = conn.execute("SELECT size_bytes, modified_at, photo_id FROM photo_files WHERE media_id = ? AND rel_path = ?",
+                            (media_id, rel)).fetchone()
+    prev = tuple(prev_row) if prev_row else None
+    photo_id = pix.index_file(conn, cfg, m, root, media_id, root / rel, prev=prev)
+    if photo_id is None:
+        raise RuntimeError("파일을 읽지 못해 인덱싱하지 못했습니다")
+    return photo_id
+
+
+def _lock_held(path):
+    try:
+        return pix._lock_holder(path) is not None
+    except OSError:
+        return False
+
+
+def _has_photo(rows, photo_id):
+    for row in rows:
+        try:
+            if row["id"] == photo_id:
+                return True
+        except (IndexError, KeyError, TypeError):
+            continue
+    return False
+
+
+def _trigger_pixel(conn, photo_id):
+    """Pixel(photo_ai)에게 새 사진·동영상 분석을 시킵니다. 이미 돌고 있으면 그 작업이 이어서 처리합니다."""
+    if _lock_held(photo_ai.AI_LOCK):
+        return "already_running"
+    if not _has_photo(photo_ai.todo(conn, photo_ai.load_ai_config()), photo_id):
+        return "not_in_todo"
+    photo_ai.start_background()
+    return "started"
+
+
+def _trigger_scribe(conn, photo_id):
+    """Scribe(photo_stt)에게 새 동영상 음성 인식을 시킵니다. 이미 돌고 있으면 그 작업이 이어서 처리합니다."""
+    if _lock_held(photo_stt.STT_LOCK):
+        return "already_running"
+    if not _has_photo(photo_stt.todo(conn, photo_stt.load_stt_config()), photo_id):
+        return "not_in_todo"
+    photo_stt.start_background()
+    return "started"
+
+
+def _after_upload_saved(conn, root, rel):
+    """새로 저장한 파일을 바로 인덱싱하고, 종류에 따라 Pixel(사진·동영상)·Scribe(동영상)에게 건넵니다.
+    인덱싱·기록·작업 실행의 어떤 실패도 업로드 응답을 막지 않도록 여기서 잡아 로그만 남깁니다."""
+    try:
+        photo_id = _index_saved(conn, root, rel)
+    except Exception as exc:
+        print(f"[!] 업로드 후 인덱싱 실패 ({rel}): {type(exc).__name__}: {exc}", flush=True)
+        return
+    row = conn.execute("SELECT media_type FROM photos WHERE id = ?", (photo_id,)).fetchone()
+    kind = "video" if row is not None and row["media_type"] == "video" else "photo"
+    targets = ["pixel", "scribe"] if kind == "video" else ["pixel"]
+    try:
+        office.record_handoff(targets, photo_id=photo_id, kind=kind)
+    except Exception as exc:
+        print(f"[!] 포터 전달 기록 실패 (#{photo_id}): {type(exc).__name__}: {exc}", flush=True)
+    triggers = [("pixel", _trigger_pixel)] + ([("scribe", _trigger_scribe)] if kind == "video" else [])
+    for job, trigger in triggers:
+        try:
+            outcome = trigger(conn, photo_id)
+        except Exception as exc:
+            outcome = f"실패 ({type(exc).__name__}: {exc})"
+        if outcome not in ("started", "already_running"):
+            print(f"[!] Porter → {job} #{photo_id} ({kind}): {outcome}", flush=True)
 
 
 def _remove_stale_parts(incoming):

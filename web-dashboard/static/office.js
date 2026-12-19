@@ -1,9 +1,10 @@
 // Dashboard 탭의 3D 사무실.
 // /api/office 가 알려주는 서비스 상태(working·sleeping·off)를 직원의 행동으로 보여줍니다.
 //   off → working/sleeping  문으로 출근해서 자리에 앉음
-//   working                 타자를 치고 작업 아이콘이 떠오름 (분석 중인 사진이 있으면 생각 말풍선에 사진)
+//   working                 타자를 치고 작업 아이콘이 떠오름 (분석 중인 사진 · 포터가 받은 직전 사진이 있으면 생각 말풍선에 사진)
 //   sleeping                책상에 엎드려 잠 (서버가 5분 뒤 off 로 바꿈)
 //   working/sleeping → off  일어나서 문으로 퇴근
+// /api/office 의 handoffs(포터 → 픽셀·스크리베)가 새로 생기면 포터 책상에서 대상 책상으로 패킷이 날아갑니다.
 // 자리를 누르면 그 직원을 부릅니다 (POST /api/office/call): 할 일이 있으면 시작하고, 없으면 와서 자다가 퇴근합니다.
 // 화면을 처음 열 때는 이미 와 있는 직원을 걸어 들어오게 하지 않고 바로 자리에 둡니다.
 
@@ -185,21 +186,21 @@ async function poll() {
   try {
     const resp = await fetch('/api/office');
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const { staff, storage } = await resp.json();
+    const { staff, storage, handoffs = [] } = await resp.json();
     renderStaff(staff);
     renderStorage(storage);
     if (!scenePromise) {
       stageMessage('사무실 문을 여는 중...');
       scenePromise = import(THREE_URL).then((THREE) => {
         stage.innerHTML = '';
-        scene3d = createScene(THREE, staff);
+        scene3d = createScene(THREE, staff, handoffs);
         scene3d.setRunning(active && !document.hidden);
       }).catch((e) => {
         console.error('사무실 3D 로드 실패:', e);
         stageMessage('3D 사무실을 표시하지 못했습니다. 직원 상태는 아래 목록에서 볼 수 있습니다.');
       });
     } else if (scene3d) {
-      scene3d.update(staff);
+      scene3d.update(staff, handoffs);
     }
   } catch (e) {
     console.error('사무실 상태 로드 실패:', e);
@@ -227,7 +228,7 @@ window.office.setActive(document.getElementById('tab-dashboard').classList.conta
 
 // ---------------------------------------------------------------- 3D 장면
 
-function createScene(THREE, initialStaff) {
+function createScene(THREE, initialStaff, initialHandoffs = []) {
   const renderer = new THREE.WebGLRenderer({ antialias: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
   renderer.shadowMap.enabled = true;
@@ -632,6 +633,95 @@ function createScene(THREE, initialStaff) {
 
   const workers = initialStaff.map((info, i) => new Worker(info, i));
 
+  // ---- 포터가 건넨 사진·동영상 패킷: 포터 책상에서 대상 직원 책상으로 포물선을 그리며 날아갑니다
+  const packets = [];
+  const HANDOFF_MAX_AGE_MS = 60 * 1000;   // 너무 오래된 전달(탭을 다시 열었을 때 등)은 애니메이션을 생략
+  let lastHandoff = (initialHandoffs || []).reduce((max, h) => Math.max(max, Number(h && h.id) || 0), 0);
+
+  const packetTextures = new Map();
+  function packetEmojiTexture(kind) {
+    if (!packetTextures.has(kind)) {
+      const c = Object.assign(document.createElement('canvas'), { width: 128, height: 128 });
+      const g = c.getContext('2d');
+      const video = kind === 'video';
+      g.fillStyle = video ? '#ede9fe' : '#fce7f3';
+      g.beginPath();
+      g.roundRect(8, 8, 112, 112, 24);
+      g.fill();
+      g.lineWidth = 7;
+      g.strokeStyle = video ? '#7c3aed' : '#db2777';
+      g.stroke();
+      g.font = 'bold 64px "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif';
+      g.textAlign = 'center';
+      g.textBaseline = 'middle';
+      g.fillText(video ? '🎬' : '🖼️', 64, 68);
+      const t = new THREE.CanvasTexture(c);
+      t.colorSpace = THREE.SRGBColorSpace;
+      packetTextures.set(kind, t);
+    }
+    return packetTextures.get(kind);
+  }
+
+  function loadPacketThumb(packet, photoId, kind) {
+    const img = new Image();
+    img.onload = () => {
+      if (!packet.alive) return;
+      const c = Object.assign(document.createElement('canvas'), { width: 128, height: 128 });
+      const g = c.getContext('2d');
+      g.fillStyle = '#ffffff';
+      g.beginPath();
+      g.roundRect(4, 4, 120, 120, 24);
+      g.fill();
+      g.save();
+      g.beginPath();
+      g.roundRect(10, 10, 108, 108, 20);
+      g.clip();
+      const s = Math.max(108 / img.naturalWidth, 108 / img.naturalHeight);
+      g.drawImage(img, 64 - img.naturalWidth * s / 2, 64 - img.naturalHeight * s / 2,
+        img.naturalWidth * s, img.naturalHeight * s);
+      g.restore();
+      g.lineWidth = 7;
+      g.strokeStyle = kind === 'video' ? '#7c3aed' : '#db2777';
+      g.beginPath();
+      g.roundRect(4, 4, 120, 120, 24);
+      g.stroke();
+      g.font = 'bold 34px "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif';
+      g.textAlign = 'center';
+      g.textBaseline = 'middle';
+      g.fillText(kind === 'video' ? '🎬' : '🖼️', 98, 98);
+      const t = new THREE.CanvasTexture(c);
+      t.colorSpace = THREE.SRGBColorSpace;
+      if (!packet.alive) { t.dispose(); return; }
+      packet.material.map = t;
+      packet.material.needsUpdate = true;
+      packet.thumb = t;
+    };
+    img.src = `/api/photos/${photoId}/image?size=s`;
+  }
+
+  function spawnHandoff(handoff) {
+    const from = workers.find((w) => w.key === handoff.from);
+    const targets = (handoff.to || []).map((key) => workers.find((w) => w.key === key)).filter(Boolean);
+    if (!from || !targets.length) return;
+    const kind = handoff.kind === 'video' ? 'video' : 'photo';
+    targets.forEach((target, i) => {
+      const start = new THREE.Vector3(from.seat.x, 1.05, from.seat.z + SEAT_BACK);
+      const end = new THREE.Vector3(target.seat.x, 1.05, target.seat.z + SEAT_BACK);
+      const material = new THREE.SpriteMaterial({ map: packetEmojiTexture(kind), transparent: true, depthWrite: false });
+      const sprite = new THREE.Sprite(material);
+      sprite.position.copy(start);
+      sprite.scale.setScalar(0.01);
+      scene.add(sprite);
+      const packet = {
+        sprite, material, start, end, kind, alive: true, thumb: null,
+        age: 0, delay: i * 0.15, duration: 0.9,
+        arc: 1.4 + start.distanceTo(end) * 0.12,
+      };
+      packets.push(packet);
+      if (handoff.photo_id) loadPacketThumb(packet, handoff.photo_id, kind);   // 사진이 있으면 미리보기로 바꿉니다
+    });
+  }
+
   // ---- 자리 누르기
   const raycaster = new THREE.Raycaster();
   function workerAt(ev) {
@@ -680,6 +770,28 @@ function createScene(THREE, initialStaff) {
 
     for (const w of workers) w.animate(dt, time);
 
+    for (let i = packets.length - 1; i >= 0; i--) {
+      const pk = packets[i];
+      pk.age += dt;
+      const t = (pk.age - pk.delay) / pk.duration;
+      if (t < 0) { pk.sprite.visible = false; continue; }
+      pk.sprite.visible = true;
+      const u = Math.min(1, t);
+      pk.sprite.position.lerpVectors(pk.start, pk.end, u);
+      pk.sprite.position.y += Math.sin(Math.PI * u) * pk.arc;   // 포물선
+      const grow = Math.min(1, u * 7);
+      const shrink = u > 0.86 ? Math.max(0.2, 1 - (u - 0.86) / 0.14) : 1;
+      pk.sprite.scale.setScalar(0.85 * grow * shrink);
+      if (t >= 1) {
+        pk.alive = false;
+        scene.remove(pk.sprite);
+        if (pk.thumb) pk.thumb.dispose();
+        pk.material.dispose();
+        packets.splice(i, 1);
+        float('✨', pk.end.clone().add(new THREE.Vector3(0, 0.55, 0)), 0.5);   // 도착 반짝
+      }
+    }
+
     const nearDoor = workers.some((w) => w.walking && Math.abs(w.body.root.position.x - DOOR.x) < 1.6);
     const open = nearDoor ? -1.5 : 0;
     doorPivot.rotation.y += (open - doorPivot.rotation.y) * (1 - Math.exp(-dt * 8));
@@ -712,7 +824,7 @@ function createScene(THREE, initialStaff) {
   }
 
   return {
-    update(staff) {
+    update(staff, handoffs = []) {
       let order = 0;
       for (const w of workers) {
         const info = staff.find((s) => s.key === w.key);
@@ -720,6 +832,16 @@ function createScene(THREE, initialStaff) {
           w.set(info.state, info.state !== w.state ? order++ : 0);
           w.think(info.photo_id ?? null);
         }
+      }
+      if (!Array.isArray(handoffs) || !handoffs.length) return;
+      const maxId = handoffs.reduce((max, h) => Math.max(max, Number(h && h.id) || 0), 0);
+      if (maxId < lastHandoff) lastHandoff = 0;   // 서버가 다시 시작해 번호가 1부터 다시 시작한 경우
+      for (const h of handoffs) {
+        if (!h || typeof h.id !== 'number' || h.id <= lastHandoff) continue;
+        lastHandoff = h.id;
+        if (reducedMotion.matches) continue;   // 움직임 줄이기 설정이면 생략
+        if (h.at && Date.now() - new Date(h.at).getTime() > HANDOFF_MAX_AGE_MS) continue;
+        spawnHandoff(h);
       }
     },
     setRunning(on) {

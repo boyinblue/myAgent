@@ -18,6 +18,7 @@ import os
 import re
 import threading
 import time
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -36,6 +37,7 @@ import photos
 NAP_SECONDS = 5 * 60       # 작업이 끝난 뒤 자리에서 자는 시간
 LINGER_SECONDS = 20        # 몇 초 만에 끝나는 작업도 화면에 보이도록, 끝난 뒤 이만큼은 작업 중으로 봅니다
 CACHE_SECONDS = 2
+HANDOFF_MAX = 20           # 3D 사무실 전달 애니메이션용 최근 전달 기록 개수
 TRANSCODE_LOG = pix.PROJECT_ROOT / "logs" / "video_transcode.log"
 VIDEO_COMPAT_DIR = pix.PROJECT_ROOT / ".runtime" / "video_compat"
 
@@ -46,6 +48,8 @@ _seen_busy = {}            # 직원 -> 마지막으로 작업 중인 것을 본 
 _called = {}               # 직원 -> 화면에서 부른 시각
 _medium = {"at": 0.0, "ok": True, "storage": []}
 _lock = threading.Lock()
+_handoffs = deque(maxlen=HANDOFF_MAX)   # 최근 전달 이벤트 (포터 -> 픽셀·스크리베), 최신이 오른쪽
+_handoff_seq = 0
 
 
 def register_office_routes(app, is_authenticated, is_admin):
@@ -226,6 +230,25 @@ def _pixel_photo(conn):
     return row["id"] if row else None
 
 
+def _porter_photo(conn):
+    """Porter 가 받은 직전 사진·동영상 id (생각 말풍선에 넣을 미리보기).
+    받고 있는 중인 파일 대신 phone_uploads 에 가장 최근에 기록된(photos 와 sha256 으로 매칭되는) 것을 보여주고,
+    민감 사진은 _pixel_photo 와 똑같이 절대 알려주지 않습니다."""
+    if conn is None:
+        return None
+    tables = {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('phone_uploads', 'photos')")}
+    if len(tables) < 2:
+        return None
+    row = conn.execute(
+        f"""SELECT p.id, {photos.SENSITIVE_SQL} AS sensitive
+            FROM phone_uploads u JOIN photos p ON p.sha256 = u.sha256
+            ORDER BY u.uploaded_at DESC, u.rowid DESC LIMIT 1""").fetchone()
+    if row is None or row["sensitive"]:
+        return None
+    return row["id"]
+
+
 def _scout(conn):
     busy = _is_locked(pix.SCAN_LOCK, pix.scan_running)
     last = conn.execute("SELECT MAX(last_scan_finished_at) FROM media").fetchone()[0] if conn else None
@@ -286,16 +309,21 @@ def _scribe(conn):
     return busy, _epoch(last), _progress(photo_stt.STT_LOG) if busy else ""
 
 
+# 앉는 자리 순서: office.js 가 4칸씩 한 줄로 배치합니다 (0~3 = 첫째 줄, 4~7 = 둘째 줄).
+# Porter 는 Pixel 과 Scribe 사이에 앉아 양쪽으로 사진·동영상을 건넵니다.
 STAFF = [
     ("crawler", "Crawler", "콘텐츠 수집", _crawler),
     ("pixel", "Pixel", "이미지 분석", _pixel),
+    ("porter", "Porter", "아이폰 사진 접수", _porter),
+    ("scribe", "Scribe", "음성 자막", _scribe),
     ("scout", "Scout", "사진 스캔", _scout),
     ("reel", "Reel", "동영상 변환", _reel),
     ("cloud", "Cloud", "Drive 백업", _cloud),
-    ("porter", "Porter", "아이폰 사진 접수", _porter),
     ("echo", "Echo", "텔레그램 응대", _echo),
-    ("scribe", "Scribe", "음성 자막", _scribe),
 ]
+
+# 생각 말풍선에 보여줄 미리보기 사진 (작업 중일 때만). 직원 키 -> 사진 id 를 찾는 함수
+THINK_PHOTO = {"pixel": _pixel_photo, "porter": _porter_photo}
 
 
 def staff_state(busy, last_active, now):
@@ -306,6 +334,43 @@ def staff_state(busy, last_active, now):
     if idle < LINGER_SECONDS + NAP_SECONDS:
         return "sleeping", int(LINGER_SECONDS + NAP_SECONDS - idle)
     return "off", None
+
+
+def record_handoff(to, photo_id=None, kind="photo", sender="porter"):
+    """포터가 사진·동영상을 직원에게 건넨 일을 기록합니다 (3D 사무실 전달 애니메이션용).
+    to: ["pixel"] 또는 ["pixel", "scribe"]. 오래된 것부터 최근 HANDOFF_MAX 건까지 남습니다."""
+    global _handoff_seq
+    with _lock:
+        _handoff_seq += 1
+        event = {
+            "id": _handoff_seq, "from": sender, "to": list(to), "photo_id": photo_id,
+            "kind": "video" if kind == "video" else "photo",
+            "at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+        _handoffs.append(event)
+        _cache["at"] = 0.0
+        _cache["data"] = None
+    return dict(event)
+
+
+def _handoffs_view(conn):
+    """최근 전달 기록 사본. 민감 사진은 photo_id 를 숨깁니다 (기록된 뒤 민감으로 바뀐 경우에도)."""
+    items = []
+    for event in list(_handoffs):
+        item = dict(event)
+        item["to"] = list(event["to"])
+        if item["photo_id"] is not None:
+            photo_id = None
+            if conn is not None:
+                try:
+                    row = conn.execute(f"SELECT p.id FROM photos p WHERE p.id = ? AND NOT {photos.SENSITIVE_SQL}",
+                                       (item["photo_id"],)).fetchone()
+                    photo_id = row["id"] if row else None
+                except Exception:   # 민감 여부를 확인할 수 없으면 id 를 보여주지 않습니다
+                    photo_id = None
+            item["photo_id"] = photo_id
+        items.append(item)
+    return items
 
 
 def _collect():
@@ -323,15 +388,22 @@ def _collect():
             last = min(max(last, _seen_busy.get(key, 0.0)), now)
             # 불려 온 직원은 할 일이 없으면 바로 자기 시작하므로 작업 중으로 보이는 시간을 뺍니다
             state, leave_in = staff_state(busy, max(last, _called.get(key, 0.0) - LINGER_SECONDS), now)
+            photo_id = None
+            if busy and key in THINK_PHOTO:
+                try:
+                    photo_id = THINK_PHOTO[key](conn)
+                except Exception:   # 미리보기를 못 찾아도 직원 상태는 보여줍니다
+                    photo_id = None
             staff.append({
                 "key": key, "name": name, "role": role, "state": state, "detail": detail, "leave_in": leave_in,
                 "last_active": datetime.fromtimestamp(last).astimezone().isoformat(timespec="seconds") if last else None,
-                "photo_id": _pixel_photo(conn) if key == "pixel" and busy else None,
+                "photo_id": photo_id,
             })
+        handoffs = _handoffs_view(conn)
     finally:
         if conn is not None:
             conn.close()
-    return {"staff": staff, "nap_seconds": NAP_SECONDS, "storage": _storage()}
+    return {"staff": staff, "nap_seconds": NAP_SECONDS, "storage": _storage(), "handoffs": handoffs}
 
 
 @bp.route("/api/office")

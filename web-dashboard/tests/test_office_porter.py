@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""포터(Porter) 자리 이동 · 직전 사진 말풍선 · Pixel/Scribe 실제 전달 연동 테스트
+
+실행: python3 -m unittest discover -s web-dashboard/tests -v
+"""
+
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from PIL import Image
+
+WEB_DASHBOARD_DIR = Path(__file__).resolve().parents[1]
+if str(WEB_DASHBOARD_DIR) not in sys.path:
+    sys.path.insert(0, str(WEB_DASHBOARD_DIR))
+
+import app as dashboard_app  # noqa: E402
+import office  # noqa: E402
+import phone_upload  # noqa: E402
+import photo_ai  # noqa: E402
+import photo_index as pix  # noqa: E402
+import photo_stt  # noqa: E402
+
+TOKEN = "p" * 32
+
+
+def jpeg_bytes(color=(220, 120, 40)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 48), color).save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+def video_bytes(dest_dir: Path) -> bytes:
+    """작은 mp4 (1초). ffmpeg 가 없으면 ffprobe 도 없을 때 쓰는 더미 바이트."""
+    if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+        return b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64
+    out = dest_dir / "sample.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=64x64:d=1",
+         "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-shortest",
+         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(out)],
+        check=True, timeout=120)
+    return out.read_bytes()
+
+
+def reset_office_state():
+    """테스트 사이에 office 모듈의 전달 기록·캐시를 초기화합니다."""
+    office._handoffs.clear()
+    office._handoff_seq = 0
+    office._cache["data"] = None
+    office._cache["at"] = 0.0
+    office._seen_busy.clear()
+    office._called.clear()
+
+
+class PorterSeatTest(unittest.TestCase):
+    def test_pixel_porter_scribe_side_by_side(self):
+        keys = [row[0] for row in office.STAFF]
+        self.assertEqual(len(keys), len(set(keys)))
+        i = keys.index("pixel")
+        self.assertEqual(keys[i:i + 3], ["pixel", "porter", "scribe"], "포터는 픽셀과 스크리베 사이에 앉아야 합니다")
+
+        # office.js 의 자리 배치(COLUMNS 4칸씩 한 줄)와 맞는지: 셋이 같은 줄에 나란히
+        js = (WEB_DASHBOARD_DIR / "static" / "office.js").read_text(encoding="utf-8")
+        columns = re.search(r"const COLUMNS = \[([^\]]+)\]", js).group(1).split(",")
+        rows = re.search(r"const ROWS = \[([^\]]+)\]", js).group(1).split(",")
+        per_row = len(columns)
+        self.assertEqual(per_row, 4)
+        self.assertEqual(len(office.STAFF), per_row * len(rows))
+        self.assertEqual({idx // per_row for idx in (i, i + 1, i + 2)}, {i // per_row})
+
+        # office.js 에 모습(LOOKS)도 모두 있는지
+        for key in keys:
+            self.assertRegex(js, rf"\b{re.escape(key)}:\s*\{{ shirt:")
+
+
+class PorterPhotoTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.conn = pix.connect(Path(self.tmp.name) / "photo_index.db")
+        self.addCleanup(self.conn.close)
+        self.conn.executescript(phone_upload.SCHEMA)
+        self.conn.commit()
+
+    def add_photo(self, sha, media_type="image"):
+        cur = self.conn.execute(
+            "INSERT INTO photos (sha256, size_bytes, format, media_type, first_indexed_at) VALUES (?, 10, 'JPEG', ?, ?)",
+            (sha, media_type, pix.now_iso()))
+        self.conn.commit()
+        return cur.lastrowid
+
+    def add_upload(self, asset_id, sha, uploaded_at, rel_path="x.jpg"):
+        self.conn.execute(
+            """INSERT INTO phone_uploads (device_id, asset_id, sha256, rel_path, file_name, size_bytes, uploaded_at)
+               VALUES ('dev', ?, ?, ?, 'x.jpg', 10, ?)""", (asset_id, sha, rel_path, uploaded_at))
+        self.conn.commit()
+
+    def test_returns_latest_uploaded_photo_matched_with_photos(self):
+        a = self.add_photo("a" * 64)
+        b = self.add_photo("b" * 64, media_type="video")
+        self.add_upload("asset-a", "a" * 64, "2026-12-19T01:00:00+00:00")
+        self.add_upload("asset-b", "b" * 64, "2026-12-19T01:00:05+00:00", rel_path=None)   # 같은 내용 중복
+        # photos 에 아직 없는(인덱싱 전) 업로드가 더 최근에 있어도 건너뛰고 매칭되는 최신 사진
+        self.add_upload("asset-c", "c" * 64, "2026-12-19T01:00:09+00:00")
+        self.assertEqual(office._porter_photo(self.conn), b)
+
+    def test_sensitive_latest_upload_is_never_returned(self):
+        a = self.add_photo("a" * 64)
+        b = self.add_photo("b" * 64)
+        self.add_upload("asset-a", "a" * 64, "2026-12-19T01:00:00+00:00")
+        self.add_upload("asset-b", "b" * 64, "2026-12-19T01:00:05+00:00")
+        pix.mark_sensitive(self.conn, ["b" * 64])
+        self.conn.commit()
+        self.assertIsNone(office._porter_photo(self.conn))
+        # 민감 사진이 지난 뒤 새 사진이 오면 그 사진은 보여줍니다
+        c = self.add_photo("c" * 66)
+        self.add_upload("asset-c", "c" * 66, "2026-12-19T01:00:10+00:00")
+        self.assertEqual(office._porter_photo(self.conn), c)
+        # 지난 민감 사진은 그대로 숨김 상태
+        self.assertNotEqual(office._porter_photo(self.conn), a)
+        self.assertNotEqual(office._porter_photo(self.conn), b)
+
+    def test_no_table_or_no_connection_returns_none(self):
+        self.assertIsNone(office._porter_photo(None))
+        other = pix.connect(Path(self.tmp.name) / "other.db")
+        self.addCleanup(other.close)
+        self.assertIsNone(office._porter_photo(other))
+
+
+class OfficeApiTest(unittest.TestCase):
+    def setUp(self):
+        reset_office_state()
+        self.addCleanup(reset_office_state)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.db_path = Path(self.tmp.name) / "photo_index.db"
+        conn = pix.connect(self.db_path)
+        conn.executescript(phone_upload.SCHEMA)
+        now = pix.now_iso()
+        self.image_id = conn.execute(
+            "INSERT INTO photos (sha256, size_bytes, format, media_type, first_indexed_at) VALUES (?, 10, 'JPEG', 'image', ?)",
+            ("a" * 64, now)).lastrowid
+        self.video_id = conn.execute(
+            "INSERT INTO photos (sha256, size_bytes, format, media_type, first_indexed_at) VALUES (?, 10, 'MP4', 'video', ?)",
+            ("b" * 64, now)).lastrowid
+        conn.execute(
+            """INSERT INTO phone_uploads (device_id, asset_id, sha256, rel_path, file_name, size_bytes, uploaded_at)
+               VALUES ('dev', 'asset-video', ?, 'iPhone/iPhone/2026/12/CLIP.MP4', 'CLIP.MP4', 10, ?)""",
+            ("b" * 64, now))
+        conn.commit()
+        conn.close()
+
+        def fresh_db():
+            c = pix.connect(self.db_path)
+            c.executescript(phone_upload.SCHEMA)
+            return c, {}
+
+        self.client = dashboard_app.app.test_client()
+        patches = [
+            mock.patch.object(office.photos, "_db", side_effect=fresh_db),
+            mock.patch.object(office, "_storage", return_value=[]),
+            mock.patch.object(office, "_medium_connected", return_value=False),
+            mock.patch.object(office, "_is_locked", side_effect=lambda path, fallback: path == photo_ai.AI_LOCK),
+            mock.patch.object(photo_ai, "current_photo", return_value=self.video_id),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def get_office(self):
+        with mock.patch.dict(os.environ, {"DASHBOARD_LOCAL_MODE": "1"}):
+            resp = self.client.get("/api/office", environ_base={"REMOTE_ADDR": "127.0.0.1"})
+        self.assertEqual(resp.status_code, 200)
+        return resp.get_json()
+
+    def test_office_api_includes_porter_photo_and_handoffs(self):
+        event = office.record_handoff(["pixel", "scribe"], photo_id=self.video_id, kind="video")
+        data = self.get_office()
+
+        self.assertIn("handoffs", data)
+        self.assertEqual(len(data["handoffs"]), 1)
+        h = data["handoffs"][0]
+        self.assertEqual(h["id"], event["id"])
+        self.assertEqual(h["from"], "porter")
+        self.assertEqual(h["to"], ["pixel", "scribe"])
+        self.assertEqual(h["photo_id"], self.video_id)
+        self.assertEqual(h["kind"], "video")
+        self.assertTrue(h["at"])
+
+        by_key = {s["key"]: s for s in data["staff"]}
+        self.assertEqual(by_key["porter"]["state"], "working")
+        self.assertEqual(by_key["porter"]["photo_id"], self.video_id)       # 직전에 받은 사진
+        self.assertEqual(by_key["pixel"]["state"], "working")
+        self.assertEqual(by_key["pixel"]["photo_id"], self.video_id)
+        # 직원 자리 순서도 pixel - porter - scribe
+        keys = [s["key"] for s in data["staff"]]
+        i = keys.index("pixel")
+        self.assertEqual(keys[i:i + 3], ["pixel", "porter", "scribe"])
+
+    def test_sensitive_photo_hidden_in_handoff_and_porter_bubble(self):
+        office.record_handoff(["pixel", "scribe"], photo_id=self.video_id, kind="video")
+        conn = pix.connect(self.db_path)
+        try:
+            pix.mark_sensitive(conn, ["b" * 64])
+            conn.commit()
+        finally:
+            conn.close()
+        office._cache["data"] = None
+
+        data = self.get_office()
+        by_key = {s["key"]: s for s in data["staff"]}
+        self.assertIsNone(by_key["porter"]["photo_id"])
+        self.assertIsNone(by_key["pixel"]["photo_id"])
+        self.assertEqual(data["handoffs"][0]["photo_id"], None)
+        self.assertEqual(data["handoffs"][0]["kind"], "video")       # 전달 사실은 남기되 사진 id 는 숨김
+
+    def test_handoff_ring_buffer_keeps_last_20(self):
+        for n in range(25):
+            office.record_handoff(["pixel"], photo_id=n, kind="photo")
+        self.assertEqual(len(office._handoffs), office.HANDOFF_MAX)
+        self.assertEqual([h["id"] for h in office._handoffs], list(range(6, 26)))
+
+
+class PhoneUploadDispatchTest(unittest.TestCase):
+    """실제 /api/phone/upload 로 올려서 인덱싱 → Pixel/Scribe 전달까지."""
+
+    def setUp(self):
+        reset_office_state()
+        self.addCleanup(reset_office_state)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.media = self.root / "media"
+        self.media.mkdir()
+        self.db_path = self.root / "photo_index.db"
+        config = self.root / "config.json"
+        config.write_text(json.dumps({
+            "photo_index": {
+                "db": str(self.db_path),
+                "media": [{"name": "TestMedia", "path": str(self.media), "allow_root_filesystem": True}],
+            },
+            "phone_upload": {"dir": "iPhone", "medium": "TestMedia"},
+            "photo_ai": {"base_url": "http://127.0.0.1:9/v1", "model": "", "skip_sensitive": False},
+            "photo_stt": {"model": "whisper-large-v3-turbo", "language": "ko"},
+        }), encoding="utf-8")
+
+        self.patches = [
+            mock.patch.object(pix, "CONFIG_PATH", config),
+            mock.patch.dict(os.environ, {"PHONE_UPLOAD_TOKEN": TOKEN}),
+            mock.patch.object(photo_ai, "start_background"),
+            mock.patch.object(photo_stt, "start_background"),
+            mock.patch.object(office, "record_handoff"),
+            mock.patch.object(phone_upload, "_lock_held", return_value=False),
+        ]
+        for p in self.patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.ai_start = photo_ai.start_background
+        self.stt_start = photo_stt.start_background
+        self.handoff = office.record_handoff
+        self.lock_held = phone_upload._lock_held
+        self.client = dashboard_app.app.test_client()
+
+    def upload(self, data, asset_id, file_name, created="2026-12-19T09:00:00+09:00"):
+        headers = {
+            "Authorization": f"Bearer {TOKEN}",
+            "X-Device-Id": "device-1",
+            "X-Device-Name": "iPhone",
+            "X-Asset-Id": asset_id,
+            "X-File-Name": file_name,
+            "X-Created-At": created,
+            "X-Content-Sha256": hashlib.sha256(data).hexdigest(),
+        }
+        return self.client.put("/api/phone/upload", data=data, headers=headers,
+                               content_type="application/octet-stream")
+
+    def db(self):
+        conn = pix.connect(self.db_path)
+        conn.executescript(phone_upload.SCHEMA)
+        return conn
+
+    def test_image_upload_indexes_and_dispatches_to_pixel_only(self):
+        resp = self.upload(jpeg_bytes(), "asset-img-1", "IMG_0001.JPG")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.get_json()
+        self.assertEqual(body["status"], "saved")
+        self.assertTrue(body["path"].startswith("iPhone/iPhone/2026/12/"))
+
+        conn = self.db()
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM photos").fetchone()[0], 1)
+            row = conn.execute("SELECT id, media_type, error FROM photos").fetchone()
+            self.assertEqual(row["media_type"], "image")
+            self.assertIsNone(row["error"])
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM photo_files WHERE photo_id = ? AND missing = 0",
+                                          (row["id"],)).fetchone()[0], 1)
+            # 실제로 Pixel 이 처리할 목록(photo_ai.todo)에 들어 있는지
+            todo_ids = [r["id"] for r in photo_ai.todo(conn, photo_ai.load_ai_config())]
+            self.assertIn(row["id"], todo_ids)
+        finally:
+            conn.close()
+
+        self.ai_start.assert_called_once_with()
+        self.stt_start.assert_not_called()
+        self.handoff.assert_called_once_with(["pixel"], photo_id=row["id"], kind="photo")
+
+    def test_video_upload_indexes_and_dispatches_to_pixel_and_scribe(self):
+        resp = self.upload(video_bytes(self.root), "asset-vid-1", "CLIP_0001.MP4")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["status"], "saved")
+
+        conn = self.db()
+        try:
+            row = conn.execute("SELECT id, media_type, error FROM photos").fetchone()
+            self.assertEqual(row["media_type"], "video")
+            self.assertIsNone(row["error"])
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM photo_files WHERE photo_id = ? AND missing = 0",
+                                          (row["id"],)).fetchone()[0], 1)
+            todo_ai = [r["id"] for r in photo_ai.todo(conn, photo_ai.load_ai_config())]
+            todo_stt = [r["id"] for r in photo_stt.todo(conn, photo_stt.load_stt_config())]
+            self.assertIn(row["id"], todo_ai)
+            self.assertIn(row["id"], todo_stt)
+        finally:
+            conn.close()
+
+        self.ai_start.assert_called_once_with()
+        self.stt_start.assert_called_once_with()
+        self.handoff.assert_called_once_with(["pixel", "scribe"], photo_id=row["id"], kind="video")
+
+    def test_upload_ok_when_job_already_running(self):
+        self.lock_held.return_value = True
+        resp = self.upload(video_bytes(self.root), "asset-vid-2", "CLIP_0002.MP4")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["status"], "saved")
+        self.ai_start.assert_not_called()      # 이미 작업 중이면 중복 실행하지 않음
+        self.stt_start.assert_not_called()
+        self.handoff.assert_called_once()       # 전달 사실은 남김
+        self.assertEqual(self.handoff.call_args.args[0], ["pixel", "scribe"])
+
+    def test_upload_ok_when_trigger_raises(self):
+        self.ai_start.side_effect = OSError("systemd-run 없음")
+        self.stt_start.side_effect = OSError("ffmpeg 없음")
+        resp = self.upload(video_bytes(self.root), "asset-vid-3", "CLIP_0003.MP4")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["status"], "saved")
+        self.handoff.assert_called_once()
+
+    def test_upload_ok_when_indexing_raises(self):
+        with mock.patch.object(phone_upload, "_index_saved", side_effect=RuntimeError("DB 잠김")):
+            resp = self.upload(jpeg_bytes(), "asset-img-2", "IMG_0002.JPG")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["status"], "saved")
+        self.ai_start.assert_not_called()
+        self.handoff.assert_not_called()
+
+    def test_already_and_duplicate_do_not_dispatch_again(self):
+        data = jpeg_bytes()
+        self.assertEqual(self.upload(data, "asset-img-3", "IMG_0003.JPG").get_json()["status"], "saved")
+        self.ai_start.assert_called_once()
+        self.handoff.assert_called_once()
+
+        # 같은 자산(같은 기기·asset_id)을 다시 보냄
+        again = self.upload(data, "asset-img-3", "IMG_0003.JPG")
+        self.assertEqual(again.status_code, 200)
+        self.assertEqual(again.get_json()["status"], "already")
+        # 다른 자산이지만 같은 내용
+        dup = self.upload(data, "asset-img-4", "IMG_0003.JPG")
+        self.assertEqual(dup.status_code, 200)
+        self.assertEqual(dup.get_json()["status"], "duplicate")
+        self.ai_start.assert_called_once()
+        self.handoff.assert_called_once()
+
+
+class IndexFileRegressionTest(unittest.TestCase):
+    """스캔 리팩터링(index_file 공용) 회귀: 전체 스캔과 단일 파일 인덱싱이 같은 규칙으로 동작."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.media = self.root / "media"
+        self.media.mkdir()
+        self.config = self.root / "config.json"
+        self.config.write_text(json.dumps({
+            "photo_index": {
+                "db": str(self.root / "photo_index.db"),
+                "media": [{"name": "TestMedia", "path": str(self.media), "allow_root_filesystem": True}],
+            },
+        }), encoding="utf-8")
+        p = mock.patch.object(pix, "CONFIG_PATH", self.config)
+        p.start()
+        self.addCleanup(p.stop)
+        self.conn = pix.connect(self.root / "photo_index.db")
+        self.addCleanup(self.conn.close)
+        self.cfg = pix.load_config()
+        self.m = self.cfg["media"][0]
+
+    def test_scan_medium_and_index_file(self):
+        (self.media / "IMG_0001.JPG").write_bytes(jpeg_bytes())
+        pix.scan_medium(self.conn, self.m, self.cfg)
+        rows = self.conn.execute("SELECT p.id, p.media_type, f.rel_path FROM photos p "
+                                 "JOIN photo_files f ON f.photo_id = p.id").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["media_type"], "image")
+        self.assertEqual(rows[0]["rel_path"], "IMG_0001.JPG")
+
+        # 두 번째 파일은 단일 파일 인덱싱 헬퍼로 (아이폰 업로드가 쓰는 경로)
+        second = self.media / "IMG_0002.JPG"
+        second.write_bytes(jpeg_bytes((30, 200, 90)))
+        media_id = self.conn.execute("SELECT id FROM media WHERE name = 'TestMedia'").fetchone()["id"]
+        photo_id = pix.index_file(self.conn, self.cfg, self.m, self.media.resolve(), media_id, second)
+        self.assertTrue(photo_id)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM photos").fetchone()[0], 2)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM photo_files").fetchone()[0], 2)
+
+        # 다시 전체 스캔해도 같은 파일은 변경 없음으로 넘어감
+        pix.scan_medium(self.conn, self.m, self.cfg)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM photos").fetchone()[0], 2)
+        self.assertEqual(self.conn.execute("SELECT SUM(missing) FROM photo_files").fetchone()[0], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

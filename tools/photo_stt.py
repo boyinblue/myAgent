@@ -180,14 +180,29 @@ def start_background():
 
 
 def cmd_run(conn, cfg, pcfg, args):
+    """목록을 다 인식하면 그사이 포터 등으로 새로 들어온 동영상이 있는지 다시 보고, 있으면 이어서 합니다."""
     check_model(cfg)
-    rows = todo(conn, cfg, args.redo)
-    if args.limit:
-        rows = rows[:args.limit]
+    tried = set()
+    while True:
+        rows = [r for r in todo(conn, cfg, args.redo) if r["id"] not in tried]
+        if args.limit:
+            rows = rows[:args.limit]
+        if not rows and tried:
+            return
+        tried.update(r["id"] for r in rows)
+        if not _run_rows(conn, cfg, pcfg, args, rows):
+            return
+        if args.limit or not rows:
+            return
+
+
+def _run_rows(conn, cfg, pcfg, args, rows):
+    """rows 를 차례로 인식합니다. 중간에 멈추면 False."""
     print(f"[*] 모델 {cfg['stt_model']} 로 동영상 {len(rows)}개 음성 인식 (합계 {sum(r['duration'] or 0 for r in rows) / 60:.0f}분 분량)",
           flush=True)
     roots = pix._connected_roots(pcfg)
     done = spoken = failed = no_source = streak = 0
+    finished = True
     t0 = time.time()
     for n, row in enumerate(rows, 1):
         src = _source(conn, roots, row)
@@ -201,16 +216,19 @@ def cmd_run(conn, cfg, pcfg, args):
         except LLMError as exc:
             if exc.fatal:
                 print(f"[!] 중단: {exc}", flush=True)
+                finished = False
                 break
             failed += 1
             streak += 1
             print(f"[!] {row['id']} ({src.name}): {exc}", flush=True)
             if streak >= STOP_AFTER_CONSECUTIVE_FAILURES:
                 print(f"[!] {streak}개 연속 실패해 중단합니다.", flush=True)
+                finished = False
                 break
         if n % 10 == 0:
             print(f"[*] {n}/{len(rows)} 완료 {done} (말소리 있음 {spoken}), 실패 {failed}, 매체 없음 {no_source}", flush=True)
     print(f"[+] 음성 인식 끝 ({time.time() - t0:.0f}초): 완료 {done} (말소리 있음 {spoken}), 실패 {failed}, 매체 없음 {no_source}")
+    return finished
 
 
 def cmd_one(conn, cfg, pcfg, photo_id):

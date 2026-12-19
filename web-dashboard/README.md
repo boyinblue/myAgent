@@ -81,6 +81,9 @@ myAgent/
 | Scribe | 동영상 음성 자막 | `.runtime/photo_stt.lock` |
 
 Pixel이 분석하는 동안에는 지금 보고 있는 사진을 작게 줄여 생각 말풍선에 보여줍니다 (`.runtime/photo_ai_current`에 적힌 사진, 민감 사진은 제외).
+Porter는 받고 있는 사진 대신 직전에 받은 사진·동영상을 생각 말풍선에 보여줍니다 (`phone_uploads`에서 가장 최근 것, 민감 사진은 제외).
+아이폰 앱이 새 사진·동영상을 보내면 Porter가 바로 인덱싱해 `Pixel`(동영상은 `Scribe`도)에게 건네고, 3D 사무실에서 Porter 책상에서 대상 직원 책상으로 패킷이 날아갑니다.
+동시에 `photo_ai`(AI 분석)·`photo_stt`(동영상 음성 인식)가 실제로 돌고, 이미 작업 중이면 중복 실행하지 않습니다. 자리는 `Pixel`–`Porter`–`Scribe` 순으로 나란히 앉습니다.
 
 자리(또는 목록의 "부르기")를 누르면 그 서비스를 바로 시작합니다. 할 일이 없으면 와서 자다가 5분 뒤 퇴근합니다.
 Crawler·Porter·Echo 외에는 관리자 로그인이 필요합니다. Porter와 Echo는 각각 아이폰 앱과 텔레그램에서 일이 들어와야 합니다.
