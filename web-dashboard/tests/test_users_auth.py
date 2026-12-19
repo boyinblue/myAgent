@@ -77,6 +77,13 @@ class UsersAuthTest(unittest.TestCase):
             sess["role"] = "user"
             sess["admin_authenticated"] = False
 
+    def header_user_badge(self, html):
+        """헤더 오른쪽 로그인 사용자 표시(#userBadge) 블록만 잘라냅니다."""
+        start = html.index('id="userBadge"')
+        start = html.rfind("<", 0, start)
+        end = html.index("</span>", start) + len("</span>")
+        return html[start:end]
+
     # ---- 1. 첫 페이지 로그인 창 ----
 
     def test_first_page_is_login_screen_with_username_and_password(self):
@@ -280,7 +287,25 @@ class UsersAuthTest(unittest.TestCase):
         # 로그인한 사용자 표시와 로그아웃 버튼은 있습니다
         self.assertIn("로그아웃", html)
         self.assertIn("일반 사용자", html)
-        self.assertIn(">일반<", html)
+        # 헤더 사용자 표시에는 일반·관리자 역할 꼬리표가 없습니다
+        badge = self.header_user_badge(html)
+        self.assertIn("일반 사용자", badge)
+        self.assertNotIn("user-role", badge)
+        self.assertNotIn(">일반<", badge)
+        self.assertNotIn(">관리자<", badge)
+
+    def test_env_admin_header_shows_username_admin_without_display_name(self):
+        with mock.patch.dict(os.environ, {"DASHBOARD_ADMIN_USERNAME": "admin",
+                                          "DASHBOARD_ADMIN_PASSWORD": "env-secret-pw-9"}):
+            self.assertEqual(self.login("admin", "env-secret-pw-9").status_code, 200)
+            resp = self.request("get", "/dashboard")
+        self.assertEqual(resp.status_code, 200)
+        badge = self.header_user_badge(resp.get_data(as_text=True))
+        self.assertIn(">admin<", badge)
+        self.assertNotIn("환경변수 관리자", badge)
+        self.assertNotIn("user-role", badge)
+        self.assertNotIn(">일반<", badge)
+        self.assertNotIn(">관리자<", badge)
 
     def test_admin_dashboard_shows_photo_manage_menu_panel_and_user_admin(self):
         self.make_db_user("boss", "boss-pw-123", role="admin", display_name="대표 관리자")

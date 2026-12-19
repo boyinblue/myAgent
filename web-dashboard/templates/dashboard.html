@@ -41,8 +41,6 @@
     .header-user { position: absolute; top: 12px; right: 16px; display: flex; align-items: center; gap: 6px; }
     .user-badge { display: inline-flex; align-items: center; gap: 4px; padding: 6px 10px; font-size: 13px; background: rgba(255,255,255,0.18); color: #fff; border: 1px solid rgba(255,255,255,0.45); border-radius: 999px; max-width: 280px; white-space: nowrap; }
     .user-badge b { overflow: hidden; text-overflow: ellipsis; }
-    .user-role { padding: 1px 6px; border-radius: 999px; font-size: 11px; font-weight: 700; background: rgba(255,255,255,0.28); color: #fff; }
-    .user-role.admin { background: #fbbf24; color: #78350f; }
     .logout-btn { padding: 6px 12px; font-size: 13px; background: rgba(15,23,42,0.28); color: #fff; border: 1px solid rgba(255,255,255,0.45); border-radius: 8px; cursor: pointer; white-space: nowrap; }
     .logout-btn:hover { background: rgba(15,23,42,0.42); }
     /* Settings 탭: 👥 사용자 계정 관리 (관리자 전용) */
@@ -1553,7 +1551,6 @@
       .session-btn { position: static; margin-top: 0; padding: 5px 10px; font-size: 12px; white-space: nowrap; flex: none; }
       .header-user { position: static; flex: none; gap: 4px; }
       .user-badge { padding: 4px 8px; font-size: 11.5px; max-width: 130px; }
-      .user-role { font-size: 10px; padding: 1px 5px; }
       .logout-btn { padding: 5px 8px; font-size: 11.5px; }
       .user-admin-panel { padding: 10px; }
       .user-create-form input, .user-create-form select { flex: 1 1 100%; }
@@ -1759,8 +1756,7 @@
       </h1>
       <p>콘텐츠 크롤링 관리 및 통계</p>
       <div class="header-user" id="headerUser">
-        <span class="user-badge" id="userBadge" title="로그인한 사용자">👤 <b id="userName">{{ (current_user.display_name or current_user.username) if current_user else '' }}</b>
-          {% if is_admin_user %}<span class="user-role admin">관리자</span>{% else %}<span class="user-role">일반</span>{% endif %}
+        <span class="user-badge" id="userBadge" title="로그인한 사용자">👤 <b id="userName">{{ current_user.username if current_user and current_user.source == 'env' else ((current_user.display_name or current_user.username) if current_user else '') }}</b>
         </span>
         <button type="button" class="logout-btn" id="logoutBtn" onclick="logoutSession()">로그아웃</button>
       </div>
