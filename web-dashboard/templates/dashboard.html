@@ -122,6 +122,10 @@
     .photo-mode { background: #e2e8f0; color: #334155; }
     .photo-mode.active { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: #fff; }
     .photo-admin { display: inline-flex; gap: 8px; align-items: center; margin-left: 12px; font-size: 13px; color: #475569; }
+    /* 모바일 전용 UI(가로 스크롤 모드 줄 · 필터 접기 바). 데스크톱에서는 기존 구조 그대로 보이도록 wrapper 는 display: contents, 액션 바는 숨김 */
+    .photo-mode-scroll, .photo-sort-group { display: contents; }
+    .photo-mobile-bar, .photo-filter-toggle { display: none; }
+    .pm-short { display: none; }
     .photo-filters select, .photo-filters input { padding: 6px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; }
     .photo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
     .photo-cell { position: relative; aspect-ratio: 1; background: #f1f5f9; border-radius: 6px; overflow: hidden; cursor: pointer; }
@@ -1337,17 +1341,25 @@
     }
 
     @media (max-width: 768px) {
-      .primary-tabs {
-        grid-template-columns: repeat(2, 1fr);
-      }
+      body { padding: 8px; }
 
-      .brand-title {
-        align-items: flex-start;
-      }
+      /* 상단 헤더: 제목 + 로그인 버튼 한 줄 */
+      header { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; text-align: left; }
+      header h1 { flex: 1 1 auto; font-size: 16px; margin-bottom: 0; min-width: 0; overflow: hidden; }
+      header p { display: none; }
+      .brand-title { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
+      .brand-mark { width: 30px; height: 30px; border-radius: 9px; flex: none; }
+      .brand-mark::before { width: 17px; height: 19px; border-radius: 5px; }
+      .brand-copy { align-items: flex-start; min-width: 0; overflow: hidden; }
+      .brand-copy > span:last-child { display: block; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .brand-kicker { display: none; }
+      .session-btn { position: static; margin-top: 0; padding: 5px 10px; font-size: 12px; white-space: nowrap; flex: none; }
 
-      .brand-copy {
-        align-items: flex-start;
-      }
+      /* 상단 메뉴: 가로 스크롤 한 줄 pill */
+      .primary-tabs { display: flex; flex-wrap: nowrap; gap: 6px; padding: 8px 10px; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
+      .primary-tabs::-webkit-scrollbar { display: none; }
+      .primary-tab { flex: 0 0 auto; white-space: nowrap; padding: 7px 13px; font-size: 13px; border-radius: 999px; background: #fff; border: 1px solid #e2e8f0; }
+      .primary-tab.active { color: #fff; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); border-color: transparent; }
 
       .post-layout {
         grid-template-columns: 1fr;
@@ -1374,10 +1386,9 @@
       .history-date button { padding: 2px 0; }
       .history-who span { display: block; }
       .history-copy p { -webkit-line-clamp: 1; }
-      .home-side { order: -1; }
+      .home-side { order: 1; }
       .home-photos .photo-cap span { white-space: normal; }   /* 좁은 칸: 날짜와 시간을 두 줄로 */
       .office-stage { aspect-ratio: 4 / 3; }
-      .session-btn { position: static; margin-top: 12px; }
       .office-tag { font-size: 10px; padding: 1px 5px; }
       .office-staff .st { white-space: normal; }
 
@@ -1388,6 +1399,75 @@
       .calendar-day {
         min-height: 64px;
       }
+
+      /* 사진 탭: 여백을 줄이고 제목·요약 카드를 슬림하게 */
+      #tab-photos .tab-heading { padding: 12px 10px 4px; }
+      #tab-photos .tab-heading h2 { font-size: 20px; }
+      #tab-photos .tab-heading p { margin-top: 2px; font-size: 12px; }
+      #tab-photos .photo-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-top: 8px; }
+      #tab-photos .photo-stat { padding: 7px 9px; border-radius: 8px; }
+      #tab-photos .photo-stat .lbl { font-size: 11px; }
+      #tab-photos .photo-stat .num { font-size: 17px; }
+      #tab-photos .photo-stat .sub { font-size: 10px; margin-top: 2px; }
+      #tab-photos .photo-stats .photo-stat:nth-child(3):not(.wide) { grid-column: 1 / -1; }
+      #tab-photos .photo-years { height: 34px; }
+      #tab-photos .photo-panel { padding: 8px 8px 24px; }
+      .photo-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+      #tab-photos #photoResults .photo-result-count { display: none; }   /* 장수는 위 액션 바에 이미 보입니다 */
+
+      /* 사진 모드 버튼: 컴팩트하게 가로 스크롤 한 줄 (같은 줄 오른쪽에 자물쇠·관리자) */
+      #photoMainPanel .photo-modes { flex-wrap: nowrap; gap: 6px; align-items: center; margin-bottom: 8px; }
+      #photoMainPanel .photo-mode-scroll { display: flex; flex: 1 1 auto; min-width: 0; flex-wrap: nowrap; align-items: center; gap: 6px; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; padding: 1px; }
+      #photoMainPanel .photo-mode-scroll::-webkit-scrollbar { display: none; }
+      #photoMainPanel .photo-mode,
+      #photoMainPanel .photo-manage-open { flex: 0 0 auto; white-space: nowrap; padding: 6px 10px; font-size: 12px; line-height: 1.25; border-radius: 999px; }
+      #photoMainPanel .photo-admin { margin-left: 0; gap: 4px; flex: none; }
+      #photoMainPanel .photo-admin button { padding: 6px 8px; font-size: 12px; line-height: 1.25; border-radius: 999px; }
+      #photoMainPanel .photo-admin .pm-full { display: none; }
+      #photoMainPanel .photo-admin .pm-short { display: inline; }
+      #photoMainPanel .photo-lock { margin-left: 0; flex: none; font-size: 13px; padding: 3px 8px; line-height: 1.3; }
+      #photoAdminLoginBtn { margin-left: 0 !important; flex: none; padding: 6px 9px; font-size: 11px; line-height: 1.25; border-radius: 999px; }
+
+      /* 모드 버튼 아래 한 줄 액션 바: 필터 토글 · 셔플 · 검색 · 장수 */
+      #photoMainPanel .photo-mobile-bar { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; min-width: 0; }
+      #photoMainPanel .photo-filter-toggle { display: inline-flex; align-items: center; gap: 2px; flex: none; padding: 6px 11px; font-size: 12px; line-height: 1.25; white-space: nowrap; border-radius: 999px; background: #eef2ff; color: #3730a3; border: 1px solid #c7d2fe; }
+      #photoMainPanel .photo-filter-toggle.has-active { background: #4f46e5; color: #fff; border-color: #4f46e5; }
+      #photoMainPanel .photo-filter-toggle[aria-expanded="true"] { background: #e2e8f0; color: #1e293b; border-color: #cbd5e1; }
+      #photoMainPanel .photo-mobile-icon-btn { flex: none; padding: 5px 9px; font-size: 13px; line-height: 1.25; border-radius: 999px; background: #fff; color: #334155; border: 1px solid #cbd5e1; }
+      #photoMainPanel .photo-mobile-count { margin-left: auto; font-size: 12px; color: #475569; white-space: nowrap; font-variant-numeric: tabular-nums; }
+
+      /* 필터: 기본은 접고, 펼치면 2열 컴팩트 그리드 */
+      #photoMainPanel.mobile-filters-closed .photo-filters { display: none !important; }
+      #photoMainPanel .photo-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; align-items: stretch; margin-bottom: 8px; }
+      #photoMainPanel .photo-filters > * { min-width: 0; width: 100%; }
+      #photoMainPanel .photo-filters select,
+      #photoMainPanel .photo-filters input[type="search"],
+      #photoMainPanel .photo-filters input[type="date"] { width: 100%; min-width: 0; height: 34px; padding: 5px 7px; font-size: 12px; }
+      #photoMainPanel .photo-filters input[type="checkbox"] { width: auto; height: auto; flex: none; }
+      #photoMainPanel .photo-filters .photo-liked,
+      #photoMainPanel .photo-filters .photo-tag-mine { display: flex; align-items: center; gap: 4px; height: 34px; padding: 0 8px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; font-size: 12px; white-space: nowrap; overflow: hidden; }
+      #photoFilters { grid-auto-flow: dense; }
+      #photoYear { order: 1; }
+      #photoMonth { order: 2; }
+      #photoType { order: 3; }
+      #photoCamera { order: 4; }
+      #photoFolder { order: 5; }
+      #photoTag { order: 6; }
+      #photoHas { order: 7; }
+      .photo-liked { order: 8; }
+      #photoMainPanel .photo-sort-group { display: flex; align-items: center; gap: 4px; order: 9; grid-column: 1 / -1; min-width: 0; }
+      #photoMainPanel .photo-sort-group select { flex: 1 1 auto; min-width: 0; width: auto; }
+      #photoMainPanel .photo-sort-group button { flex: none; width: 38px; height: 34px; padding: 0; font-size: 13px; border-radius: 6px; background: #fff; color: #334155; border: 1px solid #cbd5e1; display: inline-flex; align-items: center; justify-content: center; }
+      #photoQuery { order: 10; grid-column: 1 / -1; }
+      #photoMainPanel .photo-range { order: 11; grid-column: 1 / -1; display: flex; align-items: center; gap: 4px; width: 100%; min-width: 0; font-size: 12px; }
+      #photoMainPanel .photo-range input[type="date"] { flex: 1 1 0; min-width: 0; width: auto; }
+      #photoFiltersResetBtn { order: 12; grid-column: 1 / -1; height: 34px; padding: 0 10px; font-size: 12px; border-radius: 6px; }
+      #photoDirChip { order: 13; grid-column: 1 / -1; }
+      #photoDirChip:empty { display: none; }
+      #photoMainPanel #photoFolderFilters { grid-template-columns: minmax(0, 1fr) auto; }
+      #photoMainPanel #photoTagFilters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      #photoTagQuery { grid-column: 1 / -1; }
+      #photoMainPanel .photo-tag-mine { grid-column: 1 / -1; }
     }
 
     canvas {
@@ -1536,19 +1616,27 @@
         <p id="photoSummary">연결된 매체의 사진을 촬영일·카메라·폴더별로 봅니다.</p>
         <div id="photoStats" class="photo-stats"></div>
       </div>
-      <div class="photo-panel">
+      <div class="photo-panel mobile-filters-closed" id="photoMainPanel">
         <div class="photo-modes">
-          <button type="button" class="photo-mode active" data-mode="all" onclick="setPhotoMode('all')">전체</button>
-          <button type="button" class="photo-mode" data-mode="days" onclick="setPhotoMode('days')">📅 하루씩</button>
-          <button type="button" class="photo-mode" data-mode="folders" onclick="setPhotoMode('folders')">📁 폴더</button>
-          <button type="button" class="photo-mode" data-mode="tags" onclick="setPhotoMode('tags')">🏷 태그</button>
-          <button type="button" class="photo-mode" data-mode="map" onclick="setPhotoMode('map')">🗺 지도</button>
-          <button type="button" class="photo-manage-open" id="photoManageOpenBtn" onclick="openPhotoManagePage()" title="같은 사진 정리 · 비슷한 사진 정리 · 휴지통 · 스캔">🛠 사진 관리</button>
+          <div class="photo-mode-scroll">
+            <button type="button" class="photo-mode active" data-mode="all" onclick="setPhotoMode('all')">전체</button>
+            <button type="button" class="photo-mode" data-mode="days" onclick="setPhotoMode('days')">📅 하루씩</button>
+            <button type="button" class="photo-mode" data-mode="folders" onclick="setPhotoMode('folders')">📁 폴더</button>
+            <button type="button" class="photo-mode" data-mode="tags" onclick="setPhotoMode('tags')">🏷 태그</button>
+            <button type="button" class="photo-mode" data-mode="map" onclick="setPhotoMode('map')">🗺 지도</button>
+            <button type="button" class="photo-manage-open" id="photoManageOpenBtn" onclick="openPhotoManagePage()" title="같은 사진 정리 · 비슷한 사진 정리 · 휴지통 · 스캔">🛠 사진 관리</button>
+          </div>
           <span class="photo-admin" id="photoAdminBar" style="display:none;">
-            <button type="button" id="photoFolderMarkBtn" onclick="markFolderSensitive()" title="선택한 폴더의 모든 사진">🔒 폴더 전체 민감 지정</button>
+            <button type="button" id="photoFolderMarkBtn" onclick="markFolderSensitive()" title="선택한 폴더의 모든 사진"><span class="pm-full">🔒 폴더 전체 민감 지정</span><span class="pm-short">📁🔒</span></button>
           </span>
           <button type="button" id="photoSensitiveBtn" class="photo-lock" onclick="togglePhotoSensitive()">🔒</button>
           <button type="button" id="photoAdminLoginBtn" onclick="photoAdminLogin()" style="margin-left:auto;">관리자</button>
+        </div>
+        <div class="photo-mobile-bar" id="photoMobileBar">
+          <button type="button" class="photo-filter-toggle" id="photoFilterToggleBtn" onclick="togglePhotoFilters()" aria-controls="photoFilters" aria-expanded="false">🔍 필터<span id="photoFilterCount"></span></button>
+          <button type="button" class="photo-mobile-icon-btn" onclick="reshufflePhotos()" title="다른 순서로 섞기" aria-label="다른 순서로 섞기">🔀</button>
+          <button type="button" class="photo-mobile-icon-btn" onclick="focusPhotoQuery()" title="검색" aria-label="검색">🔎</button>
+          <span class="photo-mobile-count" id="photoMobileCount" aria-live="polite"></span>
         </div>
         <div class="photo-filters" id="photoFilters">
           <select id="photoYear" onchange="onPhotoYearChange()"><option value="">모든 연도</option></select>
@@ -1556,22 +1644,24 @@
           <select id="photoType" onchange="reloadPhotos()"><option value="">사진·동영상</option><option value="image">사진만</option><option value="video">동영상만</option></select>
           <select id="photoCamera" onchange="reloadPhotos()"><option value="">모든 카메라</option></select>
           <select id="photoFolder" onchange="reloadPhotos()"><option value="">모든 폴더</option></select>
-          <select id="photoSort" onchange="reloadPhotos()">
-            <option value="random">🔀 섞어서</option><option value="weight">⭐ 선호순</option><option value="updated">🆕 최근 업데이트순</option><option value="">최신 촬영순</option><option value="taken_asc">오래된 촬영순</option><option value="size_desc">큰 파일순</option>
-          </select>
-          <button type="button" onclick="reshufflePhotos()" title="다른 순서로 섞기">🔀</button>
-          <label class="photo-date"><input type="checkbox" id="photoLiked" onchange="reloadPhotos()"> ♥ 좋아요만</label>
+          <span class="photo-sort-group">
+            <select id="photoSort" onchange="reloadPhotos()">
+              <option value="random">🔀 섞어서</option><option value="weight">⭐ 선호순</option><option value="updated">🆕 최근 업데이트순</option><option value="">최신 촬영순</option><option value="taken_asc">오래된 촬영순</option><option value="size_desc">큰 파일순</option>
+            </select>
+            <button type="button" onclick="reshufflePhotos()" title="다른 순서로 섞기">🔀</button>
+          </span>
+          <label class="photo-date photo-liked"><input type="checkbox" id="photoLiked" onchange="reloadPhotos()"> ♥ 좋아요만</label>
           <select id="photoHas" onchange="onPhotoHasChange()" title="조건으로 거르기">
             <option value="">조건 없음</option><option value="no_tags">🏷 태그 없는 사진</option><option value="no_caption">📝 설명 없는 사진</option>
             <option value="duplicate">👯 같은 사진이 여러 곳에</option><option value="similar">🪞 비슷한 사진이 있는</option>
             <option value="no_date">📅 날짜 없는 사진</option><option value="sensitive">🔒 민감 사진</option>
           </select>
           <select id="photoTag" onchange="reloadPhotos()" title="LLM 분석 키워드"><option value="">모든 키워드</option></select>
-          <input type="search" id="photoQuery" placeholder="파일명·경로·설명 검색" onkeydown="if(event.key==='Enter') reloadPhotos()">
-          <label class="photo-date" title="촬영일 기준 (촬영일이 없으면 파일 이름·수정일로 짐작한 날짜)">기간
+          <input type="search" id="photoQuery" class="photo-query" placeholder="파일명·경로·설명 검색" onkeydown="if(event.key==='Enter') reloadPhotos()">
+          <label class="photo-date photo-range" title="촬영일 기준 (촬영일이 없으면 파일 이름·수정일로 짐작한 날짜)">기간
             <input type="date" id="photoFrom" onchange="reloadPhotos()"> ~ <input type="date" id="photoTo" onchange="reloadPhotos()">
           </label>
-          <button type="button" onclick="clearPhotoFilters()">초기화</button>
+          <button type="button" id="photoFiltersResetBtn" onclick="clearPhotoFilters()">초기화</button>
           <span id="photoDirChip"></span>
         </div>
         <div class="photo-filters" id="photoFolderFilters" style="display:none;">
@@ -1588,7 +1678,7 @@
           <select id="photoTagSort" onchange="renderTagList()">
             <option value="count">사진 많은 순</option><option value="name">이름순</option>
           </select>
-          <label class="photo-date"><input type="checkbox" id="photoTagMine" onchange="renderTagList()"> 내가 붙인 태그만</label>
+          <label class="photo-date photo-tag-mine"><input type="checkbox" id="photoTagMine" onchange="renderTagList()"> 내가 붙인 태그만</label>
         </div>
         <div id="photoResults"></div>
         <div class="photo-more"><button type="button" id="photoMoreBtn" style="display:none;" onclick="loadMorePhotos()">더 보기</button></div>
@@ -3616,6 +3706,7 @@
       (data.limited ? ' · 너무 많아 최근 것만 표시했어요. 필터로 좁혀 보세요' : '') +
       ` · 숫자 원을 누르면 확대되고, 한곳에 모인 사진은 아래에 펼쳐집니다</p>
       <div id="photoMap" class="photo-map"></div><div id="photoMapPicked" class="photo-map-picked"></div>`;
+    updatePhotoMobileCount();
     if (photoState.map) { photoState.map.remove(); photoState.map = null; }
     const map = L.map('photoMap', { worldCopyJump: true, maxZoom: 19 });
     photoState.map = map;
@@ -3671,6 +3762,103 @@
     if (reload) reloadPhotos();
   }
 
+  // ---- 모바일 사진 탭: 필터 접기/펼치기 · 한 줄 액션 바 ----
+  function photoMobile() { return window.matchMedia('(max-width: 768px)').matches; }
+
+  // 지금 보기(모드)와 모바일 접기 상태에 맞춰 필터 상자를 보이거나 숨깁니다.
+  // 보일 때는 인라인 display 를 비워 CSS(데스크톱 flex · 모바일 2열 grid)가 맡게 합니다.
+  function syncPhotoFiltersUI() {
+    const panel = document.getElementById('photoMainPanel');
+    if (!panel) return;
+    const mode = photoState.mode;
+    panel.dataset.photoMode = mode;
+    const open = !photoMobile() || !panel.classList.contains('mobile-filters-closed');
+    const show = (id, visible) => { const el = document.getElementById(id); if (el) el.style.display = visible ? '' : 'none'; };
+    show('photoFilters', open && ['all', 'map', 'days'].includes(mode));
+    show('photoFolderFilters', open && mode === 'folders');
+    show('photoTagFilters', open && mode === 'tags');
+    const btn = document.getElementById('photoFilterToggleBtn');
+    if (btn) btn.setAttribute('aria-expanded', String(!panel.classList.contains('mobile-filters-closed')));
+    updatePhotoFilterBadge();
+  }
+
+  function togglePhotoFilters() {
+    const panel = document.getElementById('photoMainPanel');
+    if (!panel) return;
+    panel.classList.toggle('mobile-filters-closed');
+    syncPhotoFiltersUI();
+  }
+
+  // 모바일에서는 자물쇠·관리자·폴더 민감 버튼을 액션 바 한 줄로 옮겨 모드 버튼 줄이 넓게 보이게 합니다.
+  // 데스크톱에서는 원래 .photo-modes 줄 끝으로 돌려놓아 기존 배치 그대로입니다.
+  function layoutPhotoModeExtras() {
+    const modes = document.querySelector('#photoMainPanel .photo-modes');
+    const bar = document.getElementById('photoMobileBar');
+    if (!modes || !bar) return;
+    const extras = ['photoAdminBar', 'photoSensitiveBtn', 'photoAdminLoginBtn']
+      .map((id) => document.getElementById(id)).filter(Boolean);
+    const countEl = document.getElementById('photoMobileCount');
+    const mobile = photoMobile();
+    extras.forEach((el) => {
+      if (mobile) bar.insertBefore(el, countEl);
+      else modes.appendChild(el);
+    });
+  }
+
+  // 모바일 액션 바의 🔎: 필터를 펼치고 검색창으로 포커스를 옮깁니다
+  function focusPhotoQuery() {
+    const panel = document.getElementById('photoMainPanel');
+    if (panel && panel.classList.contains('mobile-filters-closed')) {
+      panel.classList.remove('mobile-filters-closed');
+      syncPhotoFiltersUI();
+    }
+    const el = document.getElementById('photoQuery');
+    if (el && el.offsetParent !== null) {
+      el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      el.focus();
+    }
+  }
+
+  // 지금 값이 기본값이 아닌 필터 컨트롤 수 (연도·월·종류·카메라·폴더·정렬·좋아요만·조건·키워드·검색·기간)
+  function activePhotoFilterCount() {
+    const val = (id) => { const el = document.getElementById(id); return el ? (el.value || '') : ''; };
+    let n = 0;
+    ['photoYear', 'photoMonth', 'photoType', 'photoCamera', 'photoFolder', 'photoHas', 'photoTag'].forEach((id) => { if (val(id)) n += 1; });
+    if (val('photoSort') && val('photoSort') !== 'random') n += 1;
+    if (document.getElementById('photoLiked')?.checked) n += 1;
+    if (val('photoQuery').trim()) n += 1;
+    if (val('photoFrom') || val('photoTo')) n += 1;
+    return n;
+  }
+
+  function updatePhotoFilterBadge() {
+    const el = document.getElementById('photoFilterCount');
+    const btn = document.getElementById('photoFilterToggleBtn');
+    if (!el) return;
+    const n = activePhotoFilterCount();
+    el.textContent = n ? ` (${n})` : '';
+    if (btn) btn.classList.toggle('has-active', n > 0);
+  }
+
+  // 액션 바의 장수(29,334장 등)는 목록 머리의 안내 문단에서 숫자만 뽑아 보여 줍니다
+  function updatePhotoMobileCount() {
+    const el = document.getElementById('photoMobileCount');
+    if (!el) return;
+    const tab = document.getElementById('tab-photos');
+    const results = document.getElementById('photoResults');
+    if (!tab || !results || !tab.classList.contains('active')) { el.textContent = ''; return; }
+    const p = results.querySelector('p');
+    const text = p ? p.textContent : '';
+    const pick = (re) => { const m = text.match(re); return m ? m[1] : ''; };
+    let count = '';
+    if (photoState.mode === 'all') { const n = pick(/([\d,]+)\s*장/); if (n) count = `${n}장`; }
+    else if (photoState.mode === 'days') { const n = pick(/사진이 있는 날\s*([\d,]+)일/); if (n) count = `${n}일`; }
+    else if (photoState.mode === 'map') { const n = pick(/지도에\s*([\d,]+)장/); if (n) count = `${n}장`; }
+    else if (photoState.mode === 'folders') { const n = pick(/폴더\s*([\d,]+)개/); if (n) count = `${n}개`; }
+    else if (photoState.mode === 'tags') { const n = pick(/태그\s*([\d,]+)개/); if (n) count = `${n}개`; }
+    el.textContent = count;
+  }
+
   function setPhotoMode(mode) {
     if (PHOTO_MANAGE_MODES.includes(mode)) {
       if (!PHOTO_MANAGE_MODES.includes(photoState.mode)) photoState.prevBrowseMode = photoState.mode;
@@ -3680,10 +3868,8 @@
     }
     photoState.mode = mode;
     document.querySelectorAll('.photo-mode').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
-    document.getElementById('photoFilters').style.display = ['all', 'map', 'days'].includes(mode) ? 'flex' : 'none';
     document.getElementById('photoSimilarFilters').style.display = mode === 'similar' ? 'flex' : 'none';
-    document.getElementById('photoFolderFilters').style.display = mode === 'folders' ? 'flex' : 'none';
-    document.getElementById('photoTagFilters').style.display = mode === 'tags' ? 'flex' : 'none';
+    syncPhotoFiltersUI();
     if (mode === 'folders') photoState.folders = null;
     if (mode === 'tags') photoState.tags = null;
     if (mode !== 'map' && photoState.map) { photoState.map.remove(); photoState.map = null; }
@@ -3774,6 +3960,7 @@
     };
     results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">폴더 ${list.length.toLocaleString()}개 — 누르면 그 폴더 사진을 촬영 순서대로 봅니다</p>
       <div class="photo-folder-grid">${list.map(card).join('')}</div>`;
+    updatePhotoMobileCount();
   }
 
   // 태그별 보기: 태그마다 표지 사진과 사진 수. 누르면 그 태그 사진만 봅니다
@@ -3795,6 +3982,7 @@
         <div class="meta"><b>#${escapeHtml(t.tag)}${t.user ? '<span class="mine">내 태그</span>' : ''}</b>${t.count.toLocaleString()}장</div></div>`;
     results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">태그 ${list.length.toLocaleString()}개${list.length > LIMIT ? ` 중 ${LIMIT}개 — 검색으로 더 찾을 수 있습니다` : ''} — 누르면 그 태그 사진을 봅니다</p>
       <div class="photo-folder-grid">${shown.map(card).join('')}</div>`;
+    updatePhotoMobileCount();
   }
 
   // 태그 구름: 사진이 많은 태그일수록 크게. 크기는 사진 수의 로그에 비례 (몇천 장짜리가 나머지를 다 눌러 버리지 않게)
@@ -3814,6 +4002,7 @@
     }).join('');
     results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">태그 ${list.length.toLocaleString()}개${list.length > LIMIT ? ` 중 사진이 많은 ${LIMIT}개` : ''} — 글자가 클수록 사진이 많습니다. 초록색은 내가 붙인 태그</p>
       <div class="photo-cloud">${words}</div>`;
+    updatePhotoMobileCount();
   }
 
   async function renderFolderOverlaps(container) {
@@ -3860,6 +4049,8 @@
     photoState.groups = [];
     clearPhotoSelection();
     results.innerHTML = '<p style="color:#64748b;">불러오는 중...</p>';
+    updatePhotoFilterBadge();
+    updatePhotoMobileCount();
     if (photoState.admin) loadPhotoFacets();
     loadMorePhotos(true);
   }
@@ -3871,6 +4062,7 @@
     if (!m) return;
     const n = Math.max(0, Number(m[1].replace(/,/g, '')) + delta);
     head.textContent = head.textContent.replace(/([\d,]+)장/, `${n.toLocaleString()}장`);
+    updatePhotoMobileCount();
   }
 
   // 촬영 시각을 "2017-12-16 13:05:09"로. 촬영지 현지 시각 그대로 보여줍니다 (뒤에 붙은 +09:00 은 뺌)
@@ -3978,7 +4170,8 @@
           return;
         }
         html = data.items.map((it) => photoCell(it)).join('');
-        if (reset) results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">${data.total.toLocaleString()}장</p><div class="photo-grid" id="photoGrid"></div>`;
+        if (reset) results.innerHTML = `<p class="photo-result-count" style="color:#64748b;font-size:13px;margin-bottom:8px;">${data.total.toLocaleString()}장</p><div class="photo-grid" id="photoGrid"></div>`;
+        if (reset) updatePhotoMobileCount();
         document.getElementById('photoGrid').insertAdjacentHTML('beforeend', html);
         observePhotoImpressions(document.getElementById('photoGrid'));
         hasMore = data.page * data.per_page < data.total;
@@ -4030,6 +4223,7 @@
         if (reset) {
           photoState.dayMonth = null;
           results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">사진이 있는 날 ${data.total.toLocaleString()}일 — 날마다 대표 사진 한 장 (좋아요 → 선명한 사진 순). 누르면 그날 하루를 봅니다</p><div class="photo-days" id="photoDays"></div>`;
+          updatePhotoMobileCount();
         }
         document.getElementById('photoDays').insertAdjacentHTML('beforeend', data.days.map(photoDayCell).join(''));
         hasMore = data.page * data.per_page < data.total;
@@ -5762,6 +5956,13 @@
     const d = String(dateObj.getDate()).padStart(2, '0');
     return `${y}-${m}-${d}`;
   }
+
+  // 모바일 사진 탭: 화면 폭이 바뀌면 버튼 배치·필터 표시를 다시 맞추고, 필터 값을 바꿀 때마다 토글의 개수를 갱신합니다
+  window.addEventListener('resize', () => { layoutPhotoModeExtras(); syncPhotoFiltersUI(); });
+  document.getElementById('photoFilters')?.addEventListener('input', updatePhotoFilterBadge);
+  document.getElementById('photoFilters')?.addEventListener('change', updatePhotoFilterBadge);
+  layoutPhotoModeExtras();
+  syncPhotoFiltersUI();
 
   document.getElementById('platformFilter').addEventListener('change', () => loadKeywords());
 
