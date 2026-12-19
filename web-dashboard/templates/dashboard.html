@@ -204,27 +204,35 @@
     .photo-years button { flex: 1; min-width: 3px; padding: 0; border: none; border-radius: 3px 3px 0 0; background: #a5b4fc; cursor: pointer; }
     .photo-years button:hover, .photo-years button.on { background: #4f46e5; }
     .photo-years-axis { display: flex; justify-content: space-between; font-size: 11px; color: #94a3b8; margin-top: 2px; }
-    /* 좋아요: 빈 하트, 누르면 빨간 하트로 채워짐 (마우스를 올리거나 좋아요한 사진, 터치 화면에서는 항상 보임) */
+    /* 투표(👍 엄지척 · 👎 비추천): 평소엔 반투명, 누르면 초록/빨강으로 채워짐 (마우스를 올리거나 투표한 사진, 터치 화면에서는 항상 보임) */
     .heart { width: 24px; height: 24px; display: block; }
     .heart path { fill: none; stroke: #fff; stroke-width: 2; stroke-linejoin: round; transition: fill 0.15s, stroke 0.15s; }
     .on > .heart path { fill: #ef4444; stroke: #ef4444; }
     .heart.pop { animation: heart-pop 0.35s ease-out; }
     @keyframes heart-pop { 0% { transform: scale(1); } 40% { transform: scale(1.35); } 100% { transform: scale(1); } }
-    .photo-cell .photo-like-btn { position: absolute; left: 4px; bottom: 36px; border: none; background: none; padding: 2px; cursor: pointer;
-      display: none; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.7)); }
-    .photo-cell:hover .photo-like-btn, .photo-cell .photo-like-btn.on { display: block; }
-    @media (hover: none) { .photo-cell .photo-like-btn { display: block; } }
-    /* 민감 사진: 좋아요 하트 바로 옆 자물쇠. 누르면 한 장씩 지정/해제 (지정은 바로, 해제는 2차 비밀번호) — 관리자에게만 보입니다.
+    .photo-cell .photo-like-btn, .photo-cell .photo-dislike-btn { position: absolute; bottom: 36px; border: none; background: rgba(15,23,42,0.45); padding: 2px; cursor: pointer;
+      display: none; font-size: 17px; line-height: 1; border-radius: 999px; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.7));
+      opacity: 0.8; transition: background 0.15s, opacity 0.15s; }
+    .photo-cell .photo-like-btn { left: 4px; }
+    .photo-cell .photo-dislike-btn { left: 32px; }
+    .photo-cell:hover .photo-like-btn, .photo-cell:hover .photo-dislike-btn,
+    .photo-cell .photo-like-btn.on, .photo-cell .photo-dislike-btn.on { display: block; }
+    @media (hover: none) { .photo-cell .photo-like-btn, .photo-cell .photo-dislike-btn { display: block; } }
+    .photo-cell .photo-like-btn:hover, .photo-cell .photo-dislike-btn:hover { opacity: 1; }
+    .photo-cell .photo-like-btn.on { background: #16a34a; opacity: 1; box-shadow: 0 0 0 2px rgba(22,163,74,0.35); }
+    .photo-cell .photo-dislike-btn.on { background: #dc2626; opacity: 1; box-shadow: 0 0 0 2px rgba(220,38,38,0.35); }
+    .photo-cell .photo-like-btn.pop, .photo-cell .photo-dislike-btn.pop,
+    .photo-viewer-like.pop, .photo-viewer-dislike.pop { animation: heart-pop 0.35s ease-out; }
+    /* 민감 사진: 투표 버튼 오른쪽 자물쇠. 누르면 한 장씩 지정/해제 (지정은 바로, 해제는 2차 비밀번호) — 관리자에게만 보입니다.
        아직 지정 전에는 회색 자물쇠, 지정된 사진은 빨간 테두리와 함께 또렷한 자물쇠 */
-    .photo-cell .photo-sensitive-btn { position: absolute; left: 32px; bottom: 36px; border: none; background: none; padding: 2px; cursor: pointer;
+    .photo-cell .photo-sensitive-btn { position: absolute; left: 60px; bottom: 36px; border: none; background: none; padding: 2px; cursor: pointer;
       display: none; font-size: 18px; line-height: 1; opacity: 0.65; filter: grayscale(1) drop-shadow(0 1px 2px rgba(0,0,0,0.7)); }
     .photo-cell:hover .photo-sensitive-btn, .photo-cell .photo-sensitive-btn.on { display: block; }
     @media (hover: none) { .photo-cell .photo-sensitive-btn { display: block; } }
     .photo-cell .photo-sensitive-btn.on { opacity: 1; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.7)); }
-    .photo-viewer-like { display: inline-flex; align-items: center; gap: 4px; background: #fff !important; color: #0f172a !important; border: 1px solid #cbd5e1 !important; }
-    .photo-viewer-like .heart { width: 20px; height: 20px; }
-    .photo-viewer-like .heart path { stroke: currentColor; }
-    .photo-viewer-like.on .heart path { stroke: #ef4444; }
+    .photo-viewer-like, .photo-viewer-dislike { display: inline-flex; align-items: center; justify-content: center; background: #fff !important; color: #0f172a !important; border: 1px solid #cbd5e1 !important; }
+    .photo-viewer-like.on { background: #dcfce7 !important; border-color: #22c55e !important; color: #166534 !important; box-shadow: 0 0 0 2px rgba(34,197,94,0.22); }
+    .photo-viewer-dislike.on { background: #fee2e2 !important; border-color: #ef4444 !important; color: #b91c1c !important; box-shadow: 0 0 0 2px rgba(239,68,68,0.22); }
     /* 사진 선택: 클릭 = 그 사진만 (다시 클릭하면 해제), Ctrl+클릭·왼쪽 위 동그라미 = 추가/해제, Shift+클릭·Shift+방향키 = 범위. .cursor 는 키보드 커서가 있는 사진 */
     .photo-cell { user-select: none; -webkit-user-select: none; scroll-margin: 12px 0 84px; }
     .photo-cell.cursor { box-shadow: 0 0 0 6px #0f172a; }
@@ -281,6 +289,9 @@
     .photo-manage-head h2 { margin: 0 8px; font-size: 22px; }
     .photo-manage-open { background: #0f172a; color: #fff; }
     .photo-manage-open:hover { background: #1e293b; }
+    /* 헬스체크에서 사진 관리(📅 파일명 날짜 채우기)로 왔을 때 그 버튼을 잠깐 빛나게 */
+    @keyframes photo-flash { 0%, 100% { box-shadow: 0 0 0 0 rgba(99,102,241,0); } 30%, 70% { box-shadow: 0 0 0 4px rgba(99,102,241,0.5); } }
+    .photo-flash { animation: photo-flash 0.9s ease-out 2; }
     /* 📜 자동 처리 히스토리 (사진 관리 페이지): 접어 두는 목록. 종류 배지·경로·내용을 한 줄씩 보여 줍니다 */
     .photo-auto { border: 1px solid #e2e8f0; border-radius: 10px; background: #fff; margin-bottom: 12px; }
     .photo-auto > summary { cursor: pointer; padding: 10px 12px; font-weight: 600; font-size: 14px; color: #334155; display: flex; align-items: center; gap: 8px; }
@@ -623,6 +634,22 @@
     .health-log-btn {
       background: #475569;
     }
+
+    /* 헬스체크 카드의 이동 링크(예: 사진 날짜 → 🛠 사진 관리): 카드 안에서 직접 처리하지 않고 처리 화면으로 보냅니다 */
+    .health-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 7px 11px;
+      font-size: 12px;
+      font-weight: 600;
+      background: #eef2ff;
+      color: #3730a3;
+      border: 1px solid #c7d2fe;
+      border-radius: 8px;
+      text-decoration: none;
+    }
+    .health-link:hover { background: #e0e7ff; }
 
     .service-log-panel {
       margin: 0 30px 30px;
@@ -1050,6 +1077,8 @@
     .office-staff { list-style: none; margin: 10px 0 0; padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 14px; }
     .office-staff li { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto; gap: 8px; align-items: baseline; font-size: 12px; color: #475569; }
     .office-staff b { color: #1f2937; font-size: 13px; }
+    .office-staff .office-staff-info { cursor: pointer; border-radius: 6px; padding: 1px 4px; margin: -1px -4px; }
+    .office-staff .office-staff-info:hover, .office-staff .office-staff-info:focus-visible { background: #eef2ff; outline: none; }
     .office-staff .st { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #64748b; }
     .office-staff button { align-self: start; padding: 2px 8px; font-size: 11px; background: #e2e8f0; color: #334155; }
     .office-toast { position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); width: max-content; max-width: calc(100% - 20px); padding: 6px 12px; border-radius: 8px; background: rgba(15,23,42,0.9); color: #fff; font-size: 12px; opacity: 0; pointer-events: none; transition: opacity 0.2s; }
@@ -1546,6 +1575,7 @@
       #photoMainPanel .photo-filters input[type="date"] { width: 100%; min-width: 0; height: 34px; padding: 5px 7px; font-size: 12px; }
       #photoMainPanel .photo-filters input[type="checkbox"] { width: auto; height: auto; flex: none; }
       #photoMainPanel .photo-filters .photo-liked,
+      #photoMainPanel .photo-filters .photo-disliked,
       #photoMainPanel .photo-filters .photo-tag-mine { display: flex; align-items: center; gap: 4px; height: 34px; padding: 0 8px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; font-size: 12px; white-space: nowrap; overflow: hidden; }
       #photoFilters { grid-auto-flow: dense; }
       #photoYear { order: 1; }
@@ -1556,6 +1586,7 @@
       #photoTag { order: 6; }
       #photoHas { order: 7; }
       .photo-liked { order: 8; }
+      .photo-disliked { order: 8; }
       #photoMainPanel .photo-sort-group { display: flex; align-items: center; gap: 4px; order: 9; grid-column: 1 / -1; min-width: 0; }
       #photoMainPanel .photo-sort-group select { flex: 1 1 auto; min-width: 0; width: auto; }
       #photoMainPanel .photo-sort-group button { flex: none; width: 38px; height: 34px; padding: 0; font-size: 13px; border-radius: 6px; background: #fff; color: #334155; border: 1px solid #cbd5e1; display: inline-flex; align-items: center; justify-content: center; }
@@ -1573,14 +1604,15 @@
       /* 사진 썸네일: 좁은 3열 칸에서 사진(얼굴)을 가리던 오버레이를 걷어내고 사진 중심으로 보여 줍니다
          - 태그·날짜 캡션(.photo-cap)은 사진 위에 덮지 않음
          - 선택 동그라미(.photo-check)는 선택 중(.selecting / .selected)이거나 '☑ 선택' 모드(.photo-pick)일 때만
-         - 좋아요 하트·민감 자물쇠는 지정된(.on) 사진에만 작은 아이콘으로 */
+         - 투표(👍/👎)·민감 자물쇠는 지정된(.on) 사진에만 작은 아이콘으로 */
       .photo-cell .photo-cap { display: none; }
       .photo-cell .photo-check { display: none; top: 3px; left: 3px; width: 22px; height: 22px; font-size: 12px; line-height: 18px; }
       body.selecting .photo-cell .photo-check,
       body.photo-pick .photo-cell .photo-check,
       .photo-cell.selected .photo-check { display: block; }
-      .photo-cell .photo-like-btn { display: none; left: auto; right: 4px; bottom: 4px; padding: 1px; }
-      .photo-cell .photo-like-btn.on { display: block; }
+      .photo-cell .photo-like-btn { display: none; left: auto; right: 26px; bottom: 4px; padding: 1px; font-size: 12px; }
+      .photo-cell .photo-dislike-btn { display: none; left: auto; right: 3px; bottom: 4px; padding: 1px; font-size: 12px; }
+      .photo-cell .photo-like-btn.on, .photo-cell .photo-dislike-btn.on { display: block; }
       .photo-cell .photo-like-btn .heart { width: 14px; height: 14px; }
       .photo-cell .photo-sensitive-btn { display: none; left: 4px; bottom: 4px; padding: 1px; font-size: 12px; }
       .photo-cell .photo-sensitive-btn.on { display: block; }
@@ -1835,7 +1867,8 @@
             </select>
             <button type="button" onclick="reshufflePhotos()" title="다른 순서로 섞기">🔀</button>
           </span>
-          <label class="photo-date photo-liked"><input type="checkbox" id="photoLiked" onchange="reloadPhotos()"> ♥ 좋아요만</label>
+          <label class="photo-date photo-liked"><input type="checkbox" id="photoLiked" onchange="reloadPhotos()"> 👍 좋아요만</label>
+          <label class="photo-date photo-disliked"><input type="checkbox" id="photoDisliked" onchange="reloadPhotos()"> 👎 비추천만</label>
           <select id="photoHas" onchange="onPhotoHasChange()" title="조건으로 거르기">
             <option value="">조건 없음</option><option value="no_tags">🏷 태그 없는 사진</option><option value="no_caption">📝 설명 없는 사진</option>
             <option value="duplicate">👯 같은 사진이 여러 곳에</option><option value="similar">🪞 비슷한 사진이 있는</option>
@@ -1925,7 +1958,8 @@
     <div id="photoSelBar" class="photo-sel-bar">
       <b id="photoSelCount">0장 선택</b>
       <button type="button" onclick="selectAllVisiblePhotos()">전체 선택</button>
-      <button type="button" onclick="bulkLikeSelected()" title="고른 사진 모두 좋아요">♥ 좋아요</button>
+      <button type="button" onclick="bulkLikeSelected()" title="고른 사진 모두 좋아요">👍 좋아요</button>
+      <button type="button" onclick="bulkDislikeSelected()" title="고른 사진 모두 비추천">👎 비추천</button>
       <button type="button" onclick="bulkTagSelected()" title="고른 사진에 태그 붙이기·떼기">🏷 태그</button>
       <span id="photoSelAdmin" style="display:contents;">
         <button type="button" onclick="shareSelectedPhotos()">📤 보내기</button>
@@ -2453,8 +2487,18 @@
         warning: 'Warning',
         not_configured: 'Not configured'
       };
-      grid.innerHTML = (data.services || []).map((service) => `
-        <article class="health-card">
+      grid.innerHTML = (data.services || []).map((service) => {
+        // 사진 날짜 주의: 카드 안에서 직접 처리하지 않고, 🛠 사진 관리(📅 파일명 날짜 채우기)·날짜 없는 사진 필터로 가는 링크만 보여 줍니다
+        const links = service.link_tab === 'photo-manage' ? `<div class="health-actions health-links">
+            <button type="button" class="health-link" onclick="openPhotoDateManage()" title="사진 관리의 📅 파일명 날짜 채우기로 이동">🛠 사진 관리에서 처리 →</button>
+            <button type="button" class="health-link" onclick="openPhotoNoDateFilter()" title="촬영일이 없는 사진만 모아 봅니다">📅 날짜 없는 사진 보기</button>
+          </div>` : '';
+        const buttons = (service.log_key || service.restart_key) ? `<div class="health-actions">
+            ${service.log_key ? `<button type="button" class="health-log-btn" onclick="openServiceLog('${escapeHtml(service.log_key)}', '${escapeHtml(service.name)}')">📋 로그 보기</button>` : ''}
+            ${service.restart_key ? `<button type="button" class="health-restart" onclick="restartService('${escapeHtml(service.restart_key)}', this)">서비스 재시작</button>` : ''}
+          </div>` : '';
+        return `
+        <article class="health-card" data-service="${escapeHtml(service.name)}">
           <div>
             <h3>
               ${escapeHtml(service.name)}
@@ -2464,12 +2508,10 @@
             </h3>
             <div class="health-detail">${escapeHtml(service.detail || '')}</div>
           </div>
-          <div class="health-actions">
-            ${service.log_key ? `<button type="button" class="health-log-btn" onclick="openServiceLog('${escapeHtml(service.log_key)}', '${escapeHtml(service.name)}')">📋 로그 보기</button>` : ''}
-            ${service.restart_key ? `<button type="button" class="health-restart" onclick="restartService('${escapeHtml(service.restart_key)}', this)">서비스 재시작</button>` : ''}
-          </div>
+          ${links}${buttons}
         </article>
-      `).join('') || '<div class="no-results">검사할 서비스가 없습니다.</div>';
+      `;
+      }).join('') || '<div class="no-results">검사할 서비스가 없습니다.</div>';
       checkedAt.textContent = `마지막 검사: ${formatDateTime(data.checked_at)}`;
       renderServerGit(data.git, data.git_head);
     } catch (e) {
@@ -3800,7 +3842,7 @@
   }
 
   // ---------------- Photos 탭 ----------------
-  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null };
+  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null, liked: {}, disliked: {} };
 
   // 사진은 두 화면에 그립니다. 사진 탭(#tab-photos)은 보기(전체·하루씩·폴더·태그·지도),
   // 사진 관리 페이지(#tab-photo-manage)는 정리(같은 사진·비슷한 사진·휴지통)와 민감 사진만 보기. 지금 보이는 쪽에만 그립니다
@@ -3821,6 +3863,32 @@
   }
   function backToPhotos() { switchTab('photos'); }
 
+  // 헬스체크 '사진 날짜 주의' 링크: 🛠 사진 관리로 옮겨 📅 파일명 날짜 채우기 버튼을 보여 줍니다 (카드 안에서 직접 처리하지 않음)
+  function openPhotoDateManage() {
+    openPhotoManagePage();
+    window.scrollTo(0, 0);
+    const btn = document.getElementById('photoExifFillBtn');
+    if (!btn) return;
+    setTimeout(() => {
+      btn.scrollIntoView({ block: 'center' });
+      btn.classList.remove('photo-flash');
+      void btn.offsetWidth;
+      btn.classList.add('photo-flash');
+    }, 80);
+  }
+
+  // 헬스체크 '사진 날짜 주의' 링크: 사진 탭의 📅 날짜 없는 사진 필터(has=no_date)로 바로 보여 줍니다
+  async function openPhotoNoDateFilter() {
+    switchTab('photos');
+    resetPhotoFilterInputs();
+    document.getElementById('photoHas').value = 'no_date';
+    document.getElementById('photoSort').value = 'taken_asc';
+    onPhotoYearChange(false);
+    if (!photoState.initialized) await initPhotos();
+    setPhotoMode('all');
+    window.scrollTo(0, 0);
+  }
+
   function photoParams(extra = {}) {
     const p = new URLSearchParams();
     const val = (id) => document.getElementById(id).value;
@@ -3832,6 +3900,7 @@
       if (val('photoSort') === 'random') p.set('seed', photoState.seed);
       if (photoState.dir) p.set('dir', photoState.dir.key);
       if (document.getElementById('photoLiked').checked) p.set('liked', '1');
+      if (document.getElementById('photoDisliked').checked) p.set('disliked', '1');
     }
     if (photoState.mode === 'similar') p.set('max_distance', val('photoDistance'));
     if (photoSensitiveOn()) p.set('show_sensitive', '1');
@@ -4287,6 +4356,7 @@
     ['photoYear', 'photoMonth', 'photoType', 'photoCamera', 'photoFolder', 'photoHas', 'photoTag'].forEach((id) => { if (val(id)) n += 1; });
     if (val('photoSort') && val('photoSort') !== 'random') n += 1;
     if (document.getElementById('photoLiked')?.checked) n += 1;
+    if (document.getElementById('photoDisliked')?.checked) n += 1;
     if (val('photoQuery').trim()) n += 1;
     if (val('photoFrom') || val('photoTo')) n += 1;
     return n;
@@ -4343,6 +4413,7 @@
       .forEach((id) => { document.getElementById(id).value = ''; });
     document.getElementById('photoSort').value = 'random';
     document.getElementById('photoLiked').checked = false;
+    document.getElementById('photoDisliked').checked = false;
     photoState.dir = null;
     renderDirChip();
   }
@@ -4537,6 +4608,7 @@
     if (item.sensitive) cls.push('sensitive');
     if (photoState.selected.has(item.id)) cls.push('selected');
     if (item.liked) cls.push('liked');
+    if (item.disliked) cls.push('disliked');
     const date = formatTakenAt(item.taken_at) || item.file_name || '';
     const lb = item.label;
     const cap = lb ? `<b class="lb-${lb.kind}">${lb.kind === 'folder' ? '📁 ' : lb.kind === 'tag' ? '#' : ''}${escapeHtml(lb.text)}</b><span>${escapeHtml(date)}</span>` : `<span>${escapeHtml(date)}</span>`;
@@ -4552,7 +4624,7 @@
     return `<div class="${cls.join(' ')}" data-id="${item.id}" onclick="onPhotoClick(${item.id}, this, event)" ondblclick="onPhotoDblClick(${item.id}, this, event)" title="${escapeHtml((item.path || '') + sharp)}">
       <button type="button" class="photo-check" onclick="event.stopPropagation(); togglePhotoSelected(${item.id}, this.parentElement, event)" title="선택">✓</button>
       <img loading="lazy" src="${photoImgUrl(item.id, 's', item.rotation)}" alt="" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'photo-noimg',textContent:'미리보기 없음'}))">
-      ${badge}${extra}${photoState.admin ? `<button type="button" class="photo-sensitive-btn${item.sensitive ? ' on' : ''}" onclick="event.stopPropagation(); toggleSensitive(${item.id})" title="${item.sensitive ? '민감 해제' : '민감 사진으로 지정'}" aria-pressed="${item.sensitive ? 'true' : 'false'}">🔒</button>` : ''}<button type="button" class="photo-like-btn${item.liked ? ' on' : ''}" onclick="event.stopPropagation(); toggleLike(${item.id})" title="좋아요" aria-pressed="${item.liked ? 'true' : 'false'}">${heartSvg()}</button><div class="photo-cap">${cap}</div>${shortCap ? `<span class="photo-cap-short">${shortCap}</span>` : ''}</div>`;
+      ${badge}${extra}${photoState.admin ? `<button type="button" class="photo-sensitive-btn${item.sensitive ? ' on' : ''}" onclick="event.stopPropagation(); toggleSensitive(${item.id})" title="${item.sensitive ? '민감 해제' : '민감 사진으로 지정'}" aria-pressed="${item.sensitive ? 'true' : 'false'}">🔒</button>` : ''}<button type="button" class="photo-like-btn${item.liked ? ' on' : ''}" onclick="event.stopPropagation(); toggleLike(${item.id})" title="좋아요" aria-label="좋아요" aria-pressed="${item.liked ? 'true' : 'false'}">👍</button><button type="button" class="photo-dislike-btn${item.disliked ? ' on' : ''}" onclick="event.stopPropagation(); toggleDislike(${item.id})" title="비추천" aria-label="비추천" aria-pressed="${item.disliked ? 'true' : 'false'}">👎</button><div class="photo-cap">${cap}</div>${shortCap ? `<span class="photo-cap-short">${shortCap}</span>` : ''}</div>`;
   }
 
   // ---- 사진 노출·클릭 추적 (선호순 가중치) ----
@@ -4964,7 +5036,8 @@
       items.push({ icon: '🔍', text: '크게 보기', run: () => openPhotoViewer(id) },
         { icon: copySvg(), text: cell.querySelector('.photo-video-badge') ? '대표 장면 복사' : '이미지 복사', run: () => copyPhotoImage(cell, id) }, '-');
     }
-    items.push({ icon: heartSvg(), text: allPhotosLiked(ids) ? '좋아요 취소' : '좋아요', run: bulkLikeSelected },
+    items.push({ icon: '👍', text: allPhotosLiked(ids) ? '좋아요 취소' : '좋아요', run: bulkLikeSelected },
+      { icon: '👎', text: allPhotosDisliked(ids) ? '비추천 취소' : '비추천', run: bulkDislikeSelected },
       { icon: '🏷', text: '태그 붙이기·떼기', run: bulkTagSelected });
     if (one) {
       items.push('-', { icon: '📁', text: '이 폴더 사진 보기', run: () => withPhotoDetail(id, (d) => {
@@ -5094,24 +5167,26 @@
   }
 
   function allPhotosLiked(ids) {
-    return ids.every((id) => document.querySelector(`.photo-cell[data-id="${id}"] .photo-like-btn.on`));
+    return ids.length > 0 && ids.every((id) => document.querySelector(`.photo-cell[data-id="${id}"] .photo-like-btn.on`));
   }
 
-  async function bulkLikeSelected() {
+  function allPhotosDisliked(ids) {
+    return ids.length > 0 && ids.every((id) => document.querySelector(`.photo-cell[data-id="${id}"] .photo-dislike-btn.on`));
+  }
+
+  function bulkLikeSelected() { return bulkVoteSelected(1); }
+  function bulkDislikeSelected() { return bulkVoteSelected(-1); }
+
+  // 고른 사진 모두에 👍(1) / 👎(-1) — 이미 전부 그 표시면 해제(0). 서버는 표시가 서로 배타적으로 저장합니다
+  async function bulkVoteSelected(want) {
     if (!(await ensurePhotoAdmin())) return;
     const ids = [...photoState.selected];
-    const allLiked = allPhotosLiked(ids);
+    if (!ids.length) return;
+    const allVoted = want === 1 ? allPhotosLiked(ids) : allPhotosDisliked(ids);
+    const vote = allVoted ? 0 : want;
     try {
-      const data = await postJson('/api/photos/bulk/like', { ids, liked: !allLiked });
-      photoState.liked = photoState.liked || {};
-      ids.forEach((id) => {
-        photoState.liked[id] = data.liked;
-        document.querySelectorAll(`.photo-cell[data-id="${id}"]`).forEach((c) => {
-          c.classList.toggle('liked', data.liked);
-          const b = c.querySelector('.photo-like-btn');
-          if (b) { b.classList.toggle('on', data.liked); b.setAttribute('aria-pressed', String(data.liked)); }
-        });
-      });
+      const data = await postJson('/api/photos/bulk/like', { ids, vote });
+      ids.forEach((id) => applyPhotoVote(id, data.liked, data.disliked));
       clearPhotoSelection();
     } catch (e) { alert('❌ ' + e.message); }
   }
@@ -5282,9 +5357,11 @@
       + iconBtn(d.sensitive ? '🔓' : '🔒', d.sensitive ? '민감 해제' : '민감 사진으로 지정', `toggleSensitive(${d.id})`, '', 'photo-sensitive-toggle')
       + (hasFile ? iconBtn('🗑', '삭제', "viewerFileAction(this, 'delete')", '파일을 정리함으로 옮깁니다 (되돌릴 수 있음)', 'danger') : '');
     const actions = `<div class="photo-viewer-actions">
-        <button type="button" id="photoViewerLike" class="photo-viewer-like${d.liked ? ' on' : ''}" onclick="toggleLike(${d.id})" aria-label="좋아요" data-tip="좋아요">${heartSvg()}</button>${copyBtn}${folderBtn}${dateBtn}<button type="button" id="photoViewerShare" onclick="openPhotoShare([${d.id}])" aria-label="텔레그램으로 보내기" data-tip="텔레그램으로 보내기"${d.sensitive ? ' style="display:none;"' : ''}>📤</button><button type="button" id="photoViewerHistory" onclick="closePhotoViewer(); historyTab.add({ date: '${shotDate || ''}', photo: { id: ${d.id}, rotation: ${d.rotation || 0} } })" aria-label="History에 등록" data-tip="History에 등록" data-tip-sub="이 사진을 대표사진으로 가족 연표에 등록"${d.sensitive ? ' style="display:none;"' : ''}>📍</button>${adminBtns}</div>`;
+        <button type="button" id="photoViewerLike" class="photo-viewer-like${d.liked ? ' on' : ''}" onclick="toggleLike(${d.id})" aria-label="좋아요" data-tip="좋아요" aria-pressed="${d.liked ? 'true' : 'false'}">👍</button><button type="button" id="photoViewerDislike" class="photo-viewer-dislike${d.disliked ? ' on' : ''}" onclick="toggleDislike(${d.id})" aria-label="비추천" data-tip="비추천" aria-pressed="${d.disliked ? 'true' : 'false'}">👎</button>${copyBtn}${folderBtn}${dateBtn}<button type="button" id="photoViewerShare" onclick="openPhotoShare([${d.id}])" aria-label="텔레그램으로 보내기" data-tip="텔레그램으로 보내기"${d.sensitive ? ' style="display:none;"' : ''}>📤</button><button type="button" id="photoViewerHistory" onclick="closePhotoViewer(); historyTab.add({ date: '${shotDate || ''}', photo: { id: ${d.id}, rotation: ${d.rotation || 0} } })" aria-label="History에 등록" data-tip="History에 등록" data-tip-sub="이 사진을 대표사진으로 가족 연표에 등록"${d.sensitive ? ' style="display:none;"' : ''}>📍</button>${adminBtns}</div>`;
     photoState.liked = photoState.liked || {};
     photoState.liked[d.id] = !!d.liked;
+    photoState.disliked = photoState.disliked || {};
+    photoState.disliked[d.id] = !!d.disliked;
     photoState.viewerAi = d.ai;
     photoState.viewerDetail = d;
     photoState.viewerNotes = { id: d.id, note: d.note || '', user_tags: d.user_tags || [], links: d.links || [] };
@@ -5794,22 +5871,47 @@
   setupViewerZoom();
   setupPhotoTips();
 
-  async function toggleLike(id) {
-    if (!(await ensureAdmin('좋아요는 관리자만 바꿀 수 있습니다. 로그인한 뒤 다시 시도해 주세요.'))) return;   // 좋아요도 기록을 바꾸는 작업이라 관리자만 (로그인 전이면 로그인 창부터)
+  // 👍 좋아요 · 👎 비추천 투표: 같은 버튼을 다시 누르면 해제(0), 반대 버튼을 누르면 그것만 켜집니다 (서버가 배타적으로 저장)
+  // 썸네일·크게 보기의 표시를 한 번에 맞춥니다
+  function applyPhotoVote(id, liked, disliked, pop = false) {
     photoState.liked = photoState.liked || {};
-    const cell = document.querySelector(`.photo-cell[data-id="${id}"]`);
-    const current = id in photoState.liked ? photoState.liked[id] : !!(cell && cell.classList.contains('liked'));
-    const { resp, data } = await adminSend(`/api/photos/${id}/like`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ liked: !current }) });
-    if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
-    photoState.liked[id] = data.liked;
+    photoState.disliked = photoState.disliked || {};
+    photoState.liked[id] = !!liked;
+    photoState.disliked[id] = !!disliked;
     document.querySelectorAll(`.photo-cell[data-id="${id}"]`).forEach((c) => {
-      c.classList.toggle('liked', data.liked);
-      const b = c.querySelector('.photo-like-btn');
-      if (b) { b.classList.toggle('on', data.liked); b.setAttribute('aria-pressed', String(data.liked)); popHeart(b, data.liked); }
+      c.classList.toggle('liked', !!liked);
+      c.classList.toggle('disliked', !!disliked);
+      const lb = c.querySelector('.photo-like-btn');
+      if (lb) { lb.classList.toggle('on', !!liked); lb.setAttribute('aria-pressed', String(!!liked)); if (pop && liked) popVote(lb); }
+      const db = c.querySelector('.photo-dislike-btn');
+      if (db) { db.classList.toggle('on', !!disliked); db.setAttribute('aria-pressed', String(!!disliked)); if (pop && disliked) popVote(db); }
     });
-    const vb = document.getElementById('photoViewerLike');
-    if (vb && document.getElementById('photoViewer').style.display !== 'none') { vb.classList.toggle('on', data.liked); popHeart(vb, data.liked); }
+    if (document.getElementById('photoViewer').style.display !== 'none') {
+      const vb = document.getElementById('photoViewerLike');
+      if (vb) { vb.classList.toggle('on', !!liked); vb.setAttribute('aria-pressed', String(!!liked)); if (pop && liked) popVote(vb); }
+      const vd = document.getElementById('photoViewerDislike');
+      if (vd) { vd.classList.toggle('on', !!disliked); vd.setAttribute('aria-pressed', String(!!disliked)); if (pop && disliked) popVote(vd); }
+    }
   }
+
+  async function toggleVote(id, want) {   // want: 1=👍, -1=👎
+    if (!(await ensureAdmin('좋아요·비추천은 관리자만 바꿀 수 있습니다. 로그인한 뒤 다시 시도해 주세요.'))) return;   // 투표도 기록을 바꾸는 작업이라 관리자만 (로그인 전이면 로그인 창부터)
+    photoState.liked = photoState.liked || {};
+    photoState.disliked = photoState.disliked || {};
+    const cell = document.querySelector(`.photo-cell[data-id="${id}"]`);
+    const viewed = photoState.viewerDetail && photoState.viewerDetail.id === id ? photoState.viewerDetail : null;
+    const curLiked = id in photoState.liked ? photoState.liked[id] : (viewed ? !!viewed.liked : !!(cell && cell.classList.contains('liked')));
+    const curDisliked = id in photoState.disliked ? photoState.disliked[id] : (viewed ? !!viewed.disliked : !!(cell && cell.classList.contains('disliked')));
+    const current = want === 1 ? curLiked : curDisliked;
+    const vote = current ? 0 : want;   // 같은 버튼을 다시 누르면 해제
+    const { resp, data } = await adminSend(`/api/photos/${id}/vote`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ vote }) });
+    if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
+    if (viewed) { viewed.liked = data.liked; viewed.disliked = data.disliked; }
+    applyPhotoVote(id, data.liked, data.disliked, true);
+  }
+
+  function toggleLike(id) { return toggleVote(id, 1); }
+  function toggleDislike(id) { return toggleVote(id, -1); }
 
   // 사진 칸·크게 보기의 🔒: 한 장씩 민감 사진으로 지정하거나 해제합니다 (좋아요와 같은 원클릭).
   // 지정은 바로 되고, 해제는 누구나 볼 수 있게 되므로 2차 비밀번호를 먼저 받습니다 (서버도 같은 규칙)
@@ -5873,12 +5975,11 @@
     });
   }
 
-  function popHeart(btn, liked) {
-    const svg = btn.querySelector('.heart');
-    if (!svg || !liked) return;
-    svg.classList.remove('pop');
-    void svg.getBoundingClientRect();
-    svg.classList.add('pop');
+  function popVote(btn, on) {
+    if (!btn || !on) return;
+    btn.classList.remove('pop');
+    void btn.getBoundingClientRect();
+    btn.classList.add('pop');
   }
 
   async function rotatePhoto(id, degrees) {

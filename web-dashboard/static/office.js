@@ -5,7 +5,8 @@
 //   sleeping                책상에 엎드려 잠 (서버가 5분 뒤 off 로 바꿈)
 //   working/sleeping → off  일어나서 문으로 퇴근
 // /api/office 의 handoffs(포터 → 픽셀·스크리베)가 새로 생기면 포터 책상에서 대상 책상으로 패킷이 날아갑니다.
-// 자리를 누르면 그 직원을 부릅니다 (POST /api/office/call): 할 일이 있으면 시작하고, 없으면 와서 자다가 퇴근합니다.
+// 자리를 누르면 그 직원의 업무 보고 팝업이 뜹니다 (지금 하는 일·마지막 활동·퇴근까지 남은 시간·사진 미리보기·최근 전달 내역).
+// 팝업의 '부르기 (출근시키기)' 를 누르면 POST /api/office/call 로 직원을 부릅니다: 할 일이 있으면 시작하고, 없으면 와서 자다가 퇴근합니다.
 // 화면을 처음 열 때는 이미 와 있는 직원을 걸어 들어오게 하지 않고 바로 자리에 둡니다.
 
 const THREE_URL = 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.min.js';
@@ -42,6 +43,10 @@ let pollTimer = null;
 let polling = false;
 let scene3d = null;          // 만들어진 3D 장면 (실패하면 null 이고 목록만 보입니다)
 let scenePromise = null;
+let lastStaff = [];          // 마지막 /api/office 응답의 직원 상태 (업무 보고 팝업이 씁니다)
+let lastHandoffs = [];       // 마지막 /api/office 응답의 최근 전달 기록
+let reportKey = null;        // 지금 열린 업무 보고 팝업의 직원 키
+let reportEl = null;         // 팝업 배경 요소
 
 // ---------------------------------------------------------------- 상태 목록
 
@@ -62,12 +67,13 @@ function statusText(s) {
 }
 
 function renderStaff(staff) {
-  const focused = document.activeElement?.dataset?.call;   // 5초마다 다시 그려도 키보드 초점 유지
+  const focused = document.activeElement?.dataset?.call ? { attr: 'call', key: document.activeElement.dataset.call }
+    : document.activeElement?.dataset?.report ? { attr: 'report', key: document.activeElement.dataset.report } : null;   // 5초마다 다시 그려도 키보드 초점 유지
   staffList.innerHTML = staff.map((s) => `<li title="${escapeHtml(statusText(s))}">
       <span class="office-dot ${escapeHtml(s.state)}"></span>
-      <span><b>${escapeHtml(s.name)}</b> ${escapeHtml(s.role)}<span class="st">${escapeHtml(statusText(s))}</span></span>
+      <span class="office-staff-info" role="button" tabindex="0" data-report="${escapeHtml(s.key)}" title="${escapeHtml(s.name)} 업무 보고 보기"><b>${escapeHtml(s.name)}</b> ${escapeHtml(s.role)}<span class="st">${escapeHtml(statusText(s))}</span></span>
       ${s.state === 'working' ? '' : `<button type="button" data-call="${escapeHtml(s.key)}">부르기</button>`}</li>`).join('');
-  if (focused) staffList.querySelector(`[data-call="${CSS.escape(focused)}"]`)?.focus();
+  if (focused) staffList.querySelector(`[data-${focused.attr}="${CSS.escape(focused.key)}"]`)?.focus();
   const n = (state) => staff.filter((s) => s.state === state).length;
   summary.textContent = `작업 ${n('working')} · 취침 ${n('sleeping')} · 퇴근 ${n('off')}`;
 }
@@ -183,8 +189,177 @@ async function callStaff(key, name, afterLogin = false) {
 
 staffList.addEventListener('click', (ev) => {
   const btn = ev.target.closest('[data-call]');
-  if (btn) callStaff(btn.dataset.call, btn.closest('li').querySelector('b').textContent);
+  if (btn) { callStaff(btn.dataset.call, btn.closest('li').querySelector('b').textContent); return; }
+  const info = ev.target.closest('[data-report]');
+  if (info) openStaffReport(info.dataset.report);
 });
+staffList.addEventListener('keydown', (ev) => {
+  if (ev.key !== 'Enter' && ev.key !== ' ') return;
+  const info = ev.target.closest('[data-report]');
+  if (info) { ev.preventDefault(); openStaffReport(info.dataset.report); }
+});
+
+// ---------------------------------------------------------------- 업무 보고 팝업
+// 직원(3D 책상·목록 이름)을 누르면 바로 부르지 않고, 지금 하고 있는 일을 보고하는 팝업을 띄웁니다.
+// 팝업의 '부르기 (출근시키기)' 를 눌러야 POST /api/office/call 이 나갑니다 (관리자가 아니면 로그인 창).
+const CALLABLE = ['crawler', 'pixel', 'scout', 'reel', 'cloud', 'scribe'];   // 퇴근·취침 중일 때 불러 출근시킬 수 있는 직원
+const REPORT_LABELS = { working: '작업 중', sleeping: '취침', off: '퇴근' };
+const REPORT_WHY_NOT = {
+  working: '지금 작업 중이라 부를 필요가 없습니다.',
+  porter: '아이폰 앱에서 사진을 보내면 일을 시작합니다. 직접 부를 수는 없습니다.',
+  echo: '텔레그램으로 말을 걸면 일을 시작합니다. 직접 부를 수는 없습니다.',
+};
+
+const REPORT_STYLE = `
+.office-report-backdrop { position: fixed; inset: 0; z-index: 1450; display: flex; align-items: center; justify-content: center;
+  padding: 16px; background: rgba(15,23,42,0.6); -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px); }
+.office-report-backdrop[hidden] { display: none; }
+.office-report { position: relative; width: min(440px, 100%); max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); overflow-y: auto;
+  box-sizing: border-box; background: #fff; color: #0f172a; border-radius: 16px; box-shadow: 0 24px 60px rgba(15,23,42,0.35);
+  padding: 20px 20px 16px; font-family: inherit; text-align: left; line-height: 1.45; }
+.office-report-close { position: absolute; top: 10px; right: 10px; width: 32px; height: 32px; padding: 0; border-radius: 50%;
+  border: 1px solid #e2e8f0; background: #f8fafc; color: #334155; font-size: 14px; line-height: 1; cursor: pointer; }
+.office-report-close:hover { background: #e2e8f0; opacity: 1; }
+.office-report-head { display: flex; align-items: center; gap: 12px; padding-right: 36px; }
+.office-report-avatar { flex: none; width: 46px; height: 46px; border-radius: 50%; display: flex; align-items: center; justify-content: center;
+  color: #fff; font-weight: 700; font-size: 18px; box-shadow: inset 0 -3px 0 rgba(0,0,0,0.15); }
+.office-report-title { margin: 0; font-size: 18px; font-weight: 700; line-height: 1.25; }
+.office-report-title small { margin-left: 6px; font-size: 12px; font-weight: 500; color: #64748b; }
+.office-report-badge { display: inline-flex; align-items: center; gap: 5px; margin-top: 4px; padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+.office-report-badge::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.office-report-badge.working { background: #dcfce7; color: #166534; }
+.office-report-badge.sleeping { background: #fef3c7; color: #92400e; }
+.office-report-badge.off { background: #e2e8f0; color: #475569; }
+.office-report-section { margin-top: 14px; }
+.office-report-label { margin: 0 0 5px; font-size: 11px; font-weight: 700; color: #64748b; }
+.office-report-doing { margin: 0; padding: 10px 12px; background: #f1f5f9; border-radius: 10px; font-size: 14px; font-weight: 600; line-height: 1.45; word-break: break-word; }
+.office-report-meta { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 10px 0 0; }
+.office-report-meta div { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 8px 10px; min-width: 0; }
+.office-report-meta dt { margin: 0 0 2px; font-size: 11px; color: #64748b; }
+.office-report-meta dd { margin: 0; font-size: 13px; font-weight: 600; color: #1e293b; word-break: break-word; }
+.office-report-photo { margin: 10px 0 0; display: flex; align-items: center; gap: 10px; }
+.office-report-photo img { width: 76px; height: 76px; object-fit: cover; border-radius: 10px; border: 1px solid #e2e8f0; background: #f1f5f9; flex: none; }
+.office-report-photo figcaption { font-size: 12px; color: #475569; }
+.office-report-handoffs { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.office-report-handoffs li { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border: 1px solid #e2e8f0; border-radius: 10px; font-size: 12px; color: #334155; }
+.office-report-handoffs img { width: 32px; height: 32px; object-fit: cover; border-radius: 6px; flex: none; background: #f1f5f9; }
+.office-report-handoffs .at { margin-left: auto; color: #64748b; white-space: nowrap; font-size: 11px; }
+.office-report-empty { margin: 0; font-size: 12px; color: #94a3b8; }
+.office-report-foot { margin-top: 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.office-report-hint { flex: 1 1 100%; margin: 0; font-size: 12px; color: #64748b; }
+.office-report-foot button { flex: 1 1 auto; min-width: 0; padding: 10px 14px; border-radius: 10px; font-size: 14px; font-weight: 700; cursor: pointer; border: 1px solid #cbd5e1; background: #fff; color: #334155; }
+.office-report-foot .office-report-call { flex: 2 1 170px; border-color: #2563eb; background: #2563eb; color: #fff; }
+.office-report-foot .office-report-call:hover { background: #1d4ed8; opacity: 1; }
+.office-report-foot .office-report-call:disabled { opacity: 0.6; cursor: default; }
+@media (max-width: 480px) {
+  .office-report-backdrop { padding: 10px; align-items: flex-end; }
+  .office-report { padding: 16px 14px 14px; max-height: calc(100vh - 20px); max-height: calc(100dvh - 20px); }
+  .office-report-title { font-size: 16px; }
+  .office-report-doing { font-size: 13px; }
+}
+`;
+
+function ensureReportStyle() {
+  if (document.getElementById('officeReportStyle')) return;
+  const style = document.createElement('style');
+  style.id = 'officeReportStyle';
+  style.textContent = REPORT_STYLE;
+  document.head.appendChild(style);
+}
+
+function relatedHandoffs(key) {   // 이 직원과 관련된 최신 1~3건 (최신이 위)
+  return (lastHandoffs || [])
+    .filter((h) => h && (h.from === key || (Array.isArray(h.to) && h.to.includes(key))))
+    .slice(-3).reverse();
+}
+
+function staffName(key) {
+  return (lastStaff.find((s) => s.key === key) || {}).name || key;
+}
+
+function openStaffReport(key) {
+  const staff = lastStaff.find((s) => s.key === key);
+  if (!staff) { toast('직원 정보를 아직 불러오지 못했습니다.'); return; }
+  reportKey = key;
+  ensureReportStyle();
+  if (!reportEl) {
+    reportEl = document.createElement('div');
+    reportEl.className = 'office-report-backdrop';
+    reportEl.hidden = true;
+    reportEl.addEventListener('click', (ev) => {
+      if (ev.target === reportEl) { closeStaffReport(); return; }
+      if (ev.target.closest('[data-report-close]')) { closeStaffReport(); return; }
+      const callBtn = ev.target.closest('[data-report-call]');
+      if (!callBtn) return;
+      const k = callBtn.dataset.reportCall;
+      callBtn.disabled = true;
+      closeStaffReport();   // 팝업을 닫고(관리자 로그인 창·토스트가 잘 보이게) 기존 부르기 흐름으로
+      callStaff(k, staffName(k));
+    });
+    document.body.appendChild(reportEl);
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape' && reportKey) { ev.preventDefault(); closeStaffReport(); }
+    });
+  }
+  renderStaffReport();
+  reportEl.hidden = false;
+  reportEl.querySelector('.office-report-close')?.focus();
+  poll();   // 열자마자 최신 상태로 다시 받아옵니다
+}
+
+function closeStaffReport() {
+  reportKey = null;
+  if (reportEl) reportEl.hidden = true;
+}
+
+function renderStaffReport() {
+  if (!reportEl || !reportKey) return;
+  const s = lastStaff.find((x) => x.key === reportKey);
+  if (!s) { closeStaffReport(); return; }
+  const look = LOOKS[s.key] || FALLBACK_LOOK;
+  const related = relatedHandoffs(s.key);
+  // 사진 미리보기: 지금 보고 있는 사진(staff.photo_id, 민감 사진은 서버가 이미 제외) → 없으면 최근 전달된 사진
+  const photo = s.photo_id ? { id: s.photo_id, label: '지금 보고 있는 사진' }
+    : related.map((h) => h.photo_id).find(Boolean) ? { id: related.map((h) => h.photo_id).find(Boolean), label: '최근 전달된 사진' } : null;
+  const leave = s.leave_in != null ? `${Math.max(1, Math.ceil(s.leave_in / 60))}분 뒤 퇴근 (일이 없으면)`
+    : s.state === 'working' ? '작업이 끝나고 5분 뒤' : '퇴근함';
+  const doing = s.detail || (s.state === 'working' ? '작업 중' : s.state === 'sleeping' ? '자리에서 쉬는 중' : '지금은 퇴근한 상태입니다');
+  const canCall = s.state !== 'working' && CALLABLE.includes(s.key);
+  const whyNot = s.state === 'working' ? REPORT_WHY_NOT.working : (REPORT_WHY_NOT[s.key] || '');
+  const handoffsHtml = related.length ? `<ul class="office-report-handoffs">${related.map((h) => {
+    const to = (h.to || []).map(staffName).join('·');
+    const kind = h.kind === 'video' ? '🎬 동영상' : '🖼️ 사진';
+    return `<li>${h.photo_id ? `<img src="/api/photos/${h.photo_id}/image?size=s" alt="" onerror="this.remove()">` : `<span aria-hidden="true">${h.kind === 'video' ? '🎬' : '🖼️'}</span>`}<span>${escapeHtml(staffName(h.from))} → ${escapeHtml(to)} · ${kind}</span><span class="at">${escapeHtml(whenText(h.at))}</span></li>`;
+  }).join('')}</ul>` : '<p class="office-report-empty">최근 전달 내역이 없습니다.</p>';
+  reportEl.innerHTML = `<div class="office-report" role="dialog" aria-modal="true" aria-labelledby="officeReportTitle">
+    <button type="button" class="office-report-close" data-report-close aria-label="닫기">✕</button>
+    <div class="office-report-head">
+      <span class="office-report-avatar" style="background:${escapeHtml(look.shirt)}" aria-hidden="true">${escapeHtml((s.name || '?').slice(0, 1))}</span>
+      <div>
+        <h3 class="office-report-title" id="officeReportTitle">${escapeHtml(s.name)} <small>${escapeHtml(s.role)}</small></h3>
+        <span class="office-report-badge ${escapeHtml(s.state)}">${escapeHtml(REPORT_LABELS[s.state] || s.state)}</span>
+      </div>
+    </div>
+    <section class="office-report-section">
+      <h4 class="office-report-label">지금 하고 있는 일</h4>
+      <p class="office-report-doing">${escapeHtml(doing)}</p>
+      <dl class="office-report-meta">
+        <div><dt>마지막 활동</dt><dd>${escapeHtml(whenText(s.last_active) || '기록 없음')}</dd></div>
+        <div><dt>퇴근까지</dt><dd>${escapeHtml(leave)}</dd></div>
+      </dl>
+      ${photo ? `<figure class="office-report-photo"><img src="/api/photos/${photo.id}/image?size=s" alt="사진 미리보기" onerror="this.closest('figure').remove()"><figcaption>${escapeHtml(photo.label)}</figcaption></figure>` : ''}
+    </section>
+    <section class="office-report-section">
+      <h4 class="office-report-label">최근 전달 내역</h4>
+      ${handoffsHtml}
+    </section>
+    <footer class="office-report-foot">
+      ${canCall
+        ? `<button type="button" class="office-report-call" data-report-call="${escapeHtml(s.key)}">부르기 (출근시키기)</button><button type="button" data-report-close>닫기</button>`
+        : `${whyNot ? `<p class="office-report-hint">${escapeHtml(whyNot)}</p>` : ''}<button type="button" data-report-close>닫기</button>`}
+    </footer>
+  </div>`;
+}
 
 async function poll() {
   if (polling) return;
@@ -193,8 +368,11 @@ async function poll() {
     const resp = await fetch('/api/office');
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const { staff, storage, handoffs = [] } = await resp.json();
+    lastStaff = staff;
+    lastHandoffs = handoffs;
     renderStaff(staff);
     renderStorage(storage);
+    if (reportKey) renderStaffReport();   // 업무 보고 팝업이 열려 있으면 최신 상태로 다시 그립니다
     if (!scenePromise) {
       stageMessage('사무실 문을 여는 중...');
       scenePromise = import(THREE_URL).then((THREE) => {
@@ -738,11 +916,11 @@ function createScene(THREE, initialStaff, initialHandoffs = []) {
   renderer.domElement.addEventListener('pointermove', (ev) => {
     const w = workerAt(ev);
     renderer.domElement.style.cursor = w ? 'pointer' : '';
-    renderer.domElement.title = w ? `${w.name} 부르기 (${w.role})` : '';
+    renderer.domElement.title = w ? `${w.name} 업무 보고 (${w.role})` : '';
   });
   renderer.domElement.addEventListener('click', (ev) => {
     const w = workerAt(ev);
-    if (w) callStaff(w.key, w.name);
+    if (w) openStaffReport(w.key);   // 바로 부르지 않고 업무 보고 팝업부터
   });
 
   // ---- 그리기

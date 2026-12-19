@@ -1135,14 +1135,16 @@ def api_health():
     data = {**data, 'git': BOOT_GIT_INFO, 'git_head': _current_git_info()}
     if not admin:
         data = {**data, 'services': [
-            {'name': s['name'], 'status': s['status'], 'detail': '' if s['status'] in ('healthy', 'warning') else s['detail']}
+            {'name': s['name'], 'status': s['status'], 'detail': '' if s['status'] in ('healthy', 'warning') else s['detail'],
+             **({'link_tab': s['link_tab']} if s.get('link_tab') else {})}
             for s in data['services']]}
     return jsonify(data)
 
 
 def _check_photo_dates() -> dict:
-    """촬영일 없는 사진이 복사한 날짜로 잘못 들어갔는지 (photo_index.bulk_date_warnings)."""
-    service = {'name': '사진 날짜'}
+    """촬영일 없는 사진이 복사한 날짜로 잘못 들어갔는지 (photo_index.bulk_date_warnings).
+    이 카드에는 직접 처리 버튼을 두지 않고, 사진 관리(🛠 사진 관리 · 📅 파일명 날짜 채우기)로 가는 링크만 보여 줍니다 (link_tab)."""
+    service = {'name': '사진 날짜', 'link_tab': 'photo-manage'}
     try:
         db_path = photo_index.load_config()['db_path']
         if not db_path.exists():

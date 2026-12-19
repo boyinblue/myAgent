@@ -54,7 +54,8 @@ TAG_PRIOR_C = 20.0           # 태그 weight 의 베이지안 사전 가중치 (
 PHOTO_PRIOR_C = 10.0         # 사진 자체 weight 의 베이지안 사전 가중치
 PHOTO_TAG_ALPHA = 0.5        # 최종 점수에서 태그 weight 가 차지하는 비율
 PHOTO_TAG_TOP = 3            # 한 사진의 태그 중 상위 몇 개까지 평균낼지
-LIKED_BONUS = 3              # 좋아요 1개를 유효 클릭 몇 개로 칠지
+LIKED_BONUS = 3              # 좋아요(👍) 1개를 유효 클릭 몇 개로 칠지
+DISLIKED_PENALTY = 5         # 비추천(👎) 1개는 유효 클릭을 몇 개 빼는지 (좋아요보다 강한 부정 신호)
 # 태그 weight 는 전체 태그·사진을 훑어야 해서 facets 처럼 잠깐 재사용합니다. DB 가 바뀌면 키가 달라져 바로 새로 셉니다.
 _tag_weights_cache = {}      # (민감 사진 포함 여부, DB 서명) -> (만료 시각, {"global_ctr", "weights"})
 _tag_weights_lock = threading.Lock()
@@ -68,6 +69,7 @@ SIMILAR_FILTER_DISTANCE = 6   # '비슷한 사진 있음' 필터 기준 (비슷�
 # 최근 업데이트: 파일이 외장하드에 들어오거나 옮겨지거나 이름이 바뀐 때 (파일 ctime) 가 최근인 것부터
 UPDATED_SQL = ("(SELECT MAX(fu.changed_at) FROM photo_files fu WHERE fu.photo_id = p.id AND fu.missing = 0) DESC, p.id DESC")
 LIKED_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.liked = 1)"
+DISLIKED_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.disliked = 1)"
 
 
 def register_photo_routes(app, is_authenticated, is_admin, sensitive_unlocked):
@@ -211,6 +213,8 @@ def _filters():
         params.append(a["type"])
     if a.get("liked") == "1":
         where.append(LIKED_SQL)
+    if a.get("disliked") == "1":
+        where.append(DISLIKED_SQL)
     # 조건 필터 (여러 개를 쉼표로): no_tags 태그 없음, no_caption 설명 없음 (AI 설명도 사람이 쓴 설명도 없음),
     # duplicate 같은 사진이 여러 곳에 있음, similar 비슷한 사진이 있음, no_date 촬영일 없음, sensitive 민감 사진
     for cond in (c.strip() for c in (a.get("has") or "").split(",")):
@@ -314,6 +318,7 @@ def _photo_summaries(conn, rows, admin, weights=None):
             "sharpness": row["sharpness"],
             "rotation": row["rotation"] or 0,
             "liked": bool(row["liked"]),
+            "disliked": bool(row["disliked"]),
             "media_type": row["media_type"],
             "duration": row["duration"],
             "label": _label_from(notes.get(row["sha256"]), rel_path, tags.get(row["sha256"])),
@@ -335,7 +340,7 @@ SUMMARY_SELECT = f"""
     SELECT p.id, p.sha256, p.taken_at, p.width, p.height, p.camera_model, p.size_bytes, p.sharpness,
            COALESCE(p.media_type, 'image') AS media_type, p.duration,
            (SELECT COUNT(*) FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0) AS file_count,
-           {SENSITIVE_SQL} AS sensitive, {ROTATION_SQL} AS rotation, {LIKED_SQL} AS liked
+           {SENSITIVE_SQL} AS sensitive, {ROTATION_SQL} AS rotation, {LIKED_SQL} AS liked, {DISLIKED_SQL} AS disliked
     FROM photos p
 """
 
@@ -451,10 +456,11 @@ def _invalidate_caches():
 
 
 def _global_ctr(conn):
-    """전체 평균 클릭률: SUM(click_count + 3*liked) / SUM(MAX(view_count, click_count)).
+    """전체 평균 클릭률: SUM(click_count + 3*liked - 5*disliked) / SUM(MAX(view_count, click_count)).
     유효 노출이 거의 없으면 기본값(0.05)을 씁니다."""
     row = conn.execute(
-        f"""SELECT COALESCE(SUM(COALESCE(f.click_count, 0) + {LIKED_BONUS} * COALESCE(f.liked, 0)), 0) AS clicks,
+        f"""SELECT COALESCE(SUM(COALESCE(f.click_count, 0) + {LIKED_BONUS} * COALESCE(f.liked, 0)
+                                      - {DISLIKED_PENALTY} * COALESCE(f.disliked, 0)), 0) AS clicks,
                    COALESCE(SUM(MAX(COALESCE(f.view_count, 0), COALESCE(f.click_count, 0))), 0) AS views
             FROM photo_flags f JOIN photos p ON p.sha256 = f.sha256""").fetchone()
     if not row or (row["views"] or 0) < GLOBAL_CTR_MIN_SAMPLES:
@@ -464,19 +470,20 @@ def _global_ctr(conn):
 
 def _compute_tag_weights(conn):
     """태그별 베이지안 평균 weight: (tag_clicks + C * global_ctr) / (tag_views + C).
-    tag_clicks = 해당 태그 사진들의 click_count + 3 * liked 합, tag_views = view_count 합."""
+    tag_clicks = 해당 태그 사진들의 click_count + 3 * liked - 5 * disliked 합, tag_views = view_count 합."""
     global_ctr = _global_ctr(conn)
     vis = "" if _show_sensitive() else f" AND NOT {SENSITIVE_SQL}"
     rows = conn.execute(
         f"""SELECT t.tag AS tag,
-                   COALESCE(SUM(COALESCE(f.click_count, 0) + {LIKED_BONUS} * COALESCE(f.liked, 0)), 0) AS clicks,
+                   COALESCE(SUM(COALESCE(f.click_count, 0) + {LIKED_BONUS} * COALESCE(f.liked, 0)
+                                 - {DISLIKED_PENALTY} * COALESCE(f.disliked, 0)), 0) AS clicks,
                    COALESCE(SUM(COALESCE(f.view_count, 0)), 0) AS views
             FROM photo_tags t
             JOIN photos p ON p.sha256 = t.sha256
             LEFT JOIN photo_flags f ON f.sha256 = t.sha256
             WHERE 1=1{vis}
             GROUP BY t.tag""").fetchall()
-    weights = {r["tag"]: (r["clicks"] + TAG_PRIOR_C * global_ctr) / (r["views"] + TAG_PRIOR_C) for r in rows}
+    weights = {r["tag"]: max(0.0, (r["clicks"] + TAG_PRIOR_C * global_ctr) / (r["views"] + TAG_PRIOR_C)) for r in rows}
     return {"global_ctr": global_ctr, "weights": weights}
 
 
@@ -498,11 +505,12 @@ def _tag_weight_data(conn, cfg):
     return data
 
 
-def _photo_weight(click_count, liked, view_count, global_ctr):
-    """사진 자체 weight: (click_count + 3*liked + C_photo * global_ctr) / (view_count + C_photo)."""
-    clicks = (click_count or 0) + LIKED_BONUS * (liked or 0)
+def _photo_weight(click_count, liked, view_count, global_ctr, disliked=0):
+    """사진 자체 weight: (click_count + 3*liked - 5*disliked + C_photo * global_ctr) / (view_count + C_photo).
+    비추천이 많아 0 아래로 내려가면 0으로 둡니다 (좋아요·비추천 없음보다 낮은 점수)."""
+    clicks = (click_count or 0) + LIKED_BONUS * (liked or 0) - DISLIKED_PENALTY * (disliked or 0)
     views = max(view_count or 0, click_count or 0)
-    return (clicks + PHOTO_PRIOR_C * global_ctr) / (views + PHOTO_PRIOR_C)
+    return max(0.0, (clicks + PHOTO_PRIOR_C * global_ctr) / (views + PHOTO_PRIOR_C))
 
 
 def _tag_component(tags, tag_weights, global_ctr):
@@ -513,8 +521,8 @@ def _tag_component(tags, tag_weights, global_ctr):
     return sum(top) / len(top)
 
 
-def _recommend_score(click_count, liked, view_count, tags, tag_weights, global_ctr):
-    return _photo_weight(click_count, liked, view_count, global_ctr) + PHOTO_TAG_ALPHA * _tag_component(
+def _recommend_score(click_count, liked, view_count, tags, tag_weights, global_ctr, disliked=0):
+    return _photo_weight(click_count, liked, view_count, global_ctr, disliked) + PHOTO_TAG_ALPHA * _tag_component(
         tags, tag_weights, global_ctr)
 
 
@@ -547,6 +555,7 @@ def _facets_heavy(conn):
     counts = conn.execute(
         f"""SELECT COUNT(*) AS total,
                    SUM(CASE WHEN {LIKED_SQL} THEN 1 ELSE 0 END) AS liked,
+                   SUM(CASE WHEN {DISLIKED_SQL} THEN 1 ELSE 0 END) AS disliked,
                    SUM(CASE WHEN p.media_type = 'video' THEN 1 ELSE 0 END) AS videos,
                    SUM(CASE WHEN EXISTS (SELECT 1 FROM photo_ai ai WHERE ai.sha256 = p.sha256 AND ai.caption IS NOT NULL)
                             THEN 1 ELSE 0 END) AS ai_analyzed
@@ -560,6 +569,7 @@ def _facets_heavy(conn):
         "folders": [{"value": k, "count": v} for k, v in sorted(folders.items())],
         "last_scan": conn.execute("SELECT MAX(last_scan_finished_at) FROM media").fetchone()[0],
         "liked": counts["liked"] or 0,
+        "disliked": counts["disliked"] or 0,
         "videos": counts["videos"] or 0,
         "ai_models": [dict(r) for r in conn.execute(
             "SELECT model, COUNT(*) AS count FROM photo_ai WHERE caption IS NOT NULL GROUP BY model ORDER BY count DESC")],
@@ -595,7 +605,7 @@ def _weight_sorted_photos(conn, cfg, where_sql, params, page, per_page):
     rows = conn.execute(
         f"""SELECT p.id, p.sha256, p.taken_at,
                    COALESCE(f.view_count, 0) AS view_count, COALESCE(f.click_count, 0) AS click_count,
-                   COALESCE(f.liked, 0) AS liked
+                   COALESCE(f.liked, 0) AS liked, COALESCE(f.disliked, 0) AS disliked
             FROM photos p LEFT JOIN photo_flags f ON f.sha256 = p.sha256
             WHERE {where_sql}""", params).fetchall()
     total = len(rows)
@@ -608,7 +618,7 @@ def _weight_sorted_photos(conn, cfg, where_sql, params, page, per_page):
     for r in rows:
         weights[r["id"]] = _recommend_score(
             r["click_count"], r["liked"], r["view_count"], tags_by_sha.get(r["sha256"]),
-            tag_weights, global_ctr)
+            tag_weights, global_ctr, r["disliked"])
     ranked = sorted(rows, key=lambda r: (r["taken_at"] is not None, r["taken_at"] or "", r["id"]), reverse=True)
     ranked.sort(key=lambda r: weights[r["id"]], reverse=True)
     page_rows = ranked[(page - 1) * per_page: page * per_page]
@@ -954,8 +964,8 @@ def api_photo_similar():
 
 
 def _get_visible_photo(conn, photo_id):
-    row = conn.execute(f"SELECT p.*, {SENSITIVE_SQL} AS sensitive, {ROTATION_SQL} AS rotation, {LIKED_SQL} AS liked "
-                       "FROM photos p WHERE p.id = ?",
+    row = conn.execute(f"SELECT p.*, {SENSITIVE_SQL} AS sensitive, {ROTATION_SQL} AS rotation, {LIKED_SQL} AS liked, "
+                       f"{DISLIKED_SQL} AS disliked FROM photos p WHERE p.id = ?",
                        (photo_id,)).fetchone()
     if row is None:
         return None
@@ -977,6 +987,7 @@ def api_photo_detail(photo_id):
             return jsonify({"error": "not found"}), 404
         detail = {k: row[k] for k in row.keys() if k not in ("exif_json", "sensitive")}
         detail["liked"] = bool(row["liked"])
+        detail["disliked"] = bool(row["disliked"])
         # 달력·하루 보기에서 이 사진이 들어가는 날짜 (모르면 null)
         detail["day"] = conn.execute(f"SELECT {pix.PHOTO_DAY_SQL} FROM photos p WHERE p.id = ?", (photo_id,)).fetchone()[0]
         try:
@@ -1637,11 +1648,63 @@ def api_photo_auto_log():
         conn.close()
 
 
-# ---------------------------------------------------------------- 좋아요 · 폴더별 보기 · 중복 폴더
+# ---------------------------------------------------------------- 좋아요(👍)·비추천(👎) · 폴더별 보기 · 중복 폴더
+
+def _parse_vote(raw):
+    """vote 값 검사: 1=👍, -1=👎, 0=해제."""
+    try:
+        vote = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError("vote 는 1(👍) · -1(👎) · 0(해제) 중 하나여야 합니다")
+    if vote not in (1, -1, 0) or isinstance(raw, bool):
+        raise ValueError("vote 는 1(👍) · -1(👎) · 0(해제) 중 하나여야 합니다")
+    return vote
+
+
+def _vote_bits(vote):
+    """vote → (liked, disliked). 👍면 liked=1·disliked=0, 👎면 liked=0·disliked=1, 해제면 둘 다 0 (서로 배타적)."""
+    if vote == 1:
+        return 1, 0
+    if vote == -1:
+        return 0, 1
+    return 0, 0
+
+
+@bp.route("/api/photos/<int:photo_id>/vote", methods=["POST"])
+def api_photo_vote(photo_id):
+    """👍/👎 투표 (관리자). body: {vote: 1 | -1 | 0} — 1=👍, -1=👎, 0=해제.
+    👍를 누르면 disliked=0, 👎를 누르면 liked=0 (서로 배타적). 사진 내용(sha256) 기준이라 사본 모두에 적용."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    try:
+        vote = _parse_vote((request.get_json(silent=True) or {}).get("vote"))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    liked, disliked = _vote_bits(vote)
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        row = _get_visible_photo(conn, photo_id)
+        if row is None:
+            return jsonify({"error": "not found"}), 404
+        conn.execute(
+            """INSERT INTO photo_flags (sha256, liked, disliked, updated_at) VALUES (?, ?, ?, ?)
+               ON CONFLICT(sha256) DO UPDATE SET liked = excluded.liked, disliked = excluded.disliked,
+                                                  updated_at = excluded.updated_at""",
+            (row["sha256"], liked, disliked, datetime.now(timezone.utc).isoformat(timespec="seconds")))
+        conn.commit()
+        _invalidate_caches()
+        return jsonify({"success": True, "vote": vote, "liked": bool(liked), "disliked": bool(disliked)})
+    finally:
+        conn.close()
+
 
 @bp.route("/api/photos/<int:photo_id>/like", methods=["POST"])
 def api_photo_like(photo_id):
-    """좋아요 표시/해제 (관리자). body: {liked: true|false}. 사진 내용(sha256) 기준이라 사본 모두에 적용."""
+    """좋아요 표시/해제 (관리자). body: {liked: true|false}. 사진 내용(sha256) 기준이라 사본 모두에 적용.
+    좋아요를 누르면 비추천은 풀고(disliked=0), 좋아요를 해제하면 비추천은 그대로 둡니다 (예전 호출 호환)."""
     denied = _require_admin()
     if denied:
         return denied
@@ -1653,13 +1716,23 @@ def api_photo_like(photo_id):
         row = _get_visible_photo(conn, photo_id)
         if row is None:
             return jsonify({"error": "not found"}), 404
-        conn.execute(
-            """INSERT INTO photo_flags (sha256, liked, updated_at) VALUES (?, ?, ?)
-               ON CONFLICT(sha256) DO UPDATE SET liked = excluded.liked, updated_at = excluded.updated_at""",
-            (row["sha256"], liked, datetime.now(timezone.utc).isoformat(timespec="seconds")))
+        ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        if liked:
+            conn.execute(
+                """INSERT INTO photo_flags (sha256, liked, disliked, updated_at) VALUES (?, 1, 0, ?)
+                   ON CONFLICT(sha256) DO UPDATE SET liked = 1, disliked = 0, updated_at = excluded.updated_at""",
+                (row["sha256"], ts))
+            disliked = 0
+        else:
+            conn.execute(
+                """INSERT INTO photo_flags (sha256, liked, updated_at) VALUES (?, 0, ?)
+                   ON CONFLICT(sha256) DO UPDATE SET liked = 0, updated_at = excluded.updated_at""",
+                (row["sha256"], ts))
+            disliked = 1 if row["disliked"] else 0
         conn.commit()
         _invalidate_caches()
-        return jsonify({"success": True, "liked": bool(liked)})
+        return jsonify({"success": True, "liked": bool(liked), "disliked": bool(disliked),
+                        "vote": 1 if liked else (-1 if disliked else 0)})
     finally:
         conn.close()
 
@@ -1883,7 +1956,9 @@ def api_photo_bulk_tags():
 
 @bp.route("/api/photos/bulk/like", methods=["POST"])
 def api_photo_bulk_like():
-    """선택한 사진 좋아요/취소 (관리자). body: {ids, liked: true|false}"""
+    """선택한 사진 👍/👎 투표 (관리자).
+    body: {ids, vote: 1|-1|0} — 1=👍(liked=1·disliked=0), -1=👎(liked=0·disliked=1), 0=해제(둘 다 0).
+    예전 방식 {ids, liked: true|false} 도 그대로 동작합니다 (false 면 좋아요만 해제)."""
     denied = _require_admin()
     if denied:
         return denied
@@ -1892,19 +1967,39 @@ def api_photo_bulk_like():
         ids = _bulk_ids(body)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
-    liked = 1 if body.get("liked", True) else 0
+    has_vote = "vote" in body
+    if has_vote:
+        try:
+            vote = _parse_vote(body.get("vote"))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+    else:
+        vote = 1 if body.get("liked", True) else 0
     conn, _ = _db()
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
         shas = _visible_shas(conn, ids)
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        conn.executemany("""INSERT INTO photo_flags (sha256, liked, updated_at) VALUES (?, ?, ?)
-                            ON CONFLICT(sha256) DO UPDATE SET liked = excluded.liked, updated_at = excluded.updated_at""",
-                         [(s, liked, now) for s in shas])
+        if has_vote:
+            liked, disliked = _vote_bits(vote)
+            conn.executemany("""INSERT INTO photo_flags (sha256, liked, disliked, updated_at) VALUES (?, ?, ?, ?)
+                                ON CONFLICT(sha256) DO UPDATE SET liked = excluded.liked, disliked = excluded.disliked,
+                                                                   updated_at = excluded.updated_at""",
+                             [(s, liked, disliked, now) for s in shas])
+        elif vote == 1:
+            conn.executemany("""INSERT INTO photo_flags (sha256, liked, disliked, updated_at) VALUES (?, 1, 0, ?)
+                                ON CONFLICT(sha256) DO UPDATE SET liked = 1, disliked = 0, updated_at = excluded.updated_at""",
+                             [(s, now) for s in shas])
+        else:   # 예전 liked: false — 좋아요만 해제 (비추천은 그대로)
+            conn.executemany("""INSERT INTO photo_flags (sha256, liked, updated_at) VALUES (?, 0, ?)
+                                ON CONFLICT(sha256) DO UPDATE SET liked = 0, updated_at = excluded.updated_at""",
+                             [(s, now) for s in shas])
         conn.commit()
         _invalidate_caches()
-        return jsonify({"success": True, "photos": len(shas), "liked": bool(liked)})
+        liked, disliked = _vote_bits(vote) if has_vote else ((1, 0) if vote == 1 else (0, 0))
+        return jsonify({"success": True, "photos": len(shas), "vote": vote,
+                        "liked": bool(liked), "disliked": bool(disliked)})
     finally:
         conn.close()
 
