@@ -53,7 +53,9 @@ def load_stt_config():
 
 
 def check_model(cfg):
-    """음성 인식 모델이 올라가 있는지 확인합니다. 아니면 LLMError(fatal)."""
+    """음성 인식 모델이 올라가 있는지 확인합니다. 아니면 LLMError(fatal).
+    LLM Dashboard PC 가 잠들어 연결이 안 되면(photo_ai._request) MAC 주소가 설정된 경우
+    Wake-on-LAN 패킷을 보내 깨운 뒤에 다시 확인합니다."""
     photo_ai.pick_model(cfg, cfg["stt_model"])
 
 

@@ -32,14 +32,17 @@ import io
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import photo_index as pix  # noqa: E402
+import wol  # noqa: E402  PC Wake-on-LAN (config.json llm_wol)
 
 AI_LOCK = pix.PROJECT_ROOT / ".runtime" / "photo_ai.lock"
 AI_LOG = pix.PROJECT_ROOT / "logs" / "photo_ai.log"
@@ -380,6 +383,9 @@ def _user_has_person_tag(conn, sha256):
         "SELECT tag FROM photo_tags WHERE sha256 = ? AND source = 'user'", (sha256,))])
 
 
+WOL_COOLDOWN = wol.COOLDOWN_SECONDS   # 연결 끊김이 잇따라도 매직 패킷은 이 간격을 두고 다시 보냅니다
+
+
 class LLMError(Exception):
     """fatal=True 면 서버·설정 문제라 다음 사진을 시도해도 소용없음."""
 
@@ -404,15 +410,64 @@ def load_ai_config():
     return cfg
 
 
+def llm_host_reachable(base_url, timeout=2.0):
+    """LLM Dashboard 의 호스트:포트가 TCP 로 열려 있는지 (PC 가 깨어났는지 확인)."""
+    try:
+        u = urlparse(base_url if "://" in str(base_url) else "http://" + str(base_url))
+        host = u.hostname
+        port = u.port or (443 if u.scheme == "https" else 80)
+        if not host:
+            return False
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
+def wake_llm_pc(cfg=None, poll_interval=wol.POLL_INTERVAL, log=None):
+    """LLM Dashboard PC 가 잠들었을 때 Wake-on-LAN 으로 깨워 포트가 열릴 때까지 기다립니다.
+    설정(config.json llm_wol)에 MAC 이 없거나 꺼져 있으면 아무것도 하지 않고 False. 깨어났으면 True."""
+    wcfg = wol.load_wol_config()
+    if not wol.is_configured(wcfg):
+        return False
+    base = (cfg or {}).get("base_url") or DEFAULTS["base_url"]
+    say = log if log is not None else (lambda msg: print(msg, flush=True))
+    return wol.wake_and_wait(lambda: llm_host_reachable(base), timeout=wcfg.get("wait_seconds"),
+                             poll_interval=poll_interval, cfg=wcfg, cooldown=WOL_COOLDOWN, log=say)
+
+
+def _is_connection_failure(exc):
+    """PC 잠듦·연결 거부·타임아웃처럼 '깨우면 다시 될 수 있는' 연결 오류인지.
+    401/403 토큰 오류는 응답을 받은 뒤 따로 처리하므로 여기 해당하지 않습니다."""
+    import requests
+    return isinstance(exc, (requests.ConnectionError, requests.Timeout))
+
+
 def _request(cfg, method, path, **kw):
     import requests
     if not cfg["token"]:
         raise LLMError(".env 에 LLM_DASHBOARD_TOKEN 이 없습니다 (LLM Dashboard 관리자 탭에서 발급)", fatal=True)
+    url = cfg["base_url"] + path
+    headers = {"Authorization": f"Bearer {cfg['token']}"}
     try:
-        resp = requests.request(method, cfg["base_url"] + path, timeout=cfg["timeout"],
-                                headers={"Authorization": f"Bearer {cfg['token']}"}, **kw)
+        resp = requests.request(method, url, timeout=cfg["timeout"], headers=headers, **kw)
     except requests.RequestException as exc:
-        raise LLMError(f"LLM Dashboard 에 연결하지 못했습니다 ({cfg['base_url']}): {type(exc).__name__}", fatal=True, retry=True)
+        # PC(LLM)가 잠들었거나 연결이 끊긴 경우: MAC 이 설정돼 있으면 깨워서 한 번 더 보냅니다.
+        # (토큰이 거부된 401/403 은 응답을 받은 뒤의 일이라 여기서 WoL 을 보내지 않습니다)
+        try:
+            woken = _is_connection_failure(exc) and wake_llm_pc(cfg)
+        except Exception as wol_exc:   # WoL 전송 실패로 본래의 연결 오류를 가리지 않습니다
+            print(f"[!] Wake-on-LAN 오류: {wol_exc}", flush=True)
+            woken = False
+        if woken:
+            print(f"[*] PC(LLM)가 깨어나 {method} {path} 요청을 다시 보냅니다", flush=True)
+            try:
+                resp = requests.request(method, url, timeout=cfg["timeout"], headers=headers, **kw)
+            except requests.RequestException as exc2:
+                raise LLMError(f"LLM Dashboard 에 연결하지 못했습니다 ({cfg['base_url']}): {type(exc2).__name__}",
+                               fatal=True, retry=True)
+        else:
+            raise LLMError(f"LLM Dashboard 에 연결하지 못했습니다 ({cfg['base_url']}): {type(exc).__name__}", fatal=True, retry=True)
     if resp.status_code == 401 or resp.status_code == 403:
         raise LLMError(f"토큰이 거부됐습니다 ({resp.status_code}): {resp.text[:200]}", fatal=True)
     if resp.status_code == 409:
@@ -429,7 +484,8 @@ def list_models(cfg):
 
 
 def pick_model(cfg, override=None):
-    """쓸 모델 이름. 지정한 모델이 없거나 안 올라가 있으면 LLMError(fatal)."""
+    """쓸 모델 이름. 지정한 모델이 없거나 안 올라가 있으면 LLMError(fatal).
+    연결 실패(PC 잠듦)면 list_models → _request 가 MAC 설정이 있을 때 Wake-on-LAN 으로 깨워 다시 확인합니다."""
     want = override or cfg.get("model")
     models = list_models(cfg)
     if want:

@@ -426,6 +426,8 @@ from history import register_history_routes  # History 탭(가족 연표) API
 register_history_routes(app, is_authenticated, is_admin)
 from backup import register_backup_routes  # Settings 탭 Drive 백업·복원 API
 register_backup_routes(app, is_authenticated, is_admin)
+from wol_api import register_wol_routes  # Settings 탭 ⚡ PC 깨우기(Wake-on-LAN) API
+register_wol_routes(app, is_authenticated, is_admin)
 
 
 def _client_ip() -> str:

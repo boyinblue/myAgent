@@ -1161,6 +1161,31 @@
     .backup-preview ul { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
     .backup-preview p { margin: 10px 0; }
 
+    /* Settings 탭: ⚡ PC 깨우기 (Wake-on-LAN) (static/wol.js) */
+    .wol-panel { margin: 0 30px 24px; padding: 16px; border: 1px solid #e2e8f0; border-radius: 8px; background: #fff; font-size: 14px; color: #1f2937; }
+    .wol-panel .sub { color: #64748b; font-size: 12px; }
+    .wol-panel .bad { color: #b91c1c; }
+    .wol-panel .ok { color: #047857; }
+    .wol-top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-bottom: 12px; }
+    .wol-panel .wol-toggle { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; cursor: pointer; }
+    .wol-panel .wol-toggle input { width: 17px; height: 17px; accent-color: #4f46e5; cursor: pointer; }
+    .wol-panel .wol-state { margin-left: auto; font-size: 12px; color: #64748b; white-space: nowrap; }
+    .wol-panel .wol-state.on { color: #047857; font-weight: 600; }
+    .wol-field { display: block; font-size: 13px; font-weight: 600; color: #334155; }
+    .wol-field input { display: block; width: 100%; max-width: 360px; margin-top: 6px; padding: 9px 11px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 15px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: 0.3px; }
+    .wol-field input:focus { outline: none; border-color: #6366f1; box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.15); }
+    .wol-field .sub { display: block; margin-top: 5px; font-weight: 400; line-height: 1.4; }
+    .wol-advanced { margin: 12px 0 2px; border-top: 1px solid #e2e8f0; padding-top: 10px; }
+    .wol-advanced summary { cursor: pointer; font-weight: 600; font-size: 13px; color: #475569; }
+    .wol-advanced-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 10px; }
+    .wol-advanced-grid label { display: block; font-size: 12px; font-weight: 600; color: #475569; }
+    .wol-advanced-grid input { display: block; width: 100%; margin-top: 4px; padding: 7px 9px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; }
+    .wol-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    .wol-actions button { padding: 8px 14px; font-size: 13px; }
+    .wol-actions .wol-save { background: #4f46e5; }
+    .wol-actions .wol-wake { background: #0f766e; }
+    #wolNote { display: block; margin-top: 8px; min-height: 16px; font-size: 12px; }
+
     .calendar-header {
       display: flex;
       align-items: center;
@@ -1579,6 +1604,14 @@
       #tab-settings .health-toolbar > span { font-size: 12px; line-height: 1.3; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       #tab-settings .health-toolbar .health-toolbar-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
       #tab-settings .health-toolbar .health-toolbar-actions button { width: 100%; min-width: 0; padding: 8px 6px; font-size: 13px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-radius: 8px; }
+      /* Settings 탭 ⚡ PC 깨우기: 좁은 화면에서 여백·고급 설정·버튼을 1/2열로 정리 */
+      #tab-settings .wol-panel { margin: 0 30px 20px; padding: 12px; }
+      #tab-settings .wol-panel .wol-state { margin-left: 0; flex-basis: 100%; white-space: normal; }
+      #tab-settings .wol-field input { max-width: none; font-size: 16px; }   /* iOS 는 16px 미만 입력칸에 포커스하면 화면을 확대합니다 */
+      #tab-settings .wol-advanced-grid { grid-template-columns: 1fr 1fr; gap: 8px; }
+      #tab-settings .wol-advanced-grid label:first-child { grid-column: 1 / -1; }
+      #tab-settings .wol-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+      #tab-settings .wol-actions button { width: 100%; min-width: 0; padding: 9px 6px; font-size: 13px; white-space: nowrap; }
       .hide-candidates-panel { margin: 0 10px 12px; padding: 10px 12px; }
     }
 
@@ -2020,6 +2053,33 @@
         <div id="backupNote" class="sub" role="status"></div>
         <details><summary>백업에서 복원하기</summary><div id="backupRestore"></div></details>
       </div>
+      <div class="tab-heading" style="padding-top:8px;">
+        <h3>⚡ PC 깨우기 (Wake-on-LAN)</h3>
+        <p>사진 분석 중 LLM PC가 잠들면 매직 패킷을 보내 깨우고, 살아나면 하던 요청을 자동으로 다시 보냅니다.</p>
+      </div>
+      <div class="wol-panel" id="wolPanel">
+        <div class="wol-top">
+          <label class="wol-toggle" for="wolEnabled"><input type="checkbox" id="wolEnabled"> 자동 깨우기 켜기</label>
+          <span id="wolState" class="wol-state">불러오는 중...</span>
+        </div>
+        <label class="wol-field" for="wolMac">PC MAC 주소
+          <input type="text" id="wolMac" placeholder="AA:BB:CC:DD:EE:FF" autocomplete="off" autocapitalize="characters" spellcheck="false">
+          <span class="sub">예: AA:BB:CC:DD:EE:FF · AA-BB-CC-DD-EE-FF · aabb.ccdd.eeff · aabbccddeeff (비우고 저장하면 해제)</span>
+        </label>
+        <details class="wol-advanced">
+          <summary>고급 설정</summary>
+          <div class="wol-advanced-grid">
+            <label for="wolBroadcast">브로드캐스트<input type="text" id="wolBroadcast" placeholder="255.255.255.255" autocomplete="off" spellcheck="false"></label>
+            <label for="wolPort">포트<input type="number" id="wolPort" min="1" max="65535" placeholder="9" inputmode="numeric"></label>
+            <label for="wolWait">대기 시간(초)<input type="number" id="wolWait" min="0" max="600" placeholder="45" inputmode="numeric"></label>
+          </div>
+        </details>
+        <div class="wol-actions">
+          <button type="button" id="wolSaveBtn" class="wol-save">💾 저장</button>
+          <button type="button" id="wolWakeBtn" class="wol-wake">⚡ 지금 깨우기</button>
+        </div>
+        <div id="wolNote" class="sub" role="status"></div>
+      </div>
       <div class="health-toolbar">
         <span id="healthCheckedAt">아직 검사하지 않았습니다.</span>
         <div class="health-toolbar-actions">
@@ -2198,6 +2258,7 @@
       loadCrawlStatus();
       loadCrawlProgress();
       window.backupPanel.open();
+      window.wolPanel.open();
     }
   }
 
@@ -6567,6 +6628,7 @@
 </script>
 <script src="{{ url_for('static', filename='history.js') }}"></script>
 <script src="{{ url_for('static', filename='backup.js') }}"></script>
+<script src="{{ url_for('static', filename='wol.js') }}"></script>
 <script>showTabFromUrl();  // history.js·backup.js 가 준비된 뒤에 주소의 탭을 엽니다</script>
 <script type="module" src="{{ url_for('static', filename='office.js') }}"></script>
 </body>
