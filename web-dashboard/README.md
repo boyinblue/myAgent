@@ -15,6 +15,8 @@ choco install ngrok
 # 또는 https://ngrok.com/download 에서 다운로드
 ```
 
+기본으로 무료 계정의 고정 dev 도메인 `angelia-nonpapistic-interregionally.ngrok-free.dev`에 터널을 열기 때문에 대시보드를 다시 시작해도 같은 주소로 접속됩니다. 다른 고정 도메인을 쓰려면 `.env`에 `NGROK_DOMAIN=내도메인.ngrok-free.dev`를 넣습니다(`https://`와 앞뒤 공백은 자동으로 정리). ngrok agent v3.16.0 이상은 `--url`, 그 이전 v3는 `--domain` 플래그를 자동으로 고릅니다(`--domain`은 v3.16.0부터 deprecated이지만 모든 v3 agent에서 계속 동작).
+
 ### 2. Python 패키지 설치
 
 ```powershell
@@ -339,9 +341,10 @@ C:\Users\<사용자명>\Documents\Projects\myAgent
 ## 보안 특징
 
 - **일회용 토큰**: URL은 한 번만 사용 가능
-- **시간 제한**: 2시간 후 자동 만료
-- **무작위 URL**: ngrok이 추측하기 어려운 무작위 URL 생성
+- **시간 제한**: 접속 토큰은 2시간 후 자동 만료
+- **고정 주소**: ngrok 주소는 `NGROK_DOMAIN`(기본 `angelia-nonpapistic-interregionally.ngrok-free.dev`)으로 고정
 - **LAN 인증**: localhost 외의 직접 접속에는 제한시간·사용횟수 토큰 필요
+- **로컬 모드 제한**: `DASHBOARD_LOCAL_MODE=1`이면 `127.0.0.1:5000` 직접 접속과 라즈베리파이 Apache를 거치는 집 LAN(`localhost`·`*.local`·사설 IP) 접속은 토큰 없이 허용합니다. 프록시 경유 요청은 `X-Forwarded-For`의 마지막(프록시가 직접 본 실제 클라이언트) IP와 `Host`·`X-Forwarded-Host`·`X-Real-IP`를 함께 검증해, ngrok·공인 IP·외부 도메인이 하나라도 보이면 차단하고 토큰 인증을 요구합니다.
 - **인터넷 접속**: 포트를 직접 공개하지 않고 ngrok 토큰 URL 사용
 
 ### 집 안에서 HTTPS로 접속 (라즈베리파이)
@@ -390,7 +393,8 @@ New-NetFirewallRule -DisplayName "myAgent Dashboard LAN" -Direction Inbound -Pro
 
 ## 주의사항
 
-- ngrok 무료 플랜은 2시간 세션 제한이 있습니다.
+- 대시보드 접속 URL의 토큰은 발급 후 2시간(120분) 뒤 만료됩니다. ngrok 주소는 고정 도메인이라 대시보드를 다시 시작해도 바뀌지 않습니다.
+- 고정 도메인을 다른 ngrok 계정이 쓰거나 쓸 수 없으면 터널이 실패합니다. 그때는 본인 계정의 dev 도메인으로 `NGROK_DOMAIN`을 바꾸거나 ngrok agent를 최신 버전으로 올리세요.
 - URL을 타인과 공유하지 마세요.
 - 수동 실행 시 사용 후 `Ctrl + C`로 서버를 종료하세요.
 - 백그라운드 실행 시 작업 스케줄러에서 해당 작업을 종료할 수 있습니다.

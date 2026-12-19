@@ -10,6 +10,7 @@ import sys
 import sqlite3
 import io
 import hmac
+import ipaddress
 import threading
 import time
 from collections import defaultdict
@@ -222,12 +223,131 @@ def auto_trigger_crawl_if_due() -> dict:
         return {'triggered': False, 'reason': 'error', 'error': str(exc)}
 
 
+# 로컬 리버스 프록시(Apache·ngrok)가 붙이는 헤더. 하나라도 있으면 프록시 경유 요청입니다.
+_PROXY_HEADERS = (
+    'X-Forwarded-For',
+    'X-Forwarded-Host',
+    'X-Forwarded-Proto',
+    'Forwarded',
+    'X-Real-IP',
+)
+
+# 집 LAN 으로 인정하는 주소 범위. ipaddress 의 is_private 는 203.0.113.0/24 같은 문서용 주소까지
+# 포함하므로, 루프백·사설망 범위만 직접 적습니다.
+_LOCAL_IPV4_NETS = tuple(
+    ipaddress.ip_network(n) for n in ('127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')
+)
+_LOCAL_IPV6_NETS = tuple(ipaddress.ip_network(n) for n in ('::1/128', 'fc00::/7'))
+
+
+def _is_proxied_request() -> bool:
+    """프록시 헤더가 하나라도 들어 있으면 프록시 경유 요청으로 봅니다 (값이 비어 있어도 헤더가 있으면 경유)."""
+    return any(name in request.headers for name in _PROXY_HEADERS)
+
+
+def _parse_ip(value):
+    """문자열을 ipaddress 주소로. IPv4-mapped IPv6(::ffff:192.168.0.5)는 IPv4 로 풀어 돌려줍니다."""
+    text = str(value or '').strip()
+    if text.startswith('[') and text.endswith(']'):
+        text = text[1:-1]
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip
+
+
+def _is_local_ip(value) -> bool:
+    """루프백이거나 집 LAN 사설망(127/8·10/8·172.16/12·192.168/16·::1·fc00::/7) IP 인지.
+    링크 로컬·미지정·멀티캐스트·예약 주소는 제외합니다."""
+    ip = _parse_ip(value)
+    if ip is None:
+        return False
+    if ip.is_loopback:               # ::1 은 is_reserved 도 True 라 loopback 을 먼저 봅니다
+        return True
+    if ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip.is_reserved:
+        return False
+    networks = _LOCAL_IPV4_NETS if ip.version == 4 else _LOCAL_IPV6_NETS
+    return any(ip in net for net in networks)
+
+
+def _strip_host_port(value) -> str:
+    """Host 헤더 값에서 포트와 IPv6 대괄호를 떼어 소문자로 돌려줍니다."""
+    host = str(value or '').strip().strip('"')
+    if host.startswith('['):
+        end = host.find(']')
+        if end == -1:
+            return ''
+        host = host[1:end]
+    elif host.count(':') == 1:       # 호스트:포트
+        host = host.split(':', 1)[0]
+    return host.strip().rstrip('.').lower()
+
+
+def _is_local_host(value) -> bool:
+    """Host·X-Forwarded-Host 값 하나가 집 LAN 호스트인지: localhost, *.local, 루프백·사설 IP 만 허용."""
+    host = _strip_host_port(value)
+    if not host:
+        return False
+    if host == 'localhost':
+        return True
+    if host.endswith('.local') and len(host) > len('.local'):
+        return True
+    return _is_local_ip(host)
+
+
+def _header_values(*names):
+    """헤더 이름들에 담긴 값 전부(헤더 여러 개 + 쉼표 구분 값)를 펼쳐 돌려줍니다."""
+    values = []
+    for name in names:
+        for raw in request.headers.getlist(name):
+            for part in str(raw).split(','):
+                part = part.strip()
+                if part:
+                    values.append(part)
+    return values
+
+
 def is_local_mode() -> bool:
+    """DASHBOARD_LOCAL_MODE=1 일 때, 토큰 없이 허용할 '집 LAN' 요청인지 이중 검증합니다.
+
+    1. DASHBOARD_LOCAL_MODE=1 이고 연결이 라즈베리파이 자신(127.0.0.1·::1)에서 와야 합니다.
+    2. 프록시 헤더가 없으면 127.0.0.1:5000 에 직접 붙은 요청이라 True.
+    3. 프록시 헤더가 있으면 Apache 같은 로컬 리버스 프록시를 거친 요청입니다.
+       - X-Forwarded-For 의 마지막 IP(프록시가 직접 본 실제 클라이언트)가 루프백·사설 IP 여야 하고,
+       - Host·X-Forwarded-Host 의 모든 값이 localhost·*.local·루프백/사설 IP 여야 합니다.
+       - ngrok·공인 IP·외부 도메인이 하나라도 보이면 False (토큰 인증 필요).
+    """
     if os.getenv('DASHBOARD_LOCAL_MODE', '0').strip() != '1':
         return False
 
     remote_addr = (request.remote_addr or '').strip()
-    return remote_addr in {'127.0.0.1', '::1'}
+    if remote_addr not in {'127.0.0.1', '::1'}:
+        return False
+
+    if not _is_proxied_request():
+        return True
+
+    # 3-1. 프록시가 직접 본 클라이언트 주소(X-Forwarded-For 의 마지막 값)가 집 LAN 이어야 합니다.
+    #      X-Forwarded-Proto·Forwarded 만 있고 X-Forwarded-For 가 없으면 여기서 False.
+    forwarded_for = _header_values('X-Forwarded-For')
+    if not forwarded_for or not _is_local_ip(forwarded_for[-1]):
+        return False
+
+    # 3-2. X-Real-IP 가 함께 오면 그것도 집 LAN IP 여야 합니다.
+    for value in _header_values('X-Real-IP'):
+        if not _is_local_ip(value):
+            return False
+
+    # 3-3. Host·X-Forwarded-Host(여러 값이면 전부)가 localhost·*.local·사설 IP 여야 합니다.
+    #      ngrok 도메인 같은 외부 호스트가 하나라도 있으면 False.
+    hosts = _header_values('Host', 'X-Forwarded-Host')
+    if not hosts or not all(_is_local_host(value) for value in hosts):
+        return False
+
+    return True
 
 
 def is_authenticated() -> bool:

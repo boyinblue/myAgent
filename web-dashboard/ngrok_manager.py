@@ -3,6 +3,7 @@
 """ngrok 터널 관리자 및 텔레그램 알림"""
 
 import os
+import re
 import sys
 import time
 import subprocess
@@ -66,6 +67,57 @@ def find_ngrok_exe():
             return str(path)
 
     return None
+
+
+# 고정 ngrok 도메인 (무료 계정 dev domain). 재시작해도 같은 주소로 열립니다.
+DEFAULT_NGROK_DOMAIN = 'angelia-nonpapistic-interregionally.ngrok-free.dev'
+
+
+def normalize_ngrok_domain(value):
+    """도메인 문자열에서 앞뒤 공백과 https:// 같은 스킴·경로를 떼어냅니다."""
+    domain = (value or '').strip()
+    if '://' in domain:
+        domain = domain.split('://', 1)[1]
+    return domain.split('/', 1)[0].strip()
+
+
+def get_ngrok_domain():
+    """NGROK_DOMAIN 환경변수(없으면 기본 도메인)를 정리해 돌려줍니다."""
+    return normalize_ngrok_domain(os.getenv('NGROK_DOMAIN')) or DEFAULT_NGROK_DOMAIN
+
+
+def _ngrok_uses_url_flag(ngrok_exe):
+    """ngrok agent 버전에 맞는 고정 도메인 플래그를 고릅니다.
+
+    - v3.16.0 이상: --url (--domain 은 deprecated)
+    - v3.16.0 미만: --domain (--url 없음)
+    버전을 확인하지 못하면 모든 v3 agent 에서 동작하는 --domain 을 씁니다.
+    """
+    try:
+        result = subprocess.run(
+            [ngrok_exe, 'version'],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        output = f"{result.stdout or ''} {result.stderr or ''}"
+        match = re.search(r'(\d+)\.(\d+)\.\d+', output)
+        if not match:
+            return False
+        return (int(match.group(1)), int(match.group(2))) >= (3, 16)
+    except Exception:
+        return False
+
+
+def build_ngrok_command(ngrok_exe, port, config_path=None):
+    """ngrok http 명령어 목록을 만듭니다 (고정 도메인 포함)."""
+    domain = get_ngrok_domain()
+    flag = '--url' if _ngrok_uses_url_flag(ngrok_exe) else '--domain'
+    command = [ngrok_exe, 'http', str(port), f'{flag}={domain}']
+    if config_path:
+        command.extend(['--config', config_path])
+    return command
 
 
 def generate_access_token(expires_minutes=120, max_uses=5):
@@ -133,12 +185,11 @@ class NgrokManager:
         # 이전 ngrok 프로세스가 남아있으면 정리
         self._cleanup_stale_ngrok()
 
-        # ngrok 프로세스 시작
+        # ngrok 프로세스 시작 (고정 도메인: 재시작해도 같은 주소로 열림)
         try:
-            command = [ngrok_exe, 'http', str(port)]
             config_path = find_ngrok_config()
-            if config_path:
-                command.extend(['--config', config_path])
+            command = build_ngrok_command(ngrok_exe, port, config_path)
+            print(f"[*] 실행 명령: {' '.join(command)}")
             self.process = subprocess.Popen(
                 command,
                 stdout=subprocess.PIPE,
@@ -156,6 +207,8 @@ class NgrokManager:
             if 'authentication failed' in stderr or 'authtoken' in stderr:
                 print("[!] ngrok 인증 실패: authtoken이 설정되지 않았습니다.")
                 return None
+            if 'unknown flag' in stderr.lower() or 'flag provided but not defined' in stderr.lower():
+                print("[!] ngrok agent가 고정 도메인 플래그를 지원하지 않습니다. ngrok을 최신 버전으로 업데이트해주세요.")
             print(f"[!] ngrok 프로세스 오류:\n{stderr}")
             return None
 
@@ -217,9 +270,7 @@ class NgrokManager:
 • 아카이브 포스트 검색/조회
 • 플랫폼별 통계 및 차트
 • 크롤링 수동 트리거
-• 최근 크롤링 로그
-
-⏰ ngrok 세션은 최대 2시간 유지됩니다."""
+• 최근 크롤링 로그"""
 
         success = self.notifier.send_message(message)
 
