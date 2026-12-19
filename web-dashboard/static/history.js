@@ -69,6 +69,13 @@
 
   // ---------------------------------------------------------------- 그래프
 
+  // 세로선 이름표·좁은 화면용 짧은 이름. 사람은 끝 두 글자('박세진' → '세진'), '자동차'는 '차'
+  const SHORT_NAMES = { '자동차': '차' };
+  function shortName(name) {
+    const text = String(name || '');
+    return SHORT_NAMES[text] || text.slice(-2);
+  }
+
   function render() {
     const { people, events } = state.data;
     $('historyPeople').innerHTML = people.map((p) => `<button type="button" class="history-person" data-person="${p.id}"
@@ -132,7 +139,7 @@
       const x = laneX.get(p.id);
       const start = anchors.find((a) => a.birth === p.id);
       const top = start ? start.y : headH;
-      svg.push(`<text class="lane" x="${x}" y="18" fill="${p.color}">${escapeHtml(p.name.slice(-2))}</text>
+      svg.push(`<text class="lane" x="${x}" y="18" fill="${p.color}">${escapeHtml(shortName(p.name))}</text>
         <line class="lane${start ? '' : ' unknown'}" x1="${x}" x2="${x}" y1="${top}" y2="${end.y}" stroke="${p.color}"/>
         <circle cx="${x}" cy="${end.y}" r="3" fill="${p.color}"/>`);
       if (start) svg.push(`<circle class="birth" cx="${x}" cy="${top}" r="6" stroke="${p.color}"><title>${escapeHtml(p.name)} 태어남 ${dateLabel(p.birth)}</title></circle>`);
@@ -151,7 +158,7 @@
         ${photo}<div class="history-copy">
           <div class="history-date">${small ? dateParts(e.date).join('.') : dateLabel(e.date)}<button type="button" data-edit="${e.id}" aria-label="${escapeHtml(e.title)} 고치기">✏️</button></div>
           <b title="${escapeHtml(e.title)}">${escapeHtml(e.title)}</b>
-          <div class="history-who">${e.people.map((id) => person.get(id)).map((p) => `<span style="color:${p.color}">${small ? escapeHtml(p.name.slice(-2)) + ageLabel(p.birth, e.date).replace(/ · (만|약)/, '') : escapeHtml(p.name) + ageLabel(p.birth, e.date)}</span>`).join(' ')}</div>
+          <div class="history-who">${e.people.map((id) => person.get(id)).map((p) => `<span style="color:${p.color}">${small ? escapeHtml(shortName(p.name)) + ageLabel(p.birth, e.date).replace(/ · (만|약)/, '') : escapeHtml(p.name) + ageLabel(p.birth, e.date)}</span>`).join(' ')}</div>
           ${e.note ? `<p title="${escapeHtml(e.note)}">${escapeHtml(e.note)}</p>` : ''}</div></article>`);
     }
     const empty = shown.length ? '' : `<div class="history-empty" style="left:${cardX}px">
@@ -280,14 +287,20 @@
       ${state.data.people.map((p) => `<div class="history-person-row" data-id="${p.id}" style="--c:${p.color}">
         <label>이름 <input name="name" required maxlength="20" autocomplete="off" value="${escapeHtml(p.name)}"></label>
         <label>생일 <input name="birth" autocomplete="off" placeholder="2015-03-01" value="${escapeHtml(p.birth || '')}"></label></div>`).join('')}
+      <div class="history-person-row new" style="--c:#94a3b8">
+        <label>＋ 항목 추가 <input name="name" maxlength="20" autocomplete="off" placeholder="예: 집, 반려동물"></label>
+        <label>생일 <input name="birth" autocomplete="off" placeholder="비워도 됩니다"></label></div>
       <p class="history-error" role="alert"></p>
       <div class="history-buttons"><button type="button" class="sub" data-close>취소</button><button type="submit">저장</button></div>`);
   }
 
   async function savePeople() {
-    const people = [...modal.querySelectorAll('.history-person-row')].map((r) => ({
-      id: Number(r.dataset.id), name: r.querySelector('[name=name]').value, birth: r.querySelector('[name=birth]').value.trim() || null }));
+    const rows = [...modal.querySelectorAll('.history-person-row')];
+    const collect = (r) => ({ name: r.querySelector('[name=name]').value.trim(), birth: r.querySelector('[name=birth]').value.trim() || null });
+    const people = rows.filter((r) => r.dataset.id).map((r) => ({ id: Number(r.dataset.id), ...collect(r) }));
+    const added = rows.filter((r) => !r.dataset.id).map(collect).filter((p) => p.name);
     state.data = await api('/people', 'PUT', { people });
+    for (const person of added) state.data = await api('/people', 'POST', person);
     closeModal();
     render();
   }

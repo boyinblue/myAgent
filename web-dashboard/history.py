@@ -15,8 +15,17 @@ from flask import Blueprint, jsonify, request
 import photos
 
 # 처음 한 번만 넣습니다. 이름과 생일은 화면의 '인물 설정'에서 고칩니다
-DEFAULT_PEOPLE = [("가족 1", "#2563eb"), ("가족 2", "#db2777"), ("가족 3", "#16a34a"), ("가족 4", "#ea580c")]
+DEFAULT_PEOPLE = [
+    ("가족 1", "#2563eb"), ("가족 2", "#db2777"), ("가족 3", "#16a34a"), ("가족 4", "#ea580c"),
+    ("자동차", "#0891b2"),
+]
+# 자동차 선은 이미 쓰던 DB에도 한 번만 들어갑니다 (history_meta 의 car_lane_seeded)
+CAR_LANE = ("자동차", "#0891b2")
+# 새 항목에 색을 따로 정하지 않으면 이미 쓰는 색을 피해 차례로 고릅니다
+PALETTE = ["#0891b2", "#7c3aed", "#be123c", "#0d9488", "#c2410c", "#4f46e5", "#a21caf", "#65a30d"]
 TITLE_MAX, NOTE_MAX, NAME_MAX = 100, 2000, 20
+COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+HISTORY_TABLES = ("history_people", "history_events", "history_event_people", "history_meta")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS history_people (
@@ -26,6 +35,8 @@ CREATE TABLE IF NOT EXISTS history_events (
     photo_sha256 TEXT, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS history_event_people (
     event_id INTEGER NOT NULL, person_id INTEGER NOT NULL, PRIMARY KEY (event_id, person_id));
+CREATE TABLE IF NOT EXISTS history_meta (
+    key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
 bp = Blueprint("history", __name__)
@@ -70,13 +81,27 @@ def _connect():
     conn, _ = photos._db()
     if conn is None:
         raise BadInput("사진 DB가 없습니다. 먼저 사진을 스캔하세요.")
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'history_event_people'").fetchone():
+    have = {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (%s)" % ", ".join("?" * len(HISTORY_TABLES)),
+        HISTORY_TABLES)}
+    if have != set(HISTORY_TABLES):
         conn.executescript(SCHEMA)
     if not conn.execute("SELECT 1 FROM history_people").fetchone():
         conn.executemany("INSERT OR IGNORE INTO history_people (id, name, color) VALUES (?, ?, ?)",
                          [(i, name, color) for i, (name, color) in enumerate(DEFAULT_PEOPLE, 1)])
         conn.commit()
+    _seed_car_lane(conn)
     return conn
+
+
+def _seed_car_lane(conn):
+    """자동차 선을 딱 한 번만 넣습니다. 나중에 이름을 바꾸거나 지워도 되살아나지 않습니다."""
+    if conn.execute("SELECT 1 FROM history_meta WHERE key = 'car_lane_seeded'").fetchone():
+        return
+    if not conn.execute("SELECT 1 FROM history_people WHERE name = ?", (CAR_LANE[0],)).fetchone():
+        conn.execute("INSERT INTO history_people (name, color) VALUES (?, ?)", CAR_LANE)
+    conn.execute("INSERT OR IGNORE INTO history_meta (key, value) VALUES ('car_lane_seeded', '1')")
+    conn.commit()
 
 
 def parse_date(value):
@@ -101,6 +126,13 @@ def _text(value, limit, label, required=False):
     if len(text) > limit:
         raise BadInput(f"{label} 칸에는 {limit}자까지 쓸 수 있습니다.")
     return text
+
+
+def _color(value):
+    color = str(value or "").strip().lower()
+    if not COLOR_RE.fullmatch(color):
+        raise BadInput("색은 #0891b2 처럼 #RRGGBB 형식으로 적어 주세요.")
+    return color
 
 
 def _people(conn):
@@ -180,18 +212,43 @@ def api_history_event(event_id=None):
         conn.close()
 
 
+@bp.route("/api/history/people", methods=["POST"])
+def api_history_person_new():
+    """새 항목(사람·자동차·집 등) 추가. body: {name, birth?, color?}"""
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise BadInput("잘못된 요청입니다.")
+    name = _text(body.get("name"), NAME_MAX, "이름", required=True)
+    birth = parse_date(body["birth"]) if body.get("birth") else None
+    color = _color(body["color"]) if body.get("color") else None
+    conn = _connect()
+    try:
+        if conn.execute("SELECT 1 FROM history_people WHERE name = ?", (name,)).fetchone():
+            raise BadInput(f"'{name}' 항목이 이미 있습니다.")
+        if not color:
+            used = {r[0] for r in conn.execute("SELECT color FROM history_people")}
+            color = next((c for c in PALETTE if c not in used), PALETTE[len(used) % len(PALETTE)])
+        person_id = conn.execute("INSERT INTO history_people (name, birth, color) VALUES (?, ?, ?)",
+                                 (name, birth, color)).lastrowid
+        conn.commit()
+        return jsonify({"id": person_id, **_snapshot(conn)})
+    finally:
+        conn.close()
+
+
 @bp.route("/api/history/people", methods=["PUT"])
 def api_history_people():
-    """이름·생일 고치기. body: {people: [{id, name, birth}]}"""
+    """이름·생일·색 고치기. body: {people: [{id, name, birth, color?}]}"""
     body = request.get_json(silent=True)
     items = body.get("people") if isinstance(body, dict) else None
     if not isinstance(items, list) or not all(isinstance(p, dict) for p in items):
         raise BadInput("잘못된 요청입니다.")
     rows = [(_text(p.get("name"), NAME_MAX, "이름", required=True),
-             parse_date(p["birth"]) if p.get("birth") else None, p.get("id")) for p in items]
+             parse_date(p["birth"]) if p.get("birth") else None,
+             _color(p["color"]) if p.get("color") else None, p.get("id")) for p in items]
     conn = _connect()
     try:
-        conn.executemany("UPDATE history_people SET name = ?, birth = ? WHERE id = ?", rows)
+        conn.executemany("UPDATE history_people SET name = ?, birth = ?, color = COALESCE(?, color) WHERE id = ?", rows)
         conn.commit()
         return jsonify(_snapshot(conn))
     finally:
