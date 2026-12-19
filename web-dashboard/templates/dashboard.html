@@ -216,10 +216,23 @@
     .photo-dup-files label { cursor: pointer; }
     .photo-trash-table { width: 100%; border-collapse: collapse; font-size: 13px; }
     .photo-trash-table th, .photo-trash-table td { border-bottom: 1px solid #e2e8f0; padding: 6px 8px; text-align: left; }
-    .photo-days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; }
-    @media (max-width: 640px) { .photo-days { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
-    .photo-days-month { grid-column: 1 / -1; font-weight: 700; font-size: 15px; color: #1e293b; margin: 14px 0 2px; }
-    .photo-days-month:first-child { margin-top: 0; }
+    /* 하루씩 보기: 일→토 달력형 7칸 그리드. 요일 머리글은 위에 고정(sticky)되고,
+       사진이 없는 날은 .photo-day-empty 빈 칸으로 자리를 채워 모든 사진을 실제 요일 칸에 맞춥니다. */
+    .photo-days-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+    .photo-days-toolbar p { margin: 0; }
+    .photo-days-year { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; color: #475569; white-space: nowrap; flex: none; }
+    .photo-days-year select { padding: 5px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; background: #fff; color: #1e293b; }
+    .photo-days-head { position: sticky; top: 0; z-index: 6; display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px;
+      padding: 6px 0; margin-bottom: 4px; background: rgba(255,255,255,0.96); border-bottom: 1px solid #e2e8f0; }
+    .photo-days-weekday { text-align: center; font-size: 12px; font-weight: 700; color: #64748b; padding: 2px 0; }
+    .photo-days-weekday.sun { color: #dc2626; }
+    .photo-days-weekday.sat { color: #2563eb; }
+    .photo-days { display: flex; flex-direction: column; }
+    .photo-days-week-block { margin-top: 6px; }
+    .photo-days-week-block:first-child { margin-top: 0; }
+    .photo-days-month { font-weight: 700; font-size: 15px; color: #1e293b; margin: 8px 0 4px; }
+    .photo-days-week { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; }
+    .photo-day-empty { aspect-ratio: 1; border-radius: 8px; background: #f8fafc; }
     .photo-day-cell { position: relative; aspect-ratio: 1; border-radius: 8px; overflow: hidden; background: #f1f5f9; cursor: pointer; }
     .photo-day-cell img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform 0.2s; }
     .photo-day-cell:hover img { transform: scale(1.04); }
@@ -229,6 +242,21 @@
     .photo-day-date.sat { color: #bfdbfe; }
     .photo-day-count { position: absolute; top: 4px; right: 4px; background: rgba(15,23,42,0.7); color: #fff; font-size: 11px; padding: 1px 6px; border-radius: 10px; }
     .photo-day-video { position: absolute; top: 4px; left: 4px; background: rgba(15,23,42,0.7); color: #fff; font-size: 10px; padding: 1px 5px; border-radius: 10px; }
+    /* 좁은 화면에서도 7칸(일~토) 을 유지하고 간격·글자만 줄입니다 */
+    @media (max-width: 600px) {
+      .photo-days-toolbar { gap: 4px; margin-bottom: 6px; }
+      .photo-days-toolbar p { flex: 1 1 160px; font-size: 12px; }
+      .photo-days-year { font-size: 12px; }
+      .photo-days-year select { padding: 4px 6px; font-size: 12px; }
+      .photo-days-head, .photo-days-week { gap: 3px; }
+      .photo-days-weekday { font-size: 11px; padding: 1px 0; }
+      .photo-days-month { font-size: 14px; margin: 6px 0 3px; }
+      .photo-day-cell, .photo-day-empty { border-radius: 6px; }
+      .photo-day-date { font-size: 10px; padding: 9px 3px 3px; }
+      .photo-day-wd { display: none; }
+      .photo-day-count { top: 2px; right: 2px; font-size: 10px; padding: 0 4px; }
+      .photo-day-video { top: 2px; left: 2px; }
+    }
     .photo-move { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px; margin: 0 0 8px; }
     .photo-move label { display: block; font-weight: 600; font-size: 12px; margin-bottom: 4px; }
     .photo-move label span { font-weight: 400; color: #64748b; }
@@ -5523,15 +5551,21 @@
         await renderPhotoMap(results);
       } else if (photoState.mode === 'days') {
         const per = 70;   // 7 칸 × 10 줄
-        const data = await readApiJson(await fetch(`/api/photos/days?${photoParams({ page: photoState.page, per_page: per })}`));
+        // '오래된 촬영순(taken_asc)' 만 오래된 주가 위로 — 그 밖에는 최신 주가 위(taken_desc)
+        const daySort = document.getElementById('photoSort').value === 'taken_asc' ? 'taken_asc' : 'taken_desc';
+        const dayYear = /^\d{4}$/.test(photoState.dayYear || '') ? photoState.dayYear : '';
+        const extra = { page: photoState.page, per_page: per, sort: daySort };
+        if (dayYear) extra.year = dayYear;
+        const data = await readApiJson(await fetch(`/api/photos/days?${photoParams(extra)}`));
         if (photoState.reloadPending) return;
         if (reset) {
-          photoState.dayMonth = null;
-          results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">사진이 있는 날 ${data.total.toLocaleString()}일 — 날마다 대표 사진 한 장 (좋아요 → 선명한 사진 순). 누르면 그날 하루를 봅니다</p><div class="photo-days" id="photoDays"></div>`;
+          photoState.dayPending = null;
+          photoState.dayLastMonth = null;
+          results.innerHTML = `<div class="photo-days-toolbar"><p style="color:#64748b;font-size:13px;margin:0;">사진이 있는 날 ${data.total.toLocaleString()}일 — 날마다 대표 사진 한 장 (좋아요 → 인물 사진 → 선명한 사진 순). 누르면 그날 하루를 봅니다</p><label class="photo-days-year">연도 <select id="photoDaysYear" onchange="onPhotoDaysYearChange(this.value)">${photoDaysYearOptionsHtml(data.years, dayYear)}</select></label></div>${photoDaysHeadHtml()}<div class="photo-days" id="photoDays"></div>`;
           updatePhotoMobileCount();
         }
-        document.getElementById('photoDays').insertAdjacentHTML('beforeend', data.days.map(photoDayCell).join(''));
         hasMore = data.page * data.per_page < data.total;
+        appendPhotoDays(data.days, !hasMore);
       }
       if (photoState.reloadPending) return;
       photoState.page += 1;
@@ -5553,21 +5587,111 @@
     }
   }
 
+  // ---- 하루씩 보기: 일·월·화·수·목·금·토 달력 주(週) 정렬 ----
   const WEEKDAYS = ['일', '월', '화', '수', '목', '금', '토'];
-  function photoDayCell(d) {
-    const ym = d.date.slice(0, 7);
-    let head = '';
-    if (ym !== photoState.dayMonth) {
-      photoState.dayMonth = ym;
-      head = `<div class="photo-days-month">${Number(ym.slice(0, 4))}년 ${Number(ym.slice(5, 7))}월</div>`;
-    }
-    const wd = new Date(`${d.date}T00:00:00`).getDay();
-    return `${head}<div class="photo-day-cell" onclick="openDayPage('${d.date}')" title="${d.date} · ${d.count.toLocaleString()}장">
+
+  function photoDaysYearOptionsHtml(years, selected) {
+    const sel = selected ? String(selected) : '';
+    const list = Array.isArray(years) ? years : [];
+    let html = '<option value="">전체</option>';
+    list.forEach((y) => {
+      const v = String(y);
+      html += `<option value="${v}"${v === sel ? ' selected' : ''}>${v}년</option>`;
+    });
+    return html;
+  }
+
+  function onPhotoDaysYearChange(value) {
+    photoState.dayYear = /^\d{4}$/.test(value || '') ? value : '';
+    reloadPhotos();   // page=1 로 맞추고 그 해의 하루씩 보기를 다시 불러옵니다
+  }
+
+  function photoDaysHeadHtml() {
+    const cells = WEEKDAYS.map((name, i) =>
+      `<div class="photo-days-weekday${i === 0 ? ' sun' : i === 6 ? ' sat' : ''}">${name}</div>`).join('');
+    return `<div class="photo-days-head" role="row">${cells}</div>`;
+  }
+
+  function photoDayWeekday(date) {
+    return new Date(`${date}T00:00:00`).getDay();   // 0=일 … 6=토
+  }
+
+  // 그 날짜가 속한 주의 일요일(YYYY-MM-DD) — 한 주는 일요일부터 토요일까지입니다
+  function photoDayWeekStart(date) {
+    const d = new Date(`${date}T00:00:00`);
+    d.setDate(d.getDate() - d.getDay());
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  // 주의 토요일이 속한 달(YYYY-MM) — 주가 두 달에 걸쳐도 달 머리글이 한 번만 바뀌도록 주 끝 기준으로 셉니다
+  function photoDayWeekMonth(weekStart) {
+    const d = new Date(`${weekStart}T00:00:00`);
+    d.setDate(d.getDate() + 6);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  }
+
+  function photoDayCell(d, wd) {
+    return `<div class="photo-day-cell" onclick="openDayPage('${d.date}')" title="${d.date} · ${d.count.toLocaleString()}장">
       <img loading="lazy" src="${photoImgUrl(d.cover, 's', d.rotation)}" alt="" onerror="this.remove()">
       ${d.video ? '<span class="photo-day-video">▶</span>' : ''}
-      <span class="photo-day-date${wd === 0 ? ' sun' : wd === 6 ? ' sat' : ''}">${Number(d.date.slice(8, 10))}일 (${WEEKDAYS[wd]})</span>
+      <span class="photo-day-date${wd === 0 ? ' sun' : wd === 6 ? ' sat' : ''}">${Number(d.date.slice(8, 10))}일<span class="photo-day-wd"> (${WEEKDAYS[wd]})</span></span>
       ${d.count > 1 ? `<span class="photo-day-count">${d.count.toLocaleString()}</span>` : ''}</div>`;
   }
+
+  // 한 주(일→토, 7칸) HTML. days 가 어떤 순서로 오든 실제 요일 칸(0=일…6=토)에 놓고,
+  // 사진이 없는 요일은 빈 칸(.photo-day-empty)으로 채워 칸이 밀리지 않게 합니다.
+  function photoDayWeekBlockHtml(weekStart, days, monthKey, open) {
+    const byWeekday = new Map();
+    days.forEach((d) => byWeekday.set(photoDayWeekday(d.date), d));
+    let cells = '';
+    for (let wd = 0; wd < 7; wd++) {
+      const d = byWeekday.get(wd);
+      cells += d ? photoDayCell(d, wd) : '<div class="photo-day-empty" aria-hidden="true"></div>';
+    }
+    const head = monthKey
+      ? `<div class="photo-days-month">${Number(monthKey.slice(0, 4))}년 ${Number(monthKey.slice(5, 7))}월</div>` : '';
+    return `<div class="photo-days-week-block${open ? ' is-open' : ''}" data-week="${weekStart}">${head}<div class="photo-days-week">${cells}</div></div>`;
+  }
+
+  // 페이지로 나뉘어 오는 날짜들을 주 단위로 이어 붙입니다.
+  // - 주의 순서는 서버가 준 순서(최신순이면 최신 주부터, 오래된순이면 오래된 주부터)를 따릅니다.
+  // - 한 주 안은 언제나 일→토. 페이지가 주 중간에서 끊기면 열린 주(is-open)를 들고 있다가
+  //   다음 페이지가 오면 그 주를 빼고 다시 그려 요일 칸이 어긋나지 않게 합니다.
+  function appendPhotoDays(days, isLast) {
+    const box = document.getElementById('photoDays');
+    if (!box || !Array.isArray(days)) return;
+    const openBlock = box.querySelector('.photo-days-week-block.is-open');
+    if (openBlock) openBlock.remove();
+    let pending = photoState.dayPending;
+    let html = '';
+    const commit = (buf) => {
+      const monthKey = photoDayWeekMonth(buf.weekStart);
+      const showMonth = monthKey !== photoState.dayLastMonth;
+      if (showMonth) photoState.dayLastMonth = monthKey;
+      html += photoDayWeekBlockHtml(buf.weekStart, buf.days, showMonth ? monthKey : '', false);
+    };
+    days.forEach((d) => {
+      const weekStart = photoDayWeekStart(d.date);
+      if (pending && pending.weekStart !== weekStart) { commit(pending); pending = null; }
+      if (!pending) pending = { weekStart, days: [] };
+      pending.days.push(d);
+    });
+    let openHtml = '';
+    if (pending) {
+      if (isLast) {
+        commit(pending);
+        pending = null;
+      } else {
+        const monthKey = photoDayWeekMonth(pending.weekStart);
+        const showMonth = monthKey !== photoState.dayLastMonth;
+        openHtml = photoDayWeekBlockHtml(pending.weekStart, pending.days, showMonth ? monthKey : '', true);
+      }
+    }
+    photoState.dayPending = pending;
+    if (html) box.insertAdjacentHTML('beforeend', html);
+    if (openHtml) box.insertAdjacentHTML('beforeend', openHtml);
+  }
+  // ---- 하루씩 보기 끝 ----
 
   // 무한 스크롤: '더 보기' 버튼이 화면 가까이 오면 저절로 다음 사진을 불러옵니다. 버튼은 불러오지 못했을 때 다시 시도하는 용도로 남겨 둡니다
   const PHOTO_MORE_MARGIN = 600;

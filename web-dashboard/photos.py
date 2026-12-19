@@ -81,6 +81,8 @@ SIMILAR_FILTER_DISTANCE = 6   # '비슷한 사진 있음' 필터 기준 (비슷�
 UPDATED_SQL = ("(SELECT MAX(fu.changed_at) FROM photo_files fu WHERE fu.photo_id = p.id AND fu.missing = 0) DESC, p.id DESC")
 LIKED_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.liked = 1)"
 DISLIKED_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.disliked = 1)"
+# 하루씩 보기 대표 사진이 '사람이 찍힌 사진'을 먼저 고르도록 쓰는 태그 목록 (photo_ai.PERSON_TAGS 와 같은 기준)
+_PERSON_TAG_SQL_LIST = ",".join("'" + t.replace("'", "''") + "'" for t in sorted(photo_ai.PERSON_TAGS))
 
 
 def register_photo_routes(app, is_authenticated, is_admin, sensitive_unlocked):
@@ -212,10 +214,10 @@ def _media_root(cfg, media_row):
     return root
 
 
-def _filters():
+def _filters(ignore_year=False):
     where, params = [], []
     a = request.args
-    if a.get("year"):
+    if a.get("year") and not ignore_year:
         if a["year"] == "none":
             where.append("p.taken_at IS NULL")
         else:
@@ -2584,10 +2586,43 @@ def _day_summary_material(rows):
     return "\n".join(lines)
 
 
+def _photo_day_cover_sql(conn):
+    """하루씩 보기 대표 사진 정렬에 쓰는 인물·비추천 식 (photos p 별칭).
+    인물 사진 신호: photo_faces 얼굴 검출 · photo_tags 사람 태그(photo_ai.PERSON_TAGS) ·
+    photo_ai.raw.category 에 '인물' (photos.category 컬럼이 있는 DB면 그것도).
+    없는 테이블·컬럼(예: 아직 photo_faces 가 없는 예전 DB)은 조용히 건너뜁니다."""
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    parts = []
+    if "photo_tags" in tables:
+        parts.append(f"EXISTS (SELECT 1 FROM photo_tags pt WHERE pt.sha256 = p.sha256 "
+                     f"AND LOWER(pt.tag) IN ({_PERSON_TAG_SQL_LIST}))")
+    if "photo_faces" in tables:
+        parts.append("EXISTS (SELECT 1 FROM photo_faces pfc WHERE pfc.sha256 = p.sha256)")
+    if "photo_ai" in tables:
+        try:
+            conn.execute("SELECT json_valid('{}')").fetchone()
+            parts.append("EXISTS (SELECT 1 FROM photo_ai pai WHERE pai.sha256 = p.sha256 AND ("
+                         "CASE WHEN json_valid(pai.raw) THEN CAST(json_extract(pai.raw, '$.category') AS TEXT) ELSE '' END"
+                         ") LIKE '%인물%')")
+        except sqlite3.OperationalError:   # JSON1 이 없는 아주 오래된 SQLite
+            parts.append("EXISTS (SELECT 1 FROM photo_ai pai WHERE pai.sha256 = p.sha256 "
+                         "AND pai.raw LIKE '%\"category\"%인물%')")
+    photo_cols = {r[1] for r in conn.execute("PRAGMA table_info(photos)")}
+    if "category" in photo_cols:
+        parts.append("COALESCE(p.category, '') LIKE '%인물%'")
+    person_sql = "(" + " OR ".join(parts) + ")" if parts else "0"
+    flag_cols = ({r[1] for r in conn.execute("PRAGMA table_info(photo_flags)")}
+                 if "photo_flags" in tables else set())
+    disliked_sql = DISLIKED_SQL if "disliked" in flag_cols else "0"
+    return person_sql, disliked_sql
+
+
 @bp.route("/api/photos/days")
 def api_photo_days():
-    """하루씩 보기: 날짜마다 대표 사진 한 장과 그날 사진 수. ?page=1&per_page=70&sort=taken_asc (기본: 최근 날짜부터).
-    사진 목록과 같은 필터를 씁니다. 대표 사진은 좋아요 → 사진(동영상보다) → 선명한 것 → 먼저 찍은 것 순."""
+    """하루씩 보기: 날짜마다 대표 사진 한 장과 그날 사진 수.
+    ?page=1&per_page=70&sort=taken_asc (기본: 최근 날짜부터) · ?year=YYYY (그 해만; 없음·빈 값·all이면 모든 해).
+    사진 목록과 같은 필터를 씁니다. 대표 사진은 좋아요 → 인물 사진 → 사진(동영상보다) → 선명한 것 → 먼저 찍은 것 순
+    (비추천 사진은 뒤로). 응답의 years 는 고를 수 있는 연도 목록(내림차순)입니다."""
     if not _auth["is_authenticated"]():
         return _unauthorized()
     denied = _hidden_forbidden()
@@ -2598,26 +2633,42 @@ def api_photo_days():
         return denied
     conn, _ = _db()
     if conn is None:
-        return jsonify({"days": [], "total": 0})
+        return jsonify({"days": [], "total": 0, "years": []})
     try:
         page = max(1, request.args.get("page", 1, type=int))
         per_page = min(140, max(7, request.args.get("per_page", 70, type=int)))
-        where, params = _filters()
-        where += [_visibility_clause(), "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"]
+        year = (request.args.get("year") or "").strip()
+        year = year if re.fullmatch(r"\d{4}", year) else ""   # 네 자리 연도만 인정 (빈 값·all·잘못된 값은 모든 해)
+        visibility = [_visibility_clause(), "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"]
+        where, params = _filters(ignore_year=True)
+        where += visibility
+        if year:
+            where.append(f"substr({pix.PHOTO_DAY_SQL}, 1, 4) = ?")
+            params.append(year)
         direction = "ASC" if request.args.get("sort") == "taken_asc" else "DESC"
-        base = f"""SELECT p.id, {pix.PHOTO_DAY_SQL} AS d, {LIKED_SQL} AS liked, COALESCE(p.media_type, 'image') AS media_type,
+        # 연도 선택지: 연도 필터만 빼고 같은 가시성·다른 필터 조건으로 사진이 있는 해
+        year_where, year_params = _filters(ignore_year=True)
+        year_where += visibility
+        year_rows = conn.execute(
+            f"""SELECT DISTINCT substr(d, 1, 4) AS y FROM (
+                    SELECT {pix.PHOTO_DAY_SQL} AS d FROM photos p WHERE {" AND ".join(year_where)})
+                WHERE d IS NOT NULL ORDER BY y DESC""", year_params).fetchall()
+        years = [int(r["y"]) for r in year_rows if r["y"] and str(r["y"]).isdigit()]
+        person_sql, disliked_sql = _photo_day_cover_sql(conn)
+        base = f"""SELECT p.id, {pix.PHOTO_DAY_SQL} AS d, {LIKED_SQL} AS liked, {disliked_sql} AS disliked,
+                          {person_sql} AS has_person, COALESCE(p.media_type, 'image') AS media_type,
                           p.sharpness, p.taken_at, {ROTATION_SQL} AS rotation
                    FROM photos p WHERE {" AND ".join(where)}"""
         total = conn.execute(f"SELECT COUNT(DISTINCT d) FROM ({base}) WHERE d IS NOT NULL", params).fetchone()[0]
         rows = conn.execute(
             f"""SELECT d, count, id, rotation, media_type FROM (
                     SELECT d, id, rotation, media_type, COUNT(*) OVER (PARTITION BY d) AS count,
-                           ROW_NUMBER() OVER (PARTITION BY d ORDER BY liked DESC, media_type = 'video',
-                                              sharpness IS NULL, sharpness DESC, taken_at, id) AS rn
+                           ROW_NUMBER() OVER (PARTITION BY d ORDER BY liked DESC, disliked ASC, has_person DESC,
+                                              media_type = 'video', sharpness IS NULL, sharpness DESC, taken_at, id) AS rn
                     FROM ({base}) WHERE d IS NOT NULL)
                 WHERE rn = 1 ORDER BY d {direction} LIMIT ? OFFSET ?""",
             params + [per_page, (page - 1) * per_page]).fetchall()
-        return jsonify({"total": total, "page": page, "per_page": per_page,
+        return jsonify({"total": total, "page": page, "per_page": per_page, "years": years,
                         "days": [{"date": r["d"], "count": r["count"], "cover": r["id"], "rotation": r["rotation"] or 0,
                                   "video": r["media_type"] == "video"} for r in rows]})
     finally:
