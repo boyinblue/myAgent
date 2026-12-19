@@ -1,0 +1,137 @@
+name: Deploy Dashboard
+
+# main 에 대시보드·도구 코드가 푸시되면 라즈베리파이(self-hosted runner)의 실제 운영 저장소를
+# origin/main 으로 당기고 myagent-dashboard.service 사용자 서비스를 재시작한 뒤 기동을 확인합니다.
+# 러너 작업 디렉터리(actions/checkout 기본 위치)가 아니라 운영 저장소
+# (/home/parksejin/project/myAgent)를 직접 갱신합니다. (푸시·커밋은 하지 않습니다.)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'web-dashboard/**'
+      - 'tools/**'
+      - 'requirements*.txt'
+      - '.github/workflows/deploy-dashboard.yml'
+  workflow_dispatch:   # 수동 재배포·테스트 실행
+
+# 이 워크플로는 저장소 읽기만 필요합니다.
+permissions:
+  contents: read
+
+# 배포가 겹치지 않도록 직렬화합니다. 진행 중인 배포는 취소하지 않고 대기시킵니다.
+concurrency:
+  group: deploy-dashboard
+  cancel-in-progress: false
+
+env:
+  PROJECT_DIR: /home/parksejin/project/myAgent   # 라즈베리파이 실제 운영 저장소 (run_crowler.yml·tools/gdrive/sync_all.sh 와 동일)
+  SERVICE_NAME: myagent-dashboard.service         # setup_autostart.sh 가 등록하는 systemd 사용자 서비스
+  DASHBOARD_URL: http://127.0.0.1:5000            # 로컬 헬스체크 주소 (DASHBOARD_LOCAL_PORT 를 바꿨다면 여기도 수정)
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, Linux, ARM64]
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: 운영 저장소 최신화 (fetch → 안전 확인 → pull)
+        env:
+          GIT_TERMINAL_PROMPT: '0'   # 자격 증명 입력을 기다리며 멈추지 않게 함 (공개 저장소라 인증 불필요)
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"   # 실제 운영 경로 (러너 workspace 가 아님)
+          echo "[*] 운영 디렉터리: $PWD"
+
+          if [[ ! -d .git ]]; then
+            echo "[!] 운영 저장소가 없습니다: $PROJECT_DIR" >&2
+            exit 1
+          fi
+
+          branch="$(git rev-parse --abbrev-ref HEAD)"
+          if [[ "$branch" != "main" ]]; then
+            echo "[!] 운영 저장소가 main 브랜치가 아닙니다: $branch" >&2
+            exit 1
+          fi
+
+          git fetch origin main
+
+          # 추적 중인 파일에 커밋되지 않은 변경이 있으면 덮어쓰지 않도록 중단합니다.
+          # (.env, archive/, logs/ 처럼 실행 중에 생기는 untracked·ignored 파일은 해당하지 않습니다.)
+          dirty="$(git status --porcelain --untracked-files=no)"
+          if [[ -n "$dirty" ]]; then
+            echo "[!] 추적 중인 파일에 커밋되지 않은 변경이 있어 배포를 중단합니다:" >&2
+            echo "$dirty" >&2
+            echo "    운영 데이터 손실을 막기 위한 안전장치입니다. 변경을 정리하거나 커밋한 뒤 다시 실행하세요." >&2
+            exit 1
+          fi
+
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "[!] 로컬 main 이 origin/main 과 갈라져 있어 --ff-only 로 당길 수 없습니다." >&2
+            git log --oneline HEAD..origin/main | head -5 >&2 || true
+            exit 1
+          fi
+
+          before="$(git rev-parse --short HEAD)"
+          git pull --ff-only origin main
+          after="$(git rev-parse --short HEAD)"
+          if [[ "$before" == "$after" ]]; then
+            echo "[*] 이미 최신 커밋입니다: $after (서비스 재시작만 진행)"
+          else
+            echo "[+] 업데이트 완료: $before -> $after"
+          fi
+
+      - name: 대시보드 사용자 서비스 재시작
+        run: |
+          set -euo pipefail
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+
+          # setup_autostart.sh 가 등록하는 myagent-dashboard-reload.path(코드 변경 감시)는 git pull 로
+          # 파일이 바뀌면 약 5초 뒤 myagent-dashboard-reload.service 로 서비스를 한 번 더 재시작합니다.
+          # 이 워크플로의 재시작이 마지막이 되도록 그 재시작이 끝날 때까지(최대 20초) 기다립니다.
+          if systemctl --user is-active --quiet myagent-dashboard-reload.path; then
+            sleep 2
+            for _ in $(seq 1 20); do
+              state="$(systemctl --user show -p ActiveState --value myagent-dashboard-reload.service 2>/dev/null || true)"
+              case "$state" in
+                active|activating|reloading|deactivating) sleep 1 ;;
+                *) break ;;
+              esac
+            done
+          fi
+
+          systemctl --user restart "$SERVICE_NAME"
+          echo "[*] $SERVICE_NAME 재시작 완료"
+
+      - name: 기동 확인 (is-active + 헬스체크)
+        run: |
+          set -euo pipefail
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+
+          sleep 2
+          healthy=0
+          for i in $(seq 1 15); do
+            if systemctl --user is-active --quiet "$SERVICE_NAME" \
+              && curl -fsS --max-time 3 "$DASHBOARD_URL/api/admin/status" >/dev/null 2>&1; then
+              healthy=1
+              break
+            fi
+            echo "[*] 기동 대기 중... (${i}/15)"
+            sleep 2
+          done
+
+          if [[ "$healthy" -ne 1 ]]; then
+            echo "[!] $SERVICE_NAME 이(가) 정상 기동하지 않았습니다." >&2
+            systemctl --user status "$SERVICE_NAME" --no-pager -l || true
+            journalctl --user -u "$SERVICE_NAME" -n 20 --no-pager || true
+            exit 1
+          fi
+
+          echo "[+] $SERVICE_NAME 정상 기동 확인"
+          curl -fsS --max-time 3 "$DASHBOARD_URL/api/admin/status"
+          echo
