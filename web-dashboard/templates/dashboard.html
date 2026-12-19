@@ -1695,7 +1695,7 @@
           <button id="listModeBtn" class="active" onclick="switchView('list')">📝 리스트</button>
           <button id="calendarModeBtn" onclick="switchView('calendar')">📅 달력</button>
           <button id="hiddenPostsToggleBtn" onclick="toggleHiddenPosts()">🙈 숨김 글 보기</button>
-          <button id="hideCandidatesBtn" onclick="openHideCandidates()" title="직접 숨긴 글(착장 등)을 예시로 AI가 비슷한 비추억 글을 찾아 줍니다 (관리자)">🧹 비추억 글 후보 찾기</button>
+          <button id="hideCandidatesBtn" onclick="openHideCandidates()" title="직접 숨긴 글(착장 등)을 예시로 AI가 비슷한 비추억 글을 찾아 줍니다 (관리자 · 네이버 블로그 제외)">🧹 비추억 글 후보 찾기</button>
         </div>
         <input type="text" id="searchInput" class="search-box" placeholder="제목·본문 검색 (여러 단어는 모두 포함)">
         <select id="platformFilter">
@@ -1713,7 +1713,7 @@
           <button type="button" onclick="loadHideCandidates()">🔄 다시 찾기</button>
           <button type="button" onclick="closeHideCandidates()">닫기</button>
         </div>
-        <p class="hide-candidates-hint">직접 숨긴 글(착장 등)을 예시로 AI가 비슷한 비추억 글을 찾습니다. <b>고른 글만</b> 숨김 처리하고, 숨긴 글은 '🙈 숨김 글 보기'에서 되돌릴 수 있습니다.</p>
+        <p class="hide-candidates-hint">직접 숨긴 글(착장 등)을 예시로 AI가 비슷한 비추억 글을 찾습니다 <b>(네이버 블로그 제외)</b>. <b>고른 글만</b> 숨김 처리하고, 숨긴 글은 '🙈 숨김 글 보기'에서 되돌릴 수 있습니다.</p>
         <div class="hide-candidates-bar">
           <label>살펴볼 글 <select id="hideCandidatesLimit">
             <option value="100">최근 100개</option><option value="300" selected>최근 300개</option><option value="1000">최근 1000개</option><option value="0">전체</option>

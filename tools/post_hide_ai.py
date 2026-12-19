@@ -44,6 +44,20 @@ MAX_BULK_IDS = 500
 
 TITLE_FILTER = "p.title IS NOT NULL AND p.title NOT IN ('', 'untitled', '제목 없음')"
 
+# 네이버 블로그 글은 '비추억 글' 후보에서 항상 제외합니다 (직접 숨긴 글 is_hidden=1 은 few-shot 예시로 그대로 유지).
+NAVER_BLOG_EXCLUSION_SQL = (
+    "LOWER(COALESCE(p.platform, '')) NOT LIKE '%naver%' "
+    "AND LOWER(COALESCE(p.url, '')) NOT LIKE '%blog.naver.com%'"
+)
+
+
+def is_naver_blog(platform, url=""):
+    """네이버 블로그 글인지 판별합니다 (platform 에 naver 포함 또는 url 에 blog.naver.com 포함, 대소문자 무관)."""
+    p = (platform or "").lower()
+    u = (url or "").lower()
+    return "naver" in p or "blog.naver.com" in u
+
+
 HIDE_SYSTEM_PROMPT = (
     "너는 블로그·SNS 아카이브에서 '추억과 무관해서 숨길 글'을 가려내는 분류 도우미다. "
     "반드시 JSON 객체 하나만 출력한다."
@@ -155,8 +169,8 @@ def load_examples(conn, limit=MAX_EXAMPLES):
 
 
 def list_candidates(conn, limit=0, post_ids=None):
-    """아직 숨기지 않은 글 후보 (최신 발행순). limit 0/None 이면 전체."""
-    where = [TITLE_FILTER, "(p.is_hidden IS NULL OR p.is_hidden = 0)"]
+    """아직 숨기지 않은 '비추억 글' 후보 (최신 발행순). 네이버 블로그 글은 조회 단계에서 제외. limit 0/None 이면 전체."""
+    where = [TITLE_FILTER, "(p.is_hidden IS NULL OR p.is_hidden = 0)", NAVER_BLOG_EXCLUSION_SQL]
     params = []
     if post_ids:
         ids = [int(i) for i in post_ids]
@@ -281,6 +295,8 @@ def find_hide_candidates(conn, cfg=None, *, limit=DEFAULT_CLI_LIMIT, batch_size=
     if examples is None:
         examples = load_examples(conn)
     posts = list_candidates(conn, limit=limit, post_ids=post_ids)
+    # 이중 방어: 후보 목록에 네이버 블로그 글이 섞여 있으면 AI 에 보내지 않고 거릅니다.
+    posts = [p for p in posts if not is_naver_blog(p.get("platform"), p.get("url"))]
     batch_size = max(1, int(batch_size or DEFAULT_BATCH_SIZE))
     found = {}
     used_models = []
@@ -305,6 +321,8 @@ def find_hide_candidates(conn, cfg=None, *, limit=DEFAULT_CLI_LIMIT, batch_size=
         if hit["confidence"] < min_confidence:
             continue
         p = by_id[pid]
+        if is_naver_blog(p.get("platform"), p.get("url")):
+            continue
         candidates.append({
             "id": pid,
             "title": p["title"],

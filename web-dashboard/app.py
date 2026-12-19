@@ -1883,6 +1883,7 @@ def api_toggle_hide():
 @app.route('/api/posts/hide-candidates', methods=['POST'])
 def api_post_hide_candidates():
     """비추억 글(착장·쇼핑·리뷰·정보성 메모 등) 후보 찾기 (관리자). DB 는 바꾸지 않는 미리보기입니다.
+    네이버 블로그 글은 후보에서 항상 제외합니다(직접 숨긴 예시 is_hidden=1 은 유지).
     body: {limit: 최신 몇 개 글을 살펴볼지(0=전체), min_confidence: 0~1, batch_size, engine: 'gemini'|'local', model} """
     denied = require_admin()
     if denied:
@@ -1909,6 +1910,9 @@ def api_post_hide_candidates():
         result = post_hide_ai.find_hide_candidates(
             conn, limit=limit, batch_size=batch_size, min_confidence=min_conf,
             engine=engine, model=payload.get('model') or None)
+        # 이중 방어: 응답 직전에도 네이버 블로그 글은 후보 목록에서 제외합니다.
+        result['candidates'] = [c for c in result.get('candidates', [])
+                                if not post_hide_ai.is_naver_blog(c.get('platform'), c.get('url'))]
     except photo_ai.LLMError as exc:
         return jsonify({'error': str(exc)}), 502
     except Exception as exc:
