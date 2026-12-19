@@ -62,6 +62,14 @@ MAX_TAG_LEN = 20
 STOP_AFTER_CONSECUTIVE_FAILURES = 5
 
 SYSTEM_PROMPT = "너는 사진을 보고 내용을 한국어로 정리하는 도우미다. 반드시 JSON 객체 하나만 출력한다."
+
+# 날짜 페이지 '그날의 요약(AI)' — 사진 설명·태그·시각·위치를 모은 기록으로 하루를 요약합니다
+DAY_SUMMARY_SYSTEM_PROMPT = (
+    "너는 가족의 사진 기록을 정리해 주는 다정한 기록가다. "
+    "주어진 사진 기록만 근거로 그날 하루를 한국어 2~4문장으로 자연스럽고 따뜻하게 요약한다. "
+    "기록에 없는 사실은 지어내지 않는다. 인사말·제목·목록·따옴표 없이 요약 문장만 출력한다."
+)
+DAY_SUMMARY_MAX_LEN = 1200
 # 키워드를 항목별로 받아 같은 개념이 늘 같은 단어로 붙게 합니다 (사진 종류·사람은 정해진 단어 중에서만).
 # 계절은 모델이 자주 지어내고 촬영일(taken_at)로 알 수 있어 묻지 않습니다.
 # '사물'·'기타'는 모델이 고를 수 있게만 두고 키워드로는 붙이지 않습니다 (TAG_STOPWORDS).
@@ -540,6 +548,44 @@ def _ask_local(cfg, model, jpeg, prompt):
         return resp["choices"][0]["message"]["content"] or ""
     except (KeyError, IndexError, TypeError):
         raise LLMError(f"응답 형식이 예상과 다릅니다: {json.dumps(resp, ensure_ascii=False)[:300]}")
+
+
+def summarize_day(cfg, day, material, photo_count, model=None):
+    """그날 사진들의 설명·태그·시각·위치를 모은 기록(material)으로 하루 요약(한국어 2~4문장)을 만듭니다.
+    사진 분석과 같은 LLM Dashboard 설정(cfg)을 씁니다. 돌려주는 값: (요약 글, 쓴 모델). 실패하면 LLMError."""
+    model = model or pick_model(cfg)
+    user = (f"날짜: {day}\n사진 수: {photo_count}장\n\n사진 기록:\n{material}\n\n"
+            "위 기록을 바탕으로 이 날의 하루를 2~4문장으로 요약해 주세요.")
+    body = {
+        "model": model,
+        "stream": False,
+        "temperature": 0.4,
+        "messages": [
+            {"role": "system", "content": DAY_SUMMARY_SYSTEM_PROMPT},
+            {"role": "user", "content": user},
+        ],
+    }
+    resp = _request(cfg, "POST", "/chat/completions", json=body)
+    try:
+        text = resp["choices"][0]["message"]["content"] or ""
+    except (KeyError, IndexError, TypeError):
+        raise LLMError(f"응답 형식이 예상과 다릅니다: {json.dumps(resp, ensure_ascii=False)[:300]}")
+    text = _clean_summary_text(text)
+    if not text:
+        raise LLMError("모델이 빈 요약을 돌려줬습니다")
+    return text[:DAY_SUMMARY_MAX_LEN], model
+
+
+def _clean_summary_text(text):
+    """요약 응답 정리: 생각 풀기(<think>…), 코드블록 표시, 양 끝 공백·불릿·문장별 양쪽 따옴표 제거."""
+    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).strip()
+    text = re.sub(r"^```[^\n]*\n?|\n?```$", "", text, flags=re.M).strip()
+    lines = []
+    for ln in text.splitlines():
+        ln = re.sub(r"^\s*[-*\u2022]\s+", "", ln).strip().strip('"\u201c\u201d\u2018\u2019').strip()
+        if ln:
+            lines.append(ln)
+    return re.sub(r"[ \t]+", " ", " ".join(lines)).strip()
 
 
 def _ask_gemini(cfg, jpeg, prompt):

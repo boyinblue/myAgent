@@ -334,6 +334,16 @@ CREATE TABLE IF NOT EXISTS day_tags (
     PRIMARY KEY (date, tag)
 );
 
+-- 하루 요약(AI): 날짜 페이지의 '그날의 요약(AI)'. 그날 사진(민감 사진 제외)의 설명·태그·시각·위치를 모아
+-- LLM 이 쓴 한국어 요약을 날짜마다 하나씩 저장해 둡니다 (매번 다시 부르지 않게).
+CREATE TABLE IF NOT EXISTS day_summaries (
+    date TEXT PRIMARY KEY,              -- YYYY-MM-DD
+    summary TEXT NOT NULL,              -- 한국어 요약 (2~4문장)
+    photo_count INTEGER NOT NULL DEFAULT 0,   -- 요약에 쓴 사진 수 (민감 사진 제외)
+    updated_at TEXT NOT NULL,
+    model TEXT
+);
+
 -- 자동으로 처리한 일의 기록 (EXIF 촬영일 채우기, 오래된 사진 민감 지정, 사진이 없어져 DB에서 지운 파일,
 -- AI 분석이 붙이거나 푼 민감 표시). 사람이 직접 한 일은 여기에 남기지 않습니다.
 -- 대시보드 🛠 사진 관리 → 📜 자동 처리 히스토리에서 봅니다 (logs/photo_auto.log 에도 같은 내용이 한 줄씩 쌓입니다).
@@ -457,9 +467,10 @@ def migrate(conn):
     for col in ("hints", "comment", "location"):
         if ai_cols and col not in ai_cols:
             conn.execute(f"ALTER TABLE photo_ai ADD COLUMN {col} TEXT")
-    # 자동 처리 기록은 새 테이블이라 SCHEMA 의 IF NOT EXISTS 로 이미 만들어집니다.
+    # 자동 처리 기록·하루 요약은 새 테이블이라 SCHEMA 의 IF NOT EXISTS 로 이미 만들어집니다.
     # 예전 SCHEMA 로 만들어진 DB 를 만나도 여기서 한 번 더 확인합니다 (기존 DB 도 손대지 않고 그대로 쓰게).
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'photo_auto_log'").fetchone():
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if not {'photo_auto_log', 'day_summaries'} <= tables:
         conn.executescript(SCHEMA)
     conn.commit()
 

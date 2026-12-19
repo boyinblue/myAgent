@@ -315,6 +315,13 @@
     .day-section { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; }
     .day-section h3 { margin: 0 0 10px; font-size: 16px; display: flex; align-items: center; gap: 8px; }
     .day-section h3 .count { color: #64748b; font-size: 13px; font-weight: normal; }
+    /* 날짜 페이지: '그날의 기록' 옆에 '그날의 요약(AI)' — 넓으면 나란히, 좁으면 아래로 */
+    .day-notes-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; align-items: stretch; margin-bottom: 14px; }
+    .day-notes-grid .day-section { margin-bottom: 0; height: 100%; box-sizing: border-box; }
+    .day-summary-text { white-space: pre-wrap; line-height: 1.6; word-break: break-word; margin: 0 0 8px; }
+    .day-summary-meta { color: #94a3b8; font-size: 12px; margin-left: 6px; }
+    .day-summary-stale { color: #b45309; font-size: 12px; margin: 0 0 6px; }
+    .day-summary-busy { color: #4f46e5; margin: 0 0 8px; }
     .day-note-text { white-space: pre-wrap; line-height: 1.6; word-break: break-word; margin: 0 0 8px; }
     .day-note-empty { color: #64748b; margin: 0 0 8px; }
     .day-note-edit textarea { width: 100%; box-sizing: border-box; min-height: 160px; font: inherit; padding: 8px; border: 1px solid #cbd5e1; border-radius: 8px; }
@@ -411,6 +418,17 @@
     .photo-zoom-ctl button:hover { background: rgba(255,255,255,0.15); opacity: 1; }
     .photo-zoom-ctl span { color: #e2e8f0; font-size: 12px; min-width: 42px; text-align: center; font-variant-numeric: tabular-nums; }
     .photo-viewer-image.video .photo-zoom-ctl { display: none; }
+    /* 사진 상세 이전/다음 화살표 — 사진 틀 좌우 가운데의 반투명 원형 버튼 (확대해도 그 자리에) */
+    .photo-viewer-nav { position: absolute; top: 50%; transform: translateY(-50%); z-index: 3; width: 40px; height: 40px;
+      padding: 0 0 3px; display: flex; align-items: center; justify-content: center; border-radius: 50%;
+      border: 1px solid rgba(255,255,255,0.28); background: rgba(15,23,42,0.55); color: #fff; font-size: 28px; line-height: 1;
+      cursor: pointer; user-select: none; -webkit-tap-highlight-color: transparent; }
+    .photo-viewer-nav:hover { background: rgba(15,23,42,0.82); opacity: 1; }
+    .photo-viewer-nav:disabled { opacity: 0.22; pointer-events: none; cursor: default; }
+    .photo-viewer-prev { left: 10px; }
+    .photo-viewer-next { right: 10px; }
+    @media (max-width: 800px) { .photo-viewer-nav { width: 38px; height: 38px; font-size: 26px; } .photo-viewer-prev { left: 6px; } .photo-viewer-next { right: 6px; } }
+    @media (max-width: 900px) { .day-notes-grid { grid-template-columns: 1fr; gap: 12px; } }
     .copy-icon { width: 20px; height: 20px; display: block; fill: none; stroke: currentColor; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
     .photo-viewer-image img { width: 100%; height: 100%; object-fit: contain; }
     .photo-viewer-info { width: 320px; padding: 42px 16px 16px; overflow-y: auto; font-size: 12px; color: #334155; }
@@ -1641,9 +1659,15 @@
         <button type="button" onclick="moveDay(1)">다음날 ›</button>
         <input type="date" id="dayPicker" onchange="openDayPage(this.value)">
       </div>
-      <div class="day-section">
-        <h3>📝 그날의 기록</h3>
-        <div id="dayNote"></div>
+      <div class="day-notes-grid">
+        <div class="day-section">
+          <h3>📝 그날의 기록</h3>
+          <div id="dayNote"></div>
+        </div>
+        <div class="day-section day-summary-section">
+          <h3>✨ 그날의 요약(AI)</h3>
+          <div id="daySummary"></div>
+        </div>
       </div>
       <div class="day-section">
         <h3>📰 그날 쓴 글 <span class="count" id="dayPostCount"></span></h3>
@@ -1806,6 +1830,8 @@
       <div class="photo-viewer-body">
         <button type="button" class="photo-viewer-close" onclick="closePhotoViewer()">✕</button>
         <div class="photo-viewer-image"><img id="photoViewerImg" alt="" draggable="false">
+          <button type="button" class="photo-viewer-nav photo-viewer-prev" id="photoViewerPrev" onclick="event.stopPropagation(); stepPhotoViewer(-1)" aria-label="이전 사진" title="이전 사진 (←)" disabled>‹</button>
+          <button type="button" class="photo-viewer-nav photo-viewer-next" id="photoViewerNext" onclick="event.stopPropagation(); stepPhotoViewer(1)" aria-label="다음 사진" title="다음 사진 (→)" disabled>›</button>
           <div class="photo-zoom-ctl" id="photoZoomCtl">
             <button type="button" onclick="zoomViewerBy(1 / 1.5)" title="축소 (−)" aria-label="축소">−</button>
             <span id="photoZoomLabel" title="휠·두 손가락으로 확대, 끌어서 이동, 두 번 눌러 확대/맞춤">100%</span>
@@ -1995,16 +2021,23 @@
   let activeLogLabel = 'Google Drive';
   let activeLogLines = 120;
 
-  async function readApiJson(response) {
+  // authResync: false 면 401·403 자동 재동기화를 건너뜁니다 (호출한 쪽이 직접 로그인·재시도를 처리할 때)
+  async function readApiJson(response, { authResync = true } = {}) {
     const text = await response.text();
     // 관리자로 알고 있는 화면에서 401·403 이 오면 서버 쪽 세션이 끊긴 것입니다(재시작·시간 만료).
     // 받은 화면을 그대로 두면 '관리자 · 로그아웃' 과 관리자 버튼이 남으므로 실제 상태를 다시 읽습니다.
-    if (response.status === 401 || response.status === 403) noteApiAuthExpired(response);
+    if (authResync && (response.status === 401 || response.status === 403)) noteApiAuthExpired(response);
     try {
       return text ? JSON.parse(text) : {};
     } catch (e) {
       throw new Error(`서버가 JSON 대신 HTML을 반환했습니다 (HTTP ${response.status}). 대시보드를 재시작하고 새로고침하세요.`);
     }
+  }
+
+  // 관리자 전용 요청이 "Unauthorized" 등으로 거절됐는지 (서버가 코드 admin_required 를 주거나, 예전 서버의 Unauthorized)
+  function isAdminRequiredError(data) {
+    if (!data) return false;
+    return data.code === 'admin_required' || /Unauthorized/i.test(data.error || '') || /관리자 로그인/.test(data.error || '');
   }
 
   // 관리자 요청이 거절됐다는 것은 화면이 아는 상태가 낡았다는 뜻입니다.
@@ -2129,9 +2162,20 @@
   // 누를 때: 관리자가 아니면 관리자 로그인 창부터 띄우고, 로그인하면 누른 동작을 그대로 이어서 실행합니다.
   // 실제 API 권한은 서버가 그대로 지킵니다 (관리자가 아니면 403).
   async function ensurePhotoAdmin() {
-    if (photoState.admin) return true;
+    let staleAdmin = false;
+    if (photoState.admin) {
+      // 방금 확인한 상태면 그대로 통과. 30초가 지났으면 서버의 실제 관리자 세션을 먼저 봅니다
+      // — 대시보드 재시작·세션 만료 뒤 낡은 화면에서 눌러 403 Unauthorized 가 뜨지 않게.
+      if (Date.now() - (photoState.adminCheckedAt || 0) < PHOTO_ADMIN_SYNC_MS) return true;
+      await refreshPhotoAdmin({ skipViews: true });
+      if (photoState.admin) return true;
+      staleAdmin = true;   // 화면은 관리자였는데 서버 세션은 이미 끝났음
+    }
     const ok = await adminLogin('관리자 로그인이 필요합니다. 사진의 회전·이름 변경·폴더 이동·민감 지정·삭제·텔레그램 보내기·AI 분석은 관리자만 할 수 있습니다.');
-    if (!ok) return false;
+    if (!ok) {
+      if (staleAdmin) onPhotoAdminLost();
+      return false;
+    }
     // 사진 탭의 '🔑 로그인'(photoAdminLogin)과 같은 마무리: 뒤에 보이는 목록의 관리자 버튼·선택지도 새로 그립니다
     if (photoState.initialized) { loadPhotoFacets(); reloadPhotos(); loadPhotoAutoLog(true); }
     return true;
@@ -2205,7 +2249,7 @@
     } catch (e) {
       error.textContent = e.message === 'Admin login requires HTTPS or localhost'
         ? '비밀번호는 https:// 주소로 접속했을 때만 입력할 수 있습니다.'
-        : e.message;
+        : (e.message === 'Unauthorized' ? '접속 세션이 끝났습니다. 토큰이 담긴 주소로 다시 들어온 뒤 로그인해 주세요.' : e.message);
       error.style.display = 'block';
       input.select();
     } finally {
@@ -2819,7 +2863,7 @@
   }
 
   // ---------------- 날짜 페이지 ----------------
-  const dayState = { date: null, note: '', photoPage: 1, posts: [], postShown: 0 };
+  const dayState = { date: null, note: '', summary: null, photoPage: 1, posts: [], postShown: 0 };
   const DAY_POSTS_PAGE = 5;   // 그날 쓴 글은 5개씩 보여 주고, 남은 글은 '더 보기'로 펼칩니다
 
   async function openDayPage(date, push = true) {
@@ -2835,6 +2879,7 @@
     if (!photoState.adminChecked) await refreshPhotoAdmin();
     clearPhotoSelection();
     loadDayNote();
+    loadDaySummary();
     loadDayTags();
     loadDayPosts();
     renderDayPhotos(true);
@@ -2909,6 +2954,79 @@
       alert('❌ 저장하지 못했습니다: ' + e.message);
       btn.disabled = false;
     }
+  }
+
+  // ---- 그날의 요약(AI): 그날 사진들(민감 사진 제외)의 AI 설명·태그·시각·위치를 모아 만든 하루 요약 ----
+  // 저장된 요약 읽기는 로그인한 사람 모두, 생성·갱신은 관리자(ensurePhotoAdmin → 로그인 창) 입니다
+  async function loadDaySummary() {
+    const date = dayState.date;
+    const box = document.getElementById('daySummary');
+    dayState.summary = null;
+    box.innerHTML = '<p class="day-note-empty">불러오는 중...</p>';
+    try {
+      const data = await readApiJson(await fetch(`/api/photos/day-summary/${date}`));
+      if (data.error) throw new Error(data.error);
+      if (dayState.date !== date) return;
+      dayState.summary = data;
+      renderDaySummary();
+    } catch (e) {
+      if (dayState.date !== date) return;
+      box.innerHTML = `<p style="color:#b91c1c;">요약을 불러오지 못했습니다: ${escapeHtml(e.message)}</p>`;
+    }
+  }
+
+  function renderDaySummary(busy = false, message = '') {
+    const box = document.getElementById('daySummary');
+    if (!box) return;
+    const d = dayState.summary || {};
+    const count = Number(d.photo_count ?? d.current_photo_count ?? 0);
+    const cur = Number(d.current_photo_count ?? count);
+    const meta = d.summary
+      ? `사진 ${count.toLocaleString()}장${d.model ? ` · ${d.model}` : ''}${d.updated_at ? ` · ${String(d.updated_at).replace('T', ' ').slice(0, 16)}` : ''}`
+      : '';
+    const stale = d.summary && d.stale
+      ? `<p class="day-summary-stale">📷 그 뒤 사진이 바뀌었습니다 (지금 ${cur.toLocaleString()}장) — 다시 요약하면 반영됩니다.</p>` : '';
+    const body = busy
+      ? '<p class="day-summary-busy">✨ 그날 사진들을 보고 요약을 쓰는 중입니다... (수십 초)</p>'
+      : d.summary ? `<p class="day-summary-text">${escapeHtml(d.summary)}</p>`
+        : '<p class="day-note-empty">아직 이 날의 요약이 없습니다. 그날 사진들로 AI가 하루를 요약해 줍니다.</p>';
+    const btn = busy ? ''
+      : `<button type="button" onclick="generateDaySummary()">${d.summary ? '🔄 다시 요약' : '✨ 요약 생성'}</button>`;
+    box.innerHTML = body + (message ? `<p style="color:#b91c1c;">${escapeHtml(message)}</p>` : '') + stale +
+      `<div>${btn} <span class="day-summary-meta">${escapeHtml(meta)}</span></div>` +
+      '<p class="day-summary-meta" style="margin-left:0;margin-top:6px;">그날 사진 중 민감 사진은 빼고, AI 설명·태그·시각·위치를 보고 만듭니다.</p>';
+  }
+
+  async function generateDaySummary() {
+    const date = dayState.date;
+    if (!(await ensurePhotoAdmin())) return;   // 로그인 전이면 관리자 로그인 창부터 띄웁니다
+    renderDaySummary(true);
+    const send = () => fetch(`/api/photos/day-summary/${date}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    let resp, data;
+    try {
+      resp = await send();
+      data = await readApiJson(resp, { authResync: false });
+    } catch (e) { data = { error: e.message }; }
+    if (resp && (resp.status === 401 || resp.status === 403) && isAdminRequiredError(data)) {
+      // 화면은 관리자인데 서버 세션이 끝났으면 다시 로그인한 뒤 한 번 더 시도합니다
+      await refreshPhotoAdmin({ skipViews: true });
+      if (photoState.admin || await adminLogin('관리자 세션이 끝났습니다. 다시 로그인하면 요약을 이어서 만듭니다.')) {
+        renderDaySummary(true);
+        try {
+          resp = await send();
+          data = await readApiJson(resp, { authResync: false });
+        } catch (e) { data = { error: e.message }; }
+      } else {
+        data = { error: '관리자 로그인이 필요합니다.' };
+      }
+    }
+    if (dayState.date !== date) return;
+    if (data && !data.error && data.summary) {
+      dayState.summary = data;
+      renderDaySummary(false);
+      return;
+    }
+    renderDaySummary(false, (data && data.error) || '요약을 만들지 못했습니다');   // 저장된 요약은 그대로 둡니다
   }
 
   // 그날 태그: 여기 넣은 태그는 그날 찍은 사진 모두에 붙습니다 (나중에 스캔된 그날 사진에도)
@@ -3412,7 +3530,7 @@
   }
 
   // ---------------- Photos 탭 ----------------
-  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates' };
+  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0 };
 
   // 사진은 두 화면에 그립니다. 사진 탭(#tab-photos)은 보기(전체·하루씩·폴더·태그·지도),
   // 사진 관리 페이지(#tab-photo-manage)는 정리(같은 사진·비슷한 사진·휴지통)와 민감 사진만 보기. 지금 보이는 쪽에만 그립니다
@@ -4485,6 +4603,10 @@
     if (['photoShare', 'historyModal', 'crawlModal', 'adminLoginModal'].some(shown)) return;
     if (shown('photoViewer')) {
       if (ev.key === 'Escape') closePhotoViewer();
+      else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
+        ev.preventDefault();
+        stepPhotoViewer(ev.key === 'ArrowLeft' ? -1 : 1);   // 보이는 사진 목록 기준 이전/다음
+      }
       return;
     }
     const cur = photoState.cursor;
@@ -4605,7 +4727,7 @@
   function onViewerContextMenu(ev) {
     const area = ev.target.closest?.('.photo-viewer-image');
     const d = photoState.viewerDetail;
-    if (!area || ev.pointerType === 'touch' || area.classList.contains('video') || ev.target.closest('.photo-zoom-ctl')) return;
+    if (!area || ev.pointerType === 'touch' || area.classList.contains('video') || ev.target.closest('.photo-zoom-ctl, .photo-viewer-nav')) return;
     if (!photoState.admin || !d || d.id !== viewerZoom.id || d.sensitive) return;
     ev.preventDefault();
     openPhotoMenu({ x: ev.clientX, y: ev.clientY }, [
@@ -4718,15 +4840,47 @@
     } catch (e) { alert('❌ ' + e.message); }
   }
 
+  // ---- 사진 상세 이전/다음 화살표: 지금 목록(화면에 그려진 사진 칸) 순서 기준 ----
+  function viewerNavInfo() {
+    const ids = visiblePhotoCells().map((c) => Number(c.dataset.id));
+    const i = ids.indexOf(photoState.viewerId);
+    return { ids, i, prev: i > 0 ? ids[i - 1] : null, next: i >= 0 && i < ids.length - 1 ? ids[i + 1] : null };
+  }
+
+  function updateViewerNav() {
+    const prev = document.getElementById('photoViewerPrev');
+    const next = document.getElementById('photoViewerNext');
+    if (!prev || !next) return;
+    const { ids, i, prev: p, next: n } = viewerNavInfo();
+    const usable = i >= 0 && ids.length > 1;
+    prev.disabled = !(usable && p !== null);   // 첫 장이면 ‹ 비활성
+    next.disabled = !(usable && n !== null);   // 마지막 장이면 › 비활성
+    prev.setAttribute('aria-disabled', String(prev.disabled));
+    next.setAttribute('aria-disabled', String(next.disabled));
+  }
+
+  function stepPhotoViewer(delta) {
+    if (document.getElementById('photoViewer').style.display === 'none') return;
+    const { ids, i } = viewerNavInfo();
+    const j = i + delta;
+    if (i < 0 || j < 0 || j >= ids.length) return;
+    hidePhotoTip();
+    openPhotoViewer(ids[j]);
+  }
+
   async function openPhotoViewer(id) {
     const viewer = document.getElementById('photoViewer');
     const info = document.getElementById('photoViewerInfo');
+    photoState.viewerId = id;
+    const token = photoState.viewerToken = (photoState.viewerToken || 0) + 1;
+    updateViewerNav();
     showViewerImage(id, photoState.rot[id] || 0);
     info.innerHTML = '불러오는 중...';
     viewer.style.display = 'flex';
     const sens = photoSensitiveOn() ? '?show_sensitive=1' : '';
     const d = await readApiJson(await fetch(`/api/photos/${id}${sens}`));
-    if (d.error) { info.textContent = d.error; return; }
+    if (token !== photoState.viewerToken) return;   // 그사이 이전/다음으로 다른 사진을 열었음
+    if (d.error) { info.textContent = d.error; updateViewerNav(); return; }
     if ((photoState.rot[id] || 0) !== (d.rotation || 0)) {
       photoState.rot[id] = d.rotation || 0;
       showViewerImage(id, photoState.rot[id]);
@@ -4769,6 +4923,7 @@
       <dt>파일 위치 (${d.files.length})</dt>${d.files.map((f) => `<dd>${escapeHtml(f.media + ':' + f.rel_path)}${f.missing ? ' (사라짐)' : ''}</dd>`).join('')}
     </dl>
     <details style="margin-top:10px;"><summary>EXIF 전체 (${Object.keys(d.exif || {}).length})</summary><pre style="white-space:pre-wrap;font-size:11px;">${escapeHtml(JSON.stringify(d.exif, null, 1))}</pre></details>`;
+    updateViewerNav();
   }
 
   // 촬영일: 보기 창에서 바로 고치거나 지웁니다. 사진 index DB만 바뀌고 원본 파일의 EXIF는 그대로입니다
@@ -4990,14 +5145,31 @@
   async function analyzePhoto(id, engine = 'local', comment = '') {
     if (!(await ensurePhotoAdmin())) return;   // 로그인 전이면 관리자 로그인 창부터 띄웁니다
     redrawPhotoAi(id, engine);
-    let data;
+    const url = `/api/photos/${id}/analyze${photoSensitiveOn() ? '?show_sensitive=1' : ''}`;
+    const send = () => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ engine, comment }) });
+    let resp = null, data;
     try {
-      data = await readApiJson(await fetch(`/api/photos/${id}/analyze${photoSensitiveOn() ? '?show_sensitive=1' : ''}`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ engine, comment }) }));
+      resp = await send();
+      data = await readApiJson(resp, { authResync: false });
     } catch (e) { data = { error: e.message }; }
+    // 화면은 관리자인데 서버 세션이 끝났으면(대시보드 재시작·세션 만료) 403 Admin Required 가 옵니다.
+    // 실제 관리자 상태를 다시 확인하고, 필요하면 로그인 창을 띄운 뒤 한 번 더 시도합니다.
+    if (resp && (resp.status === 401 || resp.status === 403) && isAdminRequiredError(data)) {
+      await refreshPhotoAdmin({ skipViews: true });
+      const loginText = '관리자 세션이 끝났습니다. 다시 로그인하면 AI 분석을 이어서 합니다.';
+      if (photoState.admin || await adminLogin(loginText)) {
+        redrawPhotoAi(id, engine);
+        try {
+          resp = await send();
+          data = await readApiJson(resp, { authResync: false });
+        } catch (e) { data = { error: e.message }; }
+      } else {
+        data = { error: '관리자 로그인이 필요합니다.' };
+      }
+    }
     if (!data.error) photoState.tags = null;   // 태그 목록을 다음에 열 때 다시 불러오게
     // 기다리는 동안 다른 사진을 열었으면 그 사진의 칸을 건드리지 않습니다
-    const here = photoState.viewerDetail?.id === id;
+    const here = photoState.viewerId === id && photoState.viewerDetail?.id === id;   // 기다리는 동안 다른 사진을 열었으면 그 사진의 칸을 건드리지 않습니다
     if (here) {
       if (data.ai) {
         const mine = photoState.viewerNotes?.user_tags || [];
@@ -5006,7 +5178,7 @@
       redrawPhotoAi(id);
       if (data.error && comment) askPhotoAi(id, engine, comment);   // 쓴 의견이 사라지지 않게
     }
-    if (data.error) alert(`AI 분석 실패: ${data.error}`);
+    if (data.error) alert(`AI 분석 실패: ${isAdminRequiredError(data) ? '관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.' : data.error}`);
   }
 
   function openPhotoTag(tag) {
@@ -5183,7 +5355,7 @@
     const z = viewerZoom;
     // 사진 둘레의 빈 곳에서 휠을 돌리거나 손가락을 벌려도 되도록 틀 전체에서 받습니다
     const area = img.parentElement;
-    const usable = (ev) => !area.classList.contains('video') && !ev.target.closest('.photo-zoom-ctl');
+    const usable = (ev) => !area.classList.contains('video') && !ev.target.closest('.photo-zoom-ctl, .photo-viewer-nav');
     area.addEventListener('wheel', (ev) => {
       if (!usable(ev)) return;
       ev.preventDefault();
@@ -5820,6 +5992,10 @@
     document.getElementById('photoViewer').style.display = 'none';
     document.getElementById('photoViewerImg').src = '';
     stopViewerVideo();
+    photoState.viewerId = null;
+    photoState.viewerToken = (photoState.viewerToken || 0) + 1;
+    hidePhotoTip();
+    updateViewerNav();
   }
 
   function formatDuration(sec) {

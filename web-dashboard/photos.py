@@ -920,8 +920,11 @@ def api_photo_detail(photo_id):
 def api_photo_analyze(photo_id):
     """이 사진을 지금 분석 (관리자). 수십 초 걸릴 수 있습니다.
     body: {engine: "local"(LLM Dashboard, 기본) | "gemini", comment: 분석에 반영할 사용자 의견}"""
-    if not _auth["is_admin"]():
-        return _unauthorized()
+    # 사진 상세의 AI 버튼은 이제 누구에게나 보입니다. 관리자 세션이 끝난 채로 누르면
+    # 예전에는 {"error": "Unauthorized"} 만 돌려줘 화면에 'AI 분석 실패: Unauthorized' 로 보였습니다.
+    # 어느 쪽 문제인지 알 수 있게 관리자 로그인 안내와 코드(admin_required)를 함께 돌려줍니다.
+    if not _auth["is_authenticated"]() or not _auth["is_admin"]():
+        return jsonify({"error": "관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.", "code": "admin_required"}), 403
     body = request.get_json(silent=True) or {}
     engine, comment = body.get("engine") or "local", body.get("comment") or ""
     if engine not in ("local", "gemini") or not isinstance(comment, str):
@@ -1972,6 +1975,96 @@ def api_photo_daily_counts():
         return jsonify({"days": {r["d"]: r["count"] for r in rows}})
     finally:
         conn.close()
+
+
+@bp.route("/api/photos/day-summary/<day>", methods=["GET", "POST"])
+def api_photo_day_summary(day):
+    """날짜 페이지 '그날의 요약(AI)'.
+    GET: 저장된 요약 읽기 (로그인한 사람 누구나).
+    POST: 그날 사진들(민감 사진 제외)의 설명·태그·시각·위치를 모아 AI 로 새 요약을 만들어 저장 (관리자)."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    try:
+        day = datetime.strptime(day, "%Y-%m-%d").date().isoformat()
+    except (TypeError, ValueError):
+        return jsonify({"error": "날짜는 YYYY-MM-DD 형식이어야 합니다"}), 400
+    if request.method == "POST" and not _auth["is_admin"]():
+        return jsonify({"error": "관리자 로그인이 필요합니다", "code": "admin_required"}), 403
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"date": day, "summary": None, "photo_count": 0, "current_photo_count": 0,
+                        "updated_at": None, "model": None, "stale": False})
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS day_summaries (date TEXT PRIMARY KEY, summary TEXT NOT NULL, "
+                     "photo_count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, model TEXT)")
+        rows = _day_summary_photos(conn, day)
+        current = len(rows)
+        if request.method == "POST":
+            if not rows:
+                return jsonify({"error": "이 날은 요약할 사진이 없습니다"}), 400
+            cfg = photo_ai.load_ai_config()
+            try:
+                summary, model = photo_ai.summarize_day(cfg, day, _day_summary_material(rows), current)
+            except photo_ai.LLMError as exc:
+                return jsonify({"error": str(exc)}), 502
+            now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            conn.execute(
+                """INSERT INTO day_summaries (date, summary, photo_count, updated_at, model) VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(date) DO UPDATE SET summary = excluded.summary, photo_count = excluded.photo_count,
+                       updated_at = excluded.updated_at, model = excluded.model""",
+                (day, summary, current, now, model))
+            conn.commit()
+        out = {"date": day, "summary": None, "photo_count": current, "current_photo_count": current,
+               "updated_at": None, "model": None, "stale": False}
+        row = conn.execute("SELECT date, summary, photo_count, updated_at, model FROM day_summaries WHERE date = ?",
+                           (day,)).fetchone()
+        if row:
+            out.update(summary=row["summary"], photo_count=row["photo_count"], updated_at=row["updated_at"],
+                       model=row["model"], stale=row["photo_count"] != current)
+        return jsonify(out)
+    finally:
+        conn.close()
+
+
+DAY_SUMMARY_MAX_PHOTOS = 60   # 요약 프롬프트에 넣을 사진 기록 최대 줄 수 (더 많으면 앞·뒤만)
+
+
+def _day_summary_photos(conn, day):
+    """하루 요약의 재료: 그날 사진들의 시각·설명·태그·위치·파일 이름. 민감 사진(SENSITIVE_SQL)은 언제나 빠집니다."""
+    return conn.execute(
+        f"""SELECT p.id, p.taken_at, COALESCE(p.media_type, 'image') AS media_type,
+                   (SELECT a.caption FROM photo_ai a WHERE a.sha256 = p.sha256) AS caption,
+                   (SELECT a.location FROM photo_ai a WHERE a.sha256 = p.sha256) AS location,
+                   (SELECT GROUP_CONCAT(t.tag, ', ') FROM photo_tags t WHERE t.sha256 = p.sha256) AS tags,
+                   (SELECT f.file_name FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0
+                     ORDER BY f.id LIMIT 1) AS file_name
+            FROM photos p
+            WHERE {pix.PHOTO_DAY_SQL} = ? AND NOT {SENSITIVE_SQL}
+              AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
+            ORDER BY p.taken_at IS NULL, p.taken_at, p.id""", (day,)).fetchall()
+
+
+def _day_summary_material(rows):
+    """요약 프롬프트에 넣을 사진 기록 글. 한 사진에 한 줄: "시각 · 종류 · 설명 | 태그: … | 위치: …"
+    AI 설명이 아직 없는 사진은 파일 이름을 기본 정보로 넣습니다."""
+    lines = []
+    for r in rows:
+        when = (r["taken_at"] or "")[11:16] if len(r["taken_at"] or "") >= 16 else ""
+        caption = (r["caption"] or "").strip()
+        tags = (r["tags"] or "").strip()
+        loc = (r["location"] or "").strip()
+        parts = [caption or (f"(아직 AI 설명 없음 · 파일 {r['file_name']})" if r["file_name"] else "(아직 AI 설명 없음)")]
+        if tags:
+            parts.append(f"태그: {tags}")
+        if loc:
+            parts.append(f"위치: {loc}")
+        head = " · ".join(h for h in (when, "동영상" if r["media_type"] == "video" else "") if h)
+        lines.append((f"{head} · " if head else "") + " | ".join(parts))
+    if len(lines) > DAY_SUMMARY_MAX_PHOTOS:
+        half = DAY_SUMMARY_MAX_PHOTOS // 2
+        omitted = len(lines) - half * 2
+        lines = lines[:half] + [f"… (가운데 사진 {omitted}장은 줄임) …"] + lines[-half:]
+    return "\n".join(lines)
 
 
 @bp.route("/api/photos/days")

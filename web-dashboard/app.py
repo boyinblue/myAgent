@@ -4,6 +4,7 @@
 import os
 import random
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -45,7 +46,38 @@ from archive_manager import ArchiveManager
 
 app = Flask(__name__)
 app.config['TEMPLATES_AUTO_RELOAD'] = True
-app.secret_key = os.getenv('FLASK_SECRET_KEY', os.urandom(32).hex())
+
+# 세션 서명 키. .env 의 FLASK_SECRET_KEY 가 없으면 서버가 시작할 때마다 무작위 키가 바뀌어
+# 관리자 로그인이 전부 풀리고, 열어 둔 화면에서 AI 분석·삭제 같은 관리자 요청이 403 Unauthorized 로 실패했습니다.
+# 그래서 키가 없으면 처음 한 번 만든 키를 credentials/ 에 0600 으로 저장해 두고 다시 씁니다.
+FLASK_SECRET_FILE = project_root / 'credentials' / 'flask_secret_key'
+
+
+def load_flask_secret_key(path: Path | None = None) -> str:
+    """FLASK_SECRET_KEY(환경변수) → 없으면 저장해 둔 키 → 그것도 없으면 새로 만들어 저장."""
+    env_key = os.getenv('FLASK_SECRET_KEY', '').strip()
+    if env_key:
+        return env_key
+    key_file = Path(path) if path is not None else FLASK_SECRET_FILE
+    try:
+        if key_file.exists():
+            saved = key_file.read_text(encoding='utf-8').strip()
+            if saved:
+                return saved
+        key_file.parent.mkdir(parents=True, exist_ok=True)
+        new_key = secrets.token_hex(32)
+        try:
+            fd = os.open(str(key_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:   # 그사이 다른 프로세스가 먼저 만듦
+            return key_file.read_text(encoding='utf-8').strip() or os.urandom(32).hex()
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            fh.write(new_key)
+        return new_key
+    except OSError:
+        return os.urandom(32).hex()
+
+
+app.secret_key = load_flask_secret_key()
 _thumbnail_refresh_cache = {}
 _admin_login_failures: dict[str, list[float]] = {}
 _admin_login_locked_until: dict[str, float] = {}
