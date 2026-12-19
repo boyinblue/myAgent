@@ -37,6 +37,37 @@ _save_lock = threading.Lock()
 _scan_hook = {"start": None, "running": lambda: False}
 _schema_done = set()
 
+# 지금 받고 있는 파일 수와 마지막 업로드 활동 시각(epoch 초). office.py 의 Porter 상태가 이걸 읽습니다.
+# DB(phone_uploads)에는 파일을 끝까지 받고 저장한 뒤에만 기록이 남으므로, 큰 동영상을 오래 보내는 동안이나
+# 이미 받은 사진(already)·같은 내용(duplicate)을 확인하는 동안에도 Porter 가 작업 중임을 알 수 있게 여기서 따로 셉니다.
+_activity_lock = threading.Lock()
+_activity = {"in_flight": 0, "last_activity": 0.0}
+ACTIVITY_TOUCH_SECONDS = 1.0   # 청크를 받는 동안 마지막 활동 시각을 갱신하는 최소 간격(초)
+
+
+def upload_activity():
+    """지금 받고 있는 파일 개수와 마지막 업로드 활동 시각을 돌려줍니다. {in_flight: int, last_activity: float}"""
+    with _activity_lock:
+        return {"in_flight": _activity["in_flight"], "last_activity": _activity["last_activity"]}
+
+
+def _begin_upload():
+    """파일 하나를 받기 시작합니다 (finally 의 _end_upload 와 항상 짝을 이룹니다)."""
+    with _activity_lock:
+        _activity["in_flight"] += 1
+        _activity["last_activity"] = time.time()
+
+
+def _end_upload():
+    with _activity_lock:
+        _activity["in_flight"] = max(0, _activity["in_flight"] - 1)
+
+
+def _touch_activity(now=None):
+    with _activity_lock:
+        _activity["last_activity"] = time.time() if now is None else now
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS phone_uploads (
     device_id TEXT NOT NULL,
@@ -174,86 +205,98 @@ def api_phone_upload():
     if not device_id or not asset_id:
         return jsonify({"error": "X-Device-Id, X-Asset-Id 헤더가 필요합니다"}), 400
 
-    conn = _db()
+    _begin_upload()   # 어떤 경로로 끝나든 finally 에서 in_flight 를 되돌립니다
     try:
-        prev = _known(conn, device_id, asset_id)
-        if prev:
-            _drain()
-            return jsonify({"status": "already", "sha256": prev["sha256"], "path": prev["rel_path"]})
-
-        root, sub = _root()
-        if root is None:
-            _drain()
-            return jsonify({"error": f"저장 매체를 쓸 수 없습니다 — {sub}"}), 503
-
-        incoming = root / sub / ".incoming"   # 점으로 시작하는 폴더는 사진 스캔에서 빠집니다
-        incoming.mkdir(parents=True, exist_ok=True)
-        _remove_stale_parts(incoming)
-        tmp = incoming / f"{uuid.uuid4().hex}.part"
-        h, size = hashlib.sha256(), 0
+        conn = _db()
         try:
-            with open(tmp, "wb") as out:
-                while True:
-                    chunk = request.stream.read(CHUNK)
-                    if not chunk:
-                        break
-                    out.write(chunk)
-                    h.update(chunk)
-                    size += len(chunk)
-            digest = h.hexdigest()
-            expected_len = request.content_length
-            if expected_len is not None and expected_len != size:
-                raise ValueError(f"받은 크기({size})가 Content-Length({expected_len})와 다릅니다")
-            want = _header("X-Content-Sha256").lower()
-            if want and want != digest:
-                raise ValueError("받은 내용의 SHA-256 이 앱이 보낸 값과 다릅니다")
-            if size == 0:
-                raise ValueError("빈 파일입니다")
+            prev = _known(conn, device_id, asset_id)
+            if prev:
+                _drain()
+                _touch_activity()
+                return jsonify({"status": "already", "sha256": prev["sha256"], "path": prev["rel_path"]})
 
-            created = _parse_time(_header("X-Created-At"))
-            file_name = _clean(_header("X-File-Name"), f"IMG_{digest[:8]}")
-            now = pix.now_iso()
-            with _save_lock:
-                prev = _known(conn, device_id, asset_id)
-                if prev:   # 같은 사진이 동시에 두 번 온 경우
-                    return jsonify({"status": "already", "sha256": prev["sha256"], "path": prev["rel_path"]})
-                dup = conn.execute("SELECT 1 FROM photos WHERE sha256 = ?", (digest,)).fetchone() if _has_photos(conn) else None
-                dup = dup or conn.execute("SELECT 1 FROM phone_uploads WHERE sha256 = ? AND rel_path IS NOT NULL",
-                                          (digest,)).fetchone()
-                rel = None
-                if not dup:
-                    device = _clean(_header("X-Device-Name"), "iPhone")
-                    when = created or datetime.now()
-                    folder = root / sub / device / f"{when:%Y}" / f"{when:%m}"
-                    folder.mkdir(parents=True, exist_ok=True)
-                    dest = _unique(folder / file_name)
-                    os.replace(tmp, dest)
-                    if created:
-                        ts = created.timestamp()
-                        os.utime(dest, (ts, ts))
-                    rel = str(dest.relative_to(root))
-                conn.execute(
-                    """INSERT INTO phone_uploads (device_id, asset_id, sha256, rel_path, file_name, size_bytes,
-                           created_at, uploaded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (device_id, asset_id, digest, rel, file_name, size,
-                     created.isoformat(timespec="seconds") if created else None, now))
-                conn.commit()
-            status = "duplicate" if dup else "saved"
-            if status == "saved":   # 새로 저장한 파일은 바로 인덱싱해 Pixel·Scribe 에게 건넵니다
-                try:
-                    _after_upload_saved(conn, root, rel)
-                except Exception as exc:   # 이 단계가 어려도 저장 성공 응답은 그대로 돌려줍니다
-                    print(f"[!] 업로드 후 처리 실패 ({rel}): {type(exc).__name__}: {exc}", flush=True)
-            return jsonify({"status": status, "sha256": digest, "path": rel})
-        except ValueError as exc:
-            return jsonify({"error": str(exc)}), 400
-        except OSError as exc:
-            return jsonify({"error": f"저장 실패: {exc}"}), 500
+            root, sub = _root()
+            if root is None:
+                _drain()
+                return jsonify({"error": f"저장 매체를 쓸 수 없습니다 — {sub}"}), 503
+
+            incoming = root / sub / ".incoming"   # 점으로 시작하는 폴더는 사진 스캔에서 빠집니다
+            incoming.mkdir(parents=True, exist_ok=True)
+            _remove_stale_parts(incoming)
+            tmp = incoming / f"{uuid.uuid4().hex}.part"
+            h, size = hashlib.sha256(), 0
+            last_touch = time.time()
+            try:
+                with open(tmp, "wb") as out:
+                    while True:
+                        chunk = request.stream.read(CHUNK)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        h.update(chunk)
+                        size += len(chunk)
+                        now_t = time.time()   # 큰 동영상을 받는 동안에도 Porter 가 작업 중임을 알리도록 (1초에 한 번만)
+                        if now_t - last_touch >= ACTIVITY_TOUCH_SECONDS:
+                            _touch_activity(now_t)
+                            last_touch = now_t
+                digest = h.hexdigest()
+                expected_len = request.content_length
+                if expected_len is not None and expected_len != size:
+                    raise ValueError(f"받은 크기({size})가 Content-Length({expected_len})와 다릅니다")
+                want = _header("X-Content-Sha256").lower()
+                if want and want != digest:
+                    raise ValueError("받은 내용의 SHA-256 이 앱이 보낸 값과 다릅니다")
+                if size == 0:
+                    raise ValueError("빈 파일입니다")
+
+                created = _parse_time(_header("X-Created-At"))
+                file_name = _clean(_header("X-File-Name"), f"IMG_{digest[:8]}")
+                now = pix.now_iso()
+                with _save_lock:
+                    prev = _known(conn, device_id, asset_id)
+                    if prev:   # 같은 사진이 동시에 두 번 온 경우
+                        _touch_activity()
+                        return jsonify({"status": "already", "sha256": prev["sha256"], "path": prev["rel_path"]})
+                    dup = conn.execute("SELECT 1 FROM photos WHERE sha256 = ?", (digest,)).fetchone() if _has_photos(conn) else None
+                    dup = dup or conn.execute("SELECT 1 FROM phone_uploads WHERE sha256 = ? AND rel_path IS NOT NULL",
+                                              (digest,)).fetchone()
+                    rel = None
+                    if not dup:
+                        device = _clean(_header("X-Device-Name"), "iPhone")
+                        when = created or datetime.now()
+                        folder = root / sub / device / f"{when:%Y}" / f"{when:%m}"
+                        folder.mkdir(parents=True, exist_ok=True)
+                        dest = _unique(folder / file_name)
+                        os.replace(tmp, dest)
+                        if created:
+                            ts = created.timestamp()
+                            os.utime(dest, (ts, ts))
+                        rel = str(dest.relative_to(root))
+                    conn.execute(
+                        """INSERT INTO phone_uploads (device_id, asset_id, sha256, rel_path, file_name, size_bytes,
+                               created_at, uploaded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (device_id, asset_id, digest, rel, file_name, size,
+                         created.isoformat(timespec="seconds") if created else None, now))
+                    conn.commit()
+                _touch_activity()   # saved·duplicate 로 끝난 것도 방금 한 일로 칩니다
+                status = "duplicate" if dup else "saved"
+                if status == "saved":   # 새로 저장한 파일은 바로 인덱싱해 Pixel·Scribe 에게 건넵니다
+                    try:
+                        _after_upload_saved(conn, root, rel)
+                    except Exception as exc:   # 이 단계가 어려도 저장 성공 응답은 그대로 돌려줍니다
+                        print(f"[!] 업로드 후 처리 실패 ({rel}): {type(exc).__name__}: {exc}", flush=True)
+                return jsonify({"status": status, "sha256": digest, "path": rel})
+            except ValueError as exc:
+                return jsonify({"error": str(exc)}), 400
+            except OSError as exc:
+                return jsonify({"error": f"저장 실패: {exc}"}), 500
+            finally:
+                if tmp.exists():
+                    tmp.unlink()
         finally:
-            if tmp.exists():
-                tmp.unlink()
+            conn.close()
     finally:
-        conn.close()
+        _end_upload()
 
 
 @bp.route("/api/phone/sync-done", methods=["POST"])
@@ -373,13 +416,19 @@ def _remove_stale_parts(incoming):
 
 
 def _drain():
-    """본문을 읽지 않고 응답하면 일부 클라이언트가 연결 오류로 보므로 버립니다 (최대 1GB, 이후는 연결 종료에 맡김)."""
+    """본문을 읽지 않고 응답하면 일부 클라이언트가 연결 오류로 보므로 버립니다 (최대 1GB, 이후는 연결 종료에 맡김).
+    이미 받은 사진(already)을 다시 보내 버릴 때도 큰 파일이면 오래 걸리므로 받는 동안 활동 시각을 갱신합니다."""
     left = 1 << 30
+    last_touch = time.time()
     while left > 0:
         chunk = request.stream.read(min(CHUNK, left))
         if not chunk:
             break
         left -= len(chunk)
+        now_t = time.time()
+        if now_t - last_touch >= ACTIVITY_TOUCH_SECONDS:
+            _touch_activity(now_t)
+            last_touch = now_t
 
 
 def _has_photos(conn):

@@ -14,7 +14,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -61,6 +63,9 @@ def reset_office_state():
     office._cache["at"] = 0.0
     office._seen_busy.clear()
     office._called.clear()
+    with phone_upload._activity_lock:
+        phone_upload._activity["in_flight"] = 0
+        phone_upload._activity["last_activity"] = 0.0
 
 
 class PorterSeatTest(unittest.TestCase):
@@ -380,6 +385,229 @@ class PhoneUploadDispatchTest(unittest.TestCase):
         self.assertEqual(dup.get_json()["status"], "duplicate")
         self.ai_start.assert_called_once()
         self.handoff.assert_called_once()
+
+
+class PorterUploadActivityTest(unittest.TestCase):
+    """앱이 파일을 보내는 동안(청크 수신·already)과 실패한 뒤에 Porter 상태가 어떻게 되는지.
+    phone_uploads 에는 다 받고 저장한 뒤에만 기록이 남기 때문에, 그것만 보면 큰 동영상을 받는 중에 자버립니다."""
+
+    def setUp(self):
+        reset_office_state()
+        self.addCleanup(reset_office_state)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.media = self.root / "media"
+        self.media.mkdir()
+        self.db_path = self.root / "photo_index.db"
+        config = self.root / "config.json"
+        config.write_text(json.dumps({
+            "photo_index": {
+                "db": str(self.db_path),
+                "media": [{"name": "TestMedia", "path": str(self.media), "allow_root_filesystem": True}],
+            },
+            "phone_upload": {"dir": "iPhone", "medium": "TestMedia"},
+            "photo_ai": {"base_url": "http://127.0.0.1:9/v1", "model": "", "skip_sensitive": False},
+            "photo_stt": {"model": "whisper-large-v3-turbo", "language": "ko"},
+        }), encoding="utf-8")
+
+        self.patches = [
+            mock.patch.object(pix, "CONFIG_PATH", config),
+            mock.patch.dict(os.environ, {"PHONE_UPLOAD_TOKEN": TOKEN}),
+            mock.patch.object(photo_ai, "start_background"),
+            mock.patch.object(photo_stt, "start_background"),
+            mock.patch.object(office, "record_handoff"),
+            mock.patch.object(phone_upload, "_lock_held", return_value=False),
+        ]
+        for p in self.patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.client = dashboard_app.app.test_client()
+
+    def upload(self, data, asset_id, file_name, created="2026-12-19T09:00:00+09:00", device_id="device-1", sha=None):
+        headers = {
+            "Authorization": f"Bearer {TOKEN}",
+            "X-Device-Id": device_id,
+            "X-Device-Name": "iPhone",
+            "X-Asset-Id": asset_id,
+            "X-File-Name": file_name,
+            "X-Created-At": created,
+            "X-Content-Sha256": sha or hashlib.sha256(data).hexdigest(),
+        }
+        return self.client.put("/api/phone/upload", data=data, headers=headers,
+                               content_type="application/octet-stream")
+
+    def db(self):
+        conn = pix.connect(self.db_path)
+        conn.executescript(phone_upload.SCHEMA)
+        return conn
+
+    def add_old_upload(self, asset_id, sha, device_id="device-1"):
+        """60초보다 오래 전(그리고 어제 이전)에 받은 것으로 기록해, DB 만 보면 Porter 가 자고 있는 상태로 만듭니다."""
+        old = (datetime.now().astimezone() - timedelta(days=2)).astimezone(timezone.utc).isoformat(timespec="seconds")
+        conn = self.db()
+        try:
+            conn.execute(
+                """INSERT INTO phone_uploads (device_id, asset_id, sha256, rel_path, file_name, size_bytes, uploaded_at)
+                   VALUES (?, ?, ?, 'x.jpg', 'x.jpg', 10, ?)""", (device_id, asset_id, sha, old))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_in_flight_upload_marks_porter_working_with_empty_db(self):
+        conn = self.db()
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM phone_uploads").fetchone()[0], 0)
+            self.assertFalse(office._porter(conn)[0])        # 받는 중이 아니면 빈 DB 는 작업 없음
+            phone_upload._begin_upload()
+            try:
+                busy, last, detail = office._porter(conn)
+            finally:
+                phone_upload._end_upload()
+            self.assertTrue(busy)
+            self.assertEqual(detail, "1개 받는 중")         # 파일 이름 같은 정보는 넣지 않습니다
+            self.assertGreater(last, time.time() - 5)
+            self.assertEqual(phone_upload.upload_activity()["in_flight"], 0)   # finally 에서 되돌림
+            with phone_upload._activity_lock:              # 60초 지난 뒤(활동 시각만 남음)에는 다시 자는 상태
+                phone_upload._activity["last_activity"] = time.time() - 120
+            self.assertFalse(office._porter(conn)[0])
+        finally:
+            conn.close()
+
+    def test_in_flight_upload_with_old_db_row_and_today_count(self):
+        old = (datetime.now().astimezone() - timedelta(minutes=10)).astimezone(timezone.utc).isoformat(timespec="seconds")
+        old_is_today = datetime.fromisoformat(old).astimezone().date() == datetime.now().astimezone().date()
+        conn = self.db()
+        try:
+            conn.execute(
+                """INSERT INTO phone_uploads (device_id, asset_id, sha256, rel_path, file_name, size_bytes, uploaded_at)
+                   VALUES ('device-1', 'asset-old', ?, 'x.jpg', 'x.jpg', 10, ?)""", ("a" * 64, old))
+            conn.commit()
+            self.assertFalse(office._porter(conn)[0])        # 10분 전 업로드는 자는 상태
+            phone_upload._begin_upload()
+            phone_upload._begin_upload()                    # 동시에 두 개 받는 중
+            try:
+                busy, _, detail = office._porter(conn)
+            finally:
+                phone_upload._end_upload()
+                phone_upload._end_upload()
+            self.assertTrue(busy)
+            expected = "2개 받는 중" + (" · 오늘 1개" if old_is_today else "")
+            self.assertEqual(detail, expected)
+            self.assertEqual(phone_upload.upload_activity()["in_flight"], 0)
+        finally:
+            conn.close()
+        # DB 연결이 없어도(전달 중) 받는 중이면 작업 중
+        phone_upload._begin_upload()
+        try:
+            self.assertTrue(office._porter(None)[0])
+            self.assertEqual(office._porter(None)[2], "1개 받는 중")
+        finally:
+            phone_upload._end_upload()
+
+    def test_in_flight_during_request_and_released_after_success(self):
+        seen = {}
+        real_root = phone_upload._root
+
+        def spy_root():
+            seen.update(phone_upload.upload_activity())
+            return real_root()
+
+        with mock.patch.object(phone_upload, "_root", side_effect=spy_root):
+            resp = self.upload(jpeg_bytes(), "asset-img-a", "IMG_A.JPG")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["status"], "saved")
+        self.assertEqual(seen["in_flight"], 1)              # 처리하는 동안에는 받는 중으로 셉니다
+        self.assertGreater(seen["last_activity"], time.time() - 5)
+        self.assertEqual(phone_upload.upload_activity()["in_flight"], 0)
+
+    def test_finally_cleanup_on_failure_never_leaves_porter_working(self):
+        data = jpeg_bytes()
+        # 1) 내용 해시 불일치 → 400 이지만 in_flight 는 되돌아와야 합니다
+        resp = self.upload(data, "asset-bad-sha", "IMG_BAD.JPG", sha="0" * 64)
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(phone_upload.upload_activity()["in_flight"], 0)
+
+        # 2) 처리 도중 예외 → 500 이어도 마찬가지
+        with mock.patch.object(phone_upload, "_root", side_effect=RuntimeError("boom")):
+            try:
+                resp = self.upload(data, "asset-boom", "IMG_BOOM.JPG")
+                self.assertEqual(resp.status_code, 500)
+            except RuntimeError:
+                pass
+        self.assertEqual(phone_upload.upload_activity()["in_flight"], 0)
+
+        # 3) 매체 없음 → 503 뒤에도
+        with mock.patch.object(phone_upload, "_root", return_value=(None, "없음")):
+            resp = self.upload(data, "asset-no-media", "IMG_NO.JPG")
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(phone_upload.upload_activity()["in_flight"], 0)
+
+        # in_flight 가 남지 않았으니 60초가 지난 것처럼 활동 시각을 돌리면 DB 도 비어 있어 다시 자는 상태입니다
+        with phone_upload._activity_lock:
+            phone_upload._activity["last_activity"] = time.time() - 120
+        conn = self.db()
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM phone_uploads").fetchone()[0], 0)
+            self.assertFalse(office._porter(conn)[0])
+        finally:
+            conn.close()
+
+    def test_chunk_reception_touches_last_activity_while_receiving(self):
+        # 청크를 여러 번 받으면 1초 간격 제한으로도 마지막 활동 시각이 갱신돼, 큰 동영상 받는 60초 넘게 깨어 있습니다
+        data = jpeg_bytes()
+        self.assertGreater(len(data), 64)
+        with mock.patch.object(phone_upload, "CHUNK", 16), \
+                mock.patch.object(phone_upload, "ACTIVITY_TOUCH_SECONDS", 0.0), \
+                mock.patch.object(phone_upload, "_touch_activity", wraps=phone_upload._touch_activity) as touch:
+            resp = self.upload(data, "asset-chunks", "IMG_CHUNK.JPG")
+        self.assertEqual(resp.status_code, 200)
+        self.assertGreaterEqual(touch.call_count, 2)          # 청크마다 갱신
+        self.assertGreater(phone_upload.upload_activity()["last_activity"], 0.0)
+
+        # 받는 동안 DB 에 새 기록이 없어도 마지막 활동 시각만으로 60초 안이면 작업 중으로 봅니다
+        conn = self.db()
+        try:
+            conn.execute("DELETE FROM phone_uploads")
+            conn.commit()
+            self.assertTrue(office._porter(conn)[0])
+        finally:
+            conn.close()
+
+    def test_already_keeps_porter_awake_without_new_db_row(self):
+        data = jpeg_bytes()
+        self.add_old_upload("asset-already", hashlib.sha256(data).hexdigest())
+        conn = self.db()
+        try:
+            self.assertFalse(office._porter(conn)[0])        # DB 만 보면 자는 상태
+        finally:
+            conn.close()
+
+        with phone_upload._activity_lock:
+            phone_upload._activity["last_activity"] = 0.0
+        resp = self.upload(data, "asset-already", "IMG_ALREADY.JPG")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["status"], "already")
+        self.assertGreater(phone_upload.upload_activity()["last_activity"], time.time() - 5)
+
+        conn = self.db()
+        try:
+            busy, _, _ = office._porter(conn)
+            self.assertTrue(busy, "이미 받은 사진(already)을 확인해도 Porter 가 깨어 있어야 합니다")
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM phone_uploads").fetchone()[0], 1)   # 새 기록 없음
+        finally:
+            conn.close()
+        self.assertEqual(phone_upload.upload_activity()["in_flight"], 0)
+
+    def test_porter_state_survives_missing_phone_upload_module(self):
+        conn = self.db()
+        try:
+            with mock.patch.dict(sys.modules, {"phone_upload": None}):
+                busy, last, detail = office._porter(conn)
+            self.assertFalse(busy)
+            self.assertEqual(detail, "")
+        finally:
+            conn.close()
 
 
 class IndexFileRegressionTest(unittest.TestCase):

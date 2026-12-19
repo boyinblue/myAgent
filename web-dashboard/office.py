@@ -290,7 +290,24 @@ def _porter(conn):
         last, today = conn.execute(
             "SELECT MAX(uploaded_at), COALESCE(SUM(uploaded_at >= ?), 0) FROM phone_uploads", (since,)).fetchone()
     last = _epoch(last) if last else 0.0
-    return time.time() - last < 60, last, f"오늘 {today:,}개 받음" if today else ""
+
+    # phone_uploads 에는 다 받은 뒤에만 기록이 남으므로, 큰 파일을 오래 받는 중이거나 이미 받은 사진(already)을
+    # 확인하는 동안에도 Porter 가 작업 중이도록 phone_upload 가 세는 진행 중 개수·마지막 활동 시각을 함께 봅니다.
+    # phone_upload 는 이 모듈(office)을 import 하므로, 순환 import 를 피해 쓸 때 가져옵니다.
+    activity = {"in_flight": 0, "last_activity": 0.0}
+    try:
+        import phone_upload
+        activity = phone_upload.upload_activity()
+    except Exception:
+        pass
+    in_flight = int(activity.get("in_flight") or 0)
+    last = max(last, float(activity.get("last_activity") or 0.0))
+    busy = in_flight > 0 or time.time() - last < 60
+    if in_flight > 0:
+        detail = f"{in_flight}개 받는 중" + (f" · 오늘 {today:,}개" if today else "")
+    else:
+        detail = f"오늘 {today:,}개 받음" if today else ""
+    return busy, last, detail
 
 
 def _echo(conn):

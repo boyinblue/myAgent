@@ -38,6 +38,8 @@ targets:
         product: NIOCore
       - package: swift-nio-ssh
         product: NIOSSH
+      - target: MyAgentPhotosWidget
+        embed: true       # 위젯 확장(.appex)을 앱의 PlugIns 폴더에 넣습니다
     scheme: {}          # 공유 스킴 생성 (xcodebuild -scheme 으로 빌드하려면 필요)
     settings:
       base:
@@ -61,3 +63,23 @@ targets:
         BGTaskSchedulerPermittedIdentifiers:
           - com.myagent.photos.sync
           - com.myagent.photos.refresh
+  MyAgentPhotosWidget:
+    type: app-extension
+    platform: iOS
+    sources: [MyAgentPhotosWidget, Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.myagent.photos.widget
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: NO
+        APPLICATION_EXTENSION_API_ONLY: YES
+        CODE_SIGN_ENTITLEMENTS: MyAgentPhotosWidget/MyAgentPhotosWidget.entitlements   # App Group group.com.myagent.photos
+        SKIP_INSTALL: YES
+    info:
+      path: MyAgentPhotosWidget/Info.plist
+      properties:
+        CFBundleDisplayName: myAgent 위젯
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
