@@ -1,5 +1,6 @@
 *.xcodeproj/
 MyAgentPhotos/Info.plist
+MyAgentPhotosWidget/Info.plist
 build/
 DerivedData/
 xcuserdata/

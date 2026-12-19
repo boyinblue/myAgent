@@ -472,7 +472,13 @@
     .photo-viewer-info .photo-subtitle button { display: flex; gap: 8px; width: 100%; padding: 4px 6px; background: none; color: #334155; font-size: 12px; font-weight: 400; text-align: left; }
     .photo-viewer-info .photo-subtitle button:hover { background: #f1f5f9; }
     .photo-subtitle button span { color: #2563eb; font-variant-numeric: tabular-nums; }
-    @media (max-width: 800px) { .photo-viewer-body { flex-direction: column; } .photo-viewer-info { width: auto; max-height: 35vh; } }
+    /* 모바일 상세보기: 사진 칸 높이를 고정해(본체 높이의 54%) 설명·AI·태그 길이에 따라 사진 칸이 출렁이지 않게 합니다.
+       아래 정보 칸은 남은 공간을 받아 스스로 스크롤합니다. */
+    @media (max-width: 800px) {
+      .photo-viewer-body { flex-direction: column; }
+      .photo-viewer-image { flex: 0 0 54%; height: 54%; min-height: 0; }
+      .photo-viewer-info { width: auto; flex: 1 1 0; min-height: 0; max-height: none; overflow-y: auto; }
+    }
 
     .monthly-wrap { margin-top: 24px; }
     .monthly-wrap h3 { font-size: 16px; color: #1f2937; margin-bottom: 4px; }
@@ -879,6 +885,32 @@
       opacity: 0.6;
       cursor: not-allowed;
     }
+
+    /* Contents 탭: 🧹 비추억 글 후보 찾기 (관리자 · AI 분류 미리보기 → 고른 글만 숨김) */
+    #hideCandidatesBtn { white-space: nowrap; max-width: 230px; }
+    #hideCandidatesBtn.active { background: #212529; }
+    .hide-candidates-panel { margin: 0 30px 18px; padding: 14px 16px; border: 1px solid #fcd34d; border-radius: 10px; background: #fffbeb; font-size: 13px; color: #334155; }
+    .hide-candidates-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 6px; }
+    .hide-candidates-head b { font-size: 15px; color: #111827; }
+    .hide-candidates-head #hideCandidatesMeta { color: #64748b; font-size: 12px; flex: 1 1 200px; }
+    .hide-candidates-head button { padding: 4px 10px; font-size: 12px; border-radius: 6px; background: #fff; color: #334155; border: 1px solid #cbd5e1; }
+    .hide-candidates-hint { color: #64748b; font-size: 12px; margin-bottom: 8px; }
+    .hide-candidates-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
+    .hide-candidates-bar label { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: #475569; }
+    .hide-candidates-bar select { padding: 4px 6px; font-size: 12px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; }
+    .hide-candidates-bar button { padding: 5px 10px; font-size: 12px; border-radius: 6px; }
+    #hideCandidatesApply { background: #d97706; color: #fff; border: none; font-weight: 600; }
+    #hideCandidatesApply:disabled { opacity: 0.5; cursor: not-allowed; }
+    .hide-candidates-list { display: flex; flex-direction: column; gap: 6px; max-height: 460px; overflow-y: auto; }
+    .hide-candidate-row { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border: 1px solid #e2e8f0; border-radius: 8px; background: #fff; }
+    .hide-candidate-row input[type=checkbox] { margin-top: 3px; flex: none; }
+    .hide-candidate-row .hc-conf { flex: none; min-width: 38px; text-align: right; font-variant-numeric: tabular-nums; font-weight: 700; color: #b45309; }
+    .hide-candidate-row .hc-body { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+    .hide-candidate-row .hc-title { font-weight: 600; color: #1e293b; word-break: break-all; }
+    .hide-candidate-row .hc-meta { font-size: 11px; color: #64748b; }
+    .hide-candidate-row .hc-reason { font-size: 12px; color: #b45309; }
+    .hide-candidate-row.hidden { opacity: 0.45; text-decoration: line-through; }
+    .hide-candidates-empty { color: #64748b; font-size: 13px; padding: 8px 0; }
 
     .pagination {
       display: flex;
@@ -1547,6 +1579,7 @@
       #tab-settings .health-toolbar > span { font-size: 12px; line-height: 1.3; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       #tab-settings .health-toolbar .health-toolbar-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
       #tab-settings .health-toolbar .health-toolbar-actions button { width: 100%; min-width: 0; padding: 8px 6px; font-size: 13px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-radius: 8px; }
+      .hide-candidates-panel { margin: 0 10px 12px; padding: 10px 12px; }
     }
 
     /* 아주 좁은 화면(≤360px): 사진 탭 액션 바의 '☑ 선택'은 아이콘만 보이게 해서 장수 표시까지 한 줄에 유지 */
@@ -1629,6 +1662,7 @@
           <button id="listModeBtn" class="active" onclick="switchView('list')">📝 리스트</button>
           <button id="calendarModeBtn" onclick="switchView('calendar')">📅 달력</button>
           <button id="hiddenPostsToggleBtn" onclick="toggleHiddenPosts()">🙈 숨김 글 보기</button>
+          <button id="hideCandidatesBtn" onclick="openHideCandidates()" title="직접 숨긴 글(착장 등)을 예시로 AI가 비슷한 비추억 글을 찾아 줍니다 (관리자)">🧹 비추억 글 후보 찾기</button>
         </div>
         <input type="text" id="searchInput" class="search-box" placeholder="제목·본문 검색 (여러 단어는 모두 포함)">
         <select id="platformFilter">
@@ -1636,6 +1670,29 @@
         </select>
         <button type="button" onclick="searchPosts()">🔍 검색</button>
         <button type="button" onclick="resetFilters()" style="background:#64748b;">↺ 초기화</button>
+      </div>
+
+      <!-- 🧹 비추억 글 후보 찾기: AI가 찾은 후보를 미리 보고 고른 글만 숨김 처리합니다 (관리자) -->
+      <div class="hide-candidates-panel" id="hideCandidatesPanel" style="display:none;">
+        <div class="hide-candidates-head">
+          <b>🧹 비추억 글 후보</b>
+          <span id="hideCandidatesMeta"></span>
+          <button type="button" onclick="loadHideCandidates()">🔄 다시 찾기</button>
+          <button type="button" onclick="closeHideCandidates()">닫기</button>
+        </div>
+        <p class="hide-candidates-hint">직접 숨긴 글(착장 등)을 예시로 AI가 비슷한 비추억 글을 찾습니다. <b>고른 글만</b> 숨김 처리하고, 숨긴 글은 '🙈 숨김 글 보기'에서 되돌릴 수 있습니다.</p>
+        <div class="hide-candidates-bar">
+          <label>살펴볼 글 <select id="hideCandidatesLimit">
+            <option value="100">최근 100개</option><option value="300" selected>최근 300개</option><option value="1000">최근 1000개</option><option value="0">전체</option>
+          </select></label>
+          <label>신뢰도 <select id="hideCandidatesMinConf">
+            <option value="0.5">0.5 이상</option><option value="0.7" selected>0.7 이상</option><option value="0.85">0.85 이상</option>
+          </select></label>
+          <button type="button" onclick="selectAllHideCandidates(true)">전체 선택</button>
+          <button type="button" onclick="selectAllHideCandidates(false)">전체 해제</button>
+          <button type="button" id="hideCandidatesApply" onclick="applyHideCandidates()" disabled>선택한 글 숨김</button>
+        </div>
+        <div class="hide-candidates-list" id="hideCandidatesList"></div>
       </div>
 
       <div class="discover-home">
@@ -3229,7 +3286,7 @@
             <span>${y.year}년${y.posts.length ? ` · 글 ${y.posts.length}개` : ''}${y.photo_total ? ` · 사진 ${y.photo_total.toLocaleString()}장` : ''}</span>
             <button type="button" onclick="openDayPage('${y.date}')">그날 보기</button></div>
           ${y.posts.length ? `<div class="home-posts-box"><ul class="home-posts">${y.posts.map(renderHomePost).join('')}</ul>${y.posts.length > HOME_POSTS ? `<button type="button" class="home-posts-more" onclick="toggleHomePosts(this)">더보기 (${y.posts.length - HOME_POSTS}개)</button>` : ''}</div>` : ''}
-          ${y.photos.length ? `<div class="photo-grid home-photos">${y.photos.map((it) => photoCell(it)).join('')}</div>` : ''}
+          ${y.photos.length ? `<div class="photo-grid home-photos" data-scope-date="${y.date}">${y.photos.map((it) => photoCell(it)).join('')}</div>` : ''}
         </div>`).join('') || '<p class="home-empty">지난 해 오늘 남긴 글과 사진이 없습니다.</p>';
     } catch (e) {
       homeState.date = null;  // 탭을 다시 열면 다시 시도
@@ -3568,8 +3625,121 @@
     }
   }
 
+  // ---- 🧹 비추억 글 후보 찾기: 직접 숨긴 글(착장 등)을 예시로 AI가 비슷한 글을 찾아 미리 보여 주고, 고른 글만 숨깁니다 (관리자) ----
+  let hideCandidates = [];
+  let hideCandidatesMeta = null;
+
+  async function openHideCandidates() {
+    if (!(await ensureAdmin('비추억 글 후보를 찾으려면 관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.'))) return;
+    const panel = document.getElementById('hideCandidatesPanel');
+    panel.style.display = 'block';
+    document.getElementById('hideCandidatesBtn')?.classList.add('active');
+    panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    loadHideCandidates();
+  }
+
+  function closeHideCandidates() {
+    const panel = document.getElementById('hideCandidatesPanel');
+    if (panel) panel.style.display = 'none';
+    document.getElementById('hideCandidatesBtn')?.classList.remove('active');
+  }
+
+  async function loadHideCandidates() {
+    const list = document.getElementById('hideCandidatesList');
+    const meta = document.getElementById('hideCandidatesMeta');
+    const applyBtn = document.getElementById('hideCandidatesApply');
+    if (!list || !meta || !applyBtn) return;
+    const limit = Number(document.getElementById('hideCandidatesLimit').value || 0);
+    const minConf = Number(document.getElementById('hideCandidatesMinConf').value || 0.7);
+    applyBtn.disabled = true;
+    applyBtn.textContent = '선택한 글 숨김';
+    meta.textContent = '';
+    list.innerHTML = '<p class="hide-candidates-empty">🤖 AI가 글을 살펴보는 중입니다... (수 초~수십 초)</p>';
+    try {
+      const { resp, data } = await adminSend('/api/posts/hide-candidates', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ limit, min_confidence: minConf, engine: 'gemini' })
+      }, '비추억 글 후보를 찾으려면 관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.');
+      if (resp.status === 403 && !window.dashboardAdminAuthenticated) { list.innerHTML = ''; return; }
+      if (!resp.ok) throw new Error(data.error || resp.status);
+      hideCandidates = data.candidates || [];
+      hideCandidatesMeta = data;
+      renderHideCandidates();
+    } catch (e) {
+      hideCandidates = [];
+      hideCandidatesMeta = null;
+      list.innerHTML = `<p class="hide-candidates-empty" style="color:#b91c1c;">후보를 찾지 못했습니다: ${escapeHtml(e.message)}</p>`;
+    }
+  }
+
+  function hideCandidateRowHtml(c) {
+    const extra = [c.platform, c.published_date, c.category].filter(Boolean).join(' · ');
+    const title = c.url
+      ? `<a class="hc-title" href="${escapeHtml(c.url)}" target="_blank" rel="noopener">${escapeHtml(c.title || '(제목 없음)')}</a>`
+      : `<span class="hc-title">${escapeHtml(c.title || '(제목 없음)')}</span>`;
+    return `<div class="hide-candidate-row" data-post-id="${c.id}">
+      <input type="checkbox" data-post-id="${c.id}" checked onchange="updateHideCandidatesApply()" aria-label="숨길 글 고르기">
+      <span class="hc-conf" title="숨김 후보 신뢰도">${Number(c.confidence || 0).toFixed(2)}</span>
+      <span class="hc-body">${title}
+        ${extra ? `<span class="hc-meta">${escapeHtml(extra)}</span>` : ''}
+        ${c.reason ? `<span class="hc-reason">사유: ${escapeHtml(c.reason)}</span>` : ''}
+      </span></div>`;
+  }
+
+  function renderHideCandidates() {
+    const list = document.getElementById('hideCandidatesList');
+    const meta = document.getElementById('hideCandidatesMeta');
+    if (!list || !meta) return;
+    const d = hideCandidatesMeta || {};
+    meta.textContent = `숨김 예시 ${d.examples || 0}개 · 살펴본 글 ${Number(d.scanned || 0).toLocaleString()}개 · 후보 ${hideCandidates.length}개` + (d.model ? ` · ${d.model}` : '');
+    if (!hideCandidates.length) {
+      list.innerHTML = '<p class="hide-candidates-empty">비슷한 비추억 글을 찾지 못했습니다. 신뢰도 기준을 낮추거나 살펴볼 글 수를 늘려 보세요.</p>';
+      updateHideCandidatesApply();
+      return;
+    }
+    list.innerHTML = hideCandidates.map(hideCandidateRowHtml).join('');
+    updateHideCandidatesApply();
+  }
+
+  function updateHideCandidatesApply() {
+    const btn = document.getElementById('hideCandidatesApply');
+    if (!btn) return;
+    const n = document.querySelectorAll('#hideCandidatesList input[type=checkbox]:checked').length;
+    btn.disabled = n === 0;
+    btn.textContent = n ? `선택한 ${n}개 글 숨김` : '선택한 글 숨김';
+  }
+
+  function selectAllHideCandidates(on) {
+    document.querySelectorAll('#hideCandidatesList input[type=checkbox]').forEach((el) => { el.checked = !!on; });
+    updateHideCandidatesApply();
+  }
+
+  async function applyHideCandidates() {
+    const ids = [...document.querySelectorAll('#hideCandidatesList input[type=checkbox]:checked')]
+      .map((el) => Number(el.dataset.postId)).filter(Boolean);
+    if (!ids.length) return;
+    if (!confirm(`고른 글 ${ids.length}개를 숨김 처리할까요?\n\n숨긴 글은 Contents 탭의 '🙈 숨김 글 보기'에서 다시 표시할 수 있습니다.`)) return;
+    const btn = document.getElementById('hideCandidatesApply');
+    btn.disabled = true;
+    try {
+      const { resp, data } = await adminSend('/api/posts/bulk-hide', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids, hidden: true })
+      }, '글을 숨김 처리하려면 관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.');
+      if (!resp.ok) throw new Error(data.error || resp.status);
+      const done = new Set(data.ids || ids);
+      hideCandidates = hideCandidates.filter((c) => !done.has(c.id));
+      alert(`✅ ${data.updated}개 글을 숨김 처리했습니다.`);
+      renderHideCandidates();
+      if (currentView === 'list') loadPosts(currentPage);
+    } catch (e) {
+      alert('❌ ' + e.message);
+      updateHideCandidatesApply();
+    }
+  }
+
   // ---------------- Photos 탭 ----------------
-  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0 };
+  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null };
 
   // 사진은 두 화면에 그립니다. 사진 탭(#tab-photos)은 보기(전체·하루씩·폴더·태그·지도),
   // 사진 관리 페이지(#tab-photo-manage)는 정리(같은 사진·비슷한 사진·휴지통)와 민감 사진만 보기. 지금 보이는 쪽에만 그립니다
@@ -3755,6 +3925,14 @@
       const btn = document.getElementById('hiddenPostsToggleBtn');
       if (btn) { btn.textContent = '🙈 숨김 글 보기'; btn.classList.remove('active'); }
       loadPosts(1);
+    }
+    const hcPanel = document.getElementById('hideCandidatesPanel');
+    if (hcPanel && hcPanel.style.display !== 'none') {
+      hideCandidates = [];
+      hideCandidatesMeta = null;
+      closeHideCandidates();
+      const hcList = document.getElementById('hideCandidatesList');
+      if (hcList) hcList.innerHTML = '';
     }
     // Settings 탭도 관리자 전용 화면이라 대시보드로 돌려보냅니다 (로그아웃할 때와 같습니다)
     if (document.getElementById('tab-settings').classList.contains('active')) switchTab('dashboard');
@@ -4906,32 +5084,103 @@
     } catch (e) { alert('❌ ' + e.message); }
   }
 
-  // ---- 사진 상세 이전/다음 화살표: 지금 목록(화면에 그려진 사진 칸) 순서 기준 ----
-  function viewerNavInfo() {
+  // ---- 사진 상세 이전/다음 화살표 ----
+  // 화면에 그려진 사진 칸 순서. 서버의 촬영 시간순 이웃을 못 구할 때(휴지통 등)의 대비용입니다.
+  function viewerListNavInfo() {
     const ids = visiblePhotoCells().map((c) => Number(c.dataset.id));
     const i = ids.indexOf(photoState.viewerId);
-    return { ids, i, prev: i > 0 ? ids[i - 1] : null, next: i >= 0 && i < ids.length - 1 ? ids[i + 1] : null };
+    return { prev: i > 0 ? ids[i - 1] : null, next: i >= 0 && i < ids.length - 1 ? ids[i + 1] : null };
+  }
+
+  // 상세보기를 연 화면에 맞는 필터와 시간 방향.
+  // order: 'asc' — 다음 = 더 나중에 찍은 사진(그날 보기·폴더 보기와 같은 시간순) / 'desc' — 다음 = 더 먼저 찍은 사진(최신 촬영순 목록)
+  function viewerTimelineScope(id) {
+    const params = new URLSearchParams();
+    const on = (tab) => document.getElementById(`tab-${tab}`).classList.contains('active');
+    let order = 'asc';
+    if (on('day')) {
+      params.set('from', dayState.date);
+      params.set('to', dayState.date);
+    } else if (on('photos')) {
+      const mode = photoState.mode;
+      if (mode === 'all' || mode === 'sensitive') {
+        const p = new URLSearchParams(photoParams());
+        ['sort', 'seed', 'page', 'per_page'].forEach((k) => p.delete(k));
+        for (const [k, v] of p) params.set(k, v);
+        if (mode === 'sensitive') params.set('sensitive_only', '1');
+        // '최신 촬영순'만 목록과 같은 방향. 섞어서·선호순·최근 업데이트순·큰 파일순은 오래된→최신 시간순으로 넘깁니다
+        order = (mode === 'all' && document.getElementById('photoSort').value === '') ? 'desc' : 'asc';
+      } else if (photoSensitiveOn()) {
+        params.set('show_sensitive', '1');
+      }
+    } else if (on('dashboard')) {
+      // 'N년 전 오늘' 사진은 그 날 하루 안에서 시간순으로 넘깁니다 (여러 해 사진이 섞여 있어도 시간이 끊기지 않게)
+      const cell = document.querySelector(`.tab-panel.active .photo-cell[data-id="${id}"]`);
+      const scoped = cell?.closest('[data-scope-date]');
+      if (scoped) { params.set('from', scoped.dataset.scopeDate); params.set('to', scoped.dataset.scopeDate); }
+      if (photoSensitiveOn()) params.set('show_sensitive', '1');
+    } else if (on('photo-manage')) {
+      if (photoState.mode === 'sensitive') params.set('sensitive_only', '1');
+      if (photoSensitiveOn()) params.set('show_sensitive', '1');
+    }
+    return { params, order };
+  }
+
+  // 현재 사진의 이전/다음 id. 서버가 알려 준 촬영 시간순 이웃을 먼저 쓰고, 없으면 화면 목록 순서로 대신합니다
+  function viewerNavTargets() {
+    const nav = photoState.viewerNav;
+    if (nav && nav.id === photoState.viewerId && !nav.pending && nav.inScope) return { prev: nav.prev, next: nav.next };
+    return viewerListNavInfo();
   }
 
   function updateViewerNav() {
     const prev = document.getElementById('photoViewerPrev');
     const next = document.getElementById('photoViewerNext');
     if (!prev || !next) return;
-    const { ids, i, prev: p, next: n } = viewerNavInfo();
-    const usable = i >= 0 && ids.length > 1;
-    prev.disabled = !(usable && p !== null);   // 첫 장이면 ‹ 비활성
-    next.disabled = !(usable && n !== null);   // 마지막 장이면 › 비활성
+    const nav = photoState.viewerNav;
+    const pending = !!(nav && nav.id === photoState.viewerId && nav.pending);
+    const targets = viewerNavTargets();
+    const usable = photoState.viewerId != null && !pending;
+    prev.disabled = !(usable && targets.prev !== null && targets.prev !== undefined);   // 첫 장이면 ‹ 비활성
+    next.disabled = !(usable && targets.next !== null && targets.next !== undefined);   // 마지막 장이면 › 비활성
     prev.setAttribute('aria-disabled', String(prev.disabled));
     next.setAttribute('aria-disabled', String(next.disabled));
   }
 
+  // 상세보기로 사진을 열 때마다 그 사진의 촬영 시간순 이웃을 서버에 물어봅니다
+  async function loadViewerNeighbors(id, token) {
+    photoState.viewerNav = { id, pending: true, inScope: false, prev: null, next: null };
+    updateViewerNav();
+    const { params, order } = viewerTimelineScope(id);
+    params.set('order', order);
+    let data;
+    try {
+      data = await readApiJson(await fetch(`/api/photos/${id}/neighbors?${params}`));
+    } catch (e) {
+      data = null;
+    }
+    if (token !== photoState.viewerToken || photoState.viewerId !== id) return;   // 그사이 다른 사진으로 넘어갔음
+    if (!data || data.error || !data.in_scope) {   // 서버 조회를 못 하면 화면 목록 순서로 대신
+      photoState.viewerNav = { id, pending: false, inScope: false, prev: null, next: null };
+      updateViewerNav();
+      return;
+    }
+    photoState.viewerNav = {
+      id, pending: false, inScope: true, order: data.order,
+      prev: data.prev ? data.prev.id : null, next: data.next ? data.next.id : null,
+    };
+    updateViewerNav();
+  }
+
   function stepPhotoViewer(delta) {
     if (document.getElementById('photoViewer').style.display === 'none') return;
-    const { ids, i } = viewerNavInfo();
-    const j = i + delta;
-    if (i < 0 || j < 0 || j >= ids.length) return;
+    const nav = photoState.viewerNav;
+    if (nav && nav.id === photoState.viewerId && nav.pending) return;   // 이웃을 알아내는 중
+    const targets = viewerNavTargets();
+    const target = delta < 0 ? targets.prev : targets.next;
+    if (target === null || target === undefined) return;
     hidePhotoTip();
-    openPhotoViewer(ids[j]);
+    openPhotoViewer(target);
   }
 
   async function openPhotoViewer(id) {
@@ -4939,7 +5188,7 @@
     const info = document.getElementById('photoViewerInfo');
     photoState.viewerId = id;
     const token = photoState.viewerToken = (photoState.viewerToken || 0) + 1;
-    updateViewerNav();
+    loadViewerNeighbors(id, token);   // 이전/다음은 촬영 시간순 이웃으로 (화면 목록 순서가 아니어도 시간이 이어지게)
     showViewerImage(id, photoState.rot[id] || 0);
     info.innerHTML = '불러오는 중...';
     viewer.style.display = 'flex';
@@ -6064,6 +6313,7 @@
     stopViewerVideo();
     photoState.viewerId = null;
     photoState.viewerToken = (photoState.viewerToken || 0) + 1;
+    photoState.viewerNav = null;
     hidePhotoTip();
     updateViewerNav();
   }

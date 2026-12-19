@@ -6,6 +6,8 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var pingResult = ""
     @State private var pinging = false
+    @State private var widgetStatus = ""
+    @State private var widgetRefreshing = false
 
     var body: some View {
         NavigationStack {
@@ -59,7 +61,7 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    TextField("http://192.168.0.21:5000", text: $settings.serverURL)
+                    TextField("집 LAN 주소 (예: https://192.168.0.21)", text: $settings.serverURL)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -68,11 +70,25 @@ struct SettingsView: View {
                         .autocorrectionDisabled()
                     if settings.transport == .api { testButton }
                 } header: {
-                    Text(settings.transport == .api ? "myAgent 서버" : "myAgent 서버 (선택)")
+                    Text(settings.transport == .api ? "myAgent 서버 · 집 LAN" : "myAgent 서버 · 집 LAN (선택)")
                 } footer: {
                     Text(settings.transport == .api
-                         ? "집 와이파이에서는 라즈베리파이의 내부 주소(http)를, 밖에서도 보내려면 https 주소(ngrok 등)를 넣으세요."
+                         ? "집 와이파이에서 이 주소를 먼저 2~3초 안에 확인합니다. 닿으면 이 주소로 사진을 보냅니다."
                          : "넣어 두면 \(settings.transport.label)로 보낸 뒤 대시보드에 사진 스캔을 바로 요청합니다. 비워 두면 매일 새벽 스캔 때 나타납니다.")
+                }
+
+                Section {
+                    TextField("외부 주소 (예: https://….ngrok-free.dev)", text: $settings.externalURL)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    SecureField("대시보드 접속 토큰 (선택)", text: $settings.dashboardToken)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                } header: {
+                    Text("집 밖 · 외부 ngrok 주소")
+                } footer: {
+                    Text("집 LAN 주소에 연결되지 않으면 자동으로 이 주소로 전환해 사진을 보냅니다. 같은 기기 토큰(Bearer)으로 인증하고 ngrok-skip-browser-warning 헤더를 붙입니다.\n대시보드 접속 토큰은 위젯이 집 밖에서도 사무실·추천 사진을 갱신할 때만 쓰는 선택 항목입니다 (텔레그램으로 받은 링크의 ?token= 값). 비워 두면 위젯은 집 와이파이에서만 새로 갱신합니다.")
                 }
 
                 Section {
@@ -81,7 +97,7 @@ struct SettingsView: View {
                 } header: {
                     Text("전송")
                 } footer: {
-                    Text("끄면 와이파이에서만 보냅니다. 개인용 핫스팟과 저데이터 모드의 와이파이도 데이터로 봅니다.")
+                    Text("끄면 와이파이에서만 보냅니다. 개인용 핫스팟과 저데이터 모드의 와이파이도 데이터로 봅니다. 집 밖에서 외부(ngrok) 주소로 올리려면 이 항목을 켜세요.")
                 }
 
                 Section {
@@ -90,6 +106,32 @@ struct SettingsView: View {
                     Text("서버에 저장될 폴더 이름")
                 } footer: {
                     Text("서버의 iPhone/<기기 이름>/<연>/<월>/ 폴더에 저장됩니다.")
+                }
+
+                Section {
+                    LabeledContent("연결 경로") {
+                        Text(uploader.routeLabel).foregroundStyle(.secondary)
+                    }
+                    Button {
+                        widgetRefreshing = true
+                        Task {
+                            let outcome = await WidgetBridge.refresh(force: true)
+                            widgetStatus = outcome.message
+                            widgetRefreshing = false
+                        }
+                    } label: {
+                        HStack {
+                            Text("위젯 데이터 지금 새로고침")
+                            if widgetRefreshing { Spacer(); ProgressView() }
+                        }
+                    }
+                    if !widgetStatus.isEmpty {
+                        Text(widgetStatus).font(.footnote).foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("홈 화면 위젯 (가상 사무실 · 추천 사진)")
+                } footer: {
+                    Text("App Group(\(WidgetShared.defaultAppGroup))에 사무실 상태와 추천 사진 캐시를 저장해 위젯과 나눕니다. 민감 사진은 위젯에 넣지 않습니다. 위젯 추가 방법은 WIDGET_SETUP.md 를 보세요.")
                 }
 
                 Section("기록") {
@@ -144,7 +186,7 @@ struct SettingsView: View {
     private var transportFooter: String {
         switch settings.transport {
         case .api:
-            return "myAgent 업로드 API. 앱을 닫아도 iOS가 이어서 보내고, 서버가 같은 사진을 한 번 더 걸러 냅니다."
+            return "myAgent 업로드 API. 앱을 닫아도 iOS가 이어서 보내고, 서버가 같은 사진을 한 번 더 걸러 냅니다. 보관함의 사진은 최신 촬영일 순으로 보냅니다."
         case .smb:
             return "윈도우 공유 폴더·NAS·Samba. 앱이 열려 있거나 iOS가 백그라운드 시간을 줄 때만 보냅니다."
         case .sftp:

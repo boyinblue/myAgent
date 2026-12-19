@@ -664,6 +664,83 @@ def api_photos():
         conn.close()
 
 
+def _neighbor_photo(conn, where_sql, params, cur, order, direction):
+    """현재 사진에서 촬영일(taken_at)·id 순서상 바로 이웃한 한 장. 없으면 None.
+    order: 'asc'(오래된→최신) | 'desc'(최신→오래된), direction: 'next' | 'prev'.
+    촬영일이 없는 사진(taken_at IS NULL)은 목록 정렬과 같이 맨 뒤에 둡니다(asc 는 id 오름차순, desc 는 id 내림차순)."""
+    cur_taken, cur_id = cur["taken_at"], cur["id"]
+
+    def pick(pred, extra, order_sql):
+        return conn.execute(
+            f"SELECT p.id, p.taken_at FROM photos p WHERE {where_sql} AND ({pred}) ORDER BY {order_sql} LIMIT 1",
+            params + extra).fetchone()
+
+    if order == "asc":
+        if cur_taken is None:
+            if direction == "next":   # 촬영일 없는 묶음 안에서 다음(id 오름차순)
+                return pick("p.taken_at IS NULL AND p.id > ?", [cur_id], "p.id ASC")
+            row = pick("p.taken_at IS NULL AND p.id < ?", [cur_id], "p.id DESC")
+            if row is not None:
+                return row
+            return pick("p.taken_at IS NOT NULL", [], "p.taken_at DESC, p.id DESC")   # 가장 최신 사진
+        if direction == "next":   # 더 나중에 찍은 사진, 없으면 촬영일 없는 묶음의 첫 장
+            return pick("(p.taken_at IS NOT NULL AND (p.taken_at > ? OR (p.taken_at = ? AND p.id > ?))) OR p.taken_at IS NULL",
+                        [cur_taken, cur_taken, cur_id], "p.taken_at IS NULL, p.taken_at ASC, p.id ASC")
+        return pick("p.taken_at IS NOT NULL AND (p.taken_at < ? OR (p.taken_at = ? AND p.id < ?))",
+                    [cur_taken, cur_taken, cur_id], "p.taken_at DESC, p.id DESC")
+
+    # order == 'desc' — 최신 촬영순 (목록 기본 정렬과 같은 방향)
+    if cur_taken is None:
+        if direction == "next":   # 촬영일 없는 묶음 안에서 다음(id 내림차순)
+            return pick("p.taken_at IS NULL AND p.id < ?", [cur_id], "p.id DESC")
+        row = pick("p.taken_at IS NULL AND p.id > ?", [cur_id], "p.id ASC")
+        if row is not None:
+            return row
+        return pick("p.taken_at IS NOT NULL", [], "p.taken_at ASC, p.id ASC")   # 가장 오래된 사진
+    if direction == "next":   # 더 먼저 찍은 사진, 없으면 촬영일 없는 묶음의 첫 장
+        return pick("(p.taken_at IS NOT NULL AND (p.taken_at < ? OR (p.taken_at = ? AND p.id < ?))) OR p.taken_at IS NULL",
+                    [cur_taken, cur_taken, cur_id], "p.taken_at IS NULL, p.taken_at DESC, p.id DESC")
+    return pick("p.taken_at IS NOT NULL AND (p.taken_at > ? OR (p.taken_at = ? AND p.id > ?))",
+                [cur_taken, cur_taken, cur_id], "p.taken_at ASC, p.id ASC")
+
+
+@bp.route("/api/photos/<int:photo_id>/neighbors")
+def api_photo_neighbors(photo_id):
+    """상세보기 이전/다음 화살표용: 지금 필터 안에서 촬영일(taken_at) 순서상 바로 이웃한 사진.
+
+    화면의 목록 순서(섞어서·선호순·최근 업데이트순 등)와 상관없이 시간 연속성을 지키게 합니다.
+    지금 목록과 같은 필터(year·month·folder·dir·tag·from·to·type·liked·has·q·sensitive_only …)를 그대로 받습니다.
+    order=asc(기본): 다음 = 더 나중에 찍은 사진(그날 보기·폴더 보기와 같은 방향), order=desc: 다음 = 더 먼저 찍은 사진.
+    현재 사진이 이 필터 밖이면 in_scope=false 를 돌려주고, 화면은 목록 순서로 대신 넘깁니다."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    if (request.args.get("sensitive_only") == "1" or _filters_sensitive()) and not _show_sensitive():
+        return jsonify({"error": "민감 사진 잠금 해제가 필요합니다", "sensitive_locked": True}), 403
+    order = "desc" if request.args.get("order") == "desc" else "asc"
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "not found"}), 404
+    try:
+        row = _get_visible_photo(conn, photo_id)
+        if row is None:
+            return jsonify({"error": "not found"}), 404
+        where, params = _filters()
+        where += [_visibility_clause(), "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"]
+        if request.args.get("sensitive_only") == "1":
+            where.append(SENSITIVE_SQL)
+        where_sql = " AND ".join(where)
+        cur = conn.execute(f"SELECT p.id, p.taken_at FROM photos p WHERE p.id = ? AND ({where_sql})",
+                           [photo_id] + params).fetchone()
+        if cur is None:   # 지금 필터 밖의 사진(예: 휴지통·묶음 화면) — 화면이 목록 순서로 넘깁니다
+            return jsonify({"in_scope": False, "order": order, "prev": None, "next": None})
+        prev_row = _neighbor_photo(conn, where_sql, params, cur, order, "prev")
+        next_row = _neighbor_photo(conn, where_sql, params, cur, order, "next")
+        to_item = lambda r: {"id": r["id"], "taken_at": r["taken_at"]} if r is not None else None
+        return jsonify({"in_scope": True, "order": order, "prev": to_item(prev_row), "next": to_item(next_row)})
+    finally:
+        conn.close()
+
+
 @bp.route("/api/photos/impressions", methods=["POST"])
 def api_photo_impressions():
     """목록에서 썸네일이 일정 시간 보인 사진의 노출수(view_count)를 +1 (로그인한 사용자).

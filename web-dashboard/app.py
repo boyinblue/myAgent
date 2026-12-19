@@ -105,6 +105,8 @@ import crawl_runner  # 로컬 크롤러 실행/상태 조회
 import disks  # 사진 디스크 상태·SSD 수명
 import gemini_status  # Gemini 한도 도달 기록
 import photo_index
+import photo_ai
+import post_hide_ai  # 비추억 글(착장·쇼핑·리뷰 등) 후보 찾기 (tools/post_hide_ai.py)
 
 
 # ── 서버 버전(배포 확인) ────────────────────────────────────────────
@@ -1870,6 +1872,84 @@ def api_toggle_hide():
             'is_hidden': new_hidden,
             'status': '숨김' if new_hidden else '표시'
         })
+    except Exception as exc:
+        return jsonify({'error': str(exc)}), 500
+    finally:
+        conn.close()
+
+
+@app.route('/api/posts/hide-candidates', methods=['POST'])
+def api_post_hide_candidates():
+    """비추억 글(착장·쇼핑·리뷰·정보성 메모 등) 후보 찾기 (관리자). DB 는 바꾸지 않는 미리보기입니다.
+    body: {limit: 최신 몇 개 글을 살펴볼지(0=전체), min_confidence: 0~1, batch_size, engine: 'gemini'|'local', model} """
+    denied = require_admin()
+    if denied:
+        return denied
+
+    payload = request.get_json(silent=True) or {}
+    try:
+        limit = int(payload.get('limit', 200) or 0)
+        batch_size = int(payload.get('batch_size', post_hide_ai.DEFAULT_BATCH_SIZE) or post_hide_ai.DEFAULT_BATCH_SIZE)
+        min_conf = float(payload.get('min_confidence', post_hide_ai.DEFAULT_MIN_CONFIDENCE))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'limit·batch_size·min_confidence 는 숫자여야 합니다'}), 400
+    engine = payload.get('engine') or 'gemini'
+    if engine not in ('gemini', 'local'):
+        return jsonify({'error': "engine 은 'gemini' 또는 'local' 이어야 합니다"}), 400
+    limit = max(0, min(limit, 5000))
+    batch_size = max(1, min(batch_size, 40))
+    min_conf = max(0.0, min(min_conf, 1.0))
+
+    conn = get_db_connection()
+    if not conn:
+        return jsonify({'error': 'Database not found'}), 500
+    try:
+        result = post_hide_ai.find_hide_candidates(
+            conn, limit=limit, batch_size=batch_size, min_confidence=min_conf,
+            engine=engine, model=payload.get('model') or None)
+    except photo_ai.LLMError as exc:
+        return jsonify({'error': str(exc)}), 502
+    except Exception as exc:
+        return jsonify({'error': str(exc)}), 500
+    finally:
+        conn.close()
+    return jsonify({'success': True, **result})
+
+
+@app.route('/api/posts/bulk-hide', methods=['POST'])
+def api_post_bulk_hide():
+    """고른 글들을 한꺼번에 숨김(또는 다시 표시) 처리 (관리자). body: {ids: [...], hidden: true}"""
+    denied = require_admin()
+    if denied:
+        return denied
+
+    payload = request.get_json(silent=True) or {}
+    raw = payload.get('ids')
+    if not isinstance(raw, list):
+        return jsonify({'error': 'ids 배열이 필요합니다'}), 400
+    ids = []
+    for v in raw:
+        if isinstance(v, bool):
+            continue
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            continue
+        if n > 0 and n not in ids:
+            ids.append(n)
+    if not ids:
+        return jsonify({'error': '숨길 글을 하나 이상 골라 주세요'}), 400
+    if len(ids) > post_hide_ai.MAX_BULK_IDS:
+        return jsonify({'error': f'한 번에 {post_hide_ai.MAX_BULK_IDS}개까지 처리할 수 있습니다'}), 400
+    hidden = payload.get('hidden', True)
+    hidden = bool(hidden)
+
+    conn = get_db_connection()
+    if not conn:
+        return jsonify({'error': 'Database not found'}), 500
+    try:
+        updated = post_hide_ai.set_posts_hidden(conn, ids, hidden=hidden)
+        return jsonify({'success': True, 'hidden': hidden, 'updated': len(updated), 'ids': updated})
     except Exception as exc:
         return jsonify({'error': str(exc)}), 500
     finally:

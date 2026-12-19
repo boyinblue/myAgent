@@ -29,7 +29,7 @@ targets:
   MyAgentPhotos:
     type: application
     platform: iOS
-    sources: [MyAgentPhotos]
+    sources: [MyAgentPhotos, Shared]   # Shared: 앱과 위젯이 함께 쓰는 App Group 저장소·갱신 로직
     dependencies:
       - package: AMSMB2
         embed: true       # 동적 라이브러리라 앱에 넣지 않으면 실행하자마자 죽음 (dyld: Library not loaded)
@@ -44,6 +44,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.myagent.photos   # 겹치면 com.<본인>.myagentphotos 처럼 바꾸기
         TARGETED_DEVICE_FAMILY: "1"
         GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: MyAgentPhotos/MyAgentPhotos.entitlements   # App Group group.com.myagent.photos (위젯과 공유)
     info:
       path: MyAgentPhotos/Info.plist
       properties:

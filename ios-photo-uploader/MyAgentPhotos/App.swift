@@ -16,7 +16,9 @@ struct MyAgentPhotosApp: App {
         }
         .onChange(of: phase) { newPhase in
             switch newPhase {
-            case .active: Task { await Uploader.shared.sync(reason: "앱 열림") }
+            case .active:
+                Task { await Uploader.shared.sync(reason: "앱 열림") }
+                Task { _ = await WidgetBridge.refresh() }   // 홈 화면 위젯(가상 사무실·추천 사진)도 새로 받아 둡니다
             case .background: BackgroundScheduler.schedule()
             default: break
             }
@@ -28,6 +30,7 @@ struct MyAgentPhotosApp: App {
 final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        WidgetBridge.syncSettings()   // 위젯이 읽을 서버 설정을 App Group 에 넘겨 둡니다
         BackgroundScheduler.register()
         Uploader.shared.start()
         return true

@@ -64,6 +64,8 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
     @Published private(set) var lastError: String?
     @Published private(set) var savedThisRun = 0
     @Published private(set) var duplicateThisRun = 0
+    /// 지금 연결에 쓰는 경로 ("집 Wi-Fi" / "외부 ngrok" / "확인 전") — 화면 상태 표시용
+    @Published private(set) var routeLabel = "확인 전"
 
     let maxConcurrent = 2
     private let ledger = UploadLedger()
@@ -80,6 +82,8 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
     private var tasksRestored = false
     private var started = false
     private var backgroundCompletion: (() -> Void)?
+    private var activeEndpoint: APIEndpoint?   // 지금 선택한 주소 (집 LAN 또는 외부 ngrok)
+    private static let lanProbeTimeout: TimeInterval = 2.5
     private var idleWaiters: [CheckedContinuation<Void, Never>] = []
     private var libraryChangeWork: Task<Void, Never>?
     @Published private var remoteActive = false
@@ -169,12 +173,17 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
             message = cfg.allowCellular ? "인터넷 연결을 기다리는 중" : "와이파이 연결을 기다리는 중 (설정에서 데이터 전송을 켤 수 있어요)"
             return
         }
-        if cfg.transport == .api, let endpoint = cfg.api {
-            if !UserDefaults.standard.bool(forKey: serverRestoreKey(endpoint)) {
+        if cfg.transport == .api, let routes = cfg.api {
+            // 1) 집 LAN 주소로 짧게 확인 → 2) 응답 없으면 외부(ngrok) 주소로 자동 전환
+            guard let endpoint = await resolveEndpoint(routes) else {
+                message = "서버 주소를 입력하세요"
+                return
+            }
+            if !UserDefaults.standard.bool(forKey: serverRestoreKey(cfg.deviceId)) {
                 guard await restoreFromServer(cfg, endpoint) else { return }
                 rebuildQueue()
             }
-            message = queue.isEmpty && inFlight.isEmpty ? finishedMessage : "전송 중"
+            message = "\(routeLabel) 연결 · " + (queue.isEmpty && inFlight.isEmpty ? finishedMessage : "전송 중")
             fill()
         } else if let remote = cfg.remote {
             guard !remoteActive else { return }
@@ -199,7 +208,8 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
                 ledger.add(known)
             }
             uploadedCount = ledger.count
-            UserDefaults.standard.set(true, forKey: serverRestoreKey(endpoint))
+            // 주소(집 LAN/외부 ngrok)가 바뀌어도 기록 확인을 다시 하지 않게 기기 ID 기준으로 저장합니다
+            UserDefaults.standard.set(true, forKey: serverRestoreKey(cfg.deviceId))
             return true
         } catch {
             lastError = "서버 기록 확인 실패: \(error.localizedDescription)"
@@ -208,14 +218,14 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         }
     }
 
-    private func serverRestoreKey(_ endpoint: APIEndpoint) -> String {
-        "serverRestoreDone|\(endpoint.serverURL.absoluteString)"
+    private func serverRestoreKey(_ deviceId: String) -> String {
+        "serverRestoreDone|device|\(deviceId)"
     }
 
     /// 설정 화면의 "서버 기록과 다시 맞추기"
     func resyncWithServer() async {
-        guard let endpoint = AppSettings.shared.apiEndpoint else { return }
-        UserDefaults.standard.removeObject(forKey: serverRestoreKey(endpoint))
+        guard AppSettings.shared.apiRoutes != nil else { return }
+        UserDefaults.standard.removeObject(forKey: serverRestoreKey(AppSettings.shared.deviceId))
         await sync(reason: "서버 기록 다시 맞추기")
     }
 
@@ -244,7 +254,7 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
     /// 서버가 받았다고 확인한 사진들의 ID
     var sentIds: Set<String> { ledger.ids }
 
-    /// 보낼 대상인 사진·동영상 전체 (최근 것부터)
+    /// 보낼 대상인 사진·동영상 전체 — 최신 촬영일순(creationDate DESC)
     func fetchLibrary() -> PHFetchResult<PHAsset> {
         let options = PHFetchOptions()
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
@@ -257,23 +267,32 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
     private func rebuildQueue() {
         let result = fetchLibrary()
         let sent = ledger.ids, flying = inFlight, failed = failures
-        var next: [String] = []
-        result.enumerateObjects { asset, _, _ in
+        // PHFetchResult 는 이미 creationDate 내림차순이지만, 촬영일이 같은 사진·촬영일이 없는 사진까지
+        // 순서를 확정하기 위해 Swift 에서 한 번 더 최신 촬영일순(creationDate DESC)으로 정렬합니다.
+        var candidates: [(id: String, date: Date?, order: Int)] = []
+        result.enumerateObjects { asset, index, _ in
             let id = asset.localIdentifier
-            if !sent.contains(id) && !flying.contains(id) && (failed[id] ?? 0) < 3 {
-                next.append(id)
+            guard !sent.contains(id), !flying.contains(id), (failed[id] ?? 0) < 3 else { return }
+            candidates.append((id: id, date: asset.creationDate, order: index))
+        }
+        candidates.sort { a, b in
+            switch (a.date, b.date) {
+            case let (da?, db?) where da != db: return da > db
+            case (_?, nil): return true
+            case (nil, _?): return false
+            default: return a.order < b.order   // 촬영일이 같으면 보관함(최신) 순서 그대로
             }
         }
         totalAssets = result.count
-        queue = next
+        queue = candidates.map { $0.id }
         uploadedCount = ledger.count
         updatePending()
     }
 
     private func fill() {
         guard !stopped, !waitingRetry, !AppSettings.shared.paused, let cfg = AppSettings.shared.config,
-              cfg.transport == .api, let endpoint = cfg.api,
-              UserDefaults.standard.bool(forKey: serverRestoreKey(endpoint)),   // 새로 설치했으면 서버 기록부터 받은 뒤에
+              cfg.transport == .api, let endpoint = activeEndpoint,
+              UserDefaults.standard.bool(forKey: serverRestoreKey(cfg.deviceId)),   // 새로 설치했으면 서버 기록부터 받은 뒤에
               NetworkMonitor.shared.allows(cellular: cfg.allowCellular) else {
             checkIdle()
             return
@@ -312,6 +331,7 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
             req.allowsExpensiveNetworkAccess = cfg.allowCellular
             req.allowsConstrainedNetworkAccess = cfg.allowCellular
             req.setValue("Bearer \(endpoint.token)", forHTTPHeaderField: "Authorization")
+            if endpoint.isExternal { req.setValue("1", forHTTPHeaderField: "ngrok-skip-browser-warning") }
             req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
             req.setValue(enc(cfg.deviceId), forHTTPHeaderField: "X-Device-Id")
             req.setValue(enc(cfg.deviceName), forHTTPHeaderField: "X-Device-Name")
@@ -353,7 +373,7 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
             requeue(info.assetId)   // 일시 정지 → 다시 시작하면 맨 먼저 보냄
         } else if unreachable || status == 502 || status == 504 || (status == 503 && json?["error"] == nil) {
             // 서버가 재시작 중이거나 잠시 안 닿음: 사진 탓이 아니니 실패로 세지 않고 조금 뒤 다시 보냅니다
-            if !queue.contains(info.assetId) { queue.append(info.assetId) }
+            requeue(info.assetId)   // 최신순 맨 앞으로 되돌려 두고 다시 시도합니다
             retryLater(status == 0 ? "연결 안 됨" : "오류 \(status)")
         } else if status == 401 || status == 503 {
             lastError = (json?["error"] as? String) ?? "서버 오류 \(status)"
@@ -384,6 +404,10 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled else { return }
             waitingRetry = false
+            // 그사이 집을 나왔거나 와이파이가 바뀌었을 수 있으니 주소를 다시 고릅니다
+            if let cfg = AppSettings.shared.config, cfg.transport == .api, let routes = cfg.api {
+                _ = await resolveEndpoint(routes)
+            }
             message = "전송 중"
             fill()
         }
@@ -425,13 +449,21 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         } else if queue.isEmpty && message.hasSuffix("전송 중") {
             message = "일부를 보내지 못했습니다. ‘전송 시작’을 누르면 다시 시도합니다"
         }
-        if savedSinceReport > 0, let endpoint = AppSettings.shared.apiEndpoint {
+        if savedSinceReport > 0 {
             let saved = savedSinceReport
             savedSinceReport = 0
+            let endpoint = activeEndpoint
+            let routes = AppSettings.shared.apiRoutes
             Task {   // 서버가 새 파일을 스캔해 대시보드에 나오게 (SMB 등으로 보냈어도 myAgent API 를 넣어 두었으면)
+                var target = endpoint
+                if target == nil, let routes {
+                    target = await self.resolveEndpoint(routes)
+                }
+                guard let target else { return }
                 let body = try? JSONSerialization.data(withJSONObject: ["saved": saved])
-                _ = try? await api(endpoint, "api/phone/sync-done", method: "POST", body: body, cellular: nil)
+                _ = try? await self.api(target, "api/phone/sync-done", method: "POST", body: body, cellular: nil)
             }
+            Task { _ = await WidgetBridge.refresh() }   // 홈 화면 위젯(가상 사무실·추천 사진)도 새로 받아 둡니다
         }
         let waiters = idleWaiters
         idleWaiters.removeAll()
@@ -654,14 +686,63 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         if let remote = cfg.remote {
             return await testRemote(remote)
         }
-        guard let endpoint = cfg.api else { return "서버 주소와 토큰을 입력하세요" }
+        guard let routes = cfg.api else { return "서버 주소와 토큰을 입력하세요" }
+        guard let endpoint = await resolveEndpoint(routes) else { return "서버 주소와 토큰을 입력하세요" }
+        let route = endpoint.isExternal ? "외부 ngrok" : "집 Wi-Fi"
         do {
             let data = try await api(endpoint, "api/phone/ping", method: "GET", body: nil, cellular: nil)
             let json = (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-            if json["storage_ready"] as? Bool == true { return "연결됨 ✓ 서버 저장소 준비됨" }
-            return "연결됨, 그러나 저장소를 쓸 수 없음: \(json["storage_error"] as? String ?? "?")"
+            if json["storage_ready"] as? Bool == true { return "\(route) 연결됨 ✓ 서버 저장소 준비됨" }
+            return "\(route) 연결됨, 그러나 저장소를 쓸 수 없음: \(json["storage_error"] as? String ?? "?")"
         } catch {
-            return "실패: \(error.localizedDescription)"
+            return "실패(\(route)): \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - 연결 경로 선택 (집 LAN → 외부 ngrok 자동 전환)
+
+    /// 1) 집 LAN 주소로 /api/phone/ping 을 짧게(2.5초) 확인하고,
+    /// 2) 응답이 없으면 외부(ngrok) 주소로 자동 전환합니다.
+    /// HTTP 응답이 하나라도 오면(401 포함) 서버는 닿는 것으로 보고 집 LAN 을 먼저 씁니다.
+    private func resolveEndpoint(_ routes: APIRoutes) async -> APIEndpoint? {
+        let local = routes.localURL.map { routes.endpoint($0, external: false) }
+        let external = routes.externalURL.map { routes.endpoint($0, external: true) }
+        if let local {
+            if await probeEndpoint(local) {
+                activeEndpoint = local
+                routeLabel = "집 Wi-Fi"
+                return local
+            }
+        }
+        if let external {
+            activeEndpoint = external
+            routeLabel = "외부 ngrok"
+            return external
+        }
+        // 외부 주소가 없으면 집 LAN 주소라도 시도해 오류 내용을 보여 줍니다
+        if let local {
+            activeEndpoint = local
+            routeLabel = "집 Wi-Fi"
+            return local
+        }
+        activeEndpoint = nil
+        routeLabel = "확인 전"
+        return nil
+    }
+
+    /// /api/phone/ping 으로 닿는지만 봅니다 (timeout 2.5초, 토큰·ngrok 헤더 동일).
+    private func probeEndpoint(_ endpoint: APIEndpoint) async -> Bool {
+        var req = URLRequest(url: endpoint.serverURL.appendingPathComponent("api/phone/ping"))
+        req.httpMethod = "GET"
+        req.timeoutInterval = Self.lanProbeTimeout
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.setValue("Bearer \(endpoint.token)", forHTTPHeaderField: "Authorization")
+        if endpoint.isExternal { req.setValue("1", forHTTPHeaderField: "ngrok-skip-browser-warning") }
+        do {
+            let (_, response) = try await URLSession.shared.data(for: req)
+            return response is HTTPURLResponse
+        } catch {
+            return false
         }
     }
 
@@ -679,6 +760,7 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
             req.allowsConstrainedNetworkAccess = cellular
         }
         req.setValue("Bearer \(endpoint.token)", forHTTPHeaderField: "Authorization")
+        if endpoint.isExternal { req.setValue("1", forHTTPHeaderField: "ngrok-skip-browser-warning") }
         if body != nil { req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         let (data, response) = try await URLSession.shared.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0

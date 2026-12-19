@@ -59,6 +59,7 @@ struct LibraryView: View {
     }
 
     private func reload() {
+        // fetchLibrary() 가 최신 촬영일순(creationDate DESC)으로 정렬해 돌려줍니다 — 최신 사진이 먼저 보입니다
         assets = uploader.fetchLibrary()
         applyFilter()
     }

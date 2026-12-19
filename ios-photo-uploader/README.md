@@ -4,7 +4,9 @@
 
 - **기본은 와이파이에서만** 보냅니다. 설정의 "셀룰러 데이터로도 전송"을 켜면 데이터로도 보냅니다.
   (개인용 핫스팟·저데이터 모드의 와이파이는 데이터로 봅니다.)
-- **보관함의 모든 사진**을 최근 것부터 보냅니다. 동영상은 설정에서 끌 수 있습니다.
+- **보관함의 모든 사진**을 **최신 촬영일순(`creationDate DESC`)** 으로 보냅니다. 동영상은 설정에서 끌 수 있습니다.
+- 집 LAN 주소에 2~3초 안에 닿지 않으면 **외부(ngrok) 주소로 자동 전환**해 계속 보냅니다. (`ngrok-skip-browser-warning: 1` 헤더 + 같은 기기 토큰)
+- 홈 화면에 **가상 사무실 · 추천 사진 위젯**(WidgetKit)을 추가할 수 있습니다 → [WIDGET_SETUP.md](WIDGET_SETUP.md)
 - **한 번 보낸 사진은 다시 보내지 않습니다.**
   - 앱: 서버가 받았다고 답한 사진의 ID를 기록하고, 앱이 꺼진 사이 진행 중이던 전송도 복구해 겹쳐 보내지 않습니다.
   - 앱을 지웠다 다시 깔아도 기기 ID가 키체인에 남아 있어, 처음 실행 때 서버의 기록(`/api/phone/known`)을 받아 이미 보낸 사진은 건너뜁니다.
@@ -76,9 +78,13 @@ Xcode에서 MyAgentPhotos 타깃 › Signing & Capabilities › Team 에 본인 
 
 | 항목 | 값 |
 |---|---|
-| 서버 주소 | 집 안: `http://<라즈베리파이 IP>:5000` / 밖에서도: ngrok 등 `https://…` 주소 |
-| 토큰 | `.env` 의 `PHONE_UPLOAD_TOKEN` |
+| 집 LAN 주소 | 집 안: `https://192.168.0.21` (또는 `http://192.168.0.21:5000`) — 먼저 2~3초 확인 |
+| 외부 주소 (ngrok) | 밖에서도 보낼 때 쓰는 `https://…ngrok-free.dev` (기본값 `https://angelia-nonpapistic-interregionally.ngrok-free.dev`) |
+| 토큰 | `.env` 의 `PHONE_UPLOAD_TOKEN` (Bearer 기기 토큰) |
+| 대시보드 접속 토큰 (선택) | 위젯이 집 밖에서 사무실·추천 사진을 갱신할 때 쓰는 텔레그램 링크의 `?token=` 값 |
 | 기기 이름 | 서버 폴더 이름 (기본: 아이폰 이름) |
+
+집 LAN 주소에 응답이 없으면 외부(ngrok) 주소로 자동 전환합니다. 집 밖(셀룰러)에서 ngrok 으로 보내려면 설정의 **셀룰러 데이터로도 전송**을 켜 두어야 합니다.
 
 처음 열면 사진 접근 권한을 묻습니다. **"전체 접근 허용"** 을 골라야 모든 사진을 보냅니다.
 http 내부 주소를 쓰면 "로컬 네트워크" 권한도 허용해 주세요.
@@ -110,3 +116,10 @@ http 내부 주소를 쓰면 "로컬 네트워크" 권한도 허용해 주세요
 | POST | `/api/phone/known` | `{device_id, asset_ids}` → 이미 받은 `asset_ids` |
 | PUT | `/api/phone/upload` | 본문 = 파일 그대로. 헤더 `X-Device-Id`, `X-Device-Name`, `X-Asset-Id`, `X-File-Name`, `X-Created-At`, `X-Content-Sha256` (퍼센트 인코딩 가능). 응답 `status`: `saved` / `duplicate` / `already` |
 | POST | `/api/phone/sync-done` | `{saved: n}` — n > 0 이면 사진 스캔 시작 |
+
+## 홈 화면 위젯 (가상 사무실 · 추천 사진)
+
+- **가상 사무실** (Small/Medium): 일하는 중·취침·퇴근 직원 수와 Pixel · Porter · Scribe 등 주요 직원 상태·역할·진행 문구, 마지막 갱신 시각
+- **추천 사진** (Small/Medium): `sort=weight` 선호도 추천 사진 썸네일(로컬 캐시)과 촬영일·대표 태그 한 줄 (민감 사진 제외)
+- App Group `group.com.myagent.photos` 로 메인 앱과 캐시를 나누고, 위젯 TimelineProvider 가 15분/30분마다 스스로 갱신합니다.
+- 위젯 타깃은 아직 `project.yml` 에 넣지 않았습니다. Xcode 에서 추가하는 **5단계**와 XcodeGen 설정 조각은 [WIDGET_SETUP.md](WIDGET_SETUP.md) 에 있습니다.

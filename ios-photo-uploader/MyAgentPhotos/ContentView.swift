@@ -31,6 +31,12 @@ struct ContentView: View {
                     LabeledContent("네트워크") {
                         Text(network.label).foregroundStyle(networkOK ? Color.primary : Color.orange)
                     }
+                    if settings.transport == .api {
+                        LabeledContent("연결 경로") {
+                            Text(uploader.routeLabel)
+                                .foregroundStyle(uploader.routeLabel.hasPrefix("외부") ? Color.blue : Color.primary)
+                        }
+                    }
                     LabeledContent("전송 방식", value: "\(settings.transport.label) · " + (settings.allowCellular ? "와이파이 + 데이터" : "와이파이에서만"))
                     LabeledContent("보관함", value: "\(uploader.totalAssets)개")
                     NavigationLink {
@@ -74,7 +80,7 @@ struct ContentView: View {
                     }
                     .disabled(!uploader.isAuthorized || settings.config == nil)
                 } footer: {
-                    Text("앱을 닫아도 맡긴 사진은 iOS가 이어서 보내고, 새 사진은 iOS가 틈날 때(주로 충전 중) 앱을 깨워 보냅니다. 앱 전환기에서 위로 쓸어 올려 강제 종료하면 다음에 열 때까지 멈춥니다.")
+                    Text("보관함 사진은 최신 촬영일 순으로 보냅니다. 앱을 닫아도 맡긴 사진은 iOS가 이어서 보내고, 새 사진은 iOS가 틈날 때(주로 충전 중) 앱을 깨워 보냅니다. 앱 전환기에서 위로 쓸어 올려 강제 종료하면 다음에 열 때까지 멈춥니다. 집 LAN에 닿지 않으면 외부(ngrok) 주소로 자동 전환합니다.")
                 }
             }
             .navigationTitle("myAgent 사진")

@@ -56,10 +56,42 @@ enum TransportKind: String, CaseIterable, Identifiable {
     }
 }
 
-/// myAgent 업로드 API 주소와 토큰
+/// myAgent 업로드 API 의 한 주소 (집 LAN 또는 외부 ngrok)
 struct APIEndpoint {
     let serverURL: URL
     let token: String
+    let isExternal: Bool     // true 면 ngrok-skip-browser-warning 헤더를 붙입니다
+}
+
+/// 집 LAN 주소와 외부(ngrok) 주소를 함께 가진 API 설정.
+/// 업로드·핑·서버 기록 조회 때 집 LAN 주소를 짧게 확인하고, 응답이 없으면 외부 주소로 자동 전환합니다.
+struct APIRoutes {
+    let localURL: URL?
+    let externalURL: URL?
+    let token: String
+
+    var hasAnyURL: Bool { localURL != nil || externalURL != nil }
+
+    func endpoint(_ url: URL, external: Bool) -> APIEndpoint {
+        APIEndpoint(serverURL: url, token: token, isExternal: external)
+    }
+
+    /// 주소 하나만 쓰는 경우(설정 확인 등)의 기본 주소: 집 LAN 먼저
+    var preferred: APIEndpoint? {
+        if let localURL { return endpoint(localURL, external: false) }
+        if let externalURL { return endpoint(externalURL, external: true) }
+        return nil
+    }
+
+    /// "https://host/" → URL. http/https 가 아니거나 호스트가 없으면 nil.
+    static func normalize(_ raw: String) -> URL? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while text.hasSuffix("/") { text.removeLast() }
+        guard !text.isEmpty, let url = URL(string: text),
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty else { return nil }
+        return url
+    }
 }
 
 /// SMB·SFTP·FTP 서버 접속 정보
@@ -76,7 +108,7 @@ struct RemoteConfig {
 /// 전송 한 번에 쓰는 설정 값 묶음
 struct UploadConfig {
     let transport: TransportKind
-    let api: APIEndpoint?       // myAgent 방식이면 필수. 다른 방식에서도 넣어 두면 전송 뒤 대시보드 스캔을 바로 요청
+    let api: APIRoutes?         // myAgent 방식이면 필수. 다른 방식에서도 넣어 두면 전송 뒤 대시보드 스캔을 바로 요청
     let remote: RemoteConfig?   // SMB·SFTP·FTP 방식이면 필수
     let allowCellular: Bool
     let includeVideos: Bool
@@ -89,8 +121,22 @@ final class AppSettings: ObservableObject {
     private let defaults = UserDefaults.standard
 
     @Published var transport: TransportKind { didSet { defaults.set(transport.rawValue, forKey: "transport") } }
-    @Published var serverURL: String { didSet { defaults.set(serverURL, forKey: "serverURL") } }
-    @Published var token: String { didSet { Keychain.set("token", token) } }
+    /// 집 LAN 주소 (예: https://192.168.0.21 또는 http://192.168.0.21:5000)
+    @Published var serverURL: String {
+        didSet { defaults.set(serverURL, forKey: "serverURL"); WidgetBridge.syncSettings() }
+    }
+    /// 집 밖에서 쓰는 외부(ngrok) 주소. 비워 두면 집 LAN 주소만 씁니다.
+    @Published var externalURL: String {
+        didSet { defaults.set(externalURL, forKey: "externalURL"); WidgetBridge.syncSettings() }
+    }
+    /// 업로드 API 기기 토큰 (PHONE_UPLOAD_TOKEN)
+    @Published var token: String {
+        didSet { Keychain.set("token", token); WidgetBridge.syncSettings() }
+    }
+    /// (선택) 위젯이 집 밖에서도 /api/office·/api/photos 를 읽을 때 쓰는 대시보드 접속 토큰 (텔레그램 링크의 ?token= 값)
+    @Published var dashboardToken: String {
+        didSet { Keychain.set("dashboardToken", dashboardToken); WidgetBridge.syncSettings() }
+    }
     @Published var remoteHost: String { didSet { defaults.set(remoteHost, forKey: "remoteHost") } }
     @Published var remotePort: String { didSet { defaults.set(remotePort, forKey: "remotePort") } }
     @Published var remoteUser: String { didSet { defaults.set(remoteUser, forKey: "remoteUser") } }
@@ -98,7 +144,9 @@ final class AppSettings: ObservableObject {
     @Published var smbShare: String { didSet { defaults.set(smbShare, forKey: "smbShare") } }
     @Published var remoteBase: String { didSet { defaults.set(remoteBase, forKey: "remoteBase") } }
     /// 기본값 false = 와이파이에서만 전송
-    @Published var allowCellular: Bool { didSet { defaults.set(allowCellular, forKey: "allowCellular") } }
+    @Published var allowCellular: Bool {
+        didSet { defaults.set(allowCellular, forKey: "allowCellular"); WidgetBridge.syncSettings() }
+    }
     @Published var includeVideos: Bool { didSet { defaults.set(includeVideos, forKey: "includeVideos") } }
     @Published var deviceName: String { didSet { defaults.set(deviceName, forKey: "deviceName") } }
     @Published var paused: Bool { didSet { defaults.set(paused, forKey: "paused") } }
@@ -107,7 +155,9 @@ final class AppSettings: ObservableObject {
     private init() {
         transport = TransportKind(rawValue: defaults.string(forKey: "transport") ?? "") ?? .api
         serverURL = defaults.string(forKey: "serverURL") ?? ""
+        externalURL = defaults.string(forKey: "externalURL") ?? WidgetShared.defaultExternalURL
         token = Keychain.get("token") ?? ""
+        dashboardToken = Keychain.get("dashboardToken") ?? ""
         remoteHost = defaults.string(forKey: "remoteHost") ?? ""
         remotePort = defaults.string(forKey: "remotePort") ?? ""
         remoteUser = defaults.string(forKey: "remoteUser") ?? ""
@@ -127,15 +177,18 @@ final class AppSettings: ObservableObject {
         }
     }
 
-    var apiEndpoint: APIEndpoint? {
-        var raw = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        while raw.hasSuffix("/") { raw.removeLast() }
+    /// 집 LAN 주소와 외부(ngrok) 주소, 기기 토큰. 주소가 하나도 없거나 토큰이 비면 nil.
+    var apiRoutes: APIRoutes? {
         let key = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty, !key.isEmpty, let url = URL(string: raw), url.scheme == "http" || url.scheme == "https" else {
-            return nil
-        }
-        return APIEndpoint(serverURL: url, token: key)
+        guard !key.isEmpty else { return nil }
+        let local = APIRoutes.normalize(serverURL)
+        let external = APIRoutes.normalize(externalURL)
+        guard local != nil || external != nil else { return nil }
+        return APIRoutes(localURL: local, externalURL: external, token: key)
     }
+
+    /// 주소 하나만 필요할 때(표시용): 집 LAN 주소 먼저
+    var apiEndpoint: APIEndpoint? { apiRoutes?.preferred }
 
     var remoteConfig: RemoteConfig? {
         guard transport != .api else { return nil }
@@ -153,7 +206,7 @@ final class AppSettings: ObservableObject {
 
     /// 지금 고른 방식으로 보낼 수 있으면 설정 묶음, 아니면 nil
     var config: UploadConfig? {
-        let api = apiEndpoint
+        let api = apiRoutes
         let remote = remoteConfig
         if transport == .api ? api == nil : remote == nil { return nil }
         let name = deviceName.trimmingCharacters(in: .whitespaces)
