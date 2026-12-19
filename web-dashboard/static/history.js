@@ -10,7 +10,7 @@
   const narrow = window.matchMedia('(max-width: 768px)');
   const $ = (id) => document.getElementById(id);
 
-  const state = { data: null, hidden: new Set(), form: null, pickToken: 0 };
+  const state = { data: null, hidden: new Set(), form: null, modalMode: null, pickToken: 0 };
 
   async function api(path, method = 'GET', body) {
     const send = () => fetch(`/api/history${path}`, body === undefined ? { method }
@@ -56,8 +56,9 @@
     return `${y}년${m ? ` ${m}월` : ''}${d ? ` ${d}일` : ''}`;
   }
 
-  // 만 나이. 생일이나 시점을 연도까지만 알면 틀릴 수 있어 '약'을 붙입니다
-  function ageLabel(birth, when) {
+  // 만 나이. 생일이나 시점을 연도까지만 알면 틀릴 수 있어 '약'을 붙입니다. 자동차는 출고일부터의 경과를 씁니다
+  function ageLabel(birth, when, kind = 'person') {
+    if (kind === 'car') return carAgeLabel(birth, when);
     if (!birth || yearOf(when) < yearOf(birth)) return '';
     const [b, w] = [dateParts(birth), dateParts(when)];
     const n = Math.min(b.length, w.length);
@@ -67,13 +68,26 @@
     return ` · ${exact ? '만' : '약'} ${age}세`;
   }
 
+  // 자동차 연식: 출고일부터 시점까지 경과 (' · 출고 2년차', ' · 출고 5개월')
+  function carAgeLabel(birth, when) {
+    if (!birth || yearOf(when) < yearOf(birth)) return '';
+    const [b, w] = [dateParts(birth), dateParts(when)];
+    const months = Math.max(0, (w[0] - b[0]) * 12 + ((w[1] || 1) - (b[1] || 1)));
+    if (months >= 12) return ` · 출고 ${Math.floor(months / 12)}년차`;
+    if (months > 0) return ` · 출고 ${months}개월`;
+    return ' · 출고';
+  }
+
   // ---------------------------------------------------------------- 그래프
 
-  // 세로선 이름표·좁은 화면용 짧은 이름. 사람은 끝 두 글자('박세진' → '세진'), '자동차'는 '차'
+  // 세로선 이름표·좁은 화면용 짧은 이름. 사람은 끝 두 글자('박세진' → '세진'),
+  // 자동차는 '자동차' → '차', 그 밖에는 앞쪽 세 글자까지('GLC220d' → 'GLC', '아반떼' → '아반떼')
   const SHORT_NAMES = { '자동차': '차' };
-  function shortName(name) {
-    const text = String(name || '');
-    return SHORT_NAMES[text] || text.slice(-2);
+  function shortName(name, kind = 'person') {
+    const text = String(name || '').trim();
+    if (SHORT_NAMES[text]) return SHORT_NAMES[text];
+    if (kind === 'car') return text.replace(/\s+/g, '').slice(0, 3) || '차';
+    return text.slice(-2);
   }
 
   function render() {
@@ -85,7 +99,7 @@
     const shown = events.filter((e) => e.people.some((id) => !state.hidden.has(id)));
     const box = $('historyGraph');
     if (!lanes.length) {
-      box.innerHTML = '<p class="home-empty">위에서 볼 사람을 골라 주세요.</p>';
+      box.innerHTML = '<p class="home-empty">위에서 볼 항목을 골라 주세요.</p>';
       return;
     }
 
@@ -139,10 +153,10 @@
       const x = laneX.get(p.id);
       const start = anchors.find((a) => a.birth === p.id);
       const top = start ? start.y : headH;
-      svg.push(`<text class="lane" x="${x}" y="18" fill="${p.color}">${escapeHtml(shortName(p.name))}</text>
+      svg.push(`<text class="lane" x="${x}" y="18" fill="${p.color}">${escapeHtml(shortName(p.name, p.kind))}</text>
         <line class="lane${start ? '' : ' unknown'}" x1="${x}" x2="${x}" y1="${top}" y2="${end.y}" stroke="${p.color}"/>
         <circle cx="${x}" cy="${end.y}" r="3" fill="${p.color}"/>`);
-      if (start) svg.push(`<circle class="birth" cx="${x}" cy="${top}" r="6" stroke="${p.color}"><title>${escapeHtml(p.name)} 태어남 ${dateLabel(p.birth)}</title></circle>`);
+      if (start) svg.push(`<circle class="birth" cx="${x}" cy="${top}" r="6" stroke="${p.color}"><title>${escapeHtml(p.name)} ${p.kind === 'car' ? '출고' : '태어남'} ${dateLabel(p.birth)}</title></circle>`);
     }
 
     const person = new Map(people.map((p) => [p.id, p]));
@@ -158,7 +172,7 @@
         ${photo}<div class="history-copy">
           <div class="history-date">${small ? dateParts(e.date).join('.') : dateLabel(e.date)}<button type="button" data-edit="${e.id}" aria-label="${escapeHtml(e.title)} 고치기">✏️</button></div>
           <b title="${escapeHtml(e.title)}">${escapeHtml(e.title)}</b>
-          <div class="history-who">${e.people.map((id) => person.get(id)).map((p) => `<span style="color:${p.color}">${small ? escapeHtml(shortName(p.name)) + ageLabel(p.birth, e.date).replace(/ · (만|약)/, '') : escapeHtml(p.name) + ageLabel(p.birth, e.date)}</span>`).join(' ')}</div>
+          <div class="history-who">${e.people.map((id) => person.get(id)).map((p) => `<span style="color:${p.color}">${small ? escapeHtml(shortName(p.name, p.kind)) + ageLabel(p.birth, e.date, p.kind).replace(/ · (만|약|출고)/, '') : escapeHtml(p.name) + ageLabel(p.birth, e.date, p.kind)}</span>`).join(' ')}</div>
           ${e.note ? `<p title="${escapeHtml(e.note)}">${escapeHtml(e.note)}</p>` : ''}</div></article>`);
     }
     const empty = shown.length ? '' : `<div class="history-empty" style="left:${cardX}px">
@@ -188,6 +202,7 @@
     modal.style.display = 'none';
     modal.innerHTML = '';
     state.form = null;
+    state.modalMode = null;
     state.pickToken++;
   }
 
@@ -196,19 +211,27 @@
     if (box) box.textContent = message;
   }
 
+  async function loadIfNeeded() {
+    if (state.data) return true;
+    try { state.data = await api(''); return true; } catch (e) { alert('❌ 연표를 불러오지 못했습니다: ' + e.message); return false; }
+  }
+
   // event: 고칠 시점. 새로 등록할 때는 { date, photo } 로 미리 채울 수 있습니다
   async function openForm(event = {}) {
     // 시점 등록·수정은 관리자만: 누르면 로그인 창부터 띄우고, 로그인하면 그대로 폼을 엽니다
     if (typeof ensureAdmin === 'function' && !(await ensureAdmin('가족 연표에 시점을 등록·수정·삭제하려면 관리자 로그인이 필요합니다.'))) return;
-    if (!state.data) {
-      try { state.data = await api(''); } catch (e) { alert('❌ 연표를 불러오지 못했습니다: ' + e.message); return; }
-    }
+    if (!(await loadIfNeeded())) return;
+    state.modalMode = 'event';
     state.form = { id: event.id || null, photo: event.photo || null, photoChanged: !event.id && Boolean(event.photo) };
     const picked = new Set(event.people || []);
+    const check = (p) => `<label class="history-check" style="--c:${p.color}">
+        <input type="checkbox" name="people" value="${p.id}"${picked.has(p.id) ? ' checked' : ''}> ${escapeHtml(p.name)}</label>`;
+    const group = (label, list) => list.length ? `<div class="history-check-group"><span class="history-check-label">${label}</span>${list.map(check).join('')}</div>` : '';
+    const persons = state.data.people.filter((p) => (p.kind || 'person') !== 'car');
+    const cars = state.data.people.filter((p) => (p.kind || 'person') === 'car');
     openModal(`<h3>${event.id ? '시점 고치기' : '시점 등록'}</h3>
       <label>날짜 <input name="date" required autocomplete="off" placeholder="2015-03-01 (2015-03, 2015도 됩니다)" value="${escapeHtml(event.date || '')}"></label>
-      <fieldset><legend>누구의 시점인가요?</legend>${state.data.people.map((p) => `<label class="history-check" style="--c:${p.color}">
-        <input type="checkbox" name="people" value="${p.id}"${picked.has(p.id) ? ' checked' : ''}> ${escapeHtml(p.name)}</label>`).join('')}</fieldset>
+      <fieldset><legend>어느 선에 놓을까요?</legend>${group('인물', persons)}${group('자동차', cars)}</fieldset>
       <label>제목 <input name="title" required maxlength="100" autocomplete="off" placeholder="결혼, 초등학교 입학" value="${escapeHtml(event.title || '')}"></label>
       <label>설명 <textarea name="note" rows="2" maxlength="2000">${escapeHtml(event.note || '')}</textarea></label>
       <div class="history-pick">
@@ -283,27 +306,52 @@
 
   async function openPeople() {
     if (typeof ensureAdmin === 'function' && !(await ensureAdmin('인물 이름·생일을 고치려면 관리자 로그인이 필요합니다.'))) return;
+    if (!(await loadIfNeeded())) return;
+    state.modalMode = 'people';
+    const people = state.data.people.filter((p) => (p.kind || 'person') !== 'car');
     openModal(`<h3>인물 설정</h3><p class="home-empty">생일을 넣으면 선이 태어난 날부터 시작하고, 시점마다 나이가 나옵니다.</p>
-      ${state.data.people.map((p) => `<div class="history-person-row" data-id="${p.id}" style="--c:${p.color}">
+      ${people.map((p) => `<div class="history-person-row" data-id="${p.id}" style="--c:${p.color}">
         <label>이름 <input name="name" required maxlength="20" autocomplete="off" value="${escapeHtml(p.name)}"></label>
         <label>생일 <input name="birth" autocomplete="off" placeholder="2015-03-01" value="${escapeHtml(p.birth || '')}"></label></div>`).join('')}
       <div class="history-person-row new" style="--c:#94a3b8">
-        <label>＋ 항목 추가 <input name="name" maxlength="20" autocomplete="off" placeholder="예: 집, 반려동물"></label>
+        <label>＋ 인물 추가 <input name="name" maxlength="20" autocomplete="off" placeholder="예: 부모님, 반려동물"></label>
         <label>생일 <input name="birth" autocomplete="off" placeholder="비워도 됩니다"></label></div>
       <p class="history-error" role="alert"></p>
       <div class="history-buttons"><button type="button" class="sub" data-close>취소</button><button type="submit">저장</button></div>`);
   }
 
-  async function savePeople() {
+  // 자동차 설정: 인물 설정과 같은 모양으로, kind === 'car' 인 선만 고칩니다
+  async function openCars() {
+    if (typeof ensureAdmin === 'function' && !(await ensureAdmin('자동차 이름·출고일을 고치려면 관리자 로그인이 필요합니다.'))) return;
+    if (!(await loadIfNeeded())) return;
+    state.modalMode = 'cars';
+    const cars = state.data.people.filter((p) => (p.kind || 'person') === 'car');
+    openModal(`<h3>자동차 설정</h3><p class="home-empty">출고·구입일을 넣으면 선이 그때부터 시작하고, 시점마다 연식·경과가 나옵니다.</p>
+      ${cars.map((p) => `<div class="history-person-row" data-id="${p.id}" style="--c:${p.color}">
+        <label>차종·이름 <input name="name" required maxlength="20" autocomplete="off" value="${escapeHtml(p.name)}"></label>
+        <label>출고일 <input name="birth" autocomplete="off" placeholder="2023-05-01" value="${escapeHtml(p.birth || '')}"></label></div>`).join('')}
+      <div class="history-person-row new" style="--c:#94a3b8">
+        <label>＋ 자동차 추가 <input name="name" maxlength="20" autocomplete="off" placeholder="예: GLC220d, 아반떼"></label>
+        <label>출고일 <input name="birth" autocomplete="off" placeholder="비워도 됩니다"></label></div>
+      <p class="history-error" role="alert"></p>
+      <div class="history-buttons"><button type="button" class="sub" data-close>취소</button><button type="submit">저장</button></div>`);
+  }
+
+  // 인물 설정·자동차 설정 저장: 고친 줄은 PUT, 새 줄은 kind 를 붙여 POST
+  async function saveLanes(kind) {
     const rows = [...modal.querySelectorAll('.history-person-row')];
     const collect = (r) => ({ name: r.querySelector('[name=name]').value.trim(), birth: r.querySelector('[name=birth]').value.trim() || null });
-    const people = rows.filter((r) => r.dataset.id).map((r) => ({ id: Number(r.dataset.id), ...collect(r) }));
+    const existing = rows.filter((r) => r.dataset.id).map((r) => ({ id: Number(r.dataset.id), ...collect(r), kind }));
     const added = rows.filter((r) => !r.dataset.id).map(collect).filter((p) => p.name);
-    state.data = await api('/people', 'PUT', { people });
-    for (const person of added) state.data = await api('/people', 'POST', person);
+    state.data = await api('/people', 'PUT', { people: existing });
+    for (const item of added) state.data = await api('/people', 'POST', { ...item, kind });
     closeModal();
     render();
   }
+
+  async function savePeople() { await saveLanes('person'); }
+
+  async function saveCars() { await saveLanes('car'); }
 
   modal.addEventListener('submit', async (ev) => {
     ev.preventDefault();
@@ -311,7 +359,9 @@
     button.disabled = true;
     showError('');
     try {
-      await (state.form ? saveEvent(ev.target) : savePeople());
+      if (state.modalMode === 'event') await saveEvent(ev.target);
+      else if (state.modalMode === 'cars') await saveCars();
+      else await savePeople();
     } catch (e) {
       showError(e.message);
       button.disabled = false;
@@ -357,7 +407,8 @@
     } else if (b.dataset.photo) openPhotoViewer(Number(b.dataset.photo));
     else if (b.dataset.edit) openForm(state.data.events.find((e) => e.id === Number(b.dataset.edit)));
     else if ('new' in b.dataset) openForm();
-    else if ('people' in b.dataset && state.data) openPeople();
+    else if ('people' in b.dataset) openPeople();
+    else if ('cars' in b.dataset) openCars();
   });
   narrow.addEventListener('change', () => { if (state.data) render(); });
 

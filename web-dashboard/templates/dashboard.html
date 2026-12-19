@@ -1316,6 +1316,8 @@
     .history-form fieldset { display: flex; flex-wrap: wrap; gap: 6px 14px; border: 0; padding: 0; }
     .history-form legend { font-size: 13px; color: #475569; margin-bottom: 4px; }
     .history-form .history-check { display: inline-flex; align-items: center; gap: 5px; font-size: 14px; color: #1f2937; border-bottom: 3px solid var(--c); }
+    .history-form .history-check-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; width: 100%; }
+    .history-form .history-check-label { flex: none; min-width: 42px; font-size: 12px; font-weight: 700; color: #94a3b8; }
     .history-form button { padding: 8px 14px; font-size: 13px; }
     .history-form button.sub { background: #e2e8f0; color: #334155; }
     .history-form button.danger { background: #dc2626; margin-right: auto; }
@@ -2265,12 +2267,13 @@
     <section class="tab-panel" id="tab-history">
       <div class="tab-heading">
         <h2>History</h2>
-        <p>우리 가족의 인생 연표입니다. 선은 한 사람의 시간, 점은 등록한 시점입니다.</p>
+        <p>우리 가족의 인생 연표입니다. 선은 한 사람·자동차의 시간, 점은 등록한 시점입니다.</p>
       </div>
       <div class="history-bar">
-        <div class="people" id="historyPeople" role="group" aria-label="보이는 사람"></div>
+        <div class="people" id="historyPeople" role="group" aria-label="보이는 항목"></div>
         <button type="button" data-new>＋ 시점 등록</button>
         <button type="button" data-people>👪 인물 설정</button>
+        <button type="button" data-cars>🚗 자동차 설정</button>
       </div>
       <div class="history-graph" id="historyGraph"><p class="home-empty">불러오는 중...</p></div>
     </section>

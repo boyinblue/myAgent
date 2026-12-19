@@ -14,13 +14,16 @@ from flask import Blueprint, jsonify, request
 
 import photos
 
-# 처음 한 번만 넣습니다. 이름과 생일은 화면의 '인물 설정'에서 고칩니다
+# 처음 한 번만 넣습니다. 이름과 생일은 화면의 '인물 설정'·'자동차 설정'에서 고칩니다
 DEFAULT_PEOPLE = [
-    ("가족 1", "#2563eb"), ("가족 2", "#db2777"), ("가족 3", "#16a34a"), ("가족 4", "#ea580c"),
-    ("자동차", "#0891b2"),
+    ("가족 1", "#2563eb", "person"), ("가족 2", "#db2777", "person"),
+    ("가족 3", "#16a34a", "person"), ("가족 4", "#ea580c", "person"),
+    ("자동차", "#0891b2", "car"),
 ]
+# 선의 종류: person 은 인물 설정, car 는 자동차 설정에서 고칩니다
+KINDS = ("person", "car")
 # 자동차 선은 이미 쓰던 DB에도 한 번만 들어갑니다 (history_meta 의 car_lane_seeded)
-CAR_LANE = ("자동차", "#0891b2")
+CAR_LANE = ("자동차", "#0891b2", "car")
 # 새 항목에 색을 따로 정하지 않으면 이미 쓰는 색을 피해 차례로 고릅니다
 PALETTE = ["#0891b2", "#7c3aed", "#be123c", "#0d9488", "#c2410c", "#4f46e5", "#a21caf", "#65a30d"]
 TITLE_MAX, NOTE_MAX, NAME_MAX = 100, 2000, 20
@@ -29,7 +32,8 @@ HISTORY_TABLES = ("history_people", "history_events", "history_event_people", "h
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS history_people (
-    id INTEGER PRIMARY KEY, name TEXT NOT NULL, birth TEXT, color TEXT NOT NULL);
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL, birth TEXT, color TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'person');
 CREATE TABLE IF NOT EXISTS history_events (
     id INTEGER PRIMARY KEY, date TEXT NOT NULL, title TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
     photo_sha256 TEXT, updated_at TEXT NOT NULL);
@@ -86,12 +90,27 @@ def _connect():
         HISTORY_TABLES)}
     if have != set(HISTORY_TABLES):
         conn.executescript(SCHEMA)
+    _migrate_kind(conn)
     if not conn.execute("SELECT 1 FROM history_people").fetchone():
-        conn.executemany("INSERT OR IGNORE INTO history_people (id, name, color) VALUES (?, ?, ?)",
-                         [(i, name, color) for i, (name, color) in enumerate(DEFAULT_PEOPLE, 1)])
+        conn.executemany("INSERT OR IGNORE INTO history_people (id, name, color, kind) VALUES (?, ?, ?, ?)",
+                         [(i, name, color, kind) for i, (name, color, kind) in enumerate(DEFAULT_PEOPLE, 1)])
         conn.commit()
     _seed_car_lane(conn)
     return conn
+
+
+def _migrate_kind(conn):
+    """kind 열이 없는 예전 DB 에 열을 더하고, 인물로 들어가 있던 '자동차' 선을 자동차로 옮깁니다."""
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(history_people)")}
+    changed = False
+    if "kind" not in columns:
+        conn.execute("ALTER TABLE history_people ADD COLUMN kind TEXT NOT NULL DEFAULT 'person'")
+        changed = True
+    cur = conn.execute("UPDATE history_people SET kind = 'car' WHERE name = ? AND kind = 'person'", (CAR_LANE[0],))
+    if cur.rowcount:
+        changed = True
+    if changed:
+        conn.commit()
 
 
 def _seed_car_lane(conn):
@@ -99,7 +118,7 @@ def _seed_car_lane(conn):
     if conn.execute("SELECT 1 FROM history_meta WHERE key = 'car_lane_seeded'").fetchone():
         return
     if not conn.execute("SELECT 1 FROM history_people WHERE name = ?", (CAR_LANE[0],)).fetchone():
-        conn.execute("INSERT INTO history_people (name, color) VALUES (?, ?)", CAR_LANE)
+        conn.execute("INSERT INTO history_people (name, color, kind) VALUES (?, ?, ?)", CAR_LANE)
     conn.execute("INSERT OR IGNORE INTO history_meta (key, value) VALUES ('car_lane_seeded', '1')")
     conn.commit()
 
@@ -135,8 +154,17 @@ def _color(value):
     return color
 
 
+def _kind(value, default):
+    kind = str(value or "").strip().lower()
+    if not kind:
+        return default
+    if kind not in KINDS:
+        raise BadInput("종류는 person(인물) 또는 car(자동차)만 쓸 수 있습니다.")
+    return kind
+
+
 def _people(conn):
-    return [dict(r) for r in conn.execute("SELECT id, name, birth, color FROM history_people ORDER BY id")]
+    return [dict(r) for r in conn.execute("SELECT id, name, birth, color, kind FROM history_people ORDER BY id")]
 
 
 def _snapshot(conn):
@@ -214,13 +242,14 @@ def api_history_event(event_id=None):
 
 @bp.route("/api/history/people", methods=["POST"])
 def api_history_person_new():
-    """새 항목(사람·자동차·집 등) 추가. body: {name, birth?, color?}"""
+    """새 항목(사람·자동차) 추가. body: {name, birth?, color?, kind?} — kind 기본값은 person"""
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
         raise BadInput("잘못된 요청입니다.")
     name = _text(body.get("name"), NAME_MAX, "이름", required=True)
     birth = parse_date(body["birth"]) if body.get("birth") else None
     color = _color(body["color"]) if body.get("color") else None
+    kind = _kind(body.get("kind"), "person")
     conn = _connect()
     try:
         if conn.execute("SELECT 1 FROM history_people WHERE name = ?", (name,)).fetchone():
@@ -228,8 +257,8 @@ def api_history_person_new():
         if not color:
             used = {r[0] for r in conn.execute("SELECT color FROM history_people")}
             color = next((c for c in PALETTE if c not in used), PALETTE[len(used) % len(PALETTE)])
-        person_id = conn.execute("INSERT INTO history_people (name, birth, color) VALUES (?, ?, ?)",
-                                 (name, birth, color)).lastrowid
+        person_id = conn.execute("INSERT INTO history_people (name, birth, color, kind) VALUES (?, ?, ?, ?)",
+                                 (name, birth, color, kind)).lastrowid
         conn.commit()
         return jsonify({"id": person_id, **_snapshot(conn)})
     finally:
@@ -238,17 +267,21 @@ def api_history_person_new():
 
 @bp.route("/api/history/people", methods=["PUT"])
 def api_history_people():
-    """이름·생일·색 고치기. body: {people: [{id, name, birth, color?}]}"""
+    """이름·생일·색(·종류) 고치기. body: {people: [{id, name, birth, color?, kind?}]}
+    color·kind 를 보내지 않으면 지금 것을 그대로 둡니다."""
     body = request.get_json(silent=True)
     items = body.get("people") if isinstance(body, dict) else None
     if not isinstance(items, list) or not all(isinstance(p, dict) for p in items):
         raise BadInput("잘못된 요청입니다.")
     rows = [(_text(p.get("name"), NAME_MAX, "이름", required=True),
              parse_date(p["birth"]) if p.get("birth") else None,
-             _color(p["color"]) if p.get("color") else None, p.get("id")) for p in items]
+             _color(p["color"]) if p.get("color") else None,
+             _kind(p.get("kind"), None), p.get("id")) for p in items]
     conn = _connect()
     try:
-        conn.executemany("UPDATE history_people SET name = ?, birth = ?, color = COALESCE(?, color) WHERE id = ?", rows)
+        conn.executemany(
+            "UPDATE history_people SET name = ?, birth = ?, color = COALESCE(?, color), kind = COALESCE(?, kind) WHERE id = ?",
+            rows)
         conn.commit()
         return jsonify(_snapshot(conn))
     finally:
