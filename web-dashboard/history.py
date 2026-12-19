@@ -29,22 +29,31 @@ CREATE TABLE IF NOT EXISTS history_event_people (
 """
 
 bp = Blueprint("history", __name__)
-_auth = {"is_authenticated": lambda: False}
+_auth = {"is_authenticated": lambda: False, "is_admin": lambda: False}
+ADMIN_REQUIRED_MESSAGE = "관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요."
+
+
+def _admin_required():
+    return jsonify({"error": ADMIN_REQUIRED_MESSAGE, "code": "admin_required"}), 403
 
 
 class BadInput(ValueError):
     pass
 
 
-def register_history_routes(app, is_authenticated):
+def register_history_routes(app, is_authenticated, is_admin=None):
     _auth["is_authenticated"] = is_authenticated
+    _auth["is_admin"] = is_admin or (lambda: False)
     app.register_blueprint(bp)
 
 
 @bp.before_request
 def _require_login():
+    # 열람(GET /api/history)은 로그인한 사람 누구나, 시점·인물 등록/수정/삭제는 관리자만
     if not _auth["is_authenticated"]():
         return jsonify({"error": "Unauthorized"}), 403
+    if request.method != "GET" and not _auth["is_admin"]():
+        return _admin_required()
 
 
 @bp.errorhandler(BadInput)

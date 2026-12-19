@@ -43,6 +43,15 @@ VIDEO_COMPAT_DIR = pix.PROJECT_ROOT / ".runtime" / "video_compat"
 
 bp = Blueprint("office", __name__)
 _auth = {"is_authenticated": lambda: False, "is_admin": lambda: False}
+ADMIN_REQUIRED_MESSAGE = "관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요."
+
+
+def _admin_required():
+    # admin_required: true 는 office.js 가 로그인 창을 띄우는 데 쓰는 기존 표시이고,
+    # code: "admin_required" 는 모든 API 가 함께 돌려주는 공통 표시입니다.
+    return jsonify({"error": ADMIN_REQUIRED_MESSAGE, "code": "admin_required", "admin_required": True}), 403
+
+
 _cache = {"at": 0.0, "data": None}
 _seen_busy = {}            # 직원 -> 마지막으로 작업 중인 것을 본 시각 (기록이 남지 않는 작업 보완)
 _called = {}               # 직원 -> 화면에서 부른 시각
@@ -185,7 +194,7 @@ def _disk_blockers(m, action):
 def api_disk_control():
     """디스크 켜기/끄기 (관리자). body: {name: "MyPassport", action: "on"|"sleep"|"detach"}"""
     if not _auth["is_authenticated"]() or not _auth["is_admin"]():
-        return jsonify({"error": "관리자 로그인이 필요합니다", "admin_required": True}), 403
+        return _admin_required()
     body = request.get_json(silent=True) or {}
     m = next((m for m in pix.load_config()["media"] if m.get("name") == body.get("name")), None)
     action = body.get("action")
@@ -475,15 +484,15 @@ def _call_scribe(conn):
     return True, f"동영상 {count:,}개 음성 인식을 시작했습니다."
 
 
-# 직원 -> (부르는 함수, 관리자만). 크롤러는 원래 화면에서 누구나 실행할 수 있는 작업입니다.
+# 직원 -> (부르는 함수, 관리자만). 자리를 눌러 일을 시작하는 것은 열람이 아니므로 모두 관리자만 할 수 있습니다.
 CALLS = {
-    "crawler": (_call_crawler, False),
+    "crawler": (_call_crawler, True),
     "pixel": (_call_pixel, True),
     "scout": (_call_scout, True),
     "reel": (_call_reel, True),
     "cloud": (_call_cloud, True),
-    "porter": (_call_porter, False),
-    "echo": (_call_echo, False),
+    "porter": (_call_porter, True),
+    "echo": (_call_echo, True),
     "scribe": (_call_scribe, True),
 }
 
@@ -492,12 +501,14 @@ CALLS = {
 def api_office_call():
     if not _auth["is_authenticated"]():
         return jsonify({"error": "Unauthorized"}), 403
+    if not _auth["is_admin"]():
+        return _admin_required()   # 자리를 눌러 일을 시작하는 것은 열람이 아니므로 관리자만
     key = (request.get_json(silent=True) or {}).get("key")
     if key not in CALLS:
         return jsonify({"error": "그런 직원이 없습니다."}), 404
     call, admin_only = CALLS[key]
     if admin_only and not _auth["is_admin"]():
-        return jsonify({"error": "관리자만 부를 수 있습니다.", "admin_required": True}), 403
+        return _admin_required()
     with _lock:
         working = next(s for s in _collect()["staff"] if s["key"] == key)["state"] == "working"
         if working:

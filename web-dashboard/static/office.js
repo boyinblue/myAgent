@@ -120,10 +120,17 @@ storageList.addEventListener('click', async (event) => {
   diskBusy = disk;
   renderStorage(lastStorage);
   try {
-    const resp = await fetch('/api/disks', {
+    const send = () => fetch('/api/disks', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: disk, action }),
     });
-    const data = await resp.json();
+    let resp = await send();
+    let data = await resp.json();
+    if (resp.status === 403 && data.code === 'admin_required' && window.adminLogin) {
+      // 세션이 끝난 채 눌렀을 때: 로그인 창을 띄우고 성공하면 한 번 더 시도합니다
+      if (!(await window.adminLogin(data.error))) throw new Error('관리자 로그인이 필요합니다.');
+      resp = await send();
+      data = await resp.json();
+    }
     if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
     lastStorage = lastStorage.map((s) => (s.name === disk
       ? { ...s, state: data.state, connected: data.state === 'on' || data.state === 'standby' } : s));
@@ -161,7 +168,7 @@ async function callStaff(key, name, afterLogin = false) {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key }),
     });
     const data = await resp.json();
-    needLogin = Boolean(data.admin_required) && !afterLogin;
+    needLogin = (data.code === 'admin_required' || Boolean(data.admin_required)) && !afterLogin;
     if (!needLogin) toast(`${name}: ${data.error || data.message}`);
     if (resp.ok) poll();
   } catch (e) {
@@ -170,8 +177,7 @@ async function callStaff(key, name, afterLogin = false) {
     calling.delete(key);
   }
   if (needLogin) {
-    toast('이 직원은 관리자만 부를 수 있습니다.');
-    if (await window.adminLogin()) callStaff(key, name, true);
+    if (await window.adminLogin('직원을 불러 일을 시작하려면 관리자 로그인이 필요합니다.')) callStaff(key, name, true);
   }
 }
 

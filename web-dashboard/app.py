@@ -390,6 +390,22 @@ def is_admin() -> bool:
     return bool(session.get('admin_authenticated'))
 
 
+# 열람(GET)은 로그인한 사람 누구나, 열람 외의 변경·쓰기·삭제·실행은 관리자만.
+# 비관리자가 관리자 전용 작업을 부르면 어느 화면에서나 같은 403 본문을 돌려줍니다.
+ADMIN_REQUIRED_MESSAGE = '관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.'
+
+
+def _admin_required():
+    return jsonify({'error': ADMIN_REQUIRED_MESSAGE, 'code': 'admin_required'}), 403
+
+
+def require_admin():
+    """관리자가 아니면 403 응답(admin_required)을, 관리자면 None 을 돌려줍니다."""
+    if not is_authenticated() or not is_admin():
+        return _admin_required()
+    return None
+
+
 def sensitive_seconds_left() -> int:
     """민감 사진을 볼 수 있는 남은 시간(초). 관리자가 아니거나 시간이 지났으면 0."""
     if not is_admin():
@@ -405,7 +421,7 @@ register_phone_routes(app, start_scan=_photos._start_scan, scan_running=_photos.
 from office import register_office_routes  # Dashboard 탭 사무실(서비스 작업 상태) API
 register_office_routes(app, is_authenticated, is_admin)
 from history import register_history_routes  # History 탭(가족 연표) API
-register_history_routes(app, is_authenticated)
+register_history_routes(app, is_authenticated, is_admin)
 from backup import register_backup_routes  # Settings 탭 Drive 백업·복원 API
 register_backup_routes(app, is_authenticated, is_admin)
 
@@ -499,8 +515,9 @@ def api_admin_logout():
 def api_sensitive_unlock():
     """민감 사진 2차 비밀번호 (관리자). 맞으면 SENSITIVE_UNLOCK_MINUTES 동안 민감 사진을 볼 수 있습니다.
     아직 정하지 않았으면 {password, setup: true} 로 처음 한 번 정합니다. 해시만 저장합니다."""
-    if not is_authenticated() or not is_admin():
-        return jsonify({'error': '관리자 로그인이 필요합니다.'}), 403
+    denied = require_admin()
+    if denied:
+        return denied
     body = request.get_json(silent=True) or {}
     supplied = str(body.get('password', ''))
     if denied := _insecure_transport():
@@ -547,8 +564,9 @@ def _service_restart_command(service: str) -> list[str] | None:
 
 @app.route('/api/admin/restart-service', methods=['POST'])
 def api_admin_restart_service():
-    if not is_authenticated() or not is_admin():
-        return jsonify({'error': 'Admin authentication required'}), 403
+    denied = require_admin()
+    if denied:
+        return denied
     service = str((request.get_json(silent=True) or {}).get('service', '')).strip().lower()
     command = _service_restart_command(service)
     if not command:
@@ -1537,8 +1555,13 @@ def api_day_notes_range():
 
 @app.route('/api/day-notes/<day>', methods=['GET', 'PUT'])
 def api_day_note(day):
-    """그날의 기록 읽기·저장. PUT body: {note}. 빈 내용으로 저장하면 지웁니다."""
-    if not is_authenticated():
+    """그날의 기록 읽기·저장. PUT body: {note}. 빈 내용으로 저장하면 지웁니다.
+    GET 은 로그인한 사람 누구나, PUT(저장·삭제)은 관리자만."""
+    if request.method == 'PUT':
+        denied = require_admin()
+        if denied:
+            return denied
+    elif not is_authenticated():
         return jsonify({'error': 'Unauthorized'}), 403
     day = _valid_day(day)
     if not day:
@@ -1763,9 +1786,10 @@ def api_keyword_posts():
 
 @app.route('/api/trigger-crawl', methods=['POST'])
 def api_trigger_crawl():
-    """크롤링 트리거 (이 PC에서 content-crawler 백그라운드 실행)"""
-    if not is_authenticated():
-        return jsonify({'error': 'Unauthorized'}), 403
+    """크롤링 트리거 (이 PC에서 content-crawler 백그라운드 실행, 관리자)"""
+    denied = require_admin()
+    if denied:
+        return denied
 
     body = request.get_json(silent=True) or {}
     target_url = str(body.get('url', '')).strip()
@@ -1815,11 +1839,10 @@ def api_crawl_progress():
 
 @app.route('/api/toggle-hide', methods=['POST'])
 def api_toggle_hide():
-    """포스트 숨김/표시 토글"""
-    if not is_authenticated():
-        return jsonify({'error': 'Unauthorized'}), 403
-    if not is_admin():
-        return jsonify({'error': 'Admin authentication required'}), 403
+    """포스트 숨김/표시 토글 (관리자)"""
+    denied = require_admin()
+    if denied:
+        return denied
 
     payload = request.get_json(silent=True) or {}
     post_id = payload.get('id')
@@ -1855,9 +1878,10 @@ def api_toggle_hide():
 
 @app.route('/api/chat', methods=['POST'])
 def api_chat():
-    """웹 대시보드에서 챗봇 질의를 처리합니다."""
-    if not is_authenticated():
-        return jsonify({'error': 'Unauthorized'}), 403
+    """웹 대시보드에서 챗봇 질의를 처리합니다 (자동화 실행이 섞일 수 있어 관리자만)."""
+    denied = require_admin()
+    if denied:
+        return denied
 
     payload = request.get_json(silent=True) or {}
     message = (payload.get('message') or '').strip()

@@ -96,6 +96,14 @@ def _unauthorized():
     return jsonify({"error": "Unauthorized"}), 403
 
 
+# 열람(GET)은 로그인한 사람 누구나, 열람 외의 변경·쓰기·삭제·실행은 관리자만 (서버가 최종으로 지키는 권한)
+ADMIN_REQUIRED_MESSAGE = "관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요."
+
+
+def _admin_required():
+    return jsonify({"error": ADMIN_REQUIRED_MESSAGE, "code": "admin_required"}), 403
+
+
 def _show_sensitive():
     return request.args.get("show_sensitive") == "1" and _auth["is_admin"]() and _auth["sensitive_unlocked"]()
 
@@ -924,7 +932,7 @@ def api_photo_analyze(photo_id):
     # 예전에는 {"error": "Unauthorized"} 만 돌려줘 화면에 'AI 분석 실패: Unauthorized' 로 보였습니다.
     # 어느 쪽 문제인지 알 수 있게 관리자 로그인 안내와 코드(admin_required)를 함께 돌려줍니다.
     if not _auth["is_authenticated"]() or not _auth["is_admin"]():
-        return jsonify({"error": "관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.", "code": "admin_required"}), 403
+        return _admin_required()
     body = request.get_json(silent=True) or {}
     engine, comment = body.get("engine") or "local", body.get("comment") or ""
     if engine not in ("local", "gemini") or not isinstance(comment, str):
@@ -1148,7 +1156,7 @@ def api_photo_image(photo_id):
 def api_photo_sensitive():
     """민감 사진 지정/해제 (관리자). body: {ids: [...], sensitive: true} 또는 {folder: "SSD:Pictures/x", sensitive: true}"""
     if not _auth["is_authenticated"]() or not _auth["is_admin"]():
-        return jsonify({"error": "관리자 로그인이 필요합니다"}), 403
+        return _admin_required()
     body = request.get_json(silent=True) or {}
     sensitive = 1 if body.get("sensitive", True) else 0
     if not sensitive and not _auth["sensitive_unlocked"]():  # 해제하면 누구나 볼 수 있게 되므로 보기와 같은 권한이 필요
@@ -1214,7 +1222,7 @@ def api_photo_unmark_non_people():
 
 def _require_admin():
     if not _auth["is_authenticated"]() or not _auth["is_admin"]():
-        return jsonify({"error": "관리자 로그인이 필요합니다"}), 403
+        return _admin_required()
     return None
 
 
@@ -1556,9 +1564,10 @@ def api_photo_auto_log():
 
 @bp.route("/api/photos/<int:photo_id>/like", methods=["POST"])
 def api_photo_like(photo_id):
-    """좋아요 표시/해제 (로그인한 사용자). body: {liked: true|false}. 사진 내용(sha256) 기준이라 사본 모두에 적용."""
-    if not _auth["is_authenticated"]():
-        return _unauthorized()
+    """좋아요 표시/해제 (관리자). body: {liked: true|false}. 사진 내용(sha256) 기준이라 사본 모두에 적용."""
+    denied = _require_admin()
+    if denied:
+        return denied
     liked = 1 if (request.get_json(silent=True) or {}).get("liked", True) else 0
     conn, _ = _db()
     if conn is None:
@@ -1632,11 +1641,12 @@ def _clean_links(raw):
 
 @bp.route("/api/photos/<int:photo_id>/notes", methods=["PUT"])
 def api_photo_notes(photo_id):
-    """설명·태그·관련 링크 저장 (로그인한 사용자). body: {note, tags: [..], links: [{url, title}]}.
+    """설명·태그·관련 링크 저장 (관리자). body: {note, tags: [..], links: [{url, title}]}.
     보낸 값으로 통째로 바꿉니다. 사진 내용(sha256) 기준이라 사본 모두에 적용됩니다.
     AI 가 붙인 태그와 같은 태그를 넣으면 사람이 붙인 태그로 바뀌어 AI 재분석에도 남습니다."""
-    if not _auth["is_authenticated"]():
-        return _unauthorized()
+    denied = _require_admin()
+    if denied:
+        return denied
     body = request.get_json(silent=True) or {}
     note = str(body.get("note") or "").strip()
     if len(note) > NOTE_MAX:
@@ -1705,11 +1715,12 @@ def _clean_taken_at(raw):
 
 @bp.route("/api/photos/<int:photo_id>/taken-at", methods=["POST"])
 def api_photo_taken_at(photo_id):
-    """촬영일 고치기·지우기 (로그인한 사용자: 설명·태그와 같은 권한).
+    """촬영일 고치기·지우기 (관리자).
     body: {taken_at: null | "" | "YYYY-MM-DD" | "YYYY-MM-DD HH:MM(:SS)"}. null·빈 값이면 촬영일을 지웁니다.
     사진 index DB 의 값만 바꾸고 원본 파일 EXIF 는 그대로 둡니다. 사진 내용(sha256) 기준이라 사본 모두에 적용됩니다."""
-    if not _auth["is_authenticated"]():
-        return _unauthorized()
+    denied = _require_admin()
+    if denied:
+        return denied
     body = request.get_json(silent=True) or {}
     if "taken_at" not in body:
         return jsonify({"error": "taken_at 값을 보내 주세요 (지우려면 null)"}), 400
@@ -1765,9 +1776,10 @@ def _visible_shas(conn, ids):
 
 @bp.route("/api/photos/bulk/tags", methods=["POST"])
 def api_photo_bulk_tags():
-    """선택한 사진에 태그 붙이기/떼기 (로그인한 사용자). body: {ids, add: [...], remove: [...]}"""
-    if not _auth["is_authenticated"]():
-        return _unauthorized()
+    """선택한 사진에 태그 붙이기/떼기 (관리자). body: {ids, add: [...], remove: [...]}"""
+    denied = _require_admin()
+    if denied:
+        return denied
     body = request.get_json(silent=True) or {}
     try:
         ids = _bulk_ids(body)
@@ -1794,9 +1806,10 @@ def api_photo_bulk_tags():
 
 @bp.route("/api/photos/bulk/like", methods=["POST"])
 def api_photo_bulk_like():
-    """선택한 사진 좋아요/취소 (로그인한 사용자). body: {ids, liked: true|false}"""
-    if not _auth["is_authenticated"]():
-        return _unauthorized()
+    """선택한 사진 좋아요/취소 (관리자). body: {ids, liked: true|false}"""
+    denied = _require_admin()
+    if denied:
+        return denied
     body = request.get_json(silent=True) or {}
     try:
         ids = _bulk_ids(body)
@@ -1916,7 +1929,11 @@ def api_photo_file_move(file_id):
 @bp.route("/api/photos/day-tags/<day>", methods=["GET", "PUT"])
 def api_photo_day_tags(day):
     """날짜 태그: 그날 찍은 사진 모두에 붙는 태그. PUT body: {tags: [...]} 로 통째로 바꿉니다.
-    빠진 태그는 그날 사진에서도 뗍니다 (사람이 붙인 태그만). 새로 스캔된 그날 사진에도 붙습니다."""
+    빠진 태그는 그날 사진에서도 뗍니다 (사람이 붙인 태그만). 새로 스캔된 그날 사진에도 붙습니다.
+    GET 은 로그인한 사람 누구나, PUT 은 관리자만."""
+    denied = _require_admin() if request.method == "PUT" else None
+    if denied:
+        return denied
     if not _auth["is_authenticated"]():
         return _unauthorized()
     try:
@@ -1989,7 +2006,7 @@ def api_photo_day_summary(day):
     except (TypeError, ValueError):
         return jsonify({"error": "날짜는 YYYY-MM-DD 형식이어야 합니다"}), 400
     if request.method == "POST" and not _auth["is_admin"]():
-        return jsonify({"error": "관리자 로그인이 필요합니다", "code": "admin_required"}), 403
+        return _admin_required()
     conn, _ = _db()
     if conn is None:
         return jsonify({"date": day, "summary": None, "photo_count": 0, "current_photo_count": 0,

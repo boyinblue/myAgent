@@ -26,8 +26,10 @@ def register_backup_routes(app, is_authenticated, is_admin):
 
 @bp.before_request
 def _require_admin():
+    # Settings 탭의 백업·복원은 처음부터 관리자 전용 화면입니다 (열람 포함 관리자만).
     if not _auth["is_authenticated"]() or not _auth["is_admin"]():
-        return jsonify({"error": "Admin authentication required"}), 403
+        return jsonify({"error": "관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.",
+                        "code": "admin_required"}), 403
     if os.name == "nt" or not shutil.which("rclone"):
         return jsonify({"error": "이 PC에는 rclone 이 없어 Drive 백업을 쓸 수 없습니다."}), 409
 

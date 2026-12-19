@@ -311,7 +311,17 @@
     .photo-tag-card .mine { display: inline-block; background: #dcfce7; color: #166534; border-radius: 8px; padding: 0 6px; font-size: 11px; margin-left: 4px; }
     #tab-day { padding: 20px 30px 30px; background: #f8fafc; }
     .day-header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 16px; }
-    .day-header h2 { margin: 0 8px; font-size: 22px; }
+    .day-header h2 { margin: 0; font-size: 22px; }
+    /* 날짜 제목 자체가 날짜 변경 버튼입니다: 날짜가 화면에 한 번만 보이고, 제목을 누르면 달력이 열립니다.
+       실제 date 입력칸은 투명하게 숨겨 두고 showPicker() 로 열며, 미지원 기기에서는 이 칸이 제목 위로 올라옵니다 */
+    .day-picker { position: relative; display: inline-flex; align-items: center; margin: 0 8px; }
+    .day-title-btn { font: inherit; color: inherit; background: transparent; border: 0; border-radius: 8px; padding: 2px 6px;
+      margin: 0; cursor: pointer; line-height: 1.25; }
+    .day-title-btn:hover { color: #4f46e5; text-decoration: underline; text-underline-offset: 3px; }
+    .day-title-btn:focus-visible { outline: 2px solid #a5b4fc; outline-offset: 2px; color: #4f46e5; text-decoration: underline; text-underline-offset: 3px; }
+    .day-picker input[type="date"] { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; border: 0;
+      opacity: 0; pointer-events: none; }
+    .day-picker.fallback input[type="date"] { pointer-events: auto; z-index: 2; cursor: pointer; }
     .day-section { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; }
     .day-section h3 { margin: 0 0 10px; font-size: 16px; display: flex; align-items: center; gap: 8px; }
     .day-section h3 .count { color: #64748b; font-size: 13px; font-weight: normal; }
@@ -1426,6 +1436,14 @@
         min-height: 64px;
       }
 
+      /* 날짜 페이지: 날짜 제목 한 번 + 앞뒤 이동 버튼이 한 줄에 들어가도록 헤더를 줄입니다 */
+      #tab-day { padding: 12px 10px 24px; }
+      .day-header { gap: 6px; margin-bottom: 12px; }
+      .day-header h2 { font-size: 17px; white-space: nowrap; }
+      .day-header button { padding: 5px 8px; font-size: 12px; }
+      .day-picker { margin: 0 2px; }
+      .day-title-btn { padding: 2px 3px; }
+
       /* 사진 탭: 여백을 줄이고 제목·요약 카드를 슬림하게 */
       #tab-photos .tab-heading { padding: 12px 10px 4px; }
       #tab-photos .tab-heading h2 { font-size: 20px; }
@@ -1655,9 +1673,11 @@
       <div class="day-header">
         <button type="button" onclick="backToCalendar()">← 달력</button>
         <button type="button" onclick="moveDay(-1)">‹ 전날</button>
-        <h2 id="dayTitle">-</h2>
+        <div class="day-picker">
+          <h2 class="day-title"><button type="button" id="dayTitleBtn" class="day-title-btn" onclick="openDayPicker()" title="클릭하여 날짜 변경" aria-label="클릭하여 날짜 변경"><span id="dayTitle">-</span></button></h2>
+          <input type="date" id="dayPicker" onchange="openDayPage(this.value)" onblur="this.parentElement.classList.remove('fallback')" aria-label="다른 날짜로 이동" tabindex="-1">
+        </div>
         <button type="button" onclick="moveDay(1)">다음날 ›</button>
-        <input type="date" id="dayPicker" onchange="openDayPage(this.value)">
       </div>
       <div class="day-notes-grid">
         <div class="day-section">
@@ -2161,7 +2181,7 @@
   // 사진 상세보기의 관리자 전용 버튼(회전·이름 변경·폴더 이동·민감 지정·삭제·텔레그램 보내기·AI 분석)을
   // 누를 때: 관리자가 아니면 관리자 로그인 창부터 띄우고, 로그인하면 누른 동작을 그대로 이어서 실행합니다.
   // 실제 API 권한은 서버가 그대로 지킵니다 (관리자가 아니면 403).
-  async function ensurePhotoAdmin() {
+  async function ensurePhotoAdmin(text) {
     let staleAdmin = false;
     if (photoState.admin) {
       // 방금 확인한 상태면 그대로 통과. 30초가 지났으면 서버의 실제 관리자 세션을 먼저 봅니다
@@ -2171,7 +2191,7 @@
       if (photoState.admin) return true;
       staleAdmin = true;   // 화면은 관리자였는데 서버 세션은 이미 끝났음
     }
-    const ok = await adminLogin('관리자 로그인이 필요합니다. 사진의 회전·이름 변경·폴더 이동·민감 지정·삭제·텔레그램 보내기·AI 분석은 관리자만 할 수 있습니다.');
+    const ok = await adminLogin(text || '관리자 로그인이 필요합니다. 사진의 회전·이름 변경·폴더 이동·민감 지정·삭제·텔레그램 보내기·AI 분석은 관리자만 할 수 있습니다.');
     if (!ok) {
       if (staleAdmin) onPhotoAdminLost();
       return false;
@@ -2180,6 +2200,10 @@
     if (photoState.initialized) { loadPhotoFacets(); reloadPhotos(); loadPhotoAutoLog(true); }
     return true;
   }
+
+  // 사진 화면 밖(그날의 기록·그날 태그·History 등)의 관리자 작업 버튼도 같은 로그인 창·같은 관리자 세션을 씁니다.
+  // 로그인에 성공하면 true 를 돌려주어 누른 동작을 그대로 이어서 실행합니다.
+  function ensureAdmin(text) { return ensurePhotoAdmin(text); }
 
   // 민감 사진을 볼 수 있으면 true. 잠겨 있으면 관리자 로그인과 2차 비밀번호를 차례로 받습니다
   async function unlockSensitive() {
@@ -2891,6 +2915,20 @@
     openDayPage(formatYmd(d));
   }
 
+  // 날짜 제목을 누르면: 숨겨 둔 실제 날짜 입력칸의 달력을 엽니다.
+  // showPicker() 를 지원하는 브라우저는 그것으로, 아니면 투명 입력칸을 제목 위로 올려 직접 누르게 합니다.
+  function openDayPicker() {
+    const input = document.getElementById('dayPicker');
+    if (!input) return;
+    if (typeof input.showPicker === 'function') {
+      try { input.showPicker(); return; } catch (e) { /* 사용자 동작 밖 호출 등 → 아래 fallback */ }
+    }
+    const wrap = input.closest('.day-picker');
+    if (wrap) wrap.classList.add('fallback');
+    input.focus();
+    try { input.click(); } catch (e) { /* 무시 */ }
+  }
+
   function backToCalendar() {
     const d = new Date(dayState.date + 'T00:00:00');
     calendarYear = d.getFullYear();
@@ -2927,7 +2965,8 @@
       (dayState.noteUpdated ? ` <span style="color:#94a3b8;font-size:12px;">${escapeHtml(dayState.noteUpdated.replace('T', ' ').slice(0, 16))} 저장</span>` : '');
   }
 
-  function editDayNote() {
+  async function editDayNote() {
+    if (!(await ensureAdmin('그날의 기록을 쓰려면 관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.'))) return;   // 로그인 전이면 관리자 로그인 창부터 띄웁니다 (로그인하면 그대로 편집을 엽니다)
     document.getElementById('dayNote').innerHTML = `<div class="day-note-edit">
       <textarea id="dayNoteInput" maxlength="20000" placeholder="이 날 있었던 일, 생각, 메모">${escapeHtml(dayState.note)}</textarea>
       <div style="display:flex;gap:6px;margin-top:6px;">
@@ -2942,9 +2981,8 @@
     const btn = document.getElementById('dayNoteSave');
     btn.disabled = true;
     try {
-      const resp = await fetch(`/api/day-notes/${date}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      const { resp, data } = await adminSend(`/api/day-notes/${date}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ note: document.getElementById('dayNoteInput').value }) });
-      const data = await readApiJson(resp);
       if (!resp.ok) throw new Error(data.error || resp.status);
       if (dayState.date !== date) return;
       dayState.note = data.note || '';
@@ -3057,7 +3095,8 @@
     openPhotoTag(tag);
   }
 
-  function editDayTags() {
+  async function editDayTags() {
+    if (!(await ensureAdmin('그날 태그를 고치려면 관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.'))) return;   // 로그인 전이면 관리자 로그인 창부터 띄웁니다 (로그인하면 그대로 편집을 엽니다)
     document.getElementById('dayTags').innerHTML = `<span style="color:#64748b;">🏷 그날 태그</span>
       <input type="text" id="dayTagsInput" placeholder="여행, 부산, 가족 — 그날 찍은 사진 모두에 붙습니다" value="${escapeHtml((dayState.tags || []).join(', '))}"
         onkeydown="if(event.key==='Enter') saveDayTags(); if(event.key==='Escape') renderDayTags();">
@@ -3069,8 +3108,7 @@
     const date = dayState.date;
     const tags = document.getElementById('dayTagsInput').value.split(',').map((t) => t.trim()).filter(Boolean);
     try {
-      const resp = await fetch(`/api/photos/day-tags/${date}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tags }) });
-      const data = await readApiJson(resp);
+      const { resp, data } = await adminSend(`/api/photos/day-tags/${date}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tags }) });
       if (!resp.ok) throw new Error(data.error || resp.status);
       if (dayState.date !== date) return;
       dayState.tags = data.tags;
@@ -3433,6 +3471,7 @@
   }
 
   async function triggerCrawl() {
+    if (!(await ensurePhotoAdmin())) return;   // 크롤링 실행은 관리자만
     const urlInput = document.getElementById('crawlUrlInput');
     const targetUrl = urlInput ? urlInput.value.trim() : '';
     const confirmMsg = targetUrl
@@ -4785,10 +4824,34 @@
   }
 
   async function postJson(url, body) {
-    const resp = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-    const data = await readApiJson(resp);
+    const send = () => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    let resp = await send();
+    let data = await readApiJson(resp, { authResync: false });
+    if (resp.status === 403 && data.code === 'admin_required') {   // 세션이 끝난 사이 눌렀을 때: 재로그인 후 한 번 더
+      if (await adminLogin('관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.')) {
+        await refreshPhotoAdmin({ skipViews: true });
+        resp = await send();
+        data = await readApiJson(resp, { authResync: false });
+      }
+    }
     if (!resp.ok) throw new Error(data.error || resp.status);
     return data;
+  }
+
+  // 관리자 전용 저장·변경 요청: 서버가 403 admin_required 를 돌려주면(세션이 끝난 사이 등)
+  // alert 로 튕기지 않고 로그인 창을 띄운 뒤, 로그인하면 같은 요청을 한 번 더 보냅니다.
+  async function adminSend(url, options, loginText) {
+    const send = () => fetch(url, options);
+    let resp = await send();
+    let data = await readApiJson(resp, { authResync: false });
+    if (resp.status === 403 && data.code === 'admin_required') {
+      if (await adminLogin(loginText || '관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.')) {
+        await refreshPhotoAdmin({ skipViews: true });
+        resp = await send();
+        data = await readApiJson(resp, { authResync: false });
+      }
+    }
+    return { resp, data };
   }
 
   function allPhotosLiked(ids) {
@@ -4796,6 +4859,7 @@
   }
 
   async function bulkLikeSelected() {
+    if (!(await ensurePhotoAdmin())) return;
     const ids = [...photoState.selected];
     const allLiked = allPhotosLiked(ids);
     try {
@@ -4814,6 +4878,7 @@
   }
 
   async function bulkTagSelected() {
+    if (!(await ensurePhotoAdmin())) return;
     const ids = [...photoState.selected];
     const input = prompt(`고른 사진 ${ids.length}장에 붙일 태그 (쉼표로 구분)\n앞에 - 를 붙이면 그 태그를 뗍니다. 예: 여행, 부산, -회사`);
     if (input === null) return;
@@ -4831,6 +4896,7 @@
   }
 
   async function bulkDeleteSelected() {
+    if (!(await ensurePhotoAdmin())) return;
     const ids = [...photoState.selected];
     if (!confirm(`고른 사진 ${ids.length}장을 삭제할까요?\n\n사진의 모든 사본 파일을 각 매체의 정리함(.photo_trash)으로 옮깁니다.\n🛠 사진 관리 → 🗑 휴지통에서 되돌릴 수 있습니다.`)) return;
     try {
@@ -4941,7 +5007,8 @@
       </span></dd>`;
   }
 
-  function editPhotoTakenAt(id) {
+  async function editPhotoTakenAt(id) {
+    if (!(await ensurePhotoAdmin())) return;   // 로그인 전이면 관리자 로그인 창부터 (로그인하면 그대로 편집을 엽니다)
     const dd = document.getElementById('photoTakenAtRow');
     if (!dd) return;
     const s = photoState.viewerTakenAt || '';
@@ -4957,6 +5024,7 @@
   }
 
   async function savePhotoTakenAt(id) {
+    if (!(await ensurePhotoAdmin())) return;
     const dateEl = document.getElementById('photoTakenAtDate');
     const timeEl = document.getElementById('photoTakenAtTime');
     const btn = document.getElementById('photoTakenAtSave');
@@ -4977,6 +5045,7 @@
   }
 
   async function deletePhotoTakenAt(id) {
+    if (!(await ensurePhotoAdmin())) return;
     if (!confirm('촬영일을 지울까요?\n\n사진 index DB에서만 지우고, 원본 파일의 EXIF는 그대로 둡니다.')) return;
     let data;
     try {
@@ -5019,7 +5088,8 @@
       <button type="button" onclick="this.parentElement.remove()" title="이 링크 빼기">✕</button></div>`;
   }
 
-  function editPhotoNotes() {
+  async function editPhotoNotes() {
+    if (!(await ensurePhotoAdmin())) return;   // 로그인 전이면 관리자 로그인 창부터 (로그인하면 그대로 편집을 엽니다)
     const n = photoState.viewerNotes;
     const box = document.getElementById('photoNotesBox');
     if (!n || !box) return;
@@ -5054,8 +5124,8 @@
     btn.disabled = true;
     let data;
     try {
-      const resp = await fetch(`/api/photos/${n.id}/notes`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-      data = await readApiJson(resp);
+      const { resp, data: saved } = await adminSend(`/api/photos/${n.id}/notes`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      data = saved;
       if (!resp.ok) throw new Error(data.error || resp.status);
     } catch (e) {
       alert('❌ 저장하지 못했습니다: ' + e.message);
@@ -5415,11 +5485,11 @@
   setupPhotoTips();
 
   async function toggleLike(id) {
+    if (!(await ensureAdmin('좋아요는 관리자만 바꿀 수 있습니다. 로그인한 뒤 다시 시도해 주세요.'))) return;   // 좋아요도 기록을 바꾸는 작업이라 관리자만 (로그인 전이면 로그인 창부터)
     photoState.liked = photoState.liked || {};
     const cell = document.querySelector(`.photo-cell[data-id="${id}"]`);
     const current = id in photoState.liked ? photoState.liked[id] : !!(cell && cell.classList.contains('liked'));
-    const resp = await fetch(`/api/photos/${id}/like`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ liked: !current }) });
-    const data = await readApiJson(resp);
+    const { resp, data } = await adminSend(`/api/photos/${id}/like`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ liked: !current }) });
     if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
     photoState.liked[id] = data.liked;
     document.querySelectorAll(`.photo-cell[data-id="${id}"]`).forEach((c) => {
@@ -6079,6 +6149,7 @@
   }
 
   async function markPhotos(ids, sensitive, folder = null) {
+    if (!(await ensurePhotoAdmin())) return false;   // 민감 지정·해제는 관리자만
     if (!sensitive && !(await unlockSensitive())) return false;   // 해제하면 누구나 볼 수 있게 되므로 2차 비밀번호가 필요합니다
     const body = folder ? { folder, sensitive } : { ids, sensitive };
     const resp = await fetch('/api/photos/sensitive', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });

@@ -13,9 +13,17 @@
   const state = { data: null, hidden: new Set(), form: null, pickToken: 0 };
 
   async function api(path, method = 'GET', body) {
-    const resp = await fetch(`/api/history${path}`, body === undefined ? { method }
+    const send = () => fetch(`/api/history${path}`, body === undefined ? { method }
       : { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-    const data = await readApiJson(resp);
+    let resp = await send();
+    let data = await readApiJson(resp, { authResync: false });
+    if (method !== 'GET' && resp.status === 403 && data.code === 'admin_required') {
+      // 열람은 로그인한 사람 누구나, 시점·인물 등록/수정/삭제는 관리자만 — 로그인 창을 띄우고 성공하면 이어서 저장합니다
+      if (await adminLogin('가족 연표에 시점을 등록·수정·삭제하려면 관리자 로그인이 필요합니다.')) {
+        resp = await send();
+        data = await readApiJson(resp, { authResync: false });
+      }
+    }
     if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
     return data;
   }
@@ -183,6 +191,8 @@
 
   // event: 고칠 시점. 새로 등록할 때는 { date, photo } 로 미리 채울 수 있습니다
   async function openForm(event = {}) {
+    // 시점 등록·수정은 관리자만: 누르면 로그인 창부터 띄우고, 로그인하면 그대로 폼을 엽니다
+    if (typeof ensureAdmin === 'function' && !(await ensureAdmin('가족 연표에 시점을 등록·수정·삭제하려면 관리자 로그인이 필요합니다.'))) return;
     if (!state.data) {
       try { state.data = await api(''); } catch (e) { alert('❌ 연표를 불러오지 못했습니다: ' + e.message); return; }
     }
@@ -264,7 +274,8 @@
     reveal(data.id);
   }
 
-  function openPeople() {
+  async function openPeople() {
+    if (typeof ensureAdmin === 'function' && !(await ensureAdmin('인물 이름·생일을 고치려면 관리자 로그인이 필요합니다.'))) return;
     openModal(`<h3>인물 설정</h3><p class="home-empty">생일을 넣으면 선이 태어난 날부터 시작하고, 시점마다 나이가 나옵니다.</p>
       ${state.data.people.map((p) => `<div class="history-person-row" data-id="${p.id}" style="--c:${p.color}">
         <label>이름 <input name="name" required maxlength="20" autocomplete="off" value="${escapeHtml(p.name)}"></label>
