@@ -135,6 +135,8 @@
     .photo-cell .photo-cap b, .photo-cell .photo-cap span { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .photo-cell .photo-cap b { font-size: 12px; font-weight: 600; }
     .photo-cell .photo-cap span { opacity: 0.85; font-size: 10px; }
+    /* 모바일 'N년 전 오늘' 카드 아래 한 줄 캡션 (데스크톱에서는 기존 .photo-cap 그대로, 이 요소는 숨김) */
+    .photo-cell .photo-cap-short { display: none; }
     .photo-cell .photo-badge { position: absolute; top: 4px; right: 4px; background: rgba(15,23,42,0.75); color: #fff; font-size: 11px; padding: 1px 6px; border-radius: 10px; }
     .photo-cell.sensitive { outline: 3px solid #dc2626; }
     .photo-cell.best { outline: 3px solid #f59e0b; }
@@ -518,6 +520,12 @@
       align-items: center;
       gap: 12px;
       padding: 16px 30px;
+    }
+
+    .health-toolbar-actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
     }
 
     .health-grid {
@@ -1468,6 +1476,48 @@
       #photoMainPanel #photoTagFilters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       #photoTagQuery { grid-column: 1 / -1; }
       #photoMainPanel .photo-tag-mine { grid-column: 1 / -1; }
+
+      /* 사진 썸네일: 좁은 3열 칸에서 사진(얼굴)을 가리던 오버레이를 걷어내고 사진 중심으로 보여 줍니다
+         - 태그·날짜 캡션(.photo-cap)은 사진 위에 덮지 않음
+         - 선택 동그라미(.photo-check)는 선택 중(.selecting / .selected)이거나 '☑ 선택' 모드(.photo-pick)일 때만
+         - 좋아요 하트·민감 자물쇠는 지정된(.on) 사진에만 작은 아이콘으로 */
+      .photo-cell .photo-cap { display: none; }
+      .photo-cell .photo-check { display: none; top: 3px; left: 3px; width: 22px; height: 22px; font-size: 12px; line-height: 18px; }
+      body.selecting .photo-cell .photo-check,
+      body.photo-pick .photo-cell .photo-check,
+      .photo-cell.selected .photo-check { display: block; }
+      .photo-cell .photo-like-btn { display: none; left: auto; right: 4px; bottom: 4px; padding: 1px; }
+      .photo-cell .photo-like-btn.on { display: block; }
+      .photo-cell .photo-like-btn .heart { width: 14px; height: 14px; }
+      .photo-cell .photo-sensitive-btn { display: none; left: 4px; bottom: 4px; padding: 1px; font-size: 12px; }
+      .photo-cell .photo-sensitive-btn.on { display: block; }
+      .photo-cell .photo-video-badge { top: 4px; left: 4px; font-size: 10px; padding: 1px 5px; }
+      body.selecting .photo-cell .photo-video-badge,
+      body.photo-pick .photo-cell .photo-video-badge,
+      .photo-cell.selected .photo-video-badge { left: 30px; }   /* 선택 동그라미 옆으로 비켜 표시 */
+      .photo-cell .photo-best { top: 4px; left: 4px; font-size: 10px; padding: 1px 5px; }
+      /* Dashboard 'N년 전 오늘' 사진: 캡션은 사진 아래 한 줄(#태그 · 시각)로 빼서 얼굴을 가리지 않게 */
+      .home-photos .photo-cell { overflow: visible; margin-bottom: 15px; }
+      .home-photos .photo-cell img { border-radius: 6px; }
+      .home-photos .photo-cap-short { display: block; position: absolute; left: 1px; right: 1px; top: 100%; margin-top: 2px;
+        font-size: 10px; line-height: 1.2; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
+      /* Photos 탭 모바일: '☑ 선택' 버튼으로 고르기 모드 (동그라미가 보이고 눌러서 선택) */
+      #photoMainPanel .photo-mobile-bar { gap: 4px; }
+      #photoMainPanel .photo-mobile-bar #photoPickBtn { padding: 5px 7px; font-size: 12px; }
+      #photoMainPanel .photo-mobile-bar #photoPickBtn.active { background: #4f46e5; color: #fff; border-color: #4f46e5; }
+
+      /* Settings 탭 상단: 마지막 검사 한 줄 + 버튼 두 개를 한 줄에 나란히 슬림하게 */
+      #tab-settings .health-toolbar { flex-direction: column; align-items: stretch; gap: 8px; padding: 8px 30px 6px; }
+      #tab-settings .health-toolbar > span { font-size: 12px; line-height: 1.3; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      #tab-settings .health-toolbar .health-toolbar-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+      #tab-settings .health-toolbar .health-toolbar-actions button { width: 100%; min-width: 0; padding: 8px 6px; font-size: 13px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-radius: 8px; }
+    }
+
+    /* 아주 좁은 화면(≤360px): 사진 탭 액션 바의 '☑ 선택'은 아이콘만 보이게 해서 장수 표시까지 한 줄에 유지 */
+    @media (max-width: 360px) {
+      #photoMainPanel .photo-mobile-bar .photo-mobile-icon-btn { padding: 5px 6px; }
+      #photoMainPanel .photo-mobile-bar #photoPickBtn { width: 30px; padding: 5px 0; font-size: 0; text-align: center; }
+      #photoMainPanel .photo-mobile-bar #photoPickBtn::before { content: '☑'; font-size: 14px; }
     }
 
     canvas {
@@ -1636,6 +1686,7 @@
           <button type="button" class="photo-filter-toggle" id="photoFilterToggleBtn" onclick="togglePhotoFilters()" aria-controls="photoFilters" aria-expanded="false">🔍 필터<span id="photoFilterCount"></span></button>
           <button type="button" class="photo-mobile-icon-btn" onclick="reshufflePhotos()" title="다른 순서로 섞기" aria-label="다른 순서로 섞기">🔀</button>
           <button type="button" class="photo-mobile-icon-btn" onclick="focusPhotoQuery()" title="검색" aria-label="검색">🔎</button>
+          <button type="button" class="photo-mobile-icon-btn" id="photoPickBtn" onclick="togglePhotoPickMode()" title="여러 장 고르기" aria-label="여러 장 고르기" aria-pressed="false">☑ 선택</button>
           <span class="photo-mobile-count" id="photoMobileCount" aria-live="polite"></span>
         </div>
         <div class="photo-filters" id="photoFilters">
@@ -1868,7 +1919,7 @@
       </div>
       <div class="health-toolbar">
         <span id="healthCheckedAt">아직 검사하지 않았습니다.</span>
-        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <div class="health-toolbar-actions">
           <button type="button" onclick="loadHealth()">Health Check</button>
           <button type="button" onclick="openServiceLog('google_drive', 'Google Drive')" style="background:#475569;">📄 Health / Drive 로그</button>
         </div>
@@ -4079,6 +4130,11 @@
     const date = formatTakenAt(item.taken_at) || item.file_name || '';
     const lb = item.label;
     const cap = lb ? `<b class="lb-${lb.kind}">${lb.kind === 'folder' ? '📁 ' : lb.kind === 'tag' ? '#' : ''}${escapeHtml(lb.text)}</b><span>${escapeHtml(date)}</span>` : `<span>${escapeHtml(date)}</span>`;
+    // 모바일 'N년 전 오늘' 사진 아래 한 줄 캡션: #태그 · 시각 (예: "#생일 · 19:44")
+    const shortCap = [
+      lb ? `${lb.kind === 'folder' ? '📁 ' : lb.kind === 'tag' ? '#' : ''}${escapeHtml(lb.text)}` : '',
+      item.taken_at ? escapeHtml(date.slice(11, 16)) : '',
+    ].filter(Boolean).join(' · ');
     const badge = (item.media_type === 'video' ? `<span class="photo-video-badge">▶ ${formatDuration(item.duration)}</span>` : '') +
       (item.file_count > 1 ? `<span class="photo-badge">${item.file_count}곳</span>` : '') +
       (bestId !== null && item.id === bestId ? '<span class="photo-best">⭐ 추천</span>' : '');
@@ -4086,7 +4142,7 @@
     return `<div class="${cls.join(' ')}" data-id="${item.id}" onclick="onPhotoClick(${item.id}, this, event)" ondblclick="onPhotoDblClick(${item.id}, this, event)" title="${escapeHtml((item.path || '') + sharp)}">
       <button type="button" class="photo-check" onclick="event.stopPropagation(); togglePhotoSelected(${item.id}, this.parentElement, event)" title="선택">✓</button>
       <img loading="lazy" src="${photoImgUrl(item.id, 's', item.rotation)}" alt="" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'photo-noimg',textContent:'미리보기 없음'}))">
-      ${badge}${extra}${photoState.admin ? `<button type="button" class="photo-sensitive-btn${item.sensitive ? ' on' : ''}" onclick="event.stopPropagation(); toggleSensitive(${item.id})" title="${item.sensitive ? '민감 해제' : '민감 사진으로 지정'}" aria-pressed="${item.sensitive ? 'true' : 'false'}">🔒</button>` : ''}<button type="button" class="photo-like-btn${item.liked ? ' on' : ''}" onclick="event.stopPropagation(); toggleLike(${item.id})" title="좋아요" aria-pressed="${item.liked ? 'true' : 'false'}">${heartSvg()}</button><div class="photo-cap">${cap}</div></div>`;
+      ${badge}${extra}${photoState.admin ? `<button type="button" class="photo-sensitive-btn${item.sensitive ? ' on' : ''}" onclick="event.stopPropagation(); toggleSensitive(${item.id})" title="${item.sensitive ? '민감 해제' : '민감 사진으로 지정'}" aria-pressed="${item.sensitive ? 'true' : 'false'}">🔒</button>` : ''}<button type="button" class="photo-like-btn${item.liked ? ' on' : ''}" onclick="event.stopPropagation(); toggleLike(${item.id})" title="좋아요" aria-pressed="${item.liked ? 'true' : 'false'}">${heartSvg()}</button><div class="photo-cap">${cap}</div>${shortCap ? `<span class="photo-cap-short">${shortCap}</span>` : ''}</div>`;
   }
 
   // ---- 사진 노출·클릭 추적 (선호순 가중치) ----
@@ -4293,7 +4349,7 @@
   function onPhotoClick(id, el, ev) {
     const touch = ev.pointerType ? ev.pointerType === 'touch' : matchMedia('(hover: none)').matches;
     photoState.lastClickTouch = touch;
-    if (ev.shiftKey || ev.ctrlKey || ev.metaKey || (touch && photoState.selected.size)) togglePhotoSelected(id, el, ev);
+    if (ev.shiftKey || ev.ctrlKey || ev.metaKey || (touch && (photoState.selected.size || document.body.classList.contains('photo-pick')))) togglePhotoSelected(id, el, ev);
     else if (touch) { trackPhotoClick(id); openPhotoViewer(id); }
     else if (ev.detail > 1) return;   // 더블클릭의 두 번째 클릭
     else if (!photoState.selected.has(id)) selectOnlyPhoto(el);
@@ -4372,6 +4428,20 @@
     setPhotoAnchor(null);
     setPhotoCursor(null);
     renderPhotoSelection();
+    if (document.body.classList.contains('photo-pick')) setPhotoPickMode(false);
+  }
+
+  // 모바일: 썸네일 위 선택 동그라미를 기본으로 숨기므로 '☑ 선택' 버튼으로 고르기 모드를 켠 뒤 동그라미를 눌러 고릅니다
+  function setPhotoPickMode(on) {
+    document.body.classList.toggle('photo-pick', !!on);
+    const btn = document.getElementById('photoPickBtn');
+    if (btn) { btn.classList.toggle('active', !!on); btn.setAttribute('aria-pressed', on ? 'true' : 'false'); }
+  }
+
+  function togglePhotoPickMode() {
+    const on = !document.body.classList.contains('photo-pick');
+    if (on) setPhotoPickMode(true);
+    else clearPhotoSelection();   // 끄면 골라 둔 것도 해제
   }
 
   // 방향키로 갈 칸. 위·아래는 화면에서 가장 가까운 줄의 가장 가까운 칸 (묶음마다 칸 배치가 달라도 되게 실제 위치로 계산)

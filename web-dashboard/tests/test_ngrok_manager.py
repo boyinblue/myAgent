@@ -8,6 +8,7 @@
 import os
 import sys
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -145,12 +146,16 @@ class StartTunnelCommandTest(unittest.TestCase):
 
 
 class SendAccessUrlMessageTest(unittest.TestCase):
-    def test_two_hour_session_notice_removed_and_token_expiry_kept(self):
+    def make_manager(self):
         with mock.patch.object(ngrok_manager, 'TelegramNotifier', return_value=mock.MagicMock()):
             manager = ngrok_manager.NgrokManager()
         manager.public_url = f'https://{DEFAULT_DOMAIN}'
         manager.notifier = mock.MagicMock()
         manager.notifier.send_message.return_value = True
+        return manager
+
+    def test_explicit_minutes_are_formatted_in_hours_and_kept(self):
+        manager = self.make_manager()
 
         with mock.patch.object(ngrok_manager, 'generate_access_token', return_value='testtoken') as token_mock:
             success = manager.send_access_url(expires_minutes=120, max_uses=5)
@@ -160,10 +165,99 @@ class SendAccessUrlMessageTest(unittest.TestCase):
         message = manager.notifier.send_message.call_args.args[0]
         self.assertIn(f'https://{DEFAULT_DOMAIN}/?token=testtoken', message)
         self.assertIn('최대 5회 사용 가능', message)
-        self.assertIn('120분 후 자동 만료됩니다', message)
-        self.assertNotIn('최대 2시간', message)
-        self.assertNotIn('2시간', message)
+        self.assertIn('2시간 후 자동 만료됩니다', message)
+        self.assertNotIn('120분', message)
+        self.assertNotIn('2시간 세션', message)
         self.assertTrue(message.rstrip().endswith('• 최근 크롤링 로그'))
+
+    def test_default_token_is_30_days_and_100_uses(self):
+        manager = self.make_manager()
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('NGROK_TOKEN_MINUTES', None)
+            os.environ.pop('NGROK_TOKEN_MAX_USES', None)
+            with mock.patch.object(ngrok_manager, 'generate_access_token', return_value='testtoken') as token_mock:
+                success = manager.send_access_url()
+
+        self.assertTrue(success)
+        token_mock.assert_called_once_with(expires_minutes=43200, max_uses=100)
+        message = manager.notifier.send_message.call_args.args[0]
+        self.assertIn('최대 100회 사용 가능', message)
+        self.assertIn('30일 후 자동 만료됩니다', message)
+        self.assertNotIn('43200분', message)
+
+    def test_env_overrides_default_token_minutes_and_max_uses(self):
+        manager = self.make_manager()
+
+        with mock.patch.dict(os.environ, {'NGROK_TOKEN_MINUTES': '2880', 'NGROK_TOKEN_MAX_USES': '7'}):
+            with mock.patch.object(ngrok_manager, 'generate_access_token', return_value='testtoken') as token_mock:
+                success = manager.send_access_url()
+
+        self.assertTrue(success)
+        token_mock.assert_called_once_with(expires_minutes=2880, max_uses=7)
+        message = manager.notifier.send_message.call_args.args[0]
+        self.assertIn('최대 7회 사용 가능', message)
+        self.assertIn('2일 후 자동 만료됩니다', message)
+
+    def test_invalid_env_values_fall_back_to_defaults(self):
+        for minutes, uses in (('', ''), ('abc', 'xyz'), ('0', '-3'), ('  ', '  ')):
+            with self.subTest(minutes=minutes, uses=uses):
+                with mock.patch.dict(os.environ, {'NGROK_TOKEN_MINUTES': minutes, 'NGROK_TOKEN_MAX_USES': uses}):
+                    self.assertEqual(ngrok_manager.get_token_minutes(), 43200)
+                    self.assertEqual(ngrok_manager.get_token_max_uses(), 100)
+
+
+class TokenDefaultsAndFormatTest(unittest.TestCase):
+    def test_format_token_expiry_reads_naturally(self):
+        cases = {
+            43200: '30일 후',
+            1440: '1일 후',
+            2880: '2일 후',
+            120: '2시간 후',
+            60: '1시간 후',
+            90: '90분 후',
+            45: '45분 후',
+            1500: '25시간 후',
+        }
+        for minutes, expected in cases.items():
+            with self.subTest(minutes=minutes):
+                self.assertEqual(ngrok_manager.format_token_expiry(minutes), expected)
+
+    def test_generate_access_token_uses_30_day_100_use_defaults(self):
+        import json
+        import tempfile
+        from datetime import datetime
+
+        with tempfile.TemporaryDirectory() as tmp:
+            token_file = Path(tmp) / '.access_tokens.json'
+            with mock.patch.object(ngrok_manager, '_TOKENS_FILE', token_file), \
+                    mock.patch.dict(os.environ, {'NGROK_TOKEN_MINUTES': '', 'NGROK_TOKEN_MAX_USES': ''}):
+                before = datetime.now()
+                token = ngrok_manager.generate_access_token()
+                after = datetime.now()
+
+            saved = json.loads(token_file.read_text(encoding='utf-8'))[token]
+            expires_at = datetime.fromisoformat(saved['expires_at'])
+            self.assertEqual(saved['max_uses'], 100)
+            self.assertEqual(saved['used_count'], 0)
+            self.assertGreaterEqual(expires_at - before, timedelta(days=30) - timedelta(seconds=2))
+            self.assertLessEqual(expires_at - after, timedelta(days=30) + timedelta(seconds=2))
+
+    def test_generate_access_token_honors_env_defaults(self):
+        import json
+        import tempfile
+        from datetime import datetime
+
+        with tempfile.TemporaryDirectory() as tmp:
+            token_file = Path(tmp) / '.access_tokens.json'
+            with mock.patch.object(ngrok_manager, '_TOKENS_FILE', token_file), \
+                    mock.patch.dict(os.environ, {'NGROK_TOKEN_MINUTES': '90', 'NGROK_TOKEN_MAX_USES': '3'}):
+                token = ngrok_manager.generate_access_token()
+
+            saved = json.loads(token_file.read_text(encoding='utf-8'))[token]
+            expires_at = datetime.fromisoformat(saved['expires_at'])
+            self.assertEqual(saved['max_uses'], 3)
+            self.assertAlmostEqual((expires_at - datetime.now()).total_seconds(), 90 * 60, delta=10)
 
 
 if __name__ == '__main__':

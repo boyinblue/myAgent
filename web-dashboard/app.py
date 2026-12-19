@@ -638,17 +638,20 @@ def api_admin_service_logs():
     return jsonify(result)
 
 
-def validate_token(token):
-    """토큰 유효성 검증 (파일 기반, 제한 횟수 사용)"""
+def validate_token_detail(token):
+    """토큰 유효성 검증 (파일 기반, 제한 횟수 사용). (성공 여부, 사유)를 돌려줍니다.
+
+    사유: 'ok' · 'expired'(만료) · 'used'(사용 횟수 초과) · 'invalid'(없거나 읽을 수 없음)
+    """
     try:
         if not _TOKENS_FILE.exists():
-            return False
+            return False, 'invalid'
 
         with open(_TOKENS_FILE, 'r') as f:
             all_tokens = json.load(f)
 
         if token not in all_tokens:
-            return False
+            return False, 'invalid'
 
         token_info = all_tokens[token]
 
@@ -657,7 +660,7 @@ def validate_token(token):
             del all_tokens[token]
             with open(_TOKENS_FILE, 'w') as f:
                 json.dump(all_tokens, f)
-            return False
+            return False, 'expired'
 
         used_count = int(token_info.get('used_count', 0))
         max_uses = int(token_info.get('max_uses', 1))
@@ -667,7 +670,7 @@ def validate_token(token):
             max_uses = 1
 
         if used_count >= max_uses:
-            return False
+            return False, 'used'
 
         token_info['used_count'] = used_count + 1
         token_info['max_uses'] = max_uses
@@ -676,10 +679,60 @@ def validate_token(token):
         with open(_TOKENS_FILE, 'w') as f:
             json.dump(all_tokens, f)
 
-        return True
+        return True, 'ok'
     except Exception as e:
         print(f"[!] 토큰 검증 실패: {e}")
-        return False
+        return False, 'invalid'
+
+
+def validate_token(token):
+    """토큰 유효성 검증 (성공 여부만 필요할 때)"""
+    ok, _reason = validate_token_detail(token)
+    return ok
+
+
+# 브라우저로 대시보드에 들어올 때 토큰 문제로 403이 나면 보여 줄 안내 카드 (사유별 문구·색)
+AUTH_ERROR_PAGES = {
+    'missing': {
+        'icon': '🔒',
+        'title': '아카이브 대시보드',
+        'lead': '외부 접속은 보안 토큰이 필요해요.',
+        'accent': '#667eea',
+        'accent_soft': '#eef0ff',
+        'accent_ring': 'rgba(102, 126, 234, 0.18)',
+    },
+    'expired': {
+        'icon': '⏳',
+        'title': '접속 링크가 만료됐어요',
+        'lead': '보안을 위해 접속 링크는 정해진 시간이 지나면 자동으로 만료돼요.',
+        'accent': '#d97706',
+        'accent_soft': '#fef3e2',
+        'accent_ring': 'rgba(217, 119, 6, 0.16)',
+    },
+    'used': {
+        'icon': '🚫',
+        'title': '접속 링크를 다 사용했어요',
+        'lead': '이 접속 링크는 정해진 사용 횟수를 모두 사용했어요.',
+        'accent': '#e11d48',
+        'accent_soft': '#ffe9ee',
+        'accent_ring': 'rgba(225, 29, 72, 0.15)',
+    },
+    'invalid': {
+        'icon': '🔐',
+        'title': '유효하지 않은 접속 링크예요',
+        'lead': '링크가 잘렸거나 더 이상 존재하지 않는 접속 토큰이에요.',
+        'accent': '#64748b',
+        'accent_soft': '#eef2f7',
+        'accent_ring': 'rgba(100, 116, 139, 0.16)',
+    },
+}
+
+
+def render_auth_error(reason):
+    """HTML로 접속한 브라우저에 토큰 오류 안내 카드 페이지(403)를 돌려줍니다."""
+    key = reason if reason in AUTH_ERROR_PAGES else 'invalid'
+    page = dict(AUTH_ERROR_PAGES[key], reason=key)
+    return render_template('auth_error.html', **page), 403
 
 
 def get_db_connection():
@@ -940,10 +993,11 @@ def index():
     token = request.args.get('token')
 
     if not token:
-        return "⛔ 접속 토큰이 필요합니다. 텔레그램 봇에서 URL을 요청하세요.", 403
+        return render_auth_error('missing')
 
-    if not validate_token(token):
-        return "⛔ 유효하지 않거나 만료된 토큰입니다.", 403
+    ok, reason = validate_token_detail(token)
+    if not ok:
+        return render_auth_error(reason)
 
     session['authenticated'] = True
     session['token'] = token

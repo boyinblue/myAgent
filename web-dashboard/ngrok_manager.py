@@ -120,8 +120,56 @@ def build_ngrok_command(ngrok_exe, port, config_path=None):
     return command
 
 
-def generate_access_token(expires_minutes=120, max_uses=5):
-    """접속 토큰 생성 및 파일 저장 (제한 횟수 사용)"""
+# 접속 토큰 기본 유효시간(분)·사용 횟수. .env의 NGROK_TOKEN_MINUTES·NGROK_TOKEN_MAX_USES 로 바꿀 수 있습니다.
+DEFAULT_TOKEN_MINUTES = 43200   # 30일
+DEFAULT_TOKEN_MAX_USES = 100
+
+
+def _positive_int_env(name, default):
+    """양의 정수 환경변수를 읽습니다. 비었거나 해석할 수 없으면 기본값."""
+    raw = str(os.getenv(name, '') or '').strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def get_token_minutes():
+    """접속 토큰 기본 유효시간(분). NGROK_TOKEN_MINUTES, 기본 43200(30일)."""
+    return _positive_int_env('NGROK_TOKEN_MINUTES', DEFAULT_TOKEN_MINUTES)
+
+
+def get_token_max_uses():
+    """접속 토큰 기본 최대 사용 횟수. NGROK_TOKEN_MAX_USES, 기본 100."""
+    return _positive_int_env('NGROK_TOKEN_MAX_USES', DEFAULT_TOKEN_MAX_USES)
+
+
+def format_token_expiry(expires_minutes):
+    """만료 안내 문구를 사람이 읽기 좋게 돌려줍니다.
+
+    1440분 이상이고 하루 단위면 'N일 후', 60분 이상이고 시간 단위면 'N시간 후', 그 외에는 'N분 후'.
+    예: 43200 → '30일 후', 120 → '2시간 후', 90 → '90분 후'
+    """
+    minutes = int(expires_minutes)
+    if minutes >= 1440 and minutes % 1440 == 0:
+        return f'{minutes // 1440}일 후'
+    if minutes >= 60 and minutes % 60 == 0:
+        return f'{minutes // 60}시간 후'
+    return f'{minutes}분 후'
+
+
+def generate_access_token(expires_minutes=None, max_uses=None):
+    """접속 토큰 생성 및 파일 저장 (제한 횟수 사용)
+
+    기본 유효시간·횟수는 NGROK_TOKEN_MINUTES(43200분 = 30일)·NGROK_TOKEN_MAX_USES(100회).
+    """
+    if expires_minutes is None:
+        expires_minutes = get_token_minutes()
+    if max_uses is None:
+        max_uses = get_token_max_uses()
     token = secrets.token_urlsafe(32)
     expires_at = datetime.now() + timedelta(minutes=expires_minutes)
 
@@ -248,11 +296,19 @@ class NgrokManager:
             print(f"[!] ngrok API 오류: {e}")
             return None
 
-    def send_access_url(self, expires_minutes=120, max_uses=5):
-        """토큰이 포함된 접속 URL을 텔레그램으로 전송"""
+    def send_access_url(self, expires_minutes=None, max_uses=None):
+        """토큰이 포함된 접속 URL을 텔레그램으로 전송
+
+        기본 유효시간·횟수는 NGROK_TOKEN_MINUTES(43200분 = 30일)·NGROK_TOKEN_MAX_USES(100회).
+        """
         if not self.public_url:
             print("[!] ngrok URL이 없습니다.")
             return False
+
+        if expires_minutes is None:
+            expires_minutes = get_token_minutes()
+        if max_uses is None:
+            max_uses = get_token_max_uses()
 
         token = generate_access_token(expires_minutes=expires_minutes, max_uses=max_uses)
         access_url = f"{self.public_url}/?token={token}"
@@ -263,7 +319,7 @@ class NgrokManager:
 
 ⚠️ **보안 안내**
 - 제한 횟수 URL입니다 (최대 {max_uses}회 사용 가능)
-- {expires_minutes}분 후 자동 만료됩니다
+- {format_token_expiry(expires_minutes)} 자동 만료됩니다
 - URL을 타인과 공유하지 마세요
 
 📊 **대시보드 기능**
@@ -312,7 +368,7 @@ def main():
     url = manager.start_tunnel(port=remote_port)
 
     if url:
-        manager.send_access_url(expires_minutes=120, max_uses=5)
+        manager.send_access_url()
 
         print("\n" + "=" * 60)
         print("웹 대시보드가 시작되었습니다.")
