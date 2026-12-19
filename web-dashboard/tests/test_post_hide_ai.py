@@ -221,7 +221,7 @@ class PostHideAiModuleTest(ArchiveDbCase):
     def test_find_hide_candidates_batches_and_filters_by_confidence(self):
         calls = []
 
-        def fake_ask_text(cfg, prompt, system=None, engine="gemini", model=None):
+        def fake_ask_text(cfg, prompt, system=None, engine="gemini", model=None, **kwargs):
             calls.append(prompt)
             hide = []
             if "겨울 코디 3종" in prompt:
@@ -266,7 +266,7 @@ class PostHideAiModuleTest(ArchiveDbCase):
         ]
         seen = []
 
-        def fake_ask_text(cfg, prompt, system=None, engine="gemini", model=None):
+        def fake_ask_text(cfg, prompt, system=None, engine="gemini", model=None, **kwargs):
             seen.append(prompt)
             return json.dumps({"hide": [
                 {"id": self.naver_outfit, "confidence": 0.99, "reason": "네이버 착장"},
@@ -300,7 +300,7 @@ class PostHideAiModuleTest(ArchiveDbCase):
             conn.close()
 
     def test_cli_default_is_dry_run_and_apply_hides(self):
-        def fake_ask_text(cfg, prompt, system=None, engine="gemini", model=None):
+        def fake_ask_text(cfg, prompt, system=None, engine="gemini", model=None, **kwargs):
             hide = []
             if "겨울 코디 3종" in prompt:
                 hide.append({"id": self.outfit, "confidence": 0.91, "reason": "착장·코디 소개"})
@@ -333,7 +333,7 @@ class PostHideAiModuleTest(ArchiveDbCase):
         self.assertEqual(flags[self.jeju], 0)
 
     def test_cli_json_output(self):
-        def fake_ask_text(cfg, prompt, system=None, engine="gemini", model=None):
+        def fake_ask_text(cfg, prompt, system=None, engine="gemini", model=None, **kwargs):
             return json.dumps({"hide": [{"id": self.outfit, "confidence": 0.9, "reason": "착장"}]}, ensure_ascii=False), "m"
 
         buf = io.StringIO()
@@ -347,7 +347,7 @@ class PostHideAiModuleTest(ArchiveDbCase):
     def test_cli_ids_option_checks_only_given_posts(self):
         seen_prompts = []
 
-        def fake_ask_text(cfg, prompt, system=None, engine="gemini", model=None):
+        def fake_ask_text(cfg, prompt, system=None, engine="gemini", model=None, **kwargs):
             seen_prompts.append(prompt)
             return json.dumps({"hide": []}), "m"
 
@@ -431,7 +431,7 @@ class HideCandidatesApiTest(ArchiveDbCase):
             return getattr(self.client, method)(path, environ_base={"REMOTE_ADDR": "127.0.0.1"}, **kw)
 
     def fake_ask(self, calls=None):
-        def ask(cfg, prompt, system=None, engine="gemini", model=None):
+        def ask(cfg, prompt, system=None, engine="gemini", model=None, **kwargs):
             if calls is not None:
                 calls.append(prompt)
             hide = []

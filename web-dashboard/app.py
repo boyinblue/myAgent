@@ -130,6 +130,7 @@ if str(tools_dir) not in sys.path:
 import crawl_runner  # 로컬 크롤러 실행/상태 조회
 import disks  # 사진 디스크 상태·SSD 수명
 import gemini_status  # Gemini 한도 도달 기록
+import gemini_usage  # Gemini API 사용 히스토리 (gemini_usage_log)
 import photo_index
 import photo_ai
 import post_hide_ai  # 비추억 글(착장·쇼핑·리뷰 등) 후보 찾기 (tools/post_hide_ai.py)
@@ -558,6 +559,8 @@ from backup import register_backup_routes  # Settings 탭 Drive 백업·복원 A
 register_backup_routes(app, is_authenticated, is_admin)
 from wol_api import register_wol_routes  # Settings 탭 ⚡ PC 깨우기(Wake-on-LAN) API
 register_wol_routes(app, is_authenticated, is_admin)
+from faces import register_face_routes  # 사진 관리 탭 👥 인물 라벨링(얼굴) API (관리자 전용)
+register_face_routes(app, is_authenticated, is_admin)
 
 
 def _client_ip() -> str:
@@ -815,6 +818,47 @@ def api_admin_users_delete(user_id):
     if not deleted:
         return jsonify({'error': '계정을 찾을 수 없습니다.'}), 404
     return jsonify({'ok': True})
+
+
+@app.route('/api/admin/gemini-usage')
+def api_admin_gemini_usage():
+    """📊 Gemini API 사용 히스토리 (관리자 전용).
+    GET ?days=30&limit=50 → {ok, days, summary, by_feature, by_model, recent}.
+    API 키·프롬프트·이미지 데이터는 기록하지 않습니다."""
+    denied = require_admin()
+    if denied:
+        return denied
+    try:
+        days = int(request.args.get('days', 30))
+    except (TypeError, ValueError):
+        days = 30
+    try:
+        limit = int(request.args.get('limit', 50))
+    except (TypeError, ValueError):
+        limit = 50
+    days = max(1, min(days, 365))
+    limit = max(1, min(limit, 200))
+
+    conn, _ = _photos._db()
+    try:
+        data = gemini_usage.gemini_usage_summary(conn, days=days, limit=limit) if conn is not None \
+            else gemini_usage.empty_summary(days)
+    finally:
+        if conn is not None:
+            conn.close()
+    summary = {key: data[key] for key in (
+        'total_calls', 'ok', 'error', 'rate_limit', 'auth_error',
+        'prompt_tokens', 'output_tokens', 'total_tokens', 'avg_latency_ms',
+    )}
+    summary['days'] = days
+    return jsonify({
+        'ok': True,
+        'days': days,
+        'summary': summary,
+        'by_feature': data['by_feature'],
+        'by_model': data['by_model'],
+        'recent': data['recent'],
+    })
 
 
 @app.route('/api/admin/logout', methods=['POST'])

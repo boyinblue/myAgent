@@ -24,6 +24,7 @@ if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
 import gemini_status
+import gemini_usage
 
 # Load environment variables
 load_dotenv(os.path.join(PROJECT_ROOT, '.env'))
@@ -175,7 +176,7 @@ def ask_ollama(prompt: str, system_prompt: str, model: str = "gemma2:9b") -> str
         raise RuntimeError(f"Ollama 요청 실패: {exc}") from exc
 
 
-def ask_gemini(prompt: str, system_prompt: str, model: str = "gemini-1.5-flash") -> str:
+def ask_gemini(prompt: str, system_prompt: str, model: str = "gemini-1.5-flash", ref: str = "") -> str:
     api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY가 설정되지 않았습니다.")
@@ -197,6 +198,7 @@ def ask_gemini(prompt: str, system_prompt: str, model: str = "gemini-1.5-flash")
         )
         max_retries = 3 if idx == 0 else 1
         for attempt in range(max_retries):
+            started = time.monotonic()
             try:
                 response = requests.post(
                     url,
@@ -204,31 +206,60 @@ def ask_gemini(prompt: str, system_prompt: str, model: str = "gemini-1.5-flash")
                     json=data,
                     timeout=120,
                 )
-                gemini_status.record(target_model, response)
-                if response.status_code in (429, 500, 502, 503, 504):
-                    if attempt < max_retries - 1:
-                        time.sleep(2 ** attempt)
-                        continue
-                    response.raise_for_status()
-                response.raise_for_status()
-                body = response.json()
-                candidates = body.get("candidates", [])
+            except Exception as exc:
+                gemini_usage.record_gemini_usage("chatbot", target_model, "error",
+                                                 latency_ms=int((time.monotonic() - started) * 1000),
+                                                 ref=ref, error=type(exc).__name__)
+                last_exc = exc
+                break
+            latency_ms = int((time.monotonic() - started) * 1000)
+            gemini_status.record(target_model, response)
+            try:
+                payload = response.json()
+                json_ok = True
+            except ValueError:
+                payload, json_ok = {}, False
+            usage = payload.get("usageMetadata") if isinstance(payload, dict) else None
+            if response.status_code == 200:
+                if not json_ok or not isinstance(payload, dict):
+                    gemini_usage.record_gemini_usage("chatbot", target_model, "error",
+                                                     latency_ms=latency_ms, ref=ref, error="응답 JSON 아님")
+                    last_exc = RuntimeError("응답 JSON 아님")
+                    break
+                candidates = payload.get("candidates", [])
+                gemini_usage.record_gemini_usage("chatbot", target_model, "ok", usage_metadata=usage,
+                                                 latency_ms=latency_ms, ref=ref)
                 if not candidates:
                     return ""
                 parts = candidates[0].get("content", {}).get("parts", [])
                 texts = [p.get("text", "") for p in parts if p.get("text")]
                 return "\n".join(texts).strip()
+            if response.status_code in (401, 403) or (
+                response.status_code == 400 and "API_KEY_INVALID" in (response.text or "")
+            ):
+                gemini_usage.record_gemini_usage("chatbot", target_model, "auth_error",
+                                                 latency_ms=latency_ms, ref=ref,
+                                                 error=f"HTTP {response.status_code}")
+                raise RuntimeError(
+                    f"Gemini 인증 실패 (HTTP {response.status_code}). GEMINI_API_KEY를 확인하세요."
+                )
+            if response.status_code == 429:
+                gemini_usage.record_gemini_usage("chatbot", target_model, "rate_limit",
+                                                 latency_ms=latency_ms, ref=ref, error="HTTP 429")
+            else:
+                gemini_usage.record_gemini_usage("chatbot", target_model, "error",
+                                                 latency_ms=latency_ms, ref=ref,
+                                                 error=f"HTTP {response.status_code}")
+            if response.status_code in (429, 500, 502, 503, 504) and attempt < max_retries - 1:
+                time.sleep(2 ** attempt)
+                continue
+            try:
+                response.raise_for_status()
             except Exception as exc:
                 last_exc = exc
-                status = getattr(getattr(exc, "response", None), "status_code", None)
-                if status in (401, 403):
-                    raise RuntimeError(
-                        f"Gemini 인증 실패 (HTTP {status}). GEMINI_API_KEY를 확인하세요."
-                    ) from exc
-                if status in (429, 500, 502, 503, 504) and attempt < max_retries - 1:
-                    time.sleep(2 ** attempt)
-                    continue
                 break
+            last_exc = RuntimeError(f"HTTP {response.status_code}")
+            break
 
     raise RuntimeError(f"Gemini 요청 실패: {last_exc}") from last_exc
 

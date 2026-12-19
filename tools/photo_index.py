@@ -53,6 +53,12 @@ from pathlib import Path
 
 import disks
 
+try:   # 살짝 잘린 사진 파일도 열 수 있게 (기본 Pillow 는 OSError: image file is truncated)
+    from PIL import ImageFile as _PILImageFile
+    _PILImageFile.LOAD_TRUNCATED_IMAGES = True
+except ImportError:
+    pass
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = Path(os.environ.get("PHOTO_INDEX_CONFIG", PROJECT_ROOT / "config.json"))
 SCAN_LOCK = PROJECT_ROOT / ".runtime" / "photo_scan.lock"
@@ -374,7 +380,55 @@ CREATE TABLE IF NOT EXISTS auto_unmarked_dismissed (
     dismissed_at TEXT NOT NULL
 );
 
+-- 인물 라벨링 (tools/photo_faces.py): 이름 붙인 사람과 사진 속 얼굴 임베딩.
+-- 사진 내용(sha256) 기준이고, 한 사람에게 여러 얼굴 임베딩을 연결할 수 있습니다 (자라는 아이들 등).
+-- 민감(photo_flags.sensitive)·숨김(photo_flags.hidden)과는 별개입니다.
+CREATE TABLE IF NOT EXISTS people (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    note TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS photo_faces (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sha256 TEXT NOT NULL,
+    bbox_x REAL NOT NULL,           -- 정규화 좌표 0..1 (x, y, w, h)
+    bbox_y REAL NOT NULL,
+    bbox_w REAL NOT NULL,
+    bbox_h REAL NOT NULL,
+    score REAL DEFAULT 0,
+    embedding BLOB,                 -- L2-정규화 float32 벡터 (512차원 = 2048바이트)
+    person_id INTEGER,
+    cluster_id INTEGER,
+    source TEXT DEFAULT 'auto',     -- auto | manual
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- Gemini API 호출 기록 (tools/gemini_usage.py): 기능별 사용량·토큰·지연·상태만 남깁니다.
+-- API 키·프롬프트·이미지 데이터는 저장하지 않습니다. 대시보드 Settings → 📊 Gemini API 사용 히스토리.
+CREATE TABLE IF NOT EXISTS gemini_usage_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,           -- 호출 시각 (UTC ISO)
+    feature TEXT NOT NULL,              -- photo_analyze | day_summary | post_hide | photo_dedupe | chatbot | text | other
+    model TEXT NOT NULL,
+    status TEXT NOT NULL,               -- ok | error | rate_limit | auth_error
+    prompt_tokens INTEGER DEFAULT 0,
+    output_tokens INTEGER DEFAULT 0,
+    total_tokens INTEGER DEFAULT 0,
+    latency_ms INTEGER DEFAULT 0,
+    ref TEXT DEFAULT '',                -- 짧은 참조 (사진 id·날짜 등, 비밀 정보 금지)
+    error TEXT DEFAULT ''
+);
+
 CREATE INDEX IF NOT EXISTS idx_photo_auto_log_created ON photo_auto_log(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_gemini_usage_created ON gemini_usage_log(created_at);
+CREATE INDEX IF NOT EXISTS idx_gemini_usage_feature ON gemini_usage_log(feature);
+CREATE INDEX IF NOT EXISTS idx_photo_faces_sha ON photo_faces(sha256);
+CREATE INDEX IF NOT EXISTS idx_photo_faces_person ON photo_faces(person_id);
+CREATE INDEX IF NOT EXISTS idx_photo_faces_cluster ON photo_faces(cluster_id);
 CREATE INDEX IF NOT EXISTS idx_photo_tags_tag ON photo_tags(tag);
 CREATE INDEX IF NOT EXISTS idx_photo_links_sha ON photo_links(sha256);
 CREATE INDEX IF NOT EXISTS idx_photo_trash_batch ON photo_trash(batch);
@@ -485,10 +539,12 @@ def migrate(conn):
     for col in ("hints", "comment", "location"):
         if ai_cols and col not in ai_cols:
             conn.execute(f"ALTER TABLE photo_ai ADD COLUMN {col} TEXT")
-    # 자동 처리 기록·하루 요약·민감 해제 추천 제외·자동 해제 복구 제외는 새 테이블이라 SCHEMA 의 IF NOT EXISTS 로 이미 만들어집니다.
+    # 자동 처리 기록·하루 요약·민감 해제 추천 제외·자동 해제 복구 제외·인물 라벨링(people·photo_faces)·
+    # Gemini 사용 기록(gemini_usage_log)은 새 테이블이라 SCHEMA 의 IF NOT EXISTS 로 이미 만들어집니다.
     # 예전 SCHEMA 로 만들어진 DB 를 만나도 여기서 한 번 더 확인합니다 (기존 DB 도 손대지 않고 그대로 쓰게).
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    if not {'photo_auto_log', 'day_summaries', 'sensitive_review_dismissed', 'auto_unmarked_dismissed'} <= tables:
+    if not {'photo_auto_log', 'day_summaries', 'sensitive_review_dismissed', 'auto_unmarked_dismissed',
+            'people', 'photo_faces', 'gemini_usage_log'} <= tables:
         conn.executescript(SCHEMA)
     conn.commit()
 

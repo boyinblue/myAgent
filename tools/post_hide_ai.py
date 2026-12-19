@@ -306,7 +306,8 @@ def find_hide_candidates(conn, cfg=None, *, limit=DEFAULT_CLI_LIMIT, batch_size=
         batch = posts[start:start + batch_size]
         scanned += len(batch)
         prompt = build_prompt(examples, batch)
-        text, used = photo_ai.ask_text(cfg, prompt, system=HIDE_SYSTEM_PROMPT, engine=engine, model=model)
+        text, used = photo_ai.ask_text(cfg, prompt, system=HIDE_SYSTEM_PROMPT, engine=engine, model=model,
+                                       feature="post_hide")
         if used and used not in used_models:
             used_models.append(used)
         for hit in parse_hide_response(text, [p["id"] for p in batch]):

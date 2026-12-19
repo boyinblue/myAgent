@@ -28,6 +28,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gemini_status  # noqa: E402
+import gemini_usage  # noqa: E402
 import photo_index as pix  # noqa: E402
 
 SCHEMA = """
@@ -223,7 +224,7 @@ def gemini_models():
     return [models] if isinstance(models, str) else list(models)
 
 
-def _gemini(prompt, models):
+def _gemini(prompt, models, ref=""):
     import requests
     try:
         from shared_credentials import load_shared_environment
@@ -238,29 +239,56 @@ def _gemini(prompt, models):
     last = None
     for model in models:
         for attempt in range(3):
+            started = time.monotonic()
             try:
                 resp = requests.post(GEMINI_URL.format(model=model), headers={"x-goog-api-key": key}, json=body, timeout=120)
             except requests.RequestException as exc:
+                gemini_usage.record_gemini_usage("photo_dedupe", model, "error",
+                                                 latency_ms=int((time.monotonic() - started) * 1000),
+                                                 ref=ref, error=type(exc).__name__)
                 last = f"{model}: {type(exc).__name__}"
                 time.sleep(2 ** attempt)
                 continue
+            latency_ms = int((time.monotonic() - started) * 1000)
             gemini_status.record(model, resp)
-            if resp.status_code in (401, 403):
+            try:
+                payload = resp.json()
+            except ValueError:
+                payload = {}
+            usage = payload.get("usageMetadata") if isinstance(payload, dict) else None
+            if resp.status_code in (401, 403) or (resp.status_code == 400 and "API_KEY_INVALID" in (resp.text or "")):
+                gemini_usage.record_gemini_usage("photo_dedupe", model, "auth_error", latency_ms=latency_ms,
+                                                 ref=ref, error=f"HTTP {resp.status_code}")
                 raise DedupeError(f"Gemini 인증 실패 ({resp.status_code}). GEMINI_API_KEY 를 확인하세요")
-            if resp.status_code in (429, 500, 502, 503, 504):
+            if resp.status_code == 429:
+                gemini_usage.record_gemini_usage("photo_dedupe", model, "rate_limit", latency_ms=latency_ms,
+                                                 ref=ref, error="HTTP 429")
+                last = f"{model}: HTTP 429"
+                time.sleep(2 ** attempt * 2)
+                continue
+            if resp.status_code in (500, 502, 503, 504):
+                gemini_usage.record_gemini_usage("photo_dedupe", model, "error", latency_ms=latency_ms,
+                                                 ref=ref, error=f"HTTP {resp.status_code}")
                 last = f"{model}: HTTP {resp.status_code}"
                 time.sleep(2 ** attempt * 2)
                 continue
             if resp.status_code != 200:   # 모델 이름이 없거나 바뀜 → 다음 모델
+                gemini_usage.record_gemini_usage("photo_dedupe", model, "error", latency_ms=latency_ms,
+                                                 ref=ref, error=f"HTTP {resp.status_code}")
                 last = f"{model}: HTTP {resp.status_code} {resp.text[:120]}"
                 break
-            parts = ((resp.json().get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+            parts = ((payload.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
             text = "".join(p.get("text", "") for p in parts)
             try:
-                return json.loads(text), model
+                result = json.loads(text)
             except ValueError:
+                gemini_usage.record_gemini_usage("photo_dedupe", model, "error", usage_metadata=usage,
+                                                 latency_ms=latency_ms, ref=ref, error="JSON 이 아닌 응답")
                 last = f"{model}: JSON 이 아닌 응답"
                 break
+            gemini_usage.record_gemini_usage("photo_dedupe", model, "ok", usage_metadata=usage,
+                                             latency_ms=latency_ms, ref=ref)
+            return result, model
     raise DedupeError(f"Gemini 요청 실패 ({last})")
 
 
@@ -287,7 +315,8 @@ def ask_gemini(groups, models):
         payload.append({"group": gi, "taken_at": g["taken_at"], "caption": g["caption"][:200], "tags": g["tags"][:8],
                         "candidates": [{"no": ci, "path": c["rel_path"], "score": c["score"], "notes": c["notes"]}
                                        for ci, c in enumerate(g["candidates"])]})
-    data, model = _gemini(PROMPT.format(groups=json.dumps(payload, ensure_ascii=False, indent=1)), models)
+    data, model = _gemini(PROMPT.format(groups=json.dumps(payload, ensure_ascii=False, indent=1)), models,
+                          ref=f"groups:{len(groups)}")
     out = {}
     for d in (data or {}).get("decisions") or []:
         try:

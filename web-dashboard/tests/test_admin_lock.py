@@ -45,7 +45,7 @@ READ_SIDE_EFFECT_ENDPOINTS = {"/api/photos/impressions", "/api/photos/<int:photo
 def _concrete(path):
     """URL 규칙을 실제 경로로 (photo_id·file_id·event_id 등은 1, day 는 DAY)."""
     path = re.sub(r"<(?:int:)?photo_id>", "1", path)
-    path = re.sub(r"<int:(?:file_id|event_id|post_id|user_id)>", "1", path)
+    path = re.sub(r"<int:(?:file_id|event_id|post_id|user_id|person_id|face_id)>", "1", path)
     path = re.sub(r"<day>", DAY, path)
     return path
 
@@ -179,6 +179,9 @@ class AdminLockTest(unittest.TestCase):
             "/api/photos/sensitive/unmark-approve",
             "/api/photos/sensitive/unmark-dismiss",
             "/api/photos/hidden",
+            "/api/faces/cluster",
+            "/api/faces/assign",
+            "/api/faces/people/<int:person_id>",
             "/api/photos/fill-exif-dates",
             "/api/photos/share",
             "/api/photos/bulk/tags",

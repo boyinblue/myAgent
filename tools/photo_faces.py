@@ -1,0 +1,748 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""사진 속 얼굴 임베딩으로 인물(사람)을 묶고 이름을 붙이는 도구 (인물 라벨링).
+
+- llm-dashboard(PC)의 POST /v1/faces/detect (InsightFace buffalo_l, 512차원 ArcFace 임베딩)를 불러
+  사진마다 얼굴 위치(정규화 bbox)와 임베딩을 photo_index.db 의 photo_faces 에 저장합니다.
+- 이미 이름을 붙인 사람(people)의 **모든** 얼굴 임베딩과 비교해, 닮은 얼굴은 자동으로 같은 사람으로 잇습니다.
+  한 사람에게 여러 임베딩을 허용하므로 자라는 아이들(선우·서준)도 나이대별 얼굴이 이어집니다.
+- 이름이 없는 얼굴들은 순수 파이썬 Greedy centroid 클러스터링으로 비슷한 끼리 묶어 두고(cluster_id),
+  관리자가 대시보드 🛠 사진 관리 → 👥 인물 라벨링에서 그룹에 이름을 한 번만 붙이면
+  photo_faces.person_id 와 photo_tags(source='face') 가 연결됩니다.
+- numpy/sklearn 없이 표준 라이브러리(struct, math)만으로 동작합니다 (라즈베리파이).
+- 민감 사진(photo_flags.sensitive=1)과 숨김 사진(photo_flags.hidden=1)은 자동 스캔에서 빼 둡니다
+  (people·photo_faces 는 민감·숨김 표시와 별개입니다).
+- 얼굴 검출에 쓸 사진은 photo_ai.prepare_image 로 EXIF 방향·대시보드 회전을 반영해 줄인 JPEG 로 보냅니다.
+  대시보드의 얼굴 크롭(web-dashboard/faces.py)도 같은 방향으로 잘라 씁니다.
+
+사용법:
+    python tools/photo_faces.py status [--json]                     # 얼굴·인물 현황
+    python tools/photo_faces.py scan [--limit N] [--only-people] [--redo] [--max-side 1280]
+                                                                    # 아직 얼굴을 못 뽑은 사진을 검출해 저장
+    python tools/photo_faces.py cluster [--threshold 0.45]          # 미분류 얼굴을 비슷한 끼리 묶기
+"""
+
+import argparse
+import base64
+import json
+import math
+import os
+import struct
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import photo_index as pix  # noqa: E402
+import photo_ai  # noqa: E402
+
+EMBEDDING_DIM = 512
+EMBEDDING_BYTES = EMBEDDING_DIM * 4
+FACE_MIN_SCORE = 0.5          # llm-dashboard 얼굴 검출 기본 최소 점수
+AUTO_MATCH_THRESHOLD = 0.50   # 이미 이름 붙인 사람과 이 이상 닮으면 자동으로 같은 사람
+CLUSTER_THRESHOLD = 0.45      # 이름 없는 얼굴끼리 이 이상 닮으면 같은 그룹
+FACE_MAX_SIDE = 1280          # 검출에 보낼 사진의 긴 변(px) — 충분히 크고 전송이 가볍게
+FACE_SCAN_STATE = pix.PROJECT_ROOT / ".runtime" / "photo_faces_scanned.json"
+NAME_MAX_LEN = 40
+
+
+class FaceRemoteError(Exception):
+    """llm-dashboard 얼굴 검출 호출 실패. fatal=True 면 스캔을 멈춥니다 (PC 잠듦·토큰·엔진 없음)."""
+
+    def __init__(self, msg, fatal=False):
+        super().__init__(msg)
+        self.fatal = fatal
+
+
+# ---------------------------------------------------------------- 벡터 도우미 (표준 라이브러리만)
+
+def pack_embedding(vec):
+    """float 목록을 little-endian float32 BLOB 으로 (512차원 = 2048바이트)."""
+    values = [float(v) for v in (vec or [])]
+    if not values:
+        return b""
+    return struct.pack(f"<{len(values)}f", *values)
+
+
+def unpack_embedding(blob):
+    """pack_embedding 으로 만든 BLOB 을 float 목록으로."""
+    if not blob:
+        return []
+    if isinstance(blob, memoryview):
+        blob = bytes(blob)
+    if len(blob) % 4:
+        return []
+    return list(struct.unpack(f"<{len(blob) // 4}f", blob))
+
+
+def normalize_vec(vec):
+    """L2 정규화한 새 float 목록. 영벡터면 같은 길이의 0 목록."""
+    values = [float(v) for v in (vec or [])]
+    norm = math.sqrt(sum(v * v for v in values))
+    if not norm or not math.isfinite(norm):
+        return [0.0] * len(values)
+    return [v / norm for v in values]
+
+
+def cosine_similarity(a, b):
+    """두 벡터의 코사인 유사도(-1..1). 길이가 다르거나 영벡터면 0."""
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = na = nb = 0.0
+    for x, y in zip(a, b):
+        x = float(x)
+        y = float(y)
+        dot += x * y
+        na += x * x
+        nb += y * y
+    if na <= 0.0 or nb <= 0.0:
+        return 0.0
+    sim = dot / math.sqrt(na * nb)
+    return max(-1.0, min(1.0, sim))
+
+
+# ---------------------------------------------------------------- 사람·얼굴 DB
+
+def _clean_name(name):
+    clean = str(name or "").strip()
+    if not clean:
+        raise ValueError("이름을 입력하세요")
+    if len(clean) > NAME_MAX_LEN:
+        raise ValueError(f"이름은 {NAME_MAX_LEN}자까지 쓸 수 있습니다")
+    return clean
+
+
+def _extract_bbox(face):
+    """검출 결과에서 정규화 bbox (x, y, w, h) 0..1 을 꺼냅니다."""
+    nb = face.get("norm_bbox")
+    if isinstance(nb, (list, tuple)) and len(nb) >= 4:
+        x, y, w, h = (float(v) for v in nb[:4])
+    else:
+        bb = face.get("bbox") or [0, 0, 0, 0]
+        width = float(face.get("width") or 0)
+        height = float(face.get("height") or 0)
+        x1, y1, x2, y2 = (float(v) for v in list(bb)[:4])
+        if width > 0 and height > 0:
+            x, y, w, h = x1 / width, y1 / height, (x2 - x1) / width, (y2 - y1) / height
+        else:
+            x, y, w, h = x1, y1, x2 - x1, y2 - y1
+    x = min(max(x, 0.0), 1.0)
+    y = min(max(y, 0.0), 1.0)
+    w = min(max(w, 0.0), 1.0 - x)
+    h = min(max(h, 0.0), 1.0 - y)
+    return x, y, w, h
+
+
+def _load_people_embeddings(conn):
+    """이름이 붙은 얼굴들의 임베딩을 사람별로 모읍니다 {person_id: [vec, ...]}."""
+    out = {}
+    for row in conn.execute(
+            "SELECT person_id, embedding FROM photo_faces WHERE person_id IS NOT NULL AND embedding IS NOT NULL"):
+        pid = int(row[0])
+        vec = normalize_vec(unpack_embedding(row[1]))
+        if vec:
+            out.setdefault(pid, []).append(vec)
+    return out
+
+
+def _refresh_face_tags(conn, sha256):
+    """이 사진(sha256)의 source='face' 태그를 지금 연결된 사람 이름으로 다시 맞춥니다.
+    다른 사람이 붙인 태그(source='user'/'ai')는 그대로 둡니다."""
+    names = [r[0] for r in conn.execute(
+        """SELECT DISTINCT pe.name FROM photo_faces pf
+           JOIN people pe ON pe.id = pf.person_id WHERE pf.sha256 = ?""", (sha256,))]
+    conn.execute("DELETE FROM photo_tags WHERE sha256 = ? AND source = 'face'", (sha256,))
+    if names:
+        conn.executemany("INSERT OR IGNORE INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'face')",
+                         [(sha256, n) for n in names])
+
+
+def _get_or_create_person(conn, name):
+    clean = _clean_name(name)
+    row = conn.execute("SELECT id FROM people WHERE name = ?", (clean,)).fetchone()
+    if row is not None:
+        return int(row[0]), False
+    now = pix.now_iso()
+    cur = conn.execute("INSERT INTO people (name, note, created_at, updated_at) VALUES (?, '', ?, ?)",
+                       (clean, now, now))
+    return int(cur.lastrowid), True
+
+
+def store_detected_faces(conn, sha256, faces, auto_match_threshold=AUTO_MATCH_THRESHOLD):
+    """한 사진(sha256)의 얼굴 검출 결과를 photo_faces 에 저장합니다.
+
+    - 이 사진에 있던 source='auto' 얼굴은 새 결과로 바꿉니다. 사람이 직접 붙인 source='manual' 얼굴은 그대로 둡니다.
+    - 각 얼굴을 이미 이름 붙인 사람들의 모든 임베딩과 비교해, 가장 닮은 사람과의 코사인 유사도가
+      auto_match_threshold 이상이면 person_id 를 자동으로 잇습니다 (한 사람에 여러 임베딩 허용).
+    - 끝나면 이 사진의 source='face' 태그를 지금 연결된 사람 이름으로 다시 맞춥니다.
+
+    faces: llm-dashboard /v1/faces/detect 응답의 faces 목록 (또는 응답 dict 전체).
+    돌려줌: {"stored", "matched", "auto_removed"}
+    """
+    if isinstance(faces, dict):
+        faces = faces.get("faces") or []
+    now = pix.now_iso()
+    removed = conn.execute("DELETE FROM photo_faces WHERE sha256 = ? AND source = 'auto'",
+                           (sha256,)).rowcount
+    people_vecs = _load_people_embeddings(conn)
+    stored = matched = 0
+    for face in faces or []:
+        if not isinstance(face, dict):
+            continue
+        x, y, w, h = _extract_bbox(face)
+        try:
+            score = float(face.get("score") or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        emb = face.get("embedding")
+        vec = normalize_vec(emb) if isinstance(emb, (list, tuple)) and emb else []
+        blob = pack_embedding(vec) if vec else None
+        person_id = None
+        if vec and people_vecs:
+            best_pid, best_sim = None, -1.0
+            for pid, vecs in people_vecs.items():
+                sim = max(cosine_similarity(vec, ref) for ref in vecs)
+                if sim > best_sim:
+                    best_pid, best_sim = pid, sim
+            if best_pid is not None and best_sim >= auto_match_threshold:
+                person_id = best_pid
+        conn.execute(
+            """INSERT INTO photo_faces (sha256, bbox_x, bbox_y, bbox_w, bbox_h, score, embedding,
+                                        person_id, cluster_id, source, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'auto', ?, ?)""",
+            (sha256, x, y, w, h, score, blob, person_id, now, now))
+        stored += 1
+        if person_id is not None:
+            matched += 1
+    _refresh_face_tags(conn, sha256)
+    conn.commit()
+    return {"stored": stored, "matched": matched, "auto_removed": int(removed or 0)}
+
+
+def cluster_unassigned_faces(conn, threshold=CLUSTER_THRESHOLD):
+    """이름이 없는 얼굴(person_id IS NULL, embedding 있음)을 비슷한 끼리 묶습니다.
+
+    점수(score) 높은 얼굴부터(같으면 id 오름차순) 하나씩 가져와, 지금까지 만든 그룹의
+    중심(centroid)과 코사인 유사도가 가장 큰 그룹에 넣고 중심을 다시 평균 냅니다.
+    어느 그룹과도 threshold 미만이면 새 그룹을 만듭니다 (순수 파이썬, 결정적 순서).
+    미분류 얼굴의 예전 cluster_id 는 먼저 모두 비우고 1..K 로 새로 매깁니다.
+
+    돌려줌: {"clustered", "cluster_count", "singleton_count"}
+    """
+    threshold = float(threshold)
+    now = pix.now_iso()
+    conn.execute("UPDATE photo_faces SET cluster_id = NULL WHERE person_id IS NULL AND cluster_id IS NOT NULL")
+    rows = conn.execute(
+        """SELECT id, score, embedding FROM photo_faces
+           WHERE person_id IS NULL AND embedding IS NOT NULL
+           ORDER BY COALESCE(score, 0) DESC, id ASC""").fetchall()
+    clusters = []   # [{"members": [face_id...], "sum": [float...]}]
+    for row in rows:
+        vec = normalize_vec(unpack_embedding(row[2]))
+        if not vec or not any(vec):
+            continue
+        best_i, best_sim = -1, -1.0
+        for i, cluster in enumerate(clusters):
+            sim = cosine_similarity(vec, cluster["sum"])
+            if sim > best_sim:
+                best_sim, best_i = sim, i
+        if best_i >= 0 and best_sim >= threshold:
+            cluster = clusters[best_i]
+            cluster["members"].append(int(row[0]))
+            cluster["sum"] = [a + b for a, b in zip(cluster["sum"], vec)]
+        else:
+            clusters.append({"members": [int(row[0])], "sum": list(vec)})
+    updates = []
+    singleton = 0
+    for idx, cluster in enumerate(clusters, 1):
+        if len(cluster["members"]) == 1:
+            singleton += 1
+        updates += [(idx, now, face_id) for face_id in cluster["members"]]
+    if updates:
+        conn.executemany("UPDATE photo_faces SET cluster_id = ?, updated_at = ? WHERE id = ?", updates)
+    conn.commit()
+    return {"clustered": len(updates), "cluster_count": len(clusters), "singleton_count": singleton}
+
+
+def assign_cluster_to_person(conn, cluster_id, name, tag_photos=True):
+    """묶인 얼굴 그룹(cluster_id)에 이름을 붙입니다. 사람이 없으면 people 에 새로 만듭니다.
+    그 그룹의 얼굴 전부를 person_id 로 잇고 cluster_id = NULL, source = 'manual' 로 바꿉니다.
+    """
+    try:
+        cid = int(cluster_id)
+    except (TypeError, ValueError):
+        raise ValueError("cluster_id 가 올바르지 않습니다")
+    clean = _clean_name(name)
+    rows = conn.execute("SELECT id, sha256 FROM photo_faces WHERE cluster_id = ?", (cid,)).fetchall()
+    if not rows:
+        raise LookupError("해당 얼굴 그룹이 없습니다")
+    pid, created = _get_or_create_person(conn, clean)
+    now = pix.now_iso()
+    conn.execute(
+        "UPDATE photo_faces SET person_id = ?, cluster_id = NULL, source = 'manual', updated_at = ? "
+        "WHERE cluster_id = ?", (pid, now, cid))
+    shas = sorted({r[1] for r in rows})
+    if tag_photos:
+        for sha in shas:
+            _refresh_face_tags(conn, sha)
+    conn.commit()
+    return {"person_id": pid, "name": clean, "created": created, "updated": len(rows), "photo_count": len(shas)}
+
+
+def assign_faces_to_person(conn, face_ids, name, tag_photos=True):
+    """고른 얼굴들(face_ids)에 이름을 붙입니다 (그룹에 묶이지 않은 얼굴을 직접 지정할 때)."""
+    ids = []
+    for value in face_ids or []:
+        try:
+            i = int(value)
+        except (TypeError, ValueError):
+            continue
+        if i not in ids:
+            ids.append(i)
+    if not ids:
+        raise ValueError("face_ids 가 필요합니다")
+    clean = _clean_name(name)
+    rows = []
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        rows += conn.execute(
+            f"SELECT id, sha256 FROM photo_faces WHERE id IN ({','.join('?' * len(chunk))})", chunk).fetchall()
+    if not rows:
+        raise LookupError("해당 얼굴이 없습니다")
+    pid, created = _get_or_create_person(conn, clean)
+    now = pix.now_iso()
+    conn.executemany(
+        "UPDATE photo_faces SET person_id = ?, cluster_id = NULL, source = 'manual', updated_at = ? WHERE id = ?",
+        [(pid, now, int(r[0])) for r in rows])
+    shas = sorted({r[1] for r in rows})
+    if tag_photos:
+        for sha in shas:
+            _refresh_face_tags(conn, sha)
+    conn.commit()
+    return {"person_id": pid, "name": clean, "created": created, "updated": len(rows), "photo_count": len(shas)}
+
+
+def rename_person(conn, person_id, new_name):
+    """사람 이름을 바꿉니다. source='face' 태그도 새 이름으로 함께 바꿉니다."""
+    try:
+        pid = int(person_id)
+    except (TypeError, ValueError):
+        raise ValueError("person_id 가 올바르지 않습니다")
+    clean = _clean_name(new_name)
+    row = conn.execute("SELECT name FROM people WHERE id = ?", (pid,)).fetchone()
+    if row is None:
+        raise LookupError("그런 사람이 없습니다")
+    old = row[0]
+    if old == clean:
+        return {"person_id": pid, "name": clean, "old_name": old, "updated": 0}
+    dup = conn.execute("SELECT id FROM people WHERE name = ? AND id <> ?", (clean, pid)).fetchone()
+    if dup is not None:
+        raise ValueError(f"이미 '{clean}' 이름의 사람이 있습니다. 합치려면 합치기를 쓰세요")
+    shas = [r[0] for r in conn.execute("SELECT DISTINCT sha256 FROM photo_faces WHERE person_id = ?", (pid,))]
+    conn.execute("UPDATE people SET name = ?, updated_at = ? WHERE id = ?", (clean, pix.now_iso(), pid))
+    for sha in shas:
+        _refresh_face_tags(conn, sha)
+    conn.commit()
+    return {"person_id": pid, "name": clean, "old_name": old, "updated": len(shas)}
+
+
+def delete_person(conn, person_id):
+    """사람을 지웁니다. 그 사람의 얼굴은 person_id = NULL 로 풀어 다시 묶을 수 있게 남겨 둡니다."""
+    try:
+        pid = int(person_id)
+    except (TypeError, ValueError):
+        raise ValueError("person_id 가 올바르지 않습니다")
+    row = conn.execute("SELECT name FROM people WHERE id = ?", (pid,)).fetchone()
+    if row is None:
+        raise LookupError("그런 사람이 없습니다")
+    old = row[0]
+    shas = [r[0] for r in conn.execute("SELECT DISTINCT sha256 FROM photo_faces WHERE person_id = ?", (pid,))]
+    cur = conn.execute(
+        "UPDATE photo_faces SET person_id = NULL, cluster_id = NULL, updated_at = ? WHERE person_id = ?",
+        (pix.now_iso(), pid))
+    unlinked = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0
+    conn.execute("DELETE FROM people WHERE id = ?", (pid,))
+    for sha in shas:
+        _refresh_face_tags(conn, sha)
+    conn.commit()
+    return {"deleted": pid, "name": old, "unlinked": int(unlinked), "photo_count": len(shas)}
+
+
+def merge_people(conn, from_id, to_id):
+    """from_id 사람을 to_id 사람으로 합칩니다. 얼굴·태그가 to_id 로 옮겨지고 from_id 사람은 지워집니다."""
+    try:
+        src_id, dst_id = int(from_id), int(to_id)
+    except (TypeError, ValueError):
+        raise ValueError("person_id 가 올바르지 않습니다")
+    if src_id == dst_id:
+        raise ValueError("같은 사람끼리는 합칠 수 없습니다")
+    src = conn.execute("SELECT id, name, note FROM people WHERE id = ?", (src_id,)).fetchone()
+    dst = conn.execute("SELECT id, name, note FROM people WHERE id = ?", (dst_id,)).fetchone()
+    if src is None or dst is None:
+        raise LookupError("합칠 사람을 찾을 수 없습니다")
+    shas = [r[0] for r in conn.execute("SELECT DISTINCT sha256 FROM photo_faces WHERE person_id = ?", (src_id,))]
+    cur = conn.execute("UPDATE photo_faces SET person_id = ?, updated_at = ? WHERE person_id = ?",
+                       (dst_id, pix.now_iso(), src_id))
+    merged = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0
+    # note: to 쪽이 비어 있고 from 쪽에 메모가 있으면 옮겨 둡니다
+    if not (dst[2] or "").strip() and (src[2] or "").strip():
+        conn.execute("UPDATE people SET note = ?, updated_at = ? WHERE id = ?",
+                     (src[2], pix.now_iso(), dst_id))
+    conn.execute("DELETE FROM people WHERE id = ?", (src_id,))
+    for sha in shas:
+        _refresh_face_tags(conn, sha)
+    conn.commit()
+    return {"from_id": src_id, "to_id": dst_id, "name": dst[1], "merged": int(merged), "photo_count": len(shas)}
+
+
+def face_stats(conn):
+    """대시보드 상태 막대에 쓸 숫자."""
+    face_count = conn.execute("SELECT COUNT(*) FROM photo_faces").fetchone()[0]
+    labeled = conn.execute("SELECT COUNT(*) FROM photo_faces WHERE person_id IS NOT NULL").fetchone()[0]
+    unassigned = conn.execute("SELECT COUNT(*) FROM photo_faces WHERE person_id IS NULL").fetchone()[0]
+    clusters = conn.execute(
+        "SELECT COUNT(DISTINCT cluster_id) FROM photo_faces "
+        "WHERE person_id IS NULL AND cluster_id IS NOT NULL").fetchone()[0]
+    people = conn.execute("SELECT COUNT(*) FROM people").fetchone()[0]
+    return {"face_count": int(face_count), "labeled_count": int(labeled),
+            "unassigned_count": int(unassigned), "people_count": int(people),
+            "cluster_count": int(clusters)}
+
+
+# ---------------------------------------------------------------- llm-dashboard 얼굴 검출 호출
+
+def _token(token=None):
+    if token is not None:
+        return str(token).strip()
+    return os.environ.get("LLM_DASHBOARD_TOKEN", "").strip()
+
+
+def _api_base(base_url):
+    """http://host:8770/v1 → http://host:8770 (끝의 /v1 만 떼어 냄)."""
+    base = str(base_url or "").strip().rstrip("/")
+    if base.endswith("/v1"):
+        return base[:-3]
+    return base
+
+
+def faces_detect_url(base_url):
+    """photo_ai.base_url(보통 .../v1)에서 /v1/faces/detect 주소를 만듭니다."""
+    base = str(base_url or "").strip().rstrip("/")
+    if not base:
+        raise FaceRemoteError("photo_ai.base_url 이 설정되지 않았습니다 (config.json photo_ai.base_url)", fatal=True)
+    if base.endswith("/v1"):
+        return base + "/faces/detect"
+    return base + "/v1/faces/detect"
+
+
+def faces_status_url(base_url):
+    base = _api_base(base_url)
+    if not base:
+        return ""
+    return base + "/api/faces/status"
+
+
+def detect_faces_remote(image_bytes, base_url, timeout=30, token=None, min_score=FACE_MIN_SCORE):
+    """llm-dashboard 의 POST /v1/faces/detect 를 불러 얼굴 검출 결과 dict 를 돌려줍니다.
+
+    돌려줌: {"ok": True, "width": W, "height": H, "count": N,
+             "faces": [{"bbox", "norm_bbox", "score", "embedding": [512 floats], "age", "gender"}, ...]}
+    연결 실패·토큰 거부·엔진(InsightFace) 없음은 FaceRemoteError(fatal=True),
+    그 밖의 요청 오류는 FaceRemoteError(fatal=False).
+    """
+    url = faces_detect_url(base_url)
+    try:
+        import requests
+    except ImportError:   # requests 는 이미 쓰고 있지만, 없으면 표준 라이브러리로
+        return _detect_faces_urllib(image_bytes, url, timeout, token, min_score)
+    headers = {"Content-Type": "application/json"}
+    tok = _token(token)
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    payload = {"image_base64": base64.b64encode(image_bytes).decode("ascii"), "min_score": float(min_score)}
+    try:
+        resp = requests.post(url, json=payload, headers=headers, timeout=timeout)
+    except requests.RequestException as exc:
+        raise FaceRemoteError(f"LLM Dashboard 에 연결하지 못했습니다 ({url}): {type(exc).__name__}", fatal=True)
+    return _parse_detect_response(resp.status_code, resp.text)
+
+
+def _detect_faces_urllib(image_bytes, url, timeout, token, min_score):
+    import urllib.error
+    import urllib.request
+    payload = json.dumps({"image_base64": base64.b64encode(image_bytes).decode("ascii"),
+                          "min_score": float(min_score)}).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    tok = _token(token)
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return _parse_detect_response(resp.status, resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        return _parse_detect_response(exc.code, exc.read().decode("utf-8", "replace"))
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        raise FaceRemoteError(f"LLM Dashboard 에 연결하지 못했습니다 ({url}): {type(exc).__name__}", fatal=True)
+
+
+def _parse_detect_response(status_code, text):
+    data = None
+    try:
+        data = json.loads(text) if text else None
+    except ValueError:
+        data = None
+    if status_code >= 400:
+        message = text[:300] if text else f"HTTP {status_code}"
+        hint = ""
+        if isinstance(data, dict):
+            message = data.get("error") or data.get("detail") or message
+            hint = data.get("install_hint") or ""
+        fatal = status_code in (401, 403, 503)
+        raise FaceRemoteError(f"얼굴 검출 요청 오류 {status_code}: {message}" + (f" — {hint}" if hint else ""),
+                              fatal=fatal)
+    if not isinstance(data, dict):
+        raise FaceRemoteError("얼굴 검출 응답을 해석하지 못했습니다 (JSON 아님)", fatal=True)
+    return data
+
+
+def remote_engine_status(base_url, timeout=1.5, token=None):
+    """llm-dashboard 의 GET /api/faces/status 를 짧게 확인합니다 (PC 가 잠들어 있으면 실패해도 그만).
+
+    돌려줌: llm-dashboard 의 {available, loaded, model, providers, error?, install_hint?} + reachable
+    연결하지 못하면 {"reachable": False, "available": False, "loaded": False, "error": ...}
+    """
+    url = faces_status_url(base_url)
+    if not url:
+        return {"reachable": False, "available": False, "loaded": False,
+                "error": "photo_ai.base_url 이 설정되지 않았습니다"}
+    headers = {}
+    tok = _token(token)
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    try:
+        import requests
+        resp = requests.get(url, headers=headers, timeout=timeout)
+        status, text = resp.status_code, resp.text
+    except Exception as exc:
+        return {"reachable": False, "available": False, "loaded": False,
+                "error": f"연결하지 못했습니다: {type(exc).__name__}"}
+    try:
+        data = json.loads(text) if text else {}
+    except ValueError:
+        data = None
+    if status >= 400:
+        detail = text[:200] if text else f"HTTP {status}"
+        if isinstance(data, dict):
+            detail = data.get("detail") or data.get("error") or detail
+        return {"reachable": False, "available": False, "loaded": False,
+                "error": f"HTTP {status}: {detail}"[:300]}
+    if not isinstance(data, dict):
+        return {"reachable": False, "available": False, "loaded": False,
+                "error": "상태 응답을 해석하지 못했습니다"}
+    out = dict(data)
+    out["reachable"] = True
+    return out
+
+
+# ---------------------------------------------------------------- 명령
+
+def _load_scan_state():
+    try:
+        data = json.loads(FACE_SCAN_STATE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_scan_state(state):
+    try:
+        FACE_SCAN_STATE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = FACE_SCAN_STATE.with_name(FACE_SCAN_STATE.name + ".tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, FACE_SCAN_STATE)
+    except OSError:
+        pass
+
+
+def _people_shas(conn, shas):
+    """AI 분석·태그를 보고 사람이 찍힌 사진의 sha256 집합을 고릅니다 (--only-people)."""
+    found = set()
+    shas = list(dict.fromkeys(shas))
+    for start in range(0, len(shas), 500):
+        chunk = shas[start:start + 500]
+        marks = ','.join('?' * len(chunk))
+        for sha, tag in conn.execute(f"SELECT sha256, tag FROM photo_tags WHERE sha256 IN ({marks})", chunk):
+            if sha not in found and photo_ai._has_person_tag([tag]):
+                found.add(sha)
+        for sha, caption, raw in conn.execute(
+                f"SELECT sha256, caption, raw FROM photo_ai WHERE sha256 IN ({marks})", chunk):
+            if sha in found:
+                continue
+            parsed = photo_ai._extract_json(raw) if raw else None
+            if photo_ai._raw_has_person(parsed) or photo_ai._caption_has_person(caption):
+                found.add(sha)
+    return found
+
+
+def scan_candidates(conn, only_people=False):
+    """아직 얼굴을 저장하지 않은 사진(민감·숨김 제외, 이미지)을 최근 순으로 돌려줍니다."""
+    rows = conn.execute(
+        """SELECT p.id, p.sha256, COALESCE(fl.rotation, 0) AS rotation
+           FROM photos p
+           LEFT JOIN photo_flags fl ON fl.sha256 = p.sha256
+           WHERE p.error IS NULL
+             AND COALESCE(p.media_type, 'image') = 'image'
+             AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
+             AND NOT EXISTS (SELECT 1 FROM photo_faces pf WHERE pf.sha256 = p.sha256)
+             AND NOT EXISTS (SELECT 1 FROM photo_flags fls WHERE fls.sha256 = p.sha256 AND fls.sensitive = 1)
+             AND NOT EXISTS (SELECT 1 FROM photo_flags flh WHERE flh.sha256 = p.sha256 AND flh.hidden = 1)
+           ORDER BY p.taken_at IS NULL, p.taken_at DESC, p.id DESC""").fetchall()
+    if only_people:
+        people = _people_shas(conn, [r[1] for r in rows])
+        rows = [r for r in rows if r[1] in people]
+    return rows
+
+
+def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
+               max_side=FACE_MAX_SIDE, auto_match_threshold=AUTO_MATCH_THRESHOLD, log=print,
+               detect_fn=None):
+    """아직 얼굴을 저장하지 않은 사진을 검출해 photo_faces 에 저장합니다.
+
+    얼굴이 하나도 없는 사진은 .runtime/photo_faces_scanned.json 에 적어 두어 다음 스캔에서 또 부르지 않습니다
+    (--redo 면 그 기록도 무시하고 다시 검출).
+    돌려줌: {"scanned", "faces", "matched", "failed", "no_source", "stopped"}
+    """
+    detect = detect_fn or detect_faces_remote
+    state = _load_scan_state()
+    zero_face = state.setdefault("zero_face", {})
+    rows = scan_candidates(conn, only_people=only_people)
+    if not redo:
+        rows = [r for r in rows if r[1] not in zero_face]
+    if limit and limit > 0:
+        rows = rows[:limit]
+    if not rows:
+        log("[i] 새로 얼굴을 검출할 사진이 없습니다.")
+        return {"scanned": 0, "faces": 0, "matched": 0, "failed": 0, "no_source": 0, "stopped": False}
+    roots = pix._connected_roots(pcfg)
+    stats = {"scanned": 0, "faces": 0, "matched": 0, "failed": 0, "no_source": 0, "stopped": False}
+    t0 = time.time()
+    log(f"[*] {len(rows)}장에서 얼굴을 검출합니다 ({ai_cfg.get('base_url') or '?'})")
+    streak = 0
+    for n, r in enumerate(rows, 1):
+        src = pix._find_source(conn, roots, r["id"])
+        if src is None:
+            stats["no_source"] += 1
+            continue
+        try:
+            jpeg = photo_ai.prepare_image(src, int(max_side), int(r["rotation"] or 0))
+        except Exception as exc:
+            stats["failed"] += 1
+            streak += 1
+            log(f"[!] {r['id']} ({src.name}): 이미지를 읽지 못했습니다 — {type(exc).__name__}: {exc}")
+            if streak >= photo_ai.STOP_AFTER_CONSECUTIVE_FAILURES:
+                stats["stopped"] = True
+                break
+            continue
+        try:
+            result = detect(jpeg, ai_cfg.get("base_url") or "", timeout=60,
+                            token=ai_cfg.get("token") or None)
+        except FaceRemoteError as exc:
+            if exc.fatal:
+                log(f"[!] 중단: {exc}")
+                stats["stopped"] = True
+                break
+            stats["failed"] += 1
+            streak += 1
+            log(f"[!] {r['id']} ({src.name}): {exc}")
+            if streak >= photo_ai.STOP_AFTER_CONSECUTIVE_FAILURES:
+                stats["stopped"] = True
+                break
+            continue
+        except Exception as exc:   # 예상 밖 오류도 한 장 때문에 멈추지 않게
+            stats["failed"] += 1
+            streak += 1
+            log(f"[!] {r['id']} ({src.name}): {type(exc).__name__}: {exc}")
+            if streak >= photo_ai.STOP_AFTER_CONSECUTIVE_FAILURES:
+                stats["stopped"] = True
+                break
+            continue
+        faces = result.get("faces") or []
+        res = store_detected_faces(conn, r["sha256"], faces, auto_match_threshold=auto_match_threshold)
+        stats["scanned"] += 1
+        stats["faces"] += res["stored"]
+        stats["matched"] += res["matched"]
+        streak = 0
+        if faces:
+            zero_face.pop(r["sha256"], None)
+        else:
+            zero_face[r["sha256"]] = pix.now_iso()
+            _save_scan_state(state)
+        if n % 20 == 0:
+            el = time.time() - t0
+            log(f"[*] {n}/{len(rows)} ({el / n:.1f}초/장): 얼굴 {stats['faces']}, 자동 일치 {stats['matched']}, "
+                f"실패 {stats['failed']}, 매체 없음 {stats['no_source']}")
+    _save_scan_state(state)
+    log(f"[+] 얼굴 검출 끝 ({time.time() - t0:.0f}초): 사진 {stats['scanned']}장, 얼굴 {stats['faces']}개, "
+        f"자동 일치 {stats['matched']}, 실패 {stats['failed']}, 매체 없음 {stats['no_source']}")
+    return stats
+
+
+def cmd_status(conn, as_json=False):
+    st = face_stats(conn)
+    if as_json:
+        print(json.dumps(st, ensure_ascii=False))
+        return st
+    print(f"얼굴 {st['face_count']:,}개 · 분류됨 {st['labeled_count']:,}개 · 미분류 {st['unassigned_count']:,}개 "
+          f"(그룹 {st['cluster_count']:,}개) · 등록 인물 {st['people_count']:,}명")
+    for row in conn.execute(
+            """SELECT pe.id, pe.name, COUNT(pf.id) AS faces, COUNT(DISTINCT pf.sha256) AS photos
+               FROM people pe LEFT JOIN photo_faces pf ON pf.person_id = pe.id
+               GROUP BY pe.id ORDER BY faces DESC, pe.name"""):
+        print(f"  #{row[0]} {row[1]}: 얼굴 {row[2]}개 · 사진 {row[3]}장")
+    return st
+
+
+def cmd_cluster(conn, threshold=CLUSTER_THRESHOLD):
+    res = cluster_unassigned_faces(conn, threshold)
+    print(f"미분류 얼굴 {res['clustered']}개를 {res['cluster_count']}개 그룹으로 묶었습니다 "
+          f"(1개짜리 그룹 {res['singleton_count']}개)")
+    return res
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_st = sub.add_parser("status", help="얼굴·인물 현황")
+    p_st.add_argument("--json", action="store_true")
+    p_sc = sub.add_parser("scan", help="아직 얼굴을 저장하지 않은 사진을 얼굴 검출해 저장")
+    p_sc.add_argument("--limit", type=int, default=0)
+    p_sc.add_argument("--only-people", action="store_true", help="AI 분석·태그상 사람이 찍힌 사진만")
+    p_sc.add_argument("--redo", action="store_true", help="얼굴 없는 사진 기록도 무시하고 다시 검출")
+    p_sc.add_argument("--max-side", type=int, default=FACE_MAX_SIDE)
+    p_cl = sub.add_parser("cluster", help="이름 없는 얼굴을 비슷한 끼리 묶기")
+    p_cl.add_argument("--threshold", type=float, default=CLUSTER_THRESHOLD)
+    args = parser.parse_args(argv)
+
+    pcfg = pix.load_config()
+    conn = pix.connect(pcfg["db_path"])
+    conn.execute("PRAGMA busy_timeout = 30000")
+    try:
+        if args.cmd == "status":
+            cmd_status(conn, as_json=args.json)
+        elif args.cmd == "cluster":
+            cmd_cluster(conn, args.threshold)
+        elif args.cmd == "scan":
+            ai_cfg = photo_ai.load_ai_config()
+            scan_faces(conn, pcfg, ai_cfg, limit=args.limit, only_people=args.only_people,
+                       redo=args.redo, max_side=args.max_side)
+    except FaceRemoteError as exc:
+        print(f"[!] {exc}")
+        return 1
+    finally:
+        conn.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

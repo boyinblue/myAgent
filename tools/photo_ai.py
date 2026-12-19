@@ -51,6 +51,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import photo_index as pix  # noqa: E402
 import wol  # noqa: E402  PC Wake-on-LAN (config.json llm_wol)
 
+try:   # 살짝 잘린 사진 파일도 열 수 있게 (기본 Pillow 는 OSError: image file is truncated)
+    from PIL import ImageFile as _PILImageFile
+    _PILImageFile.LOAD_TRUNCATED_IMAGES = True
+except ImportError:
+    pass
+
 AI_LOCK = pix.PROJECT_ROOT / ".runtime" / "photo_ai.lock"
 AI_LOG = pix.PROJECT_ROOT / "logs" / "photo_ai.log"
 AI_CURRENT = pix.PROJECT_ROOT / ".runtime" / "photo_ai_current"   # 지금 분석 중인 사진 id (대시보드 사무실 화면용)
@@ -709,10 +715,18 @@ def _ask_local(cfg, model, jpeg, prompt):
 
 def summarize_day(cfg, day, material, photo_count, model=None):
     """그날 사진들의 설명·태그·시각·위치를 모은 기록(material)으로 하루 요약(한국어 2~4문장)을 만듭니다.
-    사진 분석과 같은 LLM Dashboard 설정(cfg)을 씁니다. 돌려주는 값: (요약 글, 쓴 모델). 실패하면 LLMError."""
-    model = model or pick_model(cfg)
+    사진 분석과 같은 LLM Dashboard 설정(cfg)을 씁니다. model 이 GEMINI 면 Gemini 로 요약합니다.
+    돌려주는 값: (요약 글, 쓴 모델). 실패하면 LLMError."""
     user = (f"날짜: {day}\n사진 수: {photo_count}장\n\n사진 기록:\n{material}\n\n"
             "위 기록을 바탕으로 이 날의 하루를 2~4문장으로 요약해 주세요.")
+    if model == GEMINI:
+        text, used = _ask_gemini_text(cfg, user, DAY_SUMMARY_SYSTEM_PROMPT, json_mode=False,
+                                      feature="day_summary", ref=day)
+        text = _clean_summary_text(text)
+        if not text:
+            raise LLMError("모델이 빈 요약을 돌려줬습니다")
+        return text[:DAY_SUMMARY_MAX_LEN], used
+    model = model or pick_model(cfg)
     body = {
         "model": model,
         "stream": False,
@@ -745,109 +759,122 @@ def _clean_summary_text(text):
     return re.sub(r"[ \t]+", " ", " ".join(lines)).strip()
 
 
-def _ask_gemini(cfg, jpeg, prompt):
+def _gemini_usage_record(feature, model, status, data_or_usage=None, latency_ms=0, ref="", error=""):
+    """Gemini 사용 기록 한 건 (tools/gemini_usage.py). 기록이 실패해도 호출에 영향이 없습니다.
+    data_or_usage: Gemini 응답 JSON 전체 또는 usageMetadata dict."""
+    try:
+        import gemini_usage
+        usage = None
+        if isinstance(data_or_usage, dict):
+            if isinstance(data_or_usage.get("usageMetadata"), dict):
+                usage = data_or_usage["usageMetadata"]
+            elif any(k in data_or_usage for k in ("promptTokenCount", "candidatesTokenCount", "totalTokenCount")):
+                usage = data_or_usage
+        gemini_usage.record_gemini_usage(feature, model, status, usage_metadata=usage,
+                                         latency_ms=latency_ms, ref=ref, error=error)
+    except Exception:
+        pass
+
+
+def _gemini_error_status(resp):
+    """HTTP 응답(200 아닌 것)을 gemini_usage 상태로: (status, error)."""
+    code = resp.status_code
+    if code == 429:
+        return "rate_limit", "HTTP 429 한도 도달"
+    if code in (401, 403) or (code == 400 and "API_KEY_INVALID" in (resp.text or "")):
+        return "auth_error", f"HTTP {code}"
+    return "error", f"HTTP {code}"
+
+
+def _ask_gemini(cfg, jpeg, prompt, ref=""):
     """Gemini 에 물어 (응답 글자, 답한 모델). 한도에 걸리거나 없는 모델이면 다음 모델로 넘어갑니다."""
-    import requests
-    import gemini_status
-    key = os.environ.get("GEMINI_API_KEY", "").strip()   # load_ai_config 가 .env 를 읽어 둠
-    if not key:
-        raise LLMError(".env 에 GEMINI_API_KEY 가 없습니다", fatal=True)
-    body = {
+    return _ask_gemini_body(cfg, {
         "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
         "contents": [{"role": "user", "parts": [
             {"inlineData": {"mimeType": "image/jpeg", "data": base64.b64encode(jpeg).decode("ascii")}},
             {"text": prompt},
         ]}],
         "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
-    }
-    models = cfg["gemini_models"]
-    last = "모델이 설정되지 않았습니다"
-    for model in [models] if isinstance(models, str) else models:
-        resp = None
-        for wait in (2, 0):   # 서버 오류면 한 번만 더
-            try:
-                resp = requests.post(GEMINI_URL.format(model=model), headers={"x-goog-api-key": key}, json=body, timeout=90)
-            except requests.RequestException as exc:
-                resp, last = None, f"{model}: {type(exc).__name__}"
-                break
-            gemini_status.record(model, resp)
-            if resp.status_code < 500:
-                break
-            time.sleep(wait)
-        if resp is None:
-            continue
-        if resp.status_code in (401, 403):
-            raise LLMError(f"Gemini 인증 실패 ({resp.status_code}). GEMINI_API_KEY 를 확인하세요", fatal=True)
-        if resp.status_code != 200:
-            last = f"{model}: " + ("한도 도달" if resp.status_code == 429 else f"HTTP {resp.status_code} {resp.text[:120]}")
-            continue
-        data = resp.json()
-        parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
-        text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
-        if text:
-            return text, model
-        reason = (data.get("promptFeedback") or {}).get("blockReason") or (data.get("candidates") or [{}])[0].get("finishReason")
-        last = f"{model}: 답이 비어 있습니다 ({reason or '이유 모름'})"
-    raise LLMError(f"Gemini 요청 실패 ({last})", fatal=True)
+    }, feature="photo_analyze", ref=ref)
 
 
 SYSTEM_PROMPT_TEXT = "너는 주어진 글을 꼼꼼히 읽고 한국어로 정리해 주는 도우미다. 반드시 JSON 객체 하나만 출력한다."
 
 
-def _ask_gemini_text(cfg, prompt, system, json_mode=True):
+def _ask_gemini_text(cfg, prompt, system, json_mode=True, feature="text", ref=""):
     """Gemini 에 글만 보내 (응답 글자, 답한 모델). _ask_gemini 와 같은 모델 순회·실패/한도 처리를 합니다."""
+    gen = {"temperature": 0.1}
+    if json_mode:
+        gen["responseMimeType"] = "application/json"
+    return _ask_gemini_body(cfg, {
+        "systemInstruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": gen,
+    }, feature=feature, ref=ref)
+
+
+def _ask_gemini_body(cfg, body, feature="text", ref=""):
+    """Gemini generateContent 호출 공통 몸체. 모델을 돌며 한도·서버 오류면 다음 모델로 넘어갑니다.
+    호출마다 latency 를 재고 gemini_status(한도 도달) 와 gemini_usage_log(사용 히스토리)에 남깁니다."""
     import requests
     import gemini_status
     key = os.environ.get("GEMINI_API_KEY", "").strip()   # load_ai_config 가 .env 를 읽어 둠
     if not key:
         raise LLMError(".env 에 GEMINI_API_KEY 가 없습니다", fatal=True)
-    gen = {"temperature": 0.1}
-    if json_mode:
-        gen["responseMimeType"] = "application/json"
-    body = {
-        "systemInstruction": {"parts": [{"text": system}]},
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": gen,
-    }
     models = cfg.get("gemini_models") or DEFAULTS["gemini_models"]
     last = "모델이 설정되지 않았습니다"
     for model in [models] if isinstance(models, str) else models:
-        resp = None
+        resp, latency_ms = None, 0
         for wait in (2, 0):   # 서버 오류면 한 번만 더
+            started = time.monotonic()
             try:
                 resp = requests.post(GEMINI_URL.format(model=model), headers={"x-goog-api-key": key}, json=body, timeout=90)
             except requests.RequestException as exc:
+                _gemini_usage_record(feature, model, "error", latency_ms=int((time.monotonic() - started) * 1000),
+                                     ref=ref, error=type(exc).__name__)
                 resp, last = None, f"{model}: {type(exc).__name__}"
                 break
+            latency_ms = int((time.monotonic() - started) * 1000)
             gemini_status.record(model, resp)
+            if resp.status_code != 200:
+                status, err = _gemini_error_status(resp)
+                _gemini_usage_record(feature, model, status, latency_ms=latency_ms, ref=ref, error=err)
             if resp.status_code < 500:
                 break
             time.sleep(wait)
         if resp is None:
             continue
-        if resp.status_code in (401, 403):
+        if resp.status_code in (401, 403) or (resp.status_code == 400 and "API_KEY_INVALID" in (resp.text or "")):
             raise LLMError(f"Gemini 인증 실패 ({resp.status_code}). GEMINI_API_KEY 를 확인하세요", fatal=True)
         if resp.status_code != 200:
             last = f"{model}: " + ("한도 도달" if resp.status_code == 429 else f"HTTP {resp.status_code} {resp.text[:120]}")
             continue
-        data = resp.json()
+        try:
+            data = resp.json()
+        except ValueError:
+            _gemini_usage_record(feature, model, "error", latency_ms=latency_ms, ref=ref, error="응답 JSON 아님")
+            last = f"{model}: 응답 JSON을 읽지 못했습니다"
+            continue
         parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
         text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
         if text:
+            _gemini_usage_record(feature, model, "ok", data, latency_ms=latency_ms, ref=ref)
             return text, model
         reason = (data.get("promptFeedback") or {}).get("blockReason") or (data.get("candidates") or [{}])[0].get("finishReason")
+        _gemini_usage_record(feature, model, "error", data, latency_ms=latency_ms, ref=ref,
+                             error=f"빈 답 ({reason or '이유 모름'})")
         last = f"{model}: 답이 비어 있습니다 ({reason or '이유 모름'})"
     raise LLMError(f"Gemini 요청 실패 ({last})", fatal=True)
 
 
-def ask_text(cfg, prompt, system=None, engine="gemini", model=None):
+def ask_text(cfg, prompt, system=None, engine="gemini", model=None, feature="text", ref=""):
     """글만 있는 프롬프트를 LLM 에 보내 (응답 글자, 쓴 모델)을 돌려줍니다.
     engine='gemini' → Gemini(GEMINI_API_KEY, config.json photo_ai.gemini_models),
     engine='local' → LLM Dashboard /chat/completions (토큰·주소는 사진 분석과 같은 cfg).
-    실패하면 LLMError."""
+    feature·ref 는 Gemini 사용 기록(gemini_usage_log)에 남는 기능 이름·짧은 참조입니다. 실패하면 LLMError."""
     system = system or SYSTEM_PROMPT_TEXT
     if engine == "gemini":
-        return _ask_gemini_text(cfg, prompt, system)
+        return _ask_gemini_text(cfg, prompt, system, feature=feature, ref=ref)
     model = model or pick_model(cfg)
     body = {
         "model": model,
@@ -881,13 +908,13 @@ def _parsed_flag(value):
     return False
 
 
-def analyze_bytes(cfg, model, jpeg, hints=None, comment=None, previous=None, want_location=False):
+def analyze_bytes(cfg, model, jpeg, hints=None, comment=None, previous=None, want_location=False, ref=""):
     """이미지 바이트를 모델에 보내 {"caption", "tags", "text", "sensitive", "has_person", "raw", "model"} 을 돌려줍니다 (want_location 이면 "location" 도).
     model 이 GEMINI 면 Gemini 에, 아니면 LLM Dashboard 에 묻습니다. 해석 실패는 LLMError.
     has_person: 모델이 사람이 보인다고 답했거나, 저장 태그·설명에 사람이 보이는 경우 참."""
     prompt = build_prompt(hints, comment, previous, want_location)
     if model == GEMINI:
-        raw, model = _ask_gemini(cfg, jpeg, prompt)
+        raw, model = _ask_gemini(cfg, jpeg, prompt, ref=ref)
     else:
         raw = _ask_local(cfg, model, jpeg, prompt)
     parsed = _extract_json(raw)
@@ -1009,7 +1036,7 @@ def analyze_photo(conn, cfg, photo_id, src, model, comment=None):
         raise LLMError(err)
     hints = photo_hints(conn, photo_id, with_gps=want_location) if cfg.get("use_hints", True) else []
     try:
-        result = analyze_bytes(cfg, model, jpeg, hints, comment, previous, want_location)
+        result = analyze_bytes(cfg, model, jpeg, hints, comment, previous, want_location, ref=f"photo:{photo_id}")
         result.update(hints=hints, comment=comment)
     except LLMError as exc:
         if not exc.fatal:   # 서버·설정 문제는 사진 탓이 아니니 기록하지 않음 (다음에 다시 시도)

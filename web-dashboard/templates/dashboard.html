@@ -73,6 +73,27 @@
     .user-pw-form button { padding: 7px 12px; font-size: 12.5px; border-radius: 8px; border: none; background: #4f46e5; color: #fff; cursor: pointer; }
     .user-pw-form button.cancel { background: #e2e8f0; color: #334155; }
     .user-admin-empty { color: #94a3b8; font-size: 13px; padding: 6px 2px; }
+    /* Settings 탭: 📊 Gemini API 사용 히스토리 (관리자 전용) */
+    .gemini-usage-panel { margin: 10px 0 4px; border: 1px solid #e2e8f0; border-radius: 12px; padding: 10px 14px; background: #f8fafc; }
+    .gemini-usage-panel > summary { cursor: pointer; font-weight: 700; font-size: 14px; color: #0f172a; list-style: none; display: flex; align-items: center; gap: 6px; }
+    .gemini-usage-panel > summary::-webkit-details-marker { display: none; }
+    .gemini-usage-panel > summary::before { content: '▸'; color: #64748b; font-size: 12px; }
+    .gemini-usage-panel[open] > summary::before { content: '▾'; }
+    .gemini-usage-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; }
+    .gemini-usage-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .gemini-usage-pills:empty { display: none; }
+    .gemini-usage-pill { display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border-radius: 999px; font-size: 12px; background: #eef2ff; color: #3730a3; border: 1px solid #c7d2fe; }
+    .gemini-usage-pill.error { background: #fef2f2; color: #991b1b; border-color: #fecaca; }
+    .gemini-usage-pill.feature { background: #ecfdf5; color: #065f46; border-color: #a7f3d0; }
+    .gemini-usage-table-wrap { margin-top: 10px; overflow-x: auto; }
+    .gemini-usage-table { width: 100%; border-collapse: collapse; font-size: 12.5px; background: #fff; }
+    .gemini-usage-table th, .gemini-usage-table td { padding: 6px 8px; border-bottom: 1px solid #e2e8f0; text-align: left; white-space: nowrap; }
+    .gemini-usage-table th { color: #64748b; font-weight: 600; background: #f1f5f9; }
+    .gemini-usage-status { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11.5px; font-weight: 700; }
+    .gemini-usage-status.ok { background: #dcfce7; color: #166534; }
+    .gemini-usage-status.error, .gemini-usage-status.auth_error { background: #fee2e2; color: #991b1b; }
+    .gemini-usage-status.rate_limit { background: #fef3c7; color: #92400e; }
+    .gemini-usage-empty { color: #94a3b8; font-size: 13px; padding: 10px 2px; }
     .brand-title {
       display: inline-flex;
       align-items: center;
@@ -397,6 +418,45 @@
     .photo-review-tags { font-size: 11px; color: #475569; word-break: break-word; }
     .photo-review-when { font-size: 11px; color: #94a3b8; }
     .photo-review-empty { color: #64748b; font-size: 12px; padding: 6px 2px; margin: 0; }
+    /* 👥 인물 라벨링 (사진 관리 페이지 · 관리자): 미분류 얼굴 그룹에 이름 붙이기 · 등록된 사람 관리 */
+    .photo-faces-block { padding: 10px 12px; border-top: 1px solid #f1f5f9; }
+    .photo-faces-block:first-of-type { border-top: none; }
+    .photo-faces-status { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }
+    .photo-faces-status-text { font-size: 12px; color: #334155; flex: 1 1 200px; font-weight: 600; }
+    .photo-faces-status button, .photo-faces-head button { font-size: 12px; padding: 4px 10px; background: #fff; color: #334155; border: 1px solid #cbd5e1; border-radius: 6px; cursor: pointer; }
+    .photo-faces-status button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .photo-faces-engine { font-size: 11px; border-radius: 999px; padding: 2px 8px; background: #f1f5f9; color: #475569; white-space: nowrap; }
+    .photo-faces-engine.ok { background: #dcfce7; color: #166534; }
+    .photo-faces-engine.warn { background: #fef3c7; color: #92400e; }
+    .photo-faces-engine.off { background: #fee2e2; color: #991b1b; }
+    .photo-faces-hint { color: #64748b; font-size: 12px; margin: 0 0 8px; }
+    .photo-faces-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 6px; }
+    .photo-faces-head b { font-size: 13px; color: #111827; }
+    .photo-faces-meta { color: #64748b; font-size: 12px; flex: 1 1 120px; }
+    .photo-faces-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 8px; max-height: 460px; overflow-y: auto; }
+    .photo-faces-card { border: 1px solid #e2e8f0; border-radius: 10px; background: #fff; padding: 8px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+    .photo-faces-thumbs { display: flex; gap: 4px; flex-wrap: wrap; }
+    .photo-faces-thumb { width: 44px; height: 44px; border-radius: 8px; overflow: hidden; background: #f1f5f9; display: flex; align-items: center; justify-content: center; color: #94a3b8; font-size: 13px; flex: none; }
+    .photo-faces-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .photo-faces-count { font-size: 12px; color: #475569; font-weight: 600; }
+    .photo-faces-assign { display: flex; gap: 4px; }
+    .photo-faces-assign input { flex: 1; min-width: 0; font: inherit; font-size: 12px; padding: 4px 6px; border: 1px solid #cbd5e1; border-radius: 6px; }
+    .photo-faces-assign button { flex: none; font-size: 12px; padding: 4px 8px; background: #d97706; color: #fff; border: none; border-radius: 6px; font-weight: 600; cursor: pointer; }
+    .photo-faces-assign button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .photo-faces-people { display: flex; flex-wrap: wrap; gap: 8px; }
+    .photo-faces-person { display: flex; align-items: center; gap: 6px; border: 1px solid #e2e8f0; border-radius: 10px; background: #fff; padding: 5px 8px; min-width: 0; max-width: 100%; }
+    .photo-faces-person .photo-faces-thumb { width: 36px; height: 36px; border-radius: 50%; }
+    .photo-faces-person-name { font-size: 13px; font-weight: 700; color: #0f172a; background: none; border: none; padding: 0; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+    .photo-faces-person-name:hover { color: #4f46e5; }
+    .photo-faces-person-count { font-size: 11px; color: #64748b; white-space: nowrap; }
+    .photo-faces-person button.mini { font-size: 11px; padding: 2px 6px; background: #fff; color: #334155; border: 1px solid #cbd5e1; border-radius: 6px; cursor: pointer; white-space: nowrap; }
+    .photo-faces-person button.mini.danger { color: #b91c1c; border-color: #fecaca; }
+    .photo-faces-empty { color: #64748b; font-size: 12px; padding: 6px 2px; margin: 0; }
+    @media (max-width: 640px) {
+      .photo-faces-grid { grid-template-columns: 1fr 1fr; max-height: 60vh; }
+      .photo-faces-thumb { width: 38px; height: 38px; }
+      .photo-faces-person .photo-faces-thumb { width: 32px; height: 32px; }
+    }
     @media (max-width: 640px) {
       .photo-review-thumb { width: 44px; height: 44px; }
       .photo-review-list { max-height: 60vh; }
@@ -2088,6 +2148,32 @@
             <div class="photo-review-list" id="photoUnmarkCandidatesList"></div>
           </div>
         </details>
+        <!-- 👥 인물 라벨링: 사진 속 얼굴을 묶어 이름을 붙이면 사진에 인물 태그(source='face')가 붙습니다 (관리자 전용) -->
+        <details class="photo-auto photo-review" id="photoFacesBox" ontoggle="if(this.open) loadFacesPanel()">
+          <summary>👥 인물 라벨링 <span class="photo-auto-count" id="photoFacesCount"></span></summary>
+          <div class="photo-faces-block">
+            <div class="photo-faces-status">
+              <span class="photo-faces-status-text" id="photoFacesStatus">불러오는 중…</span>
+              <span class="photo-faces-engine" id="photoFacesEngine" hidden></span>
+              <button type="button" id="photoFacesClusterBtn" onclick="runFaceCluster()" title="이름 없는 얼굴들을 비슷한 끼리 다시 묶습니다">🔄 자동 묶기</button>
+            </div>
+            <p class="photo-faces-hint">얼굴 검출·저장은 서버에서 <code>python tools/photo_faces.py scan</code> 으로 합니다. 이름 없는 얼굴은 비슷한 끼리 묶어 두고, 여기서 이름을 한 번 붙이면 같은 사람 얼굴에 자동으로 이어집니다.</p>
+            <div class="photo-faces-head">
+              <b>미분류 얼굴 그룹</b>
+              <span class="photo-faces-meta" id="photoFaceClustersMeta"></span>
+              <button type="button" onclick="loadFaceClusters()">🔄 새로고침</button>
+            </div>
+            <div class="photo-faces-grid" id="photoFaceClusters"></div>
+          </div>
+          <div class="photo-faces-block">
+            <div class="photo-faces-head">
+              <b>등록된 사람</b>
+              <span class="photo-faces-meta" id="photoFacePeopleMeta"></span>
+              <button type="button" onclick="loadFacePeople()">🔄 새로고침</button>
+            </div>
+            <div class="photo-faces-people" id="photoFacePeople"></div>
+          </div>
+        </details>
         <!-- 📜 자동 처리 히스토리: 스캔·AI 분석이 저절로 한 일(EXIF 채우기·민감 지정/해제·누락 삭제)의 기록. 관리자만 -->
         <details class="photo-auto" id="photoAutoLogBox" ontoggle="if(this.open) loadPhotoAutoLog()">
           <summary>📜 자동 처리 히스토리 <span class="photo-auto-count" id="photoAutoLogCount"></span></summary>
@@ -2301,6 +2387,15 @@
         <div id="userAdminNote" class="user-admin-note" role="status"></div>
         <div id="userAdminList" class="user-admin-list"><p class="user-admin-empty">불러오는 중...</p></div>
       </div>
+      <details class="gemini-usage-panel" id="geminiUsageBox" ontoggle="onGeminiUsageToggle(this)">
+        <summary>📊 Gemini API 사용 히스토리</summary>
+        <div class="gemini-usage-toolbar">
+          <span id="geminiUsageSummary" class="sub">펼치면 최근 30일 사용 기록을 불러옵니다.</span>
+          <button type="button" class="sub-btn" id="geminiUsageRefreshBtn" onclick="loadGeminiUsage()">🔄 새로고침</button>
+        </div>
+        <div id="geminiUsageByFeature" class="gemini-usage-pills"></div>
+        <div id="geminiUsageTableWrap" class="gemini-usage-table-wrap"></div>
+      </details>
       {% endif %}
       <div class="health-toolbar">
         <span id="healthCheckedAt">아직 검사하지 않았습니다.</span>
@@ -2822,6 +2917,88 @@
       submit.disabled = false;
     }
   });
+
+  // ---------------- 📊 Gemini API 사용 히스토리 (관리자 전용 · Settings 탭) ----------------
+  let geminiUsageLoaded = false;
+  let geminiUsageBusy = false;
+  const GEMINI_FEATURE_LABELS = {
+    photo_analyze: '사진 분석', day_summary: '하루 요약', post_hide: '비추억 글',
+    photo_dedupe: '중복 사진', chatbot: '챗봇', text: '텍스트', other: '기타',
+  };
+  const GEMINI_STATUS_LABELS = { ok: '성공', error: '오류', rate_limit: '한도', auth_error: '인증' };
+
+  function onGeminiUsageToggle(details) {
+    if (details && details.open && !geminiUsageLoaded) loadGeminiUsage();
+  }
+
+  function renderGeminiUsage(data) {
+    const summaryEl = document.getElementById('geminiUsageSummary');
+    const featureEl = document.getElementById('geminiUsageByFeature');
+    const tableWrap = document.getElementById('geminiUsageTableWrap');
+    if (!summaryEl || !featureEl || !tableWrap) return;
+    const s = data.summary || {};
+    const failed = (s.error || 0) + (s.rate_limit || 0) + (s.auth_error || 0);
+    const num = (v) => Number(v || 0).toLocaleString('ko-KR');
+    summaryEl.innerHTML = `최근 ${escapeHtml(String(data.days || s.days || 30))}일 호출 <b>${num(s.total_calls)}</b>회` +
+      ` · 성공 ${num(s.ok)} · 실패 ${num(failed)}` +
+      ` · 총 토큰 <b>${num(s.total_tokens)}</b>` +
+      (Number(s.total_calls) ? ` · 평균 지연 ${num(s.avg_latency_ms)}ms` : '');
+    const features = data.by_feature || [];
+    featureEl.innerHTML = features.length ? features.map((f) => {
+      const label = GEMINI_FEATURE_LABELS[f.feature] || f.feature;
+      const fFailed = (f.error || 0) + (f.rate_limit || 0) + (f.auth_error || 0);
+      const cls = fFailed ? 'gemini-usage-pill error' : 'gemini-usage-pill feature';
+      return `<span class="${cls}" title="토큰 ${num(f.total_tokens)} · 평균 ${num(f.avg_latency_ms)}ms">` +
+        `${escapeHtml(label)} ${num(f.calls)}회${fFailed ? ` · 실패 ${num(fFailed)}` : ''}</span>`;
+    }).join('') : '';
+    const recent = data.recent || [];
+    if (!recent.length) {
+      tableWrap.innerHTML = '<div class="gemini-usage-empty">아직 기록된 Gemini 호출이 없습니다.</div>';
+      return;
+    }
+    tableWrap.innerHTML = `<table class="gemini-usage-table">
+      <thead><tr><th>시각</th><th>기능</th><th>모델</th><th>상태</th><th>토큰</th><th>지연</th></tr></thead>
+      <tbody>${recent.map((r) => {
+        const status = String(r.status || 'error');
+        const label = GEMINI_FEATURE_LABELS[r.feature] || r.feature || '';
+        const statusLabel = GEMINI_STATUS_LABELS[status] || status;
+        const title = r.error ? ` title="${escapeHtml(r.error)}"` : '';
+        const ref = r.ref ? ` <span class="sub">(${escapeHtml(r.ref)})</span>` : '';
+        const tokenTitle = `prompt ${num(r.prompt_tokens)} · output ${num(r.output_tokens)}`;
+        return `<tr>
+          <td>${escapeHtml(formatDateTime(r.created_at))}</td>
+          <td>${escapeHtml(label)}${ref}</td>
+          <td>${escapeHtml(r.model || '')}</td>
+          <td><span class="gemini-usage-status ${escapeHtml(status)}"${title}>${escapeHtml(statusLabel)}</span></td>
+          <td title="${escapeHtml(tokenTitle)}">${num(r.total_tokens)}</td>
+          <td>${num(r.latency_ms)}ms</td>
+        </tr>`;
+      }).join('')}</tbody></table>`;
+  }
+
+  async function loadGeminiUsage() {
+    if (geminiUsageBusy) return;
+    const summaryEl = document.getElementById('geminiUsageSummary');
+    const featureEl = document.getElementById('geminiUsageByFeature');
+    const tableWrap = document.getElementById('geminiUsageTableWrap');
+    if (!summaryEl) return;
+    geminiUsageBusy = true;
+    summaryEl.textContent = '불러오는 중...';
+    featureEl.innerHTML = '';
+    tableWrap.innerHTML = '<div class="gemini-usage-empty">불러오는 중...</div>';
+    try {
+      const resp = await fetch('/api/admin/gemini-usage?days=30&limit=50', { cache: 'no-store' });
+      const data = await readApiJson(resp);
+      if (!resp.ok || data.error) throw new Error(data.error || `HTTP ${resp.status}`);
+      geminiUsageLoaded = true;
+      renderGeminiUsage(data);
+    } catch (e) {
+      summaryEl.textContent = `불러오지 못했습니다: ${e.message}`;
+      tableWrap.innerHTML = '';
+    } finally {
+      geminiUsageBusy = false;
+    }
+  }
 
   // Settings 탭: 지금 서버가 어느 커밋으로 떠 있는지 (배포 확인용)
   // boot = 서버가 시작할 때의 커밋, head = 디스크에 지금 있는 커밋
@@ -7256,6 +7433,255 @@
     } catch (e) {
       alert('❌ ' + e.message);
       updateSensitiveReviewButtons();
+    }
+  }
+
+  // ---------------- 👥 인물 라벨링 (사진 관리 페이지 · 관리자) ----------------
+  // 이름 없는 얼굴 그룹에 이름을 한 번 붙이면 person_id 와 photo_tags(source='face') 가 연결됩니다.
+  // /api/faces/* 는 모두 관리자 전용이고, 얼굴 목록·크롭도 관리자에게만 보입니다.
+  const faceState = { busy: false, status: null, clusters: [], clustersLoaded: false, people: [], peopleLoaded: false };
+
+  function faceCropUrl(faceId) { return `/api/faces/crop/${Number(faceId)}`; }
+
+  async function loadFacesPanel() {
+    const box = document.getElementById('photoFacesBox');
+    if (!box || !box.open) return;
+    if (!(await unlockSensitive())) { renderFacesLocked(); return; }
+    loadFaceStatus();
+    loadFaceClusters();
+    loadFacePeople();
+  }
+
+  function renderFacesLocked() {
+    const status = document.getElementById('photoFacesStatus');
+    if (status) status.textContent = '관리자로 로그인하면 불러옵니다.';
+    const clusters = document.getElementById('photoFaceClusters');
+    const people = document.getElementById('photoFacePeople');
+    if (clusters) clusters.innerHTML = '<p class="photo-faces-empty">관리자로 로그인하면 불러옵니다.</p>';
+    if (people) people.innerHTML = '';
+  }
+
+  async function loadFaceStatus() {
+    try {
+      const resp = await fetch('/api/faces/status', { cache: 'no-store' });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      faceState.status = data;
+    } catch (e) {
+      faceState.status = { error: e.message };
+    }
+    renderFaceStatus();
+  }
+
+  function renderFaceStatus() {
+    const st = faceState.status;
+    const textEl = document.getElementById('photoFacesStatus');
+    const countEl = document.getElementById('photoFacesCount');
+    const engineEl = document.getElementById('photoFacesEngine');
+    if (!textEl) return;
+    if (!st || st.error) {
+      textEl.textContent = st && st.error ? `상태를 불러오지 못했습니다: ${st.error}` : '불러오는 중…';
+      if (countEl) countEl.textContent = '';
+      if (engineEl) engineEl.hidden = true;
+      return;
+    }
+    textEl.textContent = `얼굴 ${Number(st.face_count || 0).toLocaleString()}개 · 분류됨 ${Number(st.labeled_count || 0).toLocaleString()}개 · 미분류 그룹 ${Number(st.cluster_count || 0).toLocaleString()}개 · 등록 인물 ${Number(st.people_count || 0).toLocaleString()}명`;
+    if (countEl) countEl.textContent = `· 미분류 ${Number(st.unassigned_count || 0).toLocaleString()}개`;
+    if (engineEl) {
+      const eng = st.remote_engine || {};
+      engineEl.hidden = false;
+      engineEl.className = 'photo-faces-engine';
+      if (!eng.reachable) {
+        engineEl.classList.add('off');
+        engineEl.textContent = '검출 엔진 · PC 연결 안 됨';
+        engineEl.title = eng.error || '';
+      } else if (!eng.available) {
+        engineEl.classList.add('warn');
+        engineEl.textContent = '검출 엔진 · InsightFace 없음';
+        engineEl.title = [eng.error, eng.install_hint].filter(Boolean).join('\n');
+      } else {
+        engineEl.classList.add('ok');
+        engineEl.textContent = `검출 엔진 · ${eng.loaded ? '준비됨' : '대기'}${eng.model ? ' (' + eng.model + ')' : ''}`;
+        engineEl.title = (eng.providers || []).join(', ');
+      }
+    }
+  }
+
+  function faceThumbsHtml(ids, max = 4) {
+    const list = (ids || []).slice(0, max);
+    if (!list.length) return '<span class="photo-faces-thumb" title="얼굴 미리보기 없음">👤</span>';
+    return list.map((id) => `<span class="photo-faces-thumb"><img src="${faceCropUrl(id)}" alt="" loading="lazy" onerror="this.parentElement.textContent='👤'"></span>`).join('');
+  }
+
+  function faceClusterCardHtml(c) {
+    const cid = Number(c.cluster_id);
+    const count = Number(c.count != null ? c.count : (c.photo_count || 0));
+    const faces = Number(c.face_count || 0);
+    return `<div class="photo-faces-card" data-cluster="${cid}">
+      <div class="photo-faces-thumbs">${faceThumbsHtml(c.sample_face_ids)}</div>
+      <div class="photo-faces-count">${count.toLocaleString()}장${faces && faces !== count ? ` · 얼굴 ${faces.toLocaleString()}개` : ''}</div>
+      <div class="photo-faces-assign">
+        <input type="text" maxlength="40" placeholder="이름 입력" onkeydown="if(event.key==='Enter') assignFaceCluster(${cid})">
+        <button type="button" onclick="assignFaceCluster(${cid})">이름 지정</button>
+      </div>
+    </div>`;
+  }
+
+  async function loadFaceClusters() {
+    const el = document.getElementById('photoFaceClusters');
+    if (!el) return;
+    el.innerHTML = '<p class="photo-faces-empty">불러오는 중…</p>';
+    try {
+      const resp = await fetch('/api/faces/clusters?limit=40&min_size=1', { cache: 'no-store' });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      faceState.clusters = data.clusters || [];
+      faceState.clustersLoaded = true;
+      renderFaceClusters();
+    } catch (e) {
+      el.innerHTML = `<p class="photo-faces-empty" style="color:#b91c1c;">불러오지 못했습니다: ${escapeHtml(e.message)}</p>`;
+    }
+  }
+
+  function renderFaceClusters() {
+    const el = document.getElementById('photoFaceClusters');
+    const meta = document.getElementById('photoFaceClustersMeta');
+    if (!el) return;
+    const list = faceState.clusters || [];
+    if (meta) meta.textContent = list.length ? `${list.length}개 그룹` : '';
+    if (!list.length) {
+      el.innerHTML = '<p class="photo-faces-empty">이름 없는 얼굴 그룹이 없습니다. 🔄 자동 묶기를 누르면 비슷한 얼굴끼리 묶습니다.</p>';
+      return;
+    }
+    el.innerHTML = list.map(faceClusterCardHtml).join('');
+  }
+
+  async function assignFaceCluster(clusterId) {
+    const card = document.querySelector(`.photo-faces-card[data-cluster="${Number(clusterId)}"]`);
+    if (!card) return;
+    const input = card.querySelector('input');
+    const name = ((input && input.value) || '').trim();
+    if (!name) { alert('이름을 입력하세요.'); if (input) input.focus(); return; }
+    const btn = card.querySelector('button');
+    if (btn) btn.disabled = true;
+    try {
+      const { resp, data } = await adminSend('/api/faces/assign', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cluster_id: Number(clusterId), name }),
+      }, '얼굴에 이름을 붙이려면 관리자 로그인이 필요합니다.');
+      if (!resp.ok) throw new Error(data.error || resp.status);
+      await Promise.all([loadFaceStatus(), loadFaceClusters(), loadFacePeople()]);
+      loadPhotoFacets();
+      if (photoState.initialized) reloadPhotos();
+    } catch (e) {
+      alert('❌ ' + e.message);
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function facePersonCardHtml(p) {
+    const pid = Number(p.id != null ? p.id : p.person_id);
+    const name = escapeHtml(p.name || '');
+    const count = Number(p.count != null ? p.count : (p.photo_count || 0));
+    const thumb = p.sample_face_id
+      ? `<span class="photo-faces-thumb"><img src="${faceCropUrl(p.sample_face_id)}" alt="" loading="lazy" onerror="this.parentElement.textContent='👤'"></span>`
+      : '<span class="photo-faces-thumb">👤</span>';
+    return `<div class="photo-faces-person" data-person="${pid}" data-name="${name}">
+      ${thumb}
+      <button type="button" class="photo-faces-person-name" data-name="${name}" onclick="openFacePersonPhotos(this.dataset.name)" title="이 이름 태그가 붙은 사진을 Photos 탭에서 보기">${name}</button>
+      <span class="photo-faces-person-count">${count.toLocaleString()}장</span>
+      <button type="button" class="mini" data-person="${pid}" data-name="${name}" onclick="renameFacePerson(this)">이름 변경</button>
+      <button type="button" class="mini danger" data-person="${pid}" data-name="${name}" onclick="deleteFacePerson(this)">삭제</button>
+    </div>`;
+  }
+
+  async function loadFacePeople() {
+    const el = document.getElementById('photoFacePeople');
+    if (!el) return;
+    el.innerHTML = '<p class="photo-faces-empty">불러오는 중…</p>';
+    try {
+      const resp = await fetch('/api/faces/people', { cache: 'no-store' });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      faceState.people = data.people || [];
+      faceState.peopleLoaded = true;
+      renderFacePeople();
+    } catch (e) {
+      el.innerHTML = `<p class="photo-faces-empty" style="color:#b91c1c;">불러오지 못했습니다: ${escapeHtml(e.message)}</p>`;
+    }
+  }
+
+  function renderFacePeople() {
+    const el = document.getElementById('photoFacePeople');
+    const meta = document.getElementById('photoFacePeopleMeta');
+    if (!el) return;
+    const list = faceState.people || [];
+    if (meta) meta.textContent = list.length ? `${list.length}명` : '';
+    if (!list.length) {
+      el.innerHTML = '<p class="photo-faces-empty">아직 등록된 사람이 없습니다. 위 미분류 얼굴 그룹에 이름을 붙여 보세요.</p>';
+      return;
+    }
+    el.innerHTML = list.map(facePersonCardHtml).join('');
+  }
+
+  function openFacePersonPhotos(name) {
+    if (!name) return;
+    openTagInPhotos(name);
+  }
+
+  async function renameFacePerson(el) {
+    const pid = Number(el.dataset.person);
+    const oldName = el.dataset.name || '';
+    const next = prompt('새 이름을 입력하세요.', oldName);
+    if (next === null) return;
+    const name = next.trim();
+    if (!name || name === oldName) return;
+    try {
+      const { resp, data } = await adminSend(`/api/faces/people/${pid}`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name }),
+      }, '사람 이름을 바꾸려면 관리자 로그인이 필요합니다.');
+      if (!resp.ok) throw new Error(data.error || resp.status);
+      await Promise.all([loadFaceStatus(), loadFacePeople(), loadFaceClusters()]);
+      loadPhotoFacets();
+      if (photoState.initialized) reloadPhotos();
+    } catch (e) {
+      alert('❌ ' + e.message);
+    }
+  }
+
+  async function deleteFacePerson(el) {
+    const pid = Number(el.dataset.person);
+    const name = el.dataset.name || '';
+    if (!confirm(`'${name}' 사람을 삭제할까요?\n\n얼굴 표시가 풀리고 사진의 '${name}' 인물 태그가 지워집니다. 얼굴 임베딩은 남아 다시 묶을 수 있습니다.`)) return;
+    try {
+      const { resp, data } = await adminSend(`/api/faces/people/${pid}`, { method: 'DELETE' },
+        '사람을 삭제하려면 관리자 로그인이 필요합니다.');
+      if (!resp.ok) throw new Error(data.error || resp.status);
+      await Promise.all([loadFaceStatus(), loadFaceClusters(), loadFacePeople()]);
+      loadPhotoFacets();
+      if (photoState.initialized) reloadPhotos();
+    } catch (e) {
+      alert('❌ ' + e.message);
+    }
+  }
+
+  async function runFaceCluster() {
+    if (faceState.busy) return;
+    const btn = document.getElementById('photoFacesClusterBtn');
+    faceState.busy = true;
+    if (btn) { btn.disabled = true; btn.textContent = '묶는 중…'; }
+    try {
+      const { resp, data } = await adminSend('/api/faces/cluster', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}),
+      }, '얼굴을 묶으려면 관리자 로그인이 필요합니다.');
+      if (!resp.ok) throw new Error(data.error || resp.status);
+      await Promise.all([loadFaceStatus(), loadFaceClusters(), loadFacePeople()]);
+    } catch (e) {
+      alert('❌ ' + e.message);
+    } finally {
+      faceState.busy = false;
+      if (btn) { btn.disabled = false; btn.textContent = '🔄 자동 묶기'; }
     }
   }
 

@@ -32,6 +32,12 @@ import photo_stt
 import photo_dedupe
 import photo_index as pix
 
+try:   # 살짝 잘린 사진 파일도 열 수 있게 (기본 Pillow 는 OSError: image file is truncated)
+    from PIL import ImageFile as _PILImageFile
+    _PILImageFile.LOAD_TRUNCATED_IMAGES = True
+except ImportError:
+    pass
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 THUMB_SIZES = pix.THUMB_SIZES
 PER_PAGE_MAX = 200
