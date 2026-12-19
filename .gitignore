@@ -1,6 +1,9 @@
 .env
 .env.bak
 
+# Local config (copy config.example.json to config.json)
+/config.json
+
 # Python cache artifacts
 __pycache__/
 *.pyc
