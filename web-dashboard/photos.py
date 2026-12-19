@@ -2620,7 +2620,8 @@ def _photo_day_cover_sql(conn):
 @bp.route("/api/photos/days")
 def api_photo_days():
     """하루씩 보기: 날짜마다 대표 사진 한 장과 그날 사진 수.
-    ?page=1&per_page=70&sort=taken_asc (기본: 최근 날짜부터) · ?year=YYYY (그 해만; 없음·빈 값·all이면 모든 해).
+    ?page=1&per_page=70&sort=taken_asc (기본: 오래된 날짜부터, 1월→12월) · ?sort=taken_desc (최신 날짜부터)
+    · ?year=YYYY (그 해만; 없음·빈 값·all이면 모든 해).
     사진 목록과 같은 필터를 씁니다. 대표 사진은 좋아요 → 인물 사진 → 사진(동영상보다) → 선명한 것 → 먼저 찍은 것 순
     (비추천 사진은 뒤로). 응답의 years 는 고를 수 있는 연도 목록(내림차순)입니다."""
     if not _auth["is_authenticated"]():
@@ -2645,7 +2646,8 @@ def api_photo_days():
         if year:
             where.append(f"substr({pix.PHOTO_DAY_SQL}, 1, 4) = ?")
             params.append(year)
-        direction = "ASC" if request.args.get("sort") == "taken_asc" else "DESC"
+        # 기본은 오래된 날짜부터(1월→최신) — ?sort=taken_desc 를 명시했을 때만 최신 날짜부터
+        direction = "DESC" if request.args.get("sort") == "taken_desc" else "ASC"
         # 연도 선택지: 연도 필터만 빼고 같은 가시성·다른 필터 조건으로 사진이 있는 해
         year_where, year_params = _filters(ignore_year=True)
         year_where += visibility

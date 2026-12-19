@@ -4654,7 +4654,7 @@
     document.getElementById('photoSort').value = 'taken_asc';
     onPhotoYearChange(false);
     if (!photoState.initialized) await initPhotos();
-    setPhotoMode('all');
+    setPhotoMode('all', true);
     window.scrollTo(0, 0);
   }
 
@@ -5141,7 +5141,9 @@
     const val = (id) => { const el = document.getElementById(id); return el ? (el.value || '') : ''; };
     let n = 0;
     ['photoYear', 'photoMonth', 'photoType', 'photoCamera', 'photoFolder', 'photoHas', 'photoTag'].forEach((id) => { if (val(id)) n += 1; });
-    if (val('photoSort') && val('photoSort') !== 'random') n += 1;
+    // 하루씩 보기의 기본 정렬은 오래된 촬영순(taken_asc)이라 필터로 세지 않습니다
+    const sortVal = val('photoSort');
+    if (sortVal && sortVal !== 'random' && !(photoState.mode === 'days' && sortVal === 'taken_asc')) n += 1;
     if (document.getElementById('photoLiked')?.checked) n += 1;
     if (document.getElementById('photoDisliked')?.checked) n += 1;
     if (val('photoQuery').trim()) n += 1;
@@ -5177,7 +5179,8 @@
     el.textContent = count;
   }
 
-  function setPhotoMode(mode) {
+  function setPhotoMode(mode, keepSort = false) {
+    const wasDays = photoState.mode === 'days';
     if (PHOTO_MANAGE_MODES.includes(mode)) {
       if (!PHOTO_MANAGE_MODES.includes(photoState.mode)) photoState.prevBrowseMode = photoState.mode;
       photoState.manageMode = mode;
@@ -5185,6 +5188,20 @@
       photoState.prevBrowseMode = mode;
     }
     photoState.mode = mode;
+    // 하루씩 보기는 1월(오래된 날짜)부터 아래로 최신 순이 기본 — 들어올 때 '오래된 촬영순'으로 바꾸고,
+    // 나갈 때는 원래 정렬로 되돌려 일반 사진 목록의 기본 정렬(최신 촬영순)을 건드리지 않습니다
+    const sortSel = document.getElementById('photoSort');
+    if (sortSel) {
+      if (mode === 'days') {
+        if (!wasDays) {
+          photoState.sortBeforeDays = sortSel.value;
+          sortSel.value = 'taken_asc';
+        }
+      } else if (wasDays) {
+        if (!keepSort && photoState.sortBeforeDays !== undefined) sortSel.value = photoState.sortBeforeDays;
+        delete photoState.sortBeforeDays;
+      }
+    }
     document.querySelectorAll('.photo-mode').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
     document.getElementById('photoSimilarFilters').style.display = mode === 'similar' ? 'flex' : 'none';
     syncPhotoFiltersUI();
@@ -5198,7 +5215,7 @@
   function resetPhotoFilterInputs() {
     ['photoYear', 'photoMonth', 'photoCamera', 'photoFolder', 'photoQuery', 'photoFrom', 'photoTo', 'photoType', 'photoTag', 'photoHas']
       .forEach((id) => { document.getElementById(id).value = ''; });
-    document.getElementById('photoSort').value = 'random';
+    document.getElementById('photoSort').value = photoState.mode === 'days' ? 'taken_asc' : 'random';
     document.getElementById('photoLiked').checked = false;
     document.getElementById('photoDisliked').checked = false;
     photoState.dir = null;
@@ -5236,7 +5253,7 @@
     document.getElementById('photoSort').value = 'taken_asc';
     renderDirChip();
     onPhotoYearChange(false);
-    setPhotoMode('all');
+    setPhotoMode('all', true);
   }
 
   function openPhotoFolderEl(el) {
@@ -5251,7 +5268,7 @@
     document.getElementById('photoTo').value = date;
     document.getElementById('photoSort').value = 'taken_asc';
     onPhotoYearChange(false);
-    setPhotoMode('all');
+    setPhotoMode('all', true);
   }
 
   function folderLabel(media, dir) {
@@ -5551,8 +5568,8 @@
         await renderPhotoMap(results);
       } else if (photoState.mode === 'days') {
         const per = 70;   // 7 칸 × 10 줄
-        // '오래된 촬영순(taken_asc)' 만 오래된 주가 위로 — 그 밖에는 최신 주가 위(taken_desc)
-        const daySort = document.getElementById('photoSort').value === 'taken_asc' ? 'taken_asc' : 'taken_desc';
+        // 기본은 오래된 날짜부터(1월 → 12월, 아래로 스크롤할수록 최신). 정렬에서 '최신 촬영순'을 고른 때만 최신 주가 위
+        const daySort = photoDaysSort();
         const dayYear = /^\d{4}$/.test(photoState.dayYear || '') ? photoState.dayYear : '';
         const extra = { page: photoState.page, per_page: per, sort: daySort };
         if (dayYear) extra.year = dayYear;
@@ -5603,7 +5620,15 @@
 
   function onPhotoDaysYearChange(value) {
     photoState.dayYear = /^\d{4}$/.test(value || '') ? value : '';
-    reloadPhotos();   // page=1 로 맞추고 그 해의 하루씩 보기를 다시 불러옵니다
+    reloadPhotos();   // page=1 로 맞추고 그 해의 하루씩 보기를 다시 불러옵니다 (1월이 맨 위)
+  }
+
+  // 하루씩 보기 정렬: 기본은 오래된 날짜부터(taken_asc, 1월 → 12월).
+  // 정렬에서 '최신 촬영순'(value '' 또는 taken_desc)을 명시적으로 고른 때만 최신 날짜부터(taken_desc)
+  function photoDaysSort() {
+    const el = document.getElementById('photoSort');
+    const v = el ? el.value : 'taken_asc';
+    return (v === '' || v === 'taken_desc') ? 'taken_desc' : 'taken_asc';
   }
 
   function photoDaysHeadHtml() {

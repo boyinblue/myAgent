@@ -4,8 +4,11 @@
 
 - 하루씩 보기(/api/photos/days 그리드)는 맨 위에 일→토 7칸 요일 머리글을 두고,
   날짜를 일요일~토요일 주 단위로 묶어 항상 일(0)→토(6) 왼쪽→오른쪽 순서로 놓습니다.
-- 최신 촬영순(taken_desc, 기본)은 최신 주가 위, 오래된 촬영순(taken_asc)은 오래된 주가 위이지만
-  한 주 안의 순서는 어느 쪽이든 일→토 그대로입니다.
+- 기본 정렬은 오래된 날짜부터(taken_asc) — 1월이 맨 위, 아래로 스크롤할수록 최신(12월)입니다.
+  정렬에서 '최신 촬영순'(값 '' 또는 taken_desc)을 명시적으로 고른 때만 최신 주가 위(taken_desc)이고,
+  어느 쪽이든 한 주 안의 순서는 일→토 그대로입니다.
+- 하루씩 보기에 들어가면 정렬 드롭다운을 '오래된 촬영순'(taken_asc)으로 바꾸고,
+  나올 때는 원래 정렬로 되돌려 일반 사진 목록의 기본 정렬(최신 촬영순)은 그대로입니다.
 - 사진이 없는 요일은 .photo-day-empty 빈 칸으로 채워, 모든 사진이 요일 머리글 아래
   실제 요일 칸에 정확히 놓입니다.
 - 페이지가 주 중간에서 끊겨도 열린 주(is-open)를 다음 페이지와 이어 붙여 정렬이 깨지지 않습니다.
@@ -130,8 +133,8 @@ class PhotoDaysTemplateTest(unittest.TestCase):
 
     def test_days_request_honors_sort_and_carries_open_week_across_pages(self):
         branch = _photo_days_branch()
-        self.assertIn("const daySort = document.getElementById('photoSort').value === 'taken_asc' ? 'taken_asc' : 'taken_desc';",
-                      branch)
+        self.assertIn("function photoDaysSort()", PHOTO_DAYS_JS)
+        self.assertIn("const daySort = photoDaysSort();", branch)
         self.assertIn("sort: daySort", branch)
         self.assertIn("photoState.dayPending = null;", branch)
         self.assertIn("photoState.dayLastMonth = null;", branch)
@@ -164,6 +167,21 @@ class PhotoDaysTemplateTest(unittest.TestCase):
         self.assertIn('<div class="photo-days-toolbar">', branch)
         self.assertIn('<label class="photo-days-year">연도 <select', branch)
 
+    def test_days_mode_defaults_to_oldest_first_and_restores_sort_on_leave(self):
+        # 하루씩 보기에 들어가면 정렬을 '오래된 촬영순'(taken_asc)으로 바꾸고, 나갈 때 원래대로 되돌립니다
+        m = re.search(r"function setPhotoMode\(mode, keepSort = false\) \{.*?\n  \}", TEMPLATE, re.S)
+        self.assertIsNotNone(m, "setPhotoMode 함수를 찾지 못했습니다")
+        body = m.group(0)
+        self.assertIn("photoState.sortBeforeDays = sortSel.value;", body)
+        self.assertIn("sortSel.value = 'taken_asc';", body)
+        self.assertIn("sortSel.value = photoState.sortBeforeDays;", body)
+        self.assertIn("if (mode === 'days')", body)
+        # 일반 사진 목록의 기본 정렬 옵션(최신 촬영순, value '')은 그대로입니다
+        self.assertIn('<option value="">최신 촬영순</option>', TEMPLATE)
+        self.assertIn('<option value="taken_asc">오래된 촬영순</option>', TEMPLATE)
+        # 필터 초기화는 하루씩 보기에서 오래된 촬영순, 일반 목록에서는 섞어서로 돌립니다
+        self.assertIn("document.getElementById('photoSort').value = photoState.mode === 'days' ? 'taken_asc' : 'random';", TEMPLATE)
+
     def test_photo_days_js_syntax_passes_esprima(self):
         self.assertTrue(PHOTO_DAYS_JS, "하루씩 보기 JS 블록을 찾지 못했습니다")
         esprima.parseScript(PHOTO_DAYS_JS)   # 실패하면 예외
@@ -194,10 +212,11 @@ const __box = {
   }
 };
 const photoState = { dayPending: null, dayLastMonth: null, dayYear: '' };
+const __sortEl = { value: '' };
 let __reloaded = 0;
 function reloadPhotos() { __reloaded += 1; }
 function photoImgUrl(cover) { return `/img/${cover}`; }
-const document = { getElementById(id) { return id === 'photoDays' ? __box : null; } };
+const document = { getElementById(id) { return id === 'photoDays' ? __box : id === 'photoSort' ? __sortEl : null; } };
 """
 
     def setUp(self):
@@ -279,6 +298,23 @@ const document = { getElementById(id) { return id === 'photoDays' ? __box : null
         self.assertEqual(blocks[1]["slots"], ["2026-12-06", None, "2026-12-08", None, None, None, "2026-12-12"])
         self.assertEqual(blocks[2]["slots"], ["2026-12-13", None, "2026-12-15", None, "2026-12-17", None, "2026-12-19"])
         self.assertEqual([b["month"] for b in blocks], ["2026년 12월", None, None])
+
+    def test_days_sort_defaults_to_oldest_first_unless_newest_chosen(self):
+        # 하루씩 보기에 들어가면 드롭다운이 taken_asc 로 맞춰집니다
+        self.assertEqual(self.ctx.eval("__sortEl.value = 'taken_asc'; photoDaysSort()"), "taken_asc")
+        # 정렬에서 '최신 촬영순'(빈 값) 또는 taken_desc 를 고르면 최신 주가 위로
+        self.assertEqual(self.ctx.eval("__sortEl.value = ''; photoDaysSort()"), "taken_desc")
+        self.assertEqual(self.ctx.eval("__sortEl.value = 'taken_desc'; photoDaysSort()"), "taken_desc")
+        # 그 밖의 값(섞어서·선호순 등)은 하루씩 보기의 기본인 오래된 촬영순으로 돌아갑니다
+        self.assertEqual(self.ctx.eval("__sortEl.value = 'random'; photoDaysSort()"), "taken_asc")
+
+    def test_taken_asc_year_january_top_december_bottom(self):
+        self.reset()
+        asc = ["2026-01-05", "2026-02-10", "2026-06-15", "2026-12-19"]
+        blocks = _parse_week_blocks(self.append(asc, True))
+        self.assertEqual([b["week"] for b in blocks], sorted(b["week"] for b in blocks))
+        self.assertEqual([b["month"] for b in blocks], ["2026년 1월", "2026년 2월", "2026년 6월", "2026년 12월"])
+        self.assert_slots_align(blocks)
 
     def test_empty_slots_put_each_day_under_its_real_weekday(self):
         self.reset()
@@ -424,25 +460,37 @@ class PhotoDaysApiTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:300])
         return resp.get_json()
 
-    def test_taken_desc_default_and_taken_asc_order(self):
+    def test_taken_asc_default_and_taken_desc_order(self):
         dates = ["2026-11-29", "2026-12-01", "2026-12-06", "2026-12-13",
                  "2026-12-16", "2026-12-19", "2026-12-20"]
         for d in dates:
             self.add_photo(d)
 
-        for query in ("", "?sort=taken_desc"):
+        # sort 를 빼면 기본은 오래된 날짜부터(taken_asc)
+        for query in ("", "?sort=taken_asc"):
             data = self.days(query)
-            self.assertEqual([d["date"] for d in data["days"]], sorted(dates, reverse=True))
+            self.assertEqual([d["date"] for d in data["days"]], sorted(dates))
             self.assertEqual(data["total"], len(dates))
 
-        data = self.days("?sort=taken_asc")
-        self.assertEqual([d["date"] for d in data["days"]], sorted(dates))
+        # ?sort=taken_desc 를 명시하면 최신 날짜부터
+        data = self.days("?sort=taken_desc")
+        self.assertEqual([d["date"] for d in data["days"]], sorted(dates, reverse=True))
+
+    def test_year_2026_returns_january_before_december(self):
+        for d in ("2026-12-19", "2026-01-05", "2026-06-10", "2025-12-31"):
+            self.add_photo(d)
+        data = self.days("?year=2026")
+        self.assertEqual([d["date"] for d in data["days"]], ["2026-01-05", "2026-06-10", "2026-12-19"])
+        self.assertEqual(data["years"], [2026, 2025])
+        desc = self.days("?year=2026&sort=taken_desc")
+        self.assertEqual([d["date"] for d in desc["days"]], ["2026-12-19", "2026-06-10", "2026-01-05"])
 
     def test_pagination_pages_concatenate_in_order(self):
         dates = sorted({f"2026-12-{n:02d}" for n in (1, 2, 4, 5, 6, 8, 9, 11, 13, 14, 16, 19)})
         for d in dates:
             self.add_photo(d)
-        for query, expected in (("", sorted(dates, reverse=True)), ("&sort=taken_asc", sorted(dates))):
+        for query, expected in (("", sorted(dates)), ("&sort=taken_asc", sorted(dates)),
+                                ("&sort=taken_desc", sorted(dates, reverse=True))):
             page1 = self.days(f"?page=1&per_page=7{query}")
             page2 = self.days(f"?page=2&per_page=7{query}")
             self.assertEqual(page1["page"], 1)
@@ -539,7 +587,7 @@ class PhotoDaysApiTest(unittest.TestCase):
         all_data = self.days()
         self.assertEqual(all_data["years"], [2026, 2025, 2024])
         self.assertEqual([d["date"] for d in all_data["days"]],
-                         ["2026-12-19", "2026-12-13", "2025-07-11", "2024-03-02"])
+                         ["2024-03-02", "2025-07-11", "2026-12-13", "2026-12-19"])
 
         y2025 = self.days("?year=2025")
         self.assertEqual(y2025["years"], [2026, 2025, 2024])   # 선택 중에도 다른 해로 바꿀 수 있게 전체 목록
@@ -550,7 +598,7 @@ class PhotoDaysApiTest(unittest.TestCase):
         for q in ("?year=", "?year=all", "?year=abcd", "?year=202"):
             data = self.days(q)
             self.assertEqual([d["date"] for d in data["days"]],
-                             ["2026-12-19", "2026-12-13", "2025-07-11", "2024-03-02"], q)
+                             ["2024-03-02", "2025-07-11", "2026-12-13", "2026-12-19"], q)
             self.assertEqual(data["years"], [2026, 2025, 2024], q)
 
 
