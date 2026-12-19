@@ -95,6 +95,25 @@ AUTH_LOGIN_WINDOW_SECONDS = 5 * 60
 AUTH_LOGIN_LOCK_SECONDS = 5 * 60
 AUTH_INVALID_MESSAGE = '아이디 또는 비밀번호가 올바르지 않습니다.'
 ADMIN_INVALID_MESSAGE = '아이디 또는 비밀번호가 올바르지 않습니다.'
+# 관리자 로그아웃(무활동 타임아웃): 관리자 세션은 마지막 활동 뒤 이만큼(기본 5분) 지나면 풀립니다.
+# DASHBOARD_ADMIN_TIMEOUT_MINUTES 로 분 단위 변경 (예: 10 → 600초).
+def _admin_timeout_seconds_from_env() -> int:
+    raw = (os.getenv('DASHBOARD_ADMIN_TIMEOUT_MINUTES', '') or '').strip()
+    try:
+        minutes = float(raw) if raw else 5.0
+    except ValueError:
+        minutes = 5.0
+    return max(1, int(minutes * 60))
+
+
+ADMIN_TIMEOUT_SECONDS = _admin_timeout_seconds_from_env()
+# 화면이 저절로 되풀이해 보내는 '수동 확인' 요청(GET) — 관리자 무활동 시간을 늘리지 않습니다.
+# /api/admin/status · /api/health(60초) · /api/office(사무실 폴링) · 크롤 진행 폴링 · /static
+ADMIN_TIMEOUT_PASSIVE_PATHS = frozenset({
+    '/api/admin/status', '/api/auth/me', '/api/health', '/api/office',
+    '/api/crawl-status', '/api/crawl-progress',
+})
+ADMIN_TIMEOUT_PASSIVE_PREFIXES = ('/static/',)
 # 민감 사진은 관리자 로그인(is_admin)만으로 볼 수 있습니다 — 예전 2차 비밀번호는 없앴습니다.
 HEALTH_CACHE_SECONDS = 5 * 60   # Telegram·Google 에 실제로 물어보는 검사라 이만큼은 지난 결과를 보여줍니다
 _health_cache = {'at': 0.0, 'data': None}
@@ -395,6 +414,35 @@ def is_authenticated() -> bool:
     return is_local_mode() or bool(session.get('authenticated'))
 
 
+def _admin_last_active_at():
+    """세션에 기록된 관리자 마지막 활동 시각(epoch 초). 없으면 None."""
+    raw = session.get('admin_last_active')
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _clear_expired_admin_session(now=None) -> bool:
+    """관리자 로그인이 ADMIN_TIMEOUT_SECONDS 동안 아무것도 하지 않았으면 권한을 풀어 로그아웃합니다.
+    만료를 막 처리했으면 True. admin_last_active 가 없는 예전 세션은 지금 시작한 것으로 봅니다.
+    role 이 admin 인 계정은 세션을 통째로 비워 다시 로그인하게 합니다."""
+    if session.get('admin_authenticated') is not True:
+        return False
+    now = time.time() if now is None else now
+    last = _admin_last_active_at()
+    if last is None or now - last <= ADMIN_TIMEOUT_SECONDS:
+        return False
+    session.pop('admin_authenticated', None)
+    session.pop('admin_last_active', None)
+    session.pop('sensitive_until', None)
+    if session.get('role') == 'admin':
+        session.clear()
+    return True
+
+
 def session_user():
     """로그인한 사용자 정보(안전한 필드만). 로그인하지 않았으면 None.
 
@@ -405,6 +453,9 @@ def session_user():
     username = session.get('username')
     if not username:
         return None
+    admin = is_admin()   # 관리자 무활동 만료를 여기서도 반영합니다 (만료면 세션이 비워짐)
+    if not session.get('authenticated'):
+        return None
     role = session.get('role') or 'user'
     return {
         'id': session.get('user_id'),
@@ -412,14 +463,52 @@ def session_user():
         'display_name': session.get('display_name') or '',
         'role': role,
         'source': session.get('auth_source') or 'db',
-        'is_admin': session.get('admin_authenticated') is True and role == 'admin',
+        'is_admin': admin,
     }
 
 
 def is_admin() -> bool:
     # 세션 단축키(admin_authenticated)가 True 이고 역할이 admin 일 때만 관리자입니다.
     # 일반(user) 계정이 관리자 권한을 받는 일은 없습니다.
-    return session.get('admin_authenticated') is True and session.get('role', 'admin') == 'admin'
+    # ADMIN_TIMEOUT_SECONDS 동안 활동이 없으면 권한을 풀어 다시 로그인하게 합니다.
+    if session.get('admin_authenticated') is not True:
+        return False
+    if _clear_expired_admin_session():
+        return False
+    return session.get('role', 'admin') == 'admin'
+
+
+def admin_seconds_left() -> int:
+    """관리자 무활동 로그아웃까지 남은 시간(초). 관리자가 아니면 0."""
+    if not is_admin():
+        return 0
+    last = _admin_last_active_at()
+    if last is None:
+        return int(ADMIN_TIMEOUT_SECONDS)
+    return max(0, int(ADMIN_TIMEOUT_SECONDS - (time.time() - last)))
+
+
+def _is_passive_admin_request() -> bool:
+    """화면이 저절로 되풀이해 보내는 상태 확인 요청(GET)인지 — 관리자 무활동 시간을 늘리지 않습니다."""
+    if request.method != 'GET':
+        return False
+    path = request.path or ''
+    if path in ADMIN_TIMEOUT_PASSIVE_PATHS:
+        return True
+    return any(path.startswith(prefix) for prefix in ADMIN_TIMEOUT_PASSIVE_PREFIXES)
+
+
+@app.before_request
+def _track_admin_activity():
+    """관리자 세션: 만료됐으면 풀고, 사용자가 실제로 한 요청이면 마지막 활동 시각을 갱신합니다.
+    /api/admin/status·/api/health·/api/office 같은 폴링은 갱신하지 않습니다 (5분 타임아웃)."""
+    if session.get('admin_authenticated') is not True:
+        return None
+    if _clear_expired_admin_session():
+        return None
+    if not _is_passive_admin_request():
+        session['admin_last_active'] = time.time()
+    return None
 
 
 def _admin_users_enabled() -> bool:
@@ -569,7 +658,13 @@ def _apply_login_session(user):
     session['display_name'] = user.get('display_name') or ''
     session['role'] = user.get('role') or 'user'
     session['auth_source'] = user.get('source') or 'db'
-    session['admin_authenticated'] = (user.get('role') == 'admin')
+    is_admin_role = (user.get('role') == 'admin')
+    session['admin_authenticated'] = is_admin_role
+    # 관리자로 로그인한 순간부터 무활동 타임아웃(기본 5분)을 셉니다.
+    if is_admin_role:
+        session['admin_last_active'] = time.time()
+    else:
+        session.pop('admin_last_active', None)
 
 
 @app.route('/api/auth/login', methods=['POST'])
@@ -646,6 +741,8 @@ def api_admin_status():
         'sensitive_unlocked': is_admin(),
         'sensitive_configured': True,
         'sensitive_seconds_left': sensitive_seconds_left(),
+        'admin_seconds_left': admin_seconds_left(),
+        'admin_timeout_seconds': int(ADMIN_TIMEOUT_SECONDS),
     })
 
 
@@ -723,6 +820,7 @@ def api_admin_users_delete(user_id):
 @app.route('/api/admin/logout', methods=['POST'])
 def api_admin_logout():
     session.pop('admin_authenticated', None)
+    session.pop('admin_last_active', None)
     session.pop('sensitive_until', None)
     return jsonify({'success': True})
 

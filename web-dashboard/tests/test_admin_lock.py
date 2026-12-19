@@ -174,6 +174,7 @@ class AdminLockTest(unittest.TestCase):
             "/api/photos/files/<int:file_id>/move",
             "/api/photos/files/<int:file_id>/delete",
             "/api/photos/sensitive",
+            "/api/photos/sensitive-to-hidden",
             "/api/photos/sensitive/restore",
             "/api/photos/sensitive/unmark-approve",
             "/api/photos/sensitive/unmark-dismiss",

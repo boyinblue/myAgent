@@ -1047,13 +1047,16 @@ def api_photo_similar():
         conn.close()
 
 
-def _get_visible_photo(conn, photo_id):
+def _get_visible_photo(conn, photo_id, allow_sensitive=False):
+    """지금 요청에서 볼 수 있는 사진 한 장. 없거나 볼 수 없으면 None.
+    allow_sensitive=True 는 관리자 전용 변경 API(회전·투표·메모·촬영일·AI 분석)에서
+    민감 사진도 show_sensitive=1 없이 다루게 합니다 (관리자가 아니면 여전히 None → 404)."""
     row = conn.execute(f"SELECT p.*, {SENSITIVE_SQL} AS sensitive, {HIDDEN_SQL} AS hidden, {ROTATION_SQL} AS rotation, {LIKED_SQL} AS liked, "
                        f"{DISLIKED_SQL} AS disliked FROM photos p WHERE p.id = ?",
                        (photo_id,)).fetchone()
     if row is None:
         return None
-    if row["sensitive"] and not _show_sensitive():
+    if row["sensitive"] and not _show_sensitive() and not (allow_sensitive and _auth["is_admin"]()):
         return None
     # 🙈 숨김 사진은 관리자만 열 수 있습니다 (2차 민감 비밀번호는 필요 없습니다). 비관리자에게는 없는 사진(404)입니다
     if row["hidden"] and not _auth["is_admin"]():
@@ -1117,7 +1120,7 @@ def api_photo_analyze(photo_id):
     if conn is None:
         return jsonify({"error": "not found"}), 404
     try:
-        row = _get_visible_photo(conn, photo_id)
+        row = _get_visible_photo(conn, photo_id, allow_sensitive=True)
         if row is None:
             return jsonify({"error": "not found"}), 404
         if engine == "gemini" and row["sensitive"]:
@@ -1362,6 +1365,41 @@ def api_photo_sensitive():
         conn.commit()
         _invalidate_caches()
         return jsonify({"success": True, "updated": len(shas), "sensitive": bool(sensitive)})
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/sensitive-to-hidden", methods=["POST"])
+def api_photo_sensitive_to_hidden():
+    """🙈 일회성 작업: 지금 민감 사진(sensitive=1)을 모두 숨김 사진(hidden=1)으로 바꾸고 민감 지정을 해제합니다 (관리자).
+    body: {"dry_run": true|false} (기본 true) 또는 {"apply": true} — dry_run 이 false 면 실제로 바꿉니다.
+    돌려줄: {ok, dry_run, count, converted} (+ dry_run 이면 sha256s)"""
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"error": "잘못된 요청입니다"}), 400
+    if "dry_run" in body:
+        dry_run = bool(body.get("dry_run", True))
+    elif "apply" in body:
+        dry_run = not bool(body.get("apply"))
+    else:
+        dry_run = True
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        res = photo_ai.convert_sensitive_to_hidden(conn, dry_run=dry_run)
+        if not dry_run and res["converted"]:
+            _invalidate_caches()
+        out = {"ok": True, "success": True, "dry_run": dry_run,
+               "count": res["count"], "converted": res["converted"]}
+        if dry_run:
+            out["sha256s"] = res["sha256s"]
+        return jsonify(out)
+    except sqlite3.OperationalError as exc:
+        return jsonify({"error": f"사진 DB 가 바쁩니다. 잠시 뒤 다시 시도하세요 ({exc})"}), 503
     finally:
         conn.close()
 
@@ -1772,7 +1810,7 @@ def api_photo_rotate(photo_id):
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
-        row = _get_visible_photo(conn, photo_id)
+        row = _get_visible_photo(conn, photo_id, allow_sensitive=True)   # 관리자는 민감 사진도 회전 (show_sensitive=1 없이)
         if row is None:
             return jsonify({"error": "not found"}), 404
         rotation = ((row["rotation"] or 0) + degrees) % 360
@@ -1899,7 +1937,8 @@ def api_photo_fill_exif_status():
 AUTO_LOG_LABELS = {"exif_fill": "📅 EXIF 날짜", "auto_unmark_sensitive": "🔓 민감 해제",
                    "auto_mark_sensitive": "🔒 AI 민감 지정", "old_mark_sensitive": "🔒 오래된 사진 지정",
                    "missing_delete": "🗑 누락 삭제", "restore_sensitive": "🔒 자동 해제 복구",
-                   "manual_approve_unmark_sensitive": "🔓 승인 민감 해제"}
+                   "manual_approve_unmark_sensitive": "🔓 승인 민감 해제",
+                   "sensitive_to_hidden": "🙈 민감→숨김 일괄 전환"}
 
 
 @bp.route("/api/photos/auto-log")
@@ -1978,7 +2017,7 @@ def api_photo_vote(photo_id):
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
-        row = _get_visible_photo(conn, photo_id)
+        row = _get_visible_photo(conn, photo_id, allow_sensitive=True)
         if row is None:
             return jsonify({"error": "not found"}), 404
         conn.execute(
@@ -2005,7 +2044,7 @@ def api_photo_like(photo_id):
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
-        row = _get_visible_photo(conn, photo_id)
+        row = _get_visible_photo(conn, photo_id, allow_sensitive=True)
         if row is None:
             return jsonify({"error": "not found"}), 404
         ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -2102,7 +2141,7 @@ def api_photo_notes(photo_id):
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
-        row = _get_visible_photo(conn, photo_id)
+        row = _get_visible_photo(conn, photo_id, allow_sensitive=True)
         if row is None:
             return jsonify({"error": "not found"}), 404
         sha, now = row["sha256"], datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -2174,7 +2213,7 @@ def api_photo_taken_at(photo_id):
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
-        row = _get_visible_photo(conn, photo_id)
+        row = _get_visible_photo(conn, photo_id, allow_sensitive=True)
         if row is None:
             return jsonify({"error": "not found"}), 404
         conn.execute("UPDATE photos SET taken_at = ? WHERE id = ?", (taken_at, photo_id))
@@ -2211,9 +2250,10 @@ def _bulk_ids(body):
 
 
 def _visible_shas(conn, ids):
-    """선택한 사진 중 지금 볼 수 있는 것(민감 사진은 '함께 보기'일 때만)의 sha256."""
+    """선택한 사진 중 지금 볼 수 있는 것의 sha256. 관리자는 민감 사진도 함께 다룹니다 (숨김은 보기와 같은 규칙)."""
+    clause = _hidden_vis_sql() if _auth["is_admin"]() else _visibility_clause()
     return [r[0] for r in conn.execute(
-        f"SELECT p.sha256 FROM photos p WHERE p.id IN ({','.join('?' * len(ids))}) AND {_visibility_clause()}", ids)]
+        f"SELECT p.sha256 FROM photos p WHERE p.id IN ({','.join('?' * len(ids))}) AND {clause}", ids)]
 
 
 @bp.route("/api/photos/bulk/tags", methods=["POST"])

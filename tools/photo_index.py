@@ -430,7 +430,7 @@ def record_auto_log(conn, action, target=None, detail="", photo_id=None, sha256=
     """자동으로 처리한 일 한 건을 photo_auto_log 와 logs/photo_auto.log 에 남깁니다.
 
     action: exif_fill | old_mark_sensitive | missing_delete | auto_mark_sensitive | auto_unmark_sensitive
-            | restore_sensitive | manual_approve_unmark_sensitive
+            | restore_sensitive | manual_approve_unmark_sensitive | sensitive_to_hidden
     target: 파일 경로("매체:상대경로")나 사진 설명 — 화면에서 무엇에 대한 기록인지 보여 줍니다.
 
     커밋은 부르는 쪽에서 합니다. 그 처리가 들어가는 같은 트랜잭션에 기록이 함께 남도록 일부러 여기서

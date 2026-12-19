@@ -269,6 +269,12 @@
     .photo-cell:hover .photo-sensitive-btn, .photo-cell .photo-sensitive-btn.on { display: block; }
     @media (hover: none) { .photo-cell .photo-sensitive-btn { display: block; } }
     .photo-cell .photo-sensitive-btn.on { opacity: 1; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.7)); }
+    /* 🙈 숨김 사진 토글 (관리자 전용): 👍 추천 → 👎 비추천 → 🔒 민감 → 🙈 숨김 순서로 자물쇠 오른쪽에 둡니다 */
+    .photo-cell .photo-hidden-btn { position: absolute; left: 88px; bottom: 36px; border: none; background: none; padding: 2px; cursor: pointer;
+      display: none; font-size: 18px; line-height: 1; opacity: 0.65; filter: grayscale(1) drop-shadow(0 1px 2px rgba(0,0,0,0.7)); }
+    .photo-cell:hover .photo-hidden-btn, .photo-cell .photo-hidden-btn.on { display: block; }
+    @media (hover: none) { .photo-cell .photo-hidden-btn { display: block; } }
+    .photo-cell .photo-hidden-btn.on { opacity: 1; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.7)); }
     .photo-viewer-like, .photo-viewer-dislike { display: inline-flex; align-items: center; justify-content: center; background: #fff !important; color: #0f172a !important; border: 1px solid #cbd5e1 !important; }
     .photo-viewer-like.on { background: #dcfce7 !important; border-color: #22c55e !important; color: #166534 !important; box-shadow: 0 0 0 2px rgba(34,197,94,0.22); }
     .photo-viewer-dislike.on { background: #fee2e2 !important; border-color: #ef4444 !important; color: #b91c1c !important; box-shadow: 0 0 0 2px rgba(239,68,68,0.22); }
@@ -1718,6 +1724,10 @@
       .photo-cell .photo-like-btn .heart { width: 14px; height: 14px; }
       .photo-cell .photo-sensitive-btn { display: none; left: 4px; bottom: 4px; padding: 1px; font-size: 12px; }
       .photo-cell .photo-sensitive-btn.on { display: block; }
+      /* 모바일: 🙈 숨김 토글은 지정된(.on) 사진에만 작은 아이콘으로 — 🔒 옆에 붙여 얼굴을 가리지 않게 */
+      .photo-cell .photo-hidden-btn { display: none; left: 4px; bottom: 4px; padding: 1px; font-size: 12px; }
+      .photo-cell .photo-sensitive-btn.on + .photo-hidden-btn.on { left: 26px; }
+      .photo-cell .photo-hidden-btn.on { display: block; }
       .photo-cell .photo-video-badge { top: 4px; left: 4px; font-size: 10px; padding: 1px 5px; }
       body.selecting .photo-cell .photo-video-badge,
       body.photo-pick .photo-cell .photo-video-badge,
@@ -2072,6 +2082,16 @@
             </div>
             <div class="photo-review-list" id="photoUnmarkCandidatesList"></div>
           </div>
+          <!-- 🙈 일회성 작업: 지금 민감 사진을 모두 숨김 사진으로 바꾸고 민감 지정을 해제 -->
+          <div class="photo-review-block">
+            <div class="photo-review-head">
+              <b>🙈 민감 사진 전부 숨김으로 전환 <span class="photo-review-sub">(일회성 작업)</span></b>
+            </div>
+            <p class="photo-review-hint">지금 민감 사진으로 지정된 사진을 모두 숨김 사진으로 바꾸고 민감 지정을 해제합니다. 먼저 대상 장수를 보여 주고, 확인을 누르면 실행합니다.</p>
+            <div class="photo-review-bar">
+              <button type="button" id="photoSensitiveToHiddenBtn" onclick="applySensitiveToHidden()">🙈 민감 사진 전부 숨김으로 전환</button>
+            </div>
+          </div>
         </details>
         <!-- 📜 자동 처리 히스토리: 스캔·AI 분석이 저절로 한 일(EXIF 채우기·민감 지정/해제·누락 삭제)의 기록. 관리자만 -->
         <details class="photo-auto" id="photoAutoLogBox" ontoggle="if(this.open) loadPhotoAutoLog()">
@@ -2083,6 +2103,7 @@
               <option value="auto_unmark_sensitive">🔓 민감 해제</option>
               <option value="restore_sensitive">🔒 자동 해제 복구</option>
               <option value="manual_approve_unmark_sensitive">🔓 승인 민감 해제</option>
+              <option value="sensitive_to_hidden">🙈 민감→숨김 일괄 전환</option>
               <option value="auto_mark_sensitive">🔒 AI 민감 지정</option>
               <option value="old_mark_sensitive">🔒 오래된 사진 지정</option>
               <option value="missing_delete">🗑 누락 삭제</option>
@@ -5150,10 +5171,16 @@
       (item.file_count > 1 ? `<span class="photo-badge">${item.file_count}곳</span>` : '') +
       (bestId !== null && item.id === bestId ? '<span class="photo-best">⭐ 추천</span>' : '');
     const sharp = item.sharpness != null ? ` · 선명도 ${Math.round(item.sharpness)}` : '';
+    const voteBtns = `<button type="button" class="photo-like-btn${item.liked ? ' on' : ''}" onclick="event.stopPropagation(); toggleLike(${item.id})" title="좋아요" aria-label="좋아요" aria-pressed="${item.liked ? 'true' : 'false'}">👍</button><button type="button" class="photo-dislike-btn${item.disliked ? ' on' : ''}" onclick="event.stopPropagation(); toggleDislike(${item.id})" title="비추천" aria-label="비추천" aria-pressed="${item.disliked ? 'true' : 'false'}">👎</button>`;
+    // 관리자 전용: 👍 추천 → 👎 비추천 → 🔒 민감 → 🙈 숨김 순서 (숨김은 민감과 별개, 2차 비밀번호 없음)
+    const adminPhotoBtns = photoState.admin
+      ? `<button type="button" class="photo-sensitive-btn${item.sensitive ? ' on' : ''}" onclick="event.stopPropagation(); toggleSensitive(${item.id})" title="${item.sensitive ? '민감 해제' : '민감 사진으로 지정'}" aria-pressed="${item.sensitive ? 'true' : 'false'}">🔒</button>`
+        + `<button type="button" class="photo-hidden-btn${item.hidden ? ' on' : ''}" onclick="event.stopPropagation(); toggleHidden(${item.id})" title="${item.hidden ? '숨김 해제' : '숨김 사진으로 지정'}" aria-pressed="${item.hidden ? 'true' : 'false'}">${item.hidden ? '👁' : '🙈'}</button>`
+      : '';
     return `<div class="${cls.join(' ')}" data-id="${item.id}" onclick="onPhotoClick(${item.id}, this, event)" ondblclick="onPhotoDblClick(${item.id}, this, event)" title="${escapeHtml((item.path || '') + sharp)}">
       <button type="button" class="photo-check" onclick="event.stopPropagation(); togglePhotoSelected(${item.id}, this.parentElement, event)" title="선택">✓</button>
       <img loading="lazy" src="${photoImgUrl(item.id, 's', item.rotation)}" alt="" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'photo-noimg',textContent:'미리보기 없음'}))">
-      ${badge}${extra}${photoState.admin ? `<button type="button" class="photo-sensitive-btn${item.sensitive ? ' on' : ''}" onclick="event.stopPropagation(); toggleSensitive(${item.id})" title="${item.sensitive ? '민감 해제' : '민감 사진으로 지정'}" aria-pressed="${item.sensitive ? 'true' : 'false'}">🔒</button>` : ''}<button type="button" class="photo-like-btn${item.liked ? ' on' : ''}" onclick="event.stopPropagation(); toggleLike(${item.id})" title="좋아요" aria-label="좋아요" aria-pressed="${item.liked ? 'true' : 'false'}">👍</button><button type="button" class="photo-dislike-btn${item.disliked ? ' on' : ''}" onclick="event.stopPropagation(); toggleDislike(${item.id})" title="비추천" aria-label="비추천" aria-pressed="${item.disliked ? 'true' : 'false'}">👎</button><div class="photo-cap">${cap}</div>${shortCap ? `<span class="photo-cap-short">${shortCap}</span>` : ''}</div>`;
+      ${badge}${extra}${voteBtns}${adminPhotoBtns}<div class="photo-cap">${cap}</div>${shortCap ? `<span class="photo-cap-short">${shortCap}</span>` : ''}</div>`;
   }
 
   // ---- 사진 노출·클릭 추적 (선호순 가중치) ----
@@ -5882,16 +5909,19 @@
     const iconBtn = (icon, name, onclick, sub = '', cls = '') =>
       `<button type="button"${cls ? ` class="${cls}"` : ''} onclick="${onclick}" aria-label="${name}" data-tip="${name}"${sub ? ` data-tip-sub="${sub}"` : ''}>${icon}</button>`;
     const hasFile = d.files.some((f) => !f.missing);
+    // 관리자 전용: 👍 추천 → 👎 비추천 → 🔒 민감 → 🙈 숨김 순서 (숨김은 민감과 별개, 2차 비밀번호 없음)
+    const adminVoteBtns = photoState.admin
+      ? iconBtn(d.sensitive ? '🔓' : '🔒', d.sensitive ? '민감 해제' : '민감 사진으로 지정', `toggleSensitive(${d.id})`, '', 'photo-sensitive-toggle')
+        + iconBtn(d.hidden ? '👁' : '🙈', d.hidden ? '숨김 해제' : '숨김 사진으로 지정', `toggleHidden(${d.id})`, '숨김 사진과 별개', 'photo-hidden-toggle')
+      : '';
     const adminBtns = iconBtn('⟲', '왼쪽으로 90° 돌리기', `rotatePhoto(${d.id}, -90)`, '원본 파일은 그대로')
       + iconBtn('⟳', '오른쪽으로 90° 돌리기', `rotatePhoto(${d.id}, 90)`, '원본 파일은 그대로')
       + iconBtn('⇅', '180° 돌리기', `rotatePhoto(${d.id}, 180)`, '원본 파일은 그대로')
       + (hasFile ? iconBtn('✏️', '이름 변경', "viewerFileAction(this, 'rename')", '파일 이름을 바꿉니다')
         + iconBtn('📂', '폴더 이동', "viewerFileAction(this, 'move')", '같은 저장장치 안의 다른 폴더로 옮깁니다') : '')
-      + iconBtn(d.sensitive ? '🔓' : '🔒', d.sensitive ? '민감 해제' : '민감 사진으로 지정', `toggleSensitive(${d.id})`, '', 'photo-sensitive-toggle')
-      + iconBtn(d.hidden ? '👁' : '🙈', d.hidden ? '숨김 해제' : '숨김 사진으로 지정', `toggleHidden(${d.id})`, '숨김 사진과 별개', 'photo-hidden-toggle')
       + (hasFile ? iconBtn('🗑', '삭제', "viewerFileAction(this, 'delete')", '파일을 정리함으로 옮깁니다 (되돌릴 수 있음)', 'danger') : '');
     const actions = `<div class="photo-viewer-actions">
-        <button type="button" id="photoViewerLike" class="photo-viewer-like${d.liked ? ' on' : ''}" onclick="toggleLike(${d.id})" aria-label="좋아요" data-tip="좋아요" aria-pressed="${d.liked ? 'true' : 'false'}">👍</button><button type="button" id="photoViewerDislike" class="photo-viewer-dislike${d.disliked ? ' on' : ''}" onclick="toggleDislike(${d.id})" aria-label="비추천" data-tip="비추천" aria-pressed="${d.disliked ? 'true' : 'false'}">👎</button>${copyBtn}${folderBtn}${dateBtn}<button type="button" id="photoViewerShare" onclick="openPhotoShare([${d.id}])" aria-label="텔레그램으로 보내기" data-tip="텔레그램으로 보내기"${d.sensitive ? ' style="display:none;"' : ''}>📤</button><button type="button" id="photoViewerHistory" onclick="closePhotoViewer(); historyTab.add({ date: '${shotDate || ''}', photo: { id: ${d.id}, rotation: ${d.rotation || 0} } })" aria-label="History에 등록" data-tip="History에 등록" data-tip-sub="이 사진을 대표사진으로 가족 연표에 등록"${d.sensitive ? ' style="display:none;"' : ''}>📍</button>${adminBtns}</div>`;
+        <button type="button" id="photoViewerLike" class="photo-viewer-like${d.liked ? ' on' : ''}" onclick="toggleLike(${d.id})" aria-label="좋아요" data-tip="좋아요" aria-pressed="${d.liked ? 'true' : 'false'}">👍</button><button type="button" id="photoViewerDislike" class="photo-viewer-dislike${d.disliked ? ' on' : ''}" onclick="toggleDislike(${d.id})" aria-label="비추천" data-tip="비추천" aria-pressed="${d.disliked ? 'true' : 'false'}">👎</button>${adminVoteBtns}${copyBtn}${folderBtn}${dateBtn}<button type="button" id="photoViewerShare" onclick="openPhotoShare([${d.id}])" aria-label="텔레그램으로 보내기" data-tip="텔레그램으로 보내기"${d.sensitive ? ' style="display:none;"' : ''}>📤</button><button type="button" id="photoViewerHistory" onclick="closePhotoViewer(); historyTab.add({ date: '${shotDate || ''}', photo: { id: ${d.id}, rotation: ${d.rotation || 0} } })" aria-label="History에 등록" data-tip="History에 등록" data-tip-sub="이 사진을 대표사진으로 가족 연표에 등록"${d.sensitive ? ' style="display:none;"' : ''}>📍</button>${adminBtns}</div>`;
     photoState.liked = photoState.liked || {};
     photoState.liked[d.id] = !!d.liked;
     photoState.disliked = photoState.disliked || {};
@@ -6537,6 +6567,7 @@
       const badge = c.querySelector('.photo-hidden-badge');
       if (on && !badge) c.insertAdjacentHTML('afterbegin', '<span class="photo-hidden-badge" title="숨김 사진">🙈</span>');
       else if (!on && badge) badge.remove();
+      syncHiddenBtn(c.querySelector('.photo-hidden-btn'), on);
     });
     if (viewed && document.getElementById('photoViewer').style.display !== 'none') syncViewerHidden(on);
     if (onDay) loadDayHiddenStatus();
@@ -6550,6 +6581,15 @@
     v.setAttribute('data-tip', on ? '숨김 해제' : '숨김 사진으로 지정');
   }
 
+  // 🙈 버튼의 겉모습(켜짐·아이콘·이름표·누름 상태)을 상태에 맞춥니다
+  function syncHiddenBtn(btn, on) {
+    if (!btn) return;
+    btn.classList.toggle('on', on);
+    btn.textContent = on ? '👁' : '🙈';
+    btn.title = on ? '숨김 해제' : '숨김 사진으로 지정';
+    btn.setAttribute('aria-pressed', String(on));
+  }
+
   function popVote(btn, on) {
     if (!btn || !on) return;
     btn.classList.remove('pop');
@@ -6559,7 +6599,9 @@
 
   async function rotatePhoto(id, degrees) {
     if (!(await ensurePhotoAdmin())) return;   // 로그인 전이면 관리자 로그인 창부터 띄웁니다
-    const resp = await fetch(`/api/photos/${id}/rotate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ degrees }) });
+    // 민감 사진은 화면이 🔒 보기(show_sensitive=1)일 때 회전하므로 주소에도 함께 넘깁니다 (서버는 관리자면 없어도 허용)
+    const sens = photoSensitiveOn() ? '?show_sensitive=1' : '';
+    const resp = await fetch(`/api/photos/${id}/rotate${sens}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ degrees }) });
     const data = await readApiJson(resp);
     if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
     photoState.rot[id] = data.rotation;
@@ -7083,6 +7125,40 @@
     }
   }
 
+  // 🙈 일회성 작업: 민감 사진을 모두 숨김 사진으로 바꾸고 민감 지정을 해제합니다 (관리자)
+  // 먼저 dry-run 으로 대상 장수를 확인해 confirm() 에 보여 주고, 확인하면 실제로 전환합니다.
+  async function applySensitiveToHidden() {
+    if (!(await unlockSensitive())) return;
+    const btn = document.getElementById('photoSensitiveToHiddenBtn');
+    if (btn) btn.disabled = true;
+    try {
+      const dry = await adminSend('/api/photos/sensitive-to-hidden', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dry_run: true }),
+      }, '민감 사진을 숨김 사진으로 전환하려면 관리자 로그인이 필요합니다.');
+      if (!dry.resp.ok) throw new Error(dry.data.error || dry.resp.status);
+      const count = Number(dry.data.count || 0);
+      if (!count) { alert('민감 사진으로 지정된 사진이 없습니다.'); return; }
+      if (!confirm(`민감 사진 ${count.toLocaleString()}장을 모두 숨김 사진으로 지정하고 민감 지정을 해제할까요? (일회성 작업)`)) return;
+      const { resp, data } = await adminSend('/api/photos/sensitive-to-hidden', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dry_run: false }),
+      }, '민감 사진을 숨김 사진으로 전환하려면 관리자 로그인이 필요합니다.');
+      if (!resp.ok) throw new Error(data.error || resp.status);
+      alert(`✅ 민감 사진 ${Number(data.converted || 0).toLocaleString()}장을 숨김 사진으로 바꿨습니다.`);
+      clearSensitiveReview();
+      loadAutoUnmarked();
+      loadUnmarkCandidates(true);
+      if (photoState.initialized) reloadPhotos();
+      loadPhotoFacets();
+      loadPhotoAutoLog(true);
+    } catch (e) {
+      alert('❌ ' + e.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   async function applyRestoreSensitive() {
     const shas = sensitiveReviewChecked('restore');
     if (!shas.length) return;
@@ -7166,6 +7242,7 @@
     auto_unmark_sensitive: { label: '🔓 민감 해제', cls: 'unmark' },
     restore_sensitive: { label: '🔒 자동 해제 복구', cls: 'mark' },
     manual_approve_unmark_sensitive: { label: '🔓 승인 민감 해제', cls: 'unmark' },
+    sensitive_to_hidden: { label: '🙈 민감→숨김 일괄 전환', cls: 'mark' },
     auto_mark_sensitive: { label: '🔒 AI 민감 지정', cls: 'mark' },
     old_mark_sensitive: { label: '🔒 오래된 사진 지정', cls: 'mark' },
     missing_delete: { label: '🗑 누락 삭제', cls: 'del' },
