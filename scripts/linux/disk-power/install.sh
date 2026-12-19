@@ -5,8 +5,68 @@ set -euo pipefail
 [ "$(id -u)" = 0 ] || { echo "sudo 로 실행하세요" >&2; exit 1; }
 cd "$(dirname "$0")"
 IDLE=${IDLE:-10min}
-UUID=D674AA3E74AA20EB
 command -v hdparm >/dev/null || { echo "hdparm 이 필요합니다: apt install hdparm" >&2; exit 1; }
+
+# 디스크 파일시스템 UUID 는 기계마다 다릅니다. 환경 변수(SSD_UUID·MYPASSPORT_UUID) → 기존
+# /etc/myagent-disk.conf → 이미 있으면 /etc/fstab 의 /mnt/ssd·/mnt/mypassport 항목 순으로 읽습니다.
+# 설치하면서 읽은 값을 /etc/myagent-disk.conf 에 적어 두어 myagent-disk 가 그대로 쓰게 합니다.
+#   /etc/myagent-disk.conf 예:
+#     SSD_UUID=<ssd 파티션의 파일시스템 UUID>              (선택 — SSD on/off 를 쓸 때)
+#     MYPASSPORT_UUID=<mypassport 파티션의 파일시스템 UUID> (필수)
+CONF=/etc/myagent-disk.conf
+_ENV_SSD_UUID=${SSD_UUID:-}
+_ENV_MYPASSPORT_UUID=${MYPASSPORT_UUID:-}
+if [ -r "$CONF" ]; then . "$CONF"; fi
+SSD_UUID=${_ENV_SSD_UUID:-${SSD_UUID:-}}
+MYPASSPORT_UUID=${_ENV_MYPASSPORT_UUID:-${MYPASSPORT_UUID:-}}
+
+# 자리표시자(YOUR_...)는 없는 것으로 칩니다
+case "$SSD_UUID" in YOUR_*|'') SSD_UUID="" ;; esac
+case "$MYPASSPORT_UUID" in YOUR_*|'') MYPASSPORT_UUID="" ;; esac
+
+fstab_uuid() {   # $1 = 마운트 지점
+  [ -r /etc/fstab ] || return 0
+  awk -v mp="$1" '$2 == mp && $1 ~ /^UUID=/ { sub(/^UUID=/, "", $1); print $1; exit }' /etc/fstab
+}
+[ -n "$MYPASSPORT_UUID" ] || MYPASSPORT_UUID=$(fstab_uuid /mnt/mypassport || true)
+if [ -z "$SSD_UUID" ]; then
+  SSD_UUID=$(fstab_uuid /mnt/ssd || true)
+  case "$SSD_UUID" in YOUR_*) SSD_UUID="" ;; esac
+fi
+
+if [ -z "$MYPASSPORT_UUID" ]; then
+  {
+    echo "MyPassport 파티션의 파일시스템 UUID(MYPASSPORT_UUID)를 찾지 못했습니다."
+    echo "  lsblk -no NAME,UUID   (또는 sudo blkid) 로 MyPassport 파티션의 UUID 를 확인한 뒤"
+    echo "    sudo MYPASSPORT_UUID=<UUID> $0"
+    echo "  또는 /etc/myagent-disk.conf 에  MYPASSPORT_UUID=<UUID>  를 적어 두고 다시 실행하세요."
+  } >&2
+  exit 1
+fi
+if [ -z "$SSD_UUID" ]; then
+  echo "[i] SSD_UUID 가 없습니다 — SSD 켜기/끄기를 쓰려면 /etc/myagent-disk.conf 에 SSD_UUID=<ssd 파티션 UUID> 를 추가하세요." >&2
+fi
+
+write_disk_conf() {
+  local tmp
+  tmp=$(mktemp "${CONF}.XXXXXX")
+  {
+    echo "# myagent-disk · install.sh 가 읽는 디스크 파일시스템 UUID (lsblk -no NAME,UUID 로 확인)"
+    echo "MYPASSPORT_UUID=$MYPASSPORT_UUID"
+    if [ -n "$SSD_UUID" ]; then
+      echo "SSD_UUID=$SSD_UUID"
+    else
+      echo "# SSD_UUID=<ssd 파티션의 파일시스템 UUID>   # SSD on/off 를 쓸 때 채우세요"
+    fi
+    if [ -r "$CONF" ]; then
+      # 이 두 키 외에 다른 설정(주석 포함)은 그대로 둡니다
+      grep -Ev '^[[:space:]]*(export[[:space:]]+)?(SSD_UUID|MYPASSPORT_UUID)=' "$CONF" | grep -Ev '^[[:space:]]*#' || true
+    fi
+  } > "$tmp"
+  chmod 644 "$tmp"
+  mv -f "$tmp" "$CONF"
+}
+write_disk_conf
 
 install -o root -g root -m 755 myagent-disk /usr/local/sbin/myagent-disk
 
@@ -35,8 +95,8 @@ Wants=myagent-hdd-links.service
 U
 
 [ -e /etc/fstab.before-disk-power ] || cp -p /etc/fstab /etc/fstab.before-disk-power
-LINE="UUID=$UUID /mnt/mypassport ntfs noauto,nofail,x-systemd.automount,x-systemd.idle-timeout=$IDLE,x-systemd.device-timeout=15s,uid=1002,gid=1002,umask=022 0 0"
-awk -v u="UUID=$UUID" -v line="$LINE" '$1 == u { if (!d) print line; d = 1; next } { print } END { if (!d) print line }' /etc/fstab > /etc/fstab.new
+LINE="UUID=$MYPASSPORT_UUID /mnt/mypassport ntfs noauto,nofail,x-systemd.automount,x-systemd.idle-timeout=$IDLE,x-systemd.device-timeout=15s,uid=1002,gid=1002,umask=022 0 0"
+awk -v u="UUID=$MYPASSPORT_UUID" -v line="$LINE" '$1 == u { if (!d) print line; d = 1; next } { print } END { if (!d) print line }' /etc/fstab > /etc/fstab.new
 findmnt --verify --tab-file /etc/fstab.new >/dev/null || { findmnt --verify --tab-file /etc/fstab.new; rm /etc/fstab.new; exit 1; }
 chmod --reference=/etc/fstab /etc/fstab.new
 mv /etc/fstab.new /etc/fstab
