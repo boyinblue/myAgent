@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>로그인 · 아카이브 대시보드</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { min-height: 100%; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      color: #1e293b;
+    }
+    .card {
+      width: 100%;
+      max-width: 400px;
+      background: #fff;
+      border-radius: 20px;
+      box-shadow: 0 20px 60px rgba(15, 23, 42, 0.28);
+      padding: 34px 28px 26px;
+      text-align: center;
+    }
+    .logo {
+      width: 62px;
+      height: 62px;
+      margin: 0 auto 14px;
+      border-radius: 18px;
+      background: linear-gradient(145deg, #1f2937, #111827);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 30px;
+      box-shadow: 0 10px 22px rgba(17, 24, 39, 0.28);
+    }
+    h1 { font-size: 1.35rem; margin-bottom: 6px; color: #0f172a; }
+    .lead { color: #64748b; font-size: 0.9rem; margin-bottom: 22px; }
+    form { text-align: left; }
+    label {
+      display: block;
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: #475569;
+      margin: 0 0 6px 2px;
+    }
+    input[type="text"], input[type="password"] {
+      width: 100%;
+      padding: 12px 13px;
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      font-size: 16px;
+      margin-bottom: 14px;
+      outline: none;
+      transition: border-color 0.15s, box-shadow 0.15s;
+      background: #f8fafc;
+    }
+    input:focus { border-color: #667eea; box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.18); background: #fff; }
+    button[type="submit"] {
+      width: 100%;
+      padding: 12px 16px;
+      margin-top: 4px;
+      border: none;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      color: #fff;
+      font-size: 1rem;
+      font-weight: 700;
+      cursor: pointer;
+      transition: opacity 0.15s, transform 0.05s;
+    }
+    button[type="submit"]:hover { opacity: 0.94; }
+    button[type="submit"]:active { transform: translateY(1px); }
+    button[type="submit"]:disabled { opacity: 0.6; cursor: default; }
+    .error {
+      display: none;
+      margin: 2px 0 12px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: #fee2e2;
+      color: #b91c1c;
+      font-size: 0.85rem;
+      line-height: 1.4;
+    }
+    .note {
+      margin-top: 18px;
+      padding-top: 14px;
+      border-top: 1px solid #eef2f7;
+      color: #94a3b8;
+      font-size: 0.76rem;
+      line-height: 1.5;
+    }
+    @media (max-width: 420px) {
+      .card { padding: 28px 20px 22px; border-radius: 18px; }
+      h1 { font-size: 1.2rem; }
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="logo" aria-hidden="true">🔐</div>
+    <h1>아카이브 대시보드</h1>
+    <p class="lead">아이디와 비밀번호를 입력해 주세요.</p>
+    <form id="loginForm" autocomplete="off" novalidate>
+      <label for="loginUsername">아이디</label>
+      <input type="text" id="loginUsername" name="username" autocomplete="username"
+             autocapitalize="none" spellcheck="false" maxlength="32" autofocus required>
+      <label for="loginPassword">비밀번호</label>
+      <input type="password" id="loginPassword" name="password" autocomplete="off" required>
+      <div id="loginError" class="error" role="alert"></div>
+      <button type="submit" id="loginSubmit">로그인</button>
+    </form>
+    <p class="note">비밀번호는 단방향 해시로만 검증되며, 로컬에 저장하지 않습니다.</p>
+  </main>
+  <script>
+    (function () {
+      const form = document.getElementById('loginForm');
+      const userEl = document.getElementById('loginUsername');
+      const pwEl = document.getElementById('loginPassword');
+      const errorEl = document.getElementById('loginError');
+      const submitBtn = document.getElementById('loginSubmit');
+
+      function showError(message) {
+        errorEl.textContent = message;
+        errorEl.style.display = 'block';
+      }
+      function clearError() {
+        errorEl.textContent = '';
+        errorEl.style.display = 'none';
+      }
+      // 어딘가에 비밀번호가 남지 않게 화면을 떠날 때도 비웁니다.
+      window.addEventListener('pagehide', () => { pwEl.value = ''; });
+
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const username = userEl.value.trim();
+        const password = pwEl.value;
+        pwEl.value = '';   // 제출 즉시 지우고, 값은 이 요청에만 씁니다 (DOM·저장소에 남기지 않음)
+        clearError();
+        if (!username || !password) {
+          showError('아이디와 비밀번호를 모두 입력해 주세요.');
+          return;
+        }
+        submitBtn.disabled = true;
+        try {
+          const resp = await fetch('/api/auth/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username: username, password: password }),
+            cache: 'no-store',
+            credentials: 'same-origin'
+          });
+          let data = {};
+          try { data = await resp.json(); } catch (e) { data = {}; }
+          if (!resp.ok) {
+            if (resp.status === 429) {
+              const minutes = Math.max(1, Math.ceil(Number(data.retry_after || 0) / 60));
+              showError(`로그인 시도가 너무 많습니다. 약 ${minutes}분 후 다시 시도해 주세요.`);
+            } else if (data.error === 'Admin login requires HTTPS or localhost') {
+              showError('비밀번호는 https:// 주소로 접속했을 때만 입력할 수 있습니다.');
+            } else if (resp.status === 401 && Number.isFinite(Number(data.remaining_attempts))) {
+              showError(`아이디 또는 비밀번호가 올바르지 않습니다. 남은 시도: ${data.remaining_attempts}회`);
+            } else {
+              showError(data.error || `로그인하지 못했습니다 (HTTP ${resp.status}).`);
+            }
+            pwEl.value = '';
+            pwEl.focus();
+            return;
+          }
+          pwEl.value = '';
+          location.replace('/');
+        } catch (e) {
+          pwEl.value = '';
+          showError('서버에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요.');
+        } finally {
+          submitBtn.disabled = false;
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

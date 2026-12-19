@@ -65,17 +65,26 @@ class AuthErrorPageTest(unittest.TestCase):
 
     # ── 사유별 안내 카드 ────────────────────────────────────────────
 
-    def test_missing_token_shows_required_card(self):
-        html = self.assert_html_403(self.client.get('/'))
+    def test_first_page_without_login_shows_login_screen(self):
+        # 첫 페이지는 토큰이 없어도 로그인 창(login.html)이 HTTP 200 으로 바로 뜹니다
+        resp = self.client.get('/')
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn('text/html', resp.headers.get('Content-Type', ''))
+        html = resp.get_data(as_text=True)
         self.assertIn('아카이브 대시보드', html)
-        self.assertIn('외부 접속은 보안 토큰이 필요해요.', html)
-        self.assertIn('/dashboard', html)
-        self.assertIn('집 안 Wi-Fi에서는 기존 주소로 바로 열려요', html)
-        self.assertIn('🔒', html)
+        self.assertIn('name="username"', html)
+        self.assertIn('name="password"', html)
+        self.assertIn('type="password"', html)
+        self.assertIn('autocomplete="off"', html)
+        self.assertIn('로그인', html)
+        self.assertIn('비밀번호는 단방향 해시로만 검증되며, 로컬에 저장하지 않습니다.', html)
+        self.assertNotIn('localStorage', html)
+        self.assertNotIn('sessionStorage', html)
 
     def test_empty_token_query_is_treated_as_missing(self):
-        html = self.assert_html_403(self.client.get('/?token='))
-        self.assertIn('외부 접속은 보안 토큰이 필요해요.', html)
+        resp = self.client.get('/?token=')
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn('name="username"', resp.get_data(as_text=True))
 
     def test_unknown_token_shows_invalid_card(self):
         self.write_tokens()
@@ -113,11 +122,14 @@ class AuthErrorPageTest(unittest.TestCase):
 
     # ── 정상 토큰 · API 는 기존 동작 유지 ───────────────────────────
 
-    def test_valid_token_redirects_to_dashboard(self):
+    def test_valid_token_stores_session_and_still_shows_login_screen(self):
+        # 유효한 토큰은 세션에 남기지만, 아이디·비밀번호 로그인 전에는 첫 페이지가 로그인 창입니다
         self.write_tokens(good=self.token_entry(max_uses=2))
         resp = self.client.get('/?token=good')
-        self.assertEqual(resp.status_code, 302)
-        self.assertIn('/dashboard', resp.headers['Location'])
+        self.assertEqual(resp.status_code, 200)
+        html = resp.get_data(as_text=True)
+        self.assertIn('name="username"', html)
+        self.assertIn('name="password"', html)
         saved = json.loads(self.tokens_file.read_text(encoding='utf-8'))
         self.assertEqual(saved['good']['used_count'], 1)
         with self.client.session_transaction() as sess:
@@ -128,21 +140,22 @@ class AuthErrorPageTest(unittest.TestCase):
         self.write_tokens(limited=self.token_entry(max_uses=2))
 
         first = self.client.get('/?token=limited')
-        self.assertEqual(first.status_code, 302)
+        self.assertEqual(first.status_code, 200)
         second = self.client.get('/?token=limited')
-        self.assertEqual(second.status_code, 302)
+        self.assertEqual(second.status_code, 200)
         third = self.client.get('/?token=limited')
 
         html = self.assert_html_403(third)
         self.assertIn('접속 링크를 다 사용했어요', html)
 
-    def test_unauthenticated_dashboard_redirects_to_403_card(self):
+    def test_unauthenticated_dashboard_redirects_to_login_screen(self):
         resp = self.client.get('/dashboard')
         self.assertEqual(resp.status_code, 302)
         followed = self.client.get('/dashboard', follow_redirects=True)
-        self.assertEqual(followed.status_code, 403)
-        html = self.assert_html_403(followed)
-        self.assertIn('외부 접속은 보안 토큰이 필요해요.', html)
+        self.assertEqual(followed.status_code, 200)
+        html = followed.get_data(as_text=True)
+        self.assertIn('name="username"', html)
+        self.assertIn('name="password"', html)
 
     def test_api_endpoints_keep_json_403(self):
         for path in ('/api/stats', '/api/admin/status', '/api/health', '/api/posts'):
@@ -155,7 +168,7 @@ class AuthErrorPageTest(unittest.TestCase):
     # ── 디자인 제약 ────────────────────────────────────────────────
 
     def test_page_is_self_contained_without_external_assets(self):
-        html = self.assert_html_403(self.client.get('/'))
+        html = self.assert_html_403(self.client.get('/?token=not-a-real-token'))
         self.assertNotIn('<link rel="stylesheet"', html)
         self.assertNotIn('<script', html)
         self.assertNotIn('src=', html)

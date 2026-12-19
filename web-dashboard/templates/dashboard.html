@@ -37,6 +37,44 @@
 
     header { position: relative; }
     .session-btn { position: absolute; top: 14px; right: 16px; padding: 6px 12px; font-size: 13px; background: rgba(255,255,255,0.18); color: #fff; border: 1px solid rgba(255,255,255,0.45); border-radius: 8px; }
+    /* 헤더 오른쪽: 로그인한 사용자 표시 + 로그아웃 버튼 */
+    .header-user { position: absolute; top: 12px; right: 16px; display: flex; align-items: center; gap: 6px; }
+    .user-badge { display: inline-flex; align-items: center; gap: 4px; padding: 6px 10px; font-size: 13px; background: rgba(255,255,255,0.18); color: #fff; border: 1px solid rgba(255,255,255,0.45); border-radius: 999px; max-width: 280px; white-space: nowrap; }
+    .user-badge b { overflow: hidden; text-overflow: ellipsis; }
+    .user-role { padding: 1px 6px; border-radius: 999px; font-size: 11px; font-weight: 700; background: rgba(255,255,255,0.28); color: #fff; }
+    .user-role.admin { background: #fbbf24; color: #78350f; }
+    .logout-btn { padding: 6px 12px; font-size: 13px; background: rgba(15,23,42,0.28); color: #fff; border: 1px solid rgba(255,255,255,0.45); border-radius: 8px; cursor: pointer; white-space: nowrap; }
+    .logout-btn:hover { background: rgba(15,23,42,0.42); }
+    /* Settings 탭: 👥 사용자 계정 관리 (관리자 전용) */
+    .user-admin-panel { margin: 8px 0 4px; border: 1px solid #e2e8f0; border-radius: 12px; padding: 14px 16px; background: #f8fafc; }
+    .user-create-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-start; }
+    .user-create-form input, .user-create-form select { padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; background: #fff; min-width: 0; }
+    .user-create-form input[type="text"] { flex: 1 1 150px; }
+    .user-create-form input[type="password"] { flex: 1 1 170px; }
+    .user-create-form select { flex: 0 0 auto; }
+    .user-create-form button { flex: 0 0 auto; padding: 8px 14px; border: none; border-radius: 8px; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: #fff; font-weight: 700; cursor: pointer; }
+    .user-admin-note { margin-top: 8px; font-size: 12.5px; color: #64748b; min-height: 1.2em; }
+    .user-admin-note.error { color: #b91c1c; }
+    .user-admin-list { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }
+    .user-row { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 10px 12px; }
+    .user-row-main { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 14px; }
+    .user-row-main b { color: #0f172a; }
+    .user-row-name { color: #64748b; font-size: 13px; }
+    .user-tag { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11.5px; font-weight: 700; background: #e2e8f0; color: #475569; }
+    .user-tag.role-admin { background: #fef3c7; color: #92400e; }
+    .user-tag.active { background: #dcfce7; color: #166534; }
+    .user-tag.inactive { background: #fee2e2; color: #991b1b; }
+    .user-tag.env { background: #e0e7ff; color: #3730a3; }
+    .user-row-meta { margin-top: 4px; font-size: 12px; color: #94a3b8; }
+    .user-row-actions { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
+    .user-row-actions button { padding: 6px 10px; font-size: 12.5px; border: 1px solid #cbd5e1; background: #f8fafc; color: #334155; border-radius: 8px; cursor: pointer; }
+    .user-row-actions button.danger { color: #b91c1c; border-color: #fecaca; background: #fef2f2; }
+    .user-row-actions button:disabled { opacity: 0.45; cursor: default; }
+    .user-pw-form { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .user-pw-form input[type="password"] { flex: 1 1 160px; padding: 7px 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; }
+    .user-pw-form button { padding: 7px 12px; font-size: 12.5px; border-radius: 8px; border: none; background: #4f46e5; color: #fff; cursor: pointer; }
+    .user-pw-form button.cancel { background: #e2e8f0; color: #334155; }
+    .user-admin-empty { color: #94a3b8; font-size: 13px; padding: 6px 2px; }
     .brand-title {
       display: inline-flex;
       align-items: center;
@@ -142,6 +180,9 @@
     .photo-cell.best { outline: 3px solid #f59e0b; }
     .photo-cell.selected { outline: 3px solid #2563eb; }
     .photo-cell .photo-best { position: absolute; top: 4px; left: 32px; background: #f59e0b; color: #fff; font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 10px; }
+    /* 🙈 숨김 사진 (관리자가 숨김 사진을 볼 때만): 🔒 민감 사진(빨간 실선)과 구분되는 보라색 점선 테두리와 배지 */
+    .photo-cell.hidden-photo { outline: 3px dashed #6366f1; outline-offset: -3px; }
+    .photo-cell .photo-hidden-badge { position: absolute; top: 4px; left: 50%; transform: translateX(-50%); background: rgba(79,70,229,0.9); color: #fff; font-size: 11px; padding: 1px 5px; border-radius: 10px; line-height: 1.3; pointer-events: none; z-index: 1; }
     .photo-cell.keep { outline: 3px solid #16a34a; }
     .photo-cell.drop img { opacity: 0.45; }
     .photo-cell .photo-keep-btn { position: absolute; bottom: 22px; right: 4px; font-size: 11px; padding: 2px 6px; border-radius: 10px;
@@ -270,6 +311,13 @@
     .photo-taken-at-hint { flex-basis: 100%; margin: 0; font-size: 11px; color: #64748b; }
     .day-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-bottom: 10px; font-size: 13px; }
     .day-tags input { flex: 1; min-width: 200px; padding: 4px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font: inherit; }
+    /* 날짜 페이지 🙈 숨김 사진 안내줄: 그날 전체 숨김 · 숨김 사진 N장 · 숨김 보기 · 전체 숨김 해제 (🔒 민감 사진과 별개) */
+    .day-hidden-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 10px; padding: 8px 10px; background: #eef2ff; border: 1px solid #c7d2fe; border-radius: 8px; font-size: 13px; color: #3730a3; }
+    .day-hidden-bar .day-hidden-info { font-weight: 600; }
+    .day-hidden-bar button { font-size: 12px; padding: 4px 9px; border-radius: 6px; border: 1px solid #c7d2fe; background: #fff; color: #3730a3; cursor: pointer; }
+    .day-hidden-bar button:hover { background: #e0e7ff; }
+    .day-hidden-bar button.day-hidden-primary { background: #4f46e5; border-color: #4f46e5; color: #fff; }
+    .day-hidden-bar button.day-hidden-primary:hover { background: #4338ca; }
     .photo-chip { display: inline-flex; align-items: center; gap: 6px; background: #eef2ff; color: #3730a3; border-radius: 14px; padding: 3px 10px; font-size: 12px; }
     .photo-chip button { border: none; background: none; cursor: pointer; color: #3730a3; padding: 0; }
     .photo-folder-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px; }
@@ -1503,6 +1551,14 @@
       .brand-copy > span:last-child { display: block; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .brand-kicker { display: none; }
       .session-btn { position: static; margin-top: 0; padding: 5px 10px; font-size: 12px; white-space: nowrap; flex: none; }
+      .header-user { position: static; flex: none; gap: 4px; }
+      .user-badge { padding: 4px 8px; font-size: 11.5px; max-width: 130px; }
+      .user-role { font-size: 10px; padding: 1px 5px; }
+      .logout-btn { padding: 5px 8px; font-size: 11.5px; }
+      .user-admin-panel { padding: 10px; }
+      .user-create-form input, .user-create-form select { flex: 1 1 100%; }
+      .user-create-form button { flex: 1 1 100%; }
+      .user-row-actions button { flex: 1 1 auto; }
 
       /* 상단 메뉴: 가로 스크롤 한 줄 pill */
       .primary-tabs { display: flex; flex-wrap: nowrap; gap: 6px; padding: 8px 10px; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
@@ -1556,6 +1612,9 @@
       .day-header button { padding: 5px 8px; font-size: 12px; }
       .day-picker { margin: 0 2px; }
       .day-title-btn { padding: 2px 3px; }
+      .day-hidden-bar { font-size: 12px; gap: 4px; padding: 6px 8px; }
+      .day-hidden-bar button { padding: 4px 7px; font-size: 11px; }
+      .photo-cell .photo-hidden-badge { font-size: 10px; padding: 0 4px; }
 
       /* 사진 탭: 여백을 줄이고 제목·요약 카드를 슬림하게 */
       #tab-photos .tab-heading { padding: 12px 10px 4px; }
@@ -1699,7 +1758,12 @@
         </span>
       </h1>
       <p>콘텐츠 크롤링 관리 및 통계</p>
-      <button type="button" class="session-btn" id="sessionBtn" onclick="toggleAdminSession()">🔑 로그인</button>
+      <div class="header-user" id="headerUser">
+        <span class="user-badge" id="userBadge" title="로그인한 사용자">👤 <b id="userName">{{ (current_user.display_name or current_user.username) if current_user else '' }}</b>
+          {% if is_admin_user %}<span class="user-role admin">관리자</span>{% else %}<span class="user-role">일반</span>{% endif %}
+        </span>
+        <button type="button" class="logout-btn" id="logoutBtn" onclick="logoutSession()">로그아웃</button>
+      </div>
     </header>
 
     <nav class="primary-tabs" aria-label="대시보드 메뉴">
@@ -1847,6 +1911,7 @@
         <h3>📷 그날의 사진 <span class="count" id="dayPhotoCount"></span>
           <button type="button" class="photo-lock" onclick="togglePhotoSensitive()">🔒</button></h3>
         <div class="day-tags" id="dayTags"></div>
+        <div class="day-hidden-bar" id="dayHiddenBar" style="display:none;"></div>
         <div class="photo-grid" id="dayPhotos"></div>
         <div class="photo-more"><button type="button" id="dayPhotoMore" style="display:none;" onclick="renderDayPhotos(false)">더 보기</button></div>
       </div>
@@ -1867,7 +1932,9 @@
             <button type="button" class="photo-mode" data-mode="folders" onclick="setPhotoMode('folders')">📁 폴더</button>
             <button type="button" class="photo-mode" data-mode="tags" onclick="setPhotoMode('tags')">🏷 태그</button>
             <button type="button" class="photo-mode" data-mode="map" onclick="setPhotoMode('map')">🗺 지도</button>
+            {% if is_admin_user %}
             <button type="button" class="photo-manage-open" id="photoManageOpenBtn" onclick="openPhotoManagePage()" title="같은 사진 정리 · 비슷한 사진 정리 · 휴지통 · 스캔">🛠 사진 관리</button>
+            {% endif %}
           </div>
           <span class="photo-admin" id="photoAdminBar" style="display:none;">
             <button type="button" id="photoFolderMarkBtn" onclick="markFolderSensitive()" title="선택한 폴더의 모든 사진"><span class="pm-full">🔒 폴더 전체 민감 지정</span><span class="pm-short">📁🔒</span></button>
@@ -1899,7 +1966,7 @@
           <select id="photoHas" onchange="onPhotoHasChange()" title="조건으로 거르기">
             <option value="">조건 없음</option><option value="no_tags">🏷 태그 없는 사진</option><option value="no_caption">📝 설명 없는 사진</option>
             <option value="duplicate">👯 같은 사진이 여러 곳에</option><option value="similar">🪞 비슷한 사진이 있는</option>
-            <option value="no_date">📅 날짜 없는 사진</option><option value="sensitive">🔒 민감 사진</option>
+            <option value="no_date">📅 날짜 없는 사진</option><option value="sensitive">🔒 민감 사진</option><option value="hidden">🙈 숨김 사진</option>
           </select>
           <select id="photoTag" onchange="reloadPhotos()" title="LLM 분석 키워드"><option value="">모든 키워드</option></select>
           <input type="search" id="photoQuery" class="photo-query" placeholder="파일명·경로·설명 검색" onkeydown="if(event.key==='Enter') reloadPhotos()">
@@ -1930,7 +1997,8 @@
       </div>
     </section>
 
-    <!-- 사진 관리 페이지: 사진 탭의 🛠 사진 관리 버튼으로 엽니다. 같은 사진 정리·비슷한 사진 정리·휴지통·스캔 -->
+    {% if is_admin_user %}
+    <!-- 사진 관리 페이지: 사진 탭의 🛠 사진 관리 버튼으로 엽니다. 같은 사진 정리·비슷한 사진 정리·휴지통·스캔 (관리자 전용) -->
     <section class="tab-panel" id="tab-photo-manage">
       <div class="day-header photo-manage-head">
         <button type="button" onclick="backToPhotos()">← 사진으로</button>
@@ -2015,6 +2083,7 @@
         <div class="photo-more"><button type="button" id="photoManageMoreBtn" style="display:none;" onclick="loadMorePhotos()">더 보기</button></div>
       </div>
     </section>
+    {% endif %}
 
     <div id="photoSelBar" class="photo-sel-bar">
       <b id="photoSelCount">0장 선택</b>
@@ -2026,6 +2095,8 @@
         <button type="button" onclick="shareSelectedPhotos()">📤 보내기</button>
         <button type="button" onclick="markSelectedPhotos(true)">🔒 민감</button>
         <button type="button" onclick="markSelectedPhotos(false)">민감 해제</button>
+        <button type="button" onclick="markSelectedHidden(true)" title="숨김 사진으로 지정 (민감 사진과 별개 · 2차 비밀번호 없음)">🙈 숨김</button>
+        <button type="button" onclick="markSelectedHidden(false)" title="숨김 해제">👁 숨김 해제</button>
         <button type="button" class="danger" onclick="bulkDeleteSelected()">🗑 삭제</button>
       </span>
       <button type="button" onclick="clearPhotoSelection()" title="선택 해제">✕</button>
@@ -2175,6 +2246,26 @@
         </div>
         <div id="wolNote" class="sub" role="status"></div>
       </div>
+      {% if is_admin_user %}
+      <div class="tab-heading" style="padding-top:8px;">
+        <h3>👥 사용자 계정 관리</h3>
+        <p>대시보드에 로그인할 수 있는 계정을 만들고 관리합니다. 비밀번호는 단방향 해시로만 저장되며 화면·저장소에 남지 않습니다.</p>
+      </div>
+      <div class="user-admin-panel" id="userAdminPanel">
+        <form id="userCreateForm" class="user-create-form" autocomplete="off" novalidate>
+          <input type="text" id="newUserUsername" name="new_username" placeholder="아이디 (2~32자, 영문·숫자·._-)" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="32" required>
+          <input type="text" id="newUserDisplayName" name="new_display_name" placeholder="표시 이름 (선택)" autocomplete="off" maxlength="64">
+          <input type="password" id="newUserPassword" name="new_password" placeholder="비밀번호 (6자 이상)" autocomplete="new-password" minlength="6" required>
+          <select id="newUserRole" name="new_role" title="역할" aria-label="역할">
+            <option value="user">일반</option>
+            <option value="admin">관리자</option>
+          </select>
+          <button type="submit" id="newUserSubmit">➕ 계정 추가</button>
+        </form>
+        <div id="userAdminNote" class="user-admin-note" role="status"></div>
+        <div id="userAdminList" class="user-admin-list"><p class="user-admin-empty">불러오는 중...</p></div>
+      </div>
+      {% endif %}
       <div class="health-toolbar">
         <span id="healthCheckedAt">아직 검사하지 않았습니다.</span>
         <div class="health-toolbar-actions">
@@ -2216,10 +2307,15 @@
 
     <!-- 사진 상세보기(z-index 1200) 위에서도 뜨도록 다른 모달보다 위에 둡니다 -->
     <div id="adminLoginModal" style="display:none; position:fixed; inset:0; background:rgba(15,23,42,0.58); z-index:1400; align-items:center; justify-content:center;">
-      <form id="adminLoginForm" style="background:#fff; border-radius:12px; padding:28px; width:420px; max-width:90vw; box-shadow:0 8px 32px rgba(0,0,0,0.25);">
+      <form id="adminLoginForm" autocomplete="off" style="background:#fff; border-radius:12px; padding:28px; width:420px; max-width:90vw; box-shadow:0 8px 32px rgba(0,0,0,0.25);">
         <h3 id="adminLoginTitle" style="margin:0 0 10px;">관리자 로그인</h3>
         <p id="adminLoginText" style="margin:0 0 16px; color:#64748b; font-size:13px;"></p>
-        <input type="password" id="adminPasswordInput" autocomplete="current-password" placeholder="관리자 비밀번호"
+        <div id="adminLoginUserRow" style="margin-bottom:8px;">
+          <input type="text" id="adminLoginUser" name="admin_username" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="아이디"
+            value="{{ current_user.username if current_user else '' }}"
+            style="width:100%; padding:11px 12px; border:1px solid #cbd5e1; border-radius:8px; font-size:15px;">
+        </div>
+        <input type="password" id="adminLoginPw" autocomplete="off" placeholder="관리자 비밀번호"
           style="width:100%; padding:11px 12px; border:1px solid #cbd5e1; border-radius:8px; font-size:15px;">
         <input type="password" id="adminPasswordConfirm" autocomplete="new-password" placeholder="한 번 더 입력"
           style="display:none; width:100%; margin-top:8px; padding:11px 12px; border:1px solid #cbd5e1; border-radius:8px; font-size:15px;">
@@ -2249,6 +2345,8 @@
   let crawlStatusTimer = null;
   let crawlProgressTimer = null;
   let adminLoginResolver = null;
+  // 이 화면을 서버가 관리자로 그렸는지 (사진 관리 메뉴·계정 관리 화면이 HTML 에 있는지)
+  const SERVER_IS_ADMIN = {{ 'true' if is_admin_user else 'false' }};
   let activeLogService = 'google_drive';
   let activeLogLabel = 'Google Drive';
   let activeLogLines = 120;
@@ -2293,8 +2391,9 @@
     const day = location.hash.match(/^#day=(\d{4}-\d{2}-\d{2})$/);
     if (day) return openDayPage(day[1], false);
     const name = location.hash.slice(1);
-    // 사진 관리 페이지(#photo-manage)는 메뉴에는 없지만 주소로 바로 열 수 있습니다
-    const known = [...document.querySelectorAll('.primary-tab')].map((b) => b.dataset.tab).concat(['photo-manage']);
+    // 사진 관리 페이지(#photo-manage)는 관리자에게만 있는 하위 화면이라, 화면이 있을 때만 주소로 열 수 있습니다
+    const known = [...document.querySelectorAll('.primary-tab')].map((b) => b.dataset.tab);
+    if (document.getElementById('tab-photo-manage')) known.push('photo-manage');
     const tab = known.includes(name) ? name : 'dashboard';
     // 새로고침 직후에는 이미 로그인한 관리자인지 먼저 확인해 비밀번호를 다시 묻지 않습니다
     if (tab === 'settings' && !window.dashboardAdminAuthenticated) await refreshPhotoAdmin();
@@ -2302,6 +2401,14 @@
   }
 
   function switchTab(tabName, push = true) {
+    // 🛠 사진 관리 화면은 관리자 전용입니다 (일반 사용자에게는 HTML 에 아예 없음)
+    if (tabName === 'photo-manage' && !document.getElementById('tab-photo-manage')) {
+      syncTabUrl(true);
+      if (!window.dashboardAdminAuthenticated && typeof adminLogin === 'function') {
+        adminLogin('🛠 사진 관리는 관리자만 볼 수 있습니다. 관리자 계정으로 로그인하면 이 화면을 다시 보여 드립니다.').then((ok) => { if (ok) location.reload(); });
+      }
+      return;
+    }
     if (tabName === 'settings' && !window.dashboardAdminAuthenticated) {
       adminLogin().then((ok) => { if (ok) switchTab('settings', push); else syncTabUrl(true); });
       return;
@@ -2354,13 +2461,28 @@
       loadCrawlProgress();
       window.backupPanel.open();
       window.wolPanel.open();
+      if (document.getElementById('userAdminPanel')) loadUsers();
     }
+  }
+
+  // 로그아웃: 서버 세션을 비우고 첫 페이지(로그인 창)로 돌아갑니다. 입력해 둔 비밀번호도 즉시 지웁니다.
+  async function logoutSession() {
+    ['adminLoginPw', 'adminPasswordConfirm'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.value = '';
+    });
+    try {
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin', cache: 'no-store' });
+    } catch (e) {}
+    window.dashboardAdminAuthenticated = false;
+    photoState.admin = false;
+    location.href = '/';
   }
 
   // 비밀번호 창 하나로 관리자 로그인과 민감 사진 2차 비밀번호를 받습니다
   const PASSWORD_KINDS = {
-    admin: { title: '관리자 로그인', text: 'Settings, 숨김 콘텐츠, 사진 관리에 관리자 비밀번호가 필요합니다.',
-      label: '관리자 비밀번호', submit: '로그인', autocomplete: 'current-password', url: '/api/admin/login' },
+    admin: { title: '관리자 로그인', text: 'Settings, 숨김 콘텐츠, 사진 관리에 관리자 아이디·비밀번호가 필요합니다.',
+      label: '관리자 비밀번호', submit: '로그인', autocomplete: 'off', url: '/api/admin/login' },
     sensitive: { title: '🔒 민감 사진 비밀번호', text: '민감 사진을 보려면 2차 비밀번호를 입력하세요. 시간이 지나면 자동으로 다시 잠깁니다.',
       label: '민감 사진 비밀번호', submit: '확인', autocomplete: 'off', url: '/api/admin/sensitive/unlock' },
     setup: { title: '🔒 민감 사진 비밀번호 정하기', text: '처음이라 새로 정합니다. 4자 이상, 관리자 비밀번호와 다르게 정하세요.',
@@ -2370,8 +2492,10 @@
 
   function askPassword(kind, text) {
     const spec = PASSWORD_KINDS[kind];
-    const input = document.getElementById('adminPasswordInput');
+    const input = document.getElementById('adminLoginPw');
     const confirmInput = document.getElementById('adminPasswordConfirm');
+    const userRow = document.getElementById('adminLoginUserRow');
+    const userInput = document.getElementById('adminLoginUser');
     const error = document.getElementById('adminLoginError');
     passwordKind = kind;
     document.getElementById('adminLoginTitle').textContent = spec.title;
@@ -2382,9 +2506,11 @@
     input.value = confirmInput.value = '';
     input.placeholder = spec.label;
     input.autocomplete = spec.autocomplete;
+    if (userRow) userRow.style.display = kind === 'admin' ? '' : 'none';
+    if (userInput && !userInput.value) userInput.value = {{ (current_user.username if current_user else '') | tojson }};
     confirmInput.style.display = kind === 'setup' ? '' : 'none';
     document.getElementById('adminLoginModal').style.display = 'flex';
-    setTimeout(() => input.focus(), 50);
+    setTimeout(() => (kind === 'admin' && userInput && !userInput.value.trim() ? userInput : input).focus(), 50);
     return new Promise((resolve) => { adminLoginResolver = resolve; });
   }
 
@@ -2434,20 +2560,24 @@
     await fetch('/api/admin/logout', { method: 'POST' });
     if (hiddenPostsMode) toggleHiddenPosts();
     const wasSensitive = photoState.showSensitive;
+    const wasDayHidden = dayState.showHidden;
     photoState.showSensitive = false;
+    dayState.showHidden = false;
     await refreshPhotoAdmin({ skipViews: true });   // 아래에서 로그아웃 마무리를 합니다
+    resetHiddenHasFilter();   // 🙈 숨김 사진 조건은 관리자만 쓸 수 있으므로 같이 풉니다
     closePhotoViewer();
     closeServiceLog();
     if (document.getElementById('tab-settings').classList.contains('active')) switchTab('dashboard');
     loadHomeHealth();
     if (wasSensitive) refreshSensitiveViews();
+    else if (wasDayHidden && document.getElementById('tab-day').classList.contains('active')) { renderDayPhotos(true); loadDayHiddenStatus(); }
     // 휴지통은 관리자만 볼 수 있으므로, 로그아웃했으면 같은 사진 정리로 돌아갑니다
     else if (photoState.initialized) { if (photoState.mode === 'trash') setPhotoMode('duplicates'); else reloadPhotos(); }
   }
 
   function closeAdminLogin(result) {
     document.getElementById('adminLoginModal').style.display = 'none';
-    document.getElementById('adminPasswordInput').value = '';
+    document.getElementById('adminLoginPw').value = '';
     document.getElementById('adminPasswordConfirm').value = '';
     if (adminLoginResolver) adminLoginResolver(Boolean(result));
     adminLoginResolver = null;
@@ -2455,19 +2585,29 @@
 
   document.getElementById('adminLoginForm').addEventListener('submit', async (event) => {
     event.preventDefault();
-    const input = document.getElementById('adminPasswordInput');
+    const input = document.getElementById('adminLoginPw');
+    const confirmInput = document.getElementById('adminPasswordConfirm');
+    const userInput = document.getElementById('adminLoginUser');
     const error = document.getElementById('adminLoginError');
     const submit = document.getElementById('adminLoginSubmit');
     const kind = passwordKind;
+    const username = kind === 'admin' ? ((userInput && userInput.value.trim().toLowerCase()) || '') : '';
+    const password = input.value;
+    const confirmValue = confirmInput.value;
+    input.value = '';            // 제출 즉시 비밀번호를 DOM에서 지웁니다
+    confirmInput.value = '';
     error.style.display = 'none';
     submit.disabled = true;
     try {
-      if (kind === 'setup' && input.value !== document.getElementById('adminPasswordConfirm').value) {
+      if (kind === 'setup' && password !== confirmValue) {
         throw new Error('두 비밀번호가 서로 다릅니다.');
       }
+      const body = kind === 'admin'
+        ? { username: username, password: password }
+        : { password: password, setup: kind === 'setup' };
       const resp = await fetch(PASSWORD_KINDS[kind].url, {
         method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({password: input.value, setup: kind === 'setup'})
+        body: JSON.stringify(body)
       });
       const data = await readApiJson(resp);
       if (!resp.ok) {
@@ -2476,9 +2616,14 @@
           throw new Error(`로그인 시도가 잠겼습니다. 약 ${minutes}분 후 다시 시도하세요.`);
         }
         if (resp.status === 401 && Number.isFinite(Number(data.remaining_attempts))) {
-          throw new Error(`비밀번호가 올바르지 않습니다. 남은 시도: ${data.remaining_attempts}회`);
+          throw new Error(`아이디 또는 비밀번호가 올바르지 않습니다. 남은 시도: ${data.remaining_attempts}회`);
         }
         throw new Error(data.error || `HTTP ${resp.status}`);
+      }
+      if (kind === 'admin' && !SERVER_IS_ADMIN) {
+        // 일반 사용자가 관리자 계정으로 다시 로그인하면, 관리자 전용 메뉴(사진 관리·계정 관리)가 있는 화면으로 새로 그립니다
+        location.reload();
+        return;
       }
       await refreshPhotoAdmin();
       closeAdminLogin(true);
@@ -2488,7 +2633,165 @@
         ? '비밀번호는 https:// 주소로 접속했을 때만 입력할 수 있습니다.'
         : (e.message === 'Unauthorized' ? '접속 세션이 끝났습니다. 토큰이 담긴 주소로 다시 들어온 뒤 로그인해 주세요.' : e.message);
       error.style.display = 'block';
-      input.select();
+      input.value = '';
+      input.focus();
+    } finally {
+      submit.disabled = false;
+    }
+  });
+
+  // ---------------- 👥 사용자 계정 관리 (관리자 전용 · Settings 탭) ----------------
+  function setUserAdminNote(text, isError = false) {
+    const el = document.getElementById('userAdminNote');
+    if (!el) return;
+    el.textContent = text || '';
+    el.classList.toggle('error', !!isError);
+  }
+
+  async function loadUsers() {
+    const list = document.getElementById('userAdminList');
+    if (!list) return;
+    try {
+      const resp = await fetch('/api/admin/users', { cache: 'no-store' });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      renderUsers(data.users || []);
+    } catch (e) {
+      list.innerHTML = `<p class="user-admin-empty" style="color:#b91c1c;">${escapeHtml(e.message)}</p>`;
+    }
+  }
+
+  function renderUsers(users) {
+    const list = document.getElementById('userAdminList');
+    if (!list) return;
+    if (!users.length) {
+      list.innerHTML = '<p class="user-admin-empty">등록된 계정이 없습니다.</p>';
+      return;
+    }
+    list.innerHTML = users.map((u) => {
+      const isEnv = u.source === 'env';
+      const roleLabel = u.role === 'admin' ? '관리자' : '일반';
+      const activeLabel = u.is_active ? '활성' : '비활성';
+      const name = u.display_name ? `<span class="user-row-name">${escapeHtml(u.display_name)}</span>` : '';
+      const last = u.last_login_at ? `마지막 로그인: ${escapeHtml(String(u.last_login_at).replace('T', ' '))}` : '마지막 로그인: 없음';
+      const sourceTag = isEnv
+        ? '<span class="user-tag env">환경변수 (로컬 미저장)</span>'
+        : '<span class="user-tag">DB</span>';
+      let actions;
+      let pwForm = '';
+      if (isEnv) {
+        actions = '<button type="button" disabled title="환경변수 관리자의 비밀번호는 서버 환경변수에서만 바꿀 수 있습니다">비밀번호 변경 불가</button>'
+          + '<button type="button" disabled title="환경변수 관리자는 삭제할 수 없습니다">삭제 불가</button>';
+      } else {
+        const id = Number(u.id);
+        const nextRole = u.role === 'admin' ? 'user' : 'admin';
+        actions = `<button type="button" onclick="toggleUserRole(${id}, '${nextRole}')">${nextRole === 'admin' ? '관리자로' : '일반으로'}</button>`
+          + `<button type="button" onclick="toggleUserActive(${id}, ${u.is_active ? 'false' : 'true'})">${u.is_active ? '비활성으로' : '활성으로'}</button>`
+          + `<button type="button" onclick="showUserPasswordForm(${id})">비밀번호 변경</button>`
+          + `<button type="button" class="danger" onclick="deleteUserAccount(${id})">삭제</button>`;
+        pwForm = `<form class="user-pw-form" id="userPwForm-${id}" autocomplete="off" style="display:none;" onsubmit="submitUserPassword(event, ${id})">
+          <input type="password" id="userPwInput-${id}" autocomplete="new-password" minlength="6" placeholder="새 비밀번호 (6자 이상)" required>
+          <button type="submit">저장</button>
+          <button type="button" class="cancel" onclick="hideUserPasswordForm(${id})">취소</button>
+        </form>`;
+      }
+      return `<div class="user-row" data-user-id="${isEnv ? 'env' : Number(u.id)}">
+        <div class="user-row-main"><b>${escapeHtml(u.username)}</b>${name}
+          <span class="user-tag ${u.role === 'admin' ? 'role-admin' : ''}">${roleLabel}</span>
+          <span class="user-tag ${u.is_active ? 'active' : 'inactive'}">${activeLabel}</span>${sourceTag}</div>
+        <div class="user-row-meta">${last}</div>
+        <div class="user-row-actions">${actions}</div>${pwForm}
+      </div>`;
+    }).join('');
+  }
+
+  async function userPatch(id, payload, okMessage) {
+    try {
+      const resp = await fetch(`/api/admin/users/${id}`, {
+        method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)
+      });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      setUserAdminNote(okMessage || '');
+      await loadUsers();
+      return true;
+    } catch (e) {
+      setUserAdminNote(e.message, true);
+      await loadUsers();
+      return false;
+    }
+  }
+  function toggleUserRole(id, role) {
+    return userPatch(id, { role: role }, role === 'admin' ? '관리자로 바꿨습니다.' : '일반 계정으로 바꿨습니다.');
+  }
+  function toggleUserActive(id, active) {
+    return userPatch(id, { is_active: !!active }, active ? '계정을 활성화했습니다.' : '계정을 비활성화했습니다.');
+  }
+  function showUserPasswordForm(id) {
+    const form = document.getElementById(`userPwForm-${id}`);
+    if (!form) return;
+    form.style.display = 'flex';
+    const input = document.getElementById(`userPwInput-${id}`);
+    if (input) { input.value = ''; input.focus(); }
+  }
+  function hideUserPasswordForm(id) {
+    const form = document.getElementById(`userPwForm-${id}`);
+    const input = document.getElementById(`userPwInput-${id}`);
+    if (input) input.value = '';
+    if (form) form.style.display = 'none';
+  }
+  async function submitUserPassword(event, id) {
+    event.preventDefault();
+    const input = document.getElementById(`userPwInput-${id}`);
+    if (!input) return;
+    const password = input.value;
+    input.value = '';   // 제출 즉시 비밀번호를 DOM에서 지웁니다
+    if (password.length < 6) { setUserAdminNote('비밀번호는 6자 이상이어야 합니다.', true); return; }
+    const ok = await userPatch(id, { password: password }, '비밀번호를 바꿨습니다.');
+    if (ok) hideUserPasswordForm(id);
+  }
+  async function deleteUserAccount(id) {
+    if (!confirm('이 계정을 삭제할까요? 되돌릴 수 없습니다.')) return;
+    try {
+      const resp = await fetch(`/api/admin/users/${id}`, { method: 'DELETE' });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      setUserAdminNote('계정을 삭제했습니다.');
+      await loadUsers();
+    } catch (e) {
+      setUserAdminNote(e.message, true);
+    }
+  }
+  const userCreateForm = document.getElementById('userCreateForm');
+  if (userCreateForm) userCreateForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const usernameEl = document.getElementById('newUserUsername');
+    const displayEl = document.getElementById('newUserDisplayName');
+    const passwordEl = document.getElementById('newUserPassword');
+    const roleEl = document.getElementById('newUserRole');
+    const submit = document.getElementById('newUserSubmit');
+    const username = usernameEl.value.trim().toLowerCase();
+    const display_name = displayEl.value.trim();
+    const password = passwordEl.value;
+    passwordEl.value = '';   // 제출 즉시 비밀번호를 DOM에서 지웁니다
+    if (!username || password.length < 6) {
+      setUserAdminNote('아이디와 6자 이상의 비밀번호를 입력해 주세요.', true);
+      return;
+    }
+    submit.disabled = true;
+    try {
+      const resp = await fetch('/api/admin/users', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ username: username, display_name: display_name, password: password, role: roleEl.value })
+      });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      usernameEl.value = ''; displayEl.value = ''; passwordEl.value = ''; roleEl.value = 'user';
+      setUserAdminNote(`계정 ${username} 을(를) 만들었습니다.`);
+      await loadUsers();
+    } catch (e) {
+      passwordEl.value = '';
+      setUserAdminNote(e.message, true);
     } finally {
       submit.disabled = false;
     }
@@ -3108,12 +3411,14 @@
   }
 
   // ---------------- 날짜 페이지 ----------------
-  const dayState = { date: null, note: '', summary: null, photoPage: 1, posts: [], postShown: 0 };
+  const dayState = { date: null, note: '', summary: null, photoPage: 1, posts: [], postShown: 0, showHidden: false, dayHidden: null };
   const DAY_POSTS_PAGE = 5;   // 그날 쓴 글은 5개씩 보여 주고, 남은 글은 '더 보기'로 펼칩니다
 
   async function openDayPage(date, push = true) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '')) return;
     dayState.date = date;
+    dayState.showHidden = false;
+    dayState.dayHidden = null;
     switchTab('day', push);
     document.querySelector('.primary-tab[data-tab="contents"]').classList.add('active');
     window.scrollTo(0, 0);
@@ -3127,6 +3432,7 @@
     loadDaySummary();
     loadDayTags();
     loadDayPosts();
+    loadDayHiddenStatus();
     renderDayPhotos(true);
   }
 
@@ -3405,12 +3711,21 @@
     const PER = 120;
     const q = new URLSearchParams({ from: date, to: date, sort: 'taken_asc', page: dayState.photoPage, per_page: PER });
     if (photoSensitiveOn()) q.set('show_sensitive', '1');
+    // 관리자가 '숨김 보기'를 켰을 때만 숨김 사진까지 함께 (2차 민감 비밀번호와는 무관)
+    if (photoState.admin && dayState.showHidden) q.set('show_hidden', '1');
     try {
       const data = await readApiJson(await fetch(`/api/photos?${q}`));
       if (data.error) throw new Error(data.error);
       if (dayState.date !== date || dayState.photoLoading !== token) return;
-      document.getElementById('dayPhotoCount').textContent = data.total ? `${data.total.toLocaleString()}장` : '';
-      if (reset && !data.items.length) grid.innerHTML = '<p class="day-note-empty" style="grid-column:1/-1;">이 날 찍은 사진이 없습니다.</p>';
+      const suffix = photoState.admin && dayState.showHidden ? ' (숨김 포함)' : '';
+      document.getElementById('dayPhotoCount').textContent = data.total ? `${data.total.toLocaleString()}장${suffix}` : '';
+      if (reset && !data.items.length) {
+        const hiddenN = photoState.admin && dayState.dayHidden ? Number(dayState.dayHidden.hidden_count || 0) : 0;
+        const emptyText = hiddenN > 0 && !dayState.showHidden
+          ? `🙈 숨김 사진 ${hiddenN.toLocaleString()}장이 있습니다 — '숨김 보기'로 볼 수 있습니다.`
+          : '이 날 찍은 사진이 없습니다.';
+        grid.innerHTML = `<p class="day-note-empty" style="grid-column:1/-1;">${emptyText}</p>`;
+      }
       grid.insertAdjacentHTML('beforeend', data.items.map((it) => photoCell(it)).join(''));
       observePhotoImpressions(grid);
       more.style.display = data.page * data.per_page < data.total ? '' : 'none';
@@ -3423,6 +3738,85 @@
     } finally {
       if (dayState.photoLoading === token) dayState.photoLoading = null;
     }
+  }
+
+  // ---------------- 🙈 숨김 사진 (그날 전체 숨김) — 🔒 민감 사진(2차 비밀번호)과 별개 ----------------
+  async function loadDayHiddenStatus() {
+    const date = dayState.date;
+    if (!date) return;
+    try {
+      const data = await readApiJson(await fetch(`/api/photos/day-hidden-count?day=${date}`));
+      if (dayState.date !== date) return;
+      dayState.dayHidden = data.error ? null : data;
+    } catch (e) {
+      if (dayState.date !== date) return;
+      dayState.dayHidden = null;
+    }
+    renderDayHiddenControls();
+  }
+
+  function renderDayHiddenControls() {
+    const bar = document.getElementById('dayHiddenBar');
+    if (!bar) return;
+    const d = dayState.dayHidden || {};
+    const admin = photoState.admin;
+    const visible = Number(d.visible_count || 0);
+    const hidden = admin ? Number(d.hidden_count || 0) : 0;
+    const viewing = admin && !!dayState.showHidden;
+    const parts = [];
+    if (visible > 0) {
+      parts.push('<button type="button" class="day-hidden-primary" onclick="hideWholeDay()" title="이 날 사진을 모두 숨김 사진으로 처리합니다 (민감 사진과 별개 · 2차 비밀번호 없음)">🙈 그날 전체 숨김</button>');
+    }
+    if (admin && (hidden > 0 || viewing)) {
+      parts.push(`<span class="day-hidden-info">🙈 숨김 사진 ${hidden.toLocaleString()}장</span>`);
+      parts.push(`<button type="button" onclick="toggleDayHiddenView()" aria-pressed="${viewing}">${viewing ? '숨김 숨기기' : '숨김 보기'}</button>`);
+      if (hidden > 0) parts.push('<button type="button" onclick="unhideWholeDay()" title="이 날 숨김 사진을 모두 다시 보이게 합니다">👁 전체 숨김 해제</button>');
+    }
+    bar.innerHTML = parts.join('');
+    bar.style.display = parts.length ? '' : 'none';
+  }
+
+  async function postDayHidden(hidden) {
+    const date = dayState.date;
+    const { resp, data } = await adminSend('/api/photos/hidden', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ day: date, hidden }) }, '숨김 사진은 관리자만 바꿀 수 있습니다. 로그인한 뒤 다시 시도해 주세요.');
+    if (!resp.ok) throw new Error(data.error || resp.status);
+    return data;
+  }
+
+  async function hideWholeDay() {
+    const date = dayState.date;
+    if (!(await ensurePhotoAdmin('사진을 숨김 처리하려면 관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.'))) return;
+    if (!confirm(`${date}의 사진을 모두 숨김 사진으로 처리할까요?\n\n숨김 사진은 사진 목록·검색·개수 어디에도 나오지 않습니다.\n민감 사진(🔒 2차 비밀번호)과는 별개이고, 관리자는 이 날 '숨김 보기'로 다시 보고 '전체 숨김 해제'로 되돌릴 수 있습니다.`)) return;
+    try {
+      const data = await postDayHidden(true);
+      if (dayState.date !== date) return;
+      dayState.showHidden = false;
+      await loadDayHiddenStatus();
+      renderDayPhotos(true);
+      alert(`🙈 ${date} 사진 ${Number(data.updated || 0).toLocaleString()}장을 숨김 사진으로 처리했습니다.`);
+    } catch (e) { alert('❌ ' + e.message); }
+  }
+
+  async function unhideWholeDay() {
+    const date = dayState.date;
+    if (!(await ensurePhotoAdmin('숨김 사진을 되돌리려면 관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.'))) return;
+    if (!confirm(`${date}의 숨김 사진을 모두 다시 보이게 할까요?`)) return;
+    try {
+      const data = await postDayHidden(false);
+      if (dayState.date !== date) return;
+      dayState.showHidden = false;
+      await loadDayHiddenStatus();
+      renderDayPhotos(true);
+      alert(`👁 숨김 사진 ${Number(data.updated || 0).toLocaleString()}장을 다시 보이게 했습니다.`);
+    } catch (e) { alert('❌ ' + e.message); }
+  }
+
+  function toggleDayHiddenView() {
+    if (!photoState.admin) return;
+    dayState.showHidden = !dayState.showHidden;
+    renderDayHiddenControls();
+    renderDayPhotos(true);
   }
 
   // ---------------- Dashboard 탭 ----------------
@@ -3908,7 +4302,8 @@
   // 사진은 두 화면에 그립니다. 사진 탭(#tab-photos)은 보기(전체·하루씩·폴더·태그·지도),
   // 사진 관리 페이지(#tab-photo-manage)는 정리(같은 사진·비슷한 사진·휴지통)와 민감 사진만 보기. 지금 보이는 쪽에만 그립니다
   const PHOTO_MANAGE_MODES = ['duplicates', 'similar', 'trash', 'sensitive'];
-  function onPhotoManagePage() { return document.getElementById('tab-photo-manage').classList.contains('active'); }
+  // 사진 관리 화면은 관리자에게만 HTML 이 있습니다 (일반 사용자는 null → false)
+  function onPhotoManagePage() { const el = document.getElementById('tab-photo-manage'); return !!el && el.classList.contains('active'); }
   function photoResultsEl() { return document.getElementById(onPhotoManagePage() ? 'photoManageResults' : 'photoResults'); }
   function photoMoreBtnEl() { return document.getElementById(onPhotoManagePage() ? 'photoManageMoreBtn' : 'photoMoreBtn'); }
   // 사진 탭으로 돌아갈 때 보던 보기 방식 (정리 모드였으면 그 전에 보던 보기로)
@@ -3917,6 +4312,7 @@
     return !m || PHOTO_MANAGE_MODES.includes(m) ? 'all' : m;
   }
   function openPhotoManagePage(mode = null) {
+    if (!document.getElementById('tab-photo-manage')) { switchTab('photo-manage'); return; }   // 관리자 전용 안내
     if (PHOTO_MANAGE_MODES.includes(mode)) photoState.manageMode = mode;
     else photoState.manageMode = photoState.manageMode || 'duplicates';
     switchTab('photo-manage');
@@ -3983,6 +4379,10 @@
         renderPhotoLock();
       }
     }
+    // 🙈 숨김 사진 조건은 관리자 로그인만 필요합니다 (2차 민감 비밀번호를 받지 않습니다)
+    if (sel.value === 'hidden' && !photoState.admin) {
+      if (!(await ensurePhotoAdmin('숨김 사진을 보려면 관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.'))) { sel.value = ''; return; }
+    }
     reloadPhotos();
   }
 
@@ -3990,6 +4390,12 @@
   function resetSensitiveHasFilter() {
     const sel = document.getElementById('photoHas');
     if (sel && sel.value === 'sensitive' && !photoSensitiveOn()) sel.value = '';
+  }
+
+  // 관리자에서 내려가면 🙈 숨김 사진 조건(hidden)을 풉니다
+  function resetHiddenHasFilter() {
+    const sel = document.getElementById('photoHas');
+    if (sel && sel.value === 'hidden' && !photoState.admin) sel.value = '';
   }
 
   function renderPhotoLock() {
@@ -4031,7 +4437,7 @@
     photoState.tags = null;
     // 민감 사진만 보던 화면은 다시 잠기면 바로 닫습니다 (비밀번호 시간이 끝났거나 자물쇠를 눌렀을 때)
     if (photoState.mode === 'sensitive' && !photoSensitiveOn()) { setPhotoMode('duplicates'); return; }
-    if (document.getElementById('tab-day').classList.contains('active')) renderDayPhotos(true);
+    if (document.getElementById('tab-day').classList.contains('active')) { renderDayPhotos(true); loadDayHiddenStatus(); }
     if (!photoState.initialized) return;
     while (photoState.loading) await new Promise((r) => setTimeout(r, 100));   // 불러오던 목록이 나중에 덮어쓰지 않게
     loadPhotoFacets();   // 무거운 집계라 목록을 기다리게 하지 않습니다 (reloadPhotos 가 같은 요청을 함께 기다립니다)
@@ -4087,16 +4493,20 @@
     clearTimeout(photoState.sensitiveTimer);
     photoState.sensitiveTimer = setTimeout(expireSensitive, Math.max(0, photoState.sensitiveUntil - Date.now()) + 50);
     window.dashboardAdminAuthenticated = photoState.admin;
-    document.getElementById('sessionBtn').textContent = photoState.admin ? '관리자 · 로그아웃' : '🔑 로그인';
     document.getElementById('homeHealthRefresh').style.display = photoState.admin ? '' : 'none';
     document.getElementById('photoAdminBar').style.display = photoState.admin ? 'inline-flex' : 'none';
     document.getElementById('photoAdminLoginBtn').style.display = photoState.admin ? 'none' : '';
-    document.getElementById('photoManageAdminBtn').style.display = photoState.admin ? 'none' : '';
-    document.getElementById('photoManageTrashBtn').style.display = photoState.admin ? '' : 'none';
+    // 아래 두 버튼은 관리자에게만 있는 사진 관리 화면 안에 있습니다 (일반 사용자는 없음)
+    const manageAdminBtn = document.getElementById('photoManageAdminBtn');
+    if (manageAdminBtn) manageAdminBtn.style.display = photoState.admin ? 'none' : '';
+    const manageTrashBtn = document.getElementById('photoManageTrashBtn');
+    if (manageTrashBtn) manageTrashBtn.style.display = photoState.admin ? '' : 'none';
     // 🔒 민감 사진은 관리자가 아니어도 항상 보입니다 — 누르면 관리자 로그인·2차 비밀번호를 차례로 받습니다 (🔄 스캔과 같습니다)
     photoState.adminChecked = true;
     photoState.adminCheckedAt = Date.now();
     renderPhotoLock();
+    // 날짜 페이지를 보고 있으면 🙈 숨김 안내줄도 관리자 여부에 맞게 다시 그립니다
+    if (dayState.date && document.getElementById('tab-day').classList.contains('active')) loadDayHiddenStatus();
     // 사진 관리 페이지를 보는 중에 관리자 확인이 끝났으면 📜 자동 처리 히스토리도 이어서 읽습니다
     // (처음 들어갈 때는 관리자 여부를 확인하기 전에 히스토리 요청이 나갈 수 있어, 여기서 한 번 더 맞춥니다)
     if (photoState.admin && onPhotoManagePage()) loadPhotoAutoLog();
@@ -4110,8 +4520,10 @@
     photoState.showSensitive = false;
     photoState.sensitiveUntil = 0;
     clearTimeout(photoState.sensitiveTimer);
+    dayState.showHidden = false;
     clearSensitiveReview();   // 관리자에서 내려가면 민감 사진 검토 목록도 치웁니다
     resetSensitiveHasFilter();   // 관리자에서 내려가면 🔒 민감 사진 조건도 같이 풉니다
+    resetHiddenHasFilter();   // 🙈 숨김 사진 조건도 같이 풉니다
     photoState.adminStaleRender = true;
     closePhotoViewer();
     closeServiceLog();
@@ -4131,8 +4543,9 @@
     }
     // Settings 탭도 관리자 전용 화면이라 대시보드로 돌려보냅니다 (로그아웃할 때와 같습니다)
     if (document.getElementById('tab-settings').classList.contains('active')) switchTab('dashboard');
+    // 날짜 페이지는 사진 탭을 거치지 않고 바로 열 수 있으므로 initialized 확인보다 먼저 처리합니다
+    if (document.getElementById('tab-day').classList.contains('active') && dayState.date) { dayState.showHidden = false; renderDayPhotos(true); loadDayHiddenStatus(); return; }
     if (!photoState.initialized) return;
-    if (document.getElementById('tab-day').classList.contains('active')) { renderDayPhotos(true); return; }
     if (!document.getElementById('tab-photos').classList.contains('active') && !onPhotoManagePage()) return;   // 다음에 열 때 다시 그립니다
     photoState.adminStaleRender = false;
     if (photoState.mode === 'trash' || photoState.mode === 'sensitive') setPhotoMode('duplicates');
@@ -4671,6 +5084,7 @@
     const cls = ['photo-cell'];
     if (bestId !== null && item.id === bestId) cls.push('best');
     if (item.sensitive) cls.push('sensitive');
+    if (item.hidden) cls.push('hidden-photo');
     if (photoState.selected.has(item.id)) cls.push('selected');
     if (item.liked) cls.push('liked');
     if (item.disliked) cls.push('disliked');
@@ -4682,7 +5096,8 @@
       lb ? `${lb.kind === 'folder' ? '📁 ' : lb.kind === 'tag' ? '#' : ''}${escapeHtml(lb.text)}` : '',
       item.taken_at ? escapeHtml(date.slice(11, 16)) : '',
     ].filter(Boolean).join(' · ');
-    const badge = (item.media_type === 'video' ? `<span class="photo-video-badge">▶ ${formatDuration(item.duration)}</span>` : '') +
+    const badge = (item.hidden ? `<span class="photo-hidden-badge" title="숨김 사진">🙈</span>` : '') +
+      (item.media_type === 'video' ? `<span class="photo-video-badge">▶ ${formatDuration(item.duration)}</span>` : '') +
       (item.file_count > 1 ? `<span class="photo-badge">${item.file_count}곳</span>` : '') +
       (bestId !== null && item.id === bestId ? '<span class="photo-best">⭐ 추천</span>' : '');
     const sharp = item.sharpness != null ? ` · 선명도 ${Math.round(item.sharpness)}` : '';
@@ -5095,6 +5510,7 @@
     const one = ids.length === 1;
     const admin = photoState.admin;
     const sensitive = cell.classList.contains('sensitive');
+    const hiddenPhoto = cell.classList.contains('hidden-photo');
     const at = { x: ev.clientX, y: ev.clientY };
     const items = [];
     if (one) {
@@ -5133,6 +5549,8 @@
       }
       if (!one || !sensitive) items.push({ icon: '🔒', text: '민감 사진으로 지정', run: () => markSelectedPhotos(true) });
       if (!one || sensitive) items.push({ icon: '🔓', text: '민감 해제', run: () => markSelectedPhotos(false) });
+      if (!one || !hiddenPhoto) items.push({ icon: '🙈', text: '숨김 사진으로 지정', run: () => markSelectedHidden(true) });
+      if (!one || hiddenPhoto) items.push({ icon: '👁', text: '숨김 해제', run: () => markSelectedHidden(false) });
       items.push('-', { icon: '🗑', text: '삭제', danger: true, run: bulkDeleteSelected });
     }
     openPhotoMenu(at, items, one ? '' : `${ids.length.toLocaleString()}장 선택`);
@@ -5297,11 +5715,12 @@
   // order: 'asc' — 다음 = 더 나중에 찍은 사진(그날 보기·폴더 보기와 같은 시간순) / 'desc' — 다음 = 더 먼저 찍은 사진(최신 촬영순 목록)
   function viewerTimelineScope(id) {
     const params = new URLSearchParams();
-    const on = (tab) => document.getElementById(`tab-${tab}`).classList.contains('active');
+    const on = (tab) => { const el = document.getElementById(`tab-${tab}`); return !!el && el.classList.contains('active'); };
     let order = 'asc';
     if (on('day')) {
       params.set('from', dayState.date);
       params.set('to', dayState.date);
+      if (photoState.admin && dayState.showHidden) params.set('show_hidden', '1');
     } else if (on('photos')) {
       const mode = photoState.mode;
       if (mode === 'all' || mode === 'sensitive') {
@@ -5420,6 +5839,7 @@
       + (hasFile ? iconBtn('✏️', '이름 변경', "viewerFileAction(this, 'rename')", '파일 이름을 바꿉니다')
         + iconBtn('📂', '폴더 이동', "viewerFileAction(this, 'move')", '같은 저장장치 안의 다른 폴더로 옮깁니다') : '')
       + iconBtn(d.sensitive ? '🔓' : '🔒', d.sensitive ? '민감 해제' : '민감 사진으로 지정', `toggleSensitive(${d.id})`, '', 'photo-sensitive-toggle')
+      + iconBtn(d.hidden ? '👁' : '🙈', d.hidden ? '숨김 해제' : '숨김 사진으로 지정', `toggleHidden(${d.id})`, '숨김 사진과 별개 · 2차 비밀번호 없음', 'photo-hidden-toggle')
       + (hasFile ? iconBtn('🗑', '삭제', "viewerFileAction(this, 'delete')", '파일을 정리함으로 옮깁니다 (되돌릴 수 있음)', 'danger') : '');
     const actions = `<div class="photo-viewer-actions">
         <button type="button" id="photoViewerLike" class="photo-viewer-like${d.liked ? ' on' : ''}" onclick="toggleLike(${d.id})" aria-label="좋아요" data-tip="좋아요" aria-pressed="${d.liked ? 'true' : 'false'}">👍</button><button type="button" id="photoViewerDislike" class="photo-viewer-dislike${d.disliked ? ' on' : ''}" onclick="toggleDislike(${d.id})" aria-label="비추천" data-tip="비추천" aria-pressed="${d.disliked ? 'true' : 'false'}">👎</button>${copyBtn}${folderBtn}${dateBtn}<button type="button" id="photoViewerShare" onclick="openPhotoShare([${d.id}])" aria-label="텔레그램으로 보내기" data-tip="텔레그램으로 보내기"${d.sensitive ? ' style="display:none;"' : ''}>📤</button><button type="button" id="photoViewerHistory" onclick="closePhotoViewer(); historyTab.add({ date: '${shotDate || ''}', photo: { id: ${d.id}, rotation: ${d.rotation || 0} } })" aria-label="History에 등록" data-tip="History에 등록" data-tip-sub="이 사진을 대표사진으로 가족 연표에 등록"${d.sensitive ? ' style="display:none;"' : ''}>📍</button>${adminBtns}</div>`;
@@ -6038,6 +6458,53 @@
     document.querySelectorAll('#photoAiBox .photo-ai-buttons button').forEach((b) => {
       if ((b.getAttribute('onclick') || '').includes("'gemini'")) b.style.display = on ? 'none' : '';   // 민감 사진은 외부(제미나이)로 보내지 않습니다
     });
+  }
+
+  // 🙈 숨김 사진 토글 (관리자 · 2차 민감 비밀번호 없음 — 민감 사진 🔒 과 별개)
+  // 숨김 사진을 숨긴 채로 지정하면 칸을 치우고, 숨김 사진만 보기에서 해제해도 칸을 치웁니다
+  async function toggleHidden(id) {
+    if (!(await ensurePhotoAdmin('숨김 사진은 관리자만 바꿀 수 있습니다. 로그인한 뒤 다시 시도해 주세요.'))) return;
+    const cells = [...document.querySelectorAll(`.photo-cell[data-id="${id}"]`)];
+    const viewed = photoState.viewerDetail && photoState.viewerDetail.id === id ? photoState.viewerDetail : null;
+    const current = viewed ? !!viewed.hidden : cells.some((c) => c.classList.contains('hidden-photo'));
+    const next = !current;
+    const { resp, data } = await adminSend('/api/photos/hidden', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: [id], hidden: next }) }, '숨김 사진은 관리자만 바꿀 수 있습니다. 로그인한 뒤 다시 시도해 주세요.');
+    if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
+    if (!Number(data.updated || 0)) {
+      alert('바꿀 수 없는 사진입니다 (민감 사진은 2차 비밀번호를 먼저 풀어 주세요).');
+      return;
+    }
+    const on = !!data.hidden;
+    if (viewed) viewed.hidden = on;
+    const onDay = document.getElementById('tab-day').classList.contains('active');
+    const viewingHiddenOnDay = onDay && dayState.showHidden && photoState.admin;
+    const hiddenOnly = !onDay && document.getElementById('photoHas') && document.getElementById('photoHas').value === 'hidden';
+    const gone = hiddenOnly ? !on : (on && !viewingHiddenOnDay);
+    if (gone) {
+      cells.forEach((c) => c.remove());
+      if (!onDay && (photoState.mode === 'all' || photoState.mode === 'sensitive')) bumpPhotoTotal(-1);
+      if (photoState.mode === 'duplicates' || photoState.mode === 'similar') { if (!onDay) reloadPhotos(); }
+      if (document.getElementById('photoViewer').style.display !== 'none') closePhotoViewer();
+      if (onDay) { loadDayHiddenStatus(); renderDayPhotos(true); }
+      return;
+    }
+    cells.forEach((c) => {
+      c.classList.toggle('hidden-photo', on);
+      const badge = c.querySelector('.photo-hidden-badge');
+      if (on && !badge) c.insertAdjacentHTML('afterbegin', '<span class="photo-hidden-badge" title="숨김 사진">🙈</span>');
+      else if (!on && badge) badge.remove();
+    });
+    if (viewed && document.getElementById('photoViewer').style.display !== 'none') syncViewerHidden(on);
+    if (onDay) loadDayHiddenStatus();
+  }
+
+  function syncViewerHidden(on) {
+    const v = document.querySelector('#photoViewerInfo .photo-hidden-toggle');
+    if (!v) return;
+    v.textContent = on ? '👁' : '🙈';
+    v.setAttribute('aria-label', on ? '숨김 해제' : '숨김 사진으로 지정');
+    v.setAttribute('data-tip', on ? '숨김 해제' : '숨김 사진으로 지정');
   }
 
   function popVote(btn, on) {
@@ -6835,6 +7302,24 @@
   async function markSelectedPhotos(sensitive) {
     if (!photoState.selected.size) { alert('사진을 먼저 선택하세요.'); return; }
     if (await markPhotos([...photoState.selected], sensitive)) refreshAfterBulk();
+  }
+
+  // 🙈 고른 사진 숨김/숨김 해제 (관리자 · 2차 민감 비밀번호 없음 — 민감 사진 🔒 과 별개)
+  async function markSelectedHidden(hidden) {
+    if (!photoState.selected.size) { alert('사진을 먼저 선택하세요.'); return; }
+    if (!(await ensurePhotoAdmin('숨김 사진은 관리자만 바꿀 수 있습니다. 로그인한 뒤 다시 시도해 주세요.'))) return;
+    const ids = [...photoState.selected];
+    const msg = hidden
+      ? `고른 사진 ${ids.length}장을 숨김 사진으로 처리할까요?\n\n숨김 사진은 사진 목록·검색·개수 어디에도 나오지 않습니다.\n민감 사진(🔒 2차 비밀번호)과는 별개이고, 관리자는 숨김 사진 보기에서 되돌릴 수 있습니다.`
+      : `고른 사진 ${ids.length}장의 숨김을 해제할까요?\n\n다시 목록·검색에 보입니다.`;
+    if (!confirm(msg)) return;
+    const { resp, data } = await adminSend('/api/photos/hidden', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids, hidden }) }, '숨김 사진은 관리자만 바꿀 수 있습니다. 로그인한 뒤 다시 시도해 주세요.');
+    if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
+    clearPhotoSelection();
+    photoState.tags = null;
+    if (document.getElementById('tab-day').classList.contains('active')) { renderDayPhotos(true); loadDayHiddenStatus(); }
+    else { reloadPhotos(); }
   }
 
   // ---- 텔레그램으로 보내기 (관리자): 봇에게 /start 를 보낸 사람·단톡방만 받을 수 있습니다

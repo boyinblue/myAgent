@@ -5,6 +5,10 @@
 민감 사진만 모아 보기는 같은 권한으로 sensitive_only=1 을 함께 줍니다 (아니면 403).
 조건 필터의 🔒 민감 사진(has=sensitive)도 잠금을 풀었을 때만 내줍니다 (아니면 403).
 지정은 관리자만, 해제는 2차 비밀번호까지 입력한 관리자만 할 수 있습니다.
+
+숨김 사진(photo_flags.hidden = 1)은 민감 사진(sensitive)과 별개입니다. 기본 목록·개수·검색 어디에도 나오지 않고,
+관리자가 show_hidden=1 · hidden_only=1 · has=hidden 으로 명시했을 때만 보입니다 (2차 비밀번호 없음).
+숨김 지정·해제는 관리자만 할 수 있고 2차 비밀번호는 필요 없습니다.
 """
 
 import io
@@ -20,7 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-from flask import Blueprint, Response, jsonify, request, send_file
+from flask import Blueprint, Response, has_request_context, jsonify, request, send_file
 
 import photo_ai
 import photo_share
@@ -64,6 +68,7 @@ TAG_WEIGHTS_KEEP = 8
 IMPRESSIONS_MAX = 500        # 한 요청에 받을 최대 사진 수
 
 SENSITIVE_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.sensitive = 1)"
+HIDDEN_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.hidden = 1)"
 ROTATION_SQL = "COALESCE((SELECT fl.rotation FROM photo_flags fl WHERE fl.sha256 = p.sha256), 0)"
 SIMILAR_FILTER_DISTANCE = 6   # '비슷한 사진 있음' 필터 기준 (비슷한 사진 화면의 기본값과 같음)
 # 최근 업데이트: 파일이 외장하드에 들어오거나 옮겨지거나 이름이 바뀐 때 (파일 ctime) 가 최근인 것부터
@@ -115,8 +120,49 @@ def _filters_sensitive():
     return "sensitive" in [c.strip() for c in (request.args.get("has") or "").split(",")]
 
 
+def _show_hidden():
+    """관리자가 숨김 사진도 함께 보기(show_hidden=1)를 요청했을 때. 민감 사진과 달리 2차 비밀번호는 필요 없습니다."""
+    if not has_request_context():
+        return False
+    return request.args.get("show_hidden") == "1" and _auth["is_admin"]()
+
+
+def _filters_hidden():
+    """조건 필터(has)에 🙈 숨김 사진(hidden)이 들어 있는지. 관리자만 쓸 수 있습니다."""
+    if not has_request_context():
+        return False
+    return "hidden" in [c.strip() for c in (request.args.get("has") or "").split(",")]
+
+
+def _hidden_vis_sql():
+    """이번 요청에서 숨김 사진을 보여 줄지(1=1) 뺄지(NOT HIDDEN_SQL).
+    관리자가 show_hidden=1 · has=hidden · hidden_only=1 로 명시했을 때만 보입니다 (2차 비밀번호 없음).
+    비관리자의 show_hidden=1 은 그냥 무시하고 숨김 사진을 계속 뺍니다."""
+    if not has_request_context():
+        return f"NOT {HIDDEN_SQL}"
+    if _show_hidden():
+        return "1=1"
+    if _auth["is_admin"]() and (_filters_hidden() or request.args.get("hidden_only") == "1"):
+        return "1=1"
+    return f"NOT {HIDDEN_SQL}"
+
+
+def _hidden_forbidden():
+    """hidden_only=1 · has=hidden 요청은 관리자만. 비관리자는 403 admin_required (sensitive_locked 아님)."""
+    if not has_request_context():
+        return None
+    if (request.args.get("hidden_only") == "1" or _filters_hidden()) and not _auth["is_admin"]():
+        return _admin_required()
+    return None
+
+
 def _visibility_clause():
-    return "1=1" if _show_sensitive() else f"NOT {SENSITIVE_SQL}"
+    """이번 요청에서 볼 수 있는 사진 조건: 민감 사진(잠금 풀렸을 때만) + 숨김 사진(관리자가 명시했을 때만)."""
+    clauses = []
+    if not _show_sensitive():
+        clauses.append(f"NOT {SENSITIVE_SQL}")
+    clauses.append(_hidden_vis_sql())
+    return " AND ".join(clauses)
 
 
 def forget_mounts():
@@ -234,6 +280,8 @@ def _filters():
             where.append("p.taken_at IS NULL")
         elif cond == "sensitive":
             where.append(SENSITIVE_SQL)   # 권한(잠금 해제)은 api_photos·api_photo_geo 가 먼저 확인합니다
+        elif cond == "hidden":
+            where.append(HIDDEN_SQL)      # 권한(관리자)은 api_photos·api_photo_neighbors·api_photo_geo·api_photo_days 가 먼저 확인합니다
     if a.get("gps") == "1":
         where.append("p.gps_latitude IS NOT NULL")
     return where, params
@@ -319,6 +367,7 @@ def _photo_summaries(conn, rows, admin, weights=None):
             "rotation": row["rotation"] or 0,
             "liked": bool(row["liked"]),
             "disliked": bool(row["disliked"]),
+            "hidden": bool(row["hidden"]),
             "media_type": row["media_type"],
             "duration": row["duration"],
             "label": _label_from(notes.get(row["sha256"]), rel_path, tags.get(row["sha256"])),
@@ -340,20 +389,20 @@ SUMMARY_SELECT = f"""
     SELECT p.id, p.sha256, p.taken_at, p.width, p.height, p.camera_model, p.size_bytes, p.sharpness,
            COALESCE(p.media_type, 'image') AS media_type, p.duration,
            (SELECT COUNT(*) FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0) AS file_count,
-           {SENSITIVE_SQL} AS sensitive, {ROTATION_SQL} AS rotation, {LIKED_SQL} AS liked, {DISLIKED_SQL} AS disliked
+           {SENSITIVE_SQL} AS sensitive, {HIDDEN_SQL} AS hidden, {ROTATION_SQL} AS rotation, {LIKED_SQL} AS liked, {DISLIKED_SQL} AS disliked
     FROM photos p
 """
 
 
 def monthly_photo_counts():
-    """촬영 월(YYYY-MM)별 사진 수. 민감 사진과 사라진 파일은 제외합니다."""
+    """촬영 월(YYYY-MM)별 사진 수. 민감 사진·숨김 사진과 사라진 파일은 제외합니다."""
     conn, _ = _db()
     if conn is None:
         return {}
     try:
         return {r["ym"]: r["count"] for r in conn.execute(
             f"""SELECT substr(p.taken_at, 1, 7) AS ym, COUNT(*) AS count FROM photos p
-                WHERE p.taken_at IS NOT NULL AND NOT {SENSITIVE_SQL} AND COALESCE(p.media_type, 'image') = 'image'
+                WHERE p.taken_at IS NOT NULL AND NOT {SENSITIVE_SQL} AND NOT {HIDDEN_SQL} AND COALESCE(p.media_type, 'image') = 'image'
                   AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
                 GROUP BY ym""")}
     except sqlite3.Error:
@@ -366,7 +415,7 @@ ON_THIS_DAY_PER_YEAR = 3
 
 
 def photos_on_this_day(today):
-    """지난 해들의 같은 날 찍은 사진·동영상. {연도: {"total": 수, "items": 좋아요한 것 먼저 몇 장}}. 민감 사진은 제외합니다."""
+    """지난 해들의 같은 날 찍은 사진·동영상. {연도: {"total": 수, "items": 좋아요한 것 먼저 몇 장}}. 민감 사진·숨김 사진은 제외합니다."""
     conn, _ = _db()
     if conn is None:
         return {}
@@ -374,7 +423,7 @@ def photos_on_this_day(today):
         seed = int(today.strftime("%Y%m%d"))  # 하루 동안은 같은 사진이 나오게
         years = {}
         for r in conn.execute(
-                f"""{SUMMARY_SELECT} WHERE substr(p.taken_at, 6, 5) = ? AND substr(p.taken_at, 1, 4) < ? AND NOT {SENSITIVE_SQL}
+                f"""{SUMMARY_SELECT} WHERE substr(p.taken_at, 6, 5) = ? AND substr(p.taken_at, 1, 4) < ? AND NOT {SENSITIVE_SQL} AND NOT {HIDDEN_SQL}
                     AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
                     ORDER BY liked DESC, shuffle_key(p.id, {seed})""",
                 (today.strftime("%m-%d"), today.strftime("%Y"))):
@@ -395,7 +444,7 @@ def api_photo_facets():
     if conn is None:
         return jsonify({"available": False})
     try:
-        key = (_show_sensitive(), _db_signature(cfg["db_path"]))
+        key = (_show_sensitive(), _hidden_vis_sql(), _db_signature(cfg["db_path"]))
         now = time.time()
         with _facets_lock:
             hit = _facets_cache.get(key)
@@ -472,7 +521,11 @@ def _compute_tag_weights(conn):
     """태그별 베이지안 평균 weight: (tag_clicks + C * global_ctr) / (tag_views + C).
     tag_clicks = 해당 태그 사진들의 click_count + 3 * liked - 5 * disliked 합, tag_views = view_count 합."""
     global_ctr = _global_ctr(conn)
-    vis = "" if _show_sensitive() else f" AND NOT {SENSITIVE_SQL}"
+    vis_clauses = []
+    if not _show_sensitive():
+        vis_clauses.append(f"NOT {SENSITIVE_SQL}")
+    vis_clauses.append(_hidden_vis_sql())
+    vis = "".join(f" AND {c}" for c in vis_clauses)
     rows = conn.execute(
         f"""SELECT t.tag AS tag,
                    COALESCE(SUM(COALESCE(f.click_count, 0) + {LIKED_BONUS} * COALESCE(f.liked, 0)
@@ -489,7 +542,7 @@ def _compute_tag_weights(conn):
 
 def _tag_weight_data(conn, cfg):
     """태그 weight 집계(facets 와 같은 방식으로 DB 서명 키·짧은 TTL 캐시)."""
-    key = (_show_sensitive(), _db_signature(cfg["db_path"]))
+    key = (_show_sensitive(), _hidden_vis_sql(), _db_signature(cfg["db_path"]))
     now = time.time()
     with _tag_weights_lock:
         hit = _tag_weights_cache.get(key)
@@ -638,6 +691,10 @@ def _weight_sorted_photos(conn, cfg, where_sql, params, page, per_page):
 def api_photos():
     if not _auth["is_authenticated"]():
         return _unauthorized()
+    # 🙈 숨김 사진 조건(hidden_only=1 · has=hidden)은 관리자만 (2차 민감 비밀번호는 필요 없습니다)
+    denied = _hidden_forbidden()
+    if denied:
+        return denied
     # 민감 사진만 보기(sensitive_only=1)와 조건 필터의 🔒 민감 사진(has=sensitive)은 잠금 해제가 필요합니다
     if (request.args.get("sensitive_only") == "1" or _filters_sensitive()) and not _show_sensitive():
         return jsonify({"error": "민감 사진 잠금 해제가 필요합니다", "sensitive_locked": True}), 403
@@ -651,6 +708,8 @@ def api_photos():
         where += [_visibility_clause(), "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"]
         if request.args.get("sensitive_only") == "1":
             where.append(SENSITIVE_SQL)   # 민감 사진만 모아 보기 (권한은 위에서 확인했습니다)
+        if request.args.get("hidden_only") == "1":
+            where.append(HIDDEN_SQL)      # 🙈 숨김 사진만 모아 보기 (관리자 — 위에서 확인했습니다)
         where_sql = " AND ".join(where)
         admin = _auth["is_admin"]()
         sort = request.args.get("sort")
@@ -724,6 +783,9 @@ def api_photo_neighbors(photo_id):
     현재 사진이 이 필터 밖이면 in_scope=false 를 돌려주고, 화면은 목록 순서로 대신 넘깁니다."""
     if not _auth["is_authenticated"]():
         return _unauthorized()
+    denied = _hidden_forbidden()
+    if denied:
+        return denied
     if (request.args.get("sensitive_only") == "1" or _filters_sensitive()) and not _show_sensitive():
         return jsonify({"error": "민감 사진 잠금 해제가 필요합니다", "sensitive_locked": True}), 403
     order = "desc" if request.args.get("order") == "desc" else "asc"
@@ -738,6 +800,8 @@ def api_photo_neighbors(photo_id):
         where += [_visibility_clause(), "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"]
         if request.args.get("sensitive_only") == "1":
             where.append(SENSITIVE_SQL)
+        if request.args.get("hidden_only") == "1":
+            where.append(HIDDEN_SQL)
         where_sql = " AND ".join(where)
         cur = conn.execute(f"SELECT p.id, p.taken_at FROM photos p WHERE p.id = ? AND ({where_sql})",
                            [photo_id] + params).fetchone()
@@ -858,6 +922,9 @@ def api_photo_geo():
     """지도용: 지금 필터에 맞고 촬영 위치(GPS)가 있는 사진의 [id, 위도, 경도, 촬영일, 동영상 여부] 목록."""
     if not _auth["is_authenticated"]():
         return _unauthorized()
+    denied = _hidden_forbidden()
+    if denied:
+        return denied
     if _filters_sensitive() and not _show_sensitive():   # 조건: 🔒 민감 사진은 잠금 해제 없이는 지도에도 찍지 않습니다
         return jsonify({"error": "민감 사진 잠금 해제가 필요합니다", "sensitive_locked": True,
                         "total": 0, "points": [], "limited": False}), 403
@@ -934,7 +1001,7 @@ def api_photo_similar():
         pair_count = conn.execute("SELECT COUNT(*) FROM photo_similar_pairs").fetchone()[0]
         flag_state = conn.execute("SELECT COUNT(*), MAX(updated_at) FROM photo_flags WHERE sensitive = 1").fetchone()
         last_scan = conn.execute("SELECT MAX(last_scan_finished_at) FROM media").fetchone()[0]
-        key = (max_distance, show, pair_count, tuple(flag_state), last_scan)
+        key = (max_distance, show, _hidden_vis_sql(), pair_count, tuple(flag_state), last_scan)
         groups = _similar_cache.get(key)
         if groups is None:
             allowed = {r[0] for r in conn.execute(
@@ -964,12 +1031,15 @@ def api_photo_similar():
 
 
 def _get_visible_photo(conn, photo_id):
-    row = conn.execute(f"SELECT p.*, {SENSITIVE_SQL} AS sensitive, {ROTATION_SQL} AS rotation, {LIKED_SQL} AS liked, "
+    row = conn.execute(f"SELECT p.*, {SENSITIVE_SQL} AS sensitive, {HIDDEN_SQL} AS hidden, {ROTATION_SQL} AS rotation, {LIKED_SQL} AS liked, "
                        f"{DISLIKED_SQL} AS disliked FROM photos p WHERE p.id = ?",
                        (photo_id,)).fetchone()
     if row is None:
         return None
     if row["sensitive"] and not _show_sensitive():
+        return None
+    # 🙈 숨김 사진은 관리자만 열 수 있습니다 (2차 민감 비밀번호는 필요 없습니다). 비관리자에게는 없는 사진(404)입니다
+    if row["hidden"] and not _auth["is_admin"]():
         return None
     return row
 
@@ -985,9 +1055,10 @@ def api_photo_detail(photo_id):
         row = _get_visible_photo(conn, photo_id)
         if row is None:
             return jsonify({"error": "not found"}), 404
-        detail = {k: row[k] for k in row.keys() if k not in ("exif_json", "sensitive")}
+        detail = {k: row[k] for k in row.keys() if k not in ("exif_json", "sensitive", "hidden")}
         detail["liked"] = bool(row["liked"])
         detail["disliked"] = bool(row["disliked"])
+        detail["hidden"] = bool(row["hidden"])
         # 달력·하루 보기에서 이 사진이 들어가는 날짜 (모르면 null)
         detail["day"] = conn.execute(f"SELECT {pix.PHOTO_DAY_SQL} FROM photos p WHERE p.id = ?", (photo_id,)).fetchone()[0]
         try:
@@ -1213,7 +1284,7 @@ def api_photo_image(photo_id):
         row = _get_visible_photo(conn, photo_id)
         if row is None:
             return jsonify({"error": "not found"}), 404
-        sensitive = bool(row["sensitive"])
+        sensitive = bool(row["sensitive"]) or bool(row["hidden"])
         rotation = (row["rotation"] or 0) % 360
         cache = pix.thumb_path(row["sha256"], size_key, rotation)
         cache_control = "no-store" if sensitive else "private, max-age=86400"
@@ -1276,6 +1347,111 @@ def api_photo_sensitive():
         conn.commit()
         _invalidate_caches()
         return jsonify({"success": True, "updated": len(shas), "sensitive": bool(sensitive)})
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- 🙈 숨김 사진 (관리자 — 민감 사진과 별개, 2차 비밀번호 없음)
+
+def _strict_day(raw):
+    """YYYY-MM-DD 만 허용(두 자리 월·일, 실제 있는 날짜). 아니면 None."""
+    if not isinstance(raw, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw.strip()):
+        return None
+    try:
+        return datetime.strptime(raw.strip(), "%Y-%m-%d").date().isoformat()
+    except ValueError:
+        return None
+
+
+def _hidden_target_clause():
+    """숨김 지정/해제 대상으로 삼을 수 있는 사진 조건. 2차 민감 비밀번호가 잠겨 있으면 민감 사진은 건드리지 않습니다
+    (민감 표시는 어느 경우든 그대로 두고, 잠긴 동안에는 민감 사진의 존재도 드러내지 않습니다)."""
+    if _auth["is_admin"]() and _auth["sensitive_unlocked"]():
+        return "1=1"
+    return f"NOT {SENSITIVE_SQL}"
+
+
+@bp.route("/api/photos/hidden", methods=["POST"])
+def api_photo_hidden():
+    """🙈 숨김 사진 지정/해제 (관리자 — 민감 사진과 별개라 2차 비밀번호는 필요 없습니다).
+    body: {ids: [...], hidden: true|false} 또는 {day: "YYYY-MM-DD", hidden: true|false}
+    day 를 주면 그날 사진 전체를 한 번에 숨기거나 되돌립니다. 민감 표시(sensitive)는 건드리지 않습니다."""
+    if not _auth["is_authenticated"]() or not _auth["is_admin"]():
+        return _admin_required()
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"error": "잘못된 요청입니다"}), 400
+    hidden = 1 if body.get("hidden", True) else 0
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        day, shas = None, []
+        if body.get("day") is not None:
+            day = _strict_day(body.get("day"))
+            if day is None:
+                return jsonify({"error": "날짜는 YYYY-MM-DD 형식이어야 합니다"}), 400
+            shas = [r[0] for r in conn.execute(
+                f"""SELECT DISTINCT p.sha256 FROM photos p
+                    WHERE {pix.PHOTO_DAY_SQL} = ? AND {_hidden_target_clause()}
+                      AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)""", (day,))]
+        elif body.get("ids") is not None:
+            raw_ids = body.get("ids")
+            if not isinstance(raw_ids, list):
+                return jsonify({"error": "ids 는 사진 id 목록이어야 합니다"}), 400
+            try:
+                ids = list(dict.fromkeys(int(i) for i in raw_ids))
+            except (TypeError, ValueError):
+                return jsonify({"error": "ids 는 사진 id 목록이어야 합니다"}), 400
+            if not ids:
+                return jsonify({"error": "숨김 처리할 사진을 선택하세요"}), 400
+            if len(ids) > BULK_MAX:
+                return jsonify({"error": f"한 번에 {BULK_MAX}장까지 할 수 있습니다"}), 400
+            for chunk in _chunks(ids):
+                shas += [r[0] for r in conn.execute(
+                    f"SELECT p.sha256 FROM photos p WHERE p.id IN ({','.join('?' * len(chunk))}) AND {_hidden_target_clause()}",
+                    chunk)]
+        else:
+            return jsonify({"error": "ids 또는 day 를 지정하세요"}), 400
+        shas = list(dict.fromkeys(shas))
+        if hidden:
+            pix.mark_hidden(conn, shas)
+            updated = len(shas)
+        else:
+            updated = pix.unmark_hidden(conn, shas)
+        conn.commit()
+        _invalidate_caches()
+        out = {"ok": True, "success": True, "hidden": bool(hidden), "updated": updated}
+        if day:
+            out["day"] = day
+        return jsonify(out)
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/day-hidden-count")
+def api_photo_day_hidden_count():
+    """그날 하루 보기 화면용: 보이는 사진 수(visible_count)와, 관리자에게만 숨김 사진 수(hidden_count).
+    민감 사진은 2차 잠금이 풀렸을 때만 hidden_count 에 포함합니다 (잠긴 민감 사진의 존재를 드러내지 않게)."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    day = _strict_day(request.args.get("day"))
+    if day is None:
+        return jsonify({"error": "날짜는 YYYY-MM-DD 형식이어야 합니다"}), 400
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"date": day, "visible_count": 0, "admin": bool(_auth["is_admin"]())})
+    try:
+        # 2차 민감 비밀번호가 풀린 관리자는 민감 사진도 셈에 넣고, 아니면 뺍니다 (잠긴 민감 사진의 존재를 드러내지 않게)
+        sens_clause = "1=1" if _auth["sensitive_unlocked"]() else f"NOT {SENSITIVE_SQL}"
+        live = "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"
+        base = f"FROM photos p WHERE {pix.PHOTO_DAY_SQL} = ? AND {live}"
+        visible = conn.execute(f"SELECT COUNT(*) {base} AND NOT {HIDDEN_SQL} AND {sens_clause}", (day,)).fetchone()[0]
+        out = {"date": day, "visible_count": visible, "admin": False}
+        if _auth["is_admin"]():
+            hidden_count = conn.execute(f"SELECT COUNT(*) {base} AND {HIDDEN_SQL} AND {sens_clause}", (day,)).fetchone()[0]
+            out.update(hidden_count=hidden_count, admin=True)
+        return jsonify(out)
     finally:
         conn.close()
 
@@ -2347,7 +2523,7 @@ def _day_summary_photos(conn, day):
                    (SELECT f.file_name FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0
                      ORDER BY f.id LIMIT 1) AS file_name
             FROM photos p
-            WHERE {pix.PHOTO_DAY_SQL} = ? AND NOT {SENSITIVE_SQL}
+            WHERE {pix.PHOTO_DAY_SQL} = ? AND NOT {SENSITIVE_SQL} AND {_hidden_vis_sql()}
               AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
             ORDER BY p.taken_at IS NULL, p.taken_at, p.id""", (day,)).fetchall()
 
@@ -2381,6 +2557,9 @@ def api_photo_days():
     사진 목록과 같은 필터를 씁니다. 대표 사진은 좋아요 → 사진(동영상보다) → 선명한 것 → 먼저 찍은 것 순."""
     if not _auth["is_authenticated"]():
         return _unauthorized()
+    denied = _hidden_forbidden()
+    if denied:
+        return denied
     conn, _ = _db()
     if conn is None:
         return jsonify({"days": [], "total": 0})
@@ -2566,7 +2745,7 @@ def api_photo_video(photo_id):
         download = request.args.get("download") == "1"
         mime = PLAYABLE_VIDEO.get(src.suffix.lower(), row["mime_type"] or "application/octet-stream")
         resp = send_file(src, mimetype=mime, conditional=True, as_attachment=download, download_name=src.name)
-        resp.headers["Cache-Control"] = "no-store" if row["sensitive"] else "private, max-age=3600"
+        resp.headers["Cache-Control"] = "no-store" if (row["sensitive"] or row["hidden"]) else "private, max-age=3600"
         return resp
     finally:
         conn.close()
@@ -2659,5 +2838,5 @@ def api_photo_video_compat(photo_id):
     if not path.exists():
         return jsonify({"error": "변환본이 아직 없습니다"}), 404
     resp = send_file(path, mimetype="video/mp4", conditional=True)
-    resp.headers["Cache-Control"] = "no-store" if row["sensitive"] else "private, max-age=3600"
+    resp.headers["Cache-Control"] = "no-store" if (row["sensitive"] or row["hidden"]) else "private, max-age=3600"
     return resp

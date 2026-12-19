@@ -78,6 +78,9 @@ def load_flask_secret_key(path: Path | None = None) -> str:
 
 
 app.secret_key = load_flask_secret_key()
+# 세션 쿠키는 httpOnly·SameSite 로만 보내고 비밀번호는 절대 쿠키·저장소에 넣지 않습니다.
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 _thumbnail_refresh_cache = {}
 _admin_login_failures: dict[str, list[float]] = {}
 _admin_login_locked_until: dict[str, float] = {}
@@ -85,6 +88,15 @@ _admin_login_lock = threading.Lock()
 ADMIN_LOGIN_MAX_FAILURES = 5
 ADMIN_LOGIN_WINDOW_SECONDS = 15 * 60
 ADMIN_LOGIN_LOCK_SECONDS = 30 * 60
+# /api/auth/login (아이디·비밀번호 로그인) 시도 제한: IP+아이디 기준 5분에 5회 실패 → 429
+_auth_login_failures: dict[str, list[float]] = {}
+_auth_login_locked_until: dict[str, float] = {}
+_auth_login_lock = threading.Lock()
+AUTH_LOGIN_MAX_FAILURES = 5
+AUTH_LOGIN_WINDOW_SECONDS = 5 * 60
+AUTH_LOGIN_LOCK_SECONDS = 5 * 60
+AUTH_INVALID_MESSAGE = '아이디 또는 비밀번호가 올바르지 않습니다.'
+ADMIN_INVALID_MESSAGE = '아이디 또는 비밀번호가 올바르지 않습니다.'
 # 민감 사진 2차 비밀번호 (해시). 잊었으면 이 파일을 지우고 화면에서 다시 정합니다
 SENSITIVE_PASSWORD_FILE = project_root / 'credentials' / 'dashboard_sensitive_password'
 SENSITIVE_PASSWORD_MIN = 4
@@ -388,8 +400,35 @@ def is_authenticated() -> bool:
     return is_local_mode() or bool(session.get('authenticated'))
 
 
+def session_user():
+    """로그인한 사용자 정보(안전한 필드만). 로그인하지 않았으면 None.
+
+    비밀번호·해시는 세션에도 넣지 않으며 여기서도 돌려주지 않습니다.
+    """
+    if not session.get('authenticated'):
+        return None
+    username = session.get('username')
+    if not username:
+        return None
+    role = session.get('role') or 'user'
+    return {
+        'id': session.get('user_id'),
+        'username': username,
+        'display_name': session.get('display_name') or '',
+        'role': role,
+        'source': session.get('auth_source') or 'db',
+        'is_admin': session.get('admin_authenticated') is True and role == 'admin',
+    }
+
+
 def is_admin() -> bool:
-    return bool(session.get('admin_authenticated'))
+    # 세션 단축키(admin_authenticated)가 True 이고 역할이 admin 일 때만 관리자입니다.
+    # 일반(user) 계정이 관리자 권한을 받는 일은 없습니다.
+    return session.get('admin_authenticated') is True and session.get('role', 'admin') == 'admin'
+
+
+def _admin_users_enabled() -> bool:
+    return bool(users.env_admin_configured()) or users.has_active_admin()
 
 
 # 열람(GET)은 로그인한 사람 누구나, 열람 외의 변경·쓰기·삭제·실행은 관리자만.
@@ -414,6 +453,8 @@ def sensitive_seconds_left() -> int:
         return 0
     return max(0, int(float(session.get('sensitive_until') or 0) - time.time()))
 
+
+import users  # 사용자 계정 저장소 (credentials/users.db · 비밀번호는 단방향 해시만)
 
 from photos import register_photo_routes, monthly_photo_counts  # 사진 탭 API
 register_photo_routes(app, is_authenticated, is_admin, lambda: sensitive_seconds_left() > 0)
@@ -455,7 +496,7 @@ def _too_many_attempts(retry_after):
     return response
 
 
-def _password_denied(scope, matches):
+def _password_denied(scope, matches, error_message='Invalid password'):
     """matches() 로 비밀번호를 확인합니다. 맞으면 None, 틀렸거나 여러 번 틀려 잠겼으면 응답. 잠금은 scope 마다 따로 셉니다."""
     key = f"{scope}:{_client_ip()}"
     now = time.time()
@@ -476,36 +517,206 @@ def _password_denied(scope, matches):
             _admin_login_failures.pop(key, None)
             return _too_many_attempts(ADMIN_LOGIN_LOCK_SECONDS)
         _admin_login_failures[key] = failures
-    return jsonify({'error': 'Invalid password', 'remaining_attempts': ADMIN_LOGIN_MAX_FAILURES - len(failures)}), 401
+    return jsonify({'error': error_message, 'remaining_attempts': ADMIN_LOGIN_MAX_FAILURES - len(failures)}), 401
+
+
+def _auth_login_limited(key):
+    """IP+아이디 기준 로그인 실패가 너무 많으면 429 응답을 돌려줍니다."""
+    now = time.time()
+    with _auth_login_lock:
+        locked_until = _auth_login_locked_until.get(key, 0)
+        if locked_until > now:
+            return _too_many_attempts(max(1, int(locked_until - now)))
+        _auth_login_locked_until.pop(key, None)
+    return None
+
+
+def _auth_login_result(key, ok):
+    """성공이면 None, 실패면 401(또는 5회째에 429) 응답. 입력한 비밀번호는 어디에도 기록하지 않습니다."""
+    now = time.time()
+    with _auth_login_lock:
+        if ok:
+            _auth_login_failures.pop(key, None)
+            _auth_login_locked_until.pop(key, None)
+            return None
+        failures = [stamp for stamp in _auth_login_failures.get(key, []) if now - stamp < AUTH_LOGIN_WINDOW_SECONDS]
+        failures.append(now)
+        if len(failures) >= AUTH_LOGIN_MAX_FAILURES:
+            _auth_login_locked_until[key] = now + AUTH_LOGIN_LOCK_SECONDS
+            _auth_login_failures.pop(key, None)
+            return _too_many_attempts(AUTH_LOGIN_LOCK_SECONDS)
+        _auth_login_failures[key] = failures
+    return jsonify({'error': AUTH_INVALID_MESSAGE,
+                    'remaining_attempts': AUTH_LOGIN_MAX_FAILURES - len(failures)}), 401
+
+
+def reset_auth_login_rate_limit():
+    """로그인 시도 제한 메모리 초기화 (테스트·진단용 — 비밀번호는 전혀 저장하지 않음)."""
+    with _auth_login_lock:
+        _auth_login_failures.clear()
+        _auth_login_locked_until.clear()
+
+
+def _apply_login_session(user):
+    """로그인에 성공한 사용자로 세션을 채웁니다. 비밀번호·해시는 세션에 넣지 않습니다."""
+    token = session.get('token')
+    session.clear()
+    if token:
+        session['token'] = token
+    session['authenticated'] = True
+    session['user_id'] = user.get('id')
+    session['username'] = user['username']
+    session['display_name'] = user.get('display_name') or ''
+    session['role'] = user.get('role') or 'user'
+    session['auth_source'] = user.get('source') or 'db'
+    session['admin_authenticated'] = (user.get('role') == 'admin')
+
+
+@app.route('/api/auth/login', methods=['POST'])
+def api_auth_login():
+    """첫 페이지 로그인 창 — 아이디·비밀번호 로그인."""
+    body = request.get_json(silent=True) or {}
+    username = str(body.get('username', '')).strip().lower()
+    password = str(body.get('password', ''))
+    if denied := _insecure_transport():
+        return denied
+    if not username or not password:
+        return jsonify({'error': AUTH_INVALID_MESSAGE}), 401
+    key = f"{_client_ip()}:{username}"
+    if denied := _auth_login_limited(key):
+        return denied
+    user = users.authenticate(username, password)
+    if denied := _auth_login_result(key, bool(user)):
+        return denied
+    _apply_login_session(user)
+    session.pop('sensitive_until', None)
+    return jsonify({'success': True, 'user': session_user()})
+
+
+@app.route('/api/auth/logout', methods=['POST'])
+def api_auth_logout():
+    """완전 로그아웃 — 세션을 비웁니다 (비밀번호는 저장된 적이 없음)."""
+    session.clear()
+    return jsonify({'ok': True})
+
+
+@app.route('/api/auth/me')
+def api_auth_me():
+    user = session_user()
+    return jsonify({'authenticated': bool(user), 'user': user})
 
 
 @app.route('/api/admin/login', methods=['POST'])
 def api_admin_login():
     if not is_authenticated():
         return jsonify({'error': 'Unauthorized'}), 403
-    expected = os.getenv('DASHBOARD_ADMIN_PASSWORD', '')
-    supplied = str((request.get_json(silent=True) or {}).get('password', ''))
+    body = request.get_json(silent=True) or {}
+    username = str(body.get('username') or session.get('username') or users.env_admin_username()).strip().lower()
+    supplied = str(body.get('password', ''))
     if denied := _insecure_transport():
         return denied
-    if not expected:
+    if not _admin_users_enabled():
         return jsonify({'error': 'Admin password not configured'}), 503
-    if denied := _password_denied('admin', lambda: hmac.compare_digest(supplied.encode(), expected.encode())):
+    matched = {'user': None}
+
+    def matches():
+        found = users.authenticate(username, supplied)
+        if found and found.get('role') == 'admin':
+            matched['user'] = found
+            return True
+        return False
+
+    if denied := _password_denied(f'admin:{username}', matches, ADMIN_INVALID_MESSAGE):
         return denied
-    session['admin_authenticated'] = True
+    _apply_login_session(matched['user'])
     session.pop('sensitive_until', None)
-    return jsonify({'success': True})
+    return jsonify({'success': True, 'user': session_user()})
 
 
 @app.route('/api/admin/status')
 def api_admin_status():
     if not is_authenticated():
         return jsonify({'error': 'Unauthorized'}), 403
+    current = session_user()
     return jsonify({
         'authenticated': is_admin(),
-        'configured': bool(os.getenv('DASHBOARD_ADMIN_PASSWORD')),
+        'configured': _admin_users_enabled(),
+        'username': current['username'] if current else None,
+        'role': current['role'] if current else None,
         'sensitive_configured': SENSITIVE_PASSWORD_FILE.exists(),
         'sensitive_seconds_left': sensitive_seconds_left(),
     })
+
+
+@app.route('/api/admin/users', methods=['GET'])
+def api_admin_users_list():
+    if denied := require_admin():
+        return denied
+    rows = users.list_users()
+    if users.env_admin_configured():
+        rows.append({
+            'id': None,
+            'username': users.env_admin_username(),
+            'display_name': users.ENV_ADMIN_DISPLAY_NAME,
+            'role': 'admin',
+            'is_active': True,
+            'created_at': None,
+            'updated_at': None,
+            'last_login_at': None,
+            'source': 'env',
+            'readonly_password': True,
+        })
+    return jsonify({'users': rows})
+
+
+@app.route('/api/admin/users', methods=['POST'])
+def api_admin_users_create():
+    if denied := require_admin():
+        return denied
+    body = request.get_json(silent=True) or {}
+    try:
+        created = users.create_user(
+            body.get('username'), body.get('password'),
+            display_name=body.get('display_name', ''),
+            role=body.get('role', 'user'),
+        )
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+    return jsonify({'user': created}), 201
+
+
+@app.route('/api/admin/users/<int:user_id>', methods=['PATCH'])
+def api_admin_users_update(user_id):
+    if denied := require_admin():
+        return denied
+    body = request.get_json(silent=True) or {}
+    try:
+        updated = users.update_user(
+            user_id,
+            display_name=body.get('display_name') if 'display_name' in body else None,
+            role=body.get('role') if 'role' in body else None,
+            is_active=body.get('is_active') if 'is_active' in body else None,
+            password=body.get('password') if 'password' in body else None,
+        )
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+    if updated is None:
+        return jsonify({'error': '계정을 찾을 수 없습니다.'}), 404
+    return jsonify({'user': updated})
+
+
+@app.route('/api/admin/users/<int:user_id>', methods=['DELETE'])
+def api_admin_users_delete(user_id):
+    if denied := require_admin():
+        return denied
+    current = session_user()
+    try:
+        deleted = users.delete_user(user_id, acting_username=(current or {}).get('username'))
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+    if not deleted:
+        return jsonify({'error': '계정을 찾을 수 없습니다.'}), 404
+    return jsonify({'ok': True})
 
 
 @app.route('/api/admin/logout', methods=['POST'])
@@ -1039,33 +1250,33 @@ def _refresh_tistory_thumbnail(preview):
 
 @app.route('/')
 def index():
-    """접속 토큰 검증"""
-    if is_local_mode():
-        session['authenticated'] = True
-        return redirect(url_for('dashboard'))
-
+    """첫 페이지 — 로그인하지 않았으면 아이디·비밀번호 로그인 창(login.html)을 보여 줍니다."""
     token = request.args.get('token')
+    if token:
+        ok, reason = validate_token_detail(token)
+        if not ok:
+            return render_auth_error(reason)
+        session['authenticated'] = True
+        session['token'] = token
 
-    if not token:
-        return render_auth_error('missing')
-
-    ok, reason = validate_token_detail(token)
-    if not ok:
-        return render_auth_error(reason)
-
-    session['authenticated'] = True
-    session['token'] = token
+    if not session_user():
+        return render_template('login.html')
 
     return redirect(url_for('dashboard'))
 
 
 @app.route('/dashboard')
 def dashboard():
-    """메인 대시보드"""
-    if not is_authenticated():
+    """메인 대시보드 (로그인한 사용자만)"""
+    if not is_authenticated() or not session_user():
         return redirect(url_for('index'))
 
-    return render_template('dashboard.html', server_git=BOOT_GIT_INFO)
+    return render_template(
+        'dashboard.html',
+        server_git=BOOT_GIT_INFO,
+        current_user=session_user(),
+        is_admin_user=is_admin(),
+    )
 
 
 @app.route('/api/stats')

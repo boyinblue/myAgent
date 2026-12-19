@@ -7,7 +7,7 @@
 {"error": "관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.", "code": "admin_required"} 를 돌려줍니다.
 
 예외(일부러 잠그지 않은 것):
-  - POST /api/admin/login, POST /api/admin/logout : 로그인 자체
+  - POST /api/auth/login, POST /api/auth/logout, POST /api/admin/login, POST /api/admin/logout : 로그인 자체
   - POST /api/photos/impressions, POST /api/photos/<id>/click : 열람하며 자동으로 쌓는 노출·클릭 수
   - /api/phone/... : 아이폰 앱 전용 기기 토큰 인증 체계
 
@@ -36,7 +36,7 @@ DAY = "2026-12-18"
 ADMIN_ERROR = "관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요."
 
 # 로그인 자체 — 관리자가 아니어도 불러야 합니다
-LOGIN_ENDPOINTS = {"/api/admin/login", "/api/admin/logout"}
+LOGIN_ENDPOINTS = {"/api/auth/login", "/api/auth/logout", "/api/admin/login", "/api/admin/logout"}
 # 열람하면 자동으로 쌓이는 읽기 부수효과(노출·클릭 수) — 사용자가 누르는 '작업'이 아니므로 유지
 READ_SIDE_EFFECT_ENDPOINTS = {"/api/photos/impressions", "/api/photos/<int:photo_id>/click"}
 
@@ -44,7 +44,7 @@ READ_SIDE_EFFECT_ENDPOINTS = {"/api/photos/impressions", "/api/photos/<int:photo
 def _concrete(path):
     """URL 규칙을 실제 경로로 (photo_id·file_id·event_id 등은 1, day 는 DAY)."""
     path = re.sub(r"<(?:int:)?photo_id>", "1", path)
-    path = re.sub(r"<int:(?:file_id|event_id|post_id)>", "1", path)
+    path = re.sub(r"<int:(?:file_id|event_id|post_id|user_id)>", "1", path)
     path = re.sub(r"<day>", DAY, path)
     return path
 
@@ -176,6 +176,7 @@ class AdminLockTest(unittest.TestCase):
             "/api/photos/sensitive/restore",
             "/api/photos/sensitive/unmark-approve",
             "/api/photos/sensitive/unmark-dismiss",
+            "/api/photos/hidden",
             "/api/photos/fill-exif-dates",
             "/api/photos/share",
             "/api/photos/bulk/tags",
@@ -189,6 +190,8 @@ class AdminLockTest(unittest.TestCase):
             "/api/trigger-crawl",
             "/api/toggle-hide",
             "/api/backup/run",
+            "/api/admin/users",
+            "/api/admin/users/<int:user_id>",
         ):
             self.assertIn(must, locked, f"{must} 가 잠금 목록에 없습니다")
 
@@ -241,6 +244,7 @@ class AdminLockTest(unittest.TestCase):
             f"/api/photos/day-tags/{DAY}",
             "/api/photos/days",
             "/api/photos/tags",
+            f"/api/photos/day-hidden-count?day={DAY}",
             "/api/history",
             f"/api/day-notes/{DAY}",
             f"/api/day-notes?from={DAY}&to={DAY}",
