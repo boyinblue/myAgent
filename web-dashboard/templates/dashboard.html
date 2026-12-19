@@ -318,6 +318,33 @@
     .photo-auto-detail { flex: 1; min-width: 0; color: #64748b; word-break: break-word; }
     .photo-auto-empty { padding: 12px; color: #64748b; }
     .photo-auto-hint { margin: 0; padding: 8px 12px; border-top: 1px solid #f1f5f9; color: #94a3b8; font-size: 11px; }
+    /* 🛡️ 민감 사진 검토 (사진 관리 페이지): 자동 해제 복구 · 민감 해제 추천 (관리자 승인 필요) */
+    .photo-review-block { padding: 10px 12px; border-top: 1px solid #f1f5f9; }
+    .photo-review-block:first-of-type { border-top: none; }
+    .photo-review-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 4px; }
+    .photo-review-head b { font-size: 13px; color: #111827; }
+    .photo-review-sub { color: #b45309; font-weight: 600; font-size: 11px; }
+    .photo-review-meta { color: #64748b; font-size: 12px; flex: 1 1 120px; }
+    .photo-review-head button, .photo-review-bar button { font-size: 12px; padding: 4px 10px; background: #fff; color: #334155; border: 1px solid #cbd5e1; border-radius: 6px; cursor: pointer; }
+    .photo-review-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0 8px; }
+    .photo-review-bar button.photo-review-primary { background: #d97706; color: #fff; border: none; font-weight: 600; }
+    .photo-review-bar button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .photo-review-hint { color: #64748b; font-size: 12px; margin: 0 0 6px; }
+    .photo-review-list { display: flex; flex-direction: column; gap: 6px; max-height: 440px; overflow-y: auto; }
+    .photo-review-row { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border: 1px solid #e2e8f0; border-radius: 8px; background: #fff; cursor: pointer; }
+    .photo-review-row input[type=checkbox] { margin-top: 3px; flex: none; }
+    .photo-review-thumb { flex: none; width: 56px; height: 56px; border-radius: 6px; overflow: hidden; background: #f1f5f9; display: flex; align-items: center; justify-content: center; color: #94a3b8; font-size: 14px; }
+    .photo-review-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .photo-review-body { min-width: 0; display: flex; flex-direction: column; gap: 2px; flex: 1; }
+    .photo-review-cap { font-weight: 600; color: #1e293b; font-size: 12px; word-break: break-word; }
+    .photo-review-path { font-size: 11px; color: #64748b; word-break: break-all; }
+    .photo-review-tags { font-size: 11px; color: #475569; word-break: break-word; }
+    .photo-review-when { font-size: 11px; color: #94a3b8; }
+    .photo-review-empty { color: #64748b; font-size: 12px; padding: 6px 2px; margin: 0; }
+    @media (max-width: 640px) {
+      .photo-review-thumb { width: 44px; height: 44px; }
+      .photo-review-list { max-height: 60vh; }
+    }
     .photo-tag-card .cover { position: relative; }
     .photo-tag-card .mine { display: inline-block; background: #dcfce7; color: #166534; border-radius: 8px; padding: 0 6px; font-size: 11px; margin-left: 4px; }
     #tab-day { padding: 20px 30px 30px; background: #f8fafc; }
@@ -1912,8 +1939,6 @@
         <span id="photoScanStatus" class="photo-scan-status" hidden></span>
         <button type="button" id="photoExifFillBtn" onclick="photoExifFillClick()" title="파일 이름이 YYYY-MM-DD-HH-MM-SS 인데 촬영일(EXIF)이 없는 사진의 원본 파일에 그 시각을 써 넣습니다 (픽셀은 그대로 · 관리자)">📅 파일명 날짜 채우기</button>
         <span id="photoExifFillStatus" class="photo-scan-status" hidden></span>
-        <button type="button" id="photoUnmarkNonPeopleBtn" onclick="photoUnmarkNonPeopleClick()" title="AI 분석에서 사람이 안 찍혔다고 나온 민감 사진의 잠금을 풀어 목록·검색에 다시 나오게 합니다 (인물·증명사진·나체·분석 안 된 사진은 그대로 · 관리자 · 2차 비밀번호)">🔓 비인물 민감 해제</button>
-        <span id="photoUnmarkNonPeopleStatus" class="photo-scan-status" hidden></span>
         <button type="button" id="photoManageSensitiveBtn" class="photo-lock" onclick="togglePhotoSensitive()">🔒</button>
         <button type="button" id="photoManageAdminBtn" onclick="photoAdminLogin()">관리자</button>
       </div>
@@ -1931,6 +1956,40 @@
             </select>
           </label>
         </div>
+        <!-- 🛡️ 민감 사진 검토: 예전에 자동으로 풀린 사진 복구 · 비인물 민감 사진의 해제 추천 → 관리자 승인 (관리자 · 2차 비밀번호) -->
+        <details class="photo-auto photo-review" id="photoSensitiveReviewBox" ontoggle="if(this.open) loadSensitiveReview()">
+          <summary>🛡️ 민감 사진 검토 <span class="photo-auto-count" id="photoSensitiveReviewCount"></span></summary>
+          <div class="photo-review-block">
+            <div class="photo-review-head">
+              <b>🔄 자동 해제된 민감 사진 복구</b>
+              <span class="photo-review-meta" id="photoRestoreMeta"></span>
+              <button type="button" onclick="loadAutoUnmarked()">🔄 불러오기</button>
+            </div>
+            <p class="photo-review-hint">예전에 AI 분석이 사람이 안 찍혔다고 해서 자동으로 풀었던 민감 사진입니다. 다시 잠글 사진을 골라 복구하세요.</p>
+            <div class="photo-review-bar">
+              <button type="button" onclick="selectAllSensitiveReview('restore', true)">전체 선택</button>
+              <button type="button" onclick="selectAllSensitiveReview('restore', false)">전체 해제</button>
+              <button type="button" id="photoRestoreApply" class="photo-review-primary" onclick="applyRestoreSensitive()" disabled>선택한 사진 다시 잠그기</button>
+            </div>
+            <div class="photo-review-list" id="photoRestoreList"></div>
+          </div>
+          <div class="photo-review-block">
+            <div class="photo-review-head">
+              <b>🛡️ 민감 해제 추천 <span class="photo-review-sub">(관리자 승인 필요)</span></b>
+              <span class="photo-review-meta" id="photoUnmarkCandidatesMeta"></span>
+              <button type="button" onclick="loadUnmarkCandidates(true)">🔄 불러오기</button>
+            </div>
+            <p class="photo-review-hint">민감으로 잠겨 있지만 AI 분석에서 사람·나체가 아니라고 나온 사진입니다. <b>고른 사진만</b> 잠금을 풉니다. '유지'를 고르면 잠긴 그대로 두고 추천에서 뺍니다.</p>
+            <div class="photo-review-bar">
+              <button type="button" onclick="selectAllSensitiveReview('cand', true)">전체 선택</button>
+              <button type="button" onclick="selectAllSensitiveReview('cand', false)">전체 해제</button>
+              <button type="button" id="photoUnmarkApprove" class="photo-review-primary" onclick="applyUnmarkApprove()" disabled>선택 해제 승인</button>
+              <button type="button" id="photoUnmarkDismiss" onclick="applyUnmarkDismiss()" disabled>유지 (추천 제외)</button>
+              <button type="button" id="photoUnmarkMoreBtn" style="display:none;" onclick="loadUnmarkCandidates(false)">더 보기</button>
+            </div>
+            <div class="photo-review-list" id="photoUnmarkCandidatesList"></div>
+          </div>
+        </details>
         <!-- 📜 자동 처리 히스토리: 스캔·AI 분석이 저절로 한 일(EXIF 채우기·민감 지정/해제·누락 삭제)의 기록. 관리자만 -->
         <details class="photo-auto" id="photoAutoLogBox" ontoggle="if(this.open) loadPhotoAutoLog()">
           <summary>📜 자동 처리 히스토리 <span class="photo-auto-count" id="photoAutoLogCount"></span></summary>
@@ -1939,6 +1998,8 @@
               <option value="">모든 처리</option>
               <option value="exif_fill">📅 EXIF 날짜</option>
               <option value="auto_unmark_sensitive">🔓 민감 해제</option>
+              <option value="restore_sensitive">🔒 자동 해제 복구</option>
+              <option value="manual_approve_unmark_sensitive">🔓 승인 민감 해제</option>
               <option value="auto_mark_sensitive">🔒 AI 민감 지정</option>
               <option value="old_mark_sensitive">🔒 오래된 사진 지정</option>
               <option value="missing_delete">🗑 누락 삭제</option>
@@ -3979,10 +4040,13 @@
 
   // 볼 수 있는 시간이 끝나면 화면에 떠 있는 민감 사진도 치웁니다. 잠자던 기기가 깨어났을 때도 확인합니다
   function expireSensitive() {
-    if (!photoState.showSensitive || Date.now() < photoState.sensitiveUntil) return;
-    photoState.showSensitive = false;
-    closePhotoViewer();
-    refreshSensitiveViews();
+    if (Date.now() < photoState.sensitiveUntil) return;
+    if (photoState.showSensitive) {
+      photoState.showSensitive = false;
+      closePhotoViewer();
+      refreshSensitiveViews();
+    }
+    clearSensitiveReview();   // 민감 사진 비밀번호 시간이 끝나면 검토 목록도 치웁니다
   }
   document.addEventListener('visibilitychange', expireSensitive);
 
@@ -4046,6 +4110,7 @@
     photoState.showSensitive = false;
     photoState.sensitiveUntil = 0;
     clearTimeout(photoState.sensitiveTimer);
+    clearSensitiveReview();   // 관리자에서 내려가면 민감 사진 검토 목록도 치웁니다
     resetSensitiveHasFilter();   // 관리자에서 내려가면 🔒 민감 사진 조건도 같이 풉니다
     photoState.adminStaleRender = true;
     closePhotoViewer();
@@ -6337,56 +6402,250 @@
     }
   }
 
-  // AI 분석에서 사람이 안 찍혔다고 나온 사진의 민감 표시 풀기 (관리자 · 2차 비밀번호).
-  // 푼 사진은 바로 목록·검색에 보이게 되므로 먼저 몇 장인지 세어 보여 주고 확인을 받습니다.
-  async function photoUnmarkNonPeopleClick() {
-    if (!(await unlockSensitive())) return;
-    const btn = document.getElementById('photoUnmarkNonPeopleBtn');
-    const status = document.getElementById('photoUnmarkNonPeopleStatus');
-    btn.disabled = true;
-    status.hidden = false;
-    status.textContent = '찾는 중…';
+  // ---------------- 🛡️ 민감 사진 검토 (사진 관리 페이지 · 관리자 + 2차 비밀번호) ----------------
+  // 1) 예전에 자동으로 풀린 민감 사진(auto_unmark_sensitive)을 골라 다시 잠그기 (복구)
+  // 2) 사람이 안 찍힌 민감 사진은 관리자에게 추천만 하고, 관리자가 고른 사진만 해제 승인 · '유지'는 추천 제외
+  // 목록·경로·설명·썸네일은 관리자이면서 민감 사진 비밀번호를 푼 동안에만 받습니다 (서버도 같은 조건을 확인).
+  const SENSITIVE_REVIEW_PAGE = 50;
+  const sensitiveReview = {
+    restore: { items: [], loaded: false, loading: false },
+    cand: { items: [], total: 0, loaded: false, loading: false },
+  };
+
+  function sensitiveReviewUnlocked() {
+    return photoState.admin && Date.now() < (photoState.sensitiveUntil || 0);
+  }
+
+  function sensitiveReviewImgUrl(photoId) {
+    // 민감 사진 비밀번호 시간이 살아 있을 때만 썸네일 주소를 만듭니다 (아니면 잠금 표시만)
+    if (!sensitiveReviewUnlocked()) return null;
+    return `/api/photos/${photoId}/image?size=s&show_sensitive=1`;
+  }
+
+  function clearSensitiveReview() {
+    sensitiveReview.restore = { items: [], loaded: false, loading: false };
+    sensitiveReview.cand = { items: [], total: 0, loaded: false, loading: false };
+    if (document.getElementById('photoSensitiveReviewBox')) renderSensitiveReview();
+  }
+
+  async function loadSensitiveReview() {
+    // details 를 펼치면 관리자 로그인 + 민감 사진 비밀번호를 먼저 받은 뒤 두 목록을 읽습니다
+    const box = document.getElementById('photoSensitiveReviewBox');
+    if (!box || !box.open) return;
+    if (!(await unlockSensitive())) { renderSensitiveReview(); return; }
+    loadAutoUnmarked();
+    loadUnmarkCandidates(true);
+  }
+
+  function sensitiveReviewItemHtml(kind, item) {
+    const sha = escapeHtml(item.sha256 || '');
+    const url = item.photo_id ? sensitiveReviewImgUrl(item.photo_id) : null;
+    const thumb = url
+      ? `<span class="photo-review-thumb"><img src="${url}" alt="" loading="lazy" onerror="this.parentElement.textContent='🔒'"></span>`
+      : '<span class="photo-review-thumb" title="민감 사진 비밀번호를 풀면 썸네일이 보입니다">🔒</span>';
+    const tags = (item.tags || []).slice(0, 8).map((t) => '#' + t).join(' ');
+    const when = item.logged_at ? ('자동 해제 ' + photoAutoLogTime(item.logged_at)) : '';
+    return `<label class="photo-review-row" title="${sha}">
+      <input type="checkbox" data-sha="${sha}" data-kind="${kind}" onchange="updateSensitiveReviewButtons()" aria-label="사진 고르기">
+      ${thumb}
+      <span class="photo-review-body">
+        <span class="photo-review-cap">${escapeHtml(item.caption || '(설명 없음)')}</span>
+        <span class="photo-review-path">${escapeHtml(item.path || '(경로 없음)')}</span>
+        ${tags ? `<span class="photo-review-tags">${escapeHtml(tags)}</span>` : ''}
+        ${when ? `<span class="photo-review-when">${escapeHtml(when)}</span>` : ''}
+      </span>
+    </label>`;
+  }
+
+  function renderSensitiveReview() {
+    const restoreList = document.getElementById('photoRestoreList');
+    const candList = document.getElementById('photoUnmarkCandidatesList');
+    if (!restoreList || !candList) return;
+    const restoreMeta = document.getElementById('photoRestoreMeta');
+    const candMeta = document.getElementById('photoUnmarkCandidatesMeta');
+    const countEl = document.getElementById('photoSensitiveReviewCount');
+    const more = document.getElementById('photoUnmarkMoreBtn');
+    const unlocked = sensitiveReviewUnlocked();
+    const r = sensitiveReview.restore, c = sensitiveReview.cand;
+
+    if (countEl) {
+      const parts = [];
+      if (unlocked && r.loaded) parts.push(`복구 후보 ${r.items.length}장`);
+      if (unlocked && c.loaded) parts.push(`해제 추천 ${Number(c.total).toLocaleString()}장`);
+      countEl.textContent = parts.length ? '· ' + parts.join(' · ') : '';
+    }
+    if (restoreMeta) restoreMeta.textContent = unlocked && r.loaded ? `${r.items.length}장` : '';
+    if (candMeta) candMeta.textContent = unlocked && c.loaded
+      ? `추천 ${Number(c.total).toLocaleString()}장 · ${c.items.length}장 표시` : '';
+
+    if (!unlocked) {
+      const msg = '<p class="photo-review-empty">관리자 로그인과 민감 사진 비밀번호를 입력하면 불러옵니다.</p>';
+      restoreList.innerHTML = msg;
+      candList.innerHTML = msg;
+      if (more) more.style.display = 'none';
+    } else {
+      restoreList.innerHTML = r.loading ? '<p class="photo-review-empty">불러오는 중…</p>'
+        : !r.loaded ? '<p class="photo-review-empty">🔄 불러오기를 누르면 예전에 자동으로 풀린 사진을 찾습니다.</p>'
+        : !r.items.length ? '<p class="photo-review-empty">자동으로 풀려 지금 풀려 있는 민감 사진이 없습니다.</p>'
+        : r.items.map((it) => sensitiveReviewItemHtml('restore', it)).join('');
+      candList.innerHTML = c.loading && !c.items.length ? '<p class="photo-review-empty">불러오는 중…</p>'
+        : !c.loaded ? '<p class="photo-review-empty">🔄 불러오기를 누르면 관리자 승인을 기다리는 민감 해제 추천을 찾습니다.</p>'
+        : !c.items.length ? '<p class="photo-review-empty">민감 해제를 추천할 사진이 없습니다.</p>'
+        : c.items.map((it) => sensitiveReviewItemHtml('cand', it)).join('');
+      if (more) {
+        const remain = c.loaded ? Math.max(0, Number(c.total) - c.items.length) : 0;
+        more.style.display = remain > 0 ? '' : 'none';
+        more.textContent = `더 보기 (${remain.toLocaleString()}장 남음)`;
+      }
+    }
+    updateSensitiveReviewButtons();
+  }
+
+  function sensitiveReviewChecked(kind) {
+    const listId = kind === 'restore' ? 'photoRestoreList' : 'photoUnmarkCandidatesList';
+    return [...document.querySelectorAll(`#${listId} input[type=checkbox]:checked`)]
+      .map((el) => el.dataset.sha).filter(Boolean);
+  }
+
+  function updateSensitiveReviewButtons() {
+    const restoreBtn = document.getElementById('photoRestoreApply');
+    const approveBtn = document.getElementById('photoUnmarkApprove');
+    const dismissBtn = document.getElementById('photoUnmarkDismiss');
+    const rn = sensitiveReviewChecked('restore').length;
+    const cn = sensitiveReviewChecked('cand').length;
+    if (restoreBtn) { restoreBtn.disabled = rn === 0; restoreBtn.textContent = rn ? `선택한 ${rn}장 다시 잠그기` : '선택한 사진 다시 잠그기'; }
+    if (approveBtn) { approveBtn.disabled = cn === 0; approveBtn.textContent = cn ? `선택 ${cn}장 해제 승인` : '선택 해제 승인'; }
+    if (dismissBtn) { dismissBtn.disabled = cn === 0; dismissBtn.textContent = cn ? `유지 (${cn}장 추천 제외)` : '유지 (추천 제외)'; }
+  }
+
+  function selectAllSensitiveReview(kind, on) {
+    const listId = kind === 'restore' ? 'photoRestoreList' : 'photoUnmarkCandidatesList';
+    const list = document.getElementById(listId);
+    if (!list) return;
+    list.querySelectorAll('input[type=checkbox]').forEach((el) => { el.checked = !!on; });
+    updateSensitiveReviewButtons();
+  }
+
+  async function loadAutoUnmarked() {
+    if (!(await unlockSensitive())) { renderSensitiveReview(); return; }
+    const r = sensitiveReview.restore;
+    if (r.loading) return;
+    r.loading = true;
+    renderSensitiveReview();
     try {
-      const previewResp = await fetch('/api/photos/unmark-non-people', {
-        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({dry_run: true})
-      });
-      const preview = await readApiJson(previewResp);
-      if (!previewResp.ok) throw new Error(preview.error || `HTTP ${previewResp.status}`);
-      if (!preview.count) {
-        status.textContent = '풀 사진이 없습니다 (분석이 끝난 사진 중 사람이 안 찍힌 사진이 없음)';
-        return;
-      }
-      const sample = (preview.samples || []).slice(0, 3)
-        .map(s => '· ' + ((s.caption || s.path || '').slice(0, 40))).join('\n');
-      const msg = `AI 분석에서 사람이 안 찍혔다고 나온 민감 사진 ${preview.count.toLocaleString()}장의 잠금을 풉니다.\n\n`
-        + '· 사람(인물·증명사진·사람)이나 나체가 나온 사진은 그대로 둡니다\n'
-        + '· AI 분석이 안 된 사진도 그대로 둡니다\n'
-        + '· 푼 사진은 사진 목록·검색에 다시 나옵니다\n'
-        + '· 되돌리려면 그 사진을 골라 🔒 민감을 누르면 됩니다\n\n'
-        + (sample ? sample + '\n\n' : '') + '진행할까요?';
-      if (!confirm(msg)) {
-        status.hidden = true;
-        status.textContent = '';
-        return;
-      }
-      status.textContent = '푸는 중…';
-      const resp = await fetch('/api/photos/unmark-non-people', {
-        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({dry_run: false})
-      });
+      const resp = await fetch('/api/photos/sensitive/auto-unmarked', { cache: 'no-store' });
       const data = await readApiJson(resp);
       if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-      btn.textContent = '🔓 해제 완료';
-      status.textContent = `${Number(data.unmarked || 0).toLocaleString()}장의 민감 표시를 풀었습니다`;
-      setTimeout(() => { btn.textContent = '🔓 비인물 민감 해제'; }, 8000);
+      sensitiveReview.restore = { items: data.items || [], loaded: true, loading: false };
+      renderSensitiveReview();
+    } catch (e) {
+      sensitiveReview.restore = { items: [], loaded: true, loading: false };
+      renderSensitiveReview();
+      const list = document.getElementById('photoRestoreList');
+      if (list) list.innerHTML = `<p class="photo-review-empty" style="color:#b91c1c;">불러오지 못했습니다: ${escapeHtml(e.message)}</p>`;
+    }
+  }
+
+  async function loadUnmarkCandidates(reset = true) {
+    if (!(await unlockSensitive())) { renderSensitiveReview(); return; }
+    const c = sensitiveReview.cand;
+    if (c.loading) return;
+    if (reset) { c.items = []; c.loaded = false; }
+    c.loading = true;
+    renderSensitiveReview();
+    try {
+      const offset = reset ? 0 : c.items.length;
+      const params = new URLSearchParams({ limit: String(SENSITIVE_REVIEW_PAGE), offset: String(offset) });
+      const resp = await fetch(`/api/photos/sensitive/unmark-candidates?${params}`, { cache: 'no-store' });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      const got = data.items || [];
+      sensitiveReview.cand = {
+        items: reset ? got : c.items.concat(got),
+        total: Number(data.total || 0), loaded: true, loading: false,
+      };
+      renderSensitiveReview();
+    } catch (e) {
+      sensitiveReview.cand = { items: c.items, total: c.total, loaded: true, loading: false };
+      renderSensitiveReview();
+      const list = document.getElementById('photoUnmarkCandidatesList');
+      if (list) list.innerHTML = `<p class="photo-review-empty" style="color:#b91c1c;">불러오지 못했습니다: ${escapeHtml(e.message)}</p>`;
+    }
+  }
+
+  async function applyRestoreSensitive() {
+    const shas = sensitiveReviewChecked('restore');
+    if (!shas.length) return;
+    if (!confirm(`고른 사진 ${shas.length}장을 다시 민감 사진으로 잠글까요?\n\n다시 잠긴 사진은 목록·검색에서 숨겨지고 관리자 2차 비밀번호로만 보입니다.`)) return;
+    const btn = document.getElementById('photoRestoreApply');
+    if (btn) btn.disabled = true;
+    try {
+      const { resp, data } = await adminSend('/api/photos/sensitive/restore', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sha256s: shas }),
+      }, '민감 사진을 다시 잠그려면 관리자 로그인이 필요합니다.');
+      if (!resp.ok) throw new Error(data.error || resp.status);
+      const done = new Set(shas);
+      sensitiveReview.restore.items = sensitiveReview.restore.items.filter((it) => !done.has(it.sha256));
+      renderSensitiveReview();
       reloadPhotos();
       loadPhotoFacets();
       loadPhotoAutoLog(true);
-    } catch (error) {
-      status.hidden = true;
-      status.textContent = '';
-      alert('❌ ' + (error && error.message ? error.message : error));
-    } finally {
-      btn.disabled = false;
+      alert(`✅ ${Number(data.restored || 0).toLocaleString()}장을 다시 민감 사진으로 잠갔습니다.`);
+    } catch (e) {
+      alert('❌ ' + e.message);
+      updateSensitiveReviewButtons();
+    }
+  }
+
+  async function applyUnmarkApprove() {
+    const shas = sensitiveReviewChecked('cand');
+    if (!shas.length) return;
+    if (!confirm(`고른 사진 ${shas.length}장의 민감 잠금을 풀까요?\n\n· 고른 사진만 풉니다 (나머지는 그대로 잠김)\n· 푼 사진은 사진 목록·검색에 다시 나옵니다\n· 사람·나체로 판정된 사진은 풀리지 않습니다`)) return;
+    const btn = document.getElementById('photoUnmarkApprove');
+    if (btn) btn.disabled = true;
+    try {
+      const { resp, data } = await adminSend('/api/photos/sensitive/unmark-approve', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sha256s: shas }),
+      }, '민감 해제를 승인하려면 관리자 로그인이 필요합니다.');
+      if (!resp.ok) throw new Error(data.error || resp.status);
+      const done = new Set(shas);
+      const skipped = (data.skipped || []).length;
+      sensitiveReview.cand.items = sensitiveReview.cand.items.filter((it) => !done.has(it.sha256));
+      sensitiveReview.cand.total = Math.max(0, Number(sensitiveReview.cand.total || 0) - done.size);
+      renderSensitiveReview();
+      reloadPhotos();
+      loadPhotoFacets();
+      loadPhotoAutoLog(true);
+      alert(`✅ ${Number(data.unmarked || 0).toLocaleString()}장의 민감 표시를 풀었습니다.`
+        + (skipped ? `\n(비인물 판정이 아니어서 ${skipped}장은 풀지 않았습니다)` : ''));
+    } catch (e) {
+      alert('❌ ' + e.message);
+      updateSensitiveReviewButtons();
+    }
+  }
+
+  async function applyUnmarkDismiss() {
+    const shas = sensitiveReviewChecked('cand');
+    if (!shas.length) return;
+    if (!confirm(`고른 사진 ${shas.length}장을 '유지'로 표시할까요?\n\n· 잠금은 그대로 두고 추천 목록에서만 뺍니다\n· 나중에 다시 추천 목록에 나오지 않습니다`)) return;
+    const btn = document.getElementById('photoUnmarkDismiss');
+    if (btn) btn.disabled = true;
+    try {
+      const { resp, data } = await adminSend('/api/photos/sensitive/unmark-dismiss', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sha256s: shas }),
+      }, '민감 사진을 유지하려면 관리자 로그인이 필요합니다.');
+      if (!resp.ok) throw new Error(data.error || resp.status);
+      const done = new Set(shas);
+      sensitiveReview.cand.items = sensitiveReview.cand.items.filter((it) => !done.has(it.sha256));
+      sensitiveReview.cand.total = Math.max(0, Number(sensitiveReview.cand.total || 0) - Number(data.dismissed || 0));
+      renderSensitiveReview();
+      alert(`✅ ${Number(data.dismissed || 0).toLocaleString()}장을 추천에서 뺐습니다 (잠금 유지).`);
+    } catch (e) {
+      alert('❌ ' + e.message);
+      updateSensitiveReviewButtons();
     }
   }
 
@@ -6395,6 +6654,8 @@
   const PHOTO_AUTO_BADGE = {
     exif_fill: { label: '📅 EXIF 날짜', cls: 'exif' },
     auto_unmark_sensitive: { label: '🔓 민감 해제', cls: 'unmark' },
+    restore_sensitive: { label: '🔒 자동 해제 복구', cls: 'mark' },
+    manual_approve_unmark_sensitive: { label: '🔓 승인 민감 해제', cls: 'unmark' },
     auto_mark_sensitive: { label: '🔒 AI 민감 지정', cls: 'mark' },
     old_mark_sensitive: { label: '🔒 오래된 사진 지정', cls: 'mark' },
     missing_delete: { label: '🗑 누락 삭제', cls: 'del' },

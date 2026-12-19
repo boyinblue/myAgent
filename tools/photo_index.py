@@ -352,10 +352,18 @@ CREATE TABLE IF NOT EXISTS photo_auto_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     created_at TEXT NOT NULL,           -- 실행 시각 (UTC ISO, now_iso())
     action TEXT NOT NULL,               -- exif_fill | old_mark_sensitive | missing_delete | auto_mark_sensitive | auto_unmark_sensitive
+                                        -- | restore_sensitive | manual_approve_unmark_sensitive
     photo_id INTEGER,                   -- 그때의 photos.id (사진이 지워졌으면 남는 값일 뿐 가리키는 행은 없음)
     sha256 TEXT,
     target TEXT,                        -- 파일 경로 ("매체:상대경로") 또는 사진 설명
     detail TEXT NOT NULL DEFAULT ''
+);
+
+-- 민감 해제 추천에서 '유지(추천 제외)'를 고른 사진. 민감 표시(photo_flags.sensitive = 1)는 그대로 두고
+-- 관리자 추천 목록(non_people_sensitive)에서만 뺍니다. 사진 내용(sha256) 기준.
+CREATE TABLE IF NOT EXISTS sensitive_review_dismissed (
+    sha256 TEXT PRIMARY KEY,
+    dismissed_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_photo_auto_log_created ON photo_auto_log(created_at DESC, id DESC);
@@ -421,6 +429,7 @@ def record_auto_log(conn, action, target=None, detail="", photo_id=None, sha256=
     """자동으로 처리한 일 한 건을 photo_auto_log 와 logs/photo_auto.log 에 남깁니다.
 
     action: exif_fill | old_mark_sensitive | missing_delete | auto_mark_sensitive | auto_unmark_sensitive
+            | restore_sensitive | manual_approve_unmark_sensitive
     target: 파일 경로("매체:상대경로")나 사진 설명 — 화면에서 무엇에 대한 기록인지 보여 줍니다.
 
     커밋은 부르는 쪽에서 합니다. 그 처리가 들어가는 같은 트랜잭션에 기록이 함께 남도록 일부러 여기서
@@ -468,10 +477,10 @@ def migrate(conn):
     for col in ("hints", "comment", "location"):
         if ai_cols and col not in ai_cols:
             conn.execute(f"ALTER TABLE photo_ai ADD COLUMN {col} TEXT")
-    # 자동 처리 기록·하루 요약은 새 테이블이라 SCHEMA 의 IF NOT EXISTS 로 이미 만들어집니다.
+    # 자동 처리 기록·하루 요약·민감 해제 추천 제외는 새 테이블이라 SCHEMA 의 IF NOT EXISTS 로 이미 만들어집니다.
     # 예전 SCHEMA 로 만들어진 DB 를 만나도 여기서 한 번 더 확인합니다 (기존 DB 도 손대지 않고 그대로 쓰게).
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    if not {'photo_auto_log', 'day_summaries'} <= tables:
+    if not {'photo_auto_log', 'day_summaries', 'sensitive_review_dismissed'} <= tables:
         conn.executescript(SCHEMA)
     conn.commit()
 

@@ -8,10 +8,14 @@
 - 대시보드에서 사진 한 장을 골라 Gemini(GEMINI_API_KEY)에게 물어볼 수도 있습니다. 이때만 사진이 Google 로 나갑니다.
 - 이미 분석한 사진은 건너뛰므로 중간에 멈춰도 다시 실행하면 이어서 합니다.
 - config.json 의 photo_ai.skip_sensitive 가 true(기본)면 민감 사진(photo_flags.sensitive)은 건너뜁니다.
-- 분석 결과 사람이 안 찍힌 사진(키워드에 인물·증명사진·사람이 없음)이면 AI 가 붙은 민감 표시를 풉니다.
+- AI 분석은 민감 표시를 붙이기만 합니다 (나체로 보이면 sensitive = 1). 민감 표시를 1 → 0 으로 자동으로 풀지
+  않습니다 — 사람이 안 찍힌 민감 사진은 대시보드 🛠 사진 관리 → 🛡️ 민감 사진 검토에 추천만 하고,
+  관리자가 명시적으로 승인한 사진만 풉니다.
+- 사람 사진 판정: 모델의 has_person·people·category 뿐 아니라 키워드(사람 관련 낱말)와 설명(caption)까지
+  함께 보아 사람이 조금이라도 보이면 사람 사진으로 봅니다 (민감 해제 추천에서 뺍니다).
 - AI 로 만든 이미지·동영상이면 키워드에 'AI생성' 이 붙습니다 (EXIF Software·XMP 에 ComfyUI·Stable Diffusion
   같은 도구 이름이 남아 있으면 모델이 빠뜨려도 반드시 붙입니다).
-- AI 가 민감 표시를 붙이거나 푼 일은 자동 처리 기록(photo_auto_log, logs/photo_auto.log)에 남습니다.
+- AI 가 민감 표시를 붙인 일은 자동 처리 기록(photo_auto_log, logs/photo_auto.log)에 남습니다.
 
 사용법:
     python tools/photo_ai.py models                      # LLM Dashboard 모델 목록과 상태
@@ -21,7 +25,8 @@
     python tools/photo_ai.py stats                       # 분석 진행 상황
     python tools/photo_ai.py retag                       # 키워드 규칙을 바꾼 뒤 저장된 결과에 다시 적용 (모델 호출 없음)
     python tools/photo_ai.py tags [--limit 50]           # 많이 붙은 키워드
-    python tools/photo_ai.py unmark-non-people [--dry-run]   # 사람이 안 찍힌 사진의 민감 표시를 한꺼번에 풀기
+    python tools/photo_ai.py unmark-non-people [--dry-run | --apply]   # 비인물 민감 해제 미리보기(기본) · --apply 로 실행
+    python tools/photo_ai.py restore-auto-unmarked [--dry-run | --apply]  # 예전에 자동 해제된 민감 사진 다시 잠그기
 
 다른 도구(tools/post_hide_ai.py 등)는 ask_text(cfg, prompt, engine='gemini'|'local')로 글만 있는 프롬프트를 보냅니다.
 """
@@ -33,6 +38,7 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -80,13 +86,39 @@ DAY_SUMMARY_MAX_LEN = 1200
 # '사물'·'기타'는 모델이 고를 수 있게만 두고 키워드로는 붙이지 않습니다 (TAG_STOPWORDS).
 CATEGORIES = ["인물", "풍경", "음식", "동물", "사물", "문서", "스크린샷", "행사", "기타"]
 PEOPLE = ["아기", "아이", "어른", "노인", "가족", "단체"]
-# 사람이 찍힌 사진으로 보는 키워드 (사진 종류 '인물'·증명사진 + 위 사람들).
-# AI 분석에서 이것이 하나도 없으면 민감 표시를 풉니다 (나체라고 답한 경우는 예외).
-PERSON_TAGS = frozenset(["인물", "증명사진", *PEOPLE])
+# 사람이 찍힌 사진으로 보는 키워드. 사진 종류 '인물'·증명사진·people + 흔히 쓰는 사람 관련 낱말
+# (가족·친구·커플·결혼·직업·신체 부위 등). 민감 해제 추천에서 사람 사진을 빼는 데 씁니다
+# (TAG_SYNONYMS 로 같은 뜻을 합친 대표 단어도 함께 들어 있습니다).
+PERSON_TAGS = frozenset([
+    "인물", "증명사진", "여권사진", "신분증사진", "반명함", "초상", "프로필", "셀카", "인물사진", "단체사진",
+    *PEOPLE,
+    "아이들", "아기", "어린이", "유아", "신생아", "자녀", "아들", "딸", "딸아이", "아들아이",
+    "엄마", "아빠", "부모님", "아내", "남편", "와이프", "형", "누나", "언니", "오빠", "동생",
+    "할머니", "할아버지", "조부모", "삼촌", "이모", "고모", "사촌", "조카", "친정", "시댁", "장인", "장모",
+    "커플", "연인", "친구", "친구들", "동료", "신부", "신랑", "신랑신부", "결혼", "결혼식", "웨딩", "하객",
+    "육아", "모임", "회식", "사람", "사람들", "군중", "손님", "관객", "관광객", "여행객", "행인",
+    "남자", "여자", "남성", "여성", "청년", "소년", "소녀", "아가씨", "총각", "학생", "군인", "선수",
+])
+# 사진 설명(caption)·원본 응답(raw JSON)에서 사람을 가리키는 낱말을 찾을 때 쓰는 규칙
+# (아이스크림·아이폰·딸기·형광등 같은 사물 낱말은 걸리지 않게 막습니다).
+_CAPTION_PERSON_NEG = re.compile(
+    r"(?:사람|인물|얼굴|아무도|인기척)(?:들)?(?:이|은|도|가|을|를)?\s*"
+    r"(?:(?:한\s*(?:명|사람)|하나)\s*도?|전혀|단\s*한\s*명도|조금도)?\s*"
+    r"(?:없|안\s*보|보이지\s*않|찾아볼\s*수\s*없|나오지\s*않|등장하지\s*않|볼\s*수\s*없)")
+_CAPTION_PERSON_RE = re.compile(
+    r"(?:남자|여자|남성|여성|어린이|유아|신생아|가족|친구|동료|연인|커플|신부|신랑|군인|학생|어른|노인|"
+    r"할머니|할아버지|엄마|아빠|아내|남편|아들|셀카|인물|단체|사람|얼굴|초상|증명사진|여권사진|신분증사진|반명함|부모님|와이프|"
+    r"누나|언니|동생|오빠|손님|군중|웨딩|결혼식|육아|모임|회식|청년|소년|소녀|아가씨|총각|관광객|여행객|행인|"
+    r"강사|선생님|의사|간호사|직원|뒷모습|옆모습|프로필|아이들|사람들|"
+    r"아이(?!스크림|폰|패드|돌|템)|아기(?!자기)|딸(?!기)|"
+    r"웃고\s*있|웃는\s*(?:모습|얼굴|사람)|미소\s*(?:짓|를\s*짓|면)|"
+    r"서\s*있|앉아\s*있|안고\s*있|손을\s*잡|포즈|카메라를\s*보|바라보고\s*있|걸어가고\s*있|걸어오고\s*있|"
+    r"\b(?:man|men|woman|women|people|person|persons|family|child|children|kid|kids|baby|girl|boy|selfie|couple|portrait|bride|groom|soldier|student|friends?)\b)")
 USER_PROMPT = """이 사진을 보고 아래 JSON 형식으로만 답해줘. 설명이나 코드블록 없이 JSON만 출력해.
 {
   "caption": "사진 내용을 한국어 1~3문장으로 구체적으로 설명",
   "category": "사진 종류 하나: %(categories)s",
+  "has_person": "사진 속에 사람(얼굴, 뒷모습, 옆모습, 단체, 멀리 있는 사람, 거울·액자·사진 속 인물 포함)이 한 명이라도 보이면 true, 사람이 전혀 없으면 false",
   "people": ["사진 속 사람. %(people)s 중에서 해당하는 것만 (사람이 없으면 빈 배열)"],
   "place": "장소 한 단어 (예: 바다, 해변, 산, 숲, 공원, 놀이터, 집, 식당, 카페, 학교, 도시, 거리, 차 안 / 모르겠으면 빈 문자열)",
   "activity": "활동·행사 한 단어 (예: 식사, 여행, 생일, 놀이, 그림그리기, 등산, 수영, 캠핑, 운동, 공연, 졸업식 / 없으면 빈 문자열)",
@@ -94,6 +126,11 @@ USER_PROMPT = """이 사진을 보고 아래 JSON 형식으로만 답해줘. 설
   "text": "사진 속에 보이는 글자 (없으면 빈 문자열)",
   "sensitive": "나체·알몸(목욕·탈의·성기·가슴 등 신체 노출)이 보이면 true, 평범한 옷차림이나 일상 사진이면 false"
 }
+
+사람(has_person·people) 규칙:
+- 화면에 사람이 한 명이라도 보이면 has_person 을 true 로 답해. 얼굴이 작게 보이거나, 뒷모습·옆모습·몸의 일부만 보이거나, 멀리 배경에 있는 사람, 거울·액자·사진 속에 비친 사람도 포함해.
+- 사람이 보이면 category 가 풍경·음식·행사 등이어도 has_person 은 true 로 하고, people 에 해당하는 말(아이·어른·가족·단체 등)을 넣고 tags 에도 '인물' 또는 해당하는 사람 키워드를 넣어.
+- 사람이 전혀 없을 때만 has_person 을 false 로 하고 people 은 빈 배열로 둬.
 
 tags 규칙:
 - 이 사진만의 특징이 되는 대상을 한국어 명사 한두 단어로 (예: 케이크, 강아지, 레고, 자전거, 눈사람, 바베큐, 단풍, 기차)
@@ -366,19 +403,63 @@ def _clean_tag(t):
 # ---------------------------------------------------------------- 사람 사진인지
 
 def _has_person_tag(tags):
-    """키워드에 '사람이 찍힌 사진'을 가리키는 말이 있는지 (인물·증명사진·사람들).
-    사람이 붙인 태그는 같은 뜻 합치기를 거치지 않으므로 먼저 적용합니다 (셀카·인물사진 → 인물)."""
+    """키워드에 '사람이 찍힌 사진'을 가리키는 말이 있는지 (인물·증명사진·셀카·커플·웨딩·아내·친구들 …).
+    사람이 붙인 태그는 같은 뜻 합치기를 거치지 않고 쉼표로 여러 낱말이 붙어 있을 수도 있으므로,
+    같은 뜻 합치기(TAG_SYNONYMS)를 거친 말과 낱말 하나하나를 모두 PERSON_TAGS 와 비교합니다.
+    TAG_STOPWORDS(사람·남자·여자 등)는 여기서 빼지 않습니다 — 사람 사진 판정에는 그 낱말들이 꼭 필요합니다."""
     for t in tags or []:
-        if isinstance(t, str):
-            t = TAG_SYNONYM_MAP.get(t.strip().lower(), t.strip().lower())
-            if t in PERSON_TAGS:
+        if not isinstance(t, str):
+            continue
+        s = t.strip().lower().lstrip("#")
+        if not s:
+            continue
+        norm = TAG_SYNONYM_MAP.get(s, s)
+        if norm in PERSON_TAGS or s in PERSON_TAGS:
+            return True
+        for word in re.split(r"[\s,/·&+]+", s):
+            if word and (TAG_SYNONYM_MAP.get(word, word) in PERSON_TAGS or word in PERSON_TAGS):
                 return True
     return False
 
 
+def _caption_has_person(caption):
+    """사진 설명(caption)만 보고도 사람이 있는지 추정합니다.
+    '사람이 없는 해변', '인물이 없는 풍경' 처럼 사람이 없다고 말한 부분은 먼저 지우고,
+    남은 설명에서 사람을 가리키는 낱말(남자·아이·엄마·셀카·얼굴·뒷모습, 웃고 있·서 있·앉아 있·손을 잡 …)을 찾습니다.
+    아이스크림·아이폰·딸기 같은 사물 낱말은 걸리지 않게 막아 두었습니다."""
+    text = str(caption or "")
+    if not text.strip():
+        return False
+    text = _CAPTION_PERSON_NEG.sub(" ", text)
+    return bool(_CAPTION_PERSON_RE.search(text))
+
+
+def _raw_has_person(parsed):
+    """모델 원본 응답(JSON)이 사람 사진이라고 말하는지: has_person == true, people 이 비어 있지 않음,
+    category 에 '인물' 이 들어 있음(‘풍경·인물’ 같은 여러 낱말 포함), 또는 원본 설명에 사람을 가리키는 낱말."""
+    if not isinstance(parsed, dict):
+        return False
+    if _parsed_flag(parsed.get("has_person")):
+        return True
+    if _caption_has_person(parsed.get("caption")):
+        return True
+    people = parsed.get("people")
+    if isinstance(people, list) and any(isinstance(p, str) and p.strip() for p in people):
+        return True
+    if isinstance(people, str) and people.strip():
+        return True
+    cat = parsed.get("category")
+    for v in (cat if isinstance(cat, list) else [cat]):
+        if isinstance(v, str) and "인물" in [c.strip() for c in re.split(r"[·,/|]", v)]:
+            return True
+    # 모델이 준 원본 태그에는 '남자'·'사람' 처럼 TAG_STOPWORDS 로 저장할 때 빠지는 낱말도 있습니다
+    if isinstance(parsed.get("tags"), list) and _has_person_tag(parsed.get("tags")):
+        return True
+    return False
+
+
 def _user_has_person_tag(conn, sha256):
-    """사람이 직접 붙인 태그(source='user')에 사람 사진을 가리키는 말이 있는지.
-    AI 가 사람을 못 알아봤더라도 사람이 붙여 두었으면 민감 표시를 그대로 둡니다."""
+    """사람이 직접 붙인 태그(source='user')에 사람 사진을 가리키는 말이 있는지."""
     return _has_person_tag([r[0] for r in conn.execute(
         "SELECT tag FROM photo_tags WHERE sha256 = ? AND source = 'user'", (sha256,))])
 
@@ -573,16 +654,26 @@ def normalize_tags(tags, max_tags):
 
 
 def tags_from_parsed(parsed, max_tags):
-    """모델 응답(JSON)의 항목들을 키워드 목록으로: 사진 종류, 사람, 장소, 활동, 계절, 그 밖의 대상 순.
-    사진 종류·사람·계절은 정해진 단어만 받습니다 (예전 형식 응답은 tags 만 있어도 됩니다)."""
+    """모델 응답(JSON)의 항목들을 키워드 목록으로: 사진 종류, 사람, 장소, 활동, 그 밖의 대상 순.
+    사진 종류·사람은 정해진 단어만 받습니다 (예전 형식 응답은 tags 만 있어도 됩니다).
+    '풍경·인물' 처럼 사진 종류가 여러 개면 '인물' 을 빠뜨리지 않고 함께 넣습니다.
+    has_person 이 true 이거나 people 이 비어 있지 않으면 '인물' 또는 해당 people 키워드가 반드시 들어갑니다."""
     def as_list(v):
         return v if isinstance(v, list) else ([v] if isinstance(v, str) else [])
-    # "인물·풍경" 처럼 여러 개를 붙여 쓰면 첫 번째 맞는 것 하나만
+    # "인물·풍경" 처럼 여러 개를 붙여 쓰면 정해진 사진 종류만 골라 냅니다
     cats = [c.strip() for v in as_list(parsed.get("category")) if isinstance(v, str) for c in re.split(r"[·,/|]", v)]
-    category = [c for c in cats if c in CATEGORIES][:1]
+    cats_found = list(dict.fromkeys(c for c in cats if c in CATEGORIES))
+    if "인물" in cats_found:
+        category = ["인물"] + [c for c in cats_found if c != "인물"][:1]   # '풍경·인물' → ['인물', '풍경']
+    else:
+        category = cats_found[:1]
     people = [TAG_SYNONYM_MAP.get(p.strip(), p.strip()) for p in as_list(parsed.get("people")) if isinstance(p, str)]
-    people = [p for p in people if p in PEOPLE]
+    people = list(dict.fromkeys(p for p in people if p in PEOPLE))
+    has_person = (_parsed_flag(parsed.get("has_person")) or bool(people) or "인물" in cats_found
+                  or _has_person_tag(as_list(parsed.get("tags"))))
     ordered = category + people + as_list(parsed.get("place")) + as_list(parsed.get("activity"))
+    if has_person and not _has_person_tag(ordered):
+        ordered = ["인물"] + ordered   # category 가 풍경·음식 등이어도 사람이 보이면 '인물' 을 남깁니다
     return normalize_tags(ordered + as_list(parsed.get("tags")), max_tags)
 
 
@@ -773,9 +864,19 @@ def _parsed_sensitive(value):
     return isinstance(value, str) and value.strip().lower() == "true"
 
 
+def _parsed_flag(value):
+    """모델이 has_person 같은 참/거짓 항목에 true(불리언) · "true" · "yes" · "1" 로 답했을 때만 참."""
+    if value is True:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "yes", "y", "1")
+    return False
+
+
 def analyze_bytes(cfg, model, jpeg, hints=None, comment=None, previous=None, want_location=False):
-    """이미지 바이트를 모델에 보내 {"caption", "tags", "text", "sensitive", "raw", "model"} 을 돌려줍니다 (want_location 이면 "location" 도).
-    model 이 GEMINI 면 Gemini 에, 아니면 LLM Dashboard 에 묻습니다. 해석 실패는 LLMError."""
+    """이미지 바이트를 모델에 보내 {"caption", "tags", "text", "sensitive", "has_person", "raw", "model"} 을 돌려줍니다 (want_location 이면 "location" 도).
+    model 이 GEMINI 면 Gemini 에, 아니면 LLM Dashboard 에 묻습니다. 해석 실패는 LLMError.
+    has_person: 모델이 사람이 보인다고 답했거나, 저장 태그·설명에 사람이 보이는 경우 참."""
     prompt = build_prompt(hints, comment, previous, want_location)
     if model == GEMINI:
         raw, model = _ask_gemini(cfg, jpeg, prompt)
@@ -784,11 +885,15 @@ def analyze_bytes(cfg, model, jpeg, hints=None, comment=None, previous=None, wan
     parsed = _extract_json(raw)
     if not isinstance(parsed, dict) or not str(parsed.get("caption") or "").strip():
         raise LLMError(f"응답에서 JSON 을 찾지 못했습니다: {raw[:300]}")
+    caption = str(parsed.get("caption")).strip()
+    tags = tags_from_parsed(parsed, cfg["max_tags"])
     out = {
-        "caption": str(parsed.get("caption")).strip(),
-        "tags": tags_from_parsed(parsed, cfg["max_tags"]),
+        "caption": caption,
+        "tags": tags,
         "text": str(parsed.get("text") or "").strip() or None,
         "sensitive": _parsed_sensitive(parsed.get("sensitive")),
+        "has_person": bool(_parsed_flag(parsed.get("has_person")) or _raw_has_person(parsed)
+                           or _has_person_tag(tags) or _caption_has_person(caption)),
         "raw": raw,
         "model": model,
     }
@@ -804,7 +909,8 @@ def analyze_bytes(cfg, model, jpeg, hints=None, comment=None, previous=None, wan
 def save_result(conn, sha256, model, result=None, error=None, photo_id=None):
     """분석 결과(또는 실패 사유)를 기록합니다. 사람이 붙인 키워드(source=user)는 그대로 둡니다.
     위치를 묻지 않은 결과(location 키 없음)면 전에 알아낸 위치를 남겨 둡니다.
-    AI 가 민감 표시를 붙이거나 풀었으면 자동 처리 기록(photo_auto_log)에도 남깁니다 — 아래 커밋에 함께 들어갑니다.
+    AI 가 민감 표시를 새로 붙였으면 자동 처리 기록(photo_auto_log)에도 남깁니다 — 아래 커밋에 함께 들어갑니다.
+    민감 표시를 1 → 0 으로 자동으로 푸는 일은 절대 하지 않습니다 (관리자 승인 후에만 해제).
     photo_id: 기록에 남길 사진 id (없으면 sha256 으로 찾습니다)."""
     now = pix.now_iso()
     if result is None:
@@ -829,9 +935,10 @@ def save_result(conn, sha256, model, result=None, error=None, photo_id=None):
         conn.executemany("INSERT OR IGNORE INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'ai')",
                          [(sha256, t) for t in result["tags"]])
         # 나체 사진으로 나오면 민감 사진으로 표시해 목록·썸네일에서 숨깁니다 (관리자 2차 비밀번호로만 보임).
-        # 사람이 안 찍힌 사진(키워드에 인물·증명사진·사람이 없음)이면 AI 가 붙여 둔 민감 표시를 풉니다.
-        # 사람이 직접 붙인 태그에 인물이 있으면 그대로 둡니다. 분석에 실패한 경우는 위에서 갈라 처리합니다.
-        # 두 경우 모두 자동 처리 기록에 남겨 나중에 "이 사진 왜 잠겼지/풀렸지" 를 되짚어 볼 수 있게 합니다.
+        # 민감 표시를 붙이는 것만 자동으로 합니다 — 1 → 0 으로 자동으로 푸는 일은 하지 않습니다.
+        # 사람이 안 찍혔다고 AI 가 본 민감 사진은 대시보드 🛠 사진 관리 → 🛡️ 민감 사진 검토에 추천으로 올라가고,
+        # 관리자가 명시적으로 승인한 사진만 풉니다 (approve_unmark_sensitive).
+        # 분석에 실패한 경우는 위에서 갈라 처리합니다.
         if result.get("sensitive") is True:
             was_sensitive = bool(conn.execute(
                 "SELECT 1 FROM photo_flags WHERE sha256 = ? AND sensitive = 1", (sha256,)).fetchone())
@@ -840,11 +947,6 @@ def save_result(conn, sha256, model, result=None, error=None, photo_id=None):
                 pid, target = _photo_ref(conn, sha256, photo_id)
                 pix.record_auto_log(conn, "auto_mark_sensitive", target=target, photo_id=pid, sha256=sha256,
                                     detail="AI 분석에서 나체로 보인다고 나와 민감 지정")
-        elif not _has_person_tag(result.get("tags")) and not _user_has_person_tag(conn, sha256):
-            if pix.unmark_sensitive(conn, [sha256]):
-                pid, target = _photo_ref(conn, sha256, photo_id)
-                pix.record_auto_log(conn, "auto_unmark_sensitive", target=target, photo_id=pid, sha256=sha256,
-                                    detail="AI 비인물 사진 민감 해제")
     conn.commit()
 
 
@@ -1120,9 +1222,10 @@ def cmd_tags(conn, limit):
         print(f"{r['c']:>7,}  {r['tag']}")
 
 
-# ---------------------------------------------------------------- 사람이 안 찍힌 사진의 민감 표시 풀기
+# ---------------------------------------------------------------- 사람이 안 찍힌 사진의 민감 해제 추천 · 복구
 
 SAMPLE_LIMIT = 20       # 화면·로그에 보여 줄 예
+UNMARK_APPROVE_ACTION = "manual_approve_unmark_sensitive"
 
 
 def _tags_by_sha(conn, shas, source=None):
@@ -1140,10 +1243,14 @@ def _tags_by_sha(conn, shas, source=None):
 
 def non_people_sensitive(conn):
     """민감 표시(photo_flags.sensitive = 1)가 붙었지만 AI 분석이 끝났고 사람도 나체도 아닌 사진의 sha256 목록.
-    분석이 없거나 실패한 사진, 키워드(ai·user 모두)에 인물·증명사진·사람이 있는 사진,
-    모델이 나체라고 답한 사진(sensitive=true)은 뺍니다."""
+    분석이 없거나 실패한 사진, 모델이 나체라고 답한 사진(sensitive=true), 그리고 아래 중 하나라도
+    해당하면 사람 사진으로 보아 뺍니다:
+      - 키워드(ai·user 모두)에 사람 관련 낱말 (PERSON_TAGS — 셀카·커플·웨딩·아내·친구들 …)
+      - 모델 원본 응답(raw)의 has_person == true · people 이 비어 있지 않음 · category 에 '인물'
+      - 사진 설명(caption)에 사람을 가리키는 낱말 (남자·아이·엄마·뒷모습·웃고 있 …)
+    결과는 sha256 오름차순입니다. '유지(추천 제외)'로 뺀 것은 unmark_candidates() 에서 거릅니다."""
     rows = conn.execute(
-        """SELECT a.sha256, a.raw FROM photo_ai a JOIN photo_flags fl ON fl.sha256 = a.sha256
+        """SELECT a.sha256, a.raw, a.caption FROM photo_ai a JOIN photo_flags fl ON fl.sha256 = a.sha256
            WHERE fl.sensitive = 1 AND a.error IS NULL AND a.caption IS NOT NULL
            ORDER BY a.sha256""").fetchall()
     tags = _tags_by_sha(conn, [r["sha256"] for r in rows])
@@ -1153,10 +1260,162 @@ def non_people_sensitive(conn):
         if _has_person_tag(tags.get(sha)):
             continue
         parsed = _extract_json(r["raw"]) if r["raw"] else None
-        if isinstance(parsed, dict) and _parsed_sensitive(parsed.get("sensitive")):
+        if isinstance(parsed, dict) and (_parsed_sensitive(parsed.get("sensitive")) or _raw_has_person(parsed)):
+            continue
+        if _caption_has_person(r["caption"]):
             continue
         out.append(sha)
     return out
+
+
+def dismissed_review_shas(conn):
+    """'유지(추천 제외)'로 표시해 둔 사진의 sha256 집합. 예전 DB(테이블 없음)면 빈 집합."""
+    try:
+        return {r[0] for r in conn.execute("SELECT sha256 FROM sensitive_review_dismissed")}
+    except sqlite3.OperationalError:
+        return set()
+
+
+def unmark_candidates(conn):
+    """관리자 승인을 기다리는 민감 해제 추천 sha256: 비인물 민감 사진 중 '유지(추천 제외)'를 뺀 목록."""
+    dismissed = dismissed_review_shas(conn)
+    return [s for s in non_people_sensitive(conn) if s not in dismissed]
+
+
+def _photo_cards(conn, shas):
+    """sha256 목록 → 화면에 보여 줄 사진 정보 목록 (순서 유지).
+    항목: {sha256, photo_id, path, caption, taken_at, ai_tags, user_tags, tags}"""
+    out = []
+    for sha in shas:
+        row = conn.execute(
+            """SELECT p.id AS photo_id, p.taken_at AS taken_at, a.caption AS caption
+                 FROM photos p LEFT JOIN photo_ai a ON a.sha256 = p.sha256
+                WHERE p.sha256 = ? ORDER BY p.id LIMIT 1""", (sha,)).fetchone()
+        path = None
+        if row is not None:
+            f = conn.execute(
+                """SELECT m.name AS media, f.rel_path AS rel_path FROM photo_files f JOIN media m ON m.id = f.media_id
+                    WHERE f.photo_id = ? AND f.missing = 0 ORDER BY f.id LIMIT 1""", (row["photo_id"],)).fetchone()
+            if f is not None:
+                path = f"{f['media']}:{f['rel_path']}"
+        ai_tags = [r[0] for r in conn.execute(
+            "SELECT tag FROM photo_tags WHERE sha256 = ? AND source = 'ai' ORDER BY rowid", (sha,))]
+        user_tags = [r[0] for r in conn.execute(
+            "SELECT tag FROM photo_tags WHERE sha256 = ? AND source = 'user' ORDER BY rowid", (sha,))]
+        out.append({
+            "sha256": sha,
+            "photo_id": row["photo_id"] if row is not None else None,
+            "path": path,
+            "caption": row["caption"] if row is not None else None,
+            "taken_at": row["taken_at"] if row is not None else None,
+            "ai_tags": ai_tags,
+            "user_tags": user_tags,
+            "tags": user_tags + ai_tags,
+        })
+    return out
+
+
+def unmark_candidate_photos(conn, limit=50, offset=0):
+    """민감 해제 추천 화면용 목록: {"total", "limit", "offset", "items": [사진 정보...]}
+    limit=0 이면 자르지 않습니다."""
+    shas = unmark_candidates(conn)
+    total = len(shas)
+    offset = max(0, int(offset or 0))
+    limit = max(0, int(limit or 0))
+    page = shas[offset:] if not limit else shas[offset: offset + limit]
+    items = [c for c in _photo_cards(conn, page) if c["photo_id"] is not None]
+    return {"total": total, "limit": limit, "offset": offset, "items": items}
+
+
+def auto_unmarked_photos(conn):
+    """photo_auto_log 에 auto_unmark_sensitive(예전 자동 민감 해제) 기록이 있고 지금은 풀린 상태
+    (photo_flags.sensitive != 1 또는 표시 행 없음)인 사진 목록. 최근에 풀린 순.
+    항목: _photo_cards 와 같은 정보 + {logged_at, detail}. photos 에서 지워진 사진은 뺍니다."""
+    rows = conn.execute(
+        """SELECT l.sha256 AS sha256, l.created_at AS logged_at, l.detail AS detail
+             FROM photo_auto_log l
+             JOIN (SELECT MAX(id) AS max_id FROM photo_auto_log
+                    WHERE action = 'auto_unmark_sensitive' AND sha256 IS NOT NULL AND sha256 != ''
+                    GROUP BY sha256) m ON m.max_id = l.id
+            WHERE NOT EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = l.sha256 AND fl.sensitive = 1)
+            ORDER BY l.id DESC""").fetchall()
+    by_sha = {c["sha256"]: c for c in _photo_cards(conn, [r["sha256"] for r in rows])}
+    out = []
+    for r in rows:
+        c = by_sha.get(r["sha256"])
+        if not c or c["photo_id"] is None:
+            continue    # photos 에서 이미 지워진 사진은 보여 줄 것이 없습니다
+        out.append(dict(c, logged_at=r["logged_at"], detail=r["detail"]))
+    return out
+
+
+def restore_auto_unmarked(conn, shas=None, dry_run=False):
+    """예전에 자동으로 풀린 민감 표시를 다시 잠급니다 (관리자 복구).
+    shas: 다시 잠글 sha256 목록. None 이면 자동 해제된 사진 모두.
+    dry_run=True 면 대상만 알려 주고 DB 는 그대로 둡니다.
+    돌려줌: {"dry_run", "count"(대상 수), "restored"(다시 잠근 수), "samples"}
+    dry_run 이 아니면 photo_auto_log 에 restore_sensitive 로 한 장씩 남깁니다."""
+    candidates = auto_unmarked_photos(conn)
+    cand_shas = [c["sha256"] for c in candidates]
+    if shas is None:
+        targets = cand_shas
+    else:
+        wanted = {s.strip() for s in shas if isinstance(s, str) and s.strip()}
+        targets = [s for s in cand_shas if s in wanted]
+    restored = 0
+    if not dry_run and targets:
+        pix.mark_sensitive(conn, targets)
+        entries = []
+        for sha in targets:
+            pid, target = _photo_ref(conn, sha)
+            entries.append(("restore_sensitive", pid, sha, target,
+                            "자동 민감 해제(auto_unmark_sensitive) 기록에서 복구 — 다시 민감으로 잠금"))
+        pix.record_auto_log_many(conn, entries)
+        conn.commit()
+        restored = len(targets)
+    return {"dry_run": dry_run, "count": len(targets), "restored": restored,
+            "samples": _sensitive_samples(conn, targets)}
+
+
+def approve_unmark_sensitive(conn, shas):
+    """관리자가 명시적으로 고른 비인물 민감 사진만 잠금을 풉니다 (전체 해제 없음).
+    지금 sensitive = 1 이고 비인물(사람·나체 아님) 판정인 sha256 만 풉니다. 나머지는 skipped.
+    푼 사진은 photo_auto_log 에 manual_approve_unmark_sensitive 로 남깁니다.
+    돌려줌: {"requested", "unmarked", "skipped": [sha...]}"""
+    wanted = list(dict.fromkeys(s.strip() for s in (shas or []) if isinstance(s, str) and s.strip()))
+    allowed = set(non_people_sensitive(conn))
+    targets = [s for s in wanted if s in allowed]
+    skipped = [s for s in wanted if s not in allowed]
+    changed = 0
+    if targets:
+        changed = pix.unmark_sensitive(conn, targets)
+        entries = []
+        for sha in targets:
+            pid, target = _photo_ref(conn, sha)
+            entries.append((UNMARK_APPROVE_ACTION, pid, sha, target, "관리자가 비인물 사진 민감 해제를 승인"))
+        pix.record_auto_log_many(conn, entries)
+        for i in range(0, len(targets), pix.UNMARK_CHUNK):
+            chunk = targets[i:i + pix.UNMARK_CHUNK]
+            conn.execute(f"DELETE FROM sensitive_review_dismissed WHERE sha256 IN ({','.join('?' * len(chunk))})", chunk)
+        conn.commit()
+    return {"requested": len(wanted), "unmarked": changed, "skipped": skipped}
+
+
+def dismiss_sensitive_review(conn, shas):
+    """민감 해제 추천에서 '유지(추천 제외)': 잠금(sensitive = 1)은 그대로 두고 추천 목록에서만 뺍니다.
+    돌려줌: {"requested", "dismissed", "skipped"}"""
+    wanted = list(dict.fromkeys(s.strip() for s in (shas or []) if isinstance(s, str) and s.strip()))
+    allowed = set(non_people_sensitive(conn))
+    targets = [s for s in wanted if s in allowed]
+    skipped = [s for s in wanted if s not in allowed]
+    if targets:
+        now = pix.now_iso()
+        conn.executemany(
+            """INSERT INTO sensitive_review_dismissed (sha256, dismissed_at) VALUES (?, ?)
+               ON CONFLICT(sha256) DO UPDATE SET dismissed_at = excluded.dismissed_at""",
+            [(s, now) for s in targets])
+        conn.commit()
+    return {"requested": len(wanted), "dismissed": len(targets), "skipped": skipped}
 
 
 def _sensitive_samples(conn, shas, limit=SAMPLE_LIMIT):
@@ -1174,11 +1433,11 @@ def _sensitive_samples(conn, shas, limit=SAMPLE_LIMIT):
     return out
 
 
-def unmark_non_people_sensitive(conn, dry_run=False):
-    """사람이 안 찍힌 사진의 민감 표시를 한꺼번에 풉니다 (예전에 촬영 연도로 지정해 둔 사진 등).
-    dry_run=True 면 풀 사진만 골라 알려 주고 DB 는 그대로 둡니다.
+def unmark_non_people_sensitive(conn, dry_run=True):
+    """사람이 안 찍힌 민감 사진의 민감 표시를 CLI 에서 한꺼번에 풉니다 (관리자가 직접 실행하는 승인 작업).
+    dry_run=True(기본)면 대상만 알려 주고 DB 는 그대로 둡니다 — 실제로 풀려면 --apply 를 줘야 합니다.
     {"dry_run", "count"(풀 대상 수), "unmarked"(실제로 푼 수), "samples"(예: id·경로·설명)} 을 돌려줍니다.
-    dry_run 이 아니면 푼 사진을 자동 처리 기록(photo_auto_log)에 한 장씩 남깁니다."""
+    dry_run 이 아니면 푼 사진을 photo_auto_log 에 manual_approve_unmark_sensitive 로 한 장씩 남깁니다."""
     targets = non_people_sensitive(conn)
     changed = 0
     if not dry_run and targets:
@@ -1186,25 +1445,40 @@ def unmark_non_people_sensitive(conn, dry_run=False):
         entries = []
         for sha in targets:
             pid, target = _photo_ref(conn, sha)
-            entries.append(("auto_unmark_sensitive", pid, sha, target, "AI 분석에서 사람이 안 찍혔다고 나와 민감 해제 (비인물 일괄)"))
+            entries.append((UNMARK_APPROVE_ACTION, pid, sha, target, "관리자가 CLI 에서 비인물 민감 해제를 승인 (일괄)"))
         pix.record_auto_log_many(conn, entries)   # 아래 커밋에 함께 들어감
         conn.commit()
     return {"dry_run": dry_run, "count": len(targets), "unmarked": changed,
             "samples": _sensitive_samples(conn, targets)}
 
 
-def cmd_unmark_non_people(conn, dry_run):
-    res = unmark_non_people_sensitive(conn, dry_run=dry_run)
+def cmd_unmark_non_people(conn, apply):
+    res = unmark_non_people_sensitive(conn, dry_run=not apply)
     for s in res["samples"]:
         print(f"    예) {s['photo_id']}  {s['path'] or '(경로 없음)'}  {s['caption'] or ''}".rstrip())
     if res["count"] > len(res["samples"]):
         print(f"    ... 그 밖에 {res['count'] - len(res['samples']):,}장")
     if not res["count"]:
         print("[i] 민감 표시를 풀 사진이 없습니다 (AI 분석이 끝난 사진 중 사람이 안 찍힌 사진이 없습니다).")
-    elif dry_run:
-        print(f"[i] 민감 표시를 풀 사진이 {res['count']:,}장입니다. --dry-run 이라 DB 는 그대로 입니다.")
+    elif not apply:
+        print(f"[i] 민감 표시를 풀 수 있는 사진이 {res['count']:,}장입니다 (미리보기 — DB 는 그대로). "
+              "대시보드 🛠 사진 관리 → 🛡️ 민감 사진 검토에서 고른 사진만 승인하거나, --apply 로 모두 실행하세요.")
     else:
-        print(f"[+] 사람이 안 찍힌 사진 {res['count']:,}장 중 {res['unmarked']:,}장의 민감 표시를 풀었습니다.")
+        print(f"[+] 사람이 안 찍힌 사진 {res['count']:,}장 중 {res['unmarked']:,}장의 민감 표시를 풀었습니다 (관리자 승인 기록).")
+
+
+def cmd_restore_auto_unmarked(conn, apply):
+    res = restore_auto_unmarked(conn, None, dry_run=not apply)
+    for s in res["samples"]:
+        print(f"    예) {s['photo_id']}  {s['path'] or '(경로 없음)'}  {s['caption'] or ''}".rstrip())
+    if res["count"] > len(res["samples"]):
+        print(f"    ... 그 밖에 {res['count'] - len(res['samples']):,}장")
+    if not res["count"]:
+        print("[i] 예전에 자동으로 풀려 지금 풀려 있는 민감 사진이 없습니다.")
+    elif not apply:
+        print(f"[i] 다시 잠글 사진이 {res['count']:,}장입니다 (미리보기 — DB 는 그대로). --apply 로 실행하세요.")
+    else:
+        print(f"[+] 자동으로 풀렸던 민감 사진 {res['restored']:,}장을 다시 잠갔습니다.")
 
 
 def main():
@@ -1226,8 +1500,12 @@ def main():
     sub.add_parser("retag", help="저장된 응답에서 키워드를 지금 규칙으로 다시 정리 (모델 호출 없음)")
     p_t = sub.add_parser("tags")
     p_t.add_argument("--limit", type=int, default=50)
-    p_u = sub.add_parser("unmark-non-people", help="AI 분석에서 사람이 안 찍혔다고 나온 사진의 민감 표시를 풉니다")
-    p_u.add_argument("--dry-run", action="store_true", help="풀 사진만 확인하고 DB 는 그대로 둡니다")
+    p_u = sub.add_parser("unmark-non-people", help="AI 분석에서 사람이 안 찍혔다고 나온 민감 사진의 민감 표시를 풉니다 (기본은 미리보기)")
+    p_u.add_argument("--apply", action="store_true", help="미리보기가 아니라 실제로 민감 표시를 풉니다 (관리자 승인)")
+    p_u.add_argument("--dry-run", action="store_true", help="(기본값) 풀 사진만 확인하고 DB 는 그대로 둡니다")
+    p_r = sub.add_parser("restore-auto-unmarked", help="예전에 자동으로 풀린 민감 사진(auto_unmark_sensitive)을 다시 잠급니다 (기본은 미리보기)")
+    p_r.add_argument("--apply", action="store_true", help="미리보기가 아니라 실제로 다시 잠급니다")
+    p_r.add_argument("--dry-run", action="store_true", help="(기본값) 대상만 확인하고 DB 는 그대로 둡니다")
     args = parser.parse_args()
 
     cfg = load_ai_config()
@@ -1261,7 +1539,9 @@ def main():
         elif args.cmd == "tags":
             cmd_tags(conn, args.limit)
         elif args.cmd == "unmark-non-people":
-            cmd_unmark_non_people(conn, args.dry_run)
+            cmd_unmark_non_people(conn, apply=args.apply and not args.dry_run)
+        elif args.cmd == "restore-auto-unmarked":
+            cmd_restore_auto_unmarked(conn, apply=args.apply and not args.dry_run)
     except LLMError as exc:
         print(f"[!] {exc}")
         return 1
