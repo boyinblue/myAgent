@@ -476,6 +476,35 @@
       .photo-hidden-rule-count { margin-left: 0; }
     }
     .photo-auto-badge.folder { background: #fef3c7; color: #92400e; }
+    /* 🗑 사라진 파일 (원본 없음 · missing = 1) 현황 · DB 정리 (사진 관리 페이지 · 관리자) */
+    .photo-missing-body { padding: 10px 12px; border-top: 1px solid var(--border-subtle); }
+    .photo-missing-hint { color: #64748b; font-size: 12px; margin: 0 0 8px; }
+    .photo-missing-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; }
+    .photo-missing-bar button { font-size: 12px; padding: 4px 10px; background: var(--surface); color: #334155; border: 1px solid var(--border-subtle); border-radius: var(--radius-btn); cursor: pointer; }
+    .photo-missing-bar button.photo-missing-purge { background: #b45309; color: #fff; border-color: #b45309; font-weight: 600; }
+    .photo-missing-bar button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .photo-missing-count { border-radius: 999px; padding: 1px 8px; font-size: 11px; font-weight: 600; background: #f1f5f9; color: #64748b; }
+    .photo-missing-count.has-missing { background: #fef3c7; color: #92400e; }
+    .photo-missing-note { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 10px; padding: 7px 10px; border: 1px solid #fde68a; border-radius: var(--radius-card); background: #fffbeb; color: #92400e; font-size: 12px; }
+    .photo-missing-note button { font-size: 12px; padding: 3px 8px; background: var(--surface); color: #78350f; border: 1px solid #fcd34d; border-radius: 6px; cursor: pointer; }
+    .photo-missing-list { display: flex; flex-direction: column; gap: 4px; max-height: 420px; overflow-y: auto; }
+    .photo-missing-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 8px; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--surface); font-size: 12px; }
+    .photo-missing-row:hover { background: var(--surface-muted); }
+    .photo-missing-path { flex: 1 1 200px; min-width: 0; word-break: break-all; color: #0f172a; }
+    .photo-missing-when { flex: none; color: #64748b; font-size: 11px; white-space: nowrap; }
+    .photo-missing-badge { flex: none; border-radius: 999px; padding: 1px 8px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+    .photo-missing-badge.orphan { background: #fee2e2; color: #991b1b; }
+    .photo-missing-badge.copy { background: #dcfce7; color: #166534; }
+    .photo-missing-badge.trash { background: #e0e7ff; color: #3730a3; }
+    .photo-missing-one { flex: none; font-size: 11px; padding: 3px 8px; background: var(--surface); color: #b91c1c; border: 1px solid var(--border-subtle); border-radius: 6px; cursor: pointer; }
+    .photo-missing-one:hover { background: #fef2f2; }
+    .photo-missing-empty { color: #166534; font-size: 12px; padding: 6px 2px; margin: 0; }
+    .photo-missing-more { text-align: center; padding: 4px 0; }
+    .photo-missing-more button { font-size: 12px; padding: 4px 10px; background: var(--surface); color: #334155; border: 1px solid var(--border-subtle); border-radius: 6px; cursor: pointer; }
+    @media (max-width: 640px) {
+      .photo-missing-body { padding: 10px 12px; }
+      .photo-missing-when { flex: 1 1 auto; }
+    }
     /* 🛡️ 민감 사진 검토 (사진 관리 페이지): 자동 해제 복구 · 민감 해제 추천 (관리자 승인 필요) */
     .photo-review-block { padding: 10px 12px; border-top: 1px solid #f1f5f9; }
     .photo-review-block:first-of-type { border-top: none; }
@@ -2489,6 +2518,12 @@
           <button type="button" class="photo-mode" data-mode="trash" id="photoManageTrashBtn" style="display:none;" onclick="setPhotoMode('trash')">🗑 휴지통</button>
           <button type="button" class="photo-mode" data-mode="sensitive" id="photoManageSensitiveModeBtn" onclick="openSensitiveManageMode()" title="민감 사진만 모아 봅니다 (관리자)">🔒 민감 사진</button>
         </div>
+        <!-- 🗑 원본 없음 알림줄: missing = 1 인 파일이 있을 때만 사진 관리 상단에 보입니다 (관리자) -->
+        <div class="photo-missing-note" id="photoManageMissingNote" style="display:none;">
+          <span>🗑 원본 없음 <b id="photoManageMissingCount">0</b>건</span>
+          <span>— 스캔에서 보이지 않아 <code>missing</code> 표시된 사진이 있습니다.</span>
+          <button type="button" onclick="openPhotoMissingBox()">목록 보기</button>
+        </div>
         <div class="photo-filters" id="photoSimilarFilters" style="display:none;">
           <label>비슷한 정도
             <select id="photoDistance" onchange="reloadPhotos()">
@@ -2496,6 +2531,20 @@
             </select>
           </label>
         </div>
+        <!-- 🗑 사라진 파일 (원본 없음): 스캔에서 보이지 않아 missing = 1 로 남은 파일과 단독 원본(다른 사본 없음) 현황 · DB 정리 (관리자) -->
+        <details class="photo-auto photo-missing" id="photoMissingBox" ontoggle="if(this.open) loadPhotoMissing()">
+          <summary>🗑️ 사라진 파일 (원본 없음) <span class="photo-missing-count" id="photoMissingCount">0건</span></summary>
+          <div class="photo-missing-body">
+            <p class="photo-missing-hint">SSD를 잠깐 뺀 상태라면 정리하지 마시고 다시 연결 후 스캔해 주세요. 다른 사본이 없는 항목(<b>단독 원본</b>)만 DB 사진 정보까지 함께 정리됩니다. 원본 파일은 디스크에서 지우지 않고 <b>DB 행만</b> 정리합니다.</p>
+            <div class="photo-missing-bar">
+              <button type="button" onclick="loadPhotoMissing(true)">🔄 새로고침</button>
+              <button type="button" class="photo-missing-purge" id="photoMissingPurgeAll" onclick="purgeMissingFiles()" disabled>🧹 사라진 파일 DB 정리</button>
+              <span class="photo-auto-status" id="photoMissingStatus"></span>
+            </div>
+            <div class="photo-missing-list" id="photoMissingList"></div>
+            <p class="photo-auto-hint">정리 전에 목록에서 <b>단독 원본</b>(남은 사본 없음)과 <b>다른 사본 있음</b>, <b>휴지통에 있음</b>(🗑 휴지통에서 되돌리기 가능)을 확인하세요. 정리는 되돌릴 수 없습니다.</p>
+          </div>
+        </details>
         <!-- 🏷 폴더 키워드 · 태그 노출 규칙: 사진의 폴더 경로(파일 이름 제외)에 키워드가 있으면 사용자 태그를 붙이고 규칙별 동작(우선순위 낮춤·숨김·태그만)을 적용 (관리자 전용 · 로컬 DB 전용) -->
         <div class="photo-hidden-rules" id="photoHiddenRulesBox">
           <div class="photo-hidden-rules-head">
@@ -3143,6 +3192,7 @@
       initPhotos();
       loadPhotoAutoLog();   // 📜 자동 처리 히스토리 (관리자면 지난 기록을 바로 보여 줍니다)
       loadHiddenRules();   // 🙈 폴더 키워드 자동 숨김 규칙
+      loadPhotoMissing();   // 🗑 사라진 파일 (원본 없음) 현황
       placeFirstPhotoCursor(photoResultsEl().id);
     } else if (tabName === 'history') {
       window.historyTab.open();
@@ -5731,7 +5781,7 @@
     if (dayState.date && document.getElementById('tab-day').classList.contains('active')) loadDayHiddenStatus();
     // 사진 관리 페이지를 보는 중에 관리자 확인이 끝났으면 📜 자동 처리 히스토리도 이어서 읽습니다
     // (처음 들어갈 때는 관리자 여부를 확인하기 전에 히스토리 요청이 나갈 수 있어, 여기서 한 번 더 맞춥니다)
-    if (photoState.admin && onPhotoManagePage()) { loadPhotoAutoLog(); loadHiddenRules(); }
+    if (photoState.admin && onPhotoManagePage()) { loadPhotoAutoLog(); loadHiddenRules(); loadPhotoMissing(); }
     // 로그인해 둔 채로 서버가 다시 시작됐거나 세션이 끝나면, 관리자 전용 화면이 그대로 남지 않게 정리합니다
     if (wasAdmin && !photoState.admin && !skipViews) onPhotoAdminLost();
   }
@@ -5777,6 +5827,7 @@
     loadPhotoAutoLog();   // 관리자 전용 기록이라, 내려오면 지우고 올라오면 다시 읽습니다
     photoHiddenRules = { rules: [], loaded: false, busy: false };
     renderHiddenRules();
+    resetPhotoMissing();   // 🗑 사라진 파일 현황도 관리자에서 내려가면 치웁니다
   }
 
   async function photoAdminLogin() {
@@ -5787,6 +5838,7 @@
     reloadPhotos();
     loadPhotoAutoLog(true);   // 관리자로 올라오면 자동 처리 히스토리도 바로 읽습니다
     loadHiddenRules();
+    loadPhotoMissing(true);   // 🗑 사라진 파일 현황도 바로 읽습니다
   }
 
   async function initPhotos() {
@@ -8178,6 +8230,7 @@
       reloadPhotos();
       loadPhotoFacets();
       loadPhotoAutoLog(true);   // 스캔이 남긴 자동 처리 기록(EXIF 채우기·민감 지정·누락 삭제)을 바로 반영
+      loadPhotoMissing(true);   // 스캔으로 사라진 파일·단독 원본 수가 바뀌었을 수 있어 바로 반영
     } else if (btn) {
       if (status) status.textContent = '';
       btn.textContent = '🔄 스캔';
@@ -9613,6 +9666,171 @@
         <span class="photo-auto-detail">${escapeHtml(e.detail || '')}</span>
       </div>`;
     }).join('');
+  }
+
+  // ---------------- 🗑 사라진 파일 (원본 없음 · missing = 1) 현황 · DB 정리 (사진 관리 페이지 · 관리자) ----------------
+  // 스캔에서 보이지 않아 missing = 1 로 남은 파일과, 남은 사본이 없어 고아가 된 사진을 보여 주고
+  // 관리자가 확인한 뒤 DB 행만 정리합니다 (디스크의 원본 파일은 건드리지 않음 · 관리자 전용).
+  let photoMissing = { loaded: false, loading: false, items: [], total: 0, orphan: 0, inTrash: 0, limit: 100 };
+
+  function resetPhotoMissing() {
+    photoMissing = { loaded: false, loading: false, items: [], total: 0, orphan: 0, inTrash: 0, limit: 100 };
+    const list = document.getElementById('photoMissingList');
+    if (list) list.innerHTML = '<p class="photo-auto-empty">불러오는 중…</p>';
+    const countEl = document.getElementById('photoMissingCount');
+    if (countEl) { countEl.textContent = '0건'; countEl.classList.remove('has-missing'); }
+    const note = document.getElementById('photoManageMissingNote');
+    if (note) note.style.display = 'none';
+    const purgeBtn = document.getElementById('photoMissingPurgeAll');
+    if (purgeBtn) purgeBtn.disabled = true;
+  }
+
+  function photoMissingTime(iso) {
+    if (!iso) return '-';
+    const d = new Date(iso);
+    if (isNaN(d)) return String(iso).slice(0, 16).replace('T', ' ');
+    const p2 = (n) => String(n).padStart(2, '0');
+    return `${d.getMonth() + 1}/${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
+  }
+
+  async function loadPhotoMissing(force = false, more = false) {
+    const list = document.getElementById('photoMissingList');
+    const status = document.getElementById('photoMissingStatus');
+    if (!list) return;
+    if (!photoState.admin) {   // 관리자 전용 현황입니다 (다른 관리자 패널과 같은 권한)
+      resetPhotoMissing();
+      list.innerHTML = '<p class="photo-auto-empty">관리자로 로그인하면 볼 수 있습니다.</p>';
+      return;
+    }
+    if (photoMissing.loading) return;
+    if (!force && !more && photoMissing.loaded) { renderPhotoMissing(); return; }
+    photoMissing.loading = true;
+    const purgeBtn = document.getElementById('photoMissingPurgeAll');
+    if (purgeBtn) purgeBtn.disabled = true;
+    if (status) status.textContent = '불러오는 중…';
+    try {
+      const offset = more ? photoMissing.items.length : 0;
+      const p = new URLSearchParams({ limit: String(photoMissing.limit), offset: String(offset) });
+      const resp = await fetch(`/api/photos/missing?${p}`, { cache: 'no-store' });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      const items = data.items || [];
+      photoMissing = { loaded: true, loading: false,
+        items: more ? photoMissing.items.concat(items) : items,
+        total: data.missing_files_count || 0, orphan: data.orphan_photos_count || 0,
+        inTrash: data.in_trash_count || 0, limit: data.limit || photoMissing.limit };
+      renderPhotoMissing();
+    } catch (error) {
+      photoMissing.loading = false;
+      if (status) status.textContent = '';
+      list.innerHTML = `<p class="photo-auto-empty">${escapeHtml('불러오지 못했습니다: ' + (error && error.message ? error.message : error))}</p>`;
+    }
+  }
+
+  function renderPhotoMissing() {
+    const list = document.getElementById('photoMissingList');
+    const status = document.getElementById('photoMissingStatus');
+    const countEl = document.getElementById('photoMissingCount');
+    const purgeBtn = document.getElementById('photoMissingPurgeAll');
+    const note = document.getElementById('photoManageMissingNote');
+    const noteCount = document.getElementById('photoManageMissingCount');
+    if (!list) return;
+    const total = photoMissing.total || 0;
+    if (countEl) {
+      countEl.textContent = `${total.toLocaleString()}건`;
+      countEl.classList.toggle('has-missing', total > 0);
+    }
+    if (note) {
+      note.style.display = total > 0 ? '' : 'none';
+      if (noteCount) noteCount.textContent = total.toLocaleString();
+    }
+    if (purgeBtn) purgeBtn.disabled = total === 0 || photoMissing.loading;
+    if (status) {
+      status.textContent = total
+        ? `표시 ${photoMissing.items.length.toLocaleString()} / 전체 ${total.toLocaleString()}건` +
+          (photoMissing.orphan ? ` · 단독 원본 ${photoMissing.orphan.toLocaleString()}건` : '') : '';
+    }
+    if (!photoMissing.loaded) { list.innerHTML = '<p class="photo-auto-empty">불러오는 중…</p>'; return; }
+    if (!total) {
+      list.innerHTML = '<p class="photo-missing-empty">사라진 파일이 없습니다 ✓</p>';
+      return;
+    }
+    const rows = photoMissing.items.map((it) => {
+      const badge = it.orphan
+        ? '<span class="photo-missing-badge orphan" title="남은 사본이 없어 정리하면 사진의 DB 정보(태그·설명·얼굴 등)까지 함께 지워집니다">단독 원본</span>'
+        : '<span class="photo-missing-badge copy" title="다른 위치에 살아 있는 사본이 있어 이 파일 행만 정리합니다">다른 사본 있음</span>';
+      const trashBadge = it.in_trash
+        ? '<span class="photo-missing-badge trash" title="휴지통(.photo_trash)에 있어 🗑 휴지통에서 되돌릴 수 있습니다">휴지통에 있음</span>'
+        : '';
+      const path = `${it.media ? it.media + ':' : ''}${it.rel_path || ''}`;
+      return `<div class="photo-missing-row">
+        ${badge}${trashBadge}
+        <span class="photo-missing-path" title="${escapeHtml(path)}">${escapeHtml(path)}</span>
+        <span class="photo-missing-when" title="마지막으로 본 시각 · ${escapeHtml(it.last_seen_at || '')}">${escapeHtml(photoMissingTime(it.last_seen_at))}</span>
+        <button type="button" class="photo-missing-one" onclick="purgeMissingFiles(${Number(it.file_id)})" title="이 항목의 DB 행만 정리">정리</button>
+      </div>`;
+    }).join('');
+    const more = photoMissing.items.length < total
+      ? `<div class="photo-missing-more"><button type="button" onclick="loadPhotoMissing(false, true)">더 보기 (${(total - photoMissing.items.length).toLocaleString()}건 남음)</button></div>` : '';
+    list.innerHTML = rows + more;
+  }
+
+  function openPhotoMissingBox() {
+    const box = document.getElementById('photoMissingBox');
+    if (!box) return;
+    if (!box.open) box.open = true;   // ontoggle 로 loadPhotoMissing 이 불립니다
+    else loadPhotoMissing();
+    setTimeout(() => {
+      box.scrollIntoView({ block: 'start' });
+      box.classList.remove('photo-flash');
+      void box.offsetWidth;
+      box.classList.add('photo-flash');
+    }, 60);
+  }
+
+  async function purgeMissingFiles(fileId = null) {
+    if (!photoState.admin) return;
+    const single = fileId != null;
+    const target = single ? photoMissing.items.find((it) => Number(it.file_id) === Number(fileId)) : null;
+    if (single && !target) return;
+    const total = photoMissing.total || 0;
+    const count = single ? 1 : total;
+    if (!count) { alert('정리할 사라진 파일이 없습니다.'); return; }
+    const path = single ? `${target.media ? target.media + ':' : ''}${target.rel_path || ''}` : '';
+    const msg = single
+      ? `이 파일을 DB에서 정리할까요?\n\n${path}\n` +
+        (target.orphan ? '⚠️ 다른 사본이 없는 단독 원본이라 사진의 DB 정보(태그·설명·플래그·얼굴 등)까지 함께 지워집니다.\n' : '다른 위치에 살아 있는 사본이 있어 이 파일 행만 정리합니다.\n') +
+        (target.in_trash ? '🗑 휴지통에 있는 파일입니다. 되돌릴 파일은 🗑 휴지통에서 먼저 되돌려 주세요.\n' : '') +
+        '\n원본 파일은 디스크에서 지우지 않고 DB 행만 정리합니다 (되돌릴 수 없음).'
+      : `사라진 파일 ${count.toLocaleString()}건의 DB 행을 정리할까요?\n\n` +
+        `· 단독 원본 ${Number(photoMissing.orphan || 0).toLocaleString()}건은 사진의 DB 정보(태그·설명·플래그·얼굴 등)까지 함께 지워집니다\n` +
+        `· 원본 파일은 디스크에서 지우지 않고 DB 행만 정리합니다 (되돌릴 수 없음)\n` +
+        (photoMissing.inTrash ? `· 휴지통(.photo_trash)에 있는 파일 ${Number(photoMissing.inTrash).toLocaleString()}건 — 되돌릴 파일은 🗑 휴지통에서 먼저 되돌려 주세요\n` : '') +
+        `\nSSD를 잠깐 뺀 상태라면 취소하고 다시 연결한 뒤 스캔해 주세요.`;
+    if (!confirm(msg)) return;
+    const btn = document.getElementById('photoMissingPurgeAll');
+    const status = document.getElementById('photoMissingStatus');
+    if (btn) btn.disabled = true;
+    if (status) status.textContent = '정리하는 중…';
+    try {
+      const body = single ? { file_ids: [Number(fileId)] } : {};
+      const resp = await fetch('/api/photos/missing/purge', { method: 'POST',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      const parts = [`파일 ${Number(data.deleted_files || 0).toLocaleString()}건`];
+      if (data.deleted_photos) parts.push(`사진 정보 ${Number(data.deleted_photos).toLocaleString()}건`);
+      alert(`✅ 사라진 파일 DB 정리 완료\n· 정리: ${parts.join(' · ')}\n· 남은 사라진 파일: ${Number(data.remaining_missing_files || 0).toLocaleString()}건`);
+      photoMissing.loaded = false;
+      await loadPhotoMissing(true);
+      reloadPhotos();
+      loadPhotoFacets();
+    } catch (error) {
+      if (status) status.textContent = '';
+      alert('❌ ' + (error && error.message ? error.message : error));
+    } finally {
+      if (btn) btn.disabled = !(photoMissing.total > 0) || photoMissing.loading;
+    }
   }
 
   function closePhotoViewer() {

@@ -2015,6 +2015,132 @@ def api_photo_trash_restore():
         conn.close()
 
 
+# ---------------------------------------------------------------- 🗑 사라진 파일 (원본 없음) 현황 · DB 정리 (관리자 전용)
+# 스캔에서 파일이 보이지 않아 photo_files.missing = 1 로 남은 행과, 남은 사본이 하나도 없어 고아가 된
+# photos 행의 현황을 보여 주고, 관리자가 확인한 뒤 DB 행만 정리합니다 (디스크의 원본 파일은 건드리지 않음).
+MISSING_DEFAULT_LIMIT = 100
+MISSING_MAX_LIMIT = 500
+_MISSING_ORPHAN_PHOTOS_SQL = (
+    "SELECT COUNT(*) FROM photos p WHERE NOT EXISTS ("
+    "SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)")
+
+
+def _missing_purge_ids(body):
+    """body.file_ids 가 있으면 양수 int 목록으로 검사합니다 (없거나 비면 None → missing = 1 전체 정리)."""
+    raw = body.get("file_ids")
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise ValueError("file_ids 는 숫자 목록이어야 합니다")
+    ids = []
+    for v in raw:
+        if isinstance(v, bool) or not isinstance(v, (int, str)):
+            raise ValueError("file_ids 는 숫자 목록이어야 합니다")
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            raise ValueError("file_ids 는 숫자 목록이어야 합니다")
+        if n > 0:
+            ids.append(n)
+    return sorted(set(ids)) or None
+
+
+@bp.route("/api/photos/missing")
+def api_photo_missing():
+    """🗑 사라진 파일(missing = 1) 현황과 목록 (관리자 전용 — 비관리자·비로그인 403 admin_required).
+    missing_files_count: missing = 1 인 photo_files 행 수
+    orphan_photos_count: 살아 있는 파일 행(missing = 0)이 하나도 없는 photos 행 수
+    items: 최근에 본 순(단독 원본 먼저), limit 기본 100 · 최대 500, offset 으로 더 보기"""
+    denied = _require_admin()
+    if denied:
+        return denied
+    try:
+        limit = int(request.args.get("limit", MISSING_DEFAULT_LIMIT))
+    except (TypeError, ValueError):
+        limit = MISSING_DEFAULT_LIMIT
+    try:
+        offset = int(request.args.get("offset", 0))
+    except (TypeError, ValueError):
+        offset = 0
+    limit = max(1, min(limit, MISSING_MAX_LIMIT))
+    offset = max(0, offset)
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        missing_files_count = conn.execute("SELECT COUNT(*) FROM photo_files WHERE missing = 1").fetchone()[0]
+        orphan_photos_count = conn.execute(_MISSING_ORPHAN_PHOTOS_SQL).fetchone()[0]
+        in_trash_count = conn.execute(
+            """SELECT COUNT(*) FROM photo_files f WHERE f.missing = 1 AND EXISTS (
+                   SELECT 1 FROM photo_trash t WHERE t.media_id = f.media_id AND t.rel_path = f.rel_path
+                     AND t.restored_at IS NULL AND t.purged_at IS NULL)""").fetchone()[0]
+        rows = conn.execute(
+            """SELECT f.id AS file_id, f.photo_id, f.rel_path, f.media_id, m.name AS media,
+                      f.last_seen_at,
+                      NOT EXISTS (SELECT 1 FROM photo_files fl WHERE fl.photo_id = f.photo_id
+                                  AND fl.missing = 0) AS orphan,
+                      EXISTS (SELECT 1 FROM photo_trash t WHERE t.media_id = f.media_id
+                              AND t.rel_path = f.rel_path AND t.restored_at IS NULL
+                              AND t.purged_at IS NULL) AS in_trash
+               FROM photo_files f LEFT JOIN media m ON m.id = f.media_id
+               WHERE f.missing = 1
+               ORDER BY orphan DESC, COALESCE(f.last_seen_at, '') DESC, f.id DESC
+               LIMIT ? OFFSET ?""", (limit, offset)).fetchall()
+        items = [{"file_id": r["file_id"], "photo_id": r["photo_id"], "rel_path": r["rel_path"],
+                  "media_id": r["media_id"], "media": r["media"] or "",
+                  "last_seen_at": r["last_seen_at"], "orphan": bool(r["orphan"]),
+                  "in_trash": bool(r["in_trash"])} for r in rows]
+        return jsonify({"ok": True, "success": True, "missing_files_count": missing_files_count,
+                        "orphan_photos_count": orphan_photos_count, "in_trash_count": in_trash_count,
+                        "items": items, "limit": limit, "offset": offset})
+    except sqlite3.OperationalError as exc:
+        return jsonify({"error": f"사진 DB 가 바쁩니다. 잠시 뒤 다시 시도하세요 ({exc})"}), 503
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/missing/purge", methods=["POST"])
+def api_photo_missing_purge():
+    """🗑 사라진 파일(missing = 1) DB 정리 (관리자 전용).
+    body(선택): {file_ids?: [int]} — 없거나 비면 missing = 1 인 모든 행을 정리합니다.
+    missing = 0 인 살아 있는 파일 행은 절대 지우지 않습니다.
+    남은 파일 행이 하나도 없어진 사진(photos)은 딸린 정보(photo_ai·photo_flags·photo_tags·photo_links·
+    photo_similar_pairs·photo_faces)까지 한 트랜잭션에서 함께 정리합니다 (디스크 원본은 건드리지 않음)."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = request.get_json(silent=True)
+    if body is None:
+        body = {}
+    if not isinstance(body, dict):
+        return jsonify({"error": "잘못된 요청입니다"}), 400
+    try:
+        file_ids = _missing_purge_ids(body)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        res = pix.purge_missing_photo_files(conn, file_ids)
+        conn.commit()
+        remaining_missing = conn.execute("SELECT COUNT(*) FROM photo_files WHERE missing = 1").fetchone()[0]
+        remaining_orphan = conn.execute(_MISSING_ORPHAN_PHOTOS_SQL).fetchone()[0]
+    except sqlite3.Error as exc:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
+        return jsonify({"error": f"사진 DB 정리에 실패했습니다 ({exc})"}), 503
+    finally:
+        conn.close()
+    _invalidate_caches()
+    return jsonify({"ok": True, "success": True, "deleted_files": res["deleted_files"],
+                    "deleted_photos": res["deleted_photos"], "deleted_extras": res["deleted_extras"],
+                    "remaining_missing_files": remaining_missing,
+                    "remaining_orphan_photos": remaining_orphan})
+
+
 @bp.route("/api/photos/<int:photo_id>/rotate", methods=["POST"])
 def api_photo_rotate(photo_id):
     """보기 회전 (관리자). body: {degrees: 90 | -90 | 180}. 원본 파일은 바꾸지 않고 사진 내용(sha256)에 저장하므로

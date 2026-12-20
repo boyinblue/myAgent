@@ -2074,6 +2074,72 @@ def _delete_gone_photo_files(conn, media_id, rels):
     return {"deleted_missing": files, "deleted_photos": len(shas), "deleted_extras": extras}
 
 
+def purge_missing_photo_files(conn, file_ids=None):
+    """사라짐(missing = 1) 표시된 photo_files 행을 DB 에서 정리합니다 (대시보드 사진 관리의 수동 정리).
+
+    file_ids 가 비어 있으면 missing = 1 인 행을 모두 정리합니다.
+    missing = 0 인 살아 있는 파일 행은 절대 지우지 않습니다.
+    남은 파일 행이 하나도 없어진 사진(photos)은 photo_similar_pairs 와 함께 지우고,
+    같은 내용(sha256)이 DB 에 남아 있지 않고 되돌릴 수 있는 정리함 기록도 없을 때만
+    사진 내용에 딸린 표(photo_ai·photo_flags·photo_tags·photo_links·photo_faces)도 지웁니다.
+    디스크의 원본 파일은 건드리지 않습니다. 커밋은 부르는 쪽에서 합니다.
+    반환: {"deleted_files": 지운 파일 행, "deleted_photos": 지운 사진, "deleted_extras": 지운 부속 행}
+    """
+    targets = []
+    if file_ids:
+        ids = sorted({int(i) for i in file_ids})
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            marks = ",".join("?" * len(chunk))
+            targets += [(r[0], r[1]) for r in conn.execute(
+                f"SELECT id, photo_id FROM photo_files WHERE missing = 1 AND id IN ({marks})", chunk)]
+    else:
+        targets = [(r[0], r[1]) for r in conn.execute("SELECT id, photo_id FROM photo_files WHERE missing = 1")]
+    if not targets:
+        return {"deleted_files": 0, "deleted_photos": 0, "deleted_extras": 0}
+    files = 0
+    ids = [fid for fid, _ in targets]
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        marks = ",".join("?" * len(chunk))
+        files += conn.execute(f"DELETE FROM photo_files WHERE missing = 1 AND id IN ({marks})", chunk).rowcount
+    # 남은 파일 행이 하나도 없는 사진만 고아입니다 (다른 위치·다른 매체의 살아 있는 사본이 있으면 그대로 둠)
+    photo_ids = sorted({pid for _, pid in targets if pid is not None})
+    orphans = []
+    for i in range(0, len(photo_ids), 500):
+        chunk = photo_ids[i:i + 500]
+        marks = ",".join("?" * len(chunk))
+        alive = {r[0] for r in conn.execute(
+            f"SELECT DISTINCT photo_id FROM photo_files WHERE photo_id IN ({marks})", chunk)}
+        orphans += [pid for pid in chunk if pid not in alive]
+    if not orphans:
+        return {"deleted_files": files, "deleted_photos": 0, "deleted_extras": 0}
+    deleted_photos = extras = 0
+    shas = []
+    for i in range(0, len(orphans), 500):
+        chunk = orphans[i:i + 500]
+        marks = ",".join("?" * len(chunk))
+        shas += [r[0] for r in conn.execute(f"SELECT sha256 FROM photos WHERE id IN ({marks})", chunk)]
+        extras += conn.execute(f"DELETE FROM photo_similar_pairs WHERE a IN ({marks}) OR b IN ({marks})",
+                               chunk + chunk).rowcount
+        deleted_photos += conn.execute(f"DELETE FROM photos WHERE id IN ({marks})", chunk).rowcount
+    # 사진 내용에 딸린 정보는 같은 사진이 나중에 다시 들어올 수도 있으므로, 같은 sha 가 DB에 없고
+    # 되돌릴 수 있는 정리함 기록도 없을 때만 지웁니다 (스캔 정리 _delete_gone_photo_files 와 같은 기준)
+    has_faces = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'photo_faces'").fetchone()
+    for sha in shas:
+        if conn.execute("SELECT 1 FROM photos WHERE sha256 = ? LIMIT 1", (sha,)).fetchone():
+            continue
+        if conn.execute("SELECT 1 FROM photo_trash WHERE sha256 = ? AND restored_at IS NULL AND purged_at IS NULL LIMIT 1",
+                        (sha,)).fetchone():
+            continue
+        for table in ("photo_ai", "photo_flags", "photo_tags", "photo_links"):
+            extras += conn.execute(f"DELETE FROM {table} WHERE sha256 = ?", (sha,)).rowcount
+        if has_faces:
+            extras += conn.execute("DELETE FROM photo_faces WHERE sha256 = ?", (sha,)).rowcount
+    return {"deleted_files": files, "deleted_photos": deleted_photos, "deleted_extras": extras}
+
+
 def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None):
     """파일 하나를 photos·photo_files 에 반영합니다 (스캔과 아이폰 업로드 접수에서 함께 씁니다).
 
