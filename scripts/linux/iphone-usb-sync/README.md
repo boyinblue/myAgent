@@ -4,6 +4,10 @@
 
 - **아이폰은 읽기만 합니다.** 아이폰 안의 파일을 지우거나 바꾸지 않습니다.
 - 이미 복사한 파일은 이름·크기와 기록 파일(`.iphone-usb-sync.state`)로 판단해 건너뜁니다.
+- **내용 중복 건너뜀:** 사진 인덱스 DB(`photo_index.db`)의 `photos.sha256` 을 읽기 전용으로 한 번 읽어 두고,
+  새 파일의 SHA-256 이 이미 있으면(다른 기기 `iPhone_USB/` 폴더·Wi-Fi 업로드 `iPhone/`·`Pictures/` 등) 복사본을 버리고 건너뜁니다
+  (`DEDUPE_INDEX_DB=1`, 기본). 같은 실행 안에서 두 DCIM 폴더에 같은 파일이 있어도 한 번만 복사합니다.
+  DB·`python3`·`sqlite3` 가 없거나 DB 를 읽지 못하면 경고를 한 번 남기고 평소처럼 복사합니다 (백업을 막지 않음).
 - 복사 중 케이블이 빠지면 숨김 `.part` 파일만 남고 본 이름으로 바뀌지 않아, 다음 실행 때 다시 받습니다. (사진 스캔은 `.part` 를 보지 않습니다.)
 - SSD 가 마운트되지 않았으면 **SD카드를 채우지 않도록 중단**합니다 (`REQUIRE_MOUNT=1`).
 - udev 이벤트가 겹쳐도 `flock` 잠금으로 한 번에 하나만 실행합니다.
@@ -100,6 +104,8 @@ sudo bash scripts/linux/iphone-usb-sync/install.sh
 | `RUN_INDEX` | `1` | 새 파일이 있을 때 `photo_index.py scan` 실행 |
 | `INDEX_MEDIA` | `""` | 특정 매체만 스캔(예: `SSD`). 비우면 config.json 의 모든 매체 |
 | `INDEX_CMD` | `""` | scan 대신 직접 실행할 명령 (선택) |
+| `DEDUPE_INDEX_DB` | `1` | `photo_index.db` 의 SHA-256 으로 이미 있는 사진(다른 기기·Wi-Fi 업로드 등)은 복사하지 않고 건너뜀 (`0` 이면 끔) |
+| `PHOTO_INDEX_DB` | `""` | `photo_index.db` 경로 (선택). 비우면 `REPO_DIR/config.json` 의 `photo_index.db` → `REPO_DIR/photo_index.db` → `REPO_DIR/archive/photo_index.db` 순으로 찾음 |
 | `DRY_RUN` | `0` | `1` 이면 복사 없이 목록만 |
 | `AUTO_TRIGGER` | `0` | `1` 이면 udev 자동 실행 — `auto_sync: false` 기기는 건너뜀 (서비스에 설정됨) |
 | `AUTO_SYNC_DEFAULT` | `""` | 새 기기 자동 복사 기본값. 비우면 대시보드 설정(`config.auto_sync_default`) |
@@ -162,8 +168,8 @@ systemctl status myagent-iphone-sync.service
 ```
 
 - `photo_index.py` 는 `/mnt/ssd` 전체를 스캔하므로 복사 후 새 사진이 대시보드에 나타납니다.
-- **Wi-Fi 업로드와 병행하면 파일이 두 곳에 생길 수 있습니다.** `photo_index` 는 SHA-256 으로 같은 내용을 한 사진으로 묶지만 SSD 용량은 두 배로 쓰입니다. 한쪽만 쓰거나, 둘 다 쓸 거면 실패한 쪽을 정리하세요.
-- USB 복사본은 파일 이름 그대로(`IMG_0001.HEIC`)이고 촬영일은 EXIF·파일 이름에서 읽습니다.
+- **Wi-Fi 업로드와 병행해도 중복 저장을 줄입니다.** USB 복사는 `photo_index.db` 의 SHA-256 을 보고 다른 곳에 이미 인덱싱된 사진과 내용이 같으면 복사하지 않습니다 (`DEDUPE_INDEX_DB=1`). 다만 사진 인덱스에 아직 없는 사진은 두 곳에 생길 수 있으니, `RUN_INDEX=1` 로 복사 뒤 인덱스를 이어서 실행하는 것이 좋습니다.
+- USB 복사본은 파일 이름 그대로(`IMG_0001.HEIC`)이고 촬영일은 EXIF·파일 이름에서 읽습니다. 내용이 같은 사진을 건너뛴 경우 기록 파일(`.iphone-usb-sync.state`)에 `DEDUP:<sha256>` 으로 남고, 다음 연결에서는 다시 받지 않고 건너뜁니다.
 - **iCloud "iPhone 저장 공간 최적화" 주의:** 원본이 iCloud 에만 있고 기기에는 썸네일만 있는 사진은 USB(DCIM)로 가져올 수 없습니다. 전부 받으려면 설정 → 사진 → **"원본 다운로드"** (또는 최적화 끄기)로 기기에 원본을 받아 둔 뒤 연결하세요.
 
 ## 문제 해결

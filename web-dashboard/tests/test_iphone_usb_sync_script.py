@@ -13,9 +13,12 @@
 """
 
 import fcntl
+import hashlib
+import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -35,7 +38,8 @@ PACKAGE_FILES = [SCRIPT, INSTALL, CONF_EXAMPLE, RULES, SERVICE, README]
 CONFIG_ENV_KEYS = [
     "DEST_DIR", "REQUIRE_MOUNT", "DEST_MOUNT", "LAYOUT", "MOUNT_DIR", "STATE_FILE", "EXCLUDE_AAE",
     "DEVICE_WAIT_SECONDS", "LOCK_FILE", "LOG_FILE", "REPO_DIR", "RUN_INDEX", "INDEX_MEDIA", "INDEX_CMD",
-    "DRY_RUN", "SOURCE_DIR", "MYAGENT_IPHONE_SYNC_CONF",
+    "DRY_RUN", "SOURCE_DIR", "MYAGENT_IPHONE_SYNC_CONF", "DEVICES_FILE", "STATUS_FILE",
+    "DEDUPE_INDEX_DB", "PHOTO_INDEX_DB", "PHOTO_INDEX_CONFIG",
 ]
 
 
@@ -83,6 +87,11 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
             "REPO_DIR": "",
             "INDEX_CMD": "",
             "SOURCE_DIR": "",
+            "DEVICES_FILE": "",
+            "STATUS_FILE": "",
+            "DEDUPE_INDEX_DB": "1",
+            "PHOTO_INDEX_DB": "",
+            "PHOTO_INDEX_CONFIG": "",
             "PATH": f"{path_prefix}:{env.get('PATH', '/usr/bin:/bin')}" if path_prefix else env.get("PATH", "/usr/bin:/bin"),
         })
         if overrides:
@@ -105,6 +114,19 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
         path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
         path.chmod(0o755)
         return str(bindir)
+
+    def make_photo_index_db(self, hashes=(), path=None):
+        path = Path(path) if path else (self.root / "photo_index.db")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(path)
+        try:
+            conn.execute("CREATE TABLE IF NOT EXISTS photos (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                         "sha256 TEXT UNIQUE NOT NULL, size_bytes INTEGER)")
+            conn.executemany("INSERT OR IGNORE INTO photos (sha256) VALUES (?)", [(h,) for h in hashes])
+            conn.commit()
+        finally:
+            conn.close()
+        return path
 
     # ------------------------------------------------------------ 1. 파일·문법·개인 정보
     def test_package_files_exist_and_scripts_executable(self):
@@ -151,8 +173,10 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
         conf = CONF_EXAMPLE.read_text(encoding="utf-8")
         for key in ("DEST_DIR", "REQUIRE_MOUNT", "DEST_MOUNT", "LAYOUT", "MOUNT_DIR", "STATE_FILE",
                     "EXCLUDE_AAE", "DEVICE_WAIT_SECONDS", "LOCK_FILE", "REPO_DIR", "RUN_INDEX",
-                    "INDEX_MEDIA", "INDEX_CMD", "DRY_RUN"):
+                    "INDEX_MEDIA", "INDEX_CMD", "DRY_RUN", "DEDUPE_INDEX_DB", "PHOTO_INDEX_DB"):
             self.assertRegex(conf, rf"(?m)^{key}=", f"설정 예시에 {key} 없음")
+        self.assertIn("DEDUPE_INDEX_DB", README.read_text(encoding="utf-8"))
+        self.assertIn("PHOTO_INDEX_DB", README.read_text(encoding="utf-8"))
 
         install = INSTALL.read_text(encoding="utf-8")
         self.assertIn("/usr/local/bin/iphone-usb-sync.sh", install)
@@ -166,7 +190,8 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
 
         script = SCRIPT.read_text(encoding="utf-8")
         for needle in ("set -euo pipefail", "flock -n 9", "trap cleanup EXIT", "ifuse -u", "mountpoint -q",
-                       "udev", "photo_index.py", "iphone-usb-sync.state"):
+                       "udev", "photo_index.py", "iphone-usb-sync.state", "DEDUPE_INDEX_DB", "PHOTO_INDEX_DB",
+                       "mode=ro", "DEDUP:"):
             if needle == "udev":
                 continue   # udev 는 규칙 파일 쪽에서 확인
             self.assertIn(needle, script)
@@ -288,7 +313,114 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
         self.assertIn("실패 2개", result.stdout)   # 100APPLE 의 두 파일이 쓰기 막힘
         self.assertEqual([p for p in self.dest.rglob("*") if "part" in p.name], [])
 
-    # ------------------------------------------------------------ 4. 기기 연결 실패 처리 (가짜 도구)
+    # ------------------------------------------------------------ 4. photo_index.db SHA-256 중복 스킵
+    def test_dedupe_index_db_skips_photo_already_indexed(self):
+        sha = hashlib.sha256(b"heic-photo-data").hexdigest()
+        db = self.make_photo_index_db([sha])
+        db_before = db.read_bytes()
+        status = self.root / "status.json"
+        result = self.run_sync("--source", str(self.phone), PHOTO_INDEX_DB=str(db), STATUS_FILE=str(status))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("내용 중복 확인 준비: photo_index.db 해시 1개", result.stdout)
+        self.assertIn("중복 건너뜀: DCIM/100APPLE/IMG_0001.HEIC", result.stdout)
+        self.assertIn("새 파일 2개", result.stdout)
+        self.assertIn("이미 있음 1개 (내용 중복 1개)", result.stdout)
+        self.assertFalse((self.dest / "DCIM/100APPLE/IMG_0001.HEIC").exists(), "이미 있는 사진은 복사하면 안 됩니다")
+        self.assertTrue((self.dest / "DCIM/100APPLE/IMG_0002.MOV").is_file())
+        self.assertTrue((self.dest / "DCIM/101APPLE/IMG_0003.JPG").is_file())
+        self.assertEqual(list(self.dest.rglob("*.part")), [], ".part 가 남으면 안 됩니다")
+
+        state = (self.dest / ".iphone-usb-sync.state").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(state), 3)
+        self.assertTrue(any(line.startswith(f"100APPLE/IMG_0001.HEIC\t15\tDEDUP:{sha}\t") for line in state))
+
+        st = json.loads(status.read_text(encoding="utf-8"))
+        self.assertEqual((st["total"], st["copied"], st["skipped"], st["skipped_dup"], st["failed"]),
+                         (3, 2, 1, 1, 0))
+        self.assertIn("내용 중복 1개", st["recent"][-1]["message"])
+        self.assertEqual(db.read_bytes(), db_before, "photo_index.db 는 읽기 전용으로만 열어야 합니다")
+
+        again = self.run_sync("--source", str(self.phone), PHOTO_INDEX_DB=str(db), STATUS_FILE=str(status))
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertIn("새 파일 0개", again.stdout)
+        self.assertIn("이미 있음 3개 (내용 중복 1개)", again.stdout)
+        self.assertFalse((self.dest / "DCIM/100APPLE/IMG_0001.HEIC").exists())
+        st = json.loads(status.read_text(encoding="utf-8"))
+        self.assertEqual((st["copied"], st["skipped"], st["skipped_dup"]), (0, 3, 1))
+
+    def test_dedupe_same_file_in_two_dcim_folders_copied_once(self):
+        db = self.make_photo_index_db([])
+        (self.dcim / "100APPLE" / "DUP_A.JPG").write_bytes(b"same-photo-bytes")
+        (self.dcim / "101APPLE" / "DUP_B.JPG").write_bytes(b"same-photo-bytes")
+        result = self.run_sync("--source", str(self.phone), PHOTO_INDEX_DB=str(db))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("중복 건너뜀: DCIM/101APPLE/DUP_B.JPG", result.stdout)
+        self.assertIn("새 파일 4개", result.stdout)   # 기존 3개 + DUP_A
+        self.assertIn("이미 있음 1개 (내용 중복 1개)", result.stdout)
+        self.assertTrue((self.dest / "DCIM/100APPLE/DUP_A.JPG").is_file())
+        self.assertFalse((self.dest / "DCIM/101APPLE/DUP_B.JPG").exists(), "같은 실행 안의 같은 내용은 한 번만 복사")
+        self.assertEqual(list(self.dest.rglob("*.part")), [])
+
+    def test_dedupe_missing_db_logs_once_and_copies_normally(self):
+        missing = self.root / "no-such" / "photo_index.db"
+        result = self.run_sync("--source", str(self.phone), PHOTO_INDEX_DB=str(missing))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count("photo_index.db 파일이 없어"), 1)
+        self.assertIn("새 파일 3개", result.stdout)
+        self.assertNotIn(" (내용 중복 ", result.stdout)
+        self.assertTrue((self.dest / "DCIM/100APPLE/IMG_0001.HEIC").is_file())
+        self.assertFalse(missing.exists(), "없는 DB 를 새로 만들면 안 됩니다")
+
+    def test_dedupe_disabled_by_config_copies_duplicate(self):
+        sha = hashlib.sha256(b"heic-photo-data").hexdigest()
+        db = self.make_photo_index_db([sha])
+        result = self.run_sync("--source", str(self.phone), PHOTO_INDEX_DB=str(db), DEDUPE_INDEX_DB="0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("DEDUPE_INDEX_DB=0", result.stdout)
+        self.assertIn("새 파일 3개", result.stdout)
+        self.assertTrue((self.dest / "DCIM/100APPLE/IMG_0001.HEIC").is_file())
+
+    def test_dedupe_auto_resolves_db_from_repo_config_and_local_file(self):
+        sha = hashlib.sha256(b"heic-photo-data").hexdigest()
+        repo = self.root / "repo"
+        self.make_photo_index_db([sha], path=repo / "archive" / "photo_index.db")
+        (repo / "config.json").write_text(json.dumps({"photo_index": {"db": "./archive/photo_index.db"}}),
+                                           encoding="utf-8")
+        result = self.run_sync("--source", str(self.phone), REPO_DIR=str(repo))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("내용 중복 확인 준비: photo_index.db 해시 1개", result.stdout)
+        self.assertIn("읽기 전용", result.stdout)
+        self.assertIn("새 파일 2개", result.stdout)
+        self.assertFalse((self.dest / "DCIM/100APPLE/IMG_0001.HEIC").exists())
+
+        # config.json 이 없으면 REPO_DIR/photo_index.db → REPO_DIR/archive/photo_index.db 순으로 찾음
+        shutil.rmtree(self.dest)
+        repo2 = self.root / "repo2"
+        self.make_photo_index_db([sha], path=repo2 / "photo_index.db")
+        result2 = self.run_sync("--source", str(self.phone), REPO_DIR=str(repo2))
+        self.assertEqual(result2.returncode, 0, result2.stdout + result2.stderr)
+        self.assertIn("내용 중복 확인 준비: photo_index.db 해시 1개", result2.stdout)
+        self.assertIn("새 파일 2개", result2.stdout)
+        self.assertFalse((self.dest / "DCIM/100APPLE/IMG_0001.HEIC").exists())
+
+        shutil.rmtree(self.dest)
+        repo3 = self.root / "repo3"
+        self.make_photo_index_db([sha], path=repo3 / "archive" / "photo_index.db")
+        result3 = self.run_sync("--source", str(self.phone), REPO_DIR=str(repo3))
+        self.assertEqual(result3.returncode, 0, result3.stdout + result3.stderr)
+        self.assertIn("내용 중복 확인 준비: photo_index.db 해시 1개", result3.stdout)
+        self.assertIn("새 파일 2개", result3.stdout)
+
+    def test_dedupe_unreadable_db_warns_and_copies_everything(self):
+        bad = self.root / "broken.db"
+        bad.write_bytes(b"this is not a sqlite database")
+        result = self.run_sync("--source", str(self.phone), PHOTO_INDEX_DB=str(bad))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("photo_index.db 를 읽지 못해", result.stdout)
+        self.assertIn("새 파일 3개", result.stdout)
+        self.assertTrue((self.dest / "DCIM/100APPLE/IMG_0001.HEIC").is_file())
+
+    # ------------------------------------------------------------ 5. 기기 연결 실패 처리 (가짜 도구)
     def test_no_ios_device_exits_zero_with_message(self):
         stub = self.make_stub_bin("idevice_id", "exit 0")
         self.make_stub_bin("ifuse", "exit 0")
