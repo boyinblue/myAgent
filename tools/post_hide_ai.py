@@ -9,12 +9,17 @@
   · engine=local: .env 의 LLM_DASHBOARD_TOKEN + config.json photo_ai.base_url (/chat/completions)
 - 대시보드 Contents 탭의 '🧹 비추억 글 후보 찾기'도 이 모듈의 find_hide_candidates · set_posts_hidden 을 씁니다.
 
+토큰 절약을 위해 글은 작은 배치(기본 8개)·짧은 발췌(160자)·적은 예시(6개)로 보내며,
+Gemini 가 한도·인증·일시 오류로 실패하면 해당 배치(한도 초과면 남은 배치 전부)를
+LLM Dashboard 로컬 모델로 자동 대체합니다 (--no-fallback 으로 끌 수 있음).
+
 사용법:
     python tools/post_hide_ai.py                       # 미리보기 (최신 200개)
     python tools/post_hide_ai.py --limit 0             # 숨김 아닌 글 전체 살펴보기
     python tools/post_hide_ai.py --limit 300 --min-confidence 0.8
     python tools/post_hide_ai.py --apply               # 후보를 실제로 숨김 처리 (미리 보고 확인한 뒤에!)
     python tools/post_hide_ai.py --engine local        # LLM Dashboard 로컬 모델로
+    python tools/post_hide_ai.py --no-fallback         # Gemini 실패 시 로컬로 대체하지 않음
     python tools/post_hide_ai.py --ids 12,34,56        # 특정 글만 살펴보기
     python tools/post_hide_ai.py --json > candidates.json
 """
@@ -33,14 +38,21 @@ import photo_ai  # noqa: E402
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB = PROJECT_ROOT / "archive" / "archive_index.db"
 
-DEFAULT_BATCH_SIZE = 20
+DEFAULT_BATCH_SIZE = 8
 DEFAULT_MIN_CONFIDENCE = 0.6
 DEFAULT_CLI_LIMIT = 200
-MAX_EXAMPLES = 16
-BODY_EXCERPT = 360
-TITLE_MAX = 160
+MAX_EXAMPLES = 6
+BODY_EXCERPT = 160
+TITLE_MAX = 120
 REASON_MAX = 160
 MAX_BULK_IDS = 500
+
+# Gemini 한도/인증 소진으로 보이는 오류 표시 — 이런 오류면 이번 실행의 남은 배치도 로컬 LLM 으로 전환합니다.
+# photo_ai 는 429 응답을 "한도 도달" 로 적어 LLMError 를 만들므로 한국어 표시도 포함합니다.
+QUOTA_ERROR_MARKERS = (
+    "429", "quota", "exhausted", "resource_exhausted", "rate limit", "too many requests",
+    "api_key", "403", "한도",
+)
 
 TITLE_FILTER = "p.title IS NOT NULL AND p.title NOT IN ('', 'untitled', '제목 없음')"
 
@@ -59,33 +71,30 @@ def is_naver_blog(platform, url=""):
 
 
 HIDE_SYSTEM_PROMPT = (
-    "너는 블로그·SNS 아카이브에서 '추억과 무관해서 숨길 글'을 가려내는 분류 도우미다. "
-    "반드시 JSON 객체 하나만 출력한다."
+    "블로그·SNS 아카이브에서 '추억과 무관해 숨길 글'을 가려내는 분류 도우미다. "
+    "JSON 객체 하나만 출력한다."
 )
 
-HIDE_GUIDE = """아래 기준으로 글마다 '추억과 무관한 글'인지 판단한다.
-
-[숨김 대상 — 추억과 무관]
+HIDE_GUIDE = """글마다 '추억과 무관한 글'인지 판단한다.
+[숨김 — 추억과 무관]
 - 착장·패션·코디·데일리룩·오오티디·신발·가방·액세서리·제품 소개
-- 쇼핑·구매·구매처·가격·할인·쿠폰·공동구매·핫딜·행사·이벤트·공지·신청 안내·모집
+- 쇼핑·구매·구매처·가격·할인·쿠폰·공동구매·핫딜·행사·이벤트·공지·신청·모집
 - 제품 리뷰·사용기·체험단·협찬·광고·제휴·홍보
-- 정보성 메모·팁·정리·방법·링크 모음·출처 저장·단순 스크랩·리포스트 (개인 경험·기억이 아닌 것)
-- 업무·회사·기술·프로그램·설정·오류 해결·설치 기록처럼 개인적인 추억·일상 기록이 아닌 글
-- 뉴스·시사·연예·정치·사회 이슈를 옮기거나 소개한 글
+- 정보성 메모·팁·정리·방법·링크 모음·출처 저장·스크랩·리포스트 (개인 경험·기억 아님)
+- 업무·회사·기술·프로그램·설정·오류 해결·설치 기록 (개인 추억·일상 아님)
+- 뉴스·시사·연예·정치·사회 이슈 소개
 - 제목·내용 없이 링크·이미지·인용만 있는 글
-
-[유지 대상 — 숨기지 않음]
-- 가족·아이·부모·친구·지인과의 만남·행사·여행·나들이·모임·추억·기념일
-- 음식·집밥·외식·카페·운동·산책·취미·일상·계절 느낌·집안일 같은 개인적인 경험 기록
-- 생각·감상·다짐·일기·회고·꿈 이야기·책·영화 감상처럼 개인의 기억·마음이 담긴 글
-- 사진과 함께 남긴 기록·후기여도 그날의 경험·추억이 중심이면 유지
-
-[판단 규칙]
-- 아래에 사용자가 직접 '숨김' 처리한 글 예시가 있으면 그 예시들과 비슷한 결의 글을 우선 숨김으로 본다.
-- 애매하면 숨김으로 하지 말고 제외한다. 확신이 낮으면 confidence 를 낮게 적는다.
-- 제목만이 아니라 본문 발췌·키워드·카테고리를 함께 보고 판단한다.
-- reason 은 왜 추억과 무관한지 한국어로 짧게 적는다 (예: "착장·데일리룩 소개", "제품 리뷰·구매 링크").
-- confidence 는 0~1 사이 숫자 (1에 가까울수록 확실).
+[유지 — 숨기지 않음]
+- 가족·아이·부모·친구·지인 만남·행사·여행·나들이·모임·추억·기념일
+- 음식·집밥·외식·카페·운동·산책·취미·일상·계절 느낌·집안일 같은 개인 경험 기록
+- 생각·감상·다짐·일기·회고·꿈 이야기·책·영화 감상 같은 개인 기억·마음
+- 사진과 함께 남긴 기록·후기라도 그날의 경험·추억이 중심이면 유지
+[규칙]
+- 직접 숨김 처리한 예시와 비슷한 결이면 우선 숨김.
+- 애매하면 숨기지 않고 제외. 확신이 낮으면 confidence 를 낮게.
+- 제목·본문 발췌·키워드·카테고리를 함께 판단.
+- reason 은 추억과 무관한 이유를 한국어로 짧게 (예: "착장·데일리룩 소개", "제품 리뷰·구매 링크").
+- confidence 는 0~1 숫자 (1에 가까울수록 확실).
 """
 
 
@@ -213,14 +222,14 @@ def build_prompt(examples, batch):
             if ex["excerpt"]:
                 lines.append(f"  본문 발췌: {ex['excerpt']}")
             blocks.append("\n".join(lines))
-        parts.append("\n### 사용자가 직접 숨김 처리한 글 예시 (모두 추억과 무관하다고 판단한 글)\n" + "\n".join(blocks))
+        parts.append("\n### 사용자가 직접 숨김 처리한 글 예시\n" + "\n".join(blocks))
     else:
-        parts.append("\n### 사용자가 직접 숨김 처리한 글 예시: 아직 없음 — 위 기준만 보고 판단한다.")
+        parts.append("\n### 사용자가 직접 숨김 처리한 글 예시: 없음 — 위 기준만으로 판단.")
     parts.append("\n### 판단할 글들\n" + "\n\n".join(_format_post(i, p) for i, p in enumerate(batch, 1)))
     parts.append(
         "\n### 응답 형식 (JSON 객체 하나만)\n"
         '{"hide": [{"id": 123, "confidence": 0.9, "reason": "착장·코디 소개"}]}\n'
-        "숨길 글만 넣고, 숨기지 않을 글은 넣지 않는다. 숨길 글이 없으면 {\"hide\": []} 로 답한다."
+        "숨길 글만 넣는다. 없으면 {\"hide\": []}."
     )
     return "\n".join(parts)
 
@@ -282,18 +291,51 @@ def parse_hide_response(text, valid_ids):
     return list(out.values())
 
 
+def _short_error(exc, limit=160):
+    return re.sub(r"\s+", " ", str(exc or "")).strip()[:limit]
+
+
+def is_quota_or_auth_error(exc):
+    """Gemini 한도/인증 소진처럼 '더 보내면 계속 실패할' 오류인지 봅니다 (대소문자 무관)."""
+    text = str(exc or "").lower()
+    return any(marker in text for marker in QUOTA_ERROR_MARKERS)
+
+
+def local_llm_ready(cfg):
+    """로컬 LLM(LLM Dashboard) 을 부를 설정이 있는지 안전하게 확인합니다 (base_url + token)."""
+    cfg = cfg or {}
+    return bool(str(cfg.get("base_url") or "").strip() and str(cfg.get("token") or "").strip())
+
+
+def _emit_notice(notice, message):
+    if not notice:
+        return
+    try:
+        notice(message)
+    except Exception:
+        pass
+
+
 def find_hide_candidates(conn, cfg=None, *, limit=DEFAULT_CLI_LIMIT, batch_size=DEFAULT_BATCH_SIZE,
                          min_confidence=DEFAULT_MIN_CONFIDENCE, engine="gemini", model=None,
-                         examples=None, post_ids=None, progress=None):
+                         examples=None, post_ids=None, progress=None, fallback_local=True, notice=None):
     """숨김 아닌 글을 배치로 AI 에 보내 '비추억 글' 후보를 돌려줍니다 (DB 는 바꾸지 않음).
 
-    돌려주는 값: {"engine", "model", "examples", "considered", "scanned", "candidates": [...], "errors": [...]}
+    engine='gemini' 이고 fallback_local=True 이면, Gemini 가 LLMError 로 실패한 배치를
+    engine='local' 로 다시 시도합니다. 한도·인증 오류(429/quota/403 등)이면 이번 실행의
+    남은 배치도 모두 local 로 전환합니다. 로컬도 실패하면 errors 에 기록하고 다음 배치로
+    넘어가며, 모든 배치가 실패했을 때만 LLMError 를 올립니다.
+
+    돌려주는 값: {"engine", "model", "examples", "considered", "scanned", "candidates": [...],
+                 "errors": [...], "fallback_used": bool, "fallback_batches": int, "notices": [...]}
     candidates: [{"id", "title", "url", "platform", "media_name", "category", "published_date", "confidence", "reason"}]
     """
     if cfg is None:
         cfg = photo_ai.load_ai_config()
     if examples is None:
         examples = load_examples(conn)
+    else:
+        examples = list(examples)[:MAX_EXAMPLES]
     posts = list_candidates(conn, limit=limit, post_ids=post_ids)
     # 이중 방어: 후보 목록에 네이버 블로그 글이 섞여 있으면 AI 에 보내지 않고 거릅니다.
     posts = [p for p in posts if not is_naver_blog(p.get("platform"), p.get("url"))]
@@ -301,21 +343,87 @@ def find_hide_candidates(conn, cfg=None, *, limit=DEFAULT_CLI_LIMIT, batch_size=
     found = {}
     used_models = []
     errors = []
+    notices = []
     scanned = 0
-    for start in range(0, len(posts), batch_size):
+    active_engine = engine
+    fallback_batches = 0
+    succeeded_batches = 0
+    total_batches = (len(posts) + batch_size - 1) // batch_size if posts else 0
+
+    def _note(message):
+        notices.append(message)
+        _emit_notice(notice, message)
+
+
+    def _ask(batch_prompt, ask_engine):
+        return photo_ai.ask_text(cfg, batch_prompt, system=HIDE_SYSTEM_PROMPT, engine=ask_engine,
+                                 model=model, feature="post_hide")
+
+    for batch_index, start in enumerate(range(0, len(posts), batch_size), 1):
         batch = posts[start:start + batch_size]
         scanned += len(batch)
         prompt = build_prompt(examples, batch)
-        text, used = photo_ai.ask_text(cfg, prompt, system=HIDE_SYSTEM_PROMPT, engine=engine, model=model,
-                                       feature="post_hide")
-        if used and used not in used_models:
-            used_models.append(used)
-        for hit in parse_hide_response(text, [p["id"] for p in batch]):
-            pid = hit["id"]
-            if pid not in found or hit["confidence"] > found[pid]["confidence"]:
-                found[pid] = hit
+        batch_ok = False
+        on_fallback = (engine == "gemini" and active_engine == "local")
+        try:
+            if on_fallback:
+                if not local_llm_ready(cfg):
+                    raise photo_ai.LLMError(
+                        "로컬 LLM 설정이 없습니다 (config.json photo_ai.base_url / .env LLM_DASHBOARD_TOKEN)",
+                        fatal=True)
+                fallback_batches += 1
+            text, used = _ask(prompt, active_engine)
+            batch_ok = True
+        except photo_ai.LLMError as exc:
+            if active_engine == "gemini" and fallback_local:
+                quota = is_quota_or_auth_error(exc)
+                ready = local_llm_ready(cfg)
+                if quota:
+                    active_engine = "local"
+                    if ready:
+                        _note(f"[!] Gemini 한도·인증 오류({_short_error(exc, 140)}) "
+                              "→ 이번 실행의 남은 배치도 로컬 LLM 으로 전환합니다.")
+                    else:
+                        _note(f"[!] Gemini 한도·인증 오류({_short_error(exc, 140)}) "
+                              "→ 로컬 LLM 설정이 없어 남은 배치를 처리하지 못합니다.")
+                elif ready:
+                    _note(f"[!] Gemini 오류({_short_error(exc, 140)}) "
+                          "→ 이 배치를 로컬 LLM 으로 대체합니다.")
+                else:
+                    _note(f"[!] Gemini 오류({_short_error(exc, 140)}) "
+                          "→ 로컬 LLM 설정이 없어 대체하지 못했습니다.")
+                if ready:
+                    fallback_batches += 1
+                    try:
+                        text, used = _ask(prompt, "local")
+                        batch_ok = True
+                    except photo_ai.LLMError as local_exc:
+                        errors.append(
+                            f"배치 {batch_index}/{total_batches}: Gemini 실패({_short_error(exc, 120)}) 후 "
+                            f"로컬 LLM 도 실패({_short_error(local_exc, 120)})")
+                else:
+                    errors.append(
+                        f"배치 {batch_index}/{total_batches}: Gemini 실패({_short_error(exc, 120)}) — "
+                        "로컬 LLM 설정 없음(base_url/LLM_DASHBOARD_TOKEN)")
+            else:
+                label = "Gemini" if active_engine == "gemini" else active_engine
+                errors.append(
+                    f"배치 {batch_index}/{total_batches}: {label} 실패({_short_error(exc, 160)})")
+        if batch_ok:
+            succeeded_batches += 1
+            if used and used not in used_models:
+                used_models.append(used)
+            for hit in parse_hide_response(text, [p["id"] for p in batch]):
+                pid = hit["id"]
+                if pid not in found or hit["confidence"] > found[pid]["confidence"]:
+                    found[pid] = hit
         if progress:
             progress(scanned, len(posts))
+
+    if total_batches and succeeded_batches == 0 and errors:
+        # 모든 배치가 실패했으면 빈 결과를 성공처럼 돌려주지 않고 그대로 알립니다 (대시보드 502 → 오류 표시).
+        raise photo_ai.LLMError("모든 배치에서 AI 판별에 실패했습니다: " + "; ".join(errors[:3]), fatal=True)
+
     by_id = {p["id"]: p for p in posts}
     candidates = []
     for pid, hit in found.items():
@@ -345,6 +453,9 @@ def find_hide_candidates(conn, cfg=None, *, limit=DEFAULT_CLI_LIMIT, batch_size=
         "scanned": scanned,
         "candidates": candidates,
         "errors": errors,
+        "fallback_used": fallback_batches > 0,
+        "fallback_batches": fallback_batches,
+        "notices": notices,
     }
 
 
@@ -396,6 +507,8 @@ def main(argv=None):
     parser.add_argument("--engine", choices=["gemini", "local"], default="gemini",
                         help="gemini(기본, GEMINI_API_KEY) 또는 local(LLM Dashboard)")
     parser.add_argument("--model", help="engine=local 일 때 모델 지정")
+    parser.add_argument("--no-fallback", action="store_true",
+                        help="Gemini 가 실패해도 로컬 LLM 으로 자동 대체하지 않습니다")
     parser.add_argument("--ids", help="이 id 들만 살펴보기 (쉼표로 구분)")
     parser.add_argument("--max-show", type=int, default=60, help="화면에 출력할 후보 수 (기본 60)")
     mode = parser.add_mutually_exclusive_group()
@@ -422,8 +535,9 @@ def main(argv=None):
             result = find_hide_candidates(
                 conn, cfg, limit=args.limit, batch_size=args.batch_size,
                 min_confidence=args.min_confidence, engine=args.engine, model=args.model,
-                post_ids=post_ids,
+                post_ids=post_ids, fallback_local=not args.no_fallback,
                 progress=(None if args.json else (lambda done, total: print(f"[*] {done:,}/{total:,} 살펴봄...", file=sys.stderr))),
+                notice=(lambda msg: print(msg, file=sys.stderr, flush=True)),
             )
         except photo_ai.LLMError as exc:
             print(f"[!] {exc}", file=sys.stderr)
@@ -438,13 +552,17 @@ def main(argv=None):
             result["hidden"] = 0
             result["hidden_ids"] = []
 
+        for err in result.get("errors") or []:
+            print(f"[!] {err}", file=sys.stderr)
+
         if args.json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
 
         print(f"[*] 숨김 예시 {result['examples']}개 · 살펴본 글 {result['scanned']:,}개"
               f" · 후보 {len(candidates):,}개 (신뢰도 {args.min_confidence:.2f} 이상)"
-              + (f" · 모델 {result['model']}" if result["model"] else ""))
+              + (f" · 모델 {result['model']}" if result["model"] else "")
+              + (f" · 로컬 대체 {result['fallback_batches']}배치" if result.get("fallback_used") else ""))
         if not result["examples"]:
             print("[i] 직접 숨김 처리한 글이 아직 없어 예시 없이 기준만으로 판별했습니다.")
         for c in candidates[:args.max_show]:
