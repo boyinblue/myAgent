@@ -519,17 +519,19 @@ class DashboardPiMetricsCardTest(unittest.TestCase):
         self.assertLess(dash.index('id="homeHealth"'), dash.index('id="homePiMetricsCard"'))
         self.assertLess(dash.index('id="homePiMetricsCard"'), dash.index('id="randomList"'))
 
-    def test_dashboard_card_has_badges_and_three_charts(self):
+    def test_dashboard_card_has_badges_and_details_link(self):
         dash = self._dashboard_html()
         for element_id in (
             'homePiTempBadge', 'homePiThrottleBadge', 'homePiVoltBadge', 'homePiPowerBadge',
-            'homePiFlags', 'homePiMetricsEmpty', 'homePiCharts', 'homePiMetricsMeta',
-            'homePiPowerBlock', 'homePiPowerNote',
+            'homePiFlags', 'homePiMetricsEmpty', 'homePiMetricsMeta',
         ):
             self.assertIn(f'id="{element_id}"', dash, element_id)
-        for canvas_id in ('homePiTempChart', 'homePiThrottleChart', 'homePiPowerChart'):
-            self.assertIn(f'<canvas id="{canvas_id}"></canvas>', dash, canvas_id)
-        self.assertIn("전력 · 입력 전압", dash)
+        self.assertIn("openPiMetricsDetails()", dash)
+        self.assertIn("자세히 (그래프) → 설정", dash)
+        # 3개 그래프는 Dashboard 중복을 없애고 Settings #piMetricsCard 한 곳에서만 그립니다
+        self.assertNotIn('<canvas id="homePi', dash)
+        for removed_id in ('homePiCharts', 'homePiPowerBlock', 'homePiPowerNote'):
+            self.assertNotIn(f'id="{removed_id}"', dash, removed_id)
 
     def test_settings_card_also_has_pmic_badges_and_chart(self):
         settings_start = TEMPLATE.index('id="tab-settings"')
@@ -540,11 +542,12 @@ class DashboardPiMetricsCardTest(unittest.TestCase):
         self.assertIn("전력 · 입력 전압", settings_html)
 
     def test_canvas_ids_are_distinct_between_tabs(self):
-        for canvas_id in ('piTempChart', 'piThrottleChart', 'piPowerChart',
-                          'homePiTempChart', 'homePiThrottleChart', 'homePiPowerChart'):
+        for canvas_id in ('piTempChart', 'piThrottleChart', 'piPowerChart'):
             self.assertEqual(TEMPLATE.count(f'<canvas id="{canvas_id}"></canvas>'), 1, canvas_id)
         all_canvas_ids = re.findall(r'<canvas id="([^"]+)"', TEMPLATE)
         self.assertEqual(len(all_canvas_ids), len(set(all_canvas_ids)))
+        for removed_id in ('homePiTempChart', 'homePiThrottleChart', 'homePiPowerChart'):
+            self.assertNotIn(removed_id, TEMPLATE)
 
     def test_single_api_fetch_shared_by_both_tabs(self):
         self.assertEqual(TEMPLATE.count("fetch('/api/health/pi-metrics')"), 1)
@@ -554,8 +557,11 @@ class DashboardPiMetricsCardTest(unittest.TestCase):
         badge_body = self._fn("renderPiMetricsBadges")
         self.assertIn("PI_METRICS_VIEWS[viewKey]", badge_body)
         for mapping in ('homePiTempBadge', 'homePiThrottleBadge', 'homePiVoltBadge', 'homePiPowerBadge',
-                        'homePiTempChart', 'homePiThrottleChart', 'homePiPowerChart', 'piVoltBadge', 'piPowerBadge'):
+                        'piTempChart', 'piThrottleChart', 'piPowerChart', 'piVoltBadge', 'piPowerBadge'):
             self.assertIn(mapping, TEMPLATE)
+        details_body = self._fn("openPiMetricsDetails")
+        self.assertIn("switchTab('settings')", details_body)
+        self.assertIn("getElementById('piMetricsCard')", details_body)
 
     def test_dashboard_tab_switching_and_interval_refresh(self):
         switch_body = self._fn("switchTab")
@@ -575,7 +581,6 @@ class DashboardPiMetricsCardTest(unittest.TestCase):
     def test_charts_have_no_animation_and_update_immediately(self):
         body = self._fn("drawPiMetricsCharts")
         self.assertIn("if (!isSettingsTabActive()) return;", body)
-        self.assertIn("isDashboardTabActive()", body)
         self.assertIn("piMetricsViewActive(viewKey)", body)
         self.assertIn("animation: false,", body)
         self.assertIn("animations: { colors: false, x: false, y: false },", body)

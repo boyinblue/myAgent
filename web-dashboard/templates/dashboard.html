@@ -764,6 +764,30 @@
       font-size: 13px;
     }
 
+    .tab-heading-compact { padding: 18px 30px 0; }
+    .tab-heading-compact h2 { font-size: 20px; }
+    .tab-heading-compact p { margin-top: 3px; font-size: 12.5px; }
+
+    /* Settings 탭 그룹 제목 (🩺 상태·운영 / 🔄 수집·자동화 / 🔐 관리자 전용) */
+    .settings-group-title {
+      margin: 26px 30px 10px;
+      padding: 0 0 8px;
+      border-bottom: 2px solid #e2e8f0;
+      font-size: 16px;
+      font-weight: 800;
+      color: #1f2937;
+      letter-spacing: -0.01em;
+    }
+    #tab-settings > .settings-group-title:first-of-type { margin-top: 12px; }
+    #tab-settings .settings-subheading { padding: 4px 30px 2px; }
+    #tab-settings .settings-subheading h3 { font-size: 15px; color: #334155; }
+    #tab-settings .settings-subheading p { margin-top: 2px; }
+
+    /* Dashboard 탭 🌡️ Pi 카드 아래: 메타 + 그래프는 설정에서 보기 링크 */
+    .pi-home-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+    .pi-home-foot .pi-metrics-meta { margin-top: 0; }
+    .pi-more-btn { padding: 4px 10px; font-size: 12px; white-space: nowrap; }
+
     /* Settings 탭: 서버 버전(배포 확인) */
     .git-info {
       display: flex;
@@ -951,13 +975,10 @@
     .pi-power-empty { margin-top: 10px; padding: 10px; border-radius: 8px; background: #f8fafc; color: #64748b; font-size: 12px; text-align: center; }
     .pi-power-empty[hidden] { display: none; }
     .pi-metrics-meta { margin-top: 8px; font-size: 11.5px; color: #94a3b8; }
-    /* Dashboard 탭 헬스체크 아래 미니 카드: Settings 카드와 같은 데이터를 작은 크기로 */
+    /* Dashboard 탭 헬스체크 아래 미니 카드: Settings 카드와 같은 데이터를 배지로만 작게 보여 줍니다 */
     .home-side .pi-metrics-card { margin: 0; padding: 14px 16px; background: #fff; }
     .home-side .pi-metrics-card .pi-metrics-head { margin-bottom: 8px; }
     .home-side .pi-metrics-card .pi-metrics-head h3 { color: #1f2937; }
-    .home-side .pi-metrics-card .pi-charts { grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); gap: 10px; }
-    .home-side .pi-metrics-card .pi-chart-block canvas { max-height: 140px; }
-    .home-side .pi-metrics-card .pi-chart-wide canvas { max-height: 130px; }
     .home-side .pi-metrics-card .pi-metrics-meta { margin-top: 6px; }
 
     .service-log-panel {
@@ -2040,7 +2061,6 @@
       /* Settings 탭 🌡️ 라즈베리파이 온도 · 쓰로틀: 좁은 화면에서는 두 그래프를 위아래로 */
       #tab-settings .pi-metrics-card { margin: 0 30px 14px; padding: 12px; }
       #tab-settings .pi-charts { grid-template-columns: minmax(0, 1fr); gap: 10px; }
-      .home-side .pi-metrics-card .pi-charts { grid-template-columns: minmax(0, 1fr); gap: 8px; }
       .pi-chart-block canvas { max-height: 170px; }
       /* Settings 탭 ⚡ PC 깨우기: 좁은 화면에서 여백·고급 설정·버튼을 1/2열로 정리 */
       #tab-settings .wol-panel { margin: 0 30px 20px; padding: 12px; }
@@ -2092,7 +2112,7 @@
           </span>
         </span>
       </h1>
-      <p>콘텐츠 크롤링 관리 및 통계</p>
+      <p>개인 아카이브 · 사진 · 서버 통합 관리</p>
       <div class="header-user" id="headerUser">
         <span class="user-badge" id="userBadge" title="로그인한 사용자">👤 <b id="userName">{{ current_user.username if current_user and current_user.source == 'env' else ((current_user.display_name or current_user.username) if current_user else '') }}</b>
         </span>
@@ -2101,15 +2121,19 @@
     </header>
 
     <nav class="primary-tabs" aria-label="대시보드 메뉴">
-      <button class="primary-tab active" data-tab="dashboard" onclick="switchTab('dashboard')">Dashboard</button>
-      <button class="primary-tab" data-tab="contents" onclick="switchTab('contents')">Contents</button>
-      <button class="primary-tab" data-tab="photos" onclick="switchTab('photos')">Photos</button>
-      <button class="primary-tab" data-tab="history" onclick="switchTab('history')">History</button>
-      <button class="primary-tab" data-tab="statistics" onclick="switchTab('statistics')">Statistics</button>
-      <button class="primary-tab" data-tab="settings" onclick="switchTab('settings')">Settings</button>
+      <button class="primary-tab active" data-tab="dashboard" onclick="switchTab('dashboard')">대시보드</button>
+      <button class="primary-tab" data-tab="contents" onclick="switchTab('contents')">콘텐츠</button>
+      <button class="primary-tab" data-tab="photos" onclick="switchTab('photos')">사진</button>
+      <button class="primary-tab" data-tab="history" onclick="switchTab('history')">연표</button>
+      <button class="primary-tab" data-tab="statistics" onclick="switchTab('statistics')">통계</button>
+      <button class="primary-tab" data-tab="settings" onclick="switchTab('settings')">설정</button>
     </nav>
 
     <section class="tab-panel active" id="tab-dashboard">
+      <div class="tab-heading tab-heading-compact">
+        <h2>대시보드</h2>
+        <p>오늘의 기록과 서버 상태를 한눈에 봅니다.</p>
+      </div>
       <div class="home-grid">
         <div class="discover-card">
           <div class="home-head"><h4>📅 N년 전 오늘 <span id="homeDate"></span></h4></div>
@@ -2126,7 +2150,7 @@
             <ul class="storage-list" id="storageList"><li class="home-empty">불러오는 중...</li></ul>
           </div>
           <div class="discover-card">
-            <div class="home-head"><h4>🩺 Health Check <span class="home-empty" id="homeHealthSummary"></span></h4>
+            <div class="home-head"><h4>🩺 서비스 상태 <span class="home-empty" id="homeHealthSummary"></span></h4>
               <div class="btns"><button type="button" id="homeHealthRefresh" onclick="loadHomeHealth(true)" style="display:none;">다시 검사</button>
                 <button type="button" onclick="switchTab('settings')">자세히</button></div></div>
             <ul class="home-health" id="homeHealth"><li class="home-empty">검사하는 중...</li></ul>
@@ -2143,31 +2167,19 @@
             </div>
             <div class="pi-flags" id="homePiFlags" hidden></div>
             <div class="pi-metrics-empty" id="homePiMetricsEmpty" hidden></div>
-            <div class="pi-charts" id="homePiCharts">
-              <div class="pi-chart-block">
-                <div class="pi-chart-label">CPU 온도 (°C)</div>
-                <canvas id="homePiTempChart"></canvas>
-              </div>
-              <div class="pi-chart-block">
-                <div class="pi-chart-label">쓰로틀 여부 (0 정상 · 1 제한/저전압)</div>
-                <canvas id="homePiThrottleChart"></canvas>
-              </div>
-              <div class="pi-chart-block pi-chart-wide" id="homePiPowerBlock">
-                <div class="pi-chart-label">전력 · 입력 전압 (W · V)</div>
-                <canvas id="homePiPowerChart"></canvas>
-              </div>
+            <div class="pi-home-foot">
+              <span class="pi-metrics-meta" id="homePiMetricsMeta">최근 24시간 · 60초 간격</span>
+              <button type="button" class="btn-ghost pi-more-btn" onclick="openPiMetricsDetails()">📈 자세히 (그래프) → 설정</button>
             </div>
-            <div class="pi-power-empty" id="homePiPowerNote" hidden></div>
-            <div class="pi-metrics-meta" id="homePiMetricsMeta">최근 24시간 · 60초 간격</div>
           </div>
           <div class="discover-card">
-            <div class="home-head"><h4>🎲 Random Post</h4>
+            <div class="home-head"><h4>🎲 랜덤 글</h4>
               <div class="btns"><button type="button" onclick="loadRandomPosts(true)">🔀 다시 뽑기</button>
                 <button type="button" onclick="loadRandomPosts(false, 1)">+ 더 보기</button></div></div>
             <ul class="discover-list" id="randomList"><li>불러오는 중...</li></ul>
           </div>
           <div class="discover-card">
-            <div class="home-head"><h4>🖼 Random Image / Video</h4>
+            <div class="home-head"><h4>🖼 랜덤 사진 · 동영상</h4>
               <div class="btns"><button type="button" onclick="loadRandomMedia()">🔀 다시 뽑기</button></div></div>
             <div class="photo-grid home-photos" id="randomMedia"><p class="home-empty">불러오는 중...</p></div>
           </div>
@@ -2176,6 +2188,10 @@
     </section>
 
     <section class="tab-panel" id="tab-contents">
+      <div class="tab-heading tab-heading-compact">
+        <h2>콘텐츠</h2>
+        <p>모아 둔 글 목록과 달력, 날짜별 기록을 봅니다.</p>
+      </div>
       <div class="controls">
         <div class="view-toggle">
           <button id="listModeBtn" class="active" onclick="switchView('list')">📝 리스트</button>
@@ -2283,7 +2299,7 @@
 
     <section class="tab-panel" id="tab-photos">
       <div class="tab-heading">
-        <h2>Photos</h2>
+        <h2>사진</h2>
         <p id="photoSummary">연결된 매체의 사진을 촬영일·카메라·폴더별로 봅니다.</p>
         <div id="photoStats" class="photo-stats"></div>
       </div>
@@ -2600,7 +2616,7 @@
 
     <section class="tab-panel" id="tab-history">
       <div class="tab-heading">
-        <h2>History</h2>
+        <h2>연표</h2>
         <p>우리 가족의 인생 연표입니다. 선은 한 사람·자동차의 시간, 점은 등록한 시점입니다.</p>
       </div>
       <div class="history-bar">
@@ -2611,11 +2627,11 @@
       </div>
       <div class="history-graph" id="historyGraph"><p class="home-empty">불러오는 중...</p></div>
     </section>
-    <div class="history-modal" id="historyModal" role="dialog" aria-modal="true" aria-label="History 편집" style="display:none;"></div>
+    <div class="history-modal" id="historyModal" role="dialog" aria-modal="true" aria-label="연표 편집" style="display:none;"></div>
 
     <section class="tab-panel" id="tab-statistics">
       <div class="tab-heading">
-        <h2>Statistics</h2>
+        <h2>통계</h2>
         <p>아카이브 규모와 플랫폼별 콘텐츠 분포입니다.</p>
       </div>
       <div class="stats-panel" id="statsPanel">
@@ -2636,9 +2652,10 @@
 
     <section class="tab-panel" id="tab-settings">
       <div class="tab-heading">
-        <h2>Settings</h2>
-        <p>연결된 서비스와 로컬 데이터 저장소의 상태를 확인합니다.</p>
+        <h2>설정</h2>
+        <p>서버 상태, 자동화 수집, 계정 및 운영 설정을 관리합니다.</p>
       </div>
+      <h3 class="settings-group-title">🩺 상태 · 운영</h3>
       <div class="git-info" id="gitInfo" data-server-git="{{ (server_git or {}) | tojson | forceescape }}">
         <span class="git-label">서버 버전</span>
         <code class="git-hash" id="gitHash">…</code>
@@ -2651,8 +2668,65 @@
         <span class="restart-server-status" id="restartServerStatus" role="status"></span>
         {% endif %}
       </div>
+      <div class="tab-heading settings-subheading">
+        <h3>서비스 상태</h3>
+        <p>서버와 연결된 서비스의 상태를 점검하고, 라즈베리파이 온도·쓰로틀·전압·전력 그래프를 봅니다.</p>
+      </div>
+      <div class="health-toolbar">
+        <span id="healthCheckedAt">아직 검사하지 않았습니다.</span>
+        <div class="health-toolbar-actions">
+          <button type="button" onclick="loadHealth()">상태 점검</button>
+          <button type="button" onclick="openServiceLog('google_drive', 'Google Drive')" style="background:#475569;">📄 상태 / Drive 로그</button>
+        </div>
+      </div>
+      <div class="pi-metrics-card" id="piMetricsCard">
+        <div class="pi-metrics-head">
+          <h3>🌡️ 라즈베리파이 온도 · 쓰로틀</h3>
+          <div class="pi-metrics-badges">
+            <span class="pi-badge" id="piTempBadge">측정 중...</span>
+            <span class="pi-badge" id="piThrottleBadge">측정 중...</span>
+            <span class="pi-badge" id="piVoltBadge">전압 —</span>
+            <span class="pi-badge" id="piPowerBadge">전력 —</span>
+          </div>
+        </div>
+        <div class="pi-flags" id="piFlags" hidden></div>
+        <div class="pi-metrics-empty" id="piMetricsEmpty" hidden></div>
+        <div class="pi-charts" id="piCharts">
+          <div class="pi-chart-block">
+            <div class="pi-chart-label">CPU 온도 (°C)</div>
+            <canvas id="piTempChart"></canvas>
+          </div>
+          <div class="pi-chart-block">
+            <div class="pi-chart-label">쓰로틀 여부 (0 정상 · 1 제한/저전압)</div>
+            <canvas id="piThrottleChart"></canvas>
+          </div>
+          <div class="pi-chart-block pi-chart-wide" id="piPowerBlock">
+            <div class="pi-chart-label">전력 · 입력 전압 (W · V)</div>
+            <canvas id="piPowerChart"></canvas>
+          </div>
+        </div>
+        <div class="pi-power-empty" id="piPowerNote" hidden></div>
+        <div class="pi-metrics-meta" id="piMetricsMeta">최근 24시간 · 60초 간격</div>
+      </div>
+      <div class="health-grid" id="healthGrid">
+        <div class="loading">Settings 탭을 열면 상태를 검사합니다.</div>
+      </div>
+      <div class="service-log-panel" id="serviceLogPanel" style="display:none;">
+        <div class="service-log-header">
+          <span id="serviceLogTitle">서비스 로그</span>
+          <div class="service-log-controls">
+            <button type="button" onclick="changeServiceLogLines(80)">80줄</button>
+            <button type="button" onclick="changeServiceLogLines(120)">120줄</button>
+            <button type="button" onclick="changeServiceLogLines(250)">250줄</button>
+            <button type="button" onclick="refreshServiceLog()" style="background:#0f766e;">새로고침</button>
+            <button type="button" onclick="closeServiceLog()" style="background:#64748b;">닫기</button>
+          </div>
+        </div>
+        <pre class="service-log-body" id="serviceLogBody">로그를 불러오는 중...</pre>
+      </div>
+      <h3 class="settings-group-title">🔄 수집 · 자동화</h3>
       <div class="tab-heading" style="padding-top:8px;">
-        <h3>Crawling</h3>
+        <h3>크롤링</h3>
         <p>콘텐츠 수집을 실행하고 진행 로그를 확인합니다.</p>
       </div>
       <div class="controls">
@@ -2758,6 +2832,8 @@
         </details>
       </div>
       {% endif %}
+
+      <h3 class="settings-group-title">🔐 관리자 전용</h3>
       {% if is_admin_user %}
       <div class="tab-heading" style="padding-top:8px;">
         <h3>👥 사용자 계정 관리</h3>
@@ -2787,58 +2863,7 @@
         <div id="geminiUsageTableWrap" class="gemini-usage-table-wrap"></div>
       </details>
       {% endif %}
-      <div class="health-toolbar">
-        <span id="healthCheckedAt">아직 검사하지 않았습니다.</span>
-        <div class="health-toolbar-actions">
-          <button type="button" onclick="loadHealth()">Health Check</button>
-          <button type="button" onclick="openServiceLog('google_drive', 'Google Drive')" style="background:#475569;">📄 Health / Drive 로그</button>
-        </div>
-      </div>
-      <div class="pi-metrics-card" id="piMetricsCard">
-        <div class="pi-metrics-head">
-          <h3>🌡️ 라즈베리파이 온도 · 쓰로틀</h3>
-          <div class="pi-metrics-badges">
-            <span class="pi-badge" id="piTempBadge">측정 중...</span>
-            <span class="pi-badge" id="piThrottleBadge">측정 중...</span>
-            <span class="pi-badge" id="piVoltBadge">전압 —</span>
-            <span class="pi-badge" id="piPowerBadge">전력 —</span>
-          </div>
-        </div>
-        <div class="pi-flags" id="piFlags" hidden></div>
-        <div class="pi-metrics-empty" id="piMetricsEmpty" hidden></div>
-        <div class="pi-charts" id="piCharts">
-          <div class="pi-chart-block">
-            <div class="pi-chart-label">CPU 온도 (°C)</div>
-            <canvas id="piTempChart"></canvas>
-          </div>
-          <div class="pi-chart-block">
-            <div class="pi-chart-label">쓰로틀 여부 (0 정상 · 1 제한/저전압)</div>
-            <canvas id="piThrottleChart"></canvas>
-          </div>
-          <div class="pi-chart-block pi-chart-wide" id="piPowerBlock">
-            <div class="pi-chart-label">전력 · 입력 전압 (W · V)</div>
-            <canvas id="piPowerChart"></canvas>
-          </div>
-        </div>
-        <div class="pi-power-empty" id="piPowerNote" hidden></div>
-        <div class="pi-metrics-meta" id="piMetricsMeta">최근 24시간 · 60초 간격</div>
-      </div>
-      <div class="health-grid" id="healthGrid">
-        <div class="loading">Settings 탭을 열면 상태를 검사합니다.</div>
-      </div>
-      <div class="service-log-panel" id="serviceLogPanel" style="display:none;">
-        <div class="service-log-header">
-          <span id="serviceLogTitle">서비스 로그</span>
-          <div class="service-log-controls">
-            <button type="button" onclick="changeServiceLogLines(80)">80줄</button>
-            <button type="button" onclick="changeServiceLogLines(120)">120줄</button>
-            <button type="button" onclick="changeServiceLogLines(250)">250줄</button>
-            <button type="button" onclick="refreshServiceLog()" style="background:#0f766e;">새로고침</button>
-            <button type="button" onclick="closeServiceLog()" style="background:#64748b;">닫기</button>
-          </div>
-        </div>
-        <pre class="service-log-body" id="serviceLogBody">로그를 불러오는 중...</pre>
-      </div>
+
     </section>
 
     <!-- 크롤링 모달 -->
@@ -2994,6 +3019,8 @@
       loadPiMetrics();
     } else if (tabName === 'contents') {
       if (!keywordState.loaded) loadKeywords();
+      loadCrawlStatus();
+      loadCrawlProgress();
     } else if (tabName === 'photos') {
       // 사진 관리 페이지에서 돌아왔으면 그 전에 보던 보기(전체·하루씩 등)로
       if (PHOTO_MANAGE_MODES.includes(photoState.mode)) setPhotoMode(photoBrowseMode());
@@ -3526,8 +3553,9 @@
     }
   }
 
-  // 🌡️ Settings 탭 Health Check + Dashboard 탭 미니 카드: 라즈베리파이 CPU 온도 · 쓰로틀(throttled) · PMIC 전력/입력 전압
-  // 두 화면 모두 같은 /api/health/pi-metrics 응답(piMetricsData) 하나를 받아 각자의 캔버스에 그립니다.
+  // 🌡️ Settings 탭 상태 카드 + Dashboard 탭 미니 카드: 라즈베리파이 CPU 온도 · 쓰로틀(throttled) · PMIC 전력/입력 전압
+  // 두 화면 모두 같은 /api/health/pi-metrics 응답(piMetricsData) 하나를 받아 배지를 채우고,
+  // 전체 그래프(온도·쓰로틀·전압·전력)는 Settings 탭의 #piMetricsCard 한 곳에서만 그립니다.
   const PI_METRICS_VIEWS = {
     settings: {
       tempBadge: 'piTempBadge', throttleBadge: 'piThrottleBadge', voltBadge: 'piVoltBadge', powerBadge: 'piPowerBadge',
@@ -3537,16 +3565,13 @@
     },
     home: {
       tempBadge: 'homePiTempBadge', throttleBadge: 'homePiThrottleBadge', voltBadge: 'homePiVoltBadge', powerBadge: 'homePiPowerBadge',
-      flags: 'homePiFlags', empty: 'homePiMetricsEmpty', charts: 'homePiCharts', meta: 'homePiMetricsMeta',
-      powerBlock: 'homePiPowerBlock', powerNote: 'homePiPowerNote',
-      canvasTemp: 'homePiTempChart', canvasThrottle: 'homePiThrottleChart', canvasPower: 'homePiPowerChart',
+      flags: 'homePiFlags', empty: 'homePiMetricsEmpty', meta: 'homePiMetricsMeta',
     },
   };
   const PI_METRICS_VIEW_KEYS = Object.keys(PI_METRICS_VIEWS);
   let piMetricsData = null;
   const piChartState = {
     settings: { temp: null, throttle: null, power: null },
-    home: { temp: null, throttle: null, power: null },
   };
   let piMetricsRaf = null;
   let piChartPoints = [];
@@ -3674,21 +3699,27 @@
 
   function drawPiMetricsChartsIfVisible() {
     if (!piMetricsData) return;
-    // 지금 보이는 탭(Settings 또는 Dashboard)의 그래프만 그립니다
-    PI_METRICS_VIEW_KEYS.forEach((viewKey) => {
-      if (piMetricsViewActive(viewKey)) drawPiMetricsCharts(viewKey);
-    });
+    // 그래프는 Settings 탭 카드 한 곳에서만 그립니다 (Dashboard 카드는 배지만 보여 줍니다)
+    if (isSettingsTabActive()) drawPiMetricsCharts('settings');
+  }
+
+  // Dashboard 탭 🌡️ 카드의 '자세히 (그래프) → 설정' 링크: 설정 탭을 열고 라즈베리파이 그래프 카드로 스크롤합니다
+  function openPiMetricsDetails() {
+    const scrollToCard = () => {
+      const card = document.getElementById('piMetricsCard');
+      if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    };
+    if (isSettingsTabActive()) { scrollToCard(); return; }
+    switchTab('settings');
+    // 설정 탭이 바로 열렸을 때만(관리자 인증 필요) 조금 뒤에 카드로 스크롤합니다
+    requestAnimationFrame(() => requestAnimationFrame(() => { if (isSettingsTabActive()) scrollToCard(); }));
   }
 
   function drawPiMetricsCharts(viewKey = 'settings') {
-    // 숨김 탭(display: none)에서 그리면 캔버스 폭이 0이 되므로 그 탭이 보일 때만 그립니다
-    if (viewKey === 'settings') {
-      if (!isSettingsTabActive()) return;
-    } else if (!isDashboardTabActive()) {
-      return;
-    }
+    // 숨김 탭(display: none)에서 그리면 캔버스 폭이 0이 되므로 설정 탭이 보일 때만 그립니다
+    if (!isSettingsTabActive()) return;
     const view = PI_METRICS_VIEWS[viewKey];
-    if (!view) return;
+    if (!view || !view.canvasTemp) return;
     const data = piMetricsData;
     if (!data) return;
     const points = data.points || [];
@@ -4263,7 +4294,10 @@
   function ensureCrawlProgressPolling(shouldRun) {
     if (shouldRun) {
       if (!crawlProgressTimer) {
-        crawlProgressTimer = setInterval(loadCrawlProgress, 5000);
+        crawlProgressTimer = setInterval(() => {
+          if (shouldPollCrawl()) loadCrawlProgress();
+          else ensureCrawlProgressPolling(false);
+        }, 5000);
       }
       loadCrawlProgress();
       return;
@@ -4272,6 +4306,18 @@
       clearInterval(crawlProgressTimer);
       crawlProgressTimer = null;
     }
+  }
+
+  // 크롤링 상태·진행 로그는 관리자이거나 그 내용을 보여 주는 탭(설정·콘텐츠)을 보고 있을 때만 요청합니다
+  function shouldPollCrawl() {
+    return !!window.dashboardAdminAuthenticated || isSettingsTabActive()
+      || !!document.getElementById('tab-contents')?.classList.contains('active');
+  }
+
+  function refreshCrawlPolling() {
+    if (!shouldPollCrawl()) return;
+    loadCrawlStatus();
+    loadCrawlProgress();
   }
 
   function setCrawlProgressCollapsed(collapsed, persist = true) {
@@ -9644,9 +9690,8 @@
   setCrawlProgressCollapsed(localStorage.getItem('crawlProgressCollapsed') === 'true', false);
   switchView('list');
   loadPosts(1);
-  loadCrawlStatus();
-  loadCrawlProgress();
-  crawlStatusTimer = setInterval(loadCrawlStatus, 15000);
+  refreshCrawlPolling();
+  crawlStatusTimer = setInterval(refreshCrawlPolling, 15000);
 </script>
 <script src="{{ url_for('static', filename='history.js') }}"></script>
 <script src="{{ url_for('static', filename='backup.js') }}"></script>
