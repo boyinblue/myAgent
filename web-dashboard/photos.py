@@ -82,6 +82,10 @@ IMPRESSIONS_MAX = 500        # 한 요청에 받을 최대 사진 수
 
 SENSITIVE_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.sensitive = 1)"
 HIDDEN_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.hidden = 1)"
+# 살아 있는 파일 행이 하나라도 있는지 / 스캔에서 사라져 missing = 1 로 남은 파일 행이 있는지
+LIVE_FILE_SQL = "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"
+MISSING_FILE_SQL = "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 1)"
+MISSING_FILTER_VALUES = ("missing", "disconnected")
 ROTATION_SQL = "COALESCE((SELECT fl.rotation FROM photo_flags fl WHERE fl.sha256 = p.sha256), 0)"
 SIMILAR_FILTER_DISTANCE = 6   # '비슷한 사진 있음' 필터 기준 (비슷한 사진 화면의 기본값과 같음)
 # 최근 업데이트: 파일이 외장하드에 들어오거나 옮겨지거나 이름이 바뀐 때 (파일 ctime) 가 최근인 것부터
@@ -178,6 +182,23 @@ def _hidden_forbidden():
     return None
 
 
+def _filters_missing():
+    """조건 필터(has)에 로컬에 없는 파일(missing · disconnected)이 들어 있는지. 관리자만 쓸 수 있습니다."""
+    if not has_request_context():
+        return False
+    values = [c.strip() for c in (request.args.get("has") or "").split(",")]
+    return any(v in MISSING_FILTER_VALUES for v in values)
+
+
+def _missing_forbidden():
+    """has=missing(또는 disconnected) 요청은 관리자만. 비관리자는 403 admin_required."""
+    if not has_request_context():
+        return None
+    if _filters_missing() and not _auth["is_admin"]():
+        return _admin_required()
+    return None
+
+
 def _sensitive_forbidden():
     """sensitive_only=1 · has=sensitive 요청은 관리자만 (2차 비밀번호 없음). 비관리자는 403 admin_required."""
     if not has_request_context():
@@ -259,9 +280,15 @@ def _filters(ignore_year=False):
                          OR p.subtitle LIKE ?)""")
         params += [f"%{a['q']}%"] * 9
     if a.get("tag"):
-        # 태그 필터는 커버링 인덱스 idx_photo_tags_tag_sha(tag, sha256)에서 바로 sha256 을 뽑습니다
-        where.append("p.sha256 IN (SELECT sha256 FROM photo_tags WHERE tag = ?)")
-        params.append(a["tag"].strip().lower())
+        # 태그 필터: 보통 소문자로 저장된 태그를 커버링 인덱스에서 바로 뽑습니다.
+        # 사람 이름 태그(source='face', 예: 'Person A')는 대소문자가 그대로 저장되므로 LOWER 로도 찾고,
+        # 같은 이름의 등록 인물(face) 사진도 함께 찾습니다 (사진 뷰어의 인물 이름 클릭 → 인물 태그 보기).
+        tag_l = a["tag"].strip().lower()
+        where.append("(p.sha256 IN (SELECT sha256 FROM photo_tags WHERE tag = ?)"
+                     " OR p.sha256 IN (SELECT sha256 FROM photo_tags WHERE LOWER(tag) = ?)"
+                     " OR p.sha256 IN (SELECT pf2.sha256 FROM photo_faces pf2 JOIN people pe ON pe.id = pf2.person_id"
+                     " WHERE LOWER(pe.name) = ? AND COALESCE(pf2.ignored, 0) = 0))")
+        params += [tag_l, tag_l, tag_l]
     # 날짜 범위 (YYYY-MM-DD). 촬영일이 없으면 파일 이름·수정일로 짐작한 날짜로 찾습니다.
     for key, op in (("from", ">="), ("to", "<=")):
         v = (a.get(key) or "").strip()
@@ -314,6 +341,11 @@ def _filters(ignore_year=False):
             where.append(SENSITIVE_SQL)   # 권한(관리자)은 api_photos·api_photo_geo 가 먼저 확인합니다
         elif cond == "hidden":
             where.append(HIDDEN_SQL)      # 권한(관리자)은 api_photos·api_photo_neighbors·api_photo_geo·api_photo_days 가 먼저 확인합니다
+        elif cond == "missing":
+            where.append(MISSING_FILE_SQL)   # 권한(관리자)은 api_photos·api_photo_neighbors·api_photo_geo·api_photo_days 가 먼저 확인합니다
+        elif cond == "disconnected":
+            # 살아 있는 원본이 하나도 없고 사라진 파일 행만 남은 사진
+            where.append(f"({MISSING_FILE_SQL} AND NOT {LIVE_FILE_SQL})")
     if a.get("gps") == "1":
         where.append("p.gps_latitude IS NOT NULL")
     return where, params
@@ -371,6 +403,13 @@ def _photo_summaries(conn, rows, admin, weights=None):
                 f"""SELECT f.photo_id, f.rel_path, m.name AS media FROM photo_files f JOIN media m ON m.id = f.media_id
                     WHERE f.missing = 0 AND f.photo_id IN ({','.join('?' * len(chunk))}) ORDER BY f.id""", chunk):
             first_file.setdefault(f["photo_id"], (f["media"], f["rel_path"]))
+    missing_files = {}   # 사진마다 missing = 1 인 파일 행 (디스크에서 사라진 사본 — disconnected 배지·DB 정리용)
+    for chunk in _chunks(ids):
+        for f in conn.execute(
+                f"""SELECT f.id, f.photo_id, f.rel_path, m.name AS media FROM photo_files f JOIN media m ON m.id = f.media_id
+                    WHERE f.missing = 1 AND f.photo_id IN ({','.join('?' * len(chunk))}) ORDER BY f.id""", chunk):
+            missing_files.setdefault(f["photo_id"], []).append(
+                {"file_id": f["id"], "media": f["media"], "rel_path": f["rel_path"]})
     notes = {}
     for chunk in _chunks(shas):
         for sha, note in conn.execute(
@@ -385,6 +424,10 @@ def _photo_summaries(conn, rows, admin, weights=None):
     items = []
     for row in rows:
         media, rel_path = first_file.get(row["id"], (None, None))
+        mis = missing_files.get(row["id"], [])
+        live_count = int(row["file_count"] or 0)
+        # 살아 있는 사본이 없으면 missing 파일 경로로 파일 이름·폴더 제목을 대신합니다
+        label_rel = rel_path or (mis[0]["rel_path"] if mis else None)
         item = {
             "id": row["id"],
             "taken_at": row["taken_at"],
@@ -392,9 +435,15 @@ def _photo_summaries(conn, rows, admin, weights=None):
             "height": row["height"],
             "camera": row["camera_model"],
             "size_bytes": row["size_bytes"],
-            "file_count": row["file_count"],
+            "file_count": live_count,
+            "has_live_file": live_count > 0,
+            "missing_file_count": len(mis),
+            "missing_file_ids": [m["file_id"] for m in mis],
+            "missing_files": mis,
+            # 로컬에 살아 있는 원본이 하나도 없고 사라진 파일 행만 남은 사진
+            "disconnected": bool(mis) and live_count == 0,
             "path": f"{media}:{rel_path}" if media is not None else None,
-            "file_name": rel_path.rsplit("/", 1)[-1] if rel_path else None,
+            "file_name": label_rel.rsplit("/", 1)[-1] if label_rel else None,
             "sharpness": row["sharpness"],
             "rotation": row["rotation"] or 0,
             "liked": bool(row["liked"]),
@@ -403,7 +452,7 @@ def _photo_summaries(conn, rows, admin, weights=None):
             "hidden": bool(row["hidden"]),
             "media_type": row["media_type"],
             "duration": row["duration"],
-            "label": _label_from(notes.get(row["sha256"]), rel_path, tags.get(row["sha256"])),
+            "label": _label_from(notes.get(row["sha256"]), label_rel, tags.get(row["sha256"])),
         }
         if admin:
             item["sensitive"] = bool(row["sensitive"])
@@ -744,6 +793,10 @@ def api_photos():
     denied = _sensitive_forbidden()
     if denied:
         return denied
+    # 🔌 로컬에 없는 파일(has=missing) 조건도 관리자만 (사라진 파일 행을 보고 DB 정리할 수 있게)
+    denied = _missing_forbidden()
+    if denied:
+        return denied
     conn, cfg = _db()
     if conn is None:
         return jsonify({"items": [], "total": 0})
@@ -751,7 +804,10 @@ def api_photos():
         page = max(1, request.args.get("page", 1, type=int))
         per_page = min(PER_PAGE_MAX, max(1, request.args.get("per_page", 60, type=int)))
         where, params = _filters()
-        where += [_visibility_clause(), "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"]
+        where += [_visibility_clause()]
+        # 기본 목록은 살아 있는 파일이 있는 사진만. has=missing 이면 사라진 파일만 남은 사진까지 보여 줍니다
+        if not _filters_missing():
+            where.append(LIVE_FILE_SQL)
         if request.args.get("sensitive_only") == "1":
             where.append(SENSITIVE_SQL)   # 민감 사진만 모아 보기 (권한은 위에서 확인했습니다)
         if request.args.get("hidden_only") == "1":
@@ -836,6 +892,9 @@ def api_photo_neighbors(photo_id):
     denied = _sensitive_forbidden()
     if denied:
         return denied
+    denied = _missing_forbidden()
+    if denied:
+        return denied
     order = "desc" if request.args.get("order") == "desc" else "asc"
     conn, _ = _db()
     if conn is None:
@@ -845,7 +904,9 @@ def api_photo_neighbors(photo_id):
         if row is None:
             return jsonify({"error": "not found"}), 404
         where, params = _filters()
-        where += [_visibility_clause(), "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"]
+        where += [_visibility_clause()]
+        if not _filters_missing():
+            where.append(LIVE_FILE_SQL)
         if request.args.get("sensitive_only") == "1":
             where.append(SENSITIVE_SQL)
         if request.args.get("hidden_only") == "1":
@@ -976,12 +1037,17 @@ def api_photo_geo():
     denied = _sensitive_forbidden()   # 조건: 🔒 민감 사진은 관리자만 지도에도 표시합니다
     if denied:
         return denied
+    denied = _missing_forbidden()
+    if denied:
+        return denied
     conn, _ = _db()
     if conn is None:
         return jsonify({"total": 0, "points": []})
     try:
         where, params = _filters()
-        where += [_visibility_clause(), "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"]
+        where += [_visibility_clause()]
+        if not _filters_missing():
+            where.append(LIVE_FILE_SQL)
         where_sql = " AND ".join(where)
         total = conn.execute(f"SELECT COUNT(*) FROM photos p WHERE {where_sql}", params).fetchone()[0]
         # (0, 0) 은 위치를 못 잡은 기기가 넣는 값이라 뺍니다
@@ -1120,6 +1186,11 @@ def api_photo_detail(photo_id):
             """SELECT f.id, f.media_id, m.name AS media, f.rel_path, f.size_bytes, f.modified_at, f.missing
                FROM photo_files f JOIN media m ON m.id = f.media_id WHERE f.photo_id = ? ORDER BY f.missing, m.name""",
             (photo_id,))]
+        missing_files = [f for f in detail["files"] if f["missing"]]
+        detail["has_live_file"] = any(not f["missing"] for f in detail["files"])
+        detail["missing_file_count"] = len(missing_files)
+        detail["missing_file_ids"] = [f["id"] for f in missing_files]
+        detail["disconnected"] = bool(missing_files) and not detail["has_live_file"]
         detail.update(_user_notes(conn, row["sha256"]))
         ai = photo_ai.photo_ai_info(conn, row["sha256"])
         if ai:  # 사람이 붙인 태그는 '내 메모' 쪽에 따로 보여줍니다
@@ -2987,6 +3058,9 @@ def api_photo_days():
     denied = _sensitive_forbidden()
     if denied:
         return denied
+    denied = _missing_forbidden()
+    if denied:
+        return denied
     conn, _ = _db()
     if conn is None:
         return jsonify({"days": [], "total": 0, "years": []})
@@ -2995,7 +3069,9 @@ def api_photo_days():
         per_page = min(140, max(7, request.args.get("per_page", 70, type=int)))
         year = (request.args.get("year") or "").strip()
         year = year if re.fullmatch(r"\d{4}", year) else ""   # 네 자리 연도만 인정 (빈 값·all·잘못된 값은 모든 해)
-        visibility = [_visibility_clause(), "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"]
+        visibility = [_visibility_clause()]
+        if not _filters_missing():
+            visibility.append(LIVE_FILE_SQL)
         where, params = _filters(ignore_year=True)
         where += visibility
         if year:

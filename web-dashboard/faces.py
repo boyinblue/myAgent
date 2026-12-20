@@ -664,6 +664,62 @@ def api_faces_group():
     })
 
 
+@bp.route("/api/faces/photo/<int:photo_id>")
+def api_faces_photo(photo_id):
+    """사진 뷰어의 얼굴 호버 박스·인물 태그 이동용 — 한 사진에 검출·저장된 얼굴 목록 (관리자 전용).
+
+    photo_faces.ignored = 1 은 제외합니다. bbox 는 사진이 보이는 방향(EXIF 회전 + 대시보드 보기 회전)을
+    반영한 정규화 좌표(0..1)이고, width·height 는 그 방향 기준 사진 크기(img_w·img_h 와 같음)입니다
+    (기존 #facePreviewModal 의 facePreviewBboxPct 와 같은 기준).
+    민감·숨김 사진은 사진 상세와 같은 규칙(show_sensitive=1 등)으로 볼 수 있을 때만 돌려줍니다.
+    """
+    denied = _require_admin()
+    if denied:
+        return denied
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        prow = photos_api._get_visible_photo(conn, photo_id)
+        if prow is None:
+            return jsonify({"error": "not found"}), 404
+        sha = prow["sha256"]
+        rotation = int(prow["rotation"] or 0) % 360
+        orientation = int(prow["orientation"] or 1)
+        w, h = _oriented_size(prow["width"], prow["height"], orientation, rotation)
+        rows = _fetch_face_rows(conn, "pf.sha256 = ?", (sha,))
+        files = _file_info_map(conn, [photo_id])
+        info = files.get(int(photo_id))
+        faces = []
+        for r in rows:
+            item = _face_payload(r, info)   # bbox·person_id·person_name·cluster_id·crop_url 등
+            item["photo_id"] = int(photo_id)
+            item["img_w"] = w
+            item["img_h"] = h
+            item["orientation"] = orientation
+            item["rotation"] = rotation
+            item["labeled"] = bool(item.get("person_name"))
+            item["ignored"] = False
+            faces.append(item)
+    finally:
+        conn.close()
+    return jsonify({
+        "ok": True,
+        "photo_id": int(photo_id),
+        "sha256": sha,
+        "width": w,
+        "height": h,
+        "img_w": w,
+        "img_h": h,
+        "raw_width": prow["width"],
+        "raw_height": prow["height"],
+        "orientation": orientation,
+        "rotation": rotation,
+        "count": len(faces),
+        "faces": faces,
+    })
+
+
 # ---------------------------------------------------------------- 얼굴 크롭
 
 def _photo_source(conn, cfg, sha256):
