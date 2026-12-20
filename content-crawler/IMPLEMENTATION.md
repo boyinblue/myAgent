@@ -174,8 +174,7 @@ python main.py --schedule
     "github_pages": {
       "enabled": true,
       "blogs": [
-        {"name": "boyinblue", "blog_url": "https://boyinblue.github.io", ...},
-        {"name": "esregnet0409", "blog_url": "https://esregnet0409.github.io", ...}
+        {"name": "boyinblue", "blog_url": "https://boyinblue.github.io", ...}
       ]
     },
     "youtube": {

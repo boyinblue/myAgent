@@ -66,11 +66,6 @@ GOOGLE_API_KEY=your_api_key_here
       "name": "boyinblue",
       "blog_url": "https://boyinblue.github.io",
       "request_interval_seconds": 1.0
-    },
-    {
-      "name": "esregnet0409",
-      "blog_url": "https://esregnet0409.github.io",
-      "request_interval_seconds": 1.0
     }
   ]
 }

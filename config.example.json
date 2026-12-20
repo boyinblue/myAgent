@@ -88,12 +88,6 @@
           "name": "boyinblue-GitHubPages",
           "blog_url": "https://boyinblue.github.io",
           "request_interval_seconds": 1.0
-        },
-        {
-          "platform_type": "GitHubPages",
-          "name": "esregnet0409-GitHubPages",
-          "blog_url": "https://esregnet0409.github.io",
-          "request_interval_seconds": 1.0
         }
       ]
     }
