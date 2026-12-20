@@ -557,7 +557,7 @@ def _face_photo(conn):
             return None
         row = conn.execute(
             f"""SELECT p.id FROM photo_faces f JOIN photos p ON p.sha256 = f.sha256
-                WHERE NOT {photos.SENSITIVE_SQL} AND NOT {photos.HIDDEN_SQL}
+                WHERE COALESCE(f.ignored, 0) = 0 AND NOT {photos.SENSITIVE_SQL} AND NOT {photos.HIDDEN_SQL}
                 ORDER BY f.id DESC LIMIT 1""").fetchone()
         return row["id"] if row else None
     except Exception:

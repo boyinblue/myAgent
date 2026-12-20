@@ -422,6 +422,7 @@ CREATE TABLE IF NOT EXISTS photo_faces (
     person_id INTEGER,
     cluster_id INTEGER,
     source TEXT DEFAULT 'auto',     -- auto | manual
+    ignored INTEGER NOT NULL DEFAULT 0,   -- 1이면 얼굴 아님(무시) — 클러스터·인물 목록·통계에서 제외, 행은 남겨 재스캔에 다시 나오지 않게 함
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -449,6 +450,8 @@ CREATE INDEX IF NOT EXISTS idx_photo_faces_sha ON photo_faces(sha256);
 CREATE INDEX IF NOT EXISTS idx_photo_faces_person ON photo_faces(person_id);
 CREATE INDEX IF NOT EXISTS idx_photo_faces_cluster ON photo_faces(cluster_id);
 CREATE INDEX IF NOT EXISTS idx_photo_tags_tag ON photo_tags(tag);
+-- 태그 필터(p.sha256 IN (SELECT sha256 FROM photo_tags WHERE tag = ?))와 태그별 보기 집계를 커버링 인덱스로 처리
+CREATE INDEX IF NOT EXISTS idx_photo_tags_tag_sha ON photo_tags(tag, sha256);
 CREATE INDEX IF NOT EXISTS idx_photo_links_sha ON photo_links(sha256);
 CREATE INDEX IF NOT EXISTS idx_photo_trash_batch ON photo_trash(batch);
 CREATE INDEX IF NOT EXISTS idx_photo_trash_sha ON photo_trash(sha256);
@@ -570,6 +573,10 @@ def migrate(conn):
     rule_cols = {r[1] for r in conn.execute("PRAGMA table_info(hidden_folder_rules)")}
     if rule_cols and "action" not in rule_cols:
         conn.execute("ALTER TABLE hidden_folder_rules ADD COLUMN action TEXT NOT NULL DEFAULT 'hide'")
+    # 예전 photo_faces 테이블에는 무시(ignored) 컬럼이 없으므로 기본값 0 으로 추가합니다.
+    face_cols = {r[1] for r in conn.execute("PRAGMA table_info(photo_faces)")}
+    if face_cols and "ignored" not in face_cols:
+        conn.execute("ALTER TABLE photo_faces ADD COLUMN ignored INTEGER NOT NULL DEFAULT 0")
     conn.commit()
 
 

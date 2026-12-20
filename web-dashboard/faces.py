@@ -187,7 +187,8 @@ def _auto_cluster_after_scan(faces_found):
             pass
         if int(faces_found or 0) <= 0:
             row = conn.execute(
-                "SELECT 1 FROM photo_faces WHERE person_id IS NULL AND cluster_id IS NULL LIMIT 1"
+                "SELECT 1 FROM photo_faces WHERE person_id IS NULL AND cluster_id IS NULL "
+                "AND COALESCE(ignored, 0) = 0 LIMIT 1"
             ).fetchone()
             if row is None:
                 return None
@@ -371,7 +372,7 @@ def _face_select_sql(where_sql):
                LEFT JOIN photos p ON p.id = (SELECT id FROM photos WHERE sha256 = pf.sha256 ORDER BY id LIMIT 1)
                LEFT JOIN photo_flags fl ON fl.sha256 = pf.sha256
                LEFT JOIN people pe ON pe.id = pf.person_id
-               WHERE {where_sql}
+               WHERE ({where_sql}) AND COALESCE(pf.ignored, 0) = 0
                ORDER BY COALESCE(pf.score, 0) DESC, pf.id ASC"""
 
 
@@ -444,7 +445,8 @@ def _face_payload_map(conn, face_ids):
 
 def _samples(conn, where_sql, params, limit=CLUSTERS_SAMPLE_COUNT):
     rows = conn.execute(
-        f"SELECT id FROM photo_faces WHERE {where_sql} ORDER BY COALESCE(score, 0) DESC, id ASC LIMIT ?",
+        f"SELECT id FROM photo_faces WHERE ({where_sql}) AND COALESCE(ignored, 0) = 0 "
+        f"ORDER BY COALESCE(score, 0) DESC, id ASC LIMIT ?",
         (*params, int(limit))).fetchall()
     return [int(r[0]) for r in rows]
 
@@ -518,7 +520,7 @@ def api_faces_clusters():
         rows = conn.execute(
             """SELECT cluster_id, COUNT(*) AS face_count, COUNT(DISTINCT sha256) AS photo_count
                FROM photo_faces
-               WHERE person_id IS NULL AND cluster_id IS NOT NULL
+               WHERE person_id IS NULL AND cluster_id IS NOT NULL AND COALESCE(ignored, 0) = 0
                GROUP BY cluster_id
                HAVING COUNT(DISTINCT sha256) >= ?
                ORDER BY photo_count DESC, face_count DESC, cluster_id ASC
@@ -552,7 +554,7 @@ def api_faces_people():
         rows = conn.execute(
             """SELECT pe.id, pe.name, pe.note, pe.created_at, pe.updated_at,
                       COUNT(pf.id) AS face_count, COUNT(DISTINCT pf.sha256) AS photo_count
-               FROM people pe LEFT JOIN photo_faces pf ON pf.person_id = pe.id
+               FROM people pe LEFT JOIN photo_faces pf ON pf.person_id = pe.id AND COALESCE(pf.ignored, 0) = 0
                GROUP BY pe.id
                ORDER BY photo_count DESC, face_count DESC, pe.name ASC""").fetchall()
         people = []
@@ -615,7 +617,7 @@ def api_faces_group():
         if cluster_id is not None:
             row = conn.execute(
                 """SELECT COUNT(*) AS face_count, COUNT(DISTINCT sha256) AS photo_count
-                   FROM photo_faces WHERE cluster_id = ? AND person_id IS NULL""",
+                   FROM photo_faces WHERE cluster_id = ? AND person_id IS NULL AND COALESCE(ignored, 0) = 0""",
                 (cluster_id,)).fetchone()
             total = int(row["face_count"] or 0)
             if total == 0:
@@ -630,12 +632,14 @@ def api_faces_group():
             if prow is None:
                 return jsonify({"error": "사람을 찾을 수 없습니다"}), 404
             person_name = prow["name"]
-            total = int(conn.execute("SELECT COUNT(*) FROM photo_faces WHERE person_id = ?",
-                                     (person_id,)).fetchone()[0] or 0)
+            total = int(conn.execute(
+                "SELECT COUNT(*) FROM photo_faces WHERE person_id = ? AND COALESCE(ignored, 0) = 0",
+                (person_id,)).fetchone()[0] or 0)
             kind = "person"
             label = f"등록 인물 · {person_name}"
             photo_count = int(conn.execute(
-                "SELECT COUNT(DISTINCT sha256) FROM photo_faces WHERE person_id = ?",
+                "SELECT COUNT(DISTINCT sha256) FROM photo_faces WHERE person_id = ? "
+                "AND COALESCE(ignored, 0) = 0",
                 (person_id,)).fetchone()[0] or 0)
             where_sql, where_args = "pf.person_id = ?", (person_id,)
         rows = _fetch_face_rows(conn, where_sql, where_args, limit=limit, offset=offset)
@@ -1112,9 +1116,11 @@ def api_faces_cluster():
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
         res = pf.cluster_unassigned_faces(conn, threshold)
-        total_faces = int(conn.execute("SELECT COUNT(*) FROM photo_faces").fetchone()[0])
+        total_faces = int(conn.execute(
+            "SELECT COUNT(*) FROM photo_faces WHERE COALESCE(ignored, 0) = 0").fetchone()[0])
         unassigned = int(conn.execute(
-            "SELECT COUNT(*) FROM photo_faces WHERE person_id IS NULL").fetchone()[0])
+            "SELECT COUNT(*) FROM photo_faces WHERE person_id IS NULL AND COALESCE(ignored, 0) = 0"
+        ).fetchone()[0])
     finally:
         conn.close()
     assigned = int(res.get("clustered") or 0)
@@ -1194,6 +1200,78 @@ def api_faces_person_update(person_id):
         return jsonify({"error": str(exc)}), 400
     except sqlite3.IntegrityError as exc:
         return jsonify({"error": f"이미 같은 이름이 있습니다: {exc}"}), 409
+    finally:
+        conn.close()
+    _invalidate()
+    return jsonify({"ok": True, "success": True, **res})
+
+
+@bp.route("/api/faces/<int:face_id>/unassign", methods=["POST"])
+def api_faces_unassign(face_id):
+    """얼굴 하나를 지금 붙은 사람·그룹에서 떼어 미분류로 되돌립니다 (관리자 전용).
+    person_id·cluster_id 를 NULL 로, ignored=0 으로 바꾸고 그 사진의 source='face' 태그를 다시 맞춥니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        res = pf.unassign_face(conn, face_id)
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    finally:
+        conn.close()
+    _invalidate()
+    return jsonify({"ok": True, "success": True, **res})
+
+
+@bp.route("/api/faces/<int:face_id>/move", methods=["POST"])
+def api_faces_move(face_id):
+    """얼굴 하나를 다른 등록 인물(person_id)로 옮깁니다 (관리자 전용). body: {person_id}."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"error": "잘못된 요청입니다"}), 400
+    if "person_id" not in body or body.get("person_id") is None:
+        return jsonify({"error": "person_id 가 필요합니다"}), 400
+    if isinstance(body.get("person_id"), bool):
+        return jsonify({"error": "person_id 가 올바르지 않습니다"}), 400
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        res = pf.move_face_to_person(conn, face_id, body.get("person_id"))
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    finally:
+        conn.close()
+    _invalidate()
+    return jsonify({"ok": True, "success": True, **res})
+
+
+@bp.route("/api/faces/<int:face_id>/ignore", methods=["POST"])
+def api_faces_ignore(face_id):
+    """얼굴 하나를 '얼굴 아님'으로 무시합니다 (관리자 전용).
+    ignored=1, person_id=NULL, cluster_id=NULL — 그룹·사람 목록·통계에서 빠지고 다시 스캔해도 같은 자리는 되살리지 않습니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        res = pf.ignore_face(conn, face_id)
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
     finally:
         conn.close()
     _invalidate()

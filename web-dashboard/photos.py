@@ -54,6 +54,12 @@ _facets_cache = {}       # (민감 사진 포함 여부, DB 서명) -> (만료 �
 _facets_lock = threading.Lock()
 FACETS_TTL = 30          # 초
 FACETS_KEEP = 8          # 캐시에 남겨 둘 항목 수
+# 태그별 보기(api_photo_tags)는 태그·표지 사진 집계라 무겁습니다. 보이는 범위(민감·숨김 포함 여부)와
+# DB 서명으로 키를 잡아 잠깐 재사용하고, 쓰기 API 에서 _invalidate_caches() 가 바로 비웁니다.
+_tags_cache = {}         # (가시성 조건, DB 서명) -> (만료 시각, 태그 목록)
+_tags_lock = threading.Lock()
+TAGS_TTL = 30            # 초
+TAGS_KEEP = 8            # 캐시에 남겨 둘 항목 수
 
 # ---- 선호도 가중치 (노출수·클릭수·좋아요 → 베이지안 평균) ----
 # 흔한 태그가 단순 합산으로 1등이 되거나, 사진 1장짜리 희귀 태그가 클릭 1번으로 100% 1등이 되지 않도록
@@ -253,7 +259,8 @@ def _filters(ignore_year=False):
                          OR p.subtitle LIKE ?)""")
         params += [f"%{a['q']}%"] * 9
     if a.get("tag"):
-        where.append("EXISTS (SELECT 1 FROM photo_tags t WHERE t.sha256 = p.sha256 AND t.tag = ?)")
+        # 태그 필터는 커버링 인덱스 idx_photo_tags_tag_sha(tag, sha256)에서 바로 sha256 을 뽑습니다
+        where.append("p.sha256 IN (SELECT sha256 FROM photo_tags WHERE tag = ?)")
         params.append(a["tag"].strip().lower())
     # 날짜 범위 (YYYY-MM-DD). 촬영일이 없으면 파일 이름·수정일로 짐작한 날짜로 찾습니다.
     for key, op in (("from", ">="), ("to", "<=")):
@@ -524,11 +531,18 @@ def _invalidate_weight_cache():
         _tag_weights_cache.clear()
 
 
+def _invalidate_tags_cache():
+    """태그·표시·숨김·민감 사진이 바뀌어 태그별 보기 집계가 달라졌을 때 부릅니다."""
+    with _tags_lock:
+        _tags_cache.clear()
+
+
 def _invalidate_caches():
-    """DB 를 바꿈: 비슷한 사진 목록과 필터 숫자·선택지 캐시를 함께 비웁니다."""
+    """DB 를 바꿈: 비슷한 사진 목록과 필터 숫자·선택지·태그 목록 캐시를 함께 비웁니다."""
     _similar_cache.clear()
     _invalidate_facets()
     _invalidate_weight_cache()
+    _invalidate_tags_cache()
 
 
 def _global_ctr(conn):
@@ -2896,25 +2910,41 @@ def api_photo_days():
 
 @bp.route("/api/photos/tags")
 def api_photo_tags():
-    """태그별 보기: 태그마다 사진 수, 표지 사진(좋아요 → 최근 촬영 순), 내가 붙인 태그인지."""
+    """태그별 보기: 태그마다 사진 수, 표지 사진(좋아요 → 최근 촬영 순), 내가 붙인 태그인지.
+    같은 가시성(관리자·민감·숨김 보기 여부)과 같은 DB 상태면 잠깐 캐시한 결과를 돌려줍니다."""
     if not _auth["is_authenticated"]():
         return _unauthorized()
-    conn, _ = _db()
+    conn, cfg = _db()
     if conn is None:
         return jsonify({"tags": []})
     try:
-        rows = conn.execute(
-            f"""SELECT tag, count, user, cover FROM (
-                    SELECT t.tag, COUNT(*) OVER w AS count, MAX(t.source = 'user') OVER w AS user, p.id AS cover,
-                           ROW_NUMBER() OVER (PARTITION BY t.tag ORDER BY {LIKED_SQL} DESC, {LOW_PRIORITY_SQL} ASC,
-                                              p.taken_at IS NULL, p.taken_at DESC, p.id DESC) AS rn
-                    FROM photo_tags t JOIN photos p ON p.sha256 = t.sha256
-                    WHERE {_visibility_clause()}
-                      AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
-                    WINDOW w AS (PARTITION BY t.tag))
-                WHERE rn = 1 ORDER BY count DESC, tag""").fetchall()
-        return jsonify({"tags": [{"tag": r["tag"], "count": r["count"], "user": bool(r["user"]), "cover": r["cover"]}
-                                 for r in rows]})
+        vis = _visibility_clause()
+        key = (vis, _db_signature(cfg["db_path"]))
+        now = time.time()
+        with _tags_lock:
+            hit = _tags_cache.get(key)
+        if hit and hit[0] > now:
+            tags = hit[1]
+        else:
+            rows = conn.execute(
+                f"""SELECT tag, count, user, cover FROM (
+                        SELECT t.tag, COUNT(*) OVER w AS count, MAX(t.source = 'user') OVER w AS user, p.id AS cover,
+                               ROW_NUMBER() OVER (PARTITION BY t.tag ORDER BY {LIKED_SQL} DESC, {LOW_PRIORITY_SQL} ASC,
+                                                  p.taken_at IS NULL, p.taken_at DESC, p.id DESC) AS rn
+                        FROM photo_tags t JOIN photos p ON p.sha256 = t.sha256
+                        WHERE {vis}
+                          AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
+                        WINDOW w AS (PARTITION BY t.tag))
+                    WHERE rn = 1 ORDER BY count DESC, tag""").fetchall()
+            tags = [{"tag": r["tag"], "count": r["count"], "user": bool(r["user"]), "cover": r["cover"]}
+                    for r in rows]
+            with _tags_lock:
+                for stale in [k for k, v in _tags_cache.items() if v[0] <= now]:
+                    _tags_cache.pop(stale, None)
+                _tags_cache[key] = (now + TAGS_TTL, tags)
+                while len(_tags_cache) > TAGS_KEEP:
+                    _tags_cache.pop(next(iter(_tags_cache)))
+        return jsonify({"tags": tags})
     finally:
         conn.close()
 

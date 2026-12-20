@@ -588,6 +588,19 @@
     .face-preview-actions button { padding: 9px 10px; font-size: 13px; border-radius: 8px; border: none; background: #f59e0b; color: #111827; font-weight: 700; cursor: pointer; }
     .face-preview-actions button:hover { background: #fbbf24; }
     .face-preview-actions button:disabled { opacity: 0.45; cursor: not-allowed; }
+    /* 얼굴 오탐 정정: 그룹에서 빼기 · 다른 사람으로 이동 · 얼굴 아님(무시) */
+    .face-preview-correct { display: flex; flex-direction: column; gap: 6px; padding: 10px; border: 1px solid rgba(148,163,184,0.28); border-radius: 10px; background: rgba(30,41,59,0.55); }
+    .face-preview-correct-title { font-size: 11px; font-weight: 700; color: #94a3b8; letter-spacing: .02em; }
+    .face-preview-correct button { padding: 7px 9px; font-size: 12px; border-radius: 8px; border: 1px solid rgba(148,163,184,0.35); background: rgba(15,23,42,0.75); color: #e2e8f0; cursor: pointer; font-weight: 600; }
+    .face-preview-correct button:hover { background: rgba(51,65,85,0.9); }
+    .face-preview-correct button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .face-preview-correct button.face-preview-ignore { color: #fecaca; border-color: rgba(248,113,113,0.4); }
+    .face-preview-correct button.face-preview-ignore:hover { background: rgba(127,29,29,0.65); }
+    .face-preview-move-row { display: flex; gap: 6px; }
+    .face-preview-move-row select { flex: 1 1 auto; min-width: 0; font: inherit; font-size: 12px; padding: 6px 8px; border-radius: 8px; border: 1px solid rgba(148,163,184,0.35); background: #0f172a; color: #e2e8f0; }
+    .face-preview-move-row button { flex: none; }
+    .face-preview-status { min-height: 1em; font-size: 11px; color: #93c5fd; }
+    .face-preview-status.warn { color: #fca5a5; }
     .face-preview-empty { padding: 24px 8px; text-align: center; color: #94a3b8; font-size: 13px; margin: 0; }
     @media (max-width: 800px) {
       .face-preview-body { flex-direction: column; padding: 10px; gap: 10px; }
@@ -2669,6 +2682,16 @@
             <button type="button" id="facePreviewTabPhoto" role="tab" aria-selected="false" onclick="setFacePreviewMode('photo')">원본 사진 (얼굴 표시)</button>
           </div>
           <div class="face-preview-info" id="facePreviewInfo"></div>
+          <div class="face-preview-correct" id="facePreviewCorrectBox">
+            <div class="face-preview-correct-title">이 얼굴이 잘못 잡혔나요?</div>
+            <button type="button" id="facePreviewUnassignBtn" onclick="facePreviewUnassign()" title="이 얼굴만 현재 사람·그룹에서 떼어 미분류로 되돌립니다">↩ 이 그룹에서 빼기</button>
+            <div class="face-preview-move-row">
+              <select id="facePreviewMovePerson" aria-label="옮길 사람" onchange="updateFacePreviewControls()"><option value="">다른 사람으로 이동…</option></select>
+              <button type="button" id="facePreviewMoveBtn" onclick="facePreviewMove()">이동</button>
+            </div>
+            <button type="button" id="facePreviewIgnoreBtn" class="face-preview-ignore" onclick="facePreviewIgnore()" title="얼굴이 아니라고 무시합니다. 목록·통계에서 빠지고 다시 스캔해도 같은 자리는 나타나지 않습니다">🚫 얼굴 아님 (무시)</button>
+            <span class="face-preview-status" id="facePreviewStatus" role="status" aria-live="polite"></span>
+          </div>
           <div class="face-preview-actions">
             <button type="button" id="facePreviewOpenViewer" onclick="openFacePreviewInViewer()">🖼 사진 뷰어에서 열기</button>
           </div>
@@ -8974,7 +8997,7 @@
   // 원본 사진(얼굴 bbox 박스 표시)을 오갑니다. '사진 뷰어에서 열기' 로 기존 뷰어에 이어집니다.
   const facePreview = {
     kind: null, groupId: null, faces: [], index: 0, mode: 'crop',
-    token: 0, loading: false, pendingFaceId: null,
+    token: 0, loading: false, pendingFaceId: null, people: [], busy: false, selectFaceId: null,
   };
 
   function faceCropLargeUrl(faceId, face) {
@@ -9054,9 +9077,13 @@
     facePreview.index = 0;
     facePreview.mode = 'crop';
     facePreview.loading = true;
+    facePreview.busy = false;
+    facePreview.people = [];
     facePreview.pendingFaceId = fid;
     modal.style.display = 'flex';
+    facePreviewStatus('');
     showFacePreviewFace({ face_id: fid, crop_url_large: faceCropLargeUrl(fid) }, 0, 0, true);
+    loadFacePreviewPeople();
     const q = kind === 'person' ? `person_id=${gid}` : `cluster_id=${gid}`;
     fetch(`/api/faces/group?${q}&limit=500`, { cache: 'no-store' })
       .then(async (resp) => {
@@ -9074,6 +9101,7 @@
         if (!facePreview.faces.length) {
           const info = document.getElementById('facePreviewInfo');
           if (info) info.innerHTML = '<p class="face-preview-empty">이 그룹에 얼굴이 없습니다.</p>';
+          updateFacePreviewControls();
           return;
         }
         renderFacePreview();
@@ -9092,7 +9120,11 @@
     facePreview.token++;
     facePreview.faces = [];
     facePreview.loading = false;
+    facePreview.busy = false;
+    facePreview.people = [];
+    facePreview.selectFaceId = null;
     facePreview.pendingFaceId = null;
+    facePreviewStatus('');
     const img = document.getElementById('facePreviewImg');
     if (img) img.removeAttribute('src');
     const pimg = document.getElementById('facePreviewPhotoImg');
@@ -9105,12 +9137,14 @@
     const face = facePreview.faces[facePreview.index];
     if (!face) return;
     showFacePreviewFace(face, facePreview.index, facePreview.faces.length, false);
+    renderFacePreviewPeopleSelect();
   }
 
   function stepFacePreview(delta) {
     const n = facePreview.faces.length;
     if (!n || facePreview.loading) return;
     facePreview.index = (facePreview.index + (delta < 0 ? -1 : 1) + n) % n;
+    facePreviewStatus('');
     renderFacePreview();
   }
 
@@ -9172,6 +9206,123 @@
         ? '<p class="face-preview-empty">얼굴 목록을 불러오는 중…</p>'
         : facePreviewInfoHtml(face, index, total);
     }
+    updateFacePreviewControls();
+  }
+
+  function facePreviewStatus(text, warn = false) {
+    const el = document.getElementById('facePreviewStatus');
+    if (!el) return;
+    el.textContent = text || '';
+    el.classList.toggle('warn', !!warn);
+  }
+
+  function renderFacePreviewPeopleSelect() {
+    const sel = document.getElementById('facePreviewMovePerson');
+    if (!sel) return;
+    const face = facePreview.faces[facePreview.index];
+    const faceId = face ? Number(face.face_id) : null;
+    const sameFace = faceId !== null && faceId === facePreview.selectFaceId;
+    const prevValue = sel.value;
+    const curPid = face && face.person_id != null ? Number(face.person_id) : null;
+    const people = (facePreview.people || []).filter((p) => {
+      const pid = Number(p.id != null ? p.id : p.person_id);
+      return pid !== curPid;
+    });
+    if (!people.length) {
+      sel.innerHTML = '<option value="">이동할 사람 없음</option>';
+    } else {
+      sel.innerHTML = '<option value="">다른 사람으로 이동…</option>' + people.map((p) => {
+        const pid = Number(p.id != null ? p.id : p.person_id);
+        return `<option value="${pid}">${escapeHtml(p.name || ('#' + pid))}</option>`;
+      }).join('');
+    }
+    const wanted = sameFace ? prevValue : '';
+    sel.value = [...sel.options].some((o) => o.value === wanted) ? wanted : '';
+    facePreview.selectFaceId = faceId;
+    updateFacePreviewControls();
+  }
+
+  function updateFacePreviewControls() {
+    const face = facePreview.faces[facePreview.index];
+    const disabled = !!facePreview.loading || !!facePreview.busy;
+    const assigned = !!(face && (face.person_id != null || face.cluster_id != null));
+    const unassignBtn = document.getElementById('facePreviewUnassignBtn');
+    const ignoreBtn = document.getElementById('facePreviewIgnoreBtn');
+    const moveSel = document.getElementById('facePreviewMovePerson');
+    const moveBtn = document.getElementById('facePreviewMoveBtn');
+    if (unassignBtn) unassignBtn.disabled = disabled || !assigned;
+    if (ignoreBtn) ignoreBtn.disabled = disabled || !face;
+    if (moveSel) moveSel.disabled = disabled || !(facePreview.people || []).length;
+    if (moveBtn) moveBtn.disabled = disabled || !moveSel || !moveSel.value;
+  }
+
+  async function loadFacePreviewPeople() {
+    const token = facePreview.token;
+    try {
+      const resp = await fetch('/api/faces/people', { cache: 'no-store' });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      if (token !== facePreview.token) return;
+      facePreview.people = data.people || [];
+    } catch (e) {
+      if (token !== facePreview.token) return;
+      facePreview.people = [];
+    }
+    renderFacePreviewPeopleSelect();
+  }
+
+  async function facePreviewAction(kind, payload, successText) {
+    const face = facePreview.faces[facePreview.index];
+    if (!face || facePreview.busy) return;
+    const fid = Number(face.face_id);
+    if (!fid) return;
+    facePreview.busy = true;
+    updateFacePreviewControls();
+    facePreviewStatus(kind === 'ignore' ? '무시 처리 중…' : '처리 중…');
+    try {
+      const { resp, data } = await adminSend(`/api/faces/${fid}/${kind}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload || {}),
+      }, '얼굴을 정정하려면 관리자 로그인이 필요합니다.');
+      if (!resp.ok) throw new Error(data.error || resp.status);
+      const remaining = facePreview.faces.filter((f) => Number(f.face_id) !== fid);
+      facePreview.faces = remaining;
+      facePreview.busy = false;
+      if (remaining.length) {
+        if (facePreview.index >= remaining.length) facePreview.index = 0;
+        renderFacePreview();
+        facePreviewStatus(successText);
+      } else {
+        closeFacePreview();
+      }
+      await Promise.all([loadFaceStatus(), loadFaceClusters(), loadFacePeople()]);
+      loadPhotoFacets();
+      if (photoState.initialized) reloadPhotos();
+    } catch (e) {
+      facePreview.busy = false;
+      updateFacePreviewControls();
+      facePreviewStatus(e.message || '실패했습니다.', true);
+      alert('❌ ' + e.message);
+    }
+  }
+
+  function facePreviewUnassign() {
+    facePreviewAction('unassign', {}, '이 그룹에서 뺐어요. 이제 미분류입니다.');
+  }
+
+  function facePreviewMove() {
+    const sel = document.getElementById('facePreviewMovePerson');
+    const pid = sel ? Number(sel.value) : 0;
+    if (!pid) { facePreviewStatus('옮길 사람을 먼저 고르세요.', true); if (sel) sel.focus(); return; }
+    const label = sel && sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex].textContent : '';
+    facePreviewAction('move', { person_id: pid }, `'${label}' 님으로 옮겼어요.`);
+  }
+
+  function facePreviewIgnore() {
+    const face = facePreview.faces[facePreview.index];
+    if (!face) return;
+    if (!confirm('이 얼굴을 "얼굴 아님"으로 무시할까요?\n\n그룹·인물 목록과 통계에서 빠지고, 다시 스캔해도 같은 자리에는 나타나지 않습니다.')) return;
+    facePreviewAction('ignore', {}, '얼굴 아님으로 무시했어요.');
   }
 
   function openFacePreviewInViewer() {
