@@ -442,7 +442,7 @@ def faces_status_url(base_url):
     return base + "/api/faces/status"
 
 
-def detect_faces_remote(image_bytes, base_url, timeout=30, token=None, min_score=FACE_MIN_SCORE):
+def detect_faces_remote(image_bytes, base_url, timeout=120, token=None, min_score=FACE_MIN_SCORE):
     """llm-dashboard 의 POST /v1/faces/detect 를 불러 얼굴 검출 결과 dict 를 돌려줍니다.
 
     돌려줌: {"ok": True, "width": W, "height": H, "count": N,
@@ -660,7 +660,7 @@ def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
                     break
                 continue
             try:
-                result = detect(jpeg, ai_cfg.get("base_url") or "", timeout=60,
+                result = detect(jpeg, ai_cfg.get("base_url") or "", timeout=300,
                                 token=ai_cfg.get("token") or None)
             except FaceRemoteError as exc:
                 if exc.fatal:
