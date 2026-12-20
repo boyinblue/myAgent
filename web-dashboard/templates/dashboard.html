@@ -874,7 +874,6 @@
       padding: 3px 8px;
       border-radius: 999px;
       font-size: 11px;
-      text-transform: uppercase;
     }
 
     .health-status.healthy { background: #dcfce7; color: #166534; }
@@ -2963,6 +2962,12 @@
       return;
     }
     if (tabName === 'settings' && !window.dashboardAdminAuthenticated) {
+      // 페이지를 막 연 직후에는 첫 관리자 상태 확인이 아직 끝나지 않았을 수 있습니다.
+      // 이때 바로 비밀번호 창을 띄우지 않고 상태 확인이 끝난 뒤에 다시 판단합니다.
+      if (!window._adminStatusLoaded) {
+        refreshPhotoAdmin().then(() => switchTab('settings', push));
+        return;
+      }
       adminLogin().then((ok) => { if (ok) switchTab('settings', push); else syncTabUrl(true); });
       return;
     }
@@ -3480,10 +3485,10 @@
       if (!resp.ok || data.error) throw new Error(data.error || `HTTP ${resp.status}`);
 
       const labels = {
-        healthy: 'Healthy',
-        unhealthy: 'Unhealthy',
-        warning: 'Warning',
-        not_configured: 'Not configured'
+        healthy: '정상',
+        unhealthy: '이상',
+        warning: '주의',
+        not_configured: '설정 안 됨'
       };
       grid.innerHTML = (data.services || []).map((service) => {
         // 사진 날짜 주의: 카드 안에서 직접 처리하지 않고, 🛠 사진 관리(📅 파일명 날짜 채우기)·날짜 없는 사진 필터로 가는 링크만 보여 줍니다
@@ -3516,7 +3521,7 @@
       renderServerGit(data.git, data.git_head);
       loadPiMetrics();
     } catch (e) {
-      grid.innerHTML = `<div class="no-results">Health Check 실패: ${escapeHtml(e.message)}</div>`;
+      grid.innerHTML = `<div class="no-results">상태 점검 실패: ${escapeHtml(e.message)}</div>`;
       checkedAt.textContent = '검사 실패';
     }
   }
@@ -5444,7 +5449,7 @@
 
   function photoParams(extra = {}) {
     const p = new URLSearchParams();
-    const val = (id) => document.getElementById(id).value;
+    const val = (id) => { const el = document.getElementById(id); return el ? el.value : ''; };
     if (photoState.mode === 'all') {
       [['year', 'photoYear'], ['month', 'photoMonth'], ['camera', 'photoCamera'], ['folder', 'photoFolder'], ['sort', 'photoSort'], ['q', 'photoQuery'], ['from', 'photoFrom'], ['to', 'photoTo'], ['type', 'photoType'], ['tag', 'photoTag'], ['has', 'photoHas']]
         .forEach(([k, id]) => { if (val(id)) p.set(k, val(id)); });
@@ -5455,7 +5460,7 @@
       if (document.getElementById('photoLiked').checked) p.set('liked', '1');
       if (document.getElementById('photoDisliked').checked) p.set('disliked', '1');
     }
-    if (photoState.mode === 'similar') p.set('max_distance', val('photoDistance'));
+    if (photoState.mode === 'similar' && val('photoDistance')) p.set('max_distance', val('photoDistance'));
     if (photoSensitiveOn()) p.set('show_sensitive', '1');
     Object.entries(extra).forEach(([k, v]) => p.set(k, v));
     return p.toString();
@@ -5586,6 +5591,7 @@
     } catch (e) { photoState.admin = false; photoState.sensitiveUntil = 0; }
     clearTimeout(photoState.sensitiveTimer);
     window.dashboardAdminAuthenticated = photoState.admin;
+    window._adminStatusLoaded = true;   // 첫 상태 확인이 끝났는지 (로드 직후 Settings 클릭 레이스 방지)
     document.getElementById('homeHealthRefresh').style.display = photoState.admin ? '' : 'none';
     document.getElementById('photoAdminBar').style.display = photoState.admin ? 'inline-flex' : 'none';
     document.getElementById('photoAdminLoginBtn').style.display = photoState.admin ? 'none' : '';
@@ -5610,6 +5616,8 @@
   // 관리자에서 내려왔을 때의 화면 정리: 숨김 글·휴지통·상세보기·서비스 로그처럼 관리자만 보던 것을 닫고,
   // 남아 있는 사진 목록은 관리자 버튼을 지우도록 다시 그립니다
   function onPhotoAdminLost() {
+    // 사진 관리(관리자 전용 하위 화면)를 보고 있었다면 일반 사진 탭으로 돌아갑니다
+    if (onPhotoManagePage()) switchTab('photos');
     photoState.showSensitive = false;
     photoState.sensitiveUntil = 0;
     clearTimeout(photoState.sensitiveTimer);
@@ -5990,7 +5998,8 @@
       }
     }
     document.querySelectorAll('.photo-mode').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
-    document.getElementById('photoSimilarFilters').style.display = mode === 'similar' ? 'flex' : 'none';
+    const similarFilters = document.getElementById('photoSimilarFilters');   // 관리자 전용 필터(일반 사용자 화면에는 없음)
+    if (similarFilters) similarFilters.style.display = mode === 'similar' ? 'flex' : 'none';
     syncPhotoFiltersUI();
     if (mode === 'folders') photoState.folders = null;
     if (mode === 'tags') photoState.tags = null;
@@ -6514,9 +6523,11 @@
   function setupPhotoAutoMore() {
     if (!('IntersectionObserver' in window)) return;
     [['photoMoreBtn', () => loadMorePhotos()], ['photoManageMoreBtn', () => loadMorePhotos()], ['dayPhotoMore', () => renderDayPhotos(false)]].forEach(([id, load]) => {
+      const el = document.getElementById(id);
+      if (!el) return;   // 일반 사용자 화면에는 없는 버튼(관리자 전용 등)은 건너뛰고 나머지 버튼은 계속 관찰합니다
       new IntersectionObserver((entries) => {
         if (entries[entries.length - 1].isIntersecting) load();
-      }, { rootMargin: `${PHOTO_MORE_MARGIN}px 0px` }).observe(document.getElementById(id));
+      }, { rootMargin: `${PHOTO_MORE_MARGIN}px 0px` }).observe(el);
     });
   }
   document.addEventListener('DOMContentLoaded', setupPhotoAutoMore);
@@ -8037,34 +8048,36 @@
     // 시작 직후 몇 초는 잠금을 잡기 전이라 running=false 일 수 있어 기다립니다
     const starting = photoState.scanStartedAt && Date.now() - photoState.scanStartedAt < 8000;
     if (data.running || starting) {
-      btn.disabled = true;
+      // 일반 사용자가 화면에서 관리자로 승격되면 스캔 버튼은 관리자 전용 DOM 에만 있어 null 일 수 있습니다
+      if (btn) btn.disabled = true;
       // 수동 스캔 로그(photo_scan.log)는 scan 작업만 씁니다. 다른 작업일 땐 예전 로그가 보이지 않게 합니다
       const job = data.job || 'scan';
       const detail = job === 'scan' ? last.replace(/^\[.\]\s*/, '').slice(0, 80)
         : (data.since ? `${formatScanTime(data.since)}부터 · 끝나면 스캔할 수 있습니다` : '끝나면 스캔할 수 있습니다');
       // 상태 글자를 버튼 줄에 붙이면 길이가 바뀔 때마다 줄이 밀려서, 버튼 글자만 바꾸고 자세한 건 위 카드에 보입니다
-      btn.textContent = `🔄 ${scanJobLabel(job)}…`;
-      btn.title = detail;
-      status.textContent = '';
+      if (btn) { btn.textContent = `🔄 ${scanJobLabel(job)}…`; btn.title = detail; }
+      if (status) status.textContent = '';
       photoState.jobs = { scan: { job, since: data.since, count: job === 'scan' ? scanProgressText(last) : null }, transcode: data.transcode, ai: data.ai_running };
       renderPhotoStats();
       photoState.scanTimer = setTimeout(pollPhotoScan, 3000);
       return;
     }
-    btn.disabled = false;
+    if (btn) btn.disabled = false;
     photoState.scanTimer = null;
     photoState.jobs = { scan: null, transcode: data.transcode, ai: data.ai_running };
     renderPhotoStats();
     if (photoState.scanStartedAt) {
       photoState.scanStartedAt = null;
-      btn.textContent = '✅ 스캔 완료';
-      btn.title = data.last_scan ? `마지막 스캔 ${formatScanTime(data.last_scan)}` : '';
-      setTimeout(() => { if (!photoState.scanTimer) btn.textContent = '🔄 스캔'; }, 6000);
+      if (btn) {
+        btn.textContent = '✅ 스캔 완료';
+        btn.title = data.last_scan ? `마지막 스캔 ${formatScanTime(data.last_scan)}` : '';
+        setTimeout(() => { if (!photoState.scanTimer && btn) btn.textContent = '🔄 스캔'; }, 6000);
+      }
       reloadPhotos();
       loadPhotoFacets();
       loadPhotoAutoLog(true);   // 스캔이 남긴 자동 처리 기록(EXIF 채우기·민감 지정·누락 삭제)을 바로 반영
-    } else {
-      status.textContent = '';
+    } else if (btn) {
+      if (status) status.textContent = '';
       btn.textContent = '🔄 스캔';
       btn.title = '외장하드를 다시 읽어 새로 생기거나 지워진 사진을 반영 (매일 04:30 자동)';
     }
