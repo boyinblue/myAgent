@@ -341,6 +341,10 @@ class MediaUnmountedApiTest(unittest.TestCase):
         # DB 정리 요청에 살아 있는 파일 id 가 와도 지워지지 않습니다 (missing=1 행만 삭제)
         res = self.call("post", "/api/photos/missing/purge", json={"file_ids": [a["file_ids"][0]]}).get_json()
         self.assertEqual((res["deleted_files"], res["deleted_photos"]), (0, 0))
+        # 검증된 absent purge 도 매체 연결 해제 상태에서는 409 media_unmounted 로 명시적으로 거부하고 지우지 않습니다
+        resp = self.call("post", "/api/photos/absent/purge", json={"file_ids": [a["file_ids"][0]]})
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual((resp.get_json() or {}).get("code"), "media_unmounted")
         self.assertEqual(self.call("get", f"/api/photos/{a['id']}").status_code, 200)
         conn = sqlite3.connect(self.db_path)
         try:
@@ -432,12 +436,28 @@ class MediaUnmountedApiTest(unittest.TestCase):
                          "{id: 10, missing: 1, media: 'HDD', rel_path: 'backup/IMG_1.JPG'}]})")
         self.assertIn("매체가 연결되어 있지 않습니다", mixed)
         self.assertNotIn("DB에서 삭제", mixed)
-        # 파일이 실제로 없는 경우(file_not_found) 안내
+        # 파일이 실제로 없는 경우(file_not_found): 매체는 연결돼 있고 파일만 없는 상태라
+        # 관리자에게는 서버 재검증(verify-absent) DB 삭제 버튼을 내고, 비관리자에게는 내지 않습니다
         not_found = ctx.eval("photoMissingNoticeHtml({id: 12, disconnected: true, disconnect_reason: 'file_not_found', "
                              "has_live_file: false, files: [{id: 9, missing: 0, media: 'SSD', rel_path: '2024/a/GONE.JPG', "
                              "media_connected: true, exists: false}]})")
         self.assertIn("원본 파일을 찾을 수 없습니다", not_found)
-        self.assertNotIn("DB에서 삭제", not_found)
+        self.assertIn("DB에서 삭제", not_found)
+        self.assertIn('data-file-ids="9"', not_found)
+        self.assertIn('data-verify-absent="1"', not_found)
+        ctx.eval("photoState.admin = false;")
+        not_found_user = ctx.eval("photoMissingNoticeHtml({id: 12, disconnected: true, disconnect_reason: 'file_not_found', "
+                                  "has_live_file: false, files: [{id: 9, missing: 0, media: 'SSD', rel_path: '2024/a/GONE.JPG', "
+                                  "media_connected: true, exists: false}]})")
+        self.assertIn("원본 파일을 찾을 수 없습니다", not_found_user)
+        self.assertNotIn("DB에서 삭제", not_found_user)
+        # 매체가 연결 해제된 행(media_connected=false)은 file_not_found 여도 버튼을 내지 않습니다
+        ctx.eval("photoState.admin = true;")
+        not_connected = ctx.eval("photoMissingNoticeHtml({id: 12, disconnected: true, disconnect_reason: 'file_not_found', "
+                                 "has_live_file: false, files: [{id: 9, missing: 0, media: 'SSD', rel_path: '2024/a/GONE.JPG', "
+                                 "media_connected: false, exists: false}]})")
+        self.assertIn("원본 파일을 찾을 수 없습니다", not_connected)
+        self.assertNotIn("DB에서 삭제", not_connected)
 
         # 카드: 매체 연결 끊김 안내는 배지 + 안내 제목, DB 삭제 버튼 없음
         ctx.eval("var photoState = { admin: true, selected: new Set() };")

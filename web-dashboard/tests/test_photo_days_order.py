@@ -385,6 +385,138 @@ const document = { getElementById(id) { return id === 'photoDays' ? __box : id =
         self.assertEqual(blocks2[2]["slots"], ["2026-12-13", None, "2026-12-15", None, "2026-12-17", None, "2026-12-19"])
 
 
+@unittest.skipUnless(quickjs is not None, "quickjs 가 없어 JS 실행 검증을 건너뜁니다")
+class PhotoDaysYearSyncJsTest(unittest.TestCase):
+    """하루씩 보기 연도 선택과 상단 #photoYear 의 양방향 동기화 (1970년부터 나오던 버그 회귀 방지)."""
+
+    def _fn(self, name):
+        m = re.search(rf"(?:async\s+)?function\s+{name}\s*\(.*?\n  \}}", TEMPLATE, flags=re.S)
+        self.assertIsNotNone(m, f"{name} 함수를 찾지 못했습니다")
+        return m.group(0)
+
+    def _days_url_fn_src(self):
+        branch = _photo_days_branch()
+        m = re.search(r"const dayYear = .*?const data = await readApiJson\(await fetch\(`/api/photos/days\?\$\{photoParams\(extra\)\}`\)\);",
+                      branch, re.S)
+        self.assertIsNotNone(m, "하루씩 보기 요청 조립 부분을 찾지 못했습니다")
+        chunk = m.group(0).replace(
+            "const data = await readApiJson(await fetch(`/api/photos/days?${photoParams(extra)}`));",
+            "return '/api/photos/days?' + photoParams(extra);")
+        return "function __daysUrl() { const per = 70; const daySort = 'taken_asc'; " + chunk + " }"
+
+    def _make_ctx(self):
+        ctx = quickjs.Context()
+        ctx.eval("""
+          function URLSearchParams() { this._p = []; }
+          URLSearchParams.prototype.set = function (k, v) {
+            for (var i = 0; i < this._p.length; i++) {
+              if (this._p[i][0] === k) { this._p[i][1] = String(v); return; }
+            }
+            this._p.push([k, String(v)]);
+          };
+          URLSearchParams.prototype.toString = function () {
+            return this._p.map(function (e) {
+              return encodeURIComponent(e[0]) + '=' + encodeURIComponent(e[1]);
+            }).join('&');
+          };
+          var __els = {
+            photoYear: { value: '', options: [{ value: '' }, { value: '2026' }, { value: '2025' }] },
+            photoMonth: { value: '', disabled: false },
+            photoSort: { value: 'random' },
+            photoDaysYear: { value: '', options: [{ value: '' }, { value: '2026' }, { value: '2025' }] },
+          };
+          var photoState = { mode: 'days', dayYear: '', page: 1, admin: false, showSensitive: false, seed: 1,
+                             dir: null, dayPending: null, dayLastMonth: null };
+          var __reloaded = 0;
+          function reloadPhotos() { __reloaded += 1; }
+          function photoSensitiveOn() { return false; }
+          function fillSelect(id, items, fmt) {
+            if (!__els[id]) __els[id] = { value: '', disabled: false };
+            __els[id].value = items.length ? items[0].value : '';
+          }
+          var document = {
+            getElementById: function (id) { return __els[id] || null; },
+            querySelectorAll: function () { return []; },
+          };
+        """)
+        return ctx
+
+    def test_top_photo_year_2026_is_sent_as_year_in_days_request(self):
+        ctx = self._make_ctx()
+        ctx.eval(self._fn("onPhotoYearChange"))
+        ctx.eval(self._fn("photoParams"))
+        ctx.eval(self._days_url_fn_src())
+        # 상단 필터 바의 연도(#photoYear)에서 2026을 고른 뒤 (days 모드)
+        ctx.eval("__els.photoYear.value = '2026'; onPhotoYearChange(false);")
+        self.assertEqual(ctx.eval("photoState.dayYear"), "2026")
+        url = ctx.eval("__daysUrl()")
+        self.assertRegex(url, r"(?:^|&)year=2026(?:&|$)", url)
+        self.assertIn("sort=taken_asc", url)
+        # onPhotoYearChange 를 거치지 않고 photoState.dayYear 가 '' 여도 #photoYear 4자리 값이 fallback 으로 실립니다
+        ctx.eval("photoState.dayYear = ''; __els.photoYear.value = '2026';")
+        url2 = ctx.eval("__daysUrl()")
+        self.assertRegex(url2, r"(?:^|&)year=2026(?:&|$)", url2)
+        self.assertEqual(ctx.eval("photoState.dayYear"), "2026")
+        # 모든 연도('')를 고르면 year 가 빠집니다
+        ctx.eval("__els.photoYear.value = ''; onPhotoYearChange(false);")
+        self.assertEqual(ctx.eval("photoState.dayYear"), "")
+        url3 = ctx.eval("__daysUrl()")
+        self.assertNotRegex(url3, r"(?:^|&)year=")
+
+    def test_on_photo_days_year_change_syncs_top_photo_year(self):
+        ctx = self._make_ctx()
+        ctx.eval(PHOTO_DAYS_JS)
+        ctx.eval("__els.photoYear.value = ''; __reloaded = 0;")
+        ctx.eval("onPhotoDaysYearChange('2026')")
+        self.assertEqual(ctx.eval("photoState.dayYear"), "2026")
+        self.assertEqual(ctx.eval("__els.photoYear.value"), "2026")
+        self.assertEqual(ctx.eval("__reloaded"), 1)
+        ctx.eval("onPhotoDaysYearChange('all')")
+        self.assertEqual(ctx.eval("photoState.dayYear"), "")
+        self.assertEqual(ctx.eval("__els.photoYear.value"), "")
+        # 상단에 그 연도 옵션이 없으면 기존 값을 그대로 둡니다
+        ctx.eval("__els.photoYear.value = '2025'; onPhotoDaysYearChange('2019')")
+        self.assertEqual(ctx.eval("photoState.dayYear"), "2019")
+        self.assertEqual(ctx.eval("__els.photoYear.value"), "2025")
+
+    def test_reset_photo_filter_inputs_clears_day_year(self):
+        ctx = self._make_ctx()
+        ctx.eval("""
+          var __resetIds = ['photoYear', 'photoMonth', 'photoCamera', 'photoFolder', 'photoQuery', 'photoFrom',
+                            'photoTo', 'photoType', 'photoTag', 'photoHas', 'photoSort', 'photoLiked', 'photoDisliked',
+                            'photoDaysYear'];
+          __resetIds.forEach(function (id) {
+            if (!__els[id]) __els[id] = { value: '', checked: false };
+            if (id === 'photoLiked' || id === 'photoDisliked') __els[id].checked = true;
+          });
+          function renderDirChip() {}
+          function renderTagChip() {}
+        """)
+        ctx.eval(self._fn("resetPhotoFilterInputs"))
+        ctx.eval("photoState.mode = 'days'; photoState.dayYear = '2026'; __els.photoDaysYear.value = '2026'; __els.photoYear.value = '2026';")
+        ctx.eval("resetPhotoFilterInputs()")
+        self.assertEqual(ctx.eval("photoState.dayYear"), "")
+        self.assertEqual(ctx.eval("__els.photoDaysYear.value"), "")
+        self.assertEqual(ctx.eval("__els.photoYear.value"), "")
+        self.assertEqual(ctx.eval("__els.photoSort.value"), "taken_asc")
+
+    def test_set_photo_mode_days_picks_up_top_year(self):
+        ctx = self._make_ctx()
+        ctx.eval("""
+          var PHOTO_MANAGE_MODES = [];
+          function syncPhotoFiltersUI() {}
+          function clearPhotoSelection() {}
+          photoState.mode = 'all';
+          __els.photoYear.value = '2026';
+        """)
+        ctx.eval(self._fn("setPhotoMode"))
+        ctx.eval("setPhotoMode('days')")
+        self.assertEqual(ctx.eval("photoState.mode"), "days")
+        self.assertEqual(ctx.eval("photoState.dayYear"), "2026")
+        self.assertEqual(ctx.eval("__els.photoSort.value"), "taken_asc")
+        self.assertEqual(ctx.eval("__reloaded"), 1)
+
+
 class PhotoDaysApiTest(unittest.TestCase):
     """/api/photos/days 의 정렬·페이지·대표사진 인물 우선·연도 선택을 실제 Flask 클라이언트로 확인합니다."""
 

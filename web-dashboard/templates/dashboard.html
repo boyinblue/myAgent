@@ -709,6 +709,10 @@
     /* 사진 상세보기의 민감·숨김 단일 토글: 켜져 있는 상태(is-on)를 테두리·배경으로 구분합니다 */
     .photo-viewer-info .photo-viewer-actions button.photo-sensitive-toggle.is-on { border-color: #dc2626; background: #fef2f2; }
     .photo-viewer-info .photo-viewer-actions button.photo-hidden-toggle.is-on { border-color: #7c3aed; background: #f5f3ff; }
+    /* 사진 상세보기의 카메라 이름 링크: 누르면 그 카메라로 찍은 사진만 모아 봅니다 */
+    .photo-viewer-info button.photo-camera-link { display: inline; width: auto; height: auto; padding: 1px 4px; margin: -1px 0; background: none; border: 1px solid transparent; border-radius: 4px;
+      color: #2563eb; font: inherit; font-weight: 600; line-height: inherit; text-decoration: none; cursor: pointer; }
+    .photo-viewer-info button.photo-camera-link:hover, .photo-viewer-info button.photo-camera-link:focus-visible { text-decoration: underline; background: #eff6ff; border-color: #bfdbfe; }
     /* 사진 오른쪽 클릭 메뉴. 사본이 여러 개일 때 어느 파일인지 고르는 목록으로도 씁니다 */
     .photo-menu { position: fixed; z-index: 1260; min-width: 190px; max-width: min(420px, calc(100vw - 12px)); max-height: calc(100vh - 12px); overflow-y: auto; box-sizing: border-box;
       padding: 5px; background: #fff; border: 1px solid #cbd5e1; border-radius: 10px; box-shadow: 0 10px 28px rgba(15,23,42,0.3); outline: none; font-size: 13px; }
@@ -6123,6 +6127,12 @@
 
   function onPhotoYearChange(reload = true) {
     const year = document.getElementById('photoYear').value;
+    // 하루씩 보기와 상단 연도 선택은 하나의 진실 — #photoYear 4자리 연도를 photoState.dayYear 에도 바로 반영합니다
+    photoState.dayYear = /^\d{4}$/.test(year || '') ? year : '';
+    const daysSel = document.getElementById('photoDaysYear');
+    if (daysSel && (photoState.dayYear === '' || Array.from(daysSel.options || []).some((o) => o.value === photoState.dayYear))) {
+      daysSel.value = photoState.dayYear;
+    }
     const month = document.getElementById('photoMonth');
     const months = year && year !== 'none' ? Array.from({ length: 12 }, (_, i) => ({ value: String(i + 1).padStart(2, '0') })) : [];
     fillSelect('photoMonth', months, (m) => `${Number(m.value)}월`);
@@ -6249,6 +6259,16 @@
           photoState.sortBeforeDays = sortSel.value;
           sortSel.value = 'taken_asc';
         }
+        // 상단 연도 선택(#photoYear)과 하루씩 보기의 연도(dayYear)를 맞춥니다
+        const topYearEl = document.getElementById('photoYear');
+        if (topYearEl) {
+          const topYear = /^\d{4}$/.test(topYearEl.value || '') ? topYearEl.value : '';
+          if (photoState.dayYear !== topYear) {
+            photoState.dayYear = topYear;
+            const daysSel = document.getElementById('photoDaysYear');
+            if (daysSel && Array.from(daysSel.options || []).some((o) => o.value === topYear)) daysSel.value = topYear;
+          }
+        }
       } else if (wasDays) {
         if (!keepSort && photoState.sortBeforeDays !== undefined) sortSel.value = photoState.sortBeforeDays;
         delete photoState.sortBeforeDays;
@@ -6273,6 +6293,9 @@
     document.getElementById('photoDisliked').checked = false;
     photoState.dir = null;
     photoState.personTag = null;
+    photoState.dayYear = '';   // 하루씩 보기의 연도 선택도 초기화
+    const daysYearSel = document.getElementById('photoDaysYear');
+    if (daysYearSel) daysYearSel.value = '';
     renderDirChip();
     renderTagChip();
   }
@@ -6339,6 +6362,24 @@
 
   function openPhotoFolderEl(el) {
     openPhotoFolder(decodeURIComponent(el.dataset.key), decodeURIComponent(el.dataset.label));
+  }
+
+  // 사진 상세보기의 카메라 이름을 누르면 그 카메라로 찍은 사진만 모아 봅니다
+  // 필터 값은 #photoCamera 옵션·/api/photos?camera= 와 같은 camera_model (정보 없음은 'none')
+  function openPhotoCamera(camera) {
+    const cam = String(camera == null ? '' : camera).trim();
+    if (!cam) return;
+    closePhotoViewer();
+    resetPhotoFilterInputs();
+    const sel = document.getElementById('photoCamera');
+    if (sel) {
+      if (![...sel.options].some((o) => o.value === cam)) {
+        sel.insertAdjacentHTML('beforeend', `<option value="${escapeHtml(cam)}">${escapeHtml(cam)}</option>`);
+      }
+      sel.value = cam;
+    }
+    onPhotoYearChange(false);
+    setPhotoMode('all', true);
   }
 
   function folderLabel(media, dir) {
@@ -6660,8 +6701,13 @@
         // 기본은 오래된 날짜부터(1월 → 12월, 아래로 스크롤할수록 최신). 정렬에서 '최신 촬영순'을 고른 때만 최신 주가 위
         const daySort = photoDaysSort();
         const dayYear = /^\d{4}$/.test(photoState.dayYear || '') ? photoState.dayYear : '';
+        // 상단 #photoYear 의 4자리 연도도 fallback 으로 반영해 어느 연도 드롭다운에서 2026을 골라도 year=2026 이 나갑니다
+        const topYearEl = document.getElementById('photoYear');
+        const topYear = topYearEl && /^\d{4}$/.test(topYearEl.value || '') ? topYearEl.value : '';
+        if (topYear && !dayYear) photoState.dayYear = topYear;
         const extra = { page: photoState.page, per_page: per, sort: daySort };
         if (dayYear) extra.year = dayYear;
+        if (!extra.year && photoState.dayYear) extra.year = photoState.dayYear;
         const data = await readApiJson(await fetch(`/api/photos/days?${photoParams(extra)}`));
         if (photoState.reloadPending) return;
         if (reset) {
@@ -6709,6 +6755,11 @@
 
   function onPhotoDaysYearChange(value) {
     photoState.dayYear = /^\d{4}$/.test(value || '') ? value : '';
+    // 상단 연도 선택(#photoYear)도 같은 값으로 맞춥니다 (해당 연도 옵션이 있을 때)
+    const topSel = document.getElementById('photoYear');
+    if (topSel && (photoState.dayYear === '' || Array.from(topSel.options || []).some((o) => o.value === photoState.dayYear))) {
+      topSel.value = photoState.dayYear;
+    }
     reloadPhotos();   // page=1 로 맞추고 그 해의 하루씩 보기를 다시 불러옵니다 (1월이 맨 위)
   }
 
@@ -7161,7 +7212,13 @@
         data = await readApiJson(resp, { authResync: false });
       }
     }
-    if (!resp.ok) throw new Error(data.error || resp.status);
+    if (!resp.ok) {
+      const err = new Error(data.error || resp.status);
+      err.data = data;   // 화면이 code(source_missing 등)·absent_file_ids 를 읽어 후속 안내를 할 수 있게 붙입니다
+      err.code = data.code;
+      err.status = resp.status;
+      throw err;
+    }
     return data;
   }
 
@@ -7228,11 +7285,51 @@
     if (!(await ensurePhotoAdmin())) return;
     const ids = [...photoState.selected];
     if (!confirm(`고른 사진 ${ids.length}장을 삭제할까요?\n\n사진의 모든 사본 파일을 각 매체의 정리함(.photo_trash)으로 옮깁니다.\n🛠 사진 관리 → 🗑 휴지통에서 되돌릴 수 있습니다.`)) return;
+    let data;
     try {
-      const data = await postJson('/api/photos/bulk/delete', { ids });
-      alert(cleanupSummary(data));
+      data = await postJson('/api/photos/bulk/delete', { ids });
+    } catch (e) {
+      const ed = e && e.data ? e.data : null;
+      if (ed && ed.code === 'source_missing') {
+        // 원본 파일이 이미 없는 사진(file_not_found · missing_in_db): '파일이 없어 실패'로 끝내지 않고 DB 삭제 확인으로 이어갑니다
+        await promptBulkAbsentPurge(ed.absent_photo_ids || [], ed.absent_file_ids || []);
+        return;
+      }
+      alert('❌ ' + (e && e.message ? e.message : e));
+      return;
+    }
+    alert(cleanupSummary(data));
+    if (data.code === 'source_missing' && data.absent_file_ids && data.absent_file_ids.length) {
+      await promptBulkAbsentPurge(data.absent_photo_ids || [], data.absent_file_ids);
+    }
+    refreshAfterBulk();
+  }
+
+  // 목록에서 고른 사진 중 원본 파일이 이미 없는 것들: 확인 후 서버 재검증(/api/photos/absent/purge)으로 DB 기록을 삭제합니다
+  async function promptBulkAbsentPurge(photoIds, fileIds) {
+    const fids = [...new Set((fileIds || []).map(Number).filter((n) => n > 0))];
+    if (!fids.length) { alert('❌ 원본 파일이 없는 사진의 DB 정리에 필요한 파일 정보가 없습니다.'); return; }
+    const pids = [...new Set((photoIds || []).map(Number).filter((n) => n > 0))];
+    const ok = confirm('원본 파일이 이미 없습니다. DB에서 이 사진 기록을 삭제할까요?\n\n' +
+      (pids.length ? `${pids.length}장 · 파일 ${fids.length}개\n` : '') +
+      '서버가 매체 연결과 파일이 실제로 없는지 지금 다시 확인한 뒤 DB 행만 정리합니다.\n' +
+      '남은 사본이 없는 사진은 DB 정보(태그·설명·플래그·얼굴 등)까지 함께 지워집니다 (되돌릴 수 없음).');
+    if (!ok) return;
+    try {
+      const { resp, data } = await adminSend('/api/photos/absent/purge', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ file_ids: fids }),
+      }, '사진 DB를 정리하려면 관리자 로그인이 필요합니다.');
+      if (!resp.ok) throw new Error(data.error || resp.status);
+      const parts = [`파일 ${Number(data.deleted_files || 0).toLocaleString()}건`];
+      if (data.deleted_photos) parts.push(`사진 정보 ${Number(data.deleted_photos).toLocaleString()}건`);
+      alert(`✅ DB 정리 완료\n· 정리: ${parts.join(' · ')}\n· 남은 사라진 파일: ${Number(data.remaining_missing_files || 0).toLocaleString()}건`);
+      photoMissing.loaded = false;
+      if (photoState.admin) loadPhotoMissing(true);
       refreshAfterBulk();
-    } catch (e) { alert('❌ ' + e.message); }
+      if (photoState.initialized) loadPhotoFacets();
+    } catch (e) {
+      alert('❌ ' + (e && e.message ? e.message : e));
+    }
   }
 
   // ---- 사진 상세 이전/다음 화살표 ----
@@ -7359,10 +7456,16 @@
     } else {
       text = `🔌 사라진 파일 ${missing.length}개 — 다른 사본은 연결되어 있습니다${pathText ? ` (${pathText})` : ''}`;
     }
-    const ids = missing.map((f) => Number(f.id)).filter((n) => n > 0).join(',');
-    // 매체 연결이 끊긴 경우에는 missing = 0 인 살아 있는 행이므로 DB 정리 버튼을 내지 않습니다 (데이터 사고 방지)
-    const btn = photoState.admin && ids && !mediaUnmounted && !fileNotFound
-      ? `<button type="button" class="photo-missing-purge-one" data-file-ids="${ids}" data-photo-id="${Number(d.id)}" data-disconnected="${noLive ? '1' : '0'}" onclick="purgePhotoMissing(this)">🗑 DB에서 삭제</button>`
+    // 파일이 실제로 없는 경우(file_not_found): 매체는 연결돼 있고 서버가 exists=false 로 확인한 행이므로
+    // 서버 실시간 재검증(verify-absent) DB 삭제 버튼을 내줍니다. 매체가 통째로 빠진 media_unmounted 는 절대 내지 않습니다 (데이터 사고 방지)
+    const absentFiles = fileNotFound
+      ? files.filter((f) => !f.missing && f.exists === false && f.media_connected !== false)
+      : [];
+    const purgeTargets = fileNotFound ? absentFiles : missing;
+    const ids = purgeTargets.map((f) => Number(f.id)).filter((n) => n > 0).join(',');
+    const verifyAbsent = fileNotFound && ids !== '';
+    const btn = photoState.admin && ids && !mediaUnmounted
+      ? `<button type="button" class="photo-missing-purge-one" data-file-ids="${ids}" data-photo-id="${Number(d.id)}" data-disconnected="${noLive ? '1' : '0'}"${verifyAbsent ? ' data-verify-absent="1"' : ''} onclick="purgePhotoMissing(this)">🗑 DB에서 삭제</button>`
       : '';
     const retry = mediaUnmounted
       ? `<button type="button" class="photo-missing-retry" onclick="openPhotoViewer(${Number(d.id)})" title="매체를 다시 연결한 뒤 눌러 주세요">🔄 다시 확인</button>`
@@ -7656,6 +7759,13 @@
     const iconBtn = (icon, name, onclick, sub = '', cls = '') =>
       `<button type="button"${cls ? ` class="${cls}"` : ''} onclick="${onclick}" aria-label="${name}" data-tip="${name}"${sub ? ` data-tip-sub="${sub}"` : ''}>${icon}</button>`;
     const hasFile = d.files.some((f) => !f.missing);
+    // 카메라 모델이 있으면 누를 수 있는 버튼으로 — 누르면 그 카메라로 찍은 사진만 모아 봅니다 (필터 값 = camera_model)
+    const cameraText = [d.camera_make, d.camera_model].filter(Boolean).join(' ');
+    const cameraRow = cameraText
+      ? `<dt>카메라</dt><dd>${d.camera_model
+          ? `<button type="button" class="photo-camera-link" data-camera="${escapeHtml(d.camera_model)}" onclick="openPhotoCamera(this.dataset.camera)" title="이 카메라로 찍은 사진 보기">${escapeHtml(cameraText)}</button>`
+          : escapeHtml(cameraText)}</dd>`
+      : '';
     // 관리자 전용: 👍 추천 → 👎 비추천 → 🔒 민감 → 🙈 숨김 순서 (숨김은 민감과 별개, 2차 비밀번호 없음)
     // 민감·숨김은 상태별 단일 토글 버튼 하나만 보입니다: 켜져 있으면 '민감 해제'/'숨김 해제', 꺼져 있으면 '민감'/'숨김'
     const adminVoteBtns = photoState.admin
@@ -7683,7 +7793,7 @@
     showViewerVideo(d);
     info.innerHTML = actions + photoMissingNoticeHtml(d) + photoNotesHtml(photoState.viewerNotes) + photoFacesBoxHtml(d) + photoAiHtml(d) + photoSubtitleHtml(d) + `<dl>
       ${takenAtRowHtml(d.id)}${d.media_type === 'video' ? row('길이', formatDuration(d.duration)) + row('코덱', d.video_codec) : ''}${row('크기', d.width && `${d.width} × ${d.height}`)}${row('파일 크기', d.size_bytes && `${(d.size_bytes / 1e6).toFixed(2)}MB`)}
-      ${row('형식', d.format)}${row('카메라', [d.camera_make, d.camera_model].filter(Boolean).join(' '))}${row('렌즈', d.lens_model)}
+      ${row('형식', d.format)}${cameraRow}${row('렌즈', d.lens_model)}
       ${row('노출', [d.exposure_time && d.exposure_time + 's', d.f_number && 'f/' + d.f_number, d.iso && 'ISO ' + d.iso, d.focal_length && d.focal_length + 'mm'].filter(Boolean).join(' · '))}
       ${row('GPS', gps)}${gps ? `<dd><a href="https://www.openstreetmap.org/?mlat=${d.gps_latitude}&mlon=${d.gps_longitude}#map=16/${d.gps_latitude}/${d.gps_longitude}" target="_blank" rel="noopener">지도에서 보기</a></dd>` : ''}
       ${row('선명도', d.sharpness != null ? `${Math.round(d.sharpness)} (노출 클리핑 ${((d.clipped_ratio || 0) * 100).toFixed(1)}%, 밝기 ${d.brightness})` : null)}${row('SHA-256', d.sha256)}${row('pHash', d.phash)}${row('해석 오류', d.error)}
@@ -8474,6 +8584,13 @@
     if (!(await ensurePhotoAdmin())) return;   // 로그인 전이면 관리자 로그인 창부터 띄웁니다
     const d = photoState.viewerDetail;
     const r = btn.getBoundingClientRect();
+    // 원본 파일이 이미 없는 사진(file_not_found/missing_in_db, 매체는 연결됨)은 정리함 이동 대신 바로 DB 삭제로 안내합니다
+    if (act === 'delete' && d && (d.disconnect_reason === 'file_not_found' || d.disconnect_reason === 'missing_in_db')) {
+      const absent = (d.files || [])
+        .filter((f) => (f.missing || f.exists === false) && f.media_connected !== false)
+        .map((f) => Number(f.id)).filter((n) => n > 0);
+      if (absent.length) { await purgeAbsentFromViewer(d.id, absent); return; }
+    }
     const what = { rename: '이름을 변경', move: '이동', delete: '삭제' }[act];
     pickPhotoFile(d, what, { x: r.left, y: r.bottom + 4 }, (f) => {
       if (act === 'rename') renamePhotoFile(d.id, f.id, f.rel_path.split('/').pop());
@@ -8530,6 +8647,61 @@
     input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') go(); if (ev.key === 'Escape') panel.remove(); });
   }
 
+  // 원본 파일이 이미 없는 사진의 DB 삭제 확인 → /api/photos/absent/purge (서버가 매체 연결·파일 부재를 실시간 재검증)
+  async function confirmPurgeAbsentFiles(fileIds) {
+    const fidList = [...new Set((fileIds || []).map(Number).filter((n) => n > 0))];
+    if (!fidList.length) return null;
+    const ok = confirm('원본 파일이 이미 없습니다. DB에서 이 사진 기록을 삭제할까요?\n\n' +
+      '서버가 매체 연결과 파일이 실제로 없는지 지금 다시 확인한 뒤 DB 행만 정리합니다.\n' +
+      '원본 파일은 디스크에서 지우지 않습니다 (되돌릴 수 없음).');
+    if (!ok) return null;
+    const { resp, data } = await adminSend('/api/photos/absent/purge', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ file_ids: fidList }),
+    }, '사진 DB를 정리하려면 관리자 로그인이 필요합니다.');
+    if (!resp.ok) {
+      if (resp.status === 409 && data.code === 'media_unmounted') {
+        throw new Error('매체가 연결되어 있지 않아 DB에서 삭제하지 않았습니다. 매체를 다시 연결한 뒤 다시 시도해 주세요.');
+      }
+      throw new Error(data.error || resp.status);
+    }
+    return data;
+  }
+
+  // 뷰어에서 사진이 통째로 사라졌을 때 다음(없으면 이전) 사진으로 넘어가고, 없으면 뷰어를 닫습니다
+  function advanceAfterViewerPurge(photoId) {
+    const nav = photoState.viewerId === photoId ? viewerNavTargets() : { prev: null, next: null };
+    document.querySelectorAll(`.photo-cell[data-id="${photoId}"]`).forEach((c) => c.remove());
+    clearPhotoSelection();
+    if (photoState.viewerId !== photoId) return;
+    const nextId = nav.next != null ? nav.next : (nav.prev != null ? nav.prev : null);
+    if (nextId != null) openPhotoViewer(nextId);
+    else closePhotoViewer();
+  }
+
+  // 뷰어의 일반 삭제 버튼으로 원본이 이미 없는 사진을 지우려 할 때: DB 삭제 확인 → 승인 시 즉시 삭제 후 뷰어·목록 갱신
+  async function purgeAbsentFromViewer(photoId, fileIds) {
+    let data;
+    try {
+      data = await confirmPurgeAbsentFiles(fileIds);
+    } catch (e) {
+      alert('❌ ' + (e && e.message ? e.message : e));
+      return;
+    }
+    if (!data) return;
+    const parts = [`파일 ${Number(data.deleted_files || 0).toLocaleString()}건`];
+    if (data.deleted_photos) parts.push(`사진 정보 ${Number(data.deleted_photos).toLocaleString()}건`);
+    alert(`✅ DB 정리 완료\n· 정리: ${parts.join(' · ')}\n· 남은 사라진 파일: ${Number(data.remaining_missing_files || 0).toLocaleString()}건`);
+    photoMissing.loaded = false;
+    if (photoState.admin) loadPhotoMissing(true);
+    if (photoState.viewerId === photoId) {
+      if (Number(data.deleted_photos || 0) > 0) advanceAfterViewerPurge(photoId);
+      else await openPhotoViewer(photoId);
+    } else if (photoId) {
+      document.querySelectorAll(`.photo-cell[data-id="${photoId}"]`).forEach((c) => c.remove());
+    }
+    if (photoState.initialized) { reloadPhotos(); loadPhotoFacets(); }
+  }
+
   async function deletePhotoFile(photoId, fileId, label, liveCount) {
     const last = liveCount <= 1;
     if (!confirm(`${label}\n\n이 파일을 정리함(.photo_trash)으로 옮길까요?` +
@@ -8537,7 +8709,17 @@
       '\n🛠 사진 관리 → 🗑 휴지통에서 되돌릴 수 있습니다.')) return;
     try {
       await postJson(`/api/photos/files/${fileId}/delete`, {});
-    } catch (e) { alert('❌ ' + e.message); return; }
+    } catch (e) {
+      const ed = e && e.data ? e.data : null;
+      if (ed && ed.code === 'source_missing') {
+        // 원본 파일이 이미 없음(file_not_found · missing_in_db): '파일이 없어 실패'로 끝내지 않고 DB 삭제 확인으로 이어갑니다
+        const absentIds = (ed.absent_file_ids && ed.absent_file_ids.length) ? ed.absent_file_ids : [fileId];
+        await purgeAbsentFromViewer(photoId, absentIds);
+        return;
+      }
+      alert('❌ ' + (e && e.message ? e.message : e));
+      return;
+    }
     if (last) {
       closePhotoViewer();
       document.querySelectorAll(`.photo-cell[data-id="${photoId}"]`).forEach((c) => c.remove());
@@ -10315,6 +10497,8 @@
   }
 
   // 사진 카드·뷰어의 '🗑 DB에서 삭제': 그 사진의 missing = 1 파일 행만 정리합니다 (관리자 · 확인창 · 디스크 원본은 그대로)
+  // data-verify-absent="1"(원본이 이미 없는 file_not_found)이면 서버가 매체 연결과 파일 부재를 실시간 재확인하는
+  // /api/photos/absent/purge 로 호출합니다.
   async function purgePhotoMissing(btn) {
     if (!btn || btn.disabled) return;
     const ids = (btn.dataset.fileIds || '').split(',').map(Number).filter((n) => n > 0);
@@ -10322,18 +10506,31 @@
     if (!(await ensurePhotoAdmin('사진 DB를 정리하려면 관리자 로그인이 필요합니다.'))) return;
     const photoId = Number(btn.dataset.photoId || 0);
     const disconnected = btn.dataset.disconnected === '1';
-    const msg = `이 항목(사진·동영상)의 사라진 파일 DB 행 ${ids.length}개를 정리할까요?\n\n` +
-      (disconnected
-        ? '⚠️ 다른 사본이 없는 단독 원본이라 사진·동영상의 DB 정보(태그·설명·플래그·얼굴 등)까지 함께 지워집니다.\n'
-        : '다른 위치에 살아 있는 사본이 있어 사라진 파일 행만 정리합니다.\n') +
-      '원본 파일은 디스크에서 지우지 않고 DB 행만 정리합니다 (되돌릴 수 없음).';
+    const verifyAbsent = btn.dataset.verifyAbsent === '1';
+    const msg = verifyAbsent
+      ? `원본 파일이 이미 없습니다. DB에서 이 사진 기록을 삭제할까요?\n\n` +
+        `서버가 매체 연결 상태와 파일이 실제로 없는지 지금 다시 확인한 뒤 DB 행만 정리합니다.\n` +
+        (disconnected
+          ? '⚠️ 남은 사본이 없는 단독 원본이라 사진·동영상의 DB 정보(태그·설명·플래그·얼굴 등)까지 함께 지워집니다.\n'
+          : '다른 위치에 살아 있는 사본이 있어 사라진 파일 행만 정리합니다.\n') +
+        '원본 파일은 디스크에서 지우지 않습니다 (되돌릴 수 없음).'
+      : `이 항목(사진·동영상)의 사라진 파일 DB 행 ${ids.length}개를 정리할까요?\n\n` +
+        (disconnected
+          ? '⚠️ 다른 사본이 없는 단독 원본이라 사진·동영상의 DB 정보(태그·설명·플래그·얼굴 등)까지 함께 지워집니다.\n'
+          : '다른 위치에 살아 있는 사본이 있어 사라진 파일 행만 정리합니다.\n') +
+        '원본 파일은 디스크에서 지우지 않고 DB 행만 정리합니다 (되돌릴 수 없음).';
     if (!confirm(msg)) return;
     btn.disabled = true;
     try {
-      const { resp, data } = await adminSend('/api/photos/missing/purge', {
+      const { resp, data } = await adminSend(verifyAbsent ? '/api/photos/absent/purge' : '/api/photos/missing/purge', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ file_ids: ids }),
       }, '사진 DB를 정리하려면 관리자 로그인이 필요합니다.');
-      if (!resp.ok) throw new Error(data.error || resp.status);
+      if (!resp.ok) {
+        if (resp.status === 409 && data.code === 'media_unmounted') {
+          throw new Error('매체가 연결되어 있지 않아 DB에서 삭제하지 않았습니다. 매체를 다시 연결한 뒤 다시 시도해 주세요.');
+        }
+        throw new Error(data.error || resp.status);
+      }
       const parts = [`파일 ${Number(data.deleted_files || 0).toLocaleString()}건`];
       if (data.deleted_photos) parts.push(`사진 정보 ${Number(data.deleted_photos).toLocaleString()}건`);
       alert(`✅ DB 정리 완료\n· 정리: ${parts.join(' · ')}\n· 남은 사라진 파일: ${Number(data.remaining_missing_files || 0).toLocaleString()}건`);

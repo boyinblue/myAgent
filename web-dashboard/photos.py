@@ -16,6 +16,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -2570,6 +2571,159 @@ def api_photo_missing_purge():
                     "remaining_orphan_photos": remaining_orphan})
 
 
+ABSENT_PURGE_MAX = 500
+
+
+def _absent_purge_file_ids(body):
+    """body.file_ids — 필수, 양수 int 목록 (검증 실패 ValueError)."""
+    raw = body.get("file_ids")
+    if raw is None:
+        raise ValueError("file_ids 가 필요합니다")
+    if not isinstance(raw, list):
+        raise ValueError("file_ids 는 숫자 목록이어야 합니다")
+    ids = []
+    for v in raw:
+        if isinstance(v, bool) or not isinstance(v, (int, str)):
+            raise ValueError("file_ids 는 숫자 목록이어야 합니다")
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            raise ValueError("file_ids 는 숫자 목록이어야 합니다")
+        if n > 0:
+            ids.append(n)
+    ids = sorted(set(ids))
+    if not ids:
+        raise ValueError("file_ids 가 비어 있습니다")
+    if len(ids) > ABSENT_PURGE_MAX:
+        raise ValueError(f"한 번에 {ABSENT_PURGE_MAX}개까지 정리할 수 있습니다")
+    return ids
+
+
+def _file_absent_on_disk(root, rel_path):
+    """매체 루트 안의 경로가 실제로 파일이 아닌지 stat 으로 확인합니다.
+    반환: 'absent' | 'present' | 'error' | 'outside'.
+    FileNotFoundError(또는 중간 폴더 없음)만 'absent' 이고, 권한 오류·I/O 오류 같은 OSError 는
+    절대 absent 로 보지 않습니다 (DB 삭제 안전 원칙). Path.is_file() 은 OSError 를 False 로 삼키므로 쓰지 않습니다."""
+    try:
+        p = (root / rel_path).resolve()
+    except (OSError, ValueError):
+        return "error"
+    if root not in p.parents:
+        return "outside"
+    try:
+        st = p.stat()
+    except FileNotFoundError:
+        return "absent"
+    except NotADirectoryError:
+        return "absent"
+    except OSError:
+        return "error"
+    return "present" if stat.S_ISREG(st.st_mode) else "absent"
+
+
+@bp.route("/api/photos/absent/purge", methods=["POST"])
+def api_photo_absent_purge():
+    """🗑 원본 파일이 이미 없는 사진의 DB 기록 정리 (관리자 전용 · 안전 검증).
+
+    body: {file_ids: [int]} — 매체는 연결돼 있는데 디스크에 파일이 없는 행(file_not_found)이나
+    이미 missing = 1 로 표시된 행(missing_in_db)만 정리합니다.
+
+    안전 원칙:
+      · 매체 연결을 새로 확인(_media_connected_map fresh)하고, 연결 해제(media_unmounted)된 매체의 파일 id 가
+        하나라도 들어오면 아무것도 바꾸지 않고 409 media_unmounted 로 거부합니다 (외장 매체가 뽑힌 상태의 사고 방지).
+      · missing = 0 인 행은 지금 이 순간 stat 으로 파일이 정말 없음(FileNotFoundError)을 확인한 것만
+        missing = 1 로 표시한 뒤 purge_missing_photo_files 로 정리합니다.
+        파일이 아직 있으면(file_present), 설정 밖 매체·매체 밖 경로·권한/I/O 오류면(verify_failed)
+        아무것도 지우지 않고 409 로 거부합니다.
+      · 다른 살아 있는 사본이 남아 있는 사진은 photos 행을 지우지 않고 사라진 파일 행만 정리합니다.
+      · 디스크의 원본 파일은 건드리지 않습니다.
+    """
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = request.get_json(silent=True)
+    if body is None:
+        body = {}
+    if not isinstance(body, dict):
+        return jsonify({"error": "잘못된 요청입니다"}), 400
+    try:
+        file_ids = _absent_purge_file_ids(body)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        rows = []
+        for chunk in _chunks(file_ids):
+            rows += conn.execute(
+                f"""SELECT f.id, f.photo_id, f.rel_path, f.missing, f.media_id, m.name AS media
+                    FROM photo_files f LEFT JOIN media m ON m.id = f.media_id
+                    WHERE f.id IN ({','.join('?' * len(chunk))})""", chunk).fetchall()
+        media_names = sorted({r["media"] for r in rows if r["media"]})
+        media_ok = _media_connected_map(cfg, media_names, fresh=True) if cfg is not None else {}
+        unmounted_ids = [r["id"] for r in rows if not media_ok.get(r["media"], True)]
+        if unmounted_ids:
+            return jsonify({"error": "매체가 연결되어 있지 않아 DB에서 삭제하지 않았습니다. 매체를 다시 연결한 뒤 다시 시도해 주세요.",
+                            "code": "media_unmounted", "unmounted_file_ids": unmounted_ids}), 409
+        cfg_map = _media_config_map(cfg) if cfg is not None else {}
+        target_ids, present_ids, unverified_ids = [], [], []
+        for r in rows:
+            if r["missing"]:
+                target_ids.append(r["id"])
+                continue
+            name = r["media"]
+            if not name or name not in cfg_map:
+                unverified_ids.append(r["id"])
+                continue
+            root = _media_root(cfg, {"name": name})   # 바로 위 fresh 확인이 채운 캐시를 씁니다
+            if root is None:
+                unverified_ids.append(r["id"])
+                continue
+            state = _file_absent_on_disk(root, r["rel_path"])
+            if state == "absent":
+                target_ids.append(r["id"])
+            elif state == "present":
+                present_ids.append(r["id"])
+            else:
+                unverified_ids.append(r["id"])
+        if present_ids:
+            return jsonify({"error": "원본 파일이 아직 존재해 DB에서 삭제하지 않았습니다. 일반 삭제를 이용해 주세요.",
+                            "code": "file_present", "present_file_ids": present_ids}), 409
+        if unverified_ids:
+            return jsonify({"error": "파일이 정말 없는지 확인하지 못해 DB에서 삭제하지 않았습니다 (권한·경로·매체 설정 확인 필요).",
+                            "code": "verify_failed", "unverified_file_ids": unverified_ids}), 409
+        if not target_ids:
+            return jsonify({"ok": True, "success": True, "deleted_files": 0, "deleted_photos": 0,
+                            "deleted_extras": 0, "purged_file_ids": [],
+                            "remaining_missing_files": conn.execute(
+                                "SELECT COUNT(*) FROM photo_files WHERE missing = 1").fetchone()[0],
+                            "remaining_orphan_photos": conn.execute(_MISSING_ORPHAN_PHOTOS_SQL).fetchone()[0]})
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        for chunk in _chunks(target_ids):
+            conn.execute(
+                f"UPDATE photo_files SET missing = 1, last_seen_at = ? WHERE missing = 0 AND id IN ({','.join('?' * len(chunk))})",
+                [now] + list(chunk))
+        res = pix.purge_missing_photo_files(conn, target_ids)
+        conn.commit()
+        remaining_missing = conn.execute("SELECT COUNT(*) FROM photo_files WHERE missing = 1").fetchone()[0]
+        remaining_orphan = conn.execute(_MISSING_ORPHAN_PHOTOS_SQL).fetchone()[0]
+    except sqlite3.Error as exc:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
+        return jsonify({"error": f"사진 DB 정리에 실패했습니다 ({exc})"}), 503
+    finally:
+        conn.close()
+    _invalidate_caches()
+    return jsonify({"ok": True, "success": True, "deleted_files": res["deleted_files"],
+                    "deleted_photos": res["deleted_photos"], "deleted_extras": res["deleted_extras"],
+                    "purged_file_ids": target_ids, "verified_absent": True,
+                    "remaining_missing_files": remaining_missing,
+                    "remaining_orphan_photos": remaining_orphan})
+
+
 @bp.route("/api/photos/<int:photo_id>/rotate", methods=["POST"])
 def api_photo_rotate(photo_id):
     """보기 회전 (관리자). body: {degrees: 90 | -90 | 180}. 원본 파일은 바꾸지 않고 사진 내용(sha256)에 저장하므로
@@ -3124,7 +3278,10 @@ def api_photo_bulk_like():
 @bp.route("/api/photos/bulk/delete", methods=["POST"])
 def api_photo_bulk_delete():
     """선택한 사진 삭제 (관리자): 사진의 모든 사본 파일을 각 매체의 정리함(.photo_trash)으로 옮깁니다.
-    정리함에서 되돌릴 수 있습니다. body: {ids}"""
+    정리함에서 되돌릴 수 있습니다. body: {ids}
+    원본 파일이 이미 없는 사진(file_not_found · missing_in_db)이 있으면 code='source_missing' 과
+    absent_photo_ids · absent_file_ids 를 함께 돌려줘 화면이 DB 삭제 확인으로 이어갈 수 있게 합니다.
+    (하나도 옮기지 못했으면 409, 일부만 옮겼으면 200 + code='source_missing')"""
     denied = _require_admin()
     if denied:
         return denied
@@ -3137,19 +3294,79 @@ def api_photo_bulk_delete():
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
-        file_ids = [r[0] for r in conn.execute(
-            f"SELECT id FROM photo_files WHERE missing = 0 AND photo_id IN ({','.join('?' * len(ids))})", ids)]
-        if not file_ids:
+        marks = ",".join("?" * len(ids))
+        live_rows = conn.execute(
+            f"SELECT id, photo_id, media_id, rel_path FROM photo_files WHERE missing = 0 AND photo_id IN ({marks}) ORDER BY id",
+            ids).fetchall()
+        missing_rows = conn.execute(
+            f"SELECT id, photo_id, media_id, rel_path FROM photo_files WHERE missing = 1 AND photo_id IN ({marks}) ORDER BY id",
+            ids).fetchall()
+        media_names = {}
+        for mid in sorted({r["media_id"] for r in live_rows}):
+            mr = conn.execute("SELECT name FROM media WHERE id = ?", (mid,)).fetchone()
+            if mr:
+                media_names[mid] = mr["name"]
+        media_ok = (_media_connected_map(cfg, list(media_names.values()), fresh=True) if cfg is not None
+                    else {n: True for n in media_names.values()})
+        cfg_map = _media_config_map(cfg) if cfg is not None else {}
+        roots = {}
+        has_live_by_photo = {r["photo_id"] for r in live_rows}
+        absent_file_ids, absent_photo_ids = [], []
+        for r in live_rows:
+            name = media_names.get(r["media_id"])
+            if not name or not media_ok.get(name, True):
+                continue   # 매체 연결 해제 — trash_files 가 '매체가 연결되어 있지 않음' 으로 건너뜁니다
+            if name not in cfg_map:
+                continue   # 설정 밖 매체 — 디스크 확인 불가, 일반 흐름에 맡깁니다
+            if name not in roots:
+                roots[name] = _media_root(cfg, {"name": name})
+            root = roots[name]
+            if root is None:
+                continue
+            if _file_absent_on_disk(root, r["rel_path"]) == "absent":
+                absent_file_ids.append(r["id"])
+                if r["photo_id"] not in absent_photo_ids:
+                    absent_photo_ids.append(r["photo_id"])
+        for r in missing_rows:
+            if r["photo_id"] in has_live_by_photo:
+                continue   # 살아 있는 사본이 있는 사진 — 그 사본을 옮기는 일반 삭제가 먼저입니다
+            if r["id"] not in absent_file_ids:
+                absent_file_ids.append(r["id"])
+            if r["photo_id"] not in absent_photo_ids:
+                absent_photo_ids.append(r["photo_id"])
+        file_ids = [r["id"] for r in live_rows]
+        if not file_ids and not absent_file_ids:
             return jsonify({"success": True, "moved": 0, "skipped": [], "batch": None})
-        batch = pix.new_batch("manual")
-        return _cleanup_result(pix.trash_files(conn, cfg, file_ids, "manual", batch), batch)
+        res = {"moved": 0, "skipped": []}
+        batch = None
+        if file_ids:
+            batch = pix.new_batch("manual")
+            res = pix.trash_files(conn, cfg, file_ids, "manual", batch)
+            _invalidate_caches()
+            skipped_paths = {p for p, reason in res["skipped"] if reason == "파일이 없음"}
+            for r in live_rows:
+                label = f"{media_names.get(r['media_id']) or ''}:{r['rel_path']}"
+                if label in skipped_paths and r["id"] not in absent_file_ids:
+                    absent_file_ids.append(r["id"])
+                    if r["photo_id"] not in absent_photo_ids:
+                        absent_photo_ids.append(r["photo_id"])
+        extra = ({"code": "source_missing", "absent_photo_ids": absent_photo_ids,
+                  "absent_file_ids": sorted(absent_file_ids)} if absent_file_ids else {})
+        skipped = [{"path": p, "reason": r} for p, r in res["skipped"]]
+        if res["moved"] == 0 and absent_file_ids:
+            return jsonify({"error": "원본 파일이 이미 없습니다. DB에서 이 사진 기록을 삭제할까요?",
+                            "skipped": skipped, **extra}), 409
+        return jsonify({"success": True, "batch": batch, "moved": res["moved"],
+                        "skipped": skipped, **extra})
     finally:
         conn.close()
 
 
 @bp.route("/api/photos/files/<int:file_id>/delete", methods=["POST"])
 def api_photo_file_delete(file_id):
-    """파일 하나 삭제 (관리자): 정리함(.photo_trash)으로 옮깁니다. 같은 사진의 다른 사본은 그대로 둡니다."""
+    """파일 하나 삭제 (관리자): 정리함(.photo_trash)으로 옮깁니다. 같은 사진의 다른 사본은 그대로 둡니다.
+    원본 파일이 이미 없는 경우(file_not_found · missing_in_db)에는 409 source_missing 과
+    absent_photo_ids · absent_file_ids 를 함께 돌려줘 화면이 DB 삭제 확인으로 이어갈 수 있게 합니다."""
     denied = _require_admin()
     if denied:
         return denied
@@ -3157,10 +3374,25 @@ def api_photo_file_delete(file_id):
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
+        row = conn.execute(
+            """SELECT f.id, f.photo_id, f.missing, f.rel_path, f.media_id, m.name AS media
+               FROM photo_files f LEFT JOIN media m ON m.id = f.media_id WHERE f.id = ?""", (file_id,)).fetchone()
+        if row is None:
+            return jsonify({"error": "삭제하지 못했습니다: 파일을 찾을 수 없습니다", "code": "not_found"}), 409
+        if row["missing"]:
+            return jsonify({"error": "원본 파일이 이미 없습니다. DB에서 이 사진 기록을 삭제할까요?",
+                            "code": "source_missing", "disconnect_reason": "missing_in_db",
+                            "absent_photo_ids": [row["photo_id"]], "absent_file_ids": [file_id]}), 409
         batch = pix.new_batch("manual")
         res = pix.trash_files(conn, cfg, [file_id], "manual", batch)
         if not res["moved"]:
             reason = res["skipped"][0][1] if res["skipped"] else "파일을 찾을 수 없습니다"
+            if reason == "파일이 없음":
+                return jsonify({"error": "원본 파일이 이미 없습니다. DB에서 이 사진 기록을 삭제할까요?",
+                                "code": "source_missing", "disconnect_reason": "file_not_found",
+                                "absent_photo_ids": [row["photo_id"]], "absent_file_ids": [file_id]}), 409
+            if reason == "매체가 연결되어 있지 않음":
+                return jsonify({"error": f"삭제하지 못했습니다: {reason}", "code": "media_unmounted"}), 409
             return jsonify({"error": f"삭제하지 못했습니다: {reason}"}), 409
         return _cleanup_result(res, batch)
     finally:
