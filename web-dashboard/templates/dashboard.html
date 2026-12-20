@@ -877,6 +877,33 @@
     }
     .health-link:hover { background: #e0e7ff; }
 
+    /* Settings 탭 Health Check: 🌡️ 라즈베리파이 온도 · 쓰로틀 카드 */
+    .pi-metrics-card {
+      margin: 0 30px 16px;
+      padding: 16px 18px;
+      border: 1px solid #e5e7eb;
+      border-radius: 10px;
+      background: #fff;
+    }
+    .pi-metrics-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 10px; }
+    .pi-metrics-head h3 { margin: 0; font-size: 15px; }
+    .pi-metrics-badges { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+    .pi-badge { display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; background: #f1f5f9; color: #475569; white-space: nowrap; }
+    .pi-badge.ok { background: #dcfce7; color: #166534; }
+    .pi-badge.warn { background: #fef3c7; color: #92400e; }
+    .pi-badge.hot { background: #fee2e2; color: #991b1b; }
+    .pi-flags { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+    .pi-flags[hidden] { display: none; }
+    .pi-flag { padding: 2px 8px; border-radius: 999px; font-size: 11px; background: #fee2e2; color: #991b1b; }
+    .pi-flag.past { background: #fef3c7; color: #92400e; }
+    .pi-charts { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); gap: 14px; }
+    .pi-chart-block { min-width: 0; }
+    .pi-chart-label { font-size: 12px; color: #64748b; margin-bottom: 4px; }
+    .pi-chart-block canvas { max-height: 190px; }
+    .pi-metrics-empty { padding: 14px; border-radius: 8px; background: #f8fafc; color: #64748b; font-size: 12.5px; text-align: center; }
+    .pi-metrics-empty[hidden] { display: none; }
+    .pi-metrics-meta { margin-top: 8px; font-size: 11.5px; color: #94a3b8; }
+
     .service-log-panel {
       margin: 0 30px 30px;
       border: 1px solid #e2e8f0;
@@ -1927,6 +1954,10 @@
       #tab-settings .health-toolbar > span { font-size: 12px; line-height: 1.3; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       #tab-settings .health-toolbar .health-toolbar-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
       #tab-settings .health-toolbar .health-toolbar-actions button { width: 100%; min-width: 0; padding: 8px 6px; font-size: 13px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-radius: 8px; }
+      /* Settings 탭 🌡️ 라즈베리파이 온도 · 쓰로틀: 좁은 화면에서는 두 그래프를 위아래로 */
+      #tab-settings .pi-metrics-card { margin: 0 30px 14px; padding: 12px; }
+      #tab-settings .pi-charts { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+      .pi-chart-block canvas { max-height: 170px; }
       /* Settings 탭 ⚡ PC 깨우기: 좁은 화면에서 여백·고급 설정·버튼을 1/2열로 정리 */
       #tab-settings .wol-panel { margin: 0 30px 20px; padding: 12px; }
       #tab-settings .wol-panel .wol-state { margin-left: 0; flex-basis: 100%; white-space: normal; }
@@ -2584,6 +2615,28 @@
           <button type="button" onclick="openServiceLog('google_drive', 'Google Drive')" style="background:#475569;">📄 Health / Drive 로그</button>
         </div>
       </div>
+      <div class="pi-metrics-card" id="piMetricsCard">
+        <div class="pi-metrics-head">
+          <h3>🌡️ 라즈베리파이 온도 · 쓰로틀</h3>
+          <div class="pi-metrics-badges">
+            <span class="pi-badge" id="piTempBadge">측정 중...</span>
+            <span class="pi-badge" id="piThrottleBadge">측정 중...</span>
+          </div>
+        </div>
+        <div class="pi-flags" id="piFlags" hidden></div>
+        <div class="pi-metrics-empty" id="piMetricsEmpty" hidden></div>
+        <div class="pi-charts" id="piCharts">
+          <div class="pi-chart-block">
+            <div class="pi-chart-label">CPU 온도 (°C)</div>
+            <canvas id="piTempChart"></canvas>
+          </div>
+          <div class="pi-chart-block">
+            <div class="pi-chart-label">쓰로틀 여부 (0 정상 · 1 제한/저전압)</div>
+            <canvas id="piThrottleChart"></canvas>
+          </div>
+        </div>
+        <div class="pi-metrics-meta" id="piMetricsMeta">최근 24시간 · 60초 간격</div>
+      </div>
       <div class="health-grid" id="healthGrid">
         <div class="loading">Settings 탭을 열면 상태를 검사합니다.</div>
       </div>
@@ -2772,6 +2825,7 @@
       loadStats();
     } else if (tabName === 'settings') {
       loadHealth();
+      loadPiMetrics();
       loadCrawlStatus();
       loadCrawlProgress();
       window.backupPanel.open();
@@ -3252,13 +3306,15 @@
             ${service.log_key ? `<button type="button" class="health-log-btn" onclick="openServiceLog('${escapeHtml(service.log_key)}', '${escapeHtml(service.name)}')">📋 로그 보기</button>` : ''}
             ${service.restart_key ? `<button type="button" class="health-restart" onclick="restartService('${escapeHtml(service.restart_key)}', this)">서비스 재시작</button>` : ''}
           </div>` : '';
+        // 제미나이 API·사진 날짜는 서버가 준 짧은 표기(한도 도달 · 주의 등)를 배지에 씁니다
+        const badge = service.short || labels[service.status] || service.status;
         return `
         <article class="health-card" data-service="${escapeHtml(service.name)}">
           <div>
             <h3>
               ${escapeHtml(service.name)}
-              <span class="health-status ${escapeHtml(service.status)}">
-                ${escapeHtml(labels[service.status] || service.status)}
+              <span class="health-status ${escapeHtml(service.status)}"${service.detail ? ` title="${escapeHtml(service.detail)}"` : ''}>
+                ${escapeHtml(badge)}
               </span>
             </h3>
             <div class="health-detail">${escapeHtml(service.detail || '')}</div>
@@ -3269,10 +3325,230 @@
       }).join('') || '<div class="no-results">검사할 서비스가 없습니다.</div>';
       checkedAt.textContent = `마지막 검사: ${formatDateTime(data.checked_at)}`;
       renderServerGit(data.git, data.git_head);
+      loadPiMetrics();
     } catch (e) {
       grid.innerHTML = `<div class="no-results">Health Check 실패: ${escapeHtml(e.message)}</div>`;
       checkedAt.textContent = '검사 실패';
     }
+  }
+
+  // 🌡️ Settings 탭 Health Check: 라즈베리파이 CPU 온도 · 쓰로틀(throttled) 배지와 그래프
+  let piMetricsData = null;
+  let piTempChart = null;
+  let piThrottleChart = null;
+  let piMetricsRaf = null;
+  let piChartPoints = [];
+
+  function isSettingsTabActive() {
+    return !!document.getElementById('tab-settings')?.classList.contains('active');
+  }
+
+  function piTimeLabel(sample) {
+    if (!sample || !sample.t) return '';
+    const at = new Date(sample.t);
+    if (isNaN(at.getTime())) return '';
+    return at.toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
+  }
+
+  function piThrottleText(sample) {
+    if (!sample || sample.throttled_raw === null || sample.throttled_raw === undefined) return '측정 없음';
+    const labels = (sample.flags || []).map((f) => f.label);
+    const hex = sample.throttled_hex || '0x0';
+    return `쓰로틀 ${hex}${labels.length ? ' · ' + labels.join(', ') : ' · 정상'}`;
+  }
+
+  function renderPiMetricsBadges(cur) {
+    const tempBadge = document.getElementById('piTempBadge');
+    const thrBadge = document.getElementById('piThrottleBadge');
+    const flagsEl = document.getElementById('piFlags');
+    if (!tempBadge || !thrBadge) return;
+    const temp = cur ? cur.temp_c : null;
+    if (temp === null || temp === undefined) {
+      tempBadge.textContent = '온도 —';
+      tempBadge.className = 'pi-badge';
+      tempBadge.title = '라즈베리파이 온도 센서를 읽지 못했습니다';
+    } else {
+      tempBadge.textContent = `${Number(temp).toFixed(1)}°C`;
+      tempBadge.className = `pi-badge ${temp >= 80 ? 'hot' : temp >= 70 ? 'warn' : 'ok'}`;
+      tempBadge.title = temp >= 80 ? '80°C 이상 — 과열 주의' : temp >= 70 ? '70°C 이상 — 온도 주의' : '정상 범위';
+    }
+    if (!cur || cur.throttled_hex === null || cur.throttled_hex === undefined) {
+      thrBadge.textContent = '쓰로틀 —';
+      thrBadge.className = 'pi-badge';
+      thrBadge.title = 'vcgencmd get_throttled 결과를 읽지 못했습니다';
+    } else if (cur.throttled_now) {
+      thrBadge.textContent = `쓰로틀 (${cur.throttled_hex})`;
+      thrBadge.className = 'pi-badge hot';
+      thrBadge.title = '지금 저전압·주파수 제한·과열로 제한 중입니다';
+    } else if (cur.throttled_past) {
+      thrBadge.textContent = `정상 (${cur.throttled_hex})`;
+      thrBadge.className = 'pi-badge warn';
+      thrBadge.title = '지금은 정상이지만 부팅 후 한 번이라도 쓰로틀이 발생했습니다';
+    } else {
+      thrBadge.textContent = `정상 (${cur.throttled_hex})`;
+      thrBadge.className = 'pi-badge ok';
+      thrBadge.title = '저전압·쓰로틀 없음';
+    }
+    const flags = (cur && cur.flags) || [];
+    if (flagsEl) {
+      flagsEl.hidden = !flags.length;
+      flagsEl.innerHTML = flags.map((f) => `<span class="pi-flag${f.past ? ' past' : ''}" title="${escapeHtml(f.bit)}">${escapeHtml(f.label)}</span>`).join('');
+    }
+  }
+
+  async function loadPiMetrics() {
+    const emptyEl = document.getElementById('piMetricsEmpty');
+    try {
+      const resp = await fetch('/api/health/pi-metrics');
+      const data = await readApiJson(resp);
+      if (!resp.ok || data.error) throw new Error(data.error || `HTTP ${resp.status}`);
+      piMetricsData = data;
+      renderPiMetricsBadges(data.current || {});
+      const meta = document.getElementById('piMetricsMeta');
+      if (meta) {
+        const cur = data.current || {};
+        const at = cur.sampled_at ? formatDateTime(cur.sampled_at) : '—';
+        meta.textContent = `최근 24시간 · ${Math.round(data.interval_seconds || 60)}초 간격 · ${(data.sample_count || 0).toLocaleString()}개 샘플 · 마지막 측정 ${at}`;
+      }
+      drawPiMetricsChartsIfVisible();
+    } catch (e) {
+      if (emptyEl) { emptyEl.hidden = false; emptyEl.textContent = `라즈베리파이 온도·쓰로틀 정보를 불러오지 못했습니다: ${e.message}`; }
+    }
+  }
+
+  function drawPiMetricsChartsIfVisible() {
+    if (!piMetricsData || !isSettingsTabActive()) return;
+    drawPiMetricsCharts();
+  }
+
+  function drawPiMetricsCharts() {
+    // 숨김 탭(display: none)에서 그리면 캔버스 폭이 0이 되므로 탭이 보일 때만 그립니다
+    if (!isSettingsTabActive()) return;
+    const data = piMetricsData;
+    if (!data) return;
+    const points = data.points || [];
+    const cur = data.current || {};
+    const emptyEl = document.getElementById('piMetricsEmpty');
+    const chartsEl = document.getElementById('piCharts');
+    const hasAny = points.some((p) => p.available !== false) || cur.available;
+    if (!points.length || !hasAny) {
+      if (chartsEl) chartsEl.style.display = 'none';
+      if (emptyEl) {
+        emptyEl.hidden = false;
+        emptyEl.textContent = points.length ? '라즈베리파이 온도 센서(vcgencmd)를 찾을 수 없습니다.' : '아직 수집된 라즈베리파이 샘플이 없습니다.';
+      }
+      return;
+    }
+    if (emptyEl) emptyEl.hidden = true;
+    if (chartsEl) chartsEl.style.display = '';
+    const canvasT = document.getElementById('piTempChart');
+    const canvasH = document.getElementById('piThrottleChart');
+    if (!canvasT || !canvasH) return;
+    piChartPoints = points;
+    const labels = points.map(piTimeLabel);
+    const temps = points.map((p) => (p.temp_c === null || p.temp_c === undefined) ? null : p.temp_c);
+    const thr = points.map((p) => (p.throttled_now === true ? 1 : p.throttled_now === false ? 0 : null));
+    const nums = temps.filter((v) => v !== null);
+    const yMin = nums.length ? Math.max(0, Math.floor(Math.min(...nums) - 4)) : 30;
+    const yMax = nums.length ? Math.max(Math.ceil(Math.max(...nums) + 4), 85) : 85;
+    const threshold = temps.map((v) => (v === null ? null : 80));
+
+    if (piTempChart && piThrottleChart) {
+      // 이미 만든 차트는 없애지 않고 데이터만 바꿔 넣습니다 (애니메이션 없이 즉시)
+      piTempChart.data.labels = labels;
+      piTempChart.data.datasets[0].data = temps;
+      piTempChart.data.datasets[1].data = threshold;
+      piTempChart.options.scales.y.min = yMin;
+      piTempChart.options.scales.y.max = yMax;
+      piTempChart.update('none');
+      piThrottleChart.data.labels = labels;
+      piThrottleChart.data.datasets[0].data = thr;
+      piThrottleChart.update('none');
+      return;
+    }
+
+    // 처음 그릴 때는 한 프레임 기다려 탭이 보인 뒤의 컨테이너 최종 폭으로 캔버스를 만듭니다
+    if (piMetricsRaf) cancelAnimationFrame(piMetricsRaf);
+    piMetricsRaf = requestAnimationFrame(() => {
+      piMetricsRaf = null;
+      if (!isSettingsTabActive() || !piMetricsData) return;
+      if (!piTempChart) {
+        piTempChart = new Chart(canvasT, {
+          type: 'line',
+          data: {
+            labels,
+            datasets: [
+              {
+                label: 'CPU 온도', data: temps, borderColor: '#2563eb', borderWidth: 2,
+                backgroundColor: 'rgba(37, 99, 235, 0.08)', fill: true, tension: 0.3,
+                pointRadius: 0, pointHitRadius: 8, spanGaps: true,
+                segment: { borderColor: (ctx) => { const v = ctx.p1.parsed.y; return v >= 80 ? '#dc2626' : v >= 70 ? '#f59e0b' : '#2563eb'; } }
+              },
+              {
+                label: '80°C 기준선', data: threshold, borderColor: 'rgba(220, 38, 38, 0.65)', borderWidth: 1,
+                borderDash: [5, 4], pointRadius: 0, pointHitRadius: 0, fill: false, tension: 0
+              }
+            ]
+          },
+          options: {
+            responsive: true,
+            maintainAspectRatio: true,
+            animation: false,
+            animations: { colors: false, x: false, y: false },
+            transitions: { resize: { animation: { duration: 0 } } },
+            interaction: { mode: 'index', intersect: false },
+            plugins: {
+              legend: { display: false },
+              tooltip: {
+                filter: (item) => item.datasetIndex === 0,
+                callbacks: {
+                  title: (items) => items.length ? (piTimeLabel(piChartPoints[items[0].dataIndex]) || '') : '',
+                  label: (ctx) => `CPU ${Number(ctx.parsed.y).toFixed(1)}°C`
+                }
+              }
+            },
+            scales: {
+              x: { ticks: { maxTicksLimit: 6, autoSkip: true, maxRotation: 0 } },
+              y: { min: yMin, max: yMax, ticks: { callback: (v) => `${v}°C` } }
+            }
+          }
+        });
+      }
+      if (!piThrottleChart) {
+        piThrottleChart = new Chart(canvasH, {
+          type: 'line',
+          data: {
+            labels,
+            datasets: [{
+              label: '쓰로틀', data: thr, stepped: 'middle', borderColor: '#f97316', borderWidth: 2,
+              backgroundColor: 'rgba(249, 115, 22, 0.14)', fill: 'origin',
+              pointRadius: 0, pointHitRadius: 8, spanGaps: true
+            }]
+          },
+          options: {
+            responsive: true,
+            maintainAspectRatio: true,
+            animation: false,
+            animations: { colors: false, x: false, y: false },
+            transitions: { resize: { animation: { duration: 0 } } },
+            interaction: { mode: 'index', intersect: false },
+            plugins: {
+              legend: { display: false },
+              tooltip: {
+                callbacks: {
+                  title: (items) => items.length ? (piTimeLabel(piChartPoints[items[0].dataIndex]) || '') : '',
+                  label: (ctx) => piThrottleText(piChartPoints[ctx.dataIndex])
+                }
+              }
+            },
+            scales: {
+              x: { ticks: { maxTicksLimit: 5, autoSkip: true, maxRotation: 0 } },
+              y: { min: 0, max: 1, ticks: { stepSize: 1, callback: (v) => (v === 1 ? '제한' : '정상') } }
+            }
+          }
+        });
+      }
+    });
   }
 
   // Dashboard 탭의 간략한 Health Check. 정상은 이름만, 문제가 있는 서비스는 이유까지 보여줍니다.
@@ -3300,9 +3576,9 @@
       summary.textContent = `· ${healthy}/${services.length} 정상 · ${new Date(data.checked_at).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' })}`;
       list.innerHTML = services.map((s) => {
         const bad = s.status === 'unhealthy';
-        const note = notes[s.status] || s.status;
+        const note = s.short || notes[s.status] || s.status;
         return `<li class="${bad ? 'bad' : ''}" title="${escapeHtml(s.detail || '')}"><span class="office-dot ${escapeHtml(s.status)}"></span>
-          <span><b>${escapeHtml(s.name)}</b> ${escapeHtml(note)}${(bad || s.status === 'warning') && s.detail ? ` · ${escapeHtml(s.detail)}` : ''}</span></li>`;
+          <span><b>${escapeHtml(s.name)}</b> ${escapeHtml(note)}${!s.short && (bad || s.status === 'warning') && s.detail ? ` · ${escapeHtml(s.detail)}` : ''}</span></li>`;
       }).join('');
     } catch (e) {
       summary.textContent = '';
@@ -3313,6 +3589,8 @@
   }
   setInterval(() => loadHomeHealth(), 60 * 1000);
   document.addEventListener('visibilitychange', () => loadHomeHealth());
+  // Settings 탭을 열어 둔 동안 라즈베리파이 온도·쓰로틀 그래프를 60초마다 새로 그립니다
+  setInterval(() => { if (isSettingsTabActive() && !document.hidden) loadPiMetrics(); }, 60 * 1000);
 
   async function openServiceLog(serviceKey, labelText = '') {
     if (!serviceKey) return;

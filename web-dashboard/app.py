@@ -110,7 +110,7 @@ ADMIN_TIMEOUT_SECONDS = _admin_timeout_seconds_from_env()
 # 화면이 저절로 되풀이해 보내는 '수동 확인' 요청(GET) — 관리자 무활동 시간을 늘리지 않습니다.
 # /api/admin/status · /api/health(60초) · /api/office(사무실 폴링) · 크롤 진행 폴링 · /static
 ADMIN_TIMEOUT_PASSIVE_PATHS = frozenset({
-    '/api/admin/status', '/api/auth/me', '/api/health', '/api/office',
+    '/api/admin/status', '/api/auth/me', '/api/health', '/api/health/pi-metrics', '/api/office',
     '/api/crawl-status', '/api/crawl-progress', '/api/iphone-usb/status',
 })
 ADMIN_TIMEOUT_PASSIVE_PREFIXES = ('/static/',)
@@ -129,6 +129,7 @@ if str(tools_dir) not in sys.path:
 
 import crawl_runner  # 로컬 크롤러 실행/상태 조회
 import disks  # 사진 디스크 상태·SSD 수명
+import pi_metrics  # Health Check 🌡️ 라즈베리파이 온도·쓰로틀 이력
 import gemini_status  # Gemini 한도 도달 기록
 import gemini_usage  # Gemini API 사용 히스토리 (gemini_usage_log)
 import photo_index
@@ -563,6 +564,8 @@ from iphone_usb import register_iphone_usb_routes  # Settings 탭 📱 iPhone US
 register_iphone_usb_routes(app, is_authenticated, is_admin)
 from faces import register_face_routes  # 사진 관리 탭 👥 인물 라벨링(얼굴) API (관리자 전용)
 register_face_routes(app, is_authenticated, is_admin)
+# Settings 탭 Health Check 🌡️ 라즈베리파이 온도·쓰로틀 그래프 API (읽기 전용)
+pi_metrics.register_pi_metrics_routes(app, is_authenticated)
 
 
 def _client_ip() -> str:
@@ -1513,13 +1516,46 @@ def api_health():
             _health_cache['at'] = time.time()
         data = _health_cache['data']
     # 5분 캐시와 상관없이 서버 버전은 항상 최신으로 붙입니다 (배포 확인용)
-    data = {**data, 'git': BOOT_GIT_INFO, 'git_head': _current_git_info()}
+    # 🌡️ 라즈베리파이 온도·쓰로틀 현재 스냅샷도 캐시 없이 최신 샘플로 붙입니다.
+    data = {**data, 'git': BOOT_GIT_INFO, 'git_head': _current_git_info(),
+            'pi_metrics': pi_metrics.snapshot()}
     if not admin:
         data = {**data, 'services': [
             {'name': s['name'], 'status': s['status'], 'detail': '' if s['status'] in ('healthy', 'warning') else s['detail'],
-             **({'link_tab': s['link_tab']} if s.get('link_tab') else {})}
+             **({'link_tab': s['link_tab']} if s.get('link_tab') else {}),
+             **({'short': s['short']} if s.get('short') else {})}
             for s in data['services']]}
     return jsonify(data)
+
+
+def short_health_label(service: dict):
+    """Health Check 카드의 짧은 상태 표기. 지금은 Gemini API · 사진 날짜만 짧게 보여 줍니다.
+    카드 배지에는 이 짧은 표기를, 전체 설명은 detail·title 로 남깁니다."""
+    name = (service.get('name') or '').strip()
+    status = service.get('status') or ''
+    detail = service.get('detail') or ''
+    if name in ('Gemini API', '제미나이 API'):
+        if status == 'not_configured':
+            if 'GEMINI_API_KEY' in detail or '키' in detail:
+                return '키 없음'
+            return '확인 전'
+        if status == 'healthy':
+            return '정상'
+        low = detail.lower()
+        if '한도' in detail or 'quota' in low or '429' in detail:
+            return '한도 도달'
+        if '인증' in detail or 'API_KEY' in detail or '401' in detail or '403' in detail:
+            return '키 오류'
+        return '오류'
+    if name == '사진 날짜':
+        if status == 'healthy':
+            return '정상'
+        if status == 'warning':
+            return '주의'
+        if status == 'not_configured':
+            return '설정 안 됨'
+        return '오류'
+    return None
 
 
 def _check_photo_dates() -> dict:
@@ -1648,6 +1684,13 @@ def _check_services() -> dict:
 
     services.append(_check_photo_dates())
     services.append(_check_ssd())
+
+    # 제미나이 API · 사진 날짜는 배지에 짧은 상태(한도 도달 · 주의 등)를 함께 보여 줍니다.
+    for service in services:
+        if service['name'] in ('Gemini API', '제미나이 API', '사진 날짜'):
+            short = short_health_label(service)
+            if short:
+                service['short'] = short
 
     credentials_dir = project_root / 'credentials' / 'google'
     drive_credentials = credentials_dir / 'google_oauth2_credentials.json'
