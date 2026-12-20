@@ -713,6 +713,11 @@
     .photo-overlaps td { border-top: 1px solid #f1f5f9; padding: 5px 4px; vertical-align: top; }
     .photo-overlaps a { color: #4338ca; cursor: pointer; text-decoration: underline; word-break: break-all; }
     .photo-overlaps .photo-cleanup-btn { margin: 2px 0 0; }
+    .photo-overlaps .photo-recheck-btn { margin: 3px 0 0; padding: 2px 7px; font-size: 11px; border-radius: 6px; border: 1px solid #cbd5e1; background: #f8fafc; color: #334155; cursor: pointer; white-space: nowrap; }
+    .photo-overlaps .photo-recheck-btn:hover { background: #eef2ff; border-color: #c7d2fe; }
+    .photo-overlaps .photo-recheck-btn:disabled { opacity: 0.55; cursor: default; }
+    .photo-overlaps-status { color: #475569; font-size: 12px; font-weight: 600; margin-left: 6px; }
+    .photo-overlaps-done { margin-bottom: 10px; }
     .photo-viewer-info .photo-viewer-actions button { display: inline-flex; align-items: center; justify-content: center; width: 38px; height: 36px; padding: 0; font-size: 18px; line-height: 1;
       background: #fff; color: #0f172a; border: 1px solid #cbd5e1; }
     .photo-viewer-info .photo-viewer-actions button:hover { background: #f1f5f9; }
@@ -6646,27 +6651,103 @@
     updatePhotoMobileCount();
   }
 
-  async function renderFolderOverlaps(container) {
-    let data;
-    try { data = await readApiJson(await fetch(`/api/photos/folder-overlaps?${photoParams({ limit: 30 })}`)); } catch (e) { return; }
-    photoState.overlaps = data.pairs || [];
-    if (!photoState.overlaps.length) return;
+  function folderOverlapsHtml() {
+    const pairs = photoState.overlaps || [];
+    if (!pairs.length) return '';
     const link = (key, media, dir) => `<a data-key="${encodeURIComponent(key)}" data-label="${encodeURIComponent(folderLabel(media, dir))}" onclick="openPhotoFolderEl(this)">${escapeHtml(dir || '(최상위)')}</a>`;
-    const rows = photoState.overlaps.map((o, i) => {
+    const recheck = (i) => photoState.admin
+      ? `<br><button type="button" class="photo-recheck-btn" data-index="${i}" onclick="recheckFolderOverlap(${i})" title="이 두 폴더의 파일이 실제로 있는지 지금 다시 확인합니다">🔄 다시 확인</button>` : '';
+    const rows = pairs.map((o, i) => {
       if (o.a === o.b) {
-        return `<tr><td style="text-align:right;white-space:nowrap;"><b>${o.shared}</b>개</td>
+        return `<tr><td style="text-align:right;white-space:nowrap;"><b>${o.shared}</b>개${recheck(i)}</td>
           <td colspan="2">${link(o.a_key, o.media, o.a)} <span style="color:#64748b;">[${o.a_count}장] — 같은 폴더 안의 사본 (아래 목록에서 정리)</span></td></tr>`;
       }
       const btn = (side) => photoState.admin
         ? `<br><button type="button" class="photo-cleanup-btn" onclick="cleanupFolderOverlap(${i}, '${side}')">이 폴더의 사본 ${o.shared}장 정리</button>` : '';
-      return `<tr><td style="text-align:right;white-space:nowrap;"><b>${o.shared}</b>장</td>
+      return `<tr><td style="text-align:right;white-space:nowrap;"><b>${o.shared}</b>장${recheck(i)}</td>
         <td>${link(o.a_key, o.media, o.a)} <span style="color:#64748b;">[${o.a_count}장${o.shared === o.a_count ? ', 전부 겹침' : ''}]</span>${btn('a')}</td>
         <td>${link(o.b_key, o.media, o.b)} <span style="color:#64748b;">[${o.b_count}장${o.shared === o.b_count ? ', 전부 겹침' : ''}]</span>${btn('b')}</td></tr>`;
     }).join('');
-    container.insertAdjacentHTML('afterbegin', `<details class="photo-overlaps" open>
+    return `<details class="photo-overlaps" id="photoOverlapsBox" open>
       <summary>📂 같은 사진이 많이 겹치는 폴더 (폴더째 복사된 경우)</summary>
-      <p style="color:#64748b;margin-top:6px;">폴더 이름을 누르면 그 폴더 사진을 봅니다.${photoState.admin ? ' "이 폴더의 사본 정리"는 반대쪽 폴더에도 있는 사진만 정리함으로 옮기고, 이 폴더에만 있는 사진은 남깁니다.' : ''}</p>
-      <table>${rows}</table></details>`);
+      <p style="color:#64748b;margin-top:6px;">폴더 이름을 누르면 그 폴더 사진을 봅니다.${photoState.admin ? ' "이 폴더의 사본 정리"는 반대쪽 폴더에도 있는 사진만 정리함으로 옮기고, 이 폴더에만 있는 사진은 남깁니다.' : ''}<span class="photo-overlaps-status" id="photoOverlapsStatus" aria-live="polite">${escapeHtml(photoState.overlapsNotice || '')}</span></p>
+      <table>${rows}</table></details>`;
+  }
+
+  async function renderFolderOverlaps(container) {
+    let data;
+    try { data = await readApiJson(await fetch(`/api/photos/folder-overlaps?${photoParams({ limit: 30 })}`)); } catch (e) { return; }
+    photoState.overlaps = data.pairs || [];
+    photoState.overlapsNotice = '';
+    const html = folderOverlapsHtml();
+    if (html) container.insertAdjacentHTML('afterbegin', html);
+  }
+
+  // 🔄 다시 확인 응답을 잠깐 보여 주고 5초 뒤 지웁니다
+  function setFolderOverlapsNotice(text) {
+    photoState.overlapsNotice = text || '';
+    const el = document.getElementById('photoOverlapsStatus');
+    if (el) el.textContent = photoState.overlapsNotice;
+    clearTimeout(photoState.overlapsNoticeTimer);
+    if (photoState.overlapsNotice) {
+      photoState.overlapsNoticeTimer = setTimeout(() => {
+        photoState.overlapsNotice = '';
+        const cur = document.getElementById('photoOverlapsStatus');
+        if (!cur) return;
+        if (cur.classList.contains('photo-overlaps-done')) cur.remove();
+        else cur.textContent = '';
+      }, 5000);
+    }
+  }
+
+  // 최신 folder_overlaps 결과로 안내 상자만 즉시 다시 그립니다 (사진 목록 전체 재로딩 없음)
+  function redrawFolderOverlaps() {
+    const old = document.getElementById('photoOverlapsBox');
+    const done = document.getElementById('photoOverlapsStatus');
+    const html = folderOverlapsHtml();
+    if (old) {
+      if (html) old.outerHTML = html;
+      else {
+        const note = document.createElement('p');
+        note.className = 'photo-overlaps-status photo-overlaps-done';
+        note.id = 'photoOverlapsStatus';
+        note.setAttribute('aria-live', 'polite');
+        note.textContent = photoState.overlapsNotice || '';
+        old.replaceWith(note);
+      }
+    } else if (done && done.classList.contains('photo-overlaps-done')) {
+      if (html) done.outerHTML = html;
+      else done.textContent = photoState.overlapsNotice || '';
+    } else if (html) {
+      photoResultsEl().insertAdjacentHTML('afterbegin', html);
+    }
+  }
+
+  // 겹치는 폴더 한 줄의 🔄 다시 확인 (관리자): 그 두 폴더의 파일만 stat 으로 확인해 사라진 파일을 반영하고 목록을 즉시 갱신
+  async function recheckFolderOverlap(i) {
+    if (!(await ensurePhotoAdmin('폴더 겹침을 다시 확인하려면 관리자 로그인이 필요합니다.'))) return;
+    const o = (photoState.overlaps || [])[i];
+    if (!o) return;
+    const btn = document.querySelector(`.photo-overlaps .photo-recheck-btn[data-index="${i}"]`);
+    if (btn) { btn.disabled = true; btn.textContent = '🔄 확인 중…'; }
+    let data;
+    try {
+      const { resp, data: body } = await adminSend('/api/photos/folder-overlaps/recheck', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ media_id: o.media_id, dirs: [o.a, o.b], limit: 30 }),
+      }, '폴더 겹침을 다시 확인하려면 관리자 로그인이 필요합니다.');
+      data = body;
+      if (!resp.ok) throw new Error(data.error || resp.status);
+    } catch (e) {
+      if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = '🔄 다시 확인'; }
+      alert('❌ 다시 확인하지 못했습니다: ' + (e && e.message ? e.message : e));
+      return;
+    }
+    photoState.overlaps = data.pairs || [];
+    const n = Number(data.newly_missing || 0);
+    photoState.overlapsNotice = n ? `${n}건 사라진 파일로 반영됨` : '사라진 파일 없음 — 목록 그대로';
+    redrawFolderOverlaps();
+    setFolderOverlapsNotice(photoState.overlapsNotice);
   }
 
   async function cleanupFolderOverlap(i, side) {

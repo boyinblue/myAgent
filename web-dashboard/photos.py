@@ -3967,6 +3967,14 @@ def api_photo_folders():
         conn.close()
 
 
+def _folder_overlap_pairs(conn, limit=30):
+    """겹치는 폴더 목록 + 화면이 쓰는 a_key · b_key."""
+    pairs = pix.folder_overlaps(conn, _visible_live_ids(conn), limit=limit)
+    for p in pairs:
+        p["a_key"], p["b_key"] = f"{p['media_id']}:{p['a']}", f"{p['media_id']}:{p['b']}"
+    return pairs
+
+
 @bp.route("/api/photos/folder-overlaps")
 def api_photo_folder_overlaps():
     """같은 사진을 많이 함께 가진 폴더 쌍 (폴더째 복사된 경우를 찾기 위함)."""
@@ -3976,10 +3984,89 @@ def api_photo_folder_overlaps():
     if conn is None:
         return jsonify({"pairs": []})
     try:
-        pairs = pix.folder_overlaps(conn, _visible_live_ids(conn), limit=min(200, request.args.get("limit", 30, type=int)))
-        for p in pairs:
-            p["a_key"], p["b_key"] = f"{p['media_id']}:{p['a']}", f"{p['media_id']}:{p['b']}"
-        return jsonify({"pairs": pairs})
+        limit = min(200, request.args.get("limit", 30, type=int))
+        return jsonify({"pairs": _folder_overlap_pairs(conn, limit)})
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/folder-overlaps/recheck", methods=["POST"])
+def api_photo_folder_overlaps_recheck():
+    """겹치는 폴더 다시 확인 (관리자). body: {media_id, dirs: [a, b], limit?: 30}
+
+    지정한 폴더들의 DB photo_files(missing = 0) 행만 stat() 으로 실시간 존재 확인합니다.
+    · 매체가 연결되어 있지 않으면 아무것도 바꾸지 않고 409 media_unmounted 로 거부합니다.
+    · FileNotFoundError(또는 중간 폴더 없음)인 것만 missing = 1 로 표시합니다 —
+      PermissionError 같은 다른 OSError 는 건드리지 않습니다 (데이터 사고 방지).
+    · 갱신된 missing 건수(newly_missing)와 최신 folder_overlaps 결과(pairs)를 돌려줍니다.
+    """
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = _json_object()
+    try:
+        media_id = int(body.get("media_id"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "media_id 가 필요합니다"}), 400
+    raw_dirs = body.get("dirs")
+    if not isinstance(raw_dirs, list) or not raw_dirs:
+        return jsonify({"error": "dirs 가 필요합니다 (폴더 목록)"}), 400
+    dirs = []
+    for d in raw_dirs:
+        if not isinstance(d, str):
+            return jsonify({"error": "dirs 는 폴더 경로(문자열) 목록이어야 합니다"}), 400
+        clean = d.strip("/")
+        if clean not in dirs:
+            dirs.append(clean)
+    if not dirs:
+        return jsonify({"error": "dirs 가 필요합니다 (폴더 목록)"}), 400
+    try:
+        limit = int(body.get("limit", request.args.get("limit", 30)))
+    except (TypeError, ValueError):
+        limit = 30
+    limit = max(1, min(200, limit))
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        mrow = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
+        if mrow is None:
+            return jsonify({"error": "매체를 찾을 수 없습니다"}), 404
+        media_name = mrow["name"]
+        media_ok = (_media_connected_map(cfg, [media_name], fresh=True) if cfg is not None
+                    else {media_name: True})
+        root = _media_root(cfg, mrow) if media_ok.get(media_name, True) else None
+        if not media_ok.get(media_name, True) or root is None:
+            return jsonify({"error": "매체가 연결되어 있지 않아 다시 확인하지 않았습니다. 매체를 다시 연결한 뒤 다시 시도해 주세요.",
+                            "code": "media_unmounted", "media_id": media_id}), 409
+        rows = conn.execute(
+            "SELECT id, rel_path FROM photo_files WHERE media_id = ? AND missing = 0", (media_id,)).fetchall()
+        dir_set = set(dirs)
+        targets, absent_ids = [], []
+        for r in rows:
+            if pix.folder_of(r["rel_path"]) not in dir_set:
+                continue
+            targets.append(r["id"])
+            if _file_absent_on_disk(root, r["rel_path"]) == "absent":
+                absent_ids.append(r["id"])
+        if absent_ids:
+            for chunk in _chunks(absent_ids):
+                def mark_missing(chunk=chunk):
+                    conn.execute(
+                        f"UPDATE photo_files SET missing = 1 WHERE missing = 0 AND id IN ({','.join('?' * len(chunk))})",
+                        chunk)
+                    conn.commit()
+                with_db_retry(conn, mark_missing, immediate=True)
+            _invalidate_caches()
+        pairs = _folder_overlap_pairs(conn, limit)
+        return jsonify({"ok": True, "success": True, "media_id": media_id, "dirs": dirs,
+                        "checked": len(targets), "newly_missing": len(absent_ids), "pairs": pairs})
+    except sqlite3.Error as exc:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
+        return _db_busy_response(exc)
     finally:
         conn.close()
 
