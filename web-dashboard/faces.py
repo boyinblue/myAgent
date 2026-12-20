@@ -339,6 +339,27 @@ def _db_busy_response(exc):
     }), 503
 
 
+@bp.errorhandler(sqlite3.OperationalError)
+def _handle_sqlite_operational(exc):
+    """얼굴 API 어디서든 DB 잠김·SQLite 오류가 나면 HTML 500 대신 JSON 503."""
+    if _is_db_locked(exc):
+        return _db_busy_response(exc)
+    return jsonify({"error": f"사진 DB 오류가 발생했습니다. 잠시 후 다시 시도해 주세요. ({exc})",
+                    "code": "db_error"}), 503
+
+
+@bp.errorhandler(sqlite3.DatabaseError)
+def _handle_sqlite_error(exc):
+    return jsonify({"error": f"사진 DB 오류가 발생했습니다. 잠시 후 다시 시도해 주세요. ({exc})",
+                    "code": "db_error"}), 503
+
+
+@bp.errorhandler(OSError)
+def _handle_os_error(exc):
+    return jsonify({"error": "사진 저장소에 접근하지 못했습니다. 매체 연결을 확인해 주세요.",
+                    "code": "storage_error"}), 503
+
+
 def _invalidate():
     try:
         photos_api._invalidate_caches()

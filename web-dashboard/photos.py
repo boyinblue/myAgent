@@ -47,18 +47,27 @@ _auth = {"is_authenticated": lambda: False, "is_admin": lambda: False, "sensitiv
 _mount_cache = {}
 _mount_lock = threading.Lock()
 _similar_cache = {}
-_schema_ready = {}
+# DB 연결 설정 — busy_timeout 30초: 스캔·AI 분석·얼굴 스캔이 쓰는 동안 잠김 error(500) 대신 잠깐 기다립니다.
+DB_BUSY_TIMEOUT_MS = 30000
+DB_LOCK_RETRIES = 3
+DB_LOCK_RETRY_DELAY = 0.35      # 초 — 잠김 시 0.35 → 0.7초 간격으로 다시 시도
+_schema_ready = {}       # (DB 경로, inode) -> True (프로세스 안에서 스키마·인덱스 확인 완료)
+_schema_lock = threading.RLock()
+# facets·tags 캐시는 내용 서명(_data_stamp) 기준이라, 조회수·클릭수처럼 내용과 상관없는 잦은 쓰기에는 비워지지 않습니다.
+# 무거운 집계가 겹쳐 들어오면 singleflight 로 한 번만 계산하고 모두 함께 기다립니다.
+DATA_STAMP_TTL = 2.0        # 초 — 내용 서명을 다시 세는 최소 간격
+SINGLEFLIGHT_WAIT = 60.0    # 초 — 같은 계산을 기다리는 최대 시간
 # 필터 선택지·요약 숫자(facets)는 전체 표를 훑는 무거운 집계라 잠깐 재사용합니다.
-# DB 파일(WAL 포함)이 바뀌면 키가 달라져 바로 새로 세고, 쓰기 API 에서도 비웁니다.
-_facets_cache = {}       # (민감 사진 포함 여부, DB 서명) -> (만료 시각, 집계 결과)
+_facets_cache = {}       # (가시성 조건, 내용 서명) -> (만료 시각, 집계 결과)
 _facets_lock = threading.Lock()
-FACETS_TTL = 30          # 초
+_facets_inflight = {}    # 같은 키를 계산 중인 요청의 Event
+FACETS_TTL = 120         # 초
 FACETS_KEEP = 8          # 캐시에 남겨 둘 항목 수
-# 태그별 보기(api_photo_tags)는 태그·표지 사진 집계라 무겁습니다. 보이는 범위(민감·숨김 포함 여부)와
-# DB 서명으로 키를 잡아 잠깐 재사용하고, 쓰기 API 에서 _invalidate_caches() 가 바로 비웁니다.
-_tags_cache = {}         # (가시성 조건, DB 서명) -> (만료 시각, 태그 목록)
+# 태그별 보기(api_photo_tags)는 태그·표지 사진 집계라 무겁습니다.
+_tags_cache = {}         # (가시성 조건, 내용 서명) -> (만료 시각, 태그 목록)
 _tags_lock = threading.Lock()
-TAGS_TTL = 30            # 초
+_tags_inflight = {}
+TAGS_TTL = 120           # 초
 TAGS_KEEP = 8            # 캐시에 남겨 둘 항목 수
 
 # ---- 선호도 가중치 (노출수·클릭수·좋아요 → 베이지안 평균) ----
@@ -73,12 +82,27 @@ PHOTO_TAG_TOP = 3            # 한 사진의 태그 중 상위 몇 개까지 평
 LIKED_BONUS = 3              # 좋아요(👍) 1개를 유효 클릭 몇 개로 칠지
 DISLIKED_PENALTY = 5         # 비추천(👎) 1개는 유효 클릭을 몇 개 빼는지 (좋아요보다 강한 부정 신호)
 LOW_PRIORITY_FACTOR = 0.35   # 폴더 규칙 '우선순위 낮춤(low_priority)' 사진의 추천 점수 배율 (비추천보다 약한 감점)
-# 태그 weight 는 전체 태그·사진을 훑어야 해서 facets 처럼 잠깐 재사용합니다. DB 가 바뀌면 키가 달라져 바로 새로 셉니다.
-_tag_weights_cache = {}      # (민감 사진 포함 여부, DB 서명) -> (만료 시각, {"global_ctr", "weights"})
+# 태그 weight 는 전체 태그·사진을 훑어야 해서 facets 처럼 잠깐 재사용합니다.
+_tag_weights_cache = {}      # (가시성 조건, 내용 서명) -> (만료 시각, {"global_ctr", "weights"})
 _tag_weights_lock = threading.Lock()
-TAG_WEIGHTS_TTL = 30         # 초
+_tag_weights_inflight = {}
+TAG_WEIGHTS_TTL = 60         # 초
 TAG_WEIGHTS_KEEP = 8
 IMPRESSIONS_MAX = 500        # 한 요청에 받을 최대 사진 수
+# 태그·facets 캐시의 내용 서명: 표 행 수·최대 id·내용 관련 플래그 수만 봅니다(조회수·클릭수·updated_at 은 뺌).
+_DATA_STAMP_SQL = """
+    SELECT (SELECT COUNT(*) FROM photos), (SELECT COALESCE(MAX(id), 0) FROM photos),
+           (SELECT COUNT(*) FROM photo_files), (SELECT COALESCE(MAX(id), 0) FROM photo_files),
+           (SELECT COUNT(*) FROM photo_tags), (SELECT COALESCE(MAX(rowid), 0) FROM photo_tags),
+           (SELECT COUNT(*) FROM photo_flags WHERE sensitive = 1),
+           (SELECT COUNT(*) FROM photo_flags WHERE hidden = 1),
+           (SELECT COUNT(*) FROM photo_flags WHERE liked = 1),
+           (SELECT COUNT(*) FROM photo_flags WHERE low_priority = 1),
+           (SELECT COUNT(*) FROM photo_ai WHERE caption IS NOT NULL),
+           (SELECT COUNT(*) FROM media)
+"""
+_data_stamp_cache = {"path": None, "at": 0.0, "value": None}
+_data_stamp_lock = threading.Lock()
 
 SENSITIVE_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.sensitive = 1)"
 HIDDEN_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.hidden = 1)"
@@ -104,19 +128,137 @@ def register_photo_routes(app, is_authenticated, is_admin, sensitive_unlocked):
     app.register_blueprint(bp)
 
 
+def _is_db_locked(exc):
+    text = str(exc).lower()
+    return "locked" in text or "busy" in text
+
+
+def _db_busy_response(exc):
+    """DB 잠김·기타 SQLite 오류 → HTML 500 대신 JSON 503 (대시보드가 다시 시도·안내할 수 있게)."""
+    if _is_db_locked(exc):
+        return jsonify({"error": f"사진 DB가 사용 중입니다. 잠시 후 다시 시도해 주세요. ({exc})",
+                        "code": "db_busy"}), 503
+    return jsonify({"error": f"사진 DB 오류가 발생했습니다. 잠시 후 다시 시도해 주세요. ({exc})",
+                    "code": "db_error"}), 503
+
+
+@bp.errorhandler(sqlite3.OperationalError)
+def _handle_sqlite_operational(exc):
+    return _db_busy_response(exc)
+
+
+@bp.errorhandler(sqlite3.DatabaseError)
+def _handle_sqlite_error(exc):
+    return _db_busy_response(exc)
+
+
+@bp.errorhandler(OSError)
+def _handle_os_error(exc):
+    return jsonify({"error": f"사진 저장소에 접근하지 못했습니다. 매체 연결을 확인해 주세요. ({exc})",
+                    "code": "storage_error"}), 503
+
+
+# 대시보드 요청이 기대하는 표·컬럼·인덱스 (없으면 예전 DB 로 보고 그때만 스키마를 만듭니다).
+SCHEMA_REQUIRED_TABLES = ("media", "photos", "photo_files", "photo_flags", "photo_similar_pairs", "photo_trash",
+                          "photo_ai", "photo_tags", "photo_links", "day_tags", "day_summaries", "photo_auto_log",
+                          "hidden_folder_rules", "sensitive_review_dismissed", "auto_unmarked_dismissed",
+                          "people", "photo_faces", "gemini_usage_log")
+SCHEMA_REQUIRED_COLUMNS = {
+    "photos": ("phash_variants", "sharpness", "clipped_ratio", "brightness", "media_type", "duration",
+               "video_codec", "subtitle", "subtitle_model", "subtitle_error", "subtitle_at"),
+    "photo_flags": ("rotation", "liked", "disliked", "view_count", "click_count", "hidden", "low_priority"),
+    "photo_ai": ("hints", "comment", "location"),
+    "hidden_folder_rules": ("action",),
+    "photo_faces": ("ignored", "source", "updated_at"),
+}
+
+
+def _schema_is_current(conn):
+    """읽기 전용 점검: 이 DB 에 대시보드가 쓰는 표·컬럼·인덱스가 다 있나."""
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if not set(SCHEMA_REQUIRED_TABLES) <= tables:
+        return False
+    for table, cols in SCHEMA_REQUIRED_COLUMNS.items():
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if not set(cols) <= have:
+            return False
+    indexes = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+    return set(pix.SCHEMA_INDEXES) <= indexes
+
+
+def _ensure_schema(conn, db_path):
+    """스키마·인덱스가 갖춰졌는지 확인하고, 빠진 것이 있을 때만 쓰기(DDL)를 합니다.
+    여러 스레드가 처음 동시에 부르면 lock 으로 한 번만 실행합니다 — 예전에는 두 스레드가
+    동시에 ALTER TABLE 을 해 'duplicate column name' OperationalError(500) 가 났습니다."""
+    try:
+        key = (str(db_path), os.stat(db_path).st_ino)
+    except OSError:
+        key = (str(db_path), 0)
+    if _schema_ready.get(key):
+        return
+    with _schema_lock:
+        if _schema_ready.get(key):
+            return
+        for attempt in range(DB_LOCK_RETRIES):
+            try:
+                if not _schema_is_current(conn):
+                    conn.executescript(pix.SCHEMA)
+                    pix.migrate(conn)
+                _schema_ready[key] = True
+                return
+            except sqlite3.OperationalError as exc:
+                if not _is_db_locked(exc) or attempt >= DB_LOCK_RETRIES - 1:
+                    raise
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+                time.sleep(DB_LOCK_RETRY_DELAY * (attempt + 1))
+
+
+def _tune_connection(conn, db_path=None):
+    """모든 DB 연결에 잠김 대기·WAL·캐시 설정을 겁니다 (실패해도 요청을 막지 않음)."""
+    try:
+        conn.execute(f"PRAGMA busy_timeout = {DB_BUSY_TIMEOUT_MS}")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA cache_size = -8000")
+        conn.execute("PRAGMA temp_store = MEMORY")
+    except sqlite3.Error:
+        pass
+    if db_path is not None:
+        try:
+            mode = conn.execute("PRAGMA journal_mode").fetchone()
+            if not mode or str(mode[0]).lower() != "wal":
+                conn.execute("PRAGMA journal_mode = WAL")
+        except sqlite3.Error:
+            pass
+
+
 def _db():
     cfg = pix.load_config()
-    if not cfg["db_path"].exists():
+    db_path = cfg["db_path"]
+    if not Path(db_path).exists():
         return None, cfg
-    conn = sqlite3.connect(cfg["db_path"], timeout=10)
+    conn = sqlite3.connect(str(db_path), timeout=DB_BUSY_TIMEOUT_MS / 1000.0)
     conn.row_factory = sqlite3.Row
+    _tune_connection(conn, db_path)
     pix.register_functions(conn)
     conn.create_function("shuffle_key", 2, pix.shuffle_key, deterministic=True)
-    if not _schema_ready.get(str(cfg["db_path"])):
-        conn.executescript(pix.SCHEMA)  # photo_flags 등 새 테이블 보장 (프로세스당 1회)
-        pix.migrate(conn)
-        _schema_ready[str(cfg["db_path"])] = True
+    try:
+        _ensure_schema(conn, db_path)
+    except Exception:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+        raise
     return conn, cfg
+
+
+def _json_object():
+    """요청 JSON 본문이 객체(dict)일 때만 돌려주고, 아니면 빈 dict. (배열·문자열 본문으로 .get 이 AttributeError 500 내지 않게)"""
+    body = request.get_json(silent=True)
+    return body if isinstance(body, dict) else {}
 
 
 def _unauthorized():
@@ -160,17 +302,22 @@ def _filters_hidden():
     return "hidden" in [c.strip() for c in (request.args.get("has") or "").split(",")]
 
 
+def _hidden_visible():
+    """이번 요청에서 숨김 사진을 보여 줄지 (관리자가 숨김 보기를 명시했을 때만)."""
+    if not has_request_context():
+        return False
+    if _show_hidden():
+        return True
+    return bool(_auth["is_admin"]() and (_filters_hidden() or request.args.get("hidden_only") == "1"))
+
+
 def _hidden_vis_sql():
     """이번 요청에서 숨김 사진을 보여 줄지(1=1) 뺄지(NOT HIDDEN_SQL).
     관리자가 show_hidden=1 · has=hidden · hidden_only=1 로 명시했을 때만 보입니다 (2차 비밀번호 없음).
     비관리자의 show_hidden=1 은 그냥 무시하고 숨김 사진을 계속 뺍니다."""
     if not has_request_context():
         return f"NOT {HIDDEN_SQL}"
-    if _show_hidden():
-        return "1=1"
-    if _auth["is_admin"]() and (_filters_hidden() or request.args.get("hidden_only") == "1"):
-        return "1=1"
-    return f"NOT {HIDDEN_SQL}"
+    return "1=1" if _hidden_visible() else f"NOT {HIDDEN_SQL}"
 
 
 def _hidden_forbidden():
@@ -217,6 +364,17 @@ def _visibility_clause():
     return " AND ".join(clauses)
 
 
+def _vis_join_clause(alias="fl"):
+    """photo_flags 를 LEFT JOIN(alias) 한 쿼리에서 쓰는 가시성 조건 — 상관 EXISTS 대신 조인으로
+    같은 결과를 적은 비용으로 구합니다(커버링 인덱스 idx_photo_flags_cov 사용)."""
+    clauses = []
+    if not _show_sensitive():
+        clauses.append(f"COALESCE({alias}.sensitive, 0) = 0")
+    if not _hidden_visible():
+        clauses.append(f"COALESCE({alias}.hidden, 0) = 0")
+    return " AND ".join(clauses) or "1=1"
+
+
 def forget_mounts():
     """디스크를 켜거나 끈 뒤 연결 상태를 바로 다시 보게 합니다."""
     with _mount_lock:
@@ -249,8 +407,11 @@ def _media_root(cfg, media_row, fresh=False):
         hit = _mount_cache.get(key)
         if not fresh and hit and hit[0] > now:
             return hit[1]
-    ok, _, _ = pix.check_medium(m)
-    root = Path(m["path"]).resolve() if ok and m.get("path") else None
+    try:
+        ok, _, _ = pix.check_medium(m)
+        root = Path(m["path"]).resolve() if ok and m.get("path") else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        root = None   # 매체가 빠졌거나 접근 권한·경로 문제 — 연결 해제로 보고 계속 진행합니다 (500 금지)
     with _mount_lock:
         _mount_cache[key] = (now + MOUNT_TTL, root)
     return root
@@ -312,8 +473,13 @@ def _filters(ignore_year=False, conn=None, cfg=None):
             where.append("p.camera_model = ?")
             params.append(a["camera"])
     if a.get("media"):
-        where.append("EXISTS (SELECT 1 FROM photo_files f2 WHERE f2.photo_id = p.id AND f2.missing = 0 AND f2.media_id = ?)")
-        params.append(int(a["media"]))
+        try:
+            media_id = int(a["media"])
+        except (TypeError, ValueError):
+            media_id = None   # 숫자가 아닌 매체 값은 무시합니다 (500 금지)
+        if media_id is not None:
+            where.append("EXISTS (SELECT 1 FROM photo_files f2 WHERE f2.photo_id = p.id AND f2.missing = 0 AND f2.media_id = ?)")
+            params.append(media_id)
     if a.get("folder"):
         where.append("EXISTS (SELECT 1 FROM photo_files f2 WHERE f2.photo_id = p.id AND f2.missing = 0 AND f2.rel_path LIKE ? ESCAPE '\\')")
         folder = a["folder"].rstrip("/").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -593,8 +759,64 @@ def photos_on_this_day(today):
             if len(year["items"]) < ON_THIS_DAY_PER_YEAR:
                 year["items"].append(_photo_summary(conn, r, False, cfg))
         return years
+    except sqlite3.Error:
+        return {}   # 홈 화면의 'N년 전 오늘' 위젯 때문에 대시보드 전체가 500 이 되지 않게
     finally:
         conn.close()
+
+
+def _data_stamp(conn, db_path=None):
+    """태그·facets 캐시가 언제 새로 세야 하는지 알려 주는 내용 서명.
+    조회수·클릭수(photo_flags.view_count·click_count·updated_at)는 보지 않습니다 —
+    사진을 스크롤할 때마다 들어오는 노출 집계 때문에 무거운 집계 캐시가 계속 비워지지 않게.
+    2초 동안은 재사용해 요청마다 세지 않습니다."""
+    path = str(db_path) if db_path is not None else None
+    now = time.monotonic()
+    with _data_stamp_lock:
+        hit = _data_stamp_cache
+        if (hit["value"] is not None and hit["path"] == path and now - hit["at"] < DATA_STAMP_TTL):
+            return hit["value"]
+    row = conn.execute(_DATA_STAMP_SQL).fetchone()
+    value = tuple(row) if row is not None else ()
+    with _data_stamp_lock:
+        _data_stamp_cache.update(path=path, at=now, value=value)
+    return value
+
+
+def _cached_or_compute(cache, lock, inflight, key, ttl, keep, compute):
+    """TTL 캐시 + singleflight: 같은 key 를 여러 요청이 동시에 비우면 계산은 한 번만 하고 함께 기다립니다."""
+    for _ in range(2):
+        now = time.time()
+        with lock:
+            hit = cache.get(key)
+            if hit and hit[0] > now:
+                return hit[1]
+            ev = inflight.get(key)
+            owner = ev is None
+            if owner:
+                ev = inflight[key] = threading.Event()
+        if not owner:
+            ev.wait(timeout=SINGLEFLIGHT_WAIT)
+            with lock:
+                hit = cache.get(key)
+            if hit and hit[0] > time.time():
+                return hit[1]
+            continue   # 기다린 요청이 실패했거나 아직 결과가 없으면 직접 계산
+        try:
+            value = compute()
+            now2 = time.time()
+            with lock:
+                for stale in [k for k, v in cache.items() if v[0] <= now2]:
+                    cache.pop(stale, None)
+                cache[key] = (now2 + ttl, value)
+                while len(cache) > keep:
+                    cache.pop(next(iter(cache)))
+            return value
+        finally:
+            with lock:
+                inflight.pop(key, None)
+            ev.set()
+    return compute()
 
 
 @bp.route("/api/photos/facets")
@@ -605,20 +827,9 @@ def api_photo_facets():
     if conn is None:
         return jsonify({"available": False})
     try:
-        key = (_show_sensitive(), _hidden_vis_sql(), _db_signature(cfg["db_path"]))
-        now = time.time()
-        with _facets_lock:
-            hit = _facets_cache.get(key)
-        if hit and hit[0] > now:
-            heavy = hit[1]
-        else:
-            heavy = _facets_heavy(conn)
-            with _facets_lock:
-                for stale in [k for k, v in _facets_cache.items() if v[0] <= now]:
-                    _facets_cache.pop(stale, None)
-                _facets_cache[key] = (now + FACETS_TTL, heavy)
-                while len(_facets_cache) > FACETS_KEEP:
-                    _facets_cache.pop(next(iter(_facets_cache)))
+        key = (str(cfg.get("db_path")), _visibility_clause(), _data_stamp(conn, cfg.get("db_path")))
+        heavy = _cached_or_compute(_facets_cache, _facets_lock, _facets_inflight, key,
+                                   FACETS_TTL, FACETS_KEEP, lambda: _facets_heavy(conn))
         scan = pix.scan_job()
         # 진행 상태(스캔·변환·AI 분석)는 메모리만 보면 되므로 항상 새로 담습니다
         return jsonify({
@@ -635,7 +846,7 @@ def api_photo_facets():
 
 
 def _db_signature(db_path):
-    """DB 파일과 WAL/SHM 의 mtime·크기. 스캔·정리처럼 다른 프로세스가 쓴 것도 알아챕니다."""
+    """(더 이상 캐시 키로 쓰지 않음 — 예전 호출 호환용) DB 파일과 WAL/SHM 의 mtime·크기."""
     sig = []
     for suffix in ("", "-wal", "-shm"):
         try:
@@ -670,7 +881,8 @@ def _invalidate_caches():
     _invalidate_facets()
     _invalidate_weight_cache()
     _invalidate_tags_cache()
-
+    with _data_stamp_lock:
+        _data_stamp_cache["value"] = None   # 다음 요청에서 내용 서명을 새로 셉니다
 
 def _global_ctr(conn):
     """전체 평균 클릭률: SUM(click_count + 3*liked - 5*disliked) / SUM(MAX(view_count, click_count)).
@@ -709,21 +921,10 @@ def _compute_tag_weights(conn):
 
 
 def _tag_weight_data(conn, cfg):
-    """태그 weight 집계(facets 와 같은 방식으로 DB 서명 키·짧은 TTL 캐시)."""
-    key = (_show_sensitive(), _hidden_vis_sql(), _db_signature(cfg["db_path"]))
-    now = time.time()
-    with _tag_weights_lock:
-        hit = _tag_weights_cache.get(key)
-    if hit and hit[0] > now:
-        return hit[1]
-    data = _compute_tag_weights(conn)
-    with _tag_weights_lock:
-        for stale in [k for k, v in _tag_weights_cache.items() if v[0] <= now]:
-            _tag_weights_cache.pop(stale, None)
-        _tag_weights_cache[key] = (now + TAG_WEIGHTS_TTL, data)
-        while len(_tag_weights_cache) > TAG_WEIGHTS_KEEP:
-            _tag_weights_cache.pop(next(iter(_tag_weights_cache)))
-    return data
+    """태그 weight 집계(facets 와 같은 내용 서명 키·TTL 캐시·singleflight)."""
+    key = (str(cfg.get("db_path")), _visibility_clause(), _data_stamp(conn, cfg.get("db_path")))
+    return _cached_or_compute(_tag_weights_cache, _tag_weights_lock, _tag_weights_inflight, key,
+                              TAG_WEIGHTS_TTL, TAG_WEIGHTS_KEEP, lambda: _compute_tag_weights(conn))
 
 
 def _photo_weight(click_count, liked, view_count, global_ctr, disliked=0):
@@ -751,10 +952,12 @@ def _recommend_score(click_count, liked, view_count, tags, tag_weights, global_c
 
 
 def _facets_heavy(conn):
-    """필터 선택지·요약 숫자 (전체 표를 훑는 부분이라 캐시합니다)."""
-    vis = _visibility_clause()
+    """필터 선택지·요약 숫자 (전체 표를 훑는 부분이라 캐시합니다).
+    상관 EXISTS 대신 photo_flags 커버링 인덱스를 LEFT JOIN 으로 붙여 같은 결과를 적은 비용으로 셉니다."""
+    vis = _vis_join_clause("fl")
     live = "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"
-    base = f"FROM photos p WHERE {vis} AND {live}"
+    # photo_flags 와 1:1(sha256 PK) 조인이라 사진·파일 행 수는 그대로입니다
+    base = f"FROM photos p LEFT JOIN photo_flags fl ON fl.sha256 = p.sha256 WHERE {vis} AND {live}"
     years = [dict(r) for r in conn.execute(
         f"SELECT COALESCE(substr(p.taken_at, 1, 4), 'none') AS value, COUNT(*) AS count {base} GROUP BY 1 ORDER BY 1 DESC")]
     cameras = [dict(r) for r in conn.execute(
@@ -762,11 +965,12 @@ def _facets_heavy(conn):
     media = [dict(r) for r in conn.execute(
         f"""SELECT m.id AS value, m.name AS label, COUNT(DISTINCT p.id) AS count
             FROM photos p JOIN photo_files f ON f.photo_id = p.id AND f.missing = 0 JOIN media m ON m.id = f.media_id
+            LEFT JOIN photo_flags fl ON fl.sha256 = p.sha256
             WHERE {vis} GROUP BY m.id ORDER BY m.name""")]
     folders = {}
     for r in conn.execute(
             f"""SELECT f.rel_path FROM photos p JOIN photo_files f ON f.photo_id = p.id AND f.missing = 0
-                WHERE {vis}"""):
+                LEFT JOIN photo_flags fl ON fl.sha256 = p.sha256 WHERE {vis}"""):
         parts = r["rel_path"].split("/")[:-1]
         for depth in (1, 2):
             if len(parts) >= depth:
@@ -774,12 +978,12 @@ def _facets_heavy(conn):
                 folders[key] = folders.get(key, 0) + 1
     dup = conn.execute(
         f"""SELECT COUNT(*) FROM (SELECT p.id FROM photos p JOIN photo_files f ON f.photo_id = p.id AND f.missing = 0
-            WHERE {vis} GROUP BY p.id HAVING COUNT(*) > 1)""").fetchone()[0]
-    # 전체·좋아요·동영상·AI 분석 수는 같은 범위라 한 번의 집계로 함께 셉니다
+            LEFT JOIN photo_flags fl ON fl.sha256 = p.sha256 WHERE {vis} GROUP BY p.id HAVING COUNT(*) > 1)""").fetchone()[0]
+    # 전체·좋아요·비추천·동영상·AI 분석 수는 같은 범위라 한 번의 집계로 함께 셉니다
     counts = conn.execute(
         f"""SELECT COUNT(*) AS total,
-                   SUM(CASE WHEN {LIKED_SQL} THEN 1 ELSE 0 END) AS liked,
-                   SUM(CASE WHEN {DISLIKED_SQL} THEN 1 ELSE 0 END) AS disliked,
+                   SUM(CASE WHEN COALESCE(fl.liked, 0) = 1 THEN 1 ELSE 0 END) AS liked,
+                   SUM(CASE WHEN COALESCE(fl.disliked, 0) = 1 THEN 1 ELSE 0 END) AS disliked,
                    SUM(CASE WHEN p.media_type = 'video' THEN 1 ELSE 0 END) AS videos,
                    SUM(CASE WHEN EXISTS (SELECT 1 FROM photo_ai ai WHERE ai.sha256 = p.sha256 AND ai.caption IS NOT NULL)
                             THEN 1 ELSE 0 END) AS ai_analyzed
@@ -800,6 +1004,7 @@ def _facets_heavy(conn):
         "ai_analyzed": counts["ai_analyzed"] or 0,
         "tags": [dict(r) for r in conn.execute(
             f"""SELECT t.tag AS value, COUNT(*) AS count FROM photo_tags t JOIN photos p ON p.sha256 = t.sha256
+                LEFT JOIN photo_flags fl ON fl.sha256 = t.sha256
                 WHERE {vis} AND {live} GROUP BY t.tag ORDER BY count DESC, t.tag LIMIT 200""")],
     }
 
@@ -1336,7 +1541,7 @@ def api_photo_analyze(photo_id):
     # 어느 쪽 문제인지 알 수 있게 관리자 로그인 안내와 코드(admin_required)를 함께 돌려줍니다.
     if not _auth["is_authenticated"]() or not _auth["is_admin"]():
         return _admin_required()
-    body = request.get_json(silent=True) or {}
+    body = _json_object()
     engine, comment = body.get("engine") or "local", body.get("comment") or ""
     if engine not in ("local", "gemini") or not isinstance(comment, str):
         return jsonify({"error": "잘못된 요청입니다"}), 400
@@ -1390,7 +1595,7 @@ def api_share_recipient_edit():
     denied = _require_admin()
     if denied:
         return denied
-    body = request.get_json(silent=True) or {}
+    body = _json_object()
     conn, _ = _db()
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
@@ -1412,7 +1617,7 @@ def api_share_send():
     denied = _require_admin()
     if denied:
         return denied
-    body = request.get_json(silent=True) or {}
+    body = _json_object()
     conn, _ = _db()
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
@@ -1438,13 +1643,20 @@ def _source_path(conn, cfg, photo_id):
     """연결된 매체에 있는 이 사진의 원본 파일 경로 (DB에 기록된 경로만 사용)."""
     files = conn.execute("""SELECT f.rel_path, m.* FROM photo_files f JOIN media m ON m.id = f.media_id
                             WHERE f.photo_id = ? AND f.missing = 0""", (photo_id,)).fetchall()
-    for f in pix.awake_first(files, cfg["media"]):
+    try:
+        ordered = pix.awake_first(files, (cfg or {}).get("media") or [])
+    except (OSError, ValueError):
+        ordered = files
+    for f in ordered:
         root = _media_root(cfg, f)
         if root is None:
             continue
-        path = (root / f["rel_path"]).resolve()
-        if root in path.parents and path.is_file():
-            return path
+        try:
+            path = (root / f["rel_path"]).resolve()
+            if root in path.parents and path.is_file():
+                return path
+        except (OSError, ValueError):
+            continue   # 권한·경로 문제가 있는 매체의 파일은 건너뜁니다 (500 금지)
     return None
 
 
@@ -1532,7 +1744,11 @@ def api_photo_image(photo_id):
         rotation = (row["rotation"] or 0) % 360
         cache = pix.thumb_path(row["sha256"], size_key, rotation)
         cache_control = "no-store" if sensitive else "private, max-age=86400"
-        if not cache.exists():
+        try:
+            cache_exists = cache.exists()
+        except OSError:
+            cache_exists = False
+        if not cache_exists:
             src = _source_path(conn, cfg, photo_id)
             if src is None:
                 # 원본이 있는 매체가 꺼져 있어도 이미 만들어 둔 미리보기에서 돌려 미리보기가 사라지지 않게 합니다.
@@ -1548,7 +1764,10 @@ def api_photo_image(photo_id):
                     pix.make_thumbnail(src, cache, size_key, rotation)
                 except Exception as exc:
                     return jsonify({"error": f"이미지를 열 수 없습니다: {type(exc).__name__}"}), 415
-        resp = send_file(cache, mimetype="image/jpeg")
+        try:
+            resp = send_file(cache, mimetype="image/jpeg")
+        except OSError:
+            return jsonify({"error": "미리보기 파일을 읽지 못했습니다"}), 404
         resp.headers["Cache-Control"] = cache_control
         return resp
     finally:
@@ -1560,7 +1779,7 @@ def api_photo_sensitive():
     """민감 사진 지정/해제 (관리자). body: {ids: [...], sensitive: true} 또는 {folder: "SSD:Pictures/x", sensitive: true}"""
     if not _auth["is_authenticated"]() or not _auth["is_admin"]():
         return _admin_required()
-    body = request.get_json(silent=True) or {}
+    body = _json_object()
     sensitive = 1 if body.get("sensitive", True) else 0
     conn, _ = _db()
     if conn is None:
@@ -1568,9 +1787,16 @@ def api_photo_sensitive():
     try:
         shas = []
         if body.get("ids"):
-            ids = [int(i) for i in body["ids"]][:5000]
-            shas = [r[0] for r in conn.execute(
-                f"SELECT sha256 FROM photos WHERE id IN ({','.join('?' * len(ids))})", ids)]
+            raw_ids = body.get("ids")
+            if not isinstance(raw_ids, list):
+                return jsonify({"error": "ids 는 사진 id 목록이어야 합니다"}), 400
+            try:
+                ids = [int(i) for i in raw_ids][:5000]
+            except (TypeError, ValueError):
+                return jsonify({"error": "ids 는 사진 id 목록이어야 합니다"}), 400
+            if ids:
+                marks = ",".join("?" * len(ids))
+                shas = [r[0] for r in conn.execute(f"SELECT sha256 FROM photos WHERE id IN ({marks})", ids)]
         elif body.get("folder"):
             media_name, _, folder = str(body["folder"]).partition(":")
             folder = folder.strip("/")
@@ -1619,7 +1845,7 @@ def api_photo_hidden():
     day 를 주면 그날 사진 전체를 한 번에 숨기거나 되돌립니다. 민감 표시(sensitive)는 건드리지 않습니다."""
     if not _auth["is_authenticated"]() or not _auth["is_admin"]():
         return _admin_required()
-    body = request.get_json(silent=True) or {}
+    body = _json_object()
     if not isinstance(body, dict):
         return jsonify({"error": "잘못된 요청입니다"}), 400
     hidden = 1 if body.get("hidden", True) else 0
@@ -1713,7 +1939,7 @@ def api_photo_hidden_rules_add():
     denied = _require_admin()
     if denied:
         return denied
-    body = request.get_json(silent=True) or {}
+    body = _json_object()
     if not isinstance(body, dict):
         return jsonify({"error": "잘못된 요청입니다"}), 400
     try:
@@ -1771,7 +1997,7 @@ def api_photo_hidden_rules_update(rule_id):
     denied = _require_admin()
     if denied:
         return denied
-    body = request.get_json(silent=True) or {}
+    body = _json_object()
     if not isinstance(body, dict):
         return jsonify({"error": "잘못된 요청입니다"}), 400
     action_given = "action" in body
@@ -1854,7 +2080,7 @@ def api_photo_hidden_rules_apply():
     denied = _require_admin()
     if denied:
         return denied
-    body = request.get_json(silent=True) or {}
+    body = _json_object()
     if not isinstance(body, dict):
         return jsonify({"error": "잘못된 요청입니다"}), 400
     dry_run = bool(body.get("dry_run"))
@@ -1947,7 +2173,7 @@ def api_photo_sensitive_auto_unmarked_dismiss():
     denied = _sensitive_admin_required()
     if denied:
         return denied
-    shas = _body_sha_list(request.get_json(silent=True) or {})
+    shas = _body_sha_list(_json_object())
     if not shas:
         return jsonify({"error": "목록에서 뺄 사진(sha256) 목록을 지정하세요"}), 400
     conn, _ = _db()
@@ -1970,7 +2196,7 @@ def api_photo_sensitive_restore():
     denied = _sensitive_admin_required()
     if denied:
         return denied
-    shas = _body_sha_list(request.get_json(silent=True) or {})
+    shas = _body_sha_list(_json_object())
     if not shas:
         return jsonify({"error": "다시 잠글 사진(sha256) 목록을 지정하세요"}), 400
     conn, _ = _db()
@@ -2022,7 +2248,7 @@ def api_photo_sensitive_unmark_approve():
     denied = _sensitive_admin_required()
     if denied:
         return denied
-    shas = _body_sha_list(request.get_json(silent=True) or {})
+    shas = _body_sha_list(_json_object())
     if not shas:
         return jsonify({"error": "해제를 승인할 사진(sha256) 목록을 지정하세요"}), 400
     conn, _ = _db()
@@ -2046,7 +2272,7 @@ def api_photo_sensitive_unmark_dismiss():
     denied = _sensitive_admin_required()
     if denied:
         return denied
-    shas = _body_sha_list(request.get_json(silent=True) or {})
+    shas = _body_sha_list(_json_object())
     if not shas:
         return jsonify({"error": "추천에서 뺄 사진(sha256) 목록을 지정하세요"}), 400
     conn, _ = _db()
@@ -2092,7 +2318,7 @@ def api_cleanup_duplicates():
     denied = _require_admin()
     if denied:
         return denied
-    body = request.get_json(silent=True) or {}
+    body = _json_object()
     groups = body.get("groups") or []
     if not isinstance(groups, list) or not groups:
         return jsonify({"error": "정리할 사진을 지정하세요"}), 400
@@ -2102,16 +2328,26 @@ def api_cleanup_duplicates():
     try:
         remove, kept = [], {}
         for g in groups[:1000]:
-            photo_id = int(g.get("photo_id"))
+            if not isinstance(g, dict):
+                return jsonify({"error": "정리할 사진을 지정하세요"}), 400
+            try:
+                photo_id = int(g.get("photo_id"))
+            except (TypeError, ValueError):
+                return jsonify({"error": "photo_id 가 필요합니다"}), 400
             frows = conn.execute(
                 "SELECT id, media_id, rel_path, modified_at FROM photo_files WHERE photo_id = ? AND missing = 0",
                 (photo_id,)).fetchall()
             sha = conn.execute("SELECT sha256 FROM photos WHERE id = ?", (photo_id,)).fetchone()
             keep = _default_keepers(frows, photo_dedupe.keepers_for(conn, sha[0], frows) if sha else None)
             wants = g.get("keep_file_ids") or ([g["keep_file_id"]] if g.get("keep_file_id") is not None else [])
+            if not isinstance(wants, list):
+                return jsonify({"error": "keep_file_ids 는 파일 id 목록이어야 합니다"}), 400
             by_id = {f["id"]: f for f in frows}
             for want in wants:
-                chosen = by_id.get(int(want))
+                try:
+                    chosen = by_id.get(int(want))
+                except (TypeError, ValueError):
+                    chosen = None
                 if chosen is None:
                     return jsonify({"error": f"남길 파일(id {want})이 이 사진의 파일이 아닙니다"}), 400
                 keep = {k for k in keep if by_id[k]["media_id"] != chosen["media_id"]}
@@ -2137,7 +2373,7 @@ def api_cleanup_similar():
     denied = _require_admin()
     if denied:
         return denied
-    body = request.get_json(silent=True) or {}
+    body = _json_object()
     try:
         keep_id = int(body.get("keep_id"))
         remove_ids = sorted({int(i) for i in body.get("remove_ids") or []} - {keep_id})
@@ -2193,7 +2429,7 @@ def api_photo_trash_restore():
     denied = _require_admin()
     if denied:
         return denied
-    batch = str((request.get_json(silent=True) or {}).get("batch") or "")
+    batch = str((_json_object()).get("batch") or "")
     if not batch:
         return jsonify({"error": "batch 가 필요합니다"}), 400
     conn, cfg = _db()
@@ -2342,7 +2578,7 @@ def api_photo_rotate(photo_id):
     if denied:
         return denied
     try:
-        degrees = int((request.get_json(silent=True) or {}).get("degrees", 90))
+        degrees = int((_json_object()).get("degrees", 90))
     except (TypeError, ValueError):
         degrees = 90
     if degrees not in (90, -90, 180):
@@ -2554,7 +2790,7 @@ def api_photo_vote(photo_id):
     if denied:
         return denied
     try:
-        vote = _parse_vote((request.get_json(silent=True) or {}).get("vote"))
+        vote = _parse_vote((_json_object()).get("vote"))
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     liked, disliked = _vote_bits(vote)
@@ -2584,7 +2820,7 @@ def api_photo_like(photo_id):
     denied = _require_admin()
     if denied:
         return denied
-    liked = 1 if (request.get_json(silent=True) or {}).get("liked", True) else 0
+    liked = 1 if (_json_object()).get("liked", True) else 0
     conn, _ = _db()
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
@@ -2635,6 +2871,8 @@ def _clean_tags(raw):
     """["#여행", "부산 , 바다"] → ["여행", "부산", "바다"]: 쉼표로 나누고 앞의 #·공백 제거, 소문자, 중복 제거."""
     out = []
     for item in raw if isinstance(raw, list) else [raw]:
+        if not isinstance(item, (str, int, float)) and item is not None:
+            continue   # 객체·배열 같은 잘못된 항목은 건너뜁니다 (500 금지)
         for t in str(item or "").split(","):
             t = " ".join(t.strip().lstrip("#").split()).lower()[:TAG_MAX]
             if t and t not in out:
@@ -2646,8 +2884,10 @@ def _clean_links(raw):
     """[{url, title}] 중 http(s) 주소만 남깁니다 (javascript: 등은 거부). 잘못된 주소가 있으면 ValueError."""
     out, seen = [], set()
     for item in raw if isinstance(raw, list) else []:
-        url = str((item or {}).get("url") or "").strip()
-        title = " ".join(str((item or {}).get("title") or "").split())[:LINK_TITLE_MAX]
+        if not isinstance(item, dict):
+            raise ValueError("관련 링크는 {url, title} 형식이어야 합니다")
+        url = str(item.get("url") or "").strip()
+        title = " ".join(str(item.get("title") or "").split())[:LINK_TITLE_MAX]
         if not url:
             continue
         if not re.match(r"https?://", url, re.I):
@@ -2673,7 +2913,7 @@ def api_photo_notes(photo_id):
     denied = _require_admin()
     if denied:
         return denied
-    body = request.get_json(silent=True) or {}
+    body = _json_object()
     note = str(body.get("note") or "").strip()
     if len(note) > NOTE_MAX:
         return jsonify({"error": f"설명은 {NOTE_MAX}자까지 쓸 수 있습니다"}), 400
@@ -2747,7 +2987,7 @@ def api_photo_taken_at(photo_id):
     denied = _require_admin()
     if denied:
         return denied
-    body = request.get_json(silent=True) or {}
+    body = _json_object()
     if "taken_at" not in body:
         return jsonify({"error": "taken_at 값을 보내 주세요 (지우려면 null)"}), 400
     try:
@@ -2807,7 +3047,7 @@ def api_photo_bulk_tags():
     denied = _require_admin()
     if denied:
         return denied
-    body = request.get_json(silent=True) or {}
+    body = _json_object()
     try:
         ids = _bulk_ids(body)
     except ValueError as exc:
@@ -2839,7 +3079,7 @@ def api_photo_bulk_like():
     denied = _require_admin()
     if denied:
         return denied
-    body = request.get_json(silent=True) or {}
+    body = _json_object()
     try:
         ids = _bulk_ids(body)
     except ValueError as exc:
@@ -2888,7 +3128,7 @@ def api_photo_bulk_delete():
     denied = _require_admin()
     if denied:
         return denied
-    body = request.get_json(silent=True) or {}
+    body = _json_object()
     try:
         ids = _bulk_ids(body)
     except ValueError as exc:
@@ -2933,7 +3173,7 @@ def api_photo_file_rename(file_id):
     denied = _require_admin()
     if denied:
         return denied
-    name = (request.get_json(silent=True) or {}).get("name")
+    name = (_json_object()).get("name")
     conn, cfg = _db()
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
@@ -2956,7 +3196,7 @@ def api_photo_file_move(file_id):
     denied = _require_admin()
     if denied:
         return denied
-    new_dir = (request.get_json(silent=True) or {}).get("dir")
+    new_dir = (_json_object()).get("dir")
     if new_dir is None:
         return jsonify({"error": "옮길 폴더(dir)가 필요합니다"}), 400
     conn, cfg = _db()
@@ -2995,7 +3235,7 @@ def api_photo_day_tags(day):
     try:
         applied = 0
         if request.method == "PUT":
-            tags = _clean_tags((request.get_json(silent=True) or {}).get("tags") or [])
+            tags = _clean_tags((_json_object()).get("tags") or [])
             old = [r[0] for r in conn.execute("SELECT tag FROM day_tags WHERE date = ?", (day,))]
             gone = [t for t in old if t not in tags]
             if gone:
@@ -3061,8 +3301,7 @@ def api_photo_day_summary(day):
         return jsonify({"date": day, "summary": None, "photo_count": 0, "current_photo_count": 0,
                         "updated_at": None, "model": None, "stale": False})
     try:
-        conn.execute("CREATE TABLE IF NOT EXISTS day_summaries (date TEXT PRIMARY KEY, summary TEXT NOT NULL, "
-                     "photo_count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, model TEXT)")
+        # day_summaries 표는 _db() 의 스키마 확인에서 이미 보장됩니다 (조회(GET)에서 불필요한 DDL/쓰기를 하지 않음)
         rows = _day_summary_photos(conn, day)
         current = len(rows)
         if request.method == "POST":
@@ -3232,42 +3471,38 @@ def api_photo_days():
         conn.close()
 
 
+def _tags_heavy(conn):
+    """태그별 보기 집계 (무거운 부분). 표시(좋아요·우선순위)는 상관 EXISTS 대신 LEFT JOIN 으로 붙입니다."""
+    vis = _vis_join_clause("fl")
+    live = "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"
+    rows = conn.execute(
+        f"""SELECT tag, count, user, cover FROM (
+                SELECT t.tag, COUNT(*) OVER w AS count, MAX(t.source = 'user') OVER w AS user, p.id AS cover,
+                       ROW_NUMBER() OVER (PARTITION BY t.tag ORDER BY COALESCE(fl.liked, 0) DESC,
+                                          COALESCE(fl.low_priority, 0) ASC,
+                                          p.taken_at IS NULL, p.taken_at DESC, p.id DESC) AS rn
+                FROM photo_tags t JOIN photos p ON p.sha256 = t.sha256
+                LEFT JOIN photo_flags fl ON fl.sha256 = t.sha256
+                WHERE {vis} AND {live}
+                WINDOW w AS (PARTITION BY t.tag))
+            WHERE rn = 1 ORDER BY count DESC, tag""").fetchall()
+    return [{"tag": r["tag"], "count": r["count"], "user": bool(r["user"]), "cover": r["cover"]}
+            for r in rows]
+
+
 @bp.route("/api/photos/tags")
 def api_photo_tags():
     """태그별 보기: 태그마다 사진 수, 표지 사진(좋아요 → 최근 촬영 순), 내가 붙인 태그인지.
-    같은 가시성(관리자·민감·숨김 보기 여부)과 같은 DB 상태면 잠깐 캐시한 결과를 돌려줍니다."""
+    같은 가시성(관리자·민감·숨김 보기 여부)과 같은 내용이면 캐시한 결과를 돌려줍니다(동시 요청은 한 번만 계산)."""
     if not _auth["is_authenticated"]():
         return _unauthorized()
     conn, cfg = _db()
     if conn is None:
         return jsonify({"tags": []})
     try:
-        vis = _visibility_clause()
-        key = (vis, _db_signature(cfg["db_path"]))
-        now = time.time()
-        with _tags_lock:
-            hit = _tags_cache.get(key)
-        if hit and hit[0] > now:
-            tags = hit[1]
-        else:
-            rows = conn.execute(
-                f"""SELECT tag, count, user, cover FROM (
-                        SELECT t.tag, COUNT(*) OVER w AS count, MAX(t.source = 'user') OVER w AS user, p.id AS cover,
-                               ROW_NUMBER() OVER (PARTITION BY t.tag ORDER BY {LIKED_SQL} DESC, {LOW_PRIORITY_SQL} ASC,
-                                                  p.taken_at IS NULL, p.taken_at DESC, p.id DESC) AS rn
-                        FROM photo_tags t JOIN photos p ON p.sha256 = t.sha256
-                        WHERE {vis}
-                          AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
-                        WINDOW w AS (PARTITION BY t.tag))
-                    WHERE rn = 1 ORDER BY count DESC, tag""").fetchall()
-            tags = [{"tag": r["tag"], "count": r["count"], "user": bool(r["user"]), "cover": r["cover"]}
-                    for r in rows]
-            with _tags_lock:
-                for stale in [k for k, v in _tags_cache.items() if v[0] <= now]:
-                    _tags_cache.pop(stale, None)
-                _tags_cache[key] = (now + TAGS_TTL, tags)
-                while len(_tags_cache) > TAGS_KEEP:
-                    _tags_cache.pop(next(iter(_tags_cache)))
+        key = (str(cfg.get("db_path")), _visibility_clause(), _data_stamp(conn, cfg.get("db_path")))
+        tags = _cached_or_compute(_tags_cache, _tags_lock, _tags_inflight, key,
+                                  TAGS_TTL, TAGS_KEEP, lambda: _tags_heavy(conn))
         return jsonify({"tags": tags})
     finally:
         conn.close()
@@ -3340,7 +3575,7 @@ def api_cleanup_folder():
     denied = _require_admin()
     if denied:
         return denied
-    body = request.get_json(silent=True) or {}
+    body = _json_object()
     try:
         media_id = int(body.get("media_id"))
     except (TypeError, ValueError):
@@ -3406,7 +3641,10 @@ def api_photo_video(photo_id):
             return jsonify({"error": "원본이 있는 매체가 연결되어 있지 않습니다"}), 404
         download = request.args.get("download") == "1"
         mime = PLAYABLE_VIDEO.get(src.suffix.lower(), row["mime_type"] or "application/octet-stream")
-        resp = send_file(src, mimetype=mime, conditional=True, as_attachment=download, download_name=src.name)
+        try:
+            resp = send_file(src, mimetype=mime, conditional=True, as_attachment=download, download_name=src.name)
+        except OSError:
+            return jsonify({"error": "동영상 파일을 읽지 못했습니다"}), 404
         resp.headers["Cache-Control"] = "no-store" if (row["sensitive"] or row["hidden"]) else "private, max-age=3600"
         return resp
     finally:

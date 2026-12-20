@@ -810,6 +810,11 @@
     .photo-face-box:hover .photo-face-tag, .photo-face-box:focus-visible .photo-face-tag { opacity: 1; }
     .photo-face-box.below .photo-face-tag { bottom: auto; top: 100%; margin-bottom: 0; margin-top: 4px; }
     .photo-face-box.labeled .photo-face-tag { color: #fde68a; }
+    /* 👥 상세보기의 인물 태그 칩에 마우스·포커스를 올리면 사진 속 해당 얼굴 박스를 강조 */
+    .photo-face-box.is-highlighted { border-color: #fb923c; background: rgba(251,146,60,0.24); box-shadow: 0 0 0 2px rgba(0,0,0,0.85), 0 0 22px rgba(251,146,60,0.95); z-index: 5; }
+    .photo-face-box.is-highlighted .photo-face-tag { opacity: 1; pointer-events: auto; }
+    .photo-viewer-info button.photo-viewer-face-chip:hover, .photo-viewer-info button.photo-viewer-face-chip:focus-visible,
+    .photo-viewer-info button.photo-tag.face:hover, .photo-viewer-info button.photo-tag.face:focus-visible { box-shadow: 0 0 0 2px rgba(251,146,60,0.55); }
     /* 👥 사진 뷰어 정보 패널의 인물 레이블 칩 (모바일 터치에서도 같은 이동) */
     .photo-viewer-faces { margin: 0 0 10px; }
     .photo-viewer-faces-title { font-weight: 600; font-size: 12px; color: #475569; margin-bottom: 5px; }
@@ -5929,23 +5934,30 @@
     if ([...el.options].some((o) => o.value === current)) el.value = current;
   }
 
-  // 선택지·숫자(facets) 요청: 같은 조건으로 겹쳐 부르면 그 요청을 함께 기다립니다 (무거운 집계를 두 번 하지 않게)
-  const photoFacetsInflight = {};   // 요청 파라미터 -> 진행 중인 요청
+  // 선택지·숫자(facets) 요청: 같은 가시성(민감·숨김 보기 여부·조건)으로 겹쳐 부르면 그 요청을 함께 기다립니다.
+  // facets 응답은 연도·정렬·검색 같은 필터로는 달라지지 않으므로, 필터가 바뀔 때마다 나가는 중복 요청을 묶습니다.
+  const photoFacetsInflight = {};   // 가시성 키 -> 진행 중인 요청
+
+  function photoFacetsKey() {
+    const el = document.getElementById('photoHas');
+    return `${photoSensitiveOn() ? '1' : '0'}:${el ? el.value : ''}`;
+  }
 
   function loadPhotoFacets() {
+    const key = photoFacetsKey();
+    if (photoFacetsInflight[key]) return photoFacetsInflight[key];
     const params = photoParams();
-    if (photoFacetsInflight[params]) return photoFacetsInflight[params];
-    const promise = fetchPhotoFacets(params).finally(() => {
-      if (photoFacetsInflight[params] === promise) delete photoFacetsInflight[params];
+    const promise = fetchPhotoFacets(params, key).finally(() => {
+      if (photoFacetsInflight[key] === promise) delete photoFacetsInflight[key];
     });
-    photoFacetsInflight[params] = promise;
+    photoFacetsInflight[key] = promise;
     return promise;
   }
 
-  async function fetchPhotoFacets(params) {
+  async function fetchPhotoFacets(params, key) {
     const resp = await fetch(`/api/photos/facets?${params}`);
     const data = await readApiJson(resp);
-    if (params !== photoParams()) return;   // 그사이 조건이 바뀌었으면(민감 사진 보기 전환 등) 뒤늦은 응답은 버립니다
+    if (key !== undefined && key !== photoFacetsKey()) return;   // 그사이 민감·숨김 보기 전환이 바뀌었으면(민감 사진 보기 전환 등) 뒤늦은 응답은 버립니다
     if (!data.available) {
       document.getElementById('photoSummary').textContent = '사진 인덱스가 없습니다. tools/photo_index.py scan 을 먼저 실행하세요.';
       return;
@@ -7384,6 +7396,7 @@
     const box = document.getElementById('photoViewerFaces');
     if (box) box.innerHTML = '';
     photoState.viewerFaces = null;
+    photoState.viewerFaceHighlight = null;
   }
 
   function renderViewerFaceChips(faces) {
@@ -7394,11 +7407,48 @@
       if (photoFaceIsLabeled(face)) {
         const name = String(face.person_name).trim();
         const fid = Number(face.face_id);
-        return `<span class="photo-viewer-face-item"><button type="button" class="photo-viewer-face-chip" data-name="${escapeHtml(name)}" onclick="openViewerPersonPhotos(this.dataset.name)" title="${escapeHtml(name)} 태그가 붙은 사진 보기">👤 ${escapeHtml(name)}</button><button type="button" class="photo-viewer-face-unassign" data-face-id="${fid}" onclick="unassignViewerFace(this.dataset.faceId)" title="이 얼굴을 잘못 지정했나요? 미분류로 되돌리기">↩ 빼기</button></span>`;
+        // 마우스·포커스를 올리면 사진 속 그 인물의 얼굴 박스를 강조합니다 (같은 이름의 얼굴은 모두)
+        return `<span class="photo-viewer-face-item"><button type="button" class="photo-viewer-face-chip" data-name="${escapeHtml(name)}" data-face-id="${fid}" onmouseenter="highlightViewerFaceChip(this)" onmouseleave="clearViewerFaceHighlight()" onfocus="highlightViewerFaceChip(this)" onblur="clearViewerFaceHighlight()" onclick="openViewerPersonPhotos(this.dataset.name)" title="${escapeHtml(name)} 태그가 붙은 사진 보기">👤 ${escapeHtml(name)}</button><button type="button" class="photo-viewer-face-unassign" data-face-id="${fid}" onclick="unassignViewerFace(this.dataset.faceId)" title="이 얼굴을 잘못 지정했나요? 미분류로 되돌리기">↩ 빼기</button></span>`;
       }
       return '<span class="photo-viewer-face-chip unlabeled" title="이름이 지정되지 않은 얼굴입니다">미분류</span>';
     }).join('');
     box.innerHTML = `<div class="photo-viewer-faces-title">👥 인물 태그 (${faces.length})</div><div class="photo-viewer-face-chips">${chips}</div>`;
+  }
+
+  // 인물 태그 칩(data-name 또는 data-face-name)을 가리키면 사진 오버레이의 얼굴 박스에 is-highlighted 를 켭니다.
+  function highlightViewerFaceChip(el) {
+    if (!el) return;
+    const name = String((el.dataset && (el.dataset.faceName || el.dataset.name)) || '').trim();
+    if (!name) return;
+    setViewerFaceHighlight({ name });
+  }
+
+  function setViewerFaceHighlight(hl) {
+    const name = hl && hl.name != null ? String(hl.name).trim() : '';
+    const faceId = hl && hl.faceId != null ? String(hl.faceId).trim() : '';
+    photoState.viewerFaceHighlight = (name || faceId) ? { name, faceId } : null;
+    applyViewerFaceHighlight();
+  }
+
+  function applyViewerFaceHighlight() {
+    const overlay = document.getElementById('photoFaceOverlay');
+    if (!overlay) return;
+    const hl = photoState.viewerFaceHighlight || {};
+    const wantName = String(hl.name || '').trim().toLowerCase();
+    const wantId = String(hl.faceId || '');
+    overlay.querySelectorAll('.photo-face-box').forEach((el) => {
+      const elName = String(el.dataset.name || '').trim().toLowerCase();
+      const elId = String(el.dataset.faceId || '');
+      const hit = (!!wantName && !!elName && elName === wantName) || (!!wantId && elId === wantId);
+      el.classList.toggle('is-highlighted', hit);
+    });
+  }
+
+  function clearViewerFaceHighlight() {
+    photoState.viewerFaceHighlight = null;
+    const overlay = document.getElementById('photoFaceOverlay');
+    if (!overlay) return;
+    overlay.querySelectorAll('.photo-face-box.is-highlighted').forEach((el) => el.classList.remove('is-highlighted'));
   }
 
   // 얼굴 호버 박스: 투명 오버레이를 이미지의 실제 표시 영역(object-fit: contain)에 맞추고 정규화 bbox 를 %로 놓습니다
@@ -7431,6 +7481,7 @@
     }).join('');
     overlay.hidden = false;
     positionPhotoFaceOverlay();
+    applyViewerFaceHighlight();   // 칩을 먼저 가리킨 채 얼굴이 늦게 그려져도 강조가 이어지게
   }
 
   function positionPhotoFaceOverlay() {
@@ -7734,7 +7785,11 @@
     const src = source || 'ai';
     const cls = 'photo-tag' + (src === 'user' ? ' user' : src === 'face' ? ' face' : '');
     const safe = escapeHtml(tag);
-    const label = `<button type="button" class="${cls}" data-tag="${encodeURIComponent(tag)}" onclick="openPhotoTag(decodeURIComponent(this.dataset.tag))">${src === 'face' ? '👤 ' : '#'}${safe}</button>`;
+    // 인물 라벨 태그(source='face')는 마우스·포커스를 올리면 사진 속 그 인물의 얼굴 박스를 강조합니다
+    const faceHover = src === 'face'
+      ? ` data-face-name="${safe}" onmouseenter="highlightViewerFaceChip(this)" onmouseleave="clearViewerFaceHighlight()" onfocus="highlightViewerFaceChip(this)" onblur="clearViewerFaceHighlight()"`
+      : '';
+    const label = `<button type="button" class="${cls}" data-tag="${encodeURIComponent(tag)}"${faceHover} onclick="openPhotoTag(decodeURIComponent(this.dataset.tag))">${src === 'face' ? '👤 ' : '#'}${safe}</button>`;
     if (!photoState.admin) return label;
     const title = src === 'face'
       ? '인물 태그 빼기 — 이 사진에서 이 이름의 얼굴을 미분류로 되돌립니다'

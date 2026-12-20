@@ -461,6 +461,29 @@ CREATE INDEX IF NOT EXISTS idx_photos_taken ON photos(taken_at);
 CREATE INDEX IF NOT EXISTS idx_similar_b ON photo_similar_pairs(b);
 """
 
+# 예전 스키마(새 컬럼이 없는 표)에서도 안전하게 나중에(migrate 에서 컬럼을 보탠 뒤) 만드는 성능용 커버링 인덱스.
+# SCHEMA 에 넣으면 새 컬럼이 없는 예전 DB 에서 CREATE INDEX 가 실패하므로 따로 둡니다.
+PERF_INDEXES = """
+-- 태그별 보기(표지·내 태그 여부)·사진 요약의 태그 조회까지 인덱스만으로 읽는 커버링 인덱스
+CREATE INDEX IF NOT EXISTS idx_photo_tags_tag_sha_src ON photo_tags(tag, sha256, source);
+CREATE INDEX IF NOT EXISTS idx_photo_tags_sha_cover ON photo_tags(sha256, tag, source);
+-- 표시(민감·숨김·좋아요·우선순위) 확인을 행 조회 없이 인덱스만으로 (disliked 는 예전 DB 에서 빠질 수 있어 넣지 않음)
+CREATE INDEX IF NOT EXISTS idx_photo_flags_cov ON photo_flags(sha256, sensitive, hidden, liked, low_priority);
+-- 살아 있는 파일(missing = 0)·매체 확인을 행 조회 없이 인덱스만으로
+CREATE INDEX IF NOT EXISTS idx_photo_files_live_cov ON photo_files(photo_id, missing, media_id);
+CREATE INDEX IF NOT EXISTS idx_photo_ai_caption ON photo_ai(sha256) WHERE caption IS NOT NULL;
+"""
+
+# SCHEMA·PERF_INDEXES 가 보장하는 인덱스 이름 — 예전 DB 에 빠진 인덱스가 있으면 migrate() 가 다시 만듭니다.
+SCHEMA_INDEXES = (
+    "idx_photo_auto_log_created", "idx_gemini_usage_created", "idx_gemini_usage_feature",
+    "idx_photo_faces_sha", "idx_photo_faces_person", "idx_photo_faces_cluster",
+    "idx_photo_tags_tag", "idx_photo_tags_tag_sha", "idx_photo_tags_tag_sha_src", "idx_photo_tags_sha_cover",
+    "idx_photo_flags_cov", "idx_photo_links_sha", "idx_photo_trash_batch", "idx_photo_trash_sha",
+    "idx_photo_files_photo", "idx_photo_files_live_cov", "idx_photos_phash", "idx_photos_taken",
+    "idx_similar_b", "idx_photo_ai_caption",
+)
+
 PROMOTED_EXIF = {
     "DateTimeOriginal", "DateTimeDigitized", "DateTime", "OffsetTimeOriginal", "Make", "Model",
     "LensMake", "LensModel", "Software", "Artist", "Copyright", "ImageDescription", "ExposureTime",
@@ -584,16 +607,29 @@ def migrate(conn):
         conn.execute("ALTER TABLE photo_faces ADD COLUMN updated_at TEXT")
         conn.execute("UPDATE photo_faces SET updated_at = COALESCE(created_at, ?) WHERE updated_at IS NULL",
                      (now_iso(),))
+    # 예전 DB 에 빠진 인덱스(커버링 인덱스 포함)를 만듭니다. 새 컬럼이 없는 표가 있을 수 있으니
+    # 컬럼을 모두 보탠 뒤에 PERF_INDEXES 를 실행합니다.
+    index_names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+    if not set(SCHEMA_INDEXES) <= index_names:
+        conn.executescript(SCHEMA)
+        conn.executescript(PERF_INDEXES)
     conn.commit()
 
 
 def connect(db_path):
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 30000")
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
     conn.executescript(SCHEMA)
     migrate(conn)
+    # 위 migrate 에서 새 인덱스까지 확인하지만, 새로 만든 DB 에서는 SCHEMA_INDEXES 가 이미 다 있어
+    # PERF_INDEXES 가 건너뛰어질 수 있으므로 여기서 한 번 더 보장합니다 (전부 IF NOT EXISTS).
+    index_names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+    if not set(SCHEMA_INDEXES) <= index_names:
+        conn.executescript(PERF_INDEXES)
     register_functions(conn)
     return conn
 
