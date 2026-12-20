@@ -1,0 +1,5 @@
+# myAgent: 아이폰(Apple USB 벤더 05ac)을 꽂으면 아이폰 사진 자동 복사 서비스를 시작합니다.
+# udev 는 오래 걸리는 작업을 기다리지 못하므로(이벤트 제한 시간이 짧음) TAG+="systemd" 로
+# myagent-iphone-sync.service 에 넘깁니다. 서비스 안에서 usbmuxd 대기·마운트·복사·해제를 합니다.
+# 설치 위치: /etc/udev/rules.d/99-myagent-iphone-sync.rules
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="05ac", TAG+="systemd", ENV{SYSTEMD_WANTS}+="myagent-iphone-sync.service"

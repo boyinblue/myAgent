@@ -1,0 +1,18 @@
+[Unit]
+Description=myAgent iPhone USB photo sync (DCIM -> SSD)
+Documentation=file:///usr/local/bin/iphone-usb-sync.sh
+After=usbmuxd.service local-fs.target
+Wants=usbmuxd.service
+ConditionPathExists=/usr/local/bin/iphone-usb-sync.sh
+
+[Service]
+Type=oneshot
+# install.sh 가 현재 사용자 계정으로 바꿔 설치합니다
+User=@SERVICE_USER@
+ExecStart=/usr/local/bin/iphone-usb-sync.sh
+# 첫 연결에 사진·동영상이 많으면 오래 걸릴 수 있어 넉넉히 잡습니다
+TimeoutStartSec=1800
+Nice=10
+IOSchedulingClass=idle
+# 사진 스캔이 띄우는 백그라운드 작업(AI 분석·동영상 변환)이 서비스 종료 때 함께 죽지 않게 합니다
+KillMode=process
