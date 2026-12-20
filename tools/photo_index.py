@@ -276,6 +276,7 @@ CREATE TABLE IF NOT EXISTS photo_flags (
     disliked INTEGER DEFAULT 0,         -- 비추천(👎). liked 와 서로 배타적 (한쪽을 누르면 다른 쪽은 0)
     low_priority INTEGER DEFAULT 0,     -- 1이면 노출 우선순위 낮춤 (폴더 키워드 규칙 low_priority · 숨김과 별개)
     note TEXT,                          -- 사람이 쓴 설명 (대시보드 사진 보기에서 입력)
+    user_title TEXT,                    -- 사람이 직접 붙인 사진 제목 (목록·뷰어에서 가장 먼저 표시, AI 재분석에도 유지)
     view_count INTEGER DEFAULT 0,       -- 사진 목록에서 노출된 횟수 (선호도 가중치)
     click_count INTEGER DEFAULT 0,      -- 상세보기를 연 횟수 (선호도 가중치)
     updated_at TEXT
@@ -581,6 +582,9 @@ def migrate(conn):
     for col in ("rotation", "liked", "disliked", "view_count", "click_count", "hidden", "low_priority"):
         if flag_cols and col not in flag_cols:
             conn.execute(f"ALTER TABLE photo_flags ADD COLUMN {col} INTEGER DEFAULT 0")
+    # 사람이 직접 붙인 사진 제목 (빈 문자열·NULL 이면 설명·폴더·태그에서 만든 기본 제목을 씁니다)
+    if flag_cols and "user_title" not in flag_cols:
+        conn.execute("ALTER TABLE photo_flags ADD COLUMN user_title TEXT")
     ai_cols = {r[1] for r in conn.execute("PRAGMA table_info(photo_ai)")}
     for col in ("hints", "comment", "location"):
         if ai_cols and col not in ai_cols:
@@ -1556,12 +1560,12 @@ def _move_content_rows(conn, old_sha, new_sha, copy_only=False):
     if old_sha == new_sha:
         return
     old = conn.execute(
-        "SELECT sensitive, hidden, low_priority, rotation, liked, disliked, note, view_count, click_count FROM photo_flags WHERE sha256 = ?",
+        "SELECT sensitive, hidden, low_priority, rotation, liked, disliked, note, user_title, view_count, click_count FROM photo_flags WHERE sha256 = ?",
         (old_sha,)).fetchone()
     if old:
         conn.execute(
-            """INSERT INTO photo_flags (sha256, sensitive, hidden, low_priority, rotation, liked, disliked, note, view_count, click_count, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """INSERT INTO photo_flags (sha256, sensitive, hidden, low_priority, rotation, liked, disliked, note, user_title, view_count, click_count, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(sha256) DO UPDATE SET
                    sensitive = MAX(COALESCE(photo_flags.sensitive, 0), COALESCE(excluded.sensitive, 0)),
                    hidden = MAX(COALESCE(photo_flags.hidden, 0), COALESCE(excluded.hidden, 0)),
@@ -1570,12 +1574,13 @@ def _move_content_rows(conn, old_sha, new_sha, copy_only=False):
                    liked = MAX(COALESCE(photo_flags.liked, 0), COALESCE(excluded.liked, 0)),
                    disliked = MAX(COALESCE(photo_flags.disliked, 0), COALESCE(excluded.disliked, 0)),
                    note = COALESCE(photo_flags.note, excluded.note),
+                   user_title = COALESCE(photo_flags.user_title, excluded.user_title),
                    view_count = COALESCE(photo_flags.view_count, 0) + COALESCE(excluded.view_count, 0),
                    click_count = COALESCE(photo_flags.click_count, 0) + COALESCE(excluded.click_count, 0),
                    updated_at = excluded.updated_at""",
             (new_sha, old["sensitive"] or 0, old["hidden"] or 0, old["low_priority"] or 0, old["rotation"] or 0,
-             old["liked"] or 0, old["disliked"] or 0, old["note"], old["view_count"] or 0, old["click_count"] or 0,
-             now_iso()))
+             old["liked"] or 0, old["disliked"] or 0, old["note"], old["user_title"], old["view_count"] or 0,
+             old["click_count"] or 0, now_iso()))
     conn.execute(
         """INSERT INTO photo_tags (sha256, tag, source) SELECT ?, tag, source FROM photo_tags WHERE sha256 = ?
            ON CONFLICT(sha256, tag) DO UPDATE SET source =
@@ -2119,26 +2124,28 @@ def carry_flags(conn, old_photo_id, new_photo_id):
                      (new_sha, old_sha, new_sha))
         moved = True
     old = conn.execute(
-        """SELECT sensitive, hidden, low_priority, liked, disliked, note, view_count, click_count FROM photo_flags
+        """SELECT sensitive, hidden, low_priority, liked, disliked, note, user_title, view_count, click_count FROM photo_flags
            WHERE sha256 = ? AND (sensitive = 1 OR hidden = 1 OR low_priority = 1 OR liked = 1 OR disliked = 1
-                                 OR COALESCE(note, '') != '' OR COALESCE(view_count, 0) > 0
-                                 OR COALESCE(click_count, 0) > 0)""", (old_sha,)).fetchone()
+                                 OR COALESCE(note, '') != '' OR COALESCE(user_title, '') != ''
+                                 OR COALESCE(view_count, 0) > 0 OR COALESCE(click_count, 0) > 0)""", (old_sha,)).fetchone()
     if not old:
         return moved
     conn.execute(
-        """INSERT INTO photo_flags (sha256, sensitive, hidden, low_priority, liked, disliked, note, view_count, click_count, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """INSERT INTO photo_flags (sha256, sensitive, hidden, low_priority, liked, disliked, note, user_title, view_count, click_count, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(sha256) DO UPDATE SET sensitive = MAX(COALESCE(photo_flags.sensitive, 0), excluded.sensitive),
                hidden = MAX(COALESCE(photo_flags.hidden, 0), excluded.hidden),
                low_priority = MAX(COALESCE(photo_flags.low_priority, 0), excluded.low_priority),
                liked = MAX(COALESCE(photo_flags.liked, 0), excluded.liked),
                disliked = MAX(COALESCE(photo_flags.disliked, 0), excluded.disliked),
                note = COALESCE(photo_flags.note, excluded.note),
+               user_title = COALESCE(photo_flags.user_title, excluded.user_title),
                view_count = COALESCE(photo_flags.view_count, 0) + COALESCE(excluded.view_count, 0),
                click_count = COALESCE(photo_flags.click_count, 0) + COALESCE(excluded.click_count, 0),
                updated_at = excluded.updated_at""",
         (new_sha, old["sensitive"] or 0, old["hidden"] or 0, old["low_priority"] or 0, old["liked"] or 0,
-         old["disliked"] or 0, old["note"], old["view_count"] or 0, old["click_count"] or 0, now_iso()))
+         old["disliked"] or 0, old["note"], old["user_title"], old["view_count"] or 0, old["click_count"] or 0,
+         now_iso()))
     return True
 
 

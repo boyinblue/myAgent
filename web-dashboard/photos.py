@@ -174,7 +174,7 @@ SCHEMA_REQUIRED_TABLES = ("media", "photos", "photo_files", "photo_flags", "phot
 SCHEMA_REQUIRED_COLUMNS = {
     "photos": ("phash_variants", "sharpness", "clipped_ratio", "brightness", "media_type", "duration",
                "video_codec", "subtitle", "subtitle_model", "subtitle_error", "subtitle_at"),
-    "photo_flags": ("rotation", "liked", "disliked", "view_count", "click_count", "hidden", "low_priority"),
+    "photo_flags": ("rotation", "liked", "disliked", "view_count", "click_count", "hidden", "low_priority", "user_title"),
     "photo_ai": ("hints", "comment", "location"),
     "hidden_folder_rules": ("action",),
     "photo_faces": ("ignored", "source", "updated_at"),
@@ -588,8 +588,10 @@ _LABEL_SKIP_TAGS = set(photo_ai.CATEGORIES) | set(photo_ai.PEOPLE)
 _DIR_DATE_PREFIX = re.compile(r"^\d{4,8}[_\-. ]+")
 
 
-def _label_from(note, rel_path, tags=None):
-    """썸네일에 붙일 짧은 제목: 사람이 쓴 설명 첫 줄 → 뜻 있는 폴더 이름 (앞 날짜 뗌) → 첫 키워드."""
+def _label_from(note, rel_path, tags=None, user_title=None):
+    """썸네일에 붙일 짧은 제목: 사람이 직접 붙인 제목 → 사람이 쓴 설명 첫 줄 → 뜻 있는 폴더 이름 (앞 날짜 뗌) → 첫 키워드."""
+    if user_title and str(user_title).strip():
+        return {"text": str(user_title).strip()[:40], "kind": "title"}
     if note and note.strip():
         line = note.strip().splitlines()[0].strip()
         return {"text": line[:40], "kind": "note"}
@@ -607,10 +609,10 @@ def _label_from(note, rel_path, tags=None):
 
 def _photo_label(conn, sha256, rel_path):
     """한 장만 볼 때 쓰는 제목 (목록은 _photo_summaries 가 한꺼번에 읽습니다)."""
-    note = conn.execute("SELECT note FROM photo_flags WHERE sha256 = ?", (sha256,)).fetchone()
+    row = conn.execute("SELECT note, user_title FROM photo_flags WHERE sha256 = ?", (sha256,)).fetchone()
     tags = [t for (t,) in conn.execute(
         "SELECT tag FROM photo_tags WHERE sha256 = ? ORDER BY source = 'user' DESC, rowid", (sha256,))]
-    return _label_from(note[0] if note else None, rel_path, tags)
+    return _label_from(row[0] if row else None, rel_path, tags, row[1] if row else None)
 
 
 BATCH_IN = 400   # IN (...) 에 한 번에 넣을 ID 수 (SQLite 바인드 변수 한도보다 넉넉히 작게)
@@ -649,10 +651,12 @@ def _photo_summaries(conn, rows, admin, weights=None, cfg=None):
     media_names = sorted({f["media"] for fs in live_files.values() for f in fs})
     media_ok = ({n: True for n in media_names} if cfg is None else _media_connected_map(cfg, media_names))
     notes = {}
+    user_titles = {}
     for chunk in _chunks(shas):
-        for sha, note in conn.execute(
-                f"SELECT sha256, note FROM photo_flags WHERE sha256 IN ({','.join('?' * len(chunk))})", chunk):
+        for sha, note, user_title in conn.execute(
+                f"SELECT sha256, note, user_title FROM photo_flags WHERE sha256 IN ({','.join('?' * len(chunk))})", chunk):
             notes[sha] = note
+            user_titles[sha] = user_title
     tags = {}
     for chunk in _chunks(shas):
         for sha, tag in conn.execute(
@@ -677,6 +681,10 @@ def _photo_summaries(conn, rows, admin, weights=None, cfg=None):
             disconnect_reason = None
         # 살아 있는 사본이 없으면 missing 파일 경로로 파일 이름·폴더 제목을 대신합니다
         label_rel = rel_path or (mis[0]["rel_path"] if mis else None)
+        user_title = (user_titles.get(row["sha256"]) or "").strip()
+        label = _label_from(notes.get(row["sha256"]), label_rel, tags.get(row["sha256"]), user_title)
+        file_name = label_rel.rsplit("/", 1)[-1] if label_rel else None
+        display_title = user_title or (label["text"] if label else (file_name or ""))
         item = {
             "id": row["id"],
             "taken_at": row["taken_at"],
@@ -695,7 +703,7 @@ def _photo_summaries(conn, rows, admin, weights=None, cfg=None):
             "disconnect_reason": disconnect_reason,
             "unmounted_media": unmounted_media,
             "path": f"{media}:{rel_path}" if media is not None else None,
-            "file_name": label_rel.rsplit("/", 1)[-1] if label_rel else None,
+            "file_name": file_name,
             "sharpness": row["sharpness"],
             "rotation": row["rotation"] or 0,
             "liked": bool(row["liked"]),
@@ -703,7 +711,9 @@ def _photo_summaries(conn, rows, admin, weights=None, cfg=None):
             "low_priority": bool(row["low_priority"]),
             "media_type": row["media_type"],
             "duration": row["duration"],
-            "label": _label_from(notes.get(row["sha256"]), label_rel, tags.get(row["sha256"])),
+            "label": label,
+            "title": display_title,
+            "user_title": (user_title or None),
         }
         if admin:
             item["sensitive"] = bool(row["sensitive"])
@@ -1534,6 +1544,14 @@ def api_photo_detail(photo_id):
         detail["tag_items"] = [{"tag": t["tag"], "source": t["source"] or "ai"} for t in conn.execute(
             "SELECT tag, source FROM photo_tags WHERE sha256 = ? ORDER BY rowid", (row["sha256"],))]
         detail.update(_user_notes(conn, row["sha256"]))
+        # 사진 제목: 사람이 직접 붙인 제목(user_title) → 설명·폴더·태그 기본 제목 → 파일 이름
+        title_row = conn.execute("SELECT user_title FROM photo_flags WHERE sha256 = ?", (row["sha256"],)).fetchone()
+        user_title = ((title_row["user_title"] if title_row else None) or "").strip()
+        title_rel = detail["files"][0]["rel_path"] if detail.get("files") else None
+        detail["label"] = _photo_label(conn, row["sha256"], title_rel)
+        detail["user_title"] = user_title
+        detail["title"] = user_title or (detail["label"]["text"] if detail["label"] else "") or (
+            (title_rel or "").rsplit("/", 1)[-1] or "")
         ai = photo_ai.photo_ai_info(conn, row["sha256"])
         if ai:  # 사람이 붙인 태그는 '내 메모' 쪽에 따로 보여줍니다
             ai["tags"] = [t for t in ai["tags"] if t not in detail["user_tags"]]
@@ -2583,11 +2601,27 @@ def api_photo_missing_purge():
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
+        # 정리 대상 파일이 속한 사진(중 이번 정리로 사진 자체가 사라질 수 있는 것)을 미리 모읍니다
+        candidate_pids = set()
+        if file_ids is None:
+            candidate_pids = {r[0] for r in conn.execute(
+                "SELECT DISTINCT photo_id FROM photo_files WHERE missing = 1 AND photo_id IS NOT NULL")}
+        else:
+            for chunk in _chunks(file_ids):
+                candidate_pids.update(r[0] for r in conn.execute(
+                    f"SELECT DISTINCT photo_id FROM photo_files WHERE missing = 1 AND photo_id IN ({','.join('?' * len(chunk))})",
+                    chunk))
         res = pix.purge_missing_photo_files(conn, file_ids)
         if conn.in_transaction:
             conn.commit()
         remaining_missing = conn.execute("SELECT COUNT(*) FROM photo_files WHERE missing = 1").fetchone()[0]
         remaining_orphan = conn.execute(_MISSING_ORPHAN_PHOTOS_SQL).fetchone()[0]
+        candidate_list = sorted(p for p in candidate_pids if p is not None)
+        alive_pids = set()
+        for chunk in _chunks(candidate_list):
+            alive_pids.update(r[0] for r in conn.execute(
+                f"SELECT id FROM photos WHERE id IN ({','.join('?' * len(chunk))})", chunk))
+        deleted_photo_ids = [p for p in candidate_list if p not in alive_pids]
     except sqlite3.Error as exc:
         try:
             conn.rollback()
@@ -2601,6 +2635,7 @@ def api_photo_missing_purge():
     _invalidate_caches()
     return jsonify({"ok": True, "success": True, "deleted_files": res["deleted_files"],
                     "deleted_photos": res["deleted_photos"], "deleted_extras": res["deleted_extras"],
+                    "deleted_photo_ids": deleted_photo_ids,
                     "remaining_missing_files": remaining_missing,
                     "remaining_orphan_photos": remaining_orphan})
 
@@ -2729,10 +2764,11 @@ def api_photo_absent_purge():
                             "code": "verify_failed", "unverified_file_ids": unverified_ids}), 409
         if not target_ids:
             return jsonify({"ok": True, "success": True, "deleted_files": 0, "deleted_photos": 0,
-                            "deleted_extras": 0, "purged_file_ids": [],
+                            "deleted_extras": 0, "deleted_photo_ids": [], "purged_file_ids": [],
                             "remaining_missing_files": conn.execute(
                                 "SELECT COUNT(*) FROM photo_files WHERE missing = 1").fetchone()[0],
                             "remaining_orphan_photos": conn.execute(_MISSING_ORPHAN_PHOTOS_SQL).fetchone()[0]})
+        candidate_pids = sorted({int(r["photo_id"]) for r in rows if r["photo_id"] is not None})
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
         def mark_missing():
@@ -2748,6 +2784,11 @@ def api_photo_absent_purge():
             conn.commit()
         remaining_missing = conn.execute("SELECT COUNT(*) FROM photo_files WHERE missing = 1").fetchone()[0]
         remaining_orphan = conn.execute(_MISSING_ORPHAN_PHOTOS_SQL).fetchone()[0]
+        alive_pids = set()
+        for chunk in _chunks(candidate_pids):
+            alive_pids.update(r[0] for r in conn.execute(
+                f"SELECT id FROM photos WHERE id IN ({','.join('?' * len(chunk))})", chunk))
+        deleted_photo_ids = [p for p in candidate_pids if p not in alive_pids]
     except sqlite3.Error as exc:
         try:
             conn.rollback()
@@ -2761,6 +2802,7 @@ def api_photo_absent_purge():
     _invalidate_caches()
     return jsonify({"ok": True, "success": True, "deleted_files": res["deleted_files"],
                     "deleted_photos": res["deleted_photos"], "deleted_extras": res["deleted_extras"],
+                    "deleted_photo_ids": deleted_photo_ids,
                     "purged_file_ids": target_ids, "verified_absent": True,
                     "remaining_missing_files": remaining_missing,
                     "remaining_orphan_photos": remaining_orphan})
@@ -3158,6 +3200,68 @@ def api_photo_notes(photo_id):
         conn.close()
 
 
+# ---------------------------------------------------------------- 사진 제목 (사람이 직접 붙임)
+
+TITLE_MAX = 200
+
+
+def _clean_title(raw):
+    """사진 제목 입력을 다듬습니다. None·빈 값은 None(사용자 제목 해제). 200자 제한."""
+    if raw is None:
+        return None
+    if not isinstance(raw, (str, int, float)) or isinstance(raw, bool):
+        raise ValueError("제목은 글자여야 합니다")
+    text = " ".join(str(raw).split())
+    if len(text) > TITLE_MAX:
+        raise ValueError(f"제목은 {TITLE_MAX}자까지 쓸 수 있습니다")
+    return text or None
+
+
+@bp.route("/api/photos/<int:photo_id>/title", methods=["POST", "PATCH"])
+def api_photo_title(photo_id):
+    """사진 제목 저장·해제 (관리자). body: {title: "..."} — 빈 문자열·null 이면 사용자 제목을 지웁니다.
+    제목은 photo_flags.user_title 에 사진 내용(sha256) 기준으로 저장하므로 AI 재분석에도 덮어쓰이지 않고
+    같은 사진의 사본 모두에 적용됩니다. 원본 파일은 바꾸지 않습니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = _json_object()
+    if "title" not in body:
+        return jsonify({"error": "title 값을 보내 주세요 (지우려면 빈 문자열)"}), 400
+    try:
+        user_title = _clean_title(body.get("title"))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        row = _get_visible_photo(conn, photo_id, allow_sensitive=True)
+        if row is None:
+            return jsonify({"error": "not found"}), 404
+        sha, now = row["sha256"], datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+        def write_title():
+            conn.execute(
+                """INSERT INTO photo_flags (sha256, user_title, updated_at) VALUES (?, ?, ?)
+                   ON CONFLICT(sha256) DO UPDATE SET user_title = excluded.user_title,
+                                                      updated_at = excluded.updated_at""",
+                (sha, user_title, now))
+            conn.commit()
+
+        with_db_retry(conn, write_title, immediate=True)
+        _invalidate_caches()
+        rel = conn.execute(
+            "SELECT f.rel_path FROM photo_files f WHERE f.photo_id = ? ORDER BY f.missing, f.id LIMIT 1",
+            (photo_id,)).fetchone()
+        rel_path = rel["rel_path"] if rel else None
+        label = _photo_label(conn, sha, rel_path)
+        title = user_title or (label["text"] if label else "") or ((rel_path or "").rsplit("/", 1)[-1])
+        return jsonify({"success": True, "title": title, "user_title": user_title or "", "label": label})
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------- 촬영일 (사람이 고침)
 
 # 2024-05-01 / 2024-05-01 13:05 / 2024-05-01T13:05:09 / 뒤에 +09:00·Z 가 붙은 ISO
@@ -3423,8 +3527,14 @@ def api_photo_bulk_delete():
         if res["moved"] == 0 and absent_file_ids:
             return jsonify({"error": "원본 파일이 이미 없습니다. DB에서 이 사진 기록을 삭제할까요?",
                             "skipped": skipped, **extra}), 409
+        # 이번 일괄 삭제로 목록에서 사라진 사진 (살아 있는 파일 행이 하나도 남지 않은 사진)
+        deleted_photo_ids = []
+        for pid in ids:
+            if not conn.execute("SELECT 1 FROM photo_files WHERE photo_id = ? AND missing = 0 LIMIT 1",
+                                 (pid,)).fetchone():
+                deleted_photo_ids.append(pid)
         return jsonify({"success": True, "batch": batch, "moved": res["moved"],
-                        "skipped": skipped, **extra})
+                        "skipped": skipped, "deleted_photo_ids": deleted_photo_ids, **extra})
     finally:
         conn.close()
 

@@ -729,6 +729,45 @@ def api_faces_group():
     })
 
 
+def _photo_faces_payload(conn, photo_id, prow):
+    """한 사진의 얼굴 목록 응답 (GET /api/faces/photo · POST /api/faces/rescan 이 함께 씁니다).
+    photo_faces.ignored = 1 은 제외합니다. bbox 는 사진이 보이는 방향(EXIF 회전 + 대시보드 보기 회전)을
+    반영한 정규화 좌표(0..1)이고, width·height 는 그 방향 기준 사진 크기(img_w·img_h 와 같음)입니다."""
+    sha = prow["sha256"]
+    rotation = int(prow["rotation"] or 0) % 360
+    orientation = int(prow["orientation"] or 1)
+    w, h = _oriented_size(prow["width"], prow["height"], orientation, rotation)
+    rows = _fetch_face_rows(conn, "pf.sha256 = ?", (sha,))
+    files = _file_info_map(conn, [photo_id])
+    info = files.get(int(photo_id))
+    faces = []
+    for r in rows:
+        item = _face_payload(r, info)   # bbox·person_id·person_name·cluster_id·crop_url 등
+        item["photo_id"] = int(photo_id)
+        item["img_w"] = w
+        item["img_h"] = h
+        item["orientation"] = orientation
+        item["rotation"] = rotation
+        item["labeled"] = bool(item.get("person_name"))
+        item["ignored"] = False
+        faces.append(item)
+    return {
+        "ok": True,
+        "photo_id": int(photo_id),
+        "sha256": sha,
+        "width": w,
+        "height": h,
+        "img_w": w,
+        "img_h": h,
+        "raw_width": prow["width"],
+        "raw_height": prow["height"],
+        "orientation": orientation,
+        "rotation": rotation,
+        "count": len(faces),
+        "faces": faces,
+    }
+
+
 @bp.route("/api/faces/photo/<int:photo_id>")
 def api_faces_photo(photo_id):
     """사진 뷰어의 얼굴 호버 박스·인물 태그 이동용 — 한 사진에 검출·저장된 얼굴 목록 (관리자 전용).
@@ -748,41 +787,71 @@ def api_faces_photo(photo_id):
         prow = photos_api._get_visible_photo(conn, photo_id)
         if prow is None:
             return jsonify({"error": "not found"}), 404
-        sha = prow["sha256"]
-        rotation = int(prow["rotation"] or 0) % 360
-        orientation = int(prow["orientation"] or 1)
-        w, h = _oriented_size(prow["width"], prow["height"], orientation, rotation)
-        rows = _fetch_face_rows(conn, "pf.sha256 = ?", (sha,))
-        files = _file_info_map(conn, [photo_id])
-        info = files.get(int(photo_id))
-        faces = []
-        for r in rows:
-            item = _face_payload(r, info)   # bbox·person_id·person_name·cluster_id·crop_url 등
-            item["photo_id"] = int(photo_id)
-            item["img_w"] = w
-            item["img_h"] = h
-            item["orientation"] = orientation
-            item["rotation"] = rotation
-            item["labeled"] = bool(item.get("person_name"))
-            item["ignored"] = False
-            faces.append(item)
+        return jsonify(_photo_faces_payload(conn, photo_id, prow))
     finally:
         conn.close()
-    return jsonify({
-        "ok": True,
-        "photo_id": int(photo_id),
-        "sha256": sha,
-        "width": w,
-        "height": h,
-        "img_w": w,
-        "img_h": h,
-        "raw_width": prow["width"],
-        "raw_height": prow["height"],
-        "orientation": orientation,
-        "rotation": rotation,
-        "count": len(faces),
-        "faces": faces,
-    })
+
+
+@bp.route("/api/faces/rescan", methods=["POST"])
+def api_faces_rescan():
+    """사진 한 장의 인물 라벨링(얼굴 검출)을 지금 다시 합니다 (관리자 전용).
+
+    body: {photo_id: int} — 해당 사진을 llm-dashboard /v1/faces/detect 로 다시 검출하고
+    - 기존 source='manual'(사람이 이름 붙인 얼굴)과 ignored=1(얼굴 아님으로 무시)은 보존한 채
+      미확정(source='auto') 검출을 갱신한 뒤,
+    - 이름 없는 얼굴을 cluster_unassigned_faces 로 다시 묶고,
+    - 그 사진의 최신 얼굴 박스 목록·인물 태그를 돌려줍니다.
+    """
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"error": "잘못된 요청입니다"}), 400
+    raw = body.get("photo_id")
+    if raw is None or isinstance(raw, bool):
+        return jsonify({"error": "photo_id 가 필요합니다"}), 400
+    try:
+        photo_id = int(raw)
+    except (TypeError, ValueError):
+        return jsonify({"error": "photo_id 는 사진 번호(숫자)여야 합니다"}), 400
+    conn, cfg = _db_busy()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        prow = photos_api._get_visible_photo(conn, photo_id, allow_sensitive=True)
+        if prow is None:
+            return jsonify({"error": "not found"}), 404
+        ai_cfg = photo_ai.load_ai_config()
+        try:
+            stats = pf.rescan_photo(conn, cfg, ai_cfg, photo_id, log=lambda *a, **k: None)
+        except LookupError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except FileNotFoundError as exc:
+            return jsonify({"error": str(exc)}), 409
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except pf.FaceRemoteError as exc:
+            code = "engine_unreachable" if exc.fatal else "face_detect_failed"
+            status = 503 if exc.fatal else 502
+            return jsonify({"error": f"인물 다시 분석을 하지 못했습니다: {exc}", "code": code}), status
+        _invalidate()
+        payload = _photo_faces_payload(conn, photo_id, prow)
+        tag_rows = conn.execute("SELECT tag, source FROM photo_tags WHERE sha256 = ? ORDER BY rowid",
+                                (prow["sha256"],)).fetchall()
+        payload["tag_items"] = [{"tag": t["tag"], "source": t["source"] or "ai"} for t in tag_rows]
+        payload["tags"] = [t["tag"] for t in tag_rows]
+        payload["person_tags"] = [r[0] for r in conn.execute(
+            """SELECT DISTINCT pe.name FROM photo_faces pf JOIN people pe ON pe.id = pf.person_id
+               WHERE pf.sha256 = ? AND COALESCE(pf.ignored, 0) = 0 ORDER BY pe.name""", (prow["sha256"],))]
+        payload["rescan"] = stats
+        payload["message"] = (f"인물 다시 분석 완료 · 얼굴 {stats['faces']}개" +
+                              (f" (자동 일치 {stats['matched']}개)" if stats.get("matched") else ""))
+        return jsonify(payload)
+    except sqlite3.OperationalError as exc:
+        return _db_busy_response(exc)
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------- 얼굴 크롭

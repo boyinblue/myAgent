@@ -844,6 +844,54 @@ def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
     return stats
 
 
+def rescan_photo(conn, pcfg, ai_cfg, photo_id, max_side=FACE_MAX_SIDE,
+                 auto_match_threshold=AUTO_MATCH_THRESHOLD, detect_fn=None, log=print):
+    """한 사진만 지금 얼굴 검출해 photo_faces 를 갱신합니다 (대시보드 '👥 인물 다시 분석').
+
+    - 기존 source='auto' 얼굴은 새 결과로 바뀝니다. source='manual'(사람이 이름 붙인 얼굴)과
+      ignored=1(얼굴 아님으로 무시)은 store_detected_faces 가 그대로 보존합니다.
+    - 검출 뒤 이름 없는 얼굴은 cluster_unassigned_faces 로 다시 묶습니다.
+    - 원본 파일은 바꾸지 않습니다.
+    돌려줌: {"scanned": 1, "faces": 저장된 얼굴 수, "matched": 자동 일치 수, "auto_removed": ... ,
+             "cluster": cluster_unassigned_faces 결과 또는 None}
+    """
+    detect = detect_fn or detect_faces_remote
+    row = conn.execute(
+        """SELECT p.id, p.sha256, COALESCE(p.media_type, 'image') AS media_type,
+                  COALESCE((SELECT fl.rotation FROM photo_flags fl WHERE fl.sha256 = p.sha256), 0) AS rotation
+           FROM photos p WHERE p.id = ?""", (photo_id,)).fetchone()
+    if row is None:
+        raise LookupError("사진을 찾을 수 없습니다")
+    if row["media_type"] != "image":
+        raise ValueError("동영상은 얼굴 스캔 대상이 아닙니다")
+    roots = pix._connected_roots(pcfg)
+    src = pix._find_source(conn, roots, photo_id)
+    if src is None:
+        raise FileNotFoundError("원본이 있는 매체가 연결되어 있지 않습니다")
+    try:
+        jpeg = photo_ai.prepare_image(src, int(max_side), int(row["rotation"] or 0))
+    except Exception as exc:
+        raise ValueError(f"이미지를 읽지 못했습니다: {type(exc).__name__}: {exc}")
+    result = detect(jpeg, ai_cfg.get("base_url") or "", timeout=300, token=ai_cfg.get("token") or None)
+    faces = result.get("faces") or []
+    res = store_detected_faces(conn, row["sha256"], faces, auto_match_threshold=auto_match_threshold)
+    # 얼굴이 없다고 기록해 둔 상태(zero_face)도 새 결과에 맞춥니다
+    state = _load_scan_state()
+    zero_face = state.setdefault("zero_face", {})
+    if faces:
+        zero_face.pop(row["sha256"], None)
+    else:
+        zero_face[row["sha256"]] = pix.now_iso()
+    _save_scan_state(state)
+    try:
+        cluster = cluster_unassigned_faces(conn)
+    except Exception:
+        cluster = None
+    log(f"[*] 사진 #{photo_id} 얼굴 다시 분석: {res['stored']}개 (자동 일치 {res['matched']})")
+    return {"scanned": 1, "faces": res["stored"], "matched": res["matched"],
+            "auto_removed": res["auto_removed"], "cluster": cluster}
+
+
 def cmd_status(conn, as_json=False):
     st = face_stats(conn)
     if as_json:

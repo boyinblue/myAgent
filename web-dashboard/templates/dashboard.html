@@ -751,6 +751,21 @@
     .photo-ai-ask .photo-ai-meta { width: 100%; margin: 0; }
     .photo-viewer-info .photo-ai-ask button.cancel { background: #fff; color: #334155; border: 1px solid #cbd5e1; }
     .photo-ai .photo-ai-meta { color: #64748b; font-size: 11px; margin: 6px 0 0; }
+    .photo-enhance { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 6px 10px; margin-bottom: 10px; font-size: 12px; }
+    .photo-enhance select { padding: 3px 6px; border: 1px solid #cbd5e1; border-radius: 6px; font: inherit; font-size: 12px; background: #fff; }
+    .photo-viewer-info .photo-enhance button { padding: 5px 10px; font-size: 12px; }
+    .photo-viewer-info .photo-enhance button.is-on { border-color: #6366f1; background: #eef2ff; color: #3730a3; font-weight: 600; }
+    .photo-enhance-badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 12px; background: #eef2ff; color: #3730a3; font-size: 11px; font-weight: 600; }
+    .photo-enhance-badge[hidden] { display: none; }
+    .photo-enhance-status { color: #475569; font-size: 11px; }
+    .photo-enhance-status.error { color: #b91c1c; }
+    .photo-viewer-title { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; font-size: 15px; font-weight: 600; color: #0f172a; }
+    .photo-viewer-title-text { word-break: break-word; }
+    .photo-viewer-title-text.empty { color: #94a3b8; font-weight: 400; }
+    .photo-viewer-info .photo-viewer-title button { padding: 2px 6px; font-size: 12px; line-height: 1.2; }
+    .photo-viewer-title input.photo-title-input { flex: 1; min-width: 0; padding: 4px 6px; border: 1px solid #cbd5e1; border-radius: 6px; font: inherit; font-size: 13px; }
+    .photo-viewer-faces-status { color: #475569; font-size: 11px; margin: -4px 0 10px; }
+    .photo-viewer-faces-status.error { color: #b91c1c; }
     .photo-tag { display: inline-block; background: #e0e7ff; color: #3730a3; border: none; border-radius: 12px; padding: 2px 9px; margin: 0 4px 4px 0; font-size: 12px; cursor: pointer; }
     .photo-tag:hover { background: #c7d2fe; }
     .photo-tag.user { background: #dcfce7; color: #166534; }
@@ -5212,6 +5227,7 @@
       const data = await readApiJson(await fetch(`/api/photos?${q}`));
       if (data.error) throw new Error(data.error);
       if (dayState.date !== date || dayState.photoLoading !== token) return;
+      (data.items || []).forEach((it) => { photoState.items[it.id] = it; photoState.rot[it.id] = it.rotation || 0; });
       const suffix = photoState.admin && dayState.showHidden ? ' (숨김 포함)' : '';
       document.getElementById('dayPhotoCount').textContent = data.total ? `${data.total.toLocaleString()}장${suffix}` : '';
       if (reset && !data.items.length) {
@@ -5801,7 +5817,7 @@
   }
 
   // ---------------- Photos 탭 ----------------
-  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, personTag: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null, viewerFaces: null, viewerTagSources: {}, liked: {}, disliked: {} };
+  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], items: {}, total: 0, rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, personTag: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null, viewerFaces: null, viewerTagSources: {}, liked: {}, disliked: {}, enhance: null, enhanceMode: 'auto' };
 
   // 사진은 두 화면에 그립니다. 사진 탭(#tab-photos)은 보기(전체·하루씩·폴더·태그·지도),
   // 사진 관리 페이지(#tab-photo-manage)는 정리(같은 사진·비슷한 사진·휴지통)와 민감 사진만 보기. 지금 보이는 쪽에만 그립니다
@@ -6672,6 +6688,8 @@
     photoMoreBtnEl().style.display = 'none';
     photoState.page = 1;
     photoState.groups = [];
+    photoState.items = {};
+    photoState.total = 0;
     clearPhotoSelection();
     results.innerHTML = '<p style="color:#64748b;">불러오는 중...</p>';
     updatePhotoFilterBadge();
@@ -6684,10 +6702,81 @@
   function bumpPhotoTotal(delta) {
     const head = photoResultsEl().querySelector('p');
     const m = head && head.textContent.match(/([\d,]+)장/);
+    if (m) {
+      const n = Math.max(0, Number(m[1].replace(/,/g, '')) + delta);
+      head.textContent = head.textContent.replace(/([\d,]+)장/, `${n.toLocaleString()}장`);
+    }
+    photoState.total = Math.max(0, Number(photoState.total || 0) + delta);
+    updatePhotoMobileCount();
+  }
+
+  // 하루 보기 헤더의 장수(#dayPhotoCount)만 ±만큼 맞춥니다
+  function bumpDayPhotoCount(delta) {
+    const el = document.getElementById('dayPhotoCount');
+    const m = el && el.textContent.match(/([\d,]+)장/);
     if (!m) return;
     const n = Math.max(0, Number(m[1].replace(/,/g, '')) + delta);
-    head.textContent = head.textContent.replace(/([\d,]+)장/, `${n.toLocaleString()}장`);
-    updatePhotoMobileCount();
+    el.textContent = el.textContent.replace(/([\d,]+)장/, `${n.toLocaleString()}장`);
+  }
+
+  // 사진이 목록에서 사라졌을 때(삭제 · DB 정리) 전체 목록을 다시 부르지 않고 해당 카드만 즉시 치웁니다.
+  // photoState.items · 건수 · 선택 상태도 함께 맞춥니다.
+  function removePhotosFromView(ids) {
+    const idSet = new Set((ids || []).map(Number).filter((n) => n > 0));
+    if (!idSet.size) return 0;
+    idSet.forEach((id) => {
+      delete photoState.items[id];
+      delete photoState.rot[id];
+      photoState.selected.delete(id);
+    });
+    let removed = 0;
+    document.querySelectorAll('.photo-cell[data-id]').forEach((c) => {
+      if (idSet.has(Number(c.dataset.id))) { c.remove(); removed += 1; }
+    });
+    // 사본 묶음(같은 사진 · 비슷한 사진)에서 사진이 모두 빠진 묶음은 머리글도 함께 치웁니다
+    document.querySelectorAll('.photo-group').forEach((g) => {
+      if (!g.querySelector('.photo-cell[data-id]')) g.remove();
+    });
+    if (photoState.cursor && !photoState.cursor.isConnected) photoState.cursor = null;
+    if (document.getElementById('tab-day')?.classList.contains('active')) {
+      bumpDayPhotoCount(-removed);
+    } else if (photoState.mode === 'all' || photoState.mode === 'sensitive') {
+      bumpPhotoTotal(-removed);
+    }
+    updatePhotoSelBar();
+    renderPhotoSelection();
+    return removed;
+  }
+
+  // 사진 제목 표시: 사용자가 직접 붙인 제목 → 목록 라벨/제목 → 파일 이름
+  function photoDisplayTitle(d) {
+    if (!d) return '';
+    const ut = String(d.user_title || '').trim();
+    if (ut) return ut;
+    if (d.title) return String(d.title);
+    if (d.label && d.label.text) return String(d.label.text);
+    return String(d.file_name || '');
+  }
+
+  function photoLabelPrefix(kind) {
+    return kind === 'folder' ? '📁 ' : kind === 'tag' ? '#' : '';
+  }
+
+  function photoCapHtml(item) {
+    const lb = item && item.label;
+    const date = formatTakenAt(item && item.taken_at) || (item && item.file_name) || '';
+    if (!lb) return `<span>${escapeHtml(date)}</span>`;
+    const title = escapeHtml(photoDisplayTitle(item));
+    return `<b class="lb-${lb.kind}" title="${title}">${photoLabelPrefix(lb.kind)}${escapeHtml(lb.text)}</b><span>${escapeHtml(date)}</span>`;
+  }
+
+  function photoShortCapHtml(item) {
+    const lb = item && item.label;
+    const date = formatTakenAt(item && item.taken_at) || (item && item.file_name) || '';
+    return [
+      lb ? `${photoLabelPrefix(lb.kind)}${escapeHtml(lb.text)}` : '',
+      item && item.taken_at ? escapeHtml(date.slice(11, 16)) : '',
+    ].filter(Boolean).join(' · ');
   }
 
   // 촬영 시각을 "2017-12-16 13:05:09"로. 촬영지 현지 시각 그대로 보여줍니다 (뒤에 붙은 +09:00 은 뺌)
@@ -6711,7 +6800,8 @@
     if (item.disliked) cls.push('disliked');
     const date = formatTakenAt(item.taken_at) || item.file_name || '';
     const lb = item.label;
-    const cap = lb ? `<b class="lb-${lb.kind}">${lb.kind === 'folder' ? '📁 ' : lb.kind === 'tag' ? '#' : ''}${escapeHtml(lb.text)}</b><span>${escapeHtml(date)}</span>` : `<span>${escapeHtml(date)}</span>`;
+    const titleText = String(item.user_title || '').trim() || item.title || (lb && lb.text) || item.file_name || '';
+    const cap = lb ? `<b class="lb-${lb.kind}" title="${escapeHtml(titleText)}">${lb.kind === 'folder' ? '📁 ' : lb.kind === 'tag' ? '#' : ''}${escapeHtml(lb.text)}</b><span>${escapeHtml(date)}</span>` : `<span>${escapeHtml(date)}</span>`;
     // 모바일 'N년 전 오늘' 사진 아래 한 줄 캡션: #태그 · 시각 (예: "#생일 · 19:44")
     const shortCap = [
       lb ? `${lb.kind === 'folder' ? '📁 ' : lb.kind === 'tag' ? '#' : ''}${escapeHtml(lb.text)}` : '',
@@ -6743,7 +6833,7 @@
       : '';
     return `<div class="${cls.join(' ')}" data-id="${item.id}" onclick="onPhotoClick(${item.id}, this, event)" ondblclick="onPhotoDblClick(${item.id}, this, event)" title="${escapeHtml((item.path || '') + sharp)}">
       <button type="button" class="photo-check" onclick="event.stopPropagation(); togglePhotoSelected(${item.id}, this.parentElement, event)" title="선택">✓</button>
-      <img loading="lazy" src="${photoImgUrl(item.id, 's', item.rotation)}" alt="" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'photo-noimg',textContent:'미리보기 없음'}))">
+      <img loading="lazy" src="${photoImgUrl(item.id, 's', item.rotation)}" alt="${escapeHtml(titleText)}" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'photo-noimg',textContent:'미리보기 없음'}))">
       ${badge}${extra}${voteBtns}${adminPhotoBtns}${dbPurgeBtn}<div class="photo-cap">${cap}</div>${shortCap ? `<span class="photo-cap-short">${shortCap}</span>` : ''}</div>`;
   }
 
@@ -6828,6 +6918,8 @@
           return;
         }
         html = data.items.map((it) => photoCell(it)).join('');
+        data.items.forEach((it) => { photoState.items[it.id] = it; photoState.rot[it.id] = it.rotation || 0; });
+        if (reset) photoState.total = Number(data.total) || 0;
         if (reset) results.innerHTML = `<p class="photo-result-count" style="color:#64748b;font-size:13px;margin-bottom:8px;">${data.total.toLocaleString()}장</p><div class="photo-grid" id="photoGrid"></div>`;
         if (reset) updatePhotoMobileCount();
         document.getElementById('photoGrid').insertAdjacentHTML('beforeend', html);
@@ -6837,6 +6929,9 @@
         url = `/api/photos/duplicates?${photoParams({ page: photoState.page, per_page: 30 })}`;
         const data = await readApiJson(await fetch(url));
         if (photoState.reloadPending) return;
+        (data.groups || []).forEach((g) => {
+          if (g && g.photo) { photoState.items[g.photo.id] = g.photo; photoState.rot[g.photo.id] = g.photo.rotation || 0; }
+        });
         if (reset) results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">내용이 완전히 같은 사진(SHA-256) ${data.total.toLocaleString()}장 — 큰 파일부터</p>` +
           (photoState.admin ? `<p class="photo-cleanup-note">● 표시한 파일을 남기고 나머지를 휴지통(🗑)으로 옮깁니다. 매체마다 한 개는 항상 남고, 휴지통에서 되돌릴 수 있습니다.
             <button type="button" onclick="cleanupAllDuplicates()">보이는 묶음 모두 정리</button></p>` : '');
@@ -6848,6 +6943,9 @@
         url = `/api/photos/similar?${photoParams({ page: photoState.page, per_page: 15 })}`;
         const data = await readApiJson(await fetch(url));
         if (photoState.reloadPending) return;
+        (data.groups || []).forEach((g) => (g.photos || []).forEach((p) => {
+          if (p && p.id != null) { photoState.items[p.id] = p; photoState.rot[p.id] = p.rotation || 0; }
+        }));
         if (reset) results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">비슷한 사진 묶음 ${data.total.toLocaleString()}개 — 큰 묶음부터</p>`;
         html = data.groups.map(similarGroupHtml).join('');
         results.insertAdjacentHTML('beforeend', html);
@@ -6862,6 +6960,8 @@
           return;
         }
         html = data.items.map((it) => photoCell(it)).join('');
+        data.items.forEach((it) => { photoState.items[it.id] = it; photoState.rot[it.id] = it.rotation || 0; });
+        if (reset) photoState.total = Number(data.total) || 0;
         if (reset) results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">🔒 민감 사진 ${data.total.toLocaleString()}장 — 최신 촬영 순.</p><div class="photo-grid" id="photoGrid"></div>`;
         document.getElementById('photoGrid').insertAdjacentHTML('beforeend', html);
         observePhotoImpressions(document.getElementById('photoGrid'));
@@ -6974,7 +7074,7 @@
   }
 
   function photoDayCell(d, wd) {
-    return `<div class="photo-day-cell" onclick="openDayPage('${d.date}')" title="${d.date} · ${d.count.toLocaleString()}장">
+    return `<div class="photo-day-cell" onclick="openDayPage('${d.date}')" title="${d.date} · ${d.count.toLocaleString()}장" data-cover-id="${Number(d.cover) || ''}">
       <img loading="lazy" src="${photoImgUrl(d.cover, 's', d.rotation)}" alt="" onerror="this.remove()">
       ${d.video ? '<span class="photo-day-video">▶</span>' : ''}
       <span class="photo-day-date${wd === 0 ? ' sun' : wd === 6 ? ' sat' : ''}">${Number(d.date.slice(8, 10))}일<span class="photo-day-wd"> (${WEEKDAYS[wd]})</span></span>
@@ -7478,10 +7578,16 @@
       return;
     }
     alert(cleanupSummary(data));
+    // 전체 목록을 다시 부르지 않고 이번에 사라진 사진 카드만 즉시 치웁니다
+    const gone = Array.isArray(data.deleted_photo_ids) ? data.deleted_photo_ids
+      : ids.filter((id) => !(data.absent_photo_ids || []).includes(id));
+    if (gone.length) removePhotosFromView(gone);
+    clearPhotoSelection();
+    photoState.tags = null;
+    photoMissing.loaded = false;
     if (data.code === 'source_missing' && data.absent_file_ids && data.absent_file_ids.length) {
       await promptBulkAbsentPurge(data.absent_photo_ids || [], data.absent_file_ids);
     }
-    refreshAfterBulk();
   }
 
   // 목록에서 고른 사진 중 원본 파일이 이미 없는 것들: 확인 후 서버 재검증(/api/photos/absent/purge)으로 DB 기록을 삭제합니다
@@ -7502,8 +7608,12 @@
       alert(`✅ DB 정리 완료\n· 정리: ${parts.join(' · ')}\n· 남은 사라진 파일: ${Number(data.remaining_missing_files || 0).toLocaleString()}건`);
       photoMissing.loaded = false;
       if (photoState.admin) loadPhotoMissing(true);
-      refreshAfterBulk();
-      if (photoState.initialized) loadPhotoFacets();
+      // 전체 재로딩 없이 사라진 사진 카드만 즉시 치웁니다 (남아 있는 사본이 있는 사진은 살아 있습니다)
+      const gone = Array.isArray(data.deleted_photo_ids) && data.deleted_photo_ids.length
+        ? data.deleted_photo_ids : (Number(data.deleted_photos || 0) > 0 ? pids : []);
+      if (gone.length) removePhotosFromView(gone);
+      clearPhotoSelection();
+      photoState.tags = null;
     } catch (e) {
       alert('❌ ' + (e && e.message ? e.message : e));
     }
@@ -7653,7 +7763,7 @@
   // 사진 뷰어 정보 패널의 인물 레이블 칩 (모바일 터치에서도 같은 이동)
   function photoFacesBoxHtml(d) {
     if (!photoState.admin || !d || d.media_type === 'video') return '';
-    return '<div class="photo-viewer-faces" id="photoViewerFaces"></div>';
+    return '<div class="photo-viewer-faces" id="photoViewerFaces"></div><div class="photo-viewer-faces-status" id="photoViewerFacesStatus" aria-live="polite"></div>';
   }
 
   function photoFaceLabelText(face) {
@@ -7905,6 +8015,264 @@
     openTagInPhotos(clean, true);
   }
 
+  // ---- 사진 제목 편집 (관리자 전용 · 목록 카드·뷰어 제목을 전체 재로딩 없이 바로 갱신) ----
+  function photoTitleRowHtml(d) {
+    if (!d) return '';
+    const title = photoDisplayTitle(d);
+    const edit = photoState.admin
+      ? `<button type="button" id="photoViewerTitleEdit" onclick="editPhotoTitle(${d.id})" title="사진 제목 편집" aria-label="사진 제목 편집" data-tip="제목 편집" data-tip-sub="목록에 보이는 제목을 직접 붙입니다">✏️</button>`
+      : '';
+    return `<div class="photo-viewer-title" id="photoViewerTitleRow"><span class="photo-viewer-title-text${title ? '' : ' empty'}" id="photoViewerTitle">${escapeHtml(title || '(제목 없음)')}</span>${edit}</div>`;
+  }
+
+  async function editPhotoTitle(id) {
+    if (!(await ensurePhotoAdmin())) return;
+    const d = photoState.viewerDetail && photoState.viewerDetail.id === id ? photoState.viewerDetail : null;
+    const row = document.getElementById('photoViewerTitleRow');
+    if (!d || !row) return;
+    row.innerHTML = `<input type="text" id="photoTitleInput" class="photo-title-input" maxlength="200" placeholder="제목 (비우면 기본 제목)" value="${escapeHtml(photoDisplayTitle(d))}" aria-label="사진 제목">
+      <button type="button" id="photoTitleSave" onclick="savePhotoTitle(${id})">💾 저장</button>
+      <button type="button" onclick="cancelPhotoTitleEdit(${id})">취소</button>`;
+    const input = document.getElementById('photoTitleInput');
+    input.focus();
+    input.select();
+    input.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); savePhotoTitle(id); }
+      else if (ev.key === 'Escape') { ev.preventDefault(); cancelPhotoTitleEdit(id); }
+      ev.stopPropagation();
+    });
+  }
+
+  function cancelPhotoTitleEdit(id) {
+    const d = photoState.viewerDetail && photoState.viewerDetail.id === id ? photoState.viewerDetail : null;
+    const row = document.getElementById('photoViewerTitleRow');
+    if (d && row) row.outerHTML = photoTitleRowHtml(d);
+  }
+
+  async function savePhotoTitle(id) {
+    if (!(await ensurePhotoAdmin())) return;
+    const input = document.getElementById('photoTitleInput');
+    if (!input) return;
+    const title = input.value.trim();
+    const btn = document.getElementById('photoTitleSave');
+    if (btn) btn.disabled = true;
+    const sens = photoSensitiveOn() ? '?show_sensitive=1' : '';
+    let data;
+    try {
+      const { resp, data: body } = await adminSend(`/api/photos/${id}/title${sens}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title }),
+      }, '사진 제목을 바꾸려면 관리자 로그인이 필요합니다.');
+      data = body;
+      if (!resp.ok) throw new Error(data.error || resp.status);
+    } catch (e) {
+      if (btn) btn.disabled = false;
+      alert('❌ 제목을 저장하지 못했습니다: ' + (e && e.message ? e.message : e));
+      return;
+    }
+    applyPhotoTitleUpdate(id, data);
+  }
+
+  // 저장 성공: 뷰어 제목·photoState.items·목록 카드 제목/alt/title 만 즉시 바꿉니다 (전체 재로딩 없음)
+  function applyPhotoTitleUpdate(id, data) {
+    if (photoState.viewerDetail && photoState.viewerDetail.id === id) {
+      photoState.viewerDetail.title = data.title || '';
+      photoState.viewerDetail.user_title = data.user_title || '';
+      if (data.label !== undefined) photoState.viewerDetail.label = data.label;
+      const row = document.getElementById('photoViewerTitleRow');
+      if (row) row.outerHTML = photoTitleRowHtml(photoState.viewerDetail);
+    }
+    const it = photoState.items[id];
+    if (it) {
+      it.title = data.title || '';
+      it.user_title = data.user_title || null;
+      if (data.label !== undefined) it.label = data.label;
+      document.querySelectorAll(`.photo-cell[data-id="${id}"]`).forEach((c) => {
+        const cap = c.querySelector('.photo-cap');
+        if (cap) cap.innerHTML = photoCapHtml(it);
+        const sc = c.querySelector('.photo-cap-short');
+        if (sc) sc.innerHTML = photoShortCapHtml(it);
+        const img = c.querySelector('img');
+        if (img) img.alt = photoDisplayTitle(it);
+      });
+    }
+  }
+
+  // ---- ✨ 자동 보정 (관리자 전용 · 이미지 사진만): llm-dashboard /v1/images/enhance ----
+  function enhanceStateFor(d) {
+    const id = d ? Number(d.id) : null;
+    if (!photoState.enhance || photoState.enhance.id !== id) {
+      photoState.enhance = { id, mode: photoState.enhanceMode || 'auto', showing: false, url: null, status: '', busy: false, error: false };
+    }
+    return photoState.enhance;
+  }
+
+  function enhanceIsShowing(id) {
+    return !!(photoState.enhance && photoState.enhance.id === Number(id) && photoState.enhance.showing);
+  }
+
+  function photoEnhanceHtml(d) {
+    if (!photoState.admin || !d || d.media_type === 'video') return '';
+    const st = enhanceStateFor(d);
+    const mode = st.mode || 'auto';
+    const labels = { auto: '자동', lowlight: '저조도', portrait: '인물' };
+    const modeOpt = (v, label) => `<option value="${v}"${mode === v ? ' selected' : ''}>${label}</option>`;
+    const label = labels[mode] || mode;
+    const btnLabel = st.busy ? '⏳ 보정 중…' : (st.showing ? '원본 보기' : (st.url ? '보정본 보기' : '✨ 자동 보정'));
+    const btnTip = st.showing ? '원본 보기' : (st.url ? '보정본 보기' : '✨ 자동 보정');
+    return `<div class="photo-enhance" id="photoEnhanceBox">
+      <button type="button" id="photoViewerEnhanceBtn" class="${st.showing ? 'is-on' : ''}" onclick="togglePhotoEnhance(${Number(d.id)})" data-tip="${btnTip}" data-tip-sub="원본 파일은 그대로 두고 보정본을 캐시해 보여 줍니다"${st.busy ? ' disabled' : ''}>${btnLabel}</button>
+      <select id="photoEnhanceMode" aria-label="보정 모드" title="보정 모드"${st.busy ? ' disabled' : ''} onchange="onPhotoEnhanceModeChange(${Number(d.id)}, this.value)">${modeOpt('auto', '자동')}${modeOpt('lowlight', '저조도')}${modeOpt('portrait', '인물')}</select>
+      <span class="photo-enhance-badge" id="photoEnhanceBadge"${st.showing ? '' : ' hidden'}>✨ 보정 모드 · ${label}</span>
+      <span class="photo-enhance-status${st.error ? ' error' : ''}" id="photoEnhanceStatus" aria-live="polite">${st.busy ? '보정 요청 중…' : escapeHtml(st.status || '')}</span>
+    </div>`;
+  }
+
+  function syncViewerEnhance() {
+    const box = document.getElementById('photoEnhanceBox');
+    const d = photoState.viewerDetail;
+    if (!box || !d) return;
+    box.outerHTML = photoEnhanceHtml(d);
+  }
+
+  function applyViewerEnhanceImage(id, url) {
+    const img = document.getElementById('photoViewerImg');
+    if (!img || photoState.viewerId !== id) return;
+    const token = `enh:${id}:${Date.now()}`;
+    const pre = new Image();
+    if (!url) {   // 보정본 → 원본
+      const orig = photoImgUrl(id, 'l', photoState.rot[id] || 0);
+      pre.onload = () => {
+        if (photoState.viewerId !== id || enhanceIsShowing(id)) return;
+        viewerZoom.hiRes = false;
+        img.dataset.token = token;
+        img.src = orig;
+      };
+      pre.src = orig;
+      return;
+    }
+    pre.onload = () => {
+      if (photoState.viewerId !== id || !enhanceIsShowing(id)) return;
+      img.dataset.token = token;
+      viewerZoom.hiRes = true;   // 보정본을 보는 동안 확대해도 원본 큰 이미지가 덮어쓰지 않게
+      img.src = url;
+    };
+    pre.src = url;
+  }
+
+  async function togglePhotoEnhance(id) {
+    if (!(await ensurePhotoAdmin('사진 자동 보정은 관리자만 할 수 있습니다.'))) return;
+    const d = photoState.viewerDetail && photoState.viewerDetail.id === id ? photoState.viewerDetail : null;
+    if (!d) return;
+    const st = enhanceStateFor(d);
+    if (st.showing) {
+      st.showing = false;
+      st.error = false;
+      st.status = '';
+      syncViewerEnhance();
+      applyViewerEnhanceImage(id, null);
+      return;
+    }
+    await requestPhotoEnhance(id, st.mode || 'auto', false);
+  }
+
+  async function onPhotoEnhanceModeChange(id, mode) {
+    photoState.enhanceMode = mode;
+    const d = photoState.viewerDetail && photoState.viewerDetail.id === id ? photoState.viewerDetail : null;
+    if (!d) return;
+    const st = enhanceStateFor(d);
+    const prevMode = st.mode;
+    st.mode = mode;
+    if (st.showing) {
+      const ok = await requestPhotoEnhance(id, mode, false);
+      if (!ok) { st.mode = prevMode; photoState.enhanceMode = prevMode; syncViewerEnhance(); }
+    } else syncViewerEnhance();
+  }
+
+  async function requestPhotoEnhance(id, mode, force = false) {
+    if (!(await ensurePhotoAdmin('사진 자동 보정은 관리자만 할 수 있습니다.'))) return;
+    const d = photoState.viewerDetail && photoState.viewerDetail.id === id ? photoState.viewerDetail : null;
+    if (!d) return;
+    const st = enhanceStateFor(d);
+    st.mode = mode;
+    st.busy = true;
+    st.error = false;
+    st.status = '보정 요청 중…';
+    syncViewerEnhance();
+    const sens = photoSensitiveOn() ? '?show_sensitive=1' : '';
+    let data;
+    try {
+      const { resp, data: body } = await adminSend(`/api/photos/${id}/enhance${sens}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode, strength: 0.65, force: !!force }),
+      }, '사진 자동 보정은 관리자만 할 수 있습니다.');
+      data = body;
+      if (!resp.ok) throw new Error(data.error || resp.status);
+    } catch (e) {
+      if (photoState.viewerId === id && photoState.enhance && photoState.enhance.id === id) {
+        st.busy = false;
+        st.error = true;
+        st.status = '보정 실패: ' + (e && e.message ? e.message : e);
+        syncViewerEnhance();
+      }
+      alert('❌ 자동 보정을 하지 못했습니다: ' + (e && e.message ? e.message : e));
+      return false;
+    }
+    if (photoState.viewerId !== id || !photoState.viewerDetail || photoState.viewerDetail.id !== id) return false;
+    if (!photoState.enhance || photoState.enhance.id !== id) enhanceStateFor(d);
+    st.busy = false;
+    st.error = false;
+    st.showing = true;
+    st.url = data.url + (String(data.url).includes('?') ? '&' : '?') + 't=' + Date.now();
+    st.status = data.cached ? '캐시된 보정본을 불러왔어요' : '보정 완료';
+    syncViewerEnhance();
+    applyViewerEnhanceImage(id, st.url);
+    return true;
+  }
+
+  // ---- 👥 인물 다시 분석 (관리자 전용): 이 사진 한 장의 얼굴 검출·라벨링만 즉시 다시 ----
+  async function rescanPhotoFaces(id) {
+    if (!(await ensurePhotoAdmin('인물 라벨을 다시 분석하려면 관리자 로그인이 필요합니다.'))) return;
+    const d = photoState.viewerDetail && photoState.viewerDetail.id === id ? photoState.viewerDetail : null;
+    if (!d) return;
+    const btn = document.getElementById('photoViewerFacesRescan');
+    const status = document.getElementById('photoViewerFacesStatus');
+    if (btn) { btn.disabled = true; btn.textContent = '👥 인물 분석 중…'; }
+    if (status) { status.classList.remove('error'); status.textContent = '인물 다시 분석 중…'; }
+    const sens = photoSensitiveOn() ? '?show_sensitive=1' : '';
+    let data;
+    try {
+      const { resp, data: body } = await adminSend(`/api/faces/rescan${sens}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ photo_id: id }),
+      }, '인물 라벨을 다시 분석하려면 관리자 로그인이 필요합니다.');
+      data = body;
+      if (!resp.ok) throw new Error(data.error || resp.status);
+    } catch (e) {
+      if (photoState.viewerId === id) {
+        if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = '👥 인물 다시 분석'; }
+        const st = document.getElementById('photoViewerFacesStatus');
+        if (st) { st.classList.add('error'); st.textContent = '❌ ' + (e && e.message ? e.message : e); }
+      }
+      alert('❌ 인물 다시 분석을 하지 못했습니다: ' + (e && e.message ? e.message : e));
+      return;
+    }
+    if (photoState.viewerId !== id || !photoState.viewerDetail || photoState.viewerDetail.id !== id) return;
+    photoState.viewerFaces = { id, faces: data.faces || [] };
+    renderViewerFaceChips(photoState.viewerFaces.faces);
+    renderPhotoFaceOverlay(photoState.viewerFaces.faces);
+    const tags = Array.isArray(data.tags) ? data.tags : [];
+    if (Array.isArray(data.tag_items)) {
+      photoState.viewerDetail.tag_items = data.tag_items;
+      photoState.viewerTagSources = {};
+      data.tag_items.forEach((it) => { if (it && it.tag) photoState.viewerTagSources[it.tag] = it.source || 'ai'; });
+    }
+    const mine = photoState.viewerNotes?.user_tags || [];
+    photoState.viewerAi = Object.assign({}, photoState.viewerAi || {}, { tags: tags.filter((t) => !mine.includes(t)) });
+    redrawPhotoAi(id);
+    const st = document.getElementById('photoViewerFacesStatus');
+    if (st) { st.classList.remove('error'); st.textContent = '✅ ' + (data.message || '인물 다시 분석 완료'); }
+    photoState.tags = null;
+  }
+
   async function openPhotoViewer(id) {
     const viewer = document.getElementById('photoViewer');
     const info = document.getElementById('photoViewerInfo');
@@ -7963,12 +8331,15 @@
     photoState.disliked[d.id] = !!d.disliked;
     photoState.viewerAi = d.ai;
     photoState.viewerDetail = d;
+    if (!photoState.enhance || photoState.enhance.id !== id) {
+      photoState.enhance = { id, mode: photoState.enhanceMode || 'auto', showing: false, url: null, status: '', busy: false, error: false };
+    }
     photoState.viewerTagSources = {};
     (d.tag_items || []).forEach((it) => { if (it && it.tag) photoState.viewerTagSources[it.tag] = it.source || 'ai'; });
     photoState.viewerNotes = { id: d.id, note: d.note || '', user_tags: d.user_tags || [], links: d.links || [] };
     photoState.viewerTakenAt = d.taken_at || '';
     showViewerVideo(d);
-    info.innerHTML = actions + photoMissingNoticeHtml(d) + photoNotesHtml(photoState.viewerNotes) + photoFacesBoxHtml(d) + photoAiHtml(d) + photoSubtitleHtml(d) + `<dl>
+    info.innerHTML = actions + photoMissingNoticeHtml(d) + photoTitleRowHtml(d) + photoEnhanceHtml(d) + photoNotesHtml(photoState.viewerNotes) + photoFacesBoxHtml(d) + photoAiHtml(d) + photoSubtitleHtml(d) + `<dl>
       ${takenAtRowHtml(d.id)}${d.media_type === 'video' ? row('길이', formatDuration(d.duration)) + row('코덱', d.video_codec) : ''}${row('크기', d.width && `${d.width} × ${d.height}`)}${row('파일 크기', d.size_bytes && `${(d.size_bytes / 1e6).toFixed(2)}MB`)}
       ${row('형식', d.format)}${cameraRow}${row('렌즈', d.lens_model)}
       ${row('노출', [d.exposure_time && d.exposure_time + 's', d.f_number && 'f/' + d.f_number, d.iso && 'ISO ' + d.iso, d.focal_length && d.focal_length + 'mm'].filter(Boolean).join(' · '))}
@@ -8187,10 +8558,14 @@
     const ai = d.ai || {};
     const tags = (ai.tags || []).map((t) => viewerTagChipHtml(t, viewerTagSource(t, d.tag_items))).join('');
     const local = `<button type="button" onclick="${ai.caption ? `askPhotoAi(${d.id}, 'local')` : `analyzePhoto(${d.id}, 'local')`}">${ai.caption ? '🤖 다시 분석' : '🤖 AI 분석'}</button>`;
+    // 관리자 전용: 이 사진 한 장의 사람 얼굴을 지금 다시 검출·라벨링 (동영상 제외)
+    const isVideo = (photoState.viewerDetail?.media_type || d.media_type) === 'video';
+    const faces = (photoState.admin && !isVideo)
+      ? `<button type="button" id="photoViewerFacesRescan" onclick="rescanPhotoFaces(${Number(d.id)})">👥 인물 다시 분석</button>` : '';
     // 민감 사진은 외부로 보내지 않습니다 (지정을 풀면 다시 보이도록 숨김만 합니다)
     const gemini = `<button type="button"${photoState.viewerDetail?.sensitive ? ' style="display:none;"' : ''} onclick="askPhotoAi(${d.id}, 'gemini')">✨ 제미나이에게 물어보기</button>`;
     const btns = `<div class="photo-ai-buttons">${busy
-      ? `<button type="button" disabled>${busy === 'gemini' ? '✨ 제미나이에게 묻는 중...' : '🤖 분석 중... (수십 초)'}</button>` : local + gemini}</div>`;
+      ? `<button type="button" disabled>${busy === 'gemini' ? '✨ 제미나이에게 묻는 중...' : '🤖 분석 중... (수십 초)'}</button>` : local + faces + gemini}</div>`;
     if (!ai.caption && !tags && !ai.error && !btns) return '';
     const place = (ai.location || '').replace(/\(추정\)/g, '').trim();
     return `<div class="photo-ai" id="photoAiBox">
@@ -8405,7 +8780,7 @@
     positionPhotoFaceOverlay();
     const label = document.getElementById('photoZoomLabel');
     if (label) label.textContent = `${Math.round(z.s * 100)}%`;
-    if (z.s > 1.6 && !z.hiRes && z.id != null) {
+    if (z.s > 1.6 && !z.hiRes && z.id != null && !enhanceIsShowing(z.id)) {
       z.hiRes = true;
       const id = z.id, token = img.dataset.token;
       const big = new Image();
@@ -8694,9 +9069,17 @@
     const data = await readApiJson(resp);
     if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
     photoState.rot[id] = data.rotation;
+    if (photoState.items[id]) photoState.items[id].rotation = data.rotation;
     const viewed = photoState.viewerDetail && photoState.viewerDetail.id === id ? photoState.viewerDetail : null;
     const viewerOpen = document.getElementById('photoViewer').style.display !== 'none';
     if (viewed) viewed.rotation = data.rotation;
+    // 보정본을 보고 있었다면 회전 뒤에는 원본 보기로 되돌립니다 (보정 캐시는 회전별로 따로입니다)
+    if (viewerOpen && photoState.enhance && photoState.enhance.id === id && photoState.enhance.showing) {
+      photoState.enhance.showing = false;
+      photoState.enhance.status = '';
+      photoState.enhance.error = false;
+      syncViewerEnhance();
+    }
     if (viewed && viewed.media_type === 'video' && viewerOpen) {
       // 동영상은 원본을 다시 받지 않고 지금 보이는 <video> 의 CSS 변환만 즉시 바꿉니다
       const v = document.getElementById('photoViewerVideo');
@@ -8709,7 +9092,10 @@
     } else {
       showViewerImage(id, data.rotation);
     }
-    document.querySelectorAll(`.photo-cell[data-id="${id}"] img`).forEach((img) => { img.src = photoImgUrl(id, 's', data.rotation); });
+    // 목록 카드·하루짌 보기 날짜 카드의 그 사진 썸네일만 즉시 바꿉니다 (전체 재로딩 없음)
+    const bust = `&v=${Date.now()}`;
+    document.querySelectorAll(`.photo-cell[data-id="${id}"] img`).forEach((img) => { img.src = photoImgUrl(id, 's', data.rotation) + bust; });
+    document.querySelectorAll(`.photo-day-cell[data-cover-id="${id}"] img`).forEach((img) => { img.src = photoImgUrl(id, 's', data.rotation) + bust; });
   }
 
   // ---- 정리 (관리자): 파일은 매체 안 .photo_trash/ 로 옮겨지고 정리함에서 되돌릴 수 있습니다.
@@ -8869,13 +9255,15 @@
     alert(`✅ DB 정리 완료\n· 정리: ${parts.join(' · ')}\n· 남은 사라진 파일: ${Number(data.remaining_missing_files || 0).toLocaleString()}건`);
     photoMissing.loaded = false;
     if (photoState.admin) loadPhotoMissing(true);
+    const gone = Array.isArray(data.deleted_photo_ids) && data.deleted_photo_ids.length
+      ? data.deleted_photo_ids : (Number(data.deleted_photos || 0) > 0 ? [photoId] : []);
+    if (gone.length) removePhotosFromView(gone);
+    clearPhotoSelection();
+    photoState.tags = null;
     if (photoState.viewerId === photoId) {
-      if (Number(data.deleted_photos || 0) > 0) advanceAfterViewerPurge(photoId);
+      if (gone.map(Number).includes(Number(photoId))) advanceAfterViewerPurge(photoId);
       else await openPhotoViewer(photoId);
-    } else if (photoId) {
-      document.querySelectorAll(`.photo-cell[data-id="${photoId}"]`).forEach((c) => c.remove());
     }
-    if (photoState.initialized) { reloadPhotos(); loadPhotoFacets(); }
   }
 
   async function deletePhotoFile(photoId, fileId, label, liveCount) {
@@ -8898,7 +9286,7 @@
     }
     if (last) {
       closePhotoViewer();
-      document.querySelectorAll(`.photo-cell[data-id="${photoId}"]`).forEach((c) => c.remove());
+      removePhotosFromView([photoId]);   // 전체 재로딩 없이 이 카드만 치우고 건수도 맞춥니다
       clearPhotoSelection();   // 지운 사진이 선택에 남지 않게
     } else {
       openPhotoViewer(photoId);
@@ -10870,11 +11258,16 @@
       alert(`✅ DB 정리 완료\n· 정리: ${parts.join(' · ')}\n· 남은 사라진 파일: ${Number(data.remaining_missing_files || 0).toLocaleString()}건`);
       photoMissing.loaded = false;
       if (photoState.admin) loadPhotoMissing(true);
+      // 전체 재로딩 없이 사라진 사진 카드만 즉시 치웁니다 (남아 있는 사본이 있는 사진은 살아 있습니다)
+      const gone = Array.isArray(data.deleted_photo_ids) && data.deleted_photo_ids.length
+        ? data.deleted_photo_ids : (Number(data.deleted_photos || 0) > 0 && photoId ? [photoId] : []);
+      if (gone.length) removePhotosFromView(gone);
+      clearPhotoSelection();
+      photoState.tags = null;
       if (photoState.viewerId === photoId) {
-        if (Number(data.deleted_photos || 0) > 0) closePhotoViewer();
+        if (gone.map(Number).includes(Number(photoId))) advanceAfterViewerPurge(photoId);
         else await openPhotoViewer(photoId);
       }
-      if (photoState.initialized) { reloadPhotos(); loadPhotoFacets(); }
     } catch (e) {
       let err = e;
       if (e && e.data && e.data.code === 'media_unmounted') {
@@ -10894,6 +11287,7 @@
     photoState.viewerId = null;
     photoState.viewerToken = (photoState.viewerToken || 0) + 1;
     photoState.viewerNav = null;
+    photoState.enhance = null;
     hidePhotoTip();
     updateViewerNav();
   }

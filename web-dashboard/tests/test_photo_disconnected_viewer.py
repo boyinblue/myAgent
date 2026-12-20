@@ -491,7 +491,8 @@ class PhotoDisconnectedViewerTemplateTest(unittest.TestCase):
                        "fetch('/api/photos/missing/purge'", "body: JSON.stringify({ file_ids: ids })",
                        'async function purgePhotoMissing(btn)', 'if (!confirm(msg)) return;',
                        'data-file-ids="${missingIds.join(\',\')}"',
-                       'if (Number(data.deleted_photos || 0) > 0) closePhotoViewer();',
+                       'advanceAfterViewerPurge(photoId);',
+                       'removePhotosFromView(gone);',
                        "has_live_file", "missing_file_ids", "missing_file_count",
                        "const disconnected = !!item.disconnected || (missingN > 0 && !hasLive);"):
             self.assertIn(needle, TEMPLATE, f"템플릿에 {needle!r} 가 없습니다")
