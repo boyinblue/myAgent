@@ -419,7 +419,12 @@
     .photo-folder-card .meta b { display: block; color: #0f172a; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .photo-lock { margin-left: auto; font-size: 16px; padding: 2px 8px; background: #fff; border: 1px solid #cbd5e1; border-radius: 6px; cursor: pointer; }
     .photo-lock.on { background: #fef3c7; border-color: #f59e0b; }
+    .photo-hidden-view { margin-left: 0; font-size: 12px; padding: 3px 8px; background: #fff; border: 1px solid #cbd5e1; border-radius: 6px; cursor: pointer; white-space: nowrap; }
+    .photo-hidden-view.on { background: #ede9fe; border-color: #6366f1; color: #4338ca; font-weight: 600; }
     .photo-lock + #photoAdminLoginBtn { margin-left: 0 !important; }
+    .photo-lock + #photoHiddenBtn { margin-left: 0 !important; }
+    .photo-hidden-view + #photoAdminLoginBtn { margin-left: 0 !important; }
+    .photo-hidden-view + #photoManageAdminBtn { margin-left: 0 !important; }
     .photo-lock + #photoManageAdminBtn { margin-left: 0 !important; }
     /* 사진 관리 페이지(같은 사진·비슷한 사진 정리, 휴지통, 스캔): 사진 탭의 🛠 사진 관리 버튼으로 엽니다 */
     #tab-photo-manage { background: #f8fafc; padding-bottom: 30px; }
@@ -2226,6 +2231,7 @@
       #photoMainPanel .photo-admin .pm-full { display: none; }
       #photoMainPanel .photo-admin .pm-short { display: inline; }
       #photoMainPanel .photo-lock { margin-left: 0; flex: none; font-size: 13px; padding: 3px 8px; line-height: 1.3; }
+      #photoMainPanel .photo-hidden-view { margin-left: 0; flex: none; font-size: 11px; padding: 3px 7px; line-height: 1.3; }
       #photoAdminLoginBtn { margin-left: 0 !important; flex: none; padding: 6px 9px; font-size: 11px; line-height: 1.25; border-radius: 999px; }
 
       /* 모드 버튼 아래 한 줄 액션 바: 필터 토글 · 셔플 · 검색 · 장수 */
@@ -2592,6 +2598,7 @@
             <button type="button" id="photoFolderMarkBtn" onclick="markFolderSensitive()" title="선택한 폴더의 모든 사진"><span class="pm-full">🔒 폴더 전체 민감 지정</span><span class="pm-short">📁🔒</span></button>
           </span>
           <button type="button" id="photoSensitiveBtn" class="photo-lock" onclick="togglePhotoSensitive()">🔒</button>
+          <button type="button" id="photoHiddenBtn" class="photo-hidden-view" onclick="togglePhotoHidden()" title="숨김 사진도 함께 보기" aria-pressed="false">🙈 숨김 보기</button>
           {% endif %}
           <button type="button" id="photoAdminLoginBtn" onclick="photoAdminLogin()" style="margin-left:auto;">관리자</button>
         </div>
@@ -5826,7 +5833,7 @@
   }
 
   // ---------------- Photos 탭 ----------------
-  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], items: {}, total: 0, rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, personTag: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null, viewerFaces: null, viewerTagSources: {}, liked: {}, disliked: {}, enhance: null, enhanceMode: 'auto' };
+  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], items: {}, total: 0, rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, personTag: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null, viewerFaces: null, viewerTagSources: {}, liked: {}, disliked: {}, enhance: null, enhanceMode: 'auto', showHidden: false };
 
   // 사진은 두 화면에 그립니다. 사진 탭(#tab-photos)은 보기(전체·하루씩·폴더·태그·지도),
   // 사진 관리 페이지(#tab-photo-manage)는 정리(같은 사진·비슷한 사진·휴지통)와 민감 사진만 보기. 지금 보이는 쪽에만 그립니다
@@ -5904,12 +5911,17 @@
     }
     if (photoState.mode === 'similar' && val('photoDistance')) p.set('max_distance', val('photoDistance'));
     if (photoSensitiveOn()) p.set('show_sensitive', '1');
+    // 🙈 숨김 보기(관리자): show_hidden=1 을 붙여 숨김 사진도 함께 조회합니다 (서버도 관리자만 허용)
+    if (photoState.admin && photoState.showHidden) p.set('show_hidden', '1');
     Object.entries(extra).forEach(([k, v]) => p.set(k, v));
     return p.toString();
   }
 
   // 민감 사진 함께 보기: 자물쇠(🔒/🔓) 버튼. 관리자 로그인만 있으면 됩니다 (2차 비밀번호 없음)
   function photoSensitiveOn() { return photoState.admin && !!photoState.showSensitive; }
+
+  // 🙈 숨김 사진 함께 보기: 관리자 전용 토글. 켜면 show_hidden=1 로 숨김 사진도 함께 봅니다
+  function photoHiddenOn() { return photoState.admin && !!photoState.showHidden; }
 
   // 조건 필터의 🔒 민감 사진: 관리자만 고를 수 있습니다. 관리자가 아니면 조건을 '조건 없음'으로 되돌립니다
   async function onPhotoHasChange() {
@@ -5924,6 +5936,10 @@
     // 🙈 숨김 사진 조건은 관리자 로그인만 필요합니다
     if (sel.value === 'hidden' && !photoState.admin) {
       if (!(await ensurePhotoAdmin('숨김 사진을 보려면 관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.'))) { sel.value = ''; return; }
+    }
+    if (sel.value === 'hidden') {
+      photoState.showHidden = true;   // 🙈 숨김 보기 토글 버튼도 함께 켜진 상태로 동기화
+      renderPhotoHiddenBtn();
     }
     // 🔌 로컬에 없는 파일(Disconnected) 조건도 관리자만 (사라진 파일 DB 정리를 함께 하므로)
     if (sel.value === 'missing' && !photoState.admin) {
@@ -5958,6 +5974,41 @@
       b.title = on ? '민감 사진도 보는 중 — 누르면 다시 숨깁니다'
         : '민감 사진은 숨겨져 있습니다 — 누르면 함께 봅니다 (관리자)';
     });
+    renderPhotoHiddenBtn();
+  }
+
+  // 🙈 숨김 보기 버튼 상태 (관리자 전용 · 활성 스타일 + aria-pressed)
+  function renderPhotoHiddenBtn() {
+    const btn = document.getElementById('photoHiddenBtn');
+    if (!btn) return;
+    const on = photoHiddenOn();
+    btn.classList.toggle('on', on);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    btn.textContent = on ? '🙈 숨김 보는 중' : '🙈 숨김 보기';
+    btn.title = on ? '숨김 사진도 함께 보는 중 — 누르면 다시 숨깁니다'
+      : '숨김 사진도 함께 보기 (관리자)';
+  }
+
+  async function togglePhotoHidden() {
+    if (!photoState.admin) {
+      if (!(await ensurePhotoAdmin('숨김 사진을 보려면 관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.'))) return;
+    }
+    photoState.showHidden = !photoState.showHidden;
+    if (!photoState.showHidden) {
+      const sel = document.getElementById('photoHas');
+      if (sel && sel.value === 'hidden') sel.value = '';   // 조건 필터(🙈 숨김 사진)와 동기화
+    }
+    await refreshHiddenViews();
+  }
+
+  async function refreshHiddenViews() {
+    renderPhotoHiddenBtn();
+    photoState.folders = null;
+    photoState.tags = null;
+    if (!photoState.initialized) return;
+    while (photoState.loading) await new Promise((r) => setTimeout(r, 100));   // 불러오던 목록이 나중에 덮어쓰지 않게
+    loadPhotoFacets();
+    reloadPhotos();
   }
 
   async function togglePhotoSensitive() {
@@ -6073,6 +6124,7 @@
     // 사진 관리(관리자 전용 하위 화면)를 보고 있었다면 일반 사진 탭으로 돌아갑니다
     if (onPhotoManagePage()) switchTab('photos');
     photoState.showSensitive = false;
+    photoState.showHidden = false;
     photoState.sensitiveUntil = 0;
     clearTimeout(photoState.sensitiveTimer);
     dayState.showHidden = false;
@@ -6147,7 +6199,7 @@
 
   function photoFacetsKey() {
     const el = document.getElementById('photoHas');
-    return `${photoSensitiveOn() ? '1' : '0'}:${el ? el.value : ''}`;
+    return `${photoSensitiveOn() ? '1' : '0'}:${photoHiddenOn() ? '1' : '0'}:${el ? el.value : ''}`;
   }
 
   function loadPhotoFacets() {
@@ -6377,7 +6429,7 @@
     const modes = document.querySelector('#photoMainPanel .photo-modes');
     const bar = document.getElementById('photoMobileBar');
     if (!modes || !bar) return;
-    const extras = ['photoAdminBar', 'photoSensitiveBtn', 'photoAdminLoginBtn']
+    const extras = ['photoAdminBar', 'photoSensitiveBtn', 'photoHiddenBtn', 'photoAdminLoginBtn']
       .map((id) => document.getElementById(id)).filter(Boolean);
     const countEl = document.getElementById('photoMobileCount');
     const mobile = photoMobile();
