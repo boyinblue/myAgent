@@ -129,6 +129,31 @@ def _execute_scan(limit, only_people, redo, progress, log):
         conn.close()
 
 
+def _auto_cluster_after_scan(faces_found):
+    """얼굴 스캔이 끝난 뒤 이름 없는 얼굴을 비슷한 끼리 자동으로 묶습니다.
+
+    새 얼굴이 발견됐거나(faces_found > 0) cluster_id 가 비어 있는 미분류 얼굴이 있을 때만
+    pf.cluster_unassigned_faces(conn) 를 부르고 그 결과를 돌려줍니다.
+    """
+    conn, _ = _db()
+    if conn is None:
+        return None
+    try:
+        try:
+            conn.execute("PRAGMA busy_timeout = 30000")
+        except sqlite3.Error:
+            pass
+        if int(faces_found or 0) <= 0:
+            row = conn.execute(
+                "SELECT 1 FROM photo_faces WHERE person_id IS NULL AND cluster_id IS NULL LIMIT 1"
+            ).fetchone()
+            if row is None:
+                return None
+        return pf.cluster_unassigned_faces(conn)
+    finally:
+        conn.close()
+
+
 def _scan_worker(limit, only_people, redo):
     try:
         res = _execute_scan(limit=limit, only_people=only_people, redo=redo,
@@ -149,21 +174,31 @@ def _scan_worker(limit, only_people, redo):
             _scan_update(running=False, finished_at=pix.now_iso(), done=scanned, total=total,
                          faces_found=faces, matched=matched, errors=failed, stopped=True,
                          last_error=err, last_message=message)
-        elif scanned == 0 and failed == 0:
-            if only_people:
-                message = "새로 스캔할 사진이 없습니다. '인물 사진 우선'을 끄고 다시 시도해 보세요."
-            else:
-                message = "새로 스캔할 사진이 없습니다. (이미 얼굴을 스캔한 사진이거나 민감·숨김 사진뿐이에요)"
-            _scan_update(running=False, finished_at=pix.now_iso(), done=0, total=total,
-                         faces_found=0, matched=0, errors=0, stopped=False,
-                         last_error=None, last_message=message)
         else:
-            message = f"완료 · {scanned}장 중 얼굴 {faces}개 발견"
-            if matched:
-                message += f" (자동 일치 {matched}개)"
-            _scan_update(running=False, finished_at=pix.now_iso(), done=scanned, total=total,
-                         faces_found=faces, matched=matched, errors=failed, stopped=False,
-                         last_error=None, last_message=message)
+            cluster_res = None
+            try:
+                cluster_res = _auto_cluster_after_scan(faces)
+            except Exception:
+                cluster_res = None   # 자동 묶기 실패는 스캔 결과를 망치지 않습니다
+            clusters = int((cluster_res or {}).get("cluster_count") or 0)
+            cluster_note = f" · {clusters}개 그룹으로 묶음" if clusters > 0 else ""
+            if scanned == 0 and failed == 0:
+                if only_people:
+                    message = "새로 스캔할 사진이 없습니다. '인물 사진 우선'을 끄고 다시 시도해 보세요."
+                else:
+                    message = "새로 스캔할 사진이 없습니다. (이미 얼굴을 스캔한 사진이거나 민감·숨김 사진뿐이에요)"
+                message += cluster_note
+                _scan_update(running=False, finished_at=pix.now_iso(), done=0, total=total,
+                             faces_found=0, matched=0, errors=0, stopped=False,
+                             last_error=None, last_message=message)
+            else:
+                message = f"완료 · {scanned}장 중 얼굴 {faces}개 발견"
+                if matched:
+                    message += f" (자동 일치 {matched}개)"
+                message += cluster_note
+                _scan_update(running=False, finished_at=pix.now_iso(), done=scanned, total=total,
+                             faces_found=faces, matched=matched, errors=failed, stopped=False,
+                             last_error=None, last_message=message)
     except Exception as exc:
         message = f"{type(exc).__name__}: {exc}"
         _scan_update(running=False, finished_at=pix.now_iso(), stopped=True,

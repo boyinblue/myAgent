@@ -10,6 +10,7 @@
 - assign_cluster_to_person / assign_faces_to_person: 사람 생성·연결, cluster_id 해제, photo_tags(source='face').
 - rename / merge / delete: 이름 변경·합치기·삭제와 태그 동기화.
 - /api/faces/*: 비관리자·role 'user' 는 403 admin_required, 관리자는 정상 동작.
+- POST /api/faces/scan: 얼굴 스캔이 끝나면 이름 없는 얼굴을 자동으로 묶고 그룹 수를 last_message 에 남긴다.
 - GET /api/faces/crop/<id>: 얼굴 bbox 둘레를 잘라 160×160 JPEG (Cache-Control: no-store).
 - 템플릿: #photoFacesBox 가 관리자 전용 #tab-photo-manage 안에 배선됨.
 
@@ -998,6 +999,100 @@ class PhotoFacesApiTest(unittest.TestCase):
         self.assertTrue(scan["stopped"])
         self.assertIn("InsightFace 없음", scan["last_error"])
         self.assertIn("중단됨", scan["last_message"])
+
+    def test_scan_triggers_auto_cluster_when_faces_found_and_reports_groups(self):
+        self.make_admin(True)
+        # 닮은 얼굴 2개 + 다른 얼굴 1개 → 스캔이 끝나면 자동으로 2개 그룹이 되어야 합니다
+        self.add_photo([{"embedding": axis(0), "score": 0.9}])
+        self.add_photo([{"embedding": blend(0, 4, 0.02), "score": 0.85},
+                        {"embedding": axis(1), "score": 0.8}])
+        conn = pix.connect(self.db_path)
+        try:
+            before = conn.execute(
+                "SELECT COUNT(*) FROM photo_faces WHERE cluster_id IS NOT NULL").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(before, 0)
+
+        with mock.patch.object(faces_api, "_execute_scan", return_value={
+                "scanned": 2, "faces": 3, "matched": 0, "failed": 0, "no_source": 0,
+                "stopped": False}), \
+             mock.patch.object(pf, "cluster_unassigned_faces",
+                               wraps=pf.cluster_unassigned_faces) as cluster_mock:
+            resp = self.call("post", "/api/faces/scan", json={})
+            self.assertEqual(resp.status_code, 202, resp.get_data(as_text=True))
+            scan = self.wait_scan_finished()
+
+        cluster_mock.assert_called_once()
+        self.assertFalse(scan["running"])
+        self.assertFalse(scan["stopped"])
+        self.assertIsNone(scan["last_error"])
+        self.assertEqual(scan["last_message"],
+                         "완료 · 2장 중 얼굴 3개 발견 · 2개 그룹으로 묶음")
+        conn = pix.connect(self.db_path)
+        try:
+            rows = conn.execute("SELECT id, cluster_id FROM photo_faces ORDER BY id").fetchall()
+        finally:
+            conn.close()
+        self.assertEqual([r[1] is not None for r in rows], [True, True, True])
+        self.assertEqual(rows[0][1], rows[1][1])          # 닮은 얼굴끼리 같은 그룹
+        self.assertNotEqual(rows[0][1], rows[2][1])
+        self.assertEqual(len({r[1] for r in rows}), 2)
+
+    def test_scan_auto_cluster_skipped_when_stopped_or_no_unassigned_faces(self):
+        self.make_admin(True)
+        # 중단된 스캔(stopped)은 얼굴이 발견됐어도 자동 묶기를 부르지 않습니다
+        with mock.patch.object(faces_api, "_execute_scan", return_value={
+                "scanned": 1, "faces": 3, "matched": 0, "failed": 0, "no_source": 0,
+                "stopped": True}), \
+             mock.patch.object(pf, "cluster_unassigned_faces") as cluster_mock:
+            self.assertEqual(self.call("post", "/api/faces/scan", json={}).status_code, 202)
+            scan = self.wait_scan_finished()
+        cluster_mock.assert_not_called()
+        self.assertTrue(scan["stopped"])
+        self.assertIn("중단됨", scan["last_message"])
+        # 스캔할 사진이 없고 미분류 얼굴도 없으면 자동 묶기를 부르지 않습니다
+        with mock.patch.object(faces_api, "_execute_scan", return_value={
+                "scanned": 0, "faces": 0, "matched": 0, "failed": 0, "no_source": 0,
+                "stopped": False}), \
+             mock.patch.object(pf, "cluster_unassigned_faces") as cluster_mock:
+            self.assertEqual(self.call("post", "/api/faces/scan", json={}).status_code, 202)
+            scan = self.wait_scan_finished()
+        cluster_mock.assert_not_called()
+        self.assertIn("새로 스캔할 사진이 없습니다", scan["last_message"])
+        self.assertNotIn("그룹으로 묶음", scan["last_message"])
+
+    def test_scan_with_no_candidates_still_clusters_leftover_unassigned_faces(self):
+        self.make_admin(True)
+        self.add_photo([{"embedding": axis(0), "score": 0.9}])
+        with mock.patch.object(faces_api, "_execute_scan", return_value={
+                "scanned": 0, "faces": 0, "matched": 0, "failed": 0, "no_source": 0,
+                "stopped": False}):
+            self.assertEqual(self.call("post", "/api/faces/scan", json={}).status_code, 202)
+            scan = self.wait_scan_finished()
+        self.assertIn("새로 스캔할 사진이 없습니다", scan["last_message"])
+        self.assertIn("1개 그룹으로 묶음", scan["last_message"])
+        conn = pix.connect(self.db_path)
+        try:
+            cid = conn.execute("SELECT cluster_id FROM photo_faces").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertIsNotNone(cid)
+
+    def test_scan_auto_cluster_failure_does_not_fail_scan(self):
+        self.make_admin(True)
+        self.add_photo([{"embedding": axis(0), "score": 0.9}])
+        with mock.patch.object(faces_api, "_execute_scan", return_value={
+                "scanned": 1, "faces": 1, "matched": 0, "failed": 0, "no_source": 0,
+                "stopped": False}), \
+             mock.patch.object(pf, "cluster_unassigned_faces",
+                               side_effect=sqlite3.OperationalError("database is locked")):
+            self.assertEqual(self.call("post", "/api/faces/scan", json={}).status_code, 202)
+            scan = self.wait_scan_finished()
+        self.assertFalse(scan["running"])
+        self.assertFalse(scan["stopped"])
+        self.assertIsNone(scan["last_error"])
+        self.assertEqual(scan["last_message"], "완료 · 1장 중 얼굴 1개 발견")
 
     # ---- 3. 얼굴 크롭 ----
 
