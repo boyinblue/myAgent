@@ -81,5 +81,8 @@ targets:
         CFBundleDisplayName: myAgent 위젯
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true   # 위젯이 집 안 http://192.168.x.x 주소에 직접 붙을 수 있게
+        NSLocalNetworkUsageDescription: 집 와이파이 안의 myAgent 서버(라즈베리파이)에서 위젯 데이터를 읽습니다.
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension

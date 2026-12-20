@@ -25,8 +25,23 @@ enum WidgetDataRefresher {
         let photosFresh: Bool
         let office: OfficeSnapshot?
         let photos: PhotoSnapshot?
+        /// 추천 사진 썸네일을 파일 이름 → 데이터로 함께 돌려줍니다.
+        /// 위젯 TimelineProvider 가 App Group 없이(containerURL == nil)도 바로 그릴 수 있게 합니다.
+        let photoImages: [String: Data]
         let message: String
         let error: String?
+
+        init(route: String, officeFresh: Bool, photosFresh: Bool, office: OfficeSnapshot?, photos: PhotoSnapshot?,
+             photoImages: [String: Data] = [:], message: String, error: String?) {
+            self.route = route
+            self.officeFresh = officeFresh
+            self.photosFresh = photosFresh
+            self.office = office
+            self.photos = photos
+            self.photoImages = photoImages
+            self.message = message
+            self.error = error
+        }
     }
 
     private enum RefreshError: LocalizedError {
@@ -63,12 +78,18 @@ enum WidgetDataRefresher {
     /// App Group 에 저장된 설정(메인 앱이 넘겨 준 것)으로 사무실·추천 사진을 갱신합니다.
     static func refresh() async -> Outcome {
         guard let config = WidgetDataStore.loadConfig() else {
-            return Outcome(route: "", officeFresh: false, photosFresh: false,
-                           office: WidgetDataStore.loadOffice(), photos: WidgetDataStore.loadPhotos(),
-                           message: "myAgent 앱 설정에서 서버 주소를 입력하고 ‘위젯 데이터 새로고침’을 눌러 주세요",
-                           error: "설정 없음")
+            return missingConfigOutcome()
         }
         return await refresh(config: config)
+    }
+
+    /// 설정을 하나도 찾지 못했을 때의 결과.
+    /// App Group 이 없으면 위젯 편집(AppIntent)에서 직접 주소·토큰을 넣거나 앱에서 새로고침하라고 안내합니다.
+    static func missingConfigOutcome() -> Outcome {
+        Outcome(route: "", officeFresh: false, photosFresh: false,
+                office: WidgetDataStore.loadOffice(), photos: WidgetDataStore.loadPhotos(),
+                message: "App Group 설정을 읽지 못했습니다. 홈 화면 위젯을 길게 눌러 ‘위젯 편집’에서 주소·토큰을 직접 입력해 주세요.",
+                error: "설정 없음 · 위젯 편집에서 입력하거나 앱에서 새로고침")
     }
 
     static func refresh(config: SharedWidgetConfig) async -> Outcome {
@@ -76,11 +97,12 @@ enum WidgetDataRefresher {
         guard !endpoints.isEmpty else {
             return Outcome(route: "", officeFresh: false, photosFresh: false,
                            office: WidgetDataStore.loadOffice(), photos: WidgetDataStore.loadPhotos(),
-                           message: "집 LAN 주소나 외부 주소를 설정해 주세요", error: "서버 주소 없음")
+                           message: "집 LAN 주소나 외부 주소를 설정해 주세요 (위젯 편집 또는 myAgent 앱 설정)", error: "서버 주소 없음")
         }
 
         var office = WidgetDataStore.loadOffice()
         var photos = WidgetDataStore.loadPhotos()
+        var photoImages: [String: Data] = [:]
         var officeFresh = false
         var photosFresh = false
         var usedRoute = ""
@@ -101,8 +123,9 @@ enum WidgetDataRefresher {
             if !photosFresh {
                 do {
                     let fresh = try await fetchPhotos(endpoint, config: config)
-                    WidgetDataStore.savePhotos(fresh)
-                    photos = fresh
+                    WidgetDataStore.savePhotos(fresh.snapshot)
+                    photos = fresh.snapshot
+                    photoImages = fresh.images
                     photosFresh = true
                     usedRoute = endpoint.label
                 } catch {
@@ -123,7 +146,7 @@ enum WidgetDataRefresher {
             message = "갱신 실패 · \(errors.joined(separator: " / "))"
         }
         return Outcome(route: usedRoute, officeFresh: officeFresh, photosFresh: photosFresh,
-                       office: office, photos: photos, message: message,
+                       office: office, photos: photos, photoImages: photoImages, message: message,
                        error: (officeFresh && photosFresh) ? nil : errors.joined(separator: " / "))
     }
 
@@ -296,7 +319,12 @@ enum WidgetDataRefresher {
         }
     }
 
-    private static func fetchPhotos(_ endpoint: Endpoint, config: SharedWidgetConfig) async throws -> PhotoSnapshot {
+    private struct PhotoFetch {
+        let snapshot: PhotoSnapshot
+        let images: [String: Data]
+    }
+
+    private static func fetchPhotos(_ endpoint: Endpoint, config: SharedWidgetConfig) async throws -> PhotoFetch {
         // 서버(/api/photos)는 선호도순을 sort=weight, 장수를 per_page 로 받습니다 (최대 200)
         let query = "/api/photos?sort=weight&per_page=\(fetchPoolSize)"
         let data = try await getData(endpoint, pathAndQuery: query, config: config)
@@ -318,11 +346,15 @@ enum WidgetDataRefresher {
         }
 
         var photos: [RecommendedPhoto] = []
+        var images: [String: Data] = [:]
         for item in picked {
             let imageName = "photo-\(item.id).jpg"
             guard let imageData = try? await getData(endpoint, pathAndQuery: "/api/photos/\(item.id)/image?size=s",
                                                      config: config, accept: "image/*"),
-                  !imageData.isEmpty, WidgetDataStore.saveImage(imageData, name: imageName) else { continue }
+                  !imageData.isEmpty else { continue }
+            // App Group 에도 저장해 두고(가능하면), App Group 없이도 바로 그릴 수 있게 메모리로도 넘깁니다.
+            _ = WidgetDataStore.saveImage(imageData, name: imageName)
+            images[imageName] = imageData
             photos.append(RecommendedPhoto(id: item.id, takenAt: item.takenAt,
                                            dateText: dateText(from: item.takenAt),
                                            label: item.label, labelKind: item.labelKind,
@@ -331,7 +363,8 @@ enum WidgetDataRefresher {
         }
         guard !photos.isEmpty else { throw RefreshError.badResponse }
         WidgetDataStore.pruneImages(keeping: photos.compactMap { $0.imageFile })
-        return PhotoSnapshot(fetchedAt: Date(), photos: photos, route: endpoint.label, note: nil)
+        let snapshot = PhotoSnapshot(fetchedAt: Date(), photos: photos, route: endpoint.label, note: nil)
+        return PhotoFetch(snapshot: snapshot, images: images)
     }
 
     // MARK: - 날짜 표시

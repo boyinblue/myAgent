@@ -122,4 +122,6 @@ http 내부 주소를 쓰면 "로컬 네트워크" 권한도 허용해 주세요
 - **가상 사무실** (Small/Medium): 일하는 중·취침·퇴근 직원 수와 Pixel · Porter · Scribe 등 주요 직원 상태·역할·진행 문구, 마지막 갱신 시각
 - **추천 사진** (Small/Medium): `sort=weight` 선호도 추천 사진 썸네일(로컬 캐시)과 촬영일·대표 태그 한 줄 (민감 사진 제외)
 - App Group `group.com.myagent.photos` 로 메인 앱과 캐시를 나누고, 위젯 TimelineProvider 가 15분/30분마다 스스로 갱신합니다.
-- 위젯 타깃은 아직 `project.yml` 에 넣지 않았습니다. Xcode 에서 추가하는 **5단계**와 XcodeGen 설정 조각은 [WIDGET_SETUP.md](WIDGET_SETUP.md) 에 있습니다.
+- 두 위젯 모두 **위젯 편집**(홈 화면 위젯 길게 누르기 › 위젯 편집)에서 집 LAN 주소·외부 주소·기기 토큰·대시보드 토큰을 직접 넣을 수 있습니다. App Group 이 `nil` 인 Sideloadly + 무료 Apple ID 환경에서도 이 값으로 동작하며, 앱 설정의 “위젯 데이터 지금 새로고침” 아래에 `App Group: 연결됨 / 없음` 진단 줄이 표시됩니다.
+- 위젯 타깃은 `project.yml` 에 들어 있어 iOS 빌드 워크플로가 앱과 함께 빌드합니다. 자세한 설정·설치는 [WIDGET_SETUP.md](WIDGET_SETUP.md) 에 있습니다.
+- 앱을 Sideloadly로 설치할 때는 **Advanced Options › Remove App Extensions** 를 체크 해제해야 위젯 확장(`MyAgentPhotosWidget.appex`)이 들어갑니다.

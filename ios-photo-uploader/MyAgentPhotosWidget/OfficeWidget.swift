@@ -1,4 +1,5 @@
 import SwiftUI
+import AppIntents
 import WidgetKit
 
 // MARK: - 항목
@@ -44,28 +45,32 @@ private let officeClockFormatter: DateFormatter = {
 // MARK: - 타임라인
 
 /// 15분마다 스스로 GET /api/office 를 갱신합니다. (집 LAN → 응답 없으면 외부 ngrok)
+/// 위젯 편집(AppIntent)에 넣은 주소·토큰을 먼저 쓰고, 비어 있으면 App Group 의 앱 설정을 씁니다.
+/// App Group 이 없어도 메모리로 받아 온 스냅샷을 그대로 보여 줍니다.
 /// 실패하면 App Group 에 마지막으로 저장된 스냅샷을 그대로 보여 줍니다.
-struct OfficeProvider: TimelineProvider {
+struct OfficeProvider: AppIntentTimelineProvider {
     func placeholder(in context: Context) -> OfficeEntry {
         OfficeEntry(date: Date(), snapshot: OfficeSnapshot.placeholder, error: nil)
     }
 
-    func getSnapshot(in context: Context, completion: @escaping (OfficeEntry) -> Void) {
+    func snapshot(for configuration: MyAgentWidgetConfigIntent, in context: Context) async -> OfficeEntry {
         if context.isPreview {
-            completion(OfficeEntry(date: Date(), snapshot: OfficeSnapshot.placeholder, error: nil))
-        } else {
-            completion(OfficeEntry(date: Date(), snapshot: WidgetDataStore.loadOffice(), error: nil))
+            return OfficeEntry(date: Date(), snapshot: OfficeSnapshot.placeholder, error: nil)
         }
+        return OfficeEntry(date: Date(), snapshot: WidgetDataStore.loadOffice(), error: nil)
     }
 
-    func getTimeline(in context: Context, completion: @escaping (Timeline<OfficeEntry>) -> Void) {
-        Task {
-            let outcome = await WidgetDataRefresher.refresh()
-            let snapshot = outcome.office ?? WidgetDataStore.loadOffice()
-            let entry = OfficeEntry(date: Date(), snapshot: snapshot, error: outcome.error)
-            let next = Date().addingTimeInterval(15 * 60)
-            completion(Timeline(entries: [entry], policy: .after(next)))
+    func timeline(for configuration: MyAgentWidgetConfigIntent, in context: Context) async -> Timeline<OfficeEntry> {
+        let outcome: WidgetDataRefresher.Outcome
+        if let config = WidgetConfigResolver.resolve(configuration) {
+            outcome = await WidgetDataRefresher.refresh(config: config)
+        } else {
+            outcome = WidgetDataRefresher.missingConfigOutcome()
         }
+        let snapshot = outcome.office ?? WidgetDataStore.loadOffice()
+        let entry = OfficeEntry(date: Date(), snapshot: snapshot, error: outcome.error)
+        let next = Date().addingTimeInterval(15 * 60)
+        return Timeline(entries: [entry], policy: .after(next))
     }
 }
 
@@ -224,11 +229,11 @@ struct OfficeWidgetView: View {
         VStack(spacing: 6) {
             Text("🏢").font(.system(size: 28))
             Text("가상 사무실").font(.system(size: 13, weight: .semibold)).foregroundStyle(Color.white)
-            Text(entry.error ?? "myAgent 앱에서 ‘위젯 데이터 새로고침’을 눌러 주세요")
+            Text(entry.error ?? "위젯 편집에서 주소·토큰을 입력하거나 myAgent 앱에서 ‘위젯 데이터 새로고침’을 눌러 주세요")
                 .font(.system(size: 9.5))
                 .foregroundStyle(Color.white.opacity(0.65))
                 .multilineTextAlignment(.center)
-                .lineLimit(3)
+                .lineLimit(4)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -236,7 +241,9 @@ struct OfficeWidgetView: View {
 
 struct OfficeWidget: Widget {
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: WidgetShared.officeWidgetKind, provider: OfficeProvider()) { entry in
+        AppIntentConfiguration(kind: WidgetShared.officeWidgetKind,
+                               intent: MyAgentWidgetConfigIntent.self,
+                               provider: OfficeProvider()) { entry in
             OfficeWidgetView(entry: entry)
         }
         .configurationDisplayName("가상 사무실")

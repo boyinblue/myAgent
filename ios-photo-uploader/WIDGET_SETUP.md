@@ -3,16 +3,17 @@
 아이폰 홈 화면에 **가상 사무실**(Small/Medium)과 **추천 사진**(Small/Medium) 위젯을 추가하기 위한 코드와 타깃 설정 안내입니다.
 위젯 코드는 `MyAgentPhotosWidget/`, 앱·위젯 공용 코드는 `Shared/` 에 들어 있습니다.
 
-> 이 저장소는 XcodeGen(`project.yml`)으로 `.xcodeproj` 를 만듭니다. `project.yml` 에는 아직 위젯 타깃을 넣지 않았습니다
-> (메인 앱 CI 빌드를 안전하게 두기 위해서입니다). 아래 **5단계**로 Xcode 에서 타깃을 추가하거나, 맨 아래 XcodeGen 조각을
-> `project.yml` 에 붙여 CI 가 앱과 위젯을 함께 빌드하게 할 수 있습니다.
+> 이 저장소는 XcodeGen(`project.yml`)으로 `.xcodeproj` 를 만듭니다. `project.yml` 에 이미 `MyAgentPhotosWidget` 타깃이 들어 있어
+> `ios-photo-uploader/**` 를 푸시하면 GitHub Actions 의 **iOS 사진 앱 빌드** 가 앱과 위젯(`MyAgentPhotosWidget.appex`)을 함께 빌드합니다.
+> 아래 **5단계**는 Mac 에서 Xcode 로 직접 타깃을 만들 때 참고용입니다.
 
 ## 파일 구성
 
 | 파일 | 들어가는 타깃 | 역할 |
 |---|---|---|
-| `Shared/WidgetDataStore.swift` | 앱 + 위젯 | App Group(`group.com.myagent.photos`) 공유 저장소, 스냅샷·설정·세션 쿠키·썸네일 파일 |
-| `Shared/WidgetDataRefresher.swift` | 앱 + 위젯 | 집 LAN → 외부 ngrok 자동 전환, `/api/office`·`/api/photos?sort=weight&per_page=12`·썸네일 다운로드 |
+| `Shared/WidgetDataStore.swift` | 앱 + 위젯 | App Group(`group.com.myagent.photos`) 공유 저장소, 스냅샷·설정·세션 쿠키·썸네일 파일, App Group 진단(`WidgetShared.diagnoseAppGroup()`) |
+| `Shared/WidgetDataRefresher.swift` | 앱 + 위젯 | 집 LAN → 외부 ngrok 자동 전환, `/api/office`·`/api/photos?sort=weight&per_page=12`·썸네일 다운로드 (App Group 이 없으면 썸네일을 메모리 `Outcome.photoImages` 로도 돌려줌) |
+| `Shared/WidgetConfigIntent.swift` | 앱 + 위젯 | 위젯 편집(`AppIntent`) 설정 `MyAgentWidgetConfigIntent` — 집 LAN 주소·외부 주소·기기 토큰·대시보드 토큰·셀룰러 허용, `WidgetConfigResolver` |
 | `MyAgentPhotos/WidgetBridge.swift` | 앱 | 앱 설정을 App Group 에 넘기고, 갱신 후 `WidgetCenter.reloadAllTimelines()` |
 | `MyAgentPhotos/SettingsView.swift` | 앱 | 집 LAN 주소·외부 ngrok 주소·대시보드 접속 토큰 입력, “위젯 데이터 지금 새로고침” 버튼 |
 | `MyAgentPhotosWidget/MyAgentPhotosWidgetBundle.swift` | 위젯 | `@main WidgetBundle` — OfficeWidget + PhotoWidget |
@@ -25,7 +26,10 @@
 
 1. **메인 앱**이 설정(집 LAN 주소, 외부 ngrok 주소, 기기 토큰, 대시보드 접속 토큰)을 App Group `WidgetData/config.json` 에 씁니다.
    앱을 열 때·업로드가 끝났을 때·설정의 “위젯 데이터 지금 새로고침”을 누를 때 `WidgetDataStore`(사무실 `office.json`, 추천 사진 `photos.json`, 썸네일 `Photos/photo-<id>.jpg`)를 갱신하고 위젯을 다시 그립니다.
-2. **위젯 TimelineProvider** 는 15분(사무실) / 30분(사진)마다 스스로 갱신합니다. 네트워크가 없거나 실패하면 App Group 에 마지막으로 저장된 스냅샷을 “마지막 갱신 HH:mm” 표시와 함께 보여 줍니다.
+2. **위젯 TimelineProvider** 는 15분(사무실) / 30분(사진) 마다 스스로 갱신합니다. 네트워크가 없거나 실패하면 App Group 에 마지막으로 저장된 스냅샷을 “마지막 갱신 HH:mm” 표시와 함께 보여 줍니다.
+   - 두 위젯 모두 `AppIntentConfiguration` + `MyAgentWidgetConfigIntent` 로, **위젯 편집**(홈 화면 위젯 길게 누르기 › 위젯 편집)에 주소·토큰을 직접 넣을 수 있습니다. 비어 있지 않은 값이 App Group 설정보다 먼저 쓰이고, 빈 항목은 App Group 설정에서 채웁니다.
+   - App Group 이 `nil` 이어도(Sideloadly + 무료 Apple ID 등) 위젯 편집에서 입력한 값으로 직접 서버를 읽어 표시하고, 추천 사진 썸네일은 메모리(`PhotoEntry.images`)로 바로 그립니다.
+   - 앱 설정의 “위젯 데이터 지금 새로고침” 바로 아래에 **`App Group: 연결됨 (<이름>)` / `App Group: 없음 (Sideloadly 무료 계정 등) — …위젯 편집에서 주소·토큰을 직접 입력해 주세요.`** 진단 줄이 표시됩니다.
 3. **주소 선택** — 집 LAN 주소로 `/api/phone/ping` 을 2.5초 안에 확인하고, 응답이 없으면 외부(ngrok) 주소로 자동 전환합니다.
    - 외부 주소에는 `ngrok-skip-browser-warning: 1` 헤더를 붙입니다.
    - 인증 없는 요청은 보내지 않습니다. 항상 `Authorization: Bearer <PHONE_UPLOAD_TOKEN>` 을 함께 보냅니다.
@@ -104,15 +108,18 @@ targets:
   무료 Apple ID 는 7일마다 App ID 가 만료되고 한 번에 10개까지만 만들 수 있어, 위젯을 넣으면 App ID 를 하나 더 씁니다.
 - App Group 이름(`group.com.myagent.photos`)은 Apple 전체에서 유일해야 합니다. 무료 계정 서명 도구는 이름을 팀 ID 를 붙여 다시 등록하고
   Info.plist 의 `ALTAppGroups` 에 적어 두기도 합니다. 이 앱은 `Bundle.main` 의 `ALTAppGroups` 를 **먼저** 읽고, 없으면
-  `group.com.myagent.photos` 를 씁니다. 그래도 위젯이 “설정 없음” 으로 비어 있으면 App Group 이름이 실제로 등록됐는지 확인하세요.
-- Sideloadly 의 **Advanced Options › Remove App Extensions** 로 위젯을 빼고 앱만 설치할 수도 있습니다(이때는 위젯이 보이지 않습니다).
+  `group.com.myagent.photos` 를 씁니다. 앱 설정에서 **`App Group: 연결됨 / 없음`** 진단 줄로 실제 상태를 바로 확인하세요.
+- **App Group 이 “없음”이면** 홈 화면 위젯을 길게 눌러 **위젯 편집**에서 집 LAN 주소(또는 외부 주소)·기기 토큰·(필요하면) 대시보드 접속 토큰을 직접 입력합니다.
+  위젯이 15분/30분마다 그 값으로 서버를 직접 읽어 바로 표시합니다(App Group 없이도 동작).
+- Sideloadly 의 **Advanced Options › Remove App Extensions** 는 **체크 해제** 상태로 설치해야 위젯이 들어갑니다(체크하면 위젯이 빠집니다).
 - 유료 Apple Developer 계정이면 App Groups 가 바로 동작합니다.
 
 ## 문제 해결
 
 | 증상 | 확인할 것 |
 |---|---|
-| 위젯이 “설정 없음 / 새로고침을 눌러 주세요” | 메인 앱 › 설정에서 집 LAN 주소(와 토큰)를 넣고 **위젯 데이터 지금 새로고침** 을 누릅니다. App Group 권한이 두 타깃에 모두 있는지 확인 |
+| 위젯이 “설정 없음 · 위젯 편집에서 입력하거나 앱에서 새로고침” | 앱 설정의 **App Group 진단 줄**을 봅니다. `연결됨`이면 앱 설정에서 주소·토큰을 넣고 **위젯 데이터 지금 새로고침**을 누릅니다. `없음`이면 홈 화면 위젯을 길게 눌러 **위젯 편집**에서 주소·토큰을 직접 입력합니다 |
+| 위젯 편집에 값을 넣었는데도 안 됨 | 집 LAN 이면 위젯과 같은 와이파이인지, 토큰이 `.env` 의 `PHONE_UPLOAD_TOKEN` 과 같은지 확인. 집 밖이면 외부 주소와 **대시보드 접속 토큰**도 함께 넣습니다 |
 | 사무실·추천 사진이 “권한 없음” | 집 LAN 밖이면 설정의 **대시보드 접속 토큰**(텔레그램 링크의 `?token=`)을 넣습니다. 집 LAN 에서도 안 되면 서버 `.env` 의 `DASHBOARD_LOCAL_MODE=1` 과 Apache HTTPS 경로 확인 |
 | 추천 사진이 안 보임 | 서버 사진 SSD 가 연결돼 있는지(썸네일 404) 확인. 서버 사진 인덱스에 사진이 있어야 합니다 |
 | 사진이 예전 것 그대로 | 위젯은 30분마다, 앱은 열 때·업로드 뒤 갱신합니다. 설정의 새로고침 버튼으로 바로 갱신할 수 있습니다 |

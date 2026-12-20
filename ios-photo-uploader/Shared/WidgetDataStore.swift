@@ -23,6 +23,25 @@ enum WidgetShared {
         return names.filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 
+    /// App Group 진단 결과 — 어느 후보 이름이 실제로 containerURL 을 열었는지 알려 줍니다.
+    struct AppGroupDiagnostic {
+        let connected: Bool
+        let groupName: String?
+        let candidates: [String]
+    }
+
+    /// ALTAppGroups 후보와 기본 App Group 이름을 차례로 확인해 실제로 열리는 것을 찾습니다.
+    /// Sideloadly + 무료 Apple ID 처럼 App Group 권한이 없는 경우 connected = false, groupName = nil.
+    static func diagnoseAppGroup() -> AppGroupDiagnostic {
+        let candidates = appGroupCandidates
+        for name in candidates {
+            if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: name) != nil {
+                return AppGroupDiagnostic(connected: true, groupName: name, candidates: candidates)
+            }
+        }
+        return AppGroupDiagnostic(connected: false, groupName: nil, candidates: candidates)
+    }
+
     /// App Group 공유 컨테이너 (권한이 없거나 프로비저닝이 App Group 을 지원하지 않으면 nil)
     static var containerURL: URL? {
         for name in appGroupCandidates {
@@ -60,6 +79,15 @@ struct SharedWidgetConfig: Codable, Equatable {
     var dashboardToken: String  // (선택) 텔레그램 대시보드 링크의 ?token= 값 — 집 밖 위젯 갱신용 세션 쿠키 발급
     var allowCellular: Bool
     var updatedAt: Date?
+
+    static let empty = SharedWidgetConfig(localURL: "", externalURL: "", token: "",
+                                          dashboardToken: "", allowCellular: false, updatedAt: nil)
+
+    /// 집 LAN 주소나 외부 주소가 하나라도 있는지
+    var hasURL: Bool {
+        !localURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !externalURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 }
 
 /// /api/office 의 직원 한 명

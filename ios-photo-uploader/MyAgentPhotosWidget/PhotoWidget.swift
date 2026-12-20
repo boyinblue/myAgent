@@ -1,5 +1,7 @@
+import Foundation
 import SwiftUI
 import UIKit
+import AppIntents
 import WidgetKit
 
 // MARK: - 항목
@@ -8,6 +10,8 @@ struct PhotoEntry: TimelineEntry {
     let date: Date
     let snapshot: PhotoSnapshot?
     let error: String?
+    /// App Group 없이(App Group == nil) 받아 온 썸네일을 위젯 메모리에서 바로 그리기 위한 이미지 데이터 (파일 이름 → JPEG)
+    var images: [String: Data] = [:]
 
     /// 3시간 넘게 갱신하지 못했으면 "마지막 갱신" 으로 표시
     var isStale: Bool {
@@ -43,28 +47,32 @@ private let photoClockFormatter: DateFormatter = {
 // MARK: - 타임라인
 
 /// 30분마다 스스로 GET /api/photos?sort=weight&per_page=12 를 읽어 선호도 추천 사진을 갱신합니다.
-/// 상위 추천 풀 안에서 6시간마다 다른 조합을 보여 주고, 썸네일은 App Group 에 저장합니다. 민감 사진은 제외합니다.
-struct PhotoProvider: TimelineProvider {
+/// 위젯 편집(AppIntent)에 넣은 주소·토큰을 먼저 쓰고, 비어 있으면 App Group 의 앱 설정을 씁니다.
+/// 상위 추천 풀 안에서 6시간마다 다른 조합을 보여 주고, 썸네일은 App Group 에 저장하는데
+/// App Group 이 없으면(containerURL == nil) 받아 온 썸네일을 entry.images 로 함께 넘겨 그립니다. 민감 사진은 제외합니다.
+struct PhotoProvider: AppIntentTimelineProvider {
     func placeholder(in context: Context) -> PhotoEntry {
         PhotoEntry(date: Date(), snapshot: PhotoSnapshot.placeholder, error: nil)
     }
 
-    func getSnapshot(in context: Context, completion: @escaping (PhotoEntry) -> Void) {
+    func snapshot(for configuration: MyAgentWidgetConfigIntent, in context: Context) async -> PhotoEntry {
         if context.isPreview {
-            completion(PhotoEntry(date: Date(), snapshot: PhotoSnapshot.placeholder, error: nil))
-        } else {
-            completion(PhotoEntry(date: Date(), snapshot: WidgetDataStore.loadPhotos(), error: nil))
+            return PhotoEntry(date: Date(), snapshot: PhotoSnapshot.placeholder, error: nil)
         }
+        return PhotoEntry(date: Date(), snapshot: WidgetDataStore.loadPhotos(), error: nil)
     }
 
-    func getTimeline(in context: Context, completion: @escaping (Timeline<PhotoEntry>) -> Void) {
-        Task {
-            let outcome = await WidgetDataRefresher.refresh()
-            let snapshot = outcome.photos ?? WidgetDataStore.loadPhotos()
-            let entry = PhotoEntry(date: Date(), snapshot: snapshot, error: outcome.error)
-            let next = Date().addingTimeInterval(30 * 60)
-            completion(Timeline(entries: [entry], policy: .after(next)))
+    func timeline(for configuration: MyAgentWidgetConfigIntent, in context: Context) async -> Timeline<PhotoEntry> {
+        let outcome: WidgetDataRefresher.Outcome
+        if let config = WidgetConfigResolver.resolve(configuration) {
+            outcome = await WidgetDataRefresher.refresh(config: config)
+        } else {
+            outcome = WidgetDataRefresher.missingConfigOutcome()
         }
+        let snapshot = outcome.photos ?? WidgetDataStore.loadPhotos()
+        let entry = PhotoEntry(date: Date(), snapshot: snapshot, error: outcome.error, images: outcome.photoImages)
+        let next = Date().addingTimeInterval(30 * 60)
+        return Timeline(entries: [entry], policy: .after(next))
     }
 }
 
@@ -176,7 +184,7 @@ struct PhotoWidgetView: View {
     @ViewBuilder
     private func photoImage(_ photo: RecommendedPhoto) -> some View {
         if let name = photo.imageFile,
-           let data = WidgetDataStore.loadImage(named: name),
+           let data = entry.images[name] ?? WidgetDataStore.loadImage(named: name),
            let image = UIImage(data: data) {
             Image(uiImage: image)
                 .resizable()
@@ -210,11 +218,11 @@ struct PhotoWidgetView: View {
                 .font(.system(size: 26, weight: .semibold))
                 .foregroundStyle(.secondary)
             Text("추천 사진").font(.system(size: 13, weight: .semibold))
-            Text(entry.error ?? "myAgent 앱에서 ‘위젯 데이터 새로고침’을 눌러 주세요")
+            Text(entry.error ?? "위젯 편집에서 주소·토큰을 입력하거나 myAgent 앱에서 ‘위젯 데이터 새로고침’을 눌러 주세요")
                 .font(.system(size: 9.5))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-                .lineLimit(3)
+                .lineLimit(4)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -222,7 +230,9 @@ struct PhotoWidgetView: View {
 
 struct PhotoWidget: Widget {
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: WidgetShared.photoWidgetKind, provider: PhotoProvider()) { entry in
+        AppIntentConfiguration(kind: WidgetShared.photoWidgetKind,
+                               intent: MyAgentWidgetConfigIntent.self,
+                               provider: PhotoProvider()) { entry in
             PhotoWidgetView(entry: entry)
         }
         .configurationDisplayName("추천 사진")

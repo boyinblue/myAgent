@@ -8,6 +8,7 @@ struct SettingsView: View {
     @State private var pinging = false
     @State private var widgetStatus = ""
     @State private var widgetRefreshing = false
+    private let appGroupDiagnostic = WidgetShared.diagnoseAppGroup()
 
     var body: some View {
         NavigationStack {
@@ -128,10 +129,13 @@ struct SettingsView: View {
                     if !widgetStatus.isEmpty {
                         Text(widgetStatus).font(.footnote).foregroundStyle(.secondary)
                     }
+                    Text(appGroupDiagnosticText)
+                        .font(.footnote)
+                        .foregroundStyle(appGroupDiagnostic.connected ? Color.secondary : Color.orange)
                 } header: {
                     Text("홈 화면 위젯 (가상 사무실 · 추천 사진)")
                 } footer: {
-                    Text("App Group(\(WidgetShared.defaultAppGroup))에 사무실 상태와 추천 사진 캐시를 저장해 위젯과 나눕니다. 민감 사진은 위젯에 넣지 않습니다. 위젯 추가 방법은 WIDGET_SETUP.md 를 보세요.")
+                    Text("App Group(\(WidgetShared.defaultAppGroup))에 사무실 상태와 추천 사진 캐시를 저장해 위젯과 나눕니다. 민감 사진은 위젯에 넣지 않습니다. App Group 이 연결되지 않으면 홈 화면 위젯을 길게 눌러 ‘위젯 편집’에서 주소·토큰을 직접 입력하세요. 위젯 추가 방법은 WIDGET_SETUP.md 를 보세요.")
                 }
 
                 Section("기록") {
@@ -153,6 +157,13 @@ struct SettingsView: View {
                 }
             }
         }
+    }
+
+    private var appGroupDiagnosticText: String {
+        if appGroupDiagnostic.connected, let name = appGroupDiagnostic.groupName {
+            return "App Group: 연결됨 (\(name))"
+        }
+        return "App Group: 없음 (Sideloadly 무료 계정 등) — 홈 화면 위젯 길게 누르기 › 위젯 편집에서 주소·토큰을 직접 입력해 주세요."
     }
 
     private var testButton: some View {
