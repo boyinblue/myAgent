@@ -71,6 +71,12 @@ enum WidgetDataRefresher {
                         newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
             completionHandler(nil)   // 302 를 따라가지 않고 Set-Cookie(session) 를 직접 읽습니다
         }
+
+        // 이 요청에 한해 사설 LAN 자체 서명 HTTPS 도 허용합니다 (외부 호스트는 기본 검증).
+        func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
+                        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+            LANTrustDelegate.handle(challenge, completionHandler: completionHandler)
+        }
     }
 
     // MARK: - 진입점
@@ -192,7 +198,7 @@ enum WidgetDataRefresher {
             req.setValue("Bearer \(config.token)", forHTTPHeaderField: "Authorization")
         }
         do {
-            let (_, response) = try await URLSession.shared.data(for: req)
+            let (_, response) = try await URLSession.lanTrust.data(for: req)
             return response is HTTPURLResponse
         } catch {
             return false
@@ -222,7 +228,7 @@ enum WidgetDataRefresher {
             for (key, value) in requestHeaders(endpoint: endpoint, config: config, cookie: cookie, accept: accept) {
                 req.setValue(value, forHTTPHeaderField: key)
             }
-            let (data, response) = try await URLSession.shared.data(for: req)
+            let (data, response) = try await URLSession.lanTrust.data(for: req)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             if status == 200 { return data }
             if status == 403, attempt == 0 {
@@ -252,7 +258,7 @@ enum WidgetDataRefresher {
         if endpoint.isExternal { req.setValue("1", forHTTPHeaderField: "ngrok-skip-browser-warning") }
         let delegate = NoRedirectDelegate()
         do {
-            let (_, response) = try await URLSession.shared.data(for: req, delegate: delegate)
+            let (_, response) = try await URLSession.lanTrust.data(for: req, delegate: delegate)
             guard let http = response as? HTTPURLResponse, let cookie = sessionCookie(from: http) else { return nil }
             WidgetDataStore.saveCookie(cookie)
             return cookie

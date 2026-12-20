@@ -32,6 +32,12 @@ final class SessionDelegate: NSObject, URLSessionDataDelegate {
     func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
         onFinishEvents?()
     }
+
+    // 사설 LAN 자체 서명 HTTPS(https://192.168.x.x)만 허용 — 외부 ngrok 주소는 기본 TLS 검증 유지
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        LANTrustDelegate.handle(challenge, completionHandler: completionHandler)
+    }
 }
 
 /// 업로드 작업 하나에 붙여 두는 정보 (앱이 꺼졌다 켜져도 task.taskDescription 으로 복구)
@@ -739,7 +745,7 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         req.setValue("Bearer \(endpoint.token)", forHTTPHeaderField: "Authorization")
         if endpoint.isExternal { req.setValue("1", forHTTPHeaderField: "ngrok-skip-browser-warning") }
         do {
-            let (_, response) = try await URLSession.shared.data(for: req)
+            let (_, response) = try await URLSession.lanTrust.data(for: req)
             return response is HTTPURLResponse
         } catch {
             return false
@@ -762,7 +768,7 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         req.setValue("Bearer \(endpoint.token)", forHTTPHeaderField: "Authorization")
         if endpoint.isExternal { req.setValue("1", forHTTPHeaderField: "ngrok-skip-browser-warning") }
         if body != nil { req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
-        let (data, response) = try await URLSession.shared.data(for: req)
+        let (data, response) = try await URLSession.lanTrust.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else {
             let msg = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["error"] as? String
