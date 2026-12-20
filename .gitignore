@@ -37,5 +37,8 @@ crawler_output.log
 /logs/
 *.log
 
+# iPhone USB sync runtime data (dashboard-managed device registry · live status · recent runs)
+/data/iphone_usb_*
+
 # Python virtual environment
 .venv

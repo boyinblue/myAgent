@@ -5,8 +5,11 @@
 #     끝까지 받은 뒤에만 본 이름으로 바꿉니다(사진 스캔은 .part 를 보지 않음).
 #   - 설정은 환경 변수 → /etc/myagent-iphone-sync.conf(또는 --config) 순으로 읽으며 환경 변수가 우선합니다.
 #   - udev 규칙(99-myagent-iphone-sync.rules)이 케이블을 꽂을 때 myagent-iphone-sync.service 로 자동 실행합니다.
+#   - 기기마다 UDID 로 구분해 <DEST_DIR>/<하위 폴더>/ 에 따로 저장하고, 대시보드가 관리하는
+#     기기 등록부(DEVICES_FILE)의 별칭·하위 폴더·자동 복사 설정을 따릅니다.
+#     진행 상황은 STATUS_FILE 에 JSON 으로 원자적(임시 파일 → rename)으로 기록해 대시보드·Porter 가 읽습니다.
 #
-# 사용법: iphone-usb-sync.sh [--dry-run] [--source DIR] [--config FILE] [--help]
+# 사용법: iphone-usb-sync.sh [--dry-run] [--source DIR] [--udid UDID] [--config FILE] [--help]
 # 종료 코드: 0 정상(또는 복사할 아이폰 없음) · 1 대상/복사 오류 · 2 설정·페어링(잠금/신뢰) 오류
 set -euo pipefail
 umask 022
@@ -16,6 +19,7 @@ usage() {
 사용법: $PROG [옵션]
   --dry-run, -n     복사하지 않고 복사할 파일만 보여 줍니다
   --source DIR      아이폰 마운트 없이 DIR 안의 DCIM 폴더에서 복사합니다 (수동 시험용)
+  --udid UDID       연결된 기기 중 이 UDID 의 아이폰만 복사합니다 (생략하면 연결된 모든 기기)
   --config FILE     설정 파일 경로 (기본: \${MYAGENT_IPHONE_SYNC_CONF:-/etc/myagent-iphone-sync.conf})
   --help, -h        이 도움말
 
@@ -30,6 +34,7 @@ SERVICE_TAG="myagent-iphone-sync"
 CLI_DRY_RUN=""
 CLI_SOURCE_DIR=""
 CLI_CONFIG=""
+CLI_UDID=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run|-n) CLI_DRY_RUN=1 ;;
@@ -37,6 +42,10 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || { echo "--source 에는 경로가 필요합니다" >&2; exit 2; }
       CLI_SOURCE_DIR="$2"; shift ;;
     --source=*) CLI_SOURCE_DIR="${1#*=}" ;;
+    --udid)
+      [ "$#" -ge 2 ] || { echo "--udid 에는 UDID 가 필요합니다" >&2; exit 2; }
+      CLI_UDID="$2"; shift ;;
+    --udid=*) CLI_UDID="${1#*=}" ;;
     --config)
       [ "$#" -ge 2 ] || { echo "--config 에는 파일 경로가 필요합니다" >&2; exit 2; }
       CLI_CONFIG="$2"; shift ;;
@@ -57,7 +66,7 @@ fi
 CONFIG_KEYS=(
   DEST_DIR REQUIRE_MOUNT DEST_MOUNT LAYOUT MOUNT_DIR STATE_FILE EXCLUDE_AAE
   DEVICE_WAIT_SECONDS LOCK_FILE LOG_FILE REPO_DIR RUN_INDEX INDEX_MEDIA INDEX_CMD
-  DRY_RUN SOURCE_DIR
+  DRY_RUN SOURCE_DIR DEVICES_FILE STATUS_FILE AUTO_TRIGGER AUTO_SYNC_DEFAULT
 )
 declare -A _ENV_KEEP=()
 for _key in "${CONFIG_KEYS[@]}"; do
@@ -83,6 +92,10 @@ INDEX_MEDIA=""
 INDEX_CMD=""
 DRY_RUN=0
 SOURCE_DIR=""
+DEVICES_FILE=""
+STATUS_FILE=""
+AUTO_TRIGGER=0
+AUTO_SYNC_DEFAULT=""
 
 if [ -r "$CONF_FILE" ]; then
   # shellcheck disable=SC1090
@@ -97,6 +110,10 @@ unset _key _ENV_KEEP
 if [ -n "$CLI_DRY_RUN" ]; then DRY_RUN=1; fi
 if [ -n "$CLI_SOURCE_DIR" ]; then SOURCE_DIR="$CLI_SOURCE_DIR"; fi
 
+# 대시보드가 읽는 런타임 파일의 기본 위치: <REPO_DIR>/data/ (저장소 루트의 data/ 는 .gitignore)
+if [ -z "$DEVICES_FILE" ] && [ -n "${REPO_DIR:-}" ]; then DEVICES_FILE="$REPO_DIR/data/iphone_usb_devices.json"; fi
+if [ -z "$STATUS_FILE" ] && [ -n "${REPO_DIR:-}" ]; then STATUS_FILE="$REPO_DIR/data/iphone_usb_status.json"; fi
+
 bool01() {
   case "${1:-0}" in
     1|true|TRUE|yes|YES|on|ON) echo 1 ;;
@@ -104,11 +121,17 @@ bool01() {
     *) echo "" ;;
   esac
 }
-for _key in REQUIRE_MOUNT EXCLUDE_AAE RUN_INDEX DRY_RUN; do
+for _key in REQUIRE_MOUNT EXCLUDE_AAE RUN_INDEX DRY_RUN AUTO_TRIGGER; do
   _val="$(bool01 "${!_key}")"
   if [ -z "$_val" ]; then echo "$_key 값이 올바르지 않습니다: ${!_key} (0 또는 1)" >&2; exit 2; fi
   printf -v "$_key" '%s' "$_val"
 done
+# 비워 두면 기기 등록부(config.auto_sync_default)의 값을 따릅니다
+if [ -n "${AUTO_SYNC_DEFAULT:-}" ]; then
+  _val="$(bool01 "$AUTO_SYNC_DEFAULT")"
+  if [ -z "$_val" ]; then echo "AUTO_SYNC_DEFAULT 값이 올바르지 않습니다: $AUTO_SYNC_DEFAULT (0 또는 1)" >&2; exit 2; fi
+  AUTO_SYNC_DEFAULT="$_val"
+fi
 unset _key _val
 
 case "${DEVICE_WAIT_SECONDS:-}" in
@@ -133,7 +156,227 @@ log() {
     logger -t "$SERVICE_TAG" -- "[$level] $*" 2>/dev/null || true
   fi
 }
-die() { local msg="$1" rc="${2:-1}"; log ERROR "$msg"; exit "$rc"; }
+die() { local msg="$1" rc="${2:-1}"; log ERROR "$msg"; status_fail "$msg"; exit "$rc"; }
+
+# ---------------------------------------------------------------- 3b. 대시보드용 상태 JSON·기기 등록부
+# 대시보드(web-dashboard/iphone_usb.py)와 Porter 가 읽는 런타임 파일입니다.
+#   STATUS_FILE  : 지금 진행 중인 복사 상태 (임시 파일에 쓰고 rename 하는 원자적 쓰기)
+#   DEVICES_FILE : UDID 별 별칭·하위 폴더·자동 복사 설정과 마지막 복사 결과
+# python3 가 없으면 조용히 건너뜁니다(복사 자체는 계속 진행).
+STATUS_ACTIVE=0
+STATUS_SET_CONNECTED=0
+CONNECTED_UDIDS_STR=""
+
+status_update() {
+  # key=value ... — 문자열/숫자/불리언(auto_sync·active·dry_run)/null(__NULL__) 를 합쳐 원자적으로 저장합니다.
+  [ -n "${STATUS_FILE:-}" ] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  MYAGENT_STATUS_SET_CONNECTED="${STATUS_SET_CONNECTED:-0}" \
+  MYAGENT_CONNECTED_UDIDS="${CONNECTED_UDIDS_STR:-}" \
+  MYAGENT_DEVICES_FILE_FOR_STATUS="${DEVICES_FILE:-}" \
+  python3 - "$STATUS_FILE" "$@" <<'PY' 2>/dev/null || true
+import datetime, json, os, sys, tempfile
+
+path = sys.argv[1]
+args = sys.argv[2:]
+try:
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        data = {}
+except Exception:
+    data = {}
+
+defaults = {
+    "connected_devices": [], "active": False, "udid": "", "device_name": "", "alias": "",
+    "subfolder": "", "state": "idle", "total": 0, "copied": 0, "skipped": 0, "failed": 0,
+    "current_file": "", "updated_at": "", "last_error": None, "last_sync_at": None,
+    "dry_run": False, "pid": 0, "recent": [],
+}
+for key, value in defaults.items():
+    data.setdefault(key, value)
+
+now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+int_keys = {"total", "copied", "skipped", "failed", "pid"}
+bool_keys = {"active", "dry_run"}
+str_keys = {"state", "udid", "device_name", "alias", "subfolder", "current_file",
+            "last_error", "last_sync_at", "last_seen", "finished_at"}
+log_message, log_level = None, "INFO"
+
+for item in args:
+    if "=" not in item:
+        continue
+    key, value = item.split("=", 1)
+    if key == "log":
+        log_message = value
+    elif key == "log_level":
+        log_level = value or "INFO"
+    elif key in int_keys:
+        try:
+            data[key] = int(value)
+        except ValueError:
+            pass
+    elif key in bool_keys:
+        data[key] = value in ("1", "true", "True", "yes", "on")
+    elif key in str_keys:
+        data[key] = None if value == "__NULL__" else value
+
+if os.environ.get("MYAGENT_STATUS_SET_CONNECTED") == "1":
+    udids = [line.strip() for line in os.environ.get("MYAGENT_CONNECTED_UDIDS", "").splitlines() if line.strip()]
+    devices = {}
+    try:
+        dev_path = os.environ.get("MYAGENT_DEVICES_FILE_FOR_STATUS", "")
+        if dev_path:
+            with open(dev_path, encoding="utf-8") as fh:
+                devices = (json.load(fh) or {}).get("devices", {}) or {}
+    except Exception:
+        devices = {}
+    connected = []
+    for udid in udids:
+        entry = devices.get(udid) if isinstance(devices, dict) else None
+        entry = entry if isinstance(entry, dict) else {}
+        connected.append({"udid": udid, "alias": entry.get("alias") or "",
+                          "subfolder": entry.get("subfolder") or ""})
+    data["connected_devices"] = connected
+
+if log_message:
+    recent = data.get("recent")
+    if not isinstance(recent, list):
+        recent = []
+    recent.append({"at": now, "level": log_level, "message": str(log_message)[:500]})
+    data["recent"] = recent[-20:]
+
+data["updated_at"] = now
+tmp = ""
+try:
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".iphone_usb_status.", suffix=".tmp", dir=directory)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+except Exception:
+    try:
+        if tmp:
+            os.unlink(tmp)
+    except Exception:
+        pass
+PY
+}
+
+status_fail() {
+  local msg="$1"
+  STATUS_ACTIVE=0
+  status_update active=0 state=error last_error="$msg" current_file="" log="$msg" log_level=ERROR
+}
+
+registry_py() {
+  # DEVICES_FILE(UDID → 별칭·하위 폴더·자동 복사 등)을 읽고 씁니다. 결과는 \x1f(US) 로 구분한 한 줄.
+  [ -n "${DEVICES_FILE:-}" ] || { printf '0\x1f\x1f\x1f1\x1f1\x1f1'; return 0; }
+  command -v python3 >/dev/null 2>&1 || { printf '0\x1f\x1f\x1f1\x1f1\x1f1'; return 0; }
+  MYAGENT_AUTO_SYNC_DEFAULT="${AUTO_SYNC_DEFAULT:-}" python3 - "$DEVICES_FILE" "$@" <<'PY' 2>/dev/null || true
+import datetime, json, os, re, sys, tempfile
+
+path, cmd = sys.argv[1], sys.argv[2]
+
+def load():
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:
+        data = {}
+    if not isinstance(data.get("devices"), dict):
+        data["devices"] = {}
+    cfg = data.get("config")
+    if not isinstance(cfg, dict):
+        cfg = {}
+    cfg.setdefault("enabled", True)
+    cfg.setdefault("auto_sync_default", True)
+    data["config"] = cfg
+    return data
+
+def save(data):
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".iphone_usb_devices.", suffix=".tmp", dir=directory)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+def safe_subfolder(value):
+    text = re.sub(r"[\x00-\x1f\x7f/\\]+", "", str(value or "").strip())
+    text = text.replace("..", ".")
+    text = re.sub(r"[^\w.\- ]+", "", text, flags=re.UNICODE)
+    text = re.sub(r"\s+", "_", text).strip("._-")
+    return text[:64]
+
+def udid_short(udid):
+    short = re.sub(r"[^A-Za-z0-9]", "", str(udid or ""))[:8]
+    return short or "iphone"
+
+def clean(value):
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(value or ""))
+
+now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+data = load()
+
+if cmd == "get":
+    udid = sys.argv[3]
+    entry = data["devices"].get(udid)
+    registered = isinstance(entry, dict)
+    entry = entry if registered else {}
+    alias = clean(entry.get("alias") or "")
+    sub = safe_subfolder(entry.get("subfolder") or "") or safe_subfolder(alias) or udid_short(udid)
+    auto_sync = bool(entry.get("auto_sync", True)) if registered else True
+    override = os.environ.get("MYAGENT_AUTO_SYNC_DEFAULT", "")
+    if override != "":
+        auto_default = override in ("1", "true", "True", "yes", "on")
+    else:
+        auto_default = bool(data["config"].get("auto_sync_default", True))
+    enabled = bool(data["config"].get("enabled", True))
+    print("\x1f".join([
+        "1" if registered else "0", alias, sub, "1" if auto_sync else "0",
+        "1" if enabled else "0", "1" if auto_default else "0",
+    ]))
+elif cmd == "upsert":
+    udid = sys.argv[3]
+    entry = data["devices"].get(udid)
+    if not isinstance(entry, dict):
+        entry = {"alias": "", "subfolder": "", "auto_sync": True, "device_name": "",
+                 "last_seen": None, "last_sync_at": None, "last_copied": 0,
+                 "last_skipped": 0, "last_failed": 0, "last_error": None}
+        entry["registered_at"] = now
+    for item in sys.argv[4:]:
+        if "=" not in item:
+            continue
+        key, value = item.split("=", 1)
+        if key in ("last_copied", "last_skipped", "last_failed"):
+            try:
+                entry[key] = int(value)
+            except ValueError:
+                pass
+        elif key == "auto_sync":
+            entry[key] = value in ("1", "true", "True", "yes", "on")
+        elif key == "last_error":
+            entry[key] = None if value == "__NULL__" else value
+        elif key in ("alias", "subfolder", "device_name", "last_seen", "last_sync_at"):
+            if key == "subfolder":
+                value = safe_subfolder(value)
+            entry[key] = clean(value)
+    if not str(entry.get("subfolder") or "").strip():
+        entry["subfolder"] = safe_subfolder(entry.get("alias") or "") or udid_short(udid)
+    entry["updated_at"] = now
+    data["devices"][udid] = entry
+    save(data)
+    print(entry.get("subfolder", ""))
+PY
+}
 
 # ---------------------------------------------------------------- 4. 잠금 (udev 이벤트가 겹쳐도 한 번에 하나만)
 if ! exec 9>"$LOCK_FILE"; then
@@ -180,6 +423,15 @@ cleanup() {
       rmdir "$MOUNTED_DIR" 2>/dev/null || true
     fi
     MOUNTED_DIR=""
+  fi
+  # 상태 JSON 이 아직 진행 중(active)으로 남아 있으면 실패/완료로 닫아 줍니다 (대시보드가 계속 "복사 중"으로 보지 않게)
+  if [ "${STATUS_ACTIVE:-0}" = "1" ]; then
+    STATUS_ACTIVE=0
+    if [ "$rc" -eq 0 ]; then
+      status_update active=0 state=done finished_at="$(date '+%Y-%m-%dT%H:%M:%S%z')" current_file=""
+    else
+      status_update active=0 state=error last_error="복사 작업이 비정상 종료되었습니다 (코드 $rc)" current_file="" log="복사 작업이 비정상 종료되었습니다 (코드 $rc)" log_level=ERROR
+    fi
   fi
   exit "$rc"
 }
@@ -264,7 +516,7 @@ sync_from_root() {
     return 1
   fi
 
-  local state="${STATE_FILE:-$DEST_DIR/.iphone-usb-sync.state}"
+  local state="$TARGET_STATE"
   local -A STATE_SIZE=() STATE_DEST=()
   if [ -r "$state" ]; then
     local srel ssize sdest stime
@@ -279,12 +531,12 @@ sync_from_root() {
   local new=0 skipped=0 excluded=0 failed=0 bytes=0 fail_streak=0
   local src rel base size rel_dir dest_dir dest dest_rel candidate dsize ext stem n
   local skip_existing state_prev copied_at tmp tsize
+  local -a eligible=()
+  local total_count=0 current_label="" last_status_ts=0
 
+  # 대상 파일 목록을 먼저 모아 전체 개수를 상태 JSON 에 알립니다 (숨김·AppleDouble·AAE 제외).
   while IFS= read -r -d '' src; do
     base="${src##*/}"
-    rel="${src#"$dcim"/}"
-
-    # 숨김 파일(.DS_Store 등)과 AppleDouble(._*) 은 복사하지 않습니다
     case "$base" in
       .*|._*) excluded=$((excluded + 1)); continue ;;
     esac
@@ -293,132 +545,168 @@ sync_from_root() {
         *.aae) excluded=$((excluded + 1)); continue ;;
       esac
     fi
+    eligible+=("$src")
+  done < <(find "$dcim" -type f -print0 2>/dev/null | sort -z)
+  total_count="${#eligible[@]}"
+  log INFO "복사 대상: ${total_count}개 (제외 ${excluded}개)"
 
-    size="$(stat -c '%s' -- "$src" 2>/dev/null || true)"
-    if [ -z "$size" ]; then
-      log WARN "원본을 읽을 수 없습니다: DCIM/$rel (아이폰 연결·잠금 확인)"
-      failed=$((failed + 1)); fail_streak=$((fail_streak + 1))
-      if [ "$fail_streak" -ge 3 ]; then
-        log ERROR "연속 실패로 중단합니다 (아이폰 연결이 끊긴 것 같습니다)"
-        break
+  touch_status_progress() {
+    local force="${1:-0}" now_ts
+    [ -n "${STATUS_FILE:-}" ] || return 0
+    now_ts="$(date +%s)"
+    if [ "$force" = "1" ] || [ "$now_ts" != "$last_status_ts" ]; then
+      last_status_ts="$now_ts"
+      status_update state="copying" total="$total_count" copied="$new" skipped="$skipped" \
+        failed="$failed" current_file="$current_label"
+    fi
+  }
+  touch_status_progress 1
+
+  if [ "${#eligible[@]}" -gt 0 ]; then
+    for src in "${eligible[@]}"; do
+      base="${src##*/}"
+      rel="${src#"$dcim"/}"
+
+      size="$(stat -c '%s' -- "$src" 2>/dev/null || true)"
+      if [ -z "$size" ]; then
+        log WARN "원본을 읽을 수 없습니다: DCIM/$rel (아이폰 연결·잠금 확인)"
+        failed=$((failed + 1)); fail_streak=$((fail_streak + 1))
+        touch_status_progress 1
+        if [ "$fail_streak" -ge 3 ]; then
+          log ERROR "연속 실패로 중단합니다 (아이폰 연결이 끊긴 것 같습니다)"
+          break
+        fi
+        continue
       fi
-      continue
-    fi
 
-    # 저장 위치
-    if [ "$LAYOUT" = "flat" ]; then
-      dest_dir="$DEST_DIR"
-      dest="$DEST_DIR/$base"
-    else
-      rel_dir=""
-      case "$rel" in */*) rel_dir="${rel%/*}" ;; esac
-      if [ -n "$rel_dir" ]; then dest_dir="$DEST_DIR/DCIM/$rel_dir"; else dest_dir="$DEST_DIR/DCIM"; fi
-      dest="$dest_dir/$base"
-    fi
+      # 저장 위치 (대상 루트는 TARGET_DIR — --source 면 DEST_DIR, 기기 모드면 DEST_DIR/<하위 폴더>)
+      if [ "$LAYOUT" = "flat" ]; then
+        dest_dir="$TARGET_DIR"
+        dest="$TARGET_DIR/$base"
+      else
+        rel_dir=""
+        case "$rel" in */*) rel_dir="${rel%/*}" ;; esac
+        if [ -n "$rel_dir" ]; then dest_dir="$TARGET_DIR/DCIM/$rel_dir"; else dest_dir="$TARGET_DIR/DCIM"; fi
+        dest="$dest_dir/$base"
+      fi
 
-    # 1) 기록 파일에 같은 원본·크기로 적혀 있고 그 대상이 그대로 있으면 바로 건너뜀
-    if [ -n "${STATE_SIZE["$rel"]:-}" ] && [ "${STATE_SIZE["$rel"]}" = "$size" ]; then
-      state_prev="${STATE_DEST["$rel"]:-}"
-      if [ -n "$state_prev" ] && [ -f "$DEST_DIR/$state_prev" ]; then
-        dsize="$(stat -c '%s' -- "$DEST_DIR/$state_prev" 2>/dev/null || true)"
-        if [ "$dsize" = "$size" ]; then
-          skipped=$((skipped + 1))
-          continue
+      # 1) 기록 파일에 같은 원본·크기로 적혀 있고 그 대상이 그대로 있으면 바로 건너뜀
+      if [ -n "${STATE_SIZE["$rel"]:-}" ] && [ "${STATE_SIZE["$rel"]}" = "$size" ]; then
+        state_prev="${STATE_DEST["$rel"]:-}"
+        if [ -n "$state_prev" ] && [ -f "$TARGET_DIR/$state_prev" ]; then
+          dsize="$(stat -c '%s' -- "$TARGET_DIR/$state_prev" 2>/dev/null || true)"
+          if [ "$dsize" = "$size" ]; then
+            skipped=$((skipped + 1))
+            touch_status_progress 0
+            continue
+          fi
         fi
       fi
-    fi
 
-    # 2) 대상 자리에 같은 크기의 파일이 이미 있으면 건너뜀.
-    #    이름은 같은데 크기가 다르면 기존 백업을 덮지 않고 IMG_0001.1.HEIC 처럼 새 이름으로 저장.
-    candidate="$dest"
-    skip_existing=0
-    n=1
-    while [ -e "$candidate" ] || [ -L "$candidate" ]; do
-      dsize="$(stat -c '%s' -- "$candidate" 2>/dev/null || true)"
-      if [ "$dsize" = "$size" ]; then
-        skip_existing=1
-        break
+      # 2) 대상 자리에 같은 크기의 파일이 이미 있으면 건너뜀.
+      #    이름은 같은데 크기가 다르면 기존 백업을 덮지 않고 IMG_0001.1.HEIC 처럼 새 이름으로 저장.
+      candidate="$dest"
+      skip_existing=0
+      n=1
+      while [ -e "$candidate" ] || [ -L "$candidate" ]; do
+        dsize="$(stat -c '%s' -- "$candidate" 2>/dev/null || true)"
+        if [ "$dsize" = "$size" ]; then
+          skip_existing=1
+          break
+        fi
+        ext="${base##*.}"; stem="${base%.*}"
+        if [ "$ext" = "$base" ]; then candidate="$dest_dir/${stem}.${n}"; else candidate="$dest_dir/${stem}.${n}.${ext}"; fi
+        n=$((n + 1))
+        if [ "$n" -gt 99 ]; then
+          log WARN "같은 이름 파일이 너무 많아 건너뜁니다: DCIM/$rel"
+          failed=$((failed + 1)); candidate=""
+          break
+        fi
+      done
+      if [ "$skip_existing" = "1" ]; then
+        skipped=$((skipped + 1))
+        touch_status_progress 0
+        continue
       fi
-      ext="${base##*.}"; stem="${base%.*}"
-      if [ "$ext" = "$base" ]; then candidate="$dest_dir/${stem}.${n}"; else candidate="$dest_dir/${stem}.${n}.${ext}"; fi
-      n=$((n + 1))
-      if [ "$n" -gt 99 ]; then
-        log WARN "같은 이름 파일이 너무 많아 건너뜁니다: DCIM/$rel"
-        failed=$((failed + 1)); candidate=""
-        break
+      if [ -z "$candidate" ]; then
+        fail_streak=$((fail_streak + 1))
+        continue
       fi
-    done
-    if [ "$skip_existing" = "1" ]; then
-      skipped=$((skipped + 1))
-      continue
-    fi
-    if [ -z "$candidate" ]; then
-      fail_streak=$((fail_streak + 1))
-      continue
-    fi
-    dest="$candidate"
-    dest_rel="${dest#"$DEST_DIR"/}"
+      dest="$candidate"
+      dest_rel="${dest#"$TARGET_DIR"/}"
 
-    if [ "$DRY_RUN" = "1" ]; then
-      log INFO "[dry-run] 복사 예정: DCIM/$rel → $dest_rel ($size bytes)"
+      if [ "$DRY_RUN" = "1" ]; then
+        log INFO "[dry-run] 복사 예정: DCIM/$rel → $dest_rel ($size bytes)"
+        new=$((new + 1)); bytes=$((bytes + size))
+        current_label="DCIM/$rel"
+        touch_status_progress 1
+        continue
+      fi
+
+      if ! mkdir -p -- "$dest_dir"; then
+        log WARN "폴더를 만들지 못했습니다: $dest_dir"
+        failed=$((failed + 1)); fail_streak=$((fail_streak + 1))
+        touch_status_progress 1
+        if [ "$fail_streak" -ge 3 ]; then log ERROR "연속 실패로 중단합니다"; break; fi
+        continue
+      fi
+
+      # 숨김 .part 로 끝까지 받은 뒤에만 본 이름으로 rename (사진 스캔은 .part 확장자를 무시)
+      current_label="DCIM/$rel"
+      touch_status_progress 1
+      tmp="$dest_dir/.${dest##*/}.part"
+      CURRENT_TMP="$tmp"
+      rm -f -- "$tmp" 2>/dev/null || true
+      if ! cp -p -- "$src" "$tmp" 2>/dev/null; then
+        log WARN "복사 실패: DCIM/$rel (아이폰 연결 확인)"
+        rm -f -- "$tmp" 2>/dev/null || true
+        CURRENT_TMP=""
+        failed=$((failed + 1)); fail_streak=$((fail_streak + 1))
+        touch_status_progress 1
+        if [ "$fail_streak" -ge 3 ]; then
+          log ERROR "연속 실패로 중단합니다 (아이폰 연결이 끊긴 것 같습니다)"
+          break
+        fi
+        continue
+      fi
+      tsize="$(stat -c '%s' -- "$tmp" 2>/dev/null || true)"
+      if [ "$tsize" != "$size" ]; then
+        log WARN "복사된 크기가 원본과 다릅니다: DCIM/$rel ($tsize != $size)"
+        rm -f -- "$tmp" 2>/dev/null || true
+        CURRENT_TMP=""
+        failed=$((failed + 1)); fail_streak=$((fail_streak + 1))
+        touch_status_progress 1
+        if [ "$fail_streak" -ge 3 ]; then log ERROR "연속 실패로 중단합니다"; break; fi
+        continue
+      fi
+      if ! mv -f -- "$tmp" "$dest"; then
+        log WARN "파일 이름을 바꾸지 못했습니다: $dest"
+        rm -f -- "$tmp" 2>/dev/null || true
+        CURRENT_TMP=""
+        failed=$((failed + 1)); fail_streak=$((fail_streak + 1))
+        touch_status_progress 1
+        continue
+      fi
+      CURRENT_TMP=""
+      fail_streak=0
       new=$((new + 1)); bytes=$((bytes + size))
-      continue
-    fi
+      log INFO "복사: DCIM/$rel → $dest_rel ($size bytes)"
 
-    if ! mkdir -p -- "$dest_dir"; then
-      log WARN "폴더를 만들지 못했습니다: $dest_dir"
-      failed=$((failed + 1)); fail_streak=$((fail_streak + 1))
-      if [ "$fail_streak" -ge 3 ]; then log ERROR "연속 실패로 중단합니다"; break; fi
-      continue
-    fi
-
-    # 숨김 .part 로 끝까지 받은 뒤에만 본 이름으로 rename (사진 스캔은 .part 확장자를 무시)
-    tmp="$dest_dir/.${dest##*/}.part"
-    CURRENT_TMP="$tmp"
-    rm -f -- "$tmp" 2>/dev/null || true
-    if ! cp -p -- "$src" "$tmp" 2>/dev/null; then
-      log WARN "복사 실패: DCIM/$rel (아이폰 연결 확인)"
-      rm -f -- "$tmp" 2>/dev/null || true
-      CURRENT_TMP=""
-      failed=$((failed + 1)); fail_streak=$((fail_streak + 1))
-      if [ "$fail_streak" -ge 3 ]; then
-        log ERROR "연속 실패로 중단합니다 (아이폰 연결이 끊긴 것 같습니다)"
-        break
+      copied_at="$(date '+%Y-%m-%dT%H:%M:%S%z')"
+      if ! printf '%s\t%s\t%s\t%s\n' "$rel" "$size" "$dest_rel" "$copied_at" >> "$state" 2>/dev/null; then
+        log WARN "기록 파일에 쓰지 못했습니다: $state"
       fi
-      continue
-    fi
-    tsize="$(stat -c '%s' -- "$tmp" 2>/dev/null || true)"
-    if [ "$tsize" != "$size" ]; then
-      log WARN "복사된 크기가 원본과 다릅니다: DCIM/$rel ($tsize != $size)"
-      rm -f -- "$tmp" 2>/dev/null || true
-      CURRENT_TMP=""
-      failed=$((failed + 1)); fail_streak=$((fail_streak + 1))
-      if [ "$fail_streak" -ge 3 ]; then log ERROR "연속 실패로 중단합니다"; break; fi
-      continue
-    fi
-    if ! mv -f -- "$tmp" "$dest"; then
-      log WARN "파일 이름을 바꾸지 못했습니다: $dest"
-      rm -f -- "$tmp" 2>/dev/null || true
-      CURRENT_TMP=""
-      failed=$((failed + 1)); fail_streak=$((fail_streak + 1))
-      continue
-    fi
-    CURRENT_TMP=""
-    fail_streak=0
-    new=$((new + 1)); bytes=$((bytes + size))
-    log INFO "복사: DCIM/$rel → $dest_rel ($size bytes)"
-
-    copied_at="$(date '+%Y-%m-%dT%H:%M:%S%z')"
-    if ! printf '%s\t%s\t%s\t%s\n' "$rel" "$size" "$dest_rel" "$copied_at" >> "$state" 2>/dev/null; then
-      log WARN "기록 파일에 쓰지 못했습니다: $state"
-    fi
-    STATE_SIZE["$rel"]="$size"
-    STATE_DEST["$rel"]="$dest_rel"
-  done < <(find "$dcim" -type f -print0 2>/dev/null | sort -z)
+      STATE_SIZE["$rel"]="$size"
+      STATE_DEST["$rel"]="$dest_rel"
+      current_label=""
+      touch_status_progress 1
+    done
+  fi
 
   RESULT_NEW=$new; RESULT_SKIPPED=$skipped; RESULT_EXCLUDED=$excluded
   RESULT_FAILED=$failed; RESULT_BYTES=$bytes
   log INFO "복사 결과: 새 파일 ${new}개 (${bytes} bytes), 이미 있음 ${skipped}개, 제외 ${excluded}개, 실패 ${failed}개"
+  touch_status_progress 1
   if [ "$failed" -eq 0 ]; then return 0; else return 1; fi
 }
 
@@ -473,6 +761,20 @@ wait_for_udids() {
     if [ "$SECONDS" -ge "$deadline" ]; then return 1; fi
     sleep 1
   done
+}
+
+device_name_for() {
+  # ideviceinfo 로 기기 이름을 읽습니다. 도구가 없거나 잠겨 있으면 "iPhone" 으로 대신합니다.
+  local udid="$1" name=""
+  if command -v ideviceinfo >/dev/null 2>&1; then
+    if command -v timeout >/dev/null 2>&1; then
+      name="$(timeout 5 ideviceinfo -u "$udid" -k DeviceName 2>/dev/null | tr -d '\r\n' | head -c 80 || true)"
+    else
+      name="$(ideviceinfo -u "$udid" -k DeviceName 2>/dev/null | tr -d '\r\n' | head -c 80 || true)"
+    fi
+  fi
+  [ -n "$name" ] || name="iPhone"
+  printf '%s' "$name"
 }
 
 LAST_PAIR_ERROR=""
@@ -531,15 +833,40 @@ mount_iphone() {
 # ---------------------------------------------------------------- 10. 실행
 main() {
   log INFO "시작 (DEST_DIR=$DEST_DIR, LAYOUT=$LAYOUT, DRY_RUN=$DRY_RUN)"
+
+  # 대시보드 상태용: 지금 usbmuxd 에 보이는 기기 목록
+  if command -v idevice_id >/dev/null 2>&1; then
+    CONNECTED_UDIDS_STR="$(collect_udids || true)"
+  fi
+  STATUS_SET_CONNECTED=1
+  status_update active=1 state=waiting pid=$$ udid="" device_name="" alias="" subfolder="" \
+    total=0 copied=0 skipped=0 failed=0 current_file="" last_error=__NULL__ dry_run="$DRY_RUN" \
+    log="시작 (DRY_RUN=$DRY_RUN)"
+  STATUS_ACTIVE=1
+
   check_dest
 
-  # (A) --source: 마운트 없이 로컬 폴더의 DCIM 으로 복사 로직만 시험
+  # (A) --source: 마운트 없이 로컬 폴더의 DCIM 으로 복사 로직만 시험 (기존 단일 폴더 구조 그대로)
   if [ -n "${SOURCE_DIR:-}" ]; then
     if [ ! -d "$SOURCE_DIR" ]; then die "--source 경로가 없습니다: $SOURCE_DIR" 2; fi
     log INFO "수동/시험 모드: 마운트 없이 $SOURCE_DIR 에서 복사합니다"
+    TARGET_DIR="$DEST_DIR"
+    TARGET_STATE="${STATE_FILE:-$DEST_DIR/.iphone-usb-sync.state}"
     local rc=0
     sync_from_root "$SOURCE_DIR" || rc=$?
-    run_index
+    local end_iso; end_iso="$(date '+%Y-%m-%dT%H:%M:%S%z')"
+    if [ "$RESULT_NEW" -gt 0 ]; then
+      status_update state="indexing" current_file=""
+      run_index
+    fi
+    STATUS_ACTIVE=0
+    if [ "$rc" -eq 0 ]; then
+      status_update active=0 state="done" last_sync_at="$end_iso" finished_at="$end_iso" current_file="" \
+        log="복사 완료: 새 파일 ${RESULT_NEW}개, 건너뜀 ${RESULT_SKIPPED}개" log_level=INFO
+    else
+      status_update active=0 state="error" last_error="복사 실패 (코드 $rc)" current_file="" \
+        log="복사 실패 (코드 $rc)" log_level=ERROR
+    fi
     exit "$rc"
   fi
 
@@ -553,33 +880,98 @@ main() {
   fi
 
   local udids=""
-  if ! udids="$(wait_for_udids)"; then
+  if [ -n "${CLI_UDID:-}" ]; then
+    udids="$CLI_UDID"
+  elif ! udids="$(wait_for_udids)"; then
     log INFO "usbmuxd 에 보이는 iOS 기기가 없습니다 (${DEVICE_WAIT_SECONDS}초 기다림) — AirPods·키보드 같은 다른 Apple USB 기기일 수 있습니다"
+    STATUS_ACTIVE=0
+    status_update active=0 state="idle" current_file="" log="연결된 iOS 기기 없음" log_level=INFO
     exit 0
   fi
+  CONNECTED_UDIDS_STR="$udids"
 
-  local total_new=0 total_failed=0 total_rc=0 udid brc mnt
+  local total_new=0 total_failed=0 total_copied=0 total_skipped=0 total_rc=0 udid brc mnt
+  local device_name reg_info registered alias subfolder auto_sync enabled auto_default
+  local now_iso dev_err
   while IFS= read -r udid; do
     [ -n "$udid" ] || continue
     log INFO "아이폰 감지: $udid"
 
+    device_name="$(device_name_for "$udid")"
+    reg_info="$(registry_py get "$udid" "$device_name")"
+    IFS=$'\x1f' read -r registered alias subfolder auto_sync enabled auto_default <<< "$reg_info"
+    registered="${registered:-0}"; alias="${alias:-}"; subfolder="${subfolder:-}"
+    auto_sync="${auto_sync:-1}"; enabled="${enabled:-1}"; auto_default="${auto_default:-1}"
+
+    if [ "$enabled" != "1" ]; then
+      log INFO "USB 자동 복사가 꺼져 있어 건너뜁니다: $udid"
+      continue
+    fi
+
+    now_iso="$(date '+%Y-%m-%dT%H:%M:%S%z')"
+    if [ "$registered" != "1" ]; then
+      if [ "$auto_default" = "1" ]; then
+        subfolder="$(registry_py upsert "$udid" device_name="$device_name" last_seen="$now_iso")"
+        registered=1; auto_sync=1
+        log INFO "새 기기를 등록했습니다: $udid ($device_name) → $DEST_DIR/${subfolder:-} "
+      else
+        log INFO "등록되지 않은 기기이고 새 기기 자동 복사가 꺼져 있어 건너뜁니다: $udid ($device_name)"
+        continue
+      fi
+    else
+      registry_py upsert "$udid" device_name="$device_name" last_seen="$now_iso" >/dev/null
+    fi
+
+    if [ "$AUTO_TRIGGER" = "1" ] && [ "$auto_sync" != "1" ]; then
+      log INFO "이 기기는 자동 복사가 꺼져 있어 건너뜁니다: ${alias:-$device_name} ($udid)"
+      status_update log="자동 복사 꺼짐 — 건너뜀: ${alias:-$device_name}" log_level=INFO
+      continue
+    fi
+
+    status_update udid="$udid" device_name="$device_name" alias="$alias" subfolder="$subfolder" \
+      state="mounting" current_file="" total=0 copied=0 skipped=0 failed=0 dry_run="$DRY_RUN" \
+      log="아이폰 연결 준비: ${alias:-$device_name}" log_level=INFO
+    log INFO "아이폰 마운트 준비: ${alias:-$device_name} ($udid → $DEST_DIR/$subfolder)"
+
     if ! validate_device "$udid"; then
-      log ERROR "아이폰($udid)을(를) 사용할 수 없습니다 — 잠금을 해제하고 '이 컴퓨터 신뢰'를 눌러 주세요."
+      dev_err="아이폰($udid)을(를) 사용할 수 없습니다 — 잠금을 해제하고 '이 컴퓨터 신뢰'를 눌러 주세요."
+      log ERROR "$dev_err"
       log ERROR "  · 처음 연결이라면 먼저 페어링: idevicepair -u $udid pair  (그다음 폰 화면에서 '신뢰')"
       log ERROR "  · 응답: ${LAST_PAIR_ERROR:-없음}"
+      registry_py upsert "$udid" last_error="$dev_err" >/dev/null
+      status_update state="error" last_error="$dev_err" log="$dev_err" log_level=ERROR
       total_rc=2
       continue
     fi
 
     if ! mount_iphone "$udid"; then
       if [ "$total_rc" -eq 0 ]; then total_rc=1; fi
+      registry_py upsert "$udid" last_error="ifuse 로 아이폰을 마운트하지 못했습니다 (잠금 해제 확인)" >/dev/null
+      status_update state="error" last_error="ifuse 마운트 실패" log="아이폰 마운트 실패: ${alias:-$device_name}" log_level=ERROR
       continue
     fi
     mnt="$MOUNTED_DIR"
+
+    TARGET_DIR="$DEST_DIR/$subfolder"
+    TARGET_STATE="$TARGET_DIR/.iphone-usb-sync.state"
+    if [ "$DRY_RUN" != "1" ]; then mkdir -p -- "$TARGET_DIR" 2>/dev/null || true; fi
     brc=0
     sync_from_root "$mnt" || brc=$?
     total_new=$((total_new + RESULT_NEW))
+    total_copied=$((total_copied + RESULT_NEW))
+    total_skipped=$((total_skipped + RESULT_SKIPPED))
     total_failed=$((total_failed + RESULT_FAILED))
+
+    now_iso="$(date '+%Y-%m-%dT%H:%M:%S%z')"
+    dev_err=""
+    if [ "$RESULT_FAILED" -gt 0 ]; then
+      dev_err="일부 파일을 복사하지 못했습니다 (실패 ${RESULT_FAILED}개)"
+    fi
+    registry_py upsert "$udid" last_sync_at="$now_iso" last_copied="$RESULT_NEW" \
+      last_skipped="$RESULT_SKIPPED" last_failed="$RESULT_FAILED" \
+      last_error="${dev_err:-__NULL__}" >/dev/null
+    status_update last_sync_at="$now_iso" log="복사 결과 (${alias:-$device_name}): 새 파일 ${RESULT_NEW}개, 건너뜀 ${RESULT_SKIPPED}개, 실패 ${RESULT_FAILED}개" \
+      log_level="$([ "$RESULT_FAILED" -eq 0 ] && echo INFO || echo WARN)"
     if [ "$brc" -ne 0 ] && [ "$total_rc" -eq 0 ]; then total_rc=$brc; fi
 
     unmount_dir "$mnt"
@@ -589,7 +981,21 @@ main() {
   done <<< "$udids"
 
   RESULT_NEW=$total_new
-  run_index
+  if [ "$total_new" -gt 0 ]; then
+    status_update state="indexing" current_file="" log="사진 인덱스 실행 (새 파일 ${total_new}개)" log_level=INFO
+    run_index
+  fi
+
+  now_iso="$(date '+%Y-%m-%dT%H:%M:%S%z')"
+  STATUS_ACTIVE=0
+  if [ "$total_rc" -ne 0 ]; then
+    status_update active=0 state="error" current_file="" \
+      last_error="일부 기기를 복사하지 못했습니다 (코드 $total_rc)" \
+      log="복사 실패 (코드 $total_rc)" log_level=ERROR
+  else
+    status_update active=0 state="done" last_sync_at="$now_iso" finished_at="$now_iso" current_file="" \
+      log="복사 완료: 새 파일 ${total_new}개, 건너뜀 ${total_skipped}개" log_level=INFO
+  fi
 
   if [ "$total_failed" -gt 0 ]; then
     log WARN "일부 파일을 복사하지 못했습니다 (실패 ${total_failed}개) — 다음 연결 때 다시 시도합니다"

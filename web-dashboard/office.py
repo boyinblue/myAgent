@@ -33,6 +33,7 @@ import photo_index as pix
 import photo_share
 import photo_stt
 import photos
+import iphone_usb
 
 NAP_SECONDS = 5 * 60       # 작업이 끝난 뒤 자리에서 자는 시간
 LINGER_SECONDS = 20        # 몇 초 만에 끝나는 작업도 화면에 보이도록, 끝난 뒤 이만큼은 작업 중으로 봅니다
@@ -291,6 +292,29 @@ def _porter(conn):
             "SELECT MAX(uploaded_at), COALESCE(SUM(uploaded_at >= ?), 0) FROM phone_uploads", (since,)).fetchone()
     last = _epoch(last) if last else 0.0
 
+    # 1) USB 자동 복사가 진행 중이면 가장 먼저 보여 줍니다 (마운트 · 복사 · 인덱싱).
+    #    iphone_usb 는 STATUS_FILE 과 짧게 캐시된 연결 확인만 읽으므로 office 폴링을 막지 않습니다.
+    try:
+        usb = iphone_usb.get_porter_usb_status() or {}
+    except Exception:
+        usb = {}
+    usb_state = usb.get("state") or ""
+    if usb.get("active") and usb_state in ("mounting", "copying", "indexing"):
+        name = usb.get("display_name") or "iPhone"
+        if usb_state == "copying":
+            done = int(usb.get("copied") or 0) + int(usb.get("skipped") or 0) + int(usb.get("failed") or 0)
+            total = int(usb.get("total") or 0)
+            detail = f"USB 복사 중 ({name})"
+            if total > 0:
+                detail += f" · {done}/{total}장"
+            elif usb.get("current_file"):
+                detail += f" · {usb['current_file']}"
+        elif usb_state == "indexing":
+            detail = f"USB 인덱싱 중 ({name})"
+        else:
+            detail = f"USB 연결 중 ({name})"
+        return True, (_epoch(usb.get("updated_at")) or time.time()), detail
+
     # phone_uploads 에는 다 받은 뒤에만 기록이 남으므로, 큰 파일을 오래 받는 중이거나 이미 받은 사진(already)을
     # 확인하는 동안에도 Porter 가 작업 중이도록 phone_upload 가 세는 진행 중 개수·마지막 활동 시각을 함께 봅니다.
     # phone_upload 는 이 모듈(office)을 import 하므로, 순환 import 를 피해 쓸 때 가져옵니다.
@@ -302,11 +326,27 @@ def _porter(conn):
         pass
     in_flight = int(activity.get("in_flight") or 0)
     last = max(last, float(activity.get("last_activity") or 0.0))
-    busy = in_flight > 0 or time.time() - last < 60
     if in_flight > 0:
         detail = f"{in_flight}개 받는 중" + (f" · 오늘 {today:,}개" if today else "")
-    else:
-        detail = f"오늘 {today:,}개 받음" if today else ""
+        return True, last, detail
+
+    # 2) USB 아이폰이 연결만 되어 있으면(대기 / 방금 복사 완료) Porter 가 자리에 앉아 기다립니다.
+    connected = usb.get("connected") or []
+    if connected:
+        synced_udid = usb.get("udid") or ""
+        conn_udids = [c.get("udid") for c in connected if isinstance(c, dict)]
+        if usb_state == "done" and synced_udid and synced_udid in conn_udids:
+            name = usb.get("status_name") or usb.get("display_name") or "iPhone"
+            copied = int(usb.get("copied") or 0)
+            detail = f"USB 복사 완료 ({name})" + (f" · {copied}장" if copied > 0 else "")
+        else:
+            name = usb.get("connected_name") or usb.get("display_name") or "iPhone"
+            detail = f"USB 연결됨 ({name})"
+        return True, max(last, time.time()), detail
+
+    # 3) 기존 Wi-Fi 업로드 기준 그대로
+    busy = time.time() - last < 60
+    detail = f"오늘 {today:,}개 받음" if today else ""
     return busy, last, detail
 
 

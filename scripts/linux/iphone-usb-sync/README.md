@@ -55,6 +55,33 @@ sudo bash scripts/linux/iphone-usb-sync/install.sh
 
 > 잠금 상태에서는 `idevicepair validate` 가 실패하고 서비스가 "잠금 해제·신뢰" 안내를 남긴 뒤 끝납니다. 잠금 해제 후 다시 꽂거나 `iphone-usb-sync.sh` 를 직접 실행하세요.
 
+## 여러 기기(UDID) · 대시보드 제어
+
+아이폰마다 고유한 `UDID` 가 있어, 남편·와이프 아이폰을 각각 다른 하위 폴더에 저장합니다.
+
+```
+/mnt/ssd/iPhone_USB/
+├── iphone_a/         ← UDID 00008110… 의 하위 폴더 (대시보드에서 별칭·폴더 이름 변경 가능)
+│   ├── DCIM/100APPLE/IMG_0001.HEIC
+│   └── .iphone-usb-sync.state
+└── iphone_b/         ← UDID 00008030… (자동 복사 꺼 두면 udev 자동 실행에서 건너뜀)
+```
+
+- 기기 등록부·진행 상태는 `REPO_DIR/data/` 아래 `iphone_usb_devices.json` · `iphone_usb_status.json` 에 원자적으로 기록됩니다
+  (`.gitignore` 됨). `DEVICES_FILE` · `STATUS_FILE` 로 위치를 바꿀 수 있습니다.
+- 대시보드 **Settings → 📱 iPhone USB 자동 복사** (관리자 전용)에서 기기별 **별칭 · 저장 하위 폴더 · 자동 복사 ON/OFF**,
+  **지금 복사 / 미리보기(dry-run)**, 전역 켜기/끄기, 새 기기 자동 복사 기본값을 관리합니다.
+  진행 중이면 Porter 가 `USB 복사 중 (내 iPhone) · 12/80장` 처럼 실시간으로 보여 줍니다.
+- `AUTO_TRIGGER=1` (systemd 서비스에 설정) 인 udev 자동 실행에서는 `auto_sync: false` 인 기기를 건너뜁니다.
+  대시보드의 수동 복사(`--udid`, `AUTO_TRIGGER=0`)는 꺼 두어도 실행됩니다.
+- 새 기기는 `auto_sync_default` 가 켜져 있으면 자동 등록되어 `DEST_DIR/<UDID 앞 8자리>/` 에 저장되고,
+  꺼져 있으면 건너뜁니다. 등록은 수동 `iphone-usb-sync.sh --udid <UDID>` 로도 할 수 있습니다.
+- 상태 JSON(`iphone_usb_status.json`): `connected_devices`, `active`, `udid`, `device_name`, `alias`, `state`
+  (`idle`·`waiting`·`mounting`·`copying`·`indexing`·`error`·`done`), `total`, `copied`, `skipped`, `failed`,
+  `current_file`, `updated_at`, `last_error`, `last_sync_at`, `recent`(최근 20줄).
+- 기존에 설치한 라즈베리파이에서는 스크립트를 새로 설치해야 `/usr/local/bin/iphone-usb-sync.sh` 와 서비스의
+  `AUTO_TRIGGER=1` 이 반영됩니다: `sudo bash scripts/linux/iphone-usb-sync/install.sh` (기존 `/etc` 설정은 유지).
+
 ## 설정 (`/etc/myagent-iphone-sync.conf`)
 
 처음 설치하면 `myagent-iphone-sync.conf.example` 이 복사됩니다. 주요 항목:
@@ -74,6 +101,10 @@ sudo bash scripts/linux/iphone-usb-sync/install.sh
 | `INDEX_MEDIA` | `""` | 특정 매체만 스캔(예: `SSD`). 비우면 config.json 의 모든 매체 |
 | `INDEX_CMD` | `""` | scan 대신 직접 실행할 명령 (선택) |
 | `DRY_RUN` | `0` | `1` 이면 복사 없이 목록만 |
+| `AUTO_TRIGGER` | `0` | `1` 이면 udev 자동 실행 — `auto_sync: false` 기기는 건너뜀 (서비스에 설정됨) |
+| `AUTO_SYNC_DEFAULT` | `""` | 새 기기 자동 복사 기본값. 비우면 대시보드 설정(`config.auto_sync_default`) |
+| `DEVICES_FILE` | `REPO_DIR/data/iphone_usb_devices.json` | UDID 별 별칭·하위 폴더·자동 복사 설정 |
+| `STATUS_FILE` | `REPO_DIR/data/iphone_usb_status.json` | 진행 상태 JSON (대시보드·Porter 가 읽음) |
 
 설정을 바꾼 뒤 서비스 재시작은 필요 없습니다(꽂을 때마다 새로 읽음). 환경 변수는 설정 파일보다 우선합니다:
 
@@ -86,8 +117,9 @@ sudo DEST_DIR=/mnt/ssd/iPhone_USB RUN_INDEX=0 /usr/local/bin/iphone-usb-sync.sh 
 아이폰을 연결한 상태에서:
 
 ```bash
-/usr/local/bin/iphone-usb-sync.sh --dry-run   # 무엇을 복사할지만 출력
-/usr/local/bin/iphone-usb-sync.sh             # 실제 복사 + 인덱스
+/usr/local/bin/iphone-usb-sync.sh --dry-run      # 무엇을 복사할지만 출력
+/usr/local/bin/iphone-usb-sync.sh                # 연결된 모든 아이폰 복사 + 인덱스
+/usr/local/bin/iphone-usb-sync.sh --udid <UDID>  # 특정 기기만 복사
 ```
 
 아이폰 없이 복사 로직만 시험하려면:
@@ -120,10 +152,13 @@ systemctl status myagent-iphone-sync.service
 ```
 /mnt/ssd/
 ├── iPhone/          ← Wi-Fi·ngrok 업로드(아이폰 앱)가 <기기>/<연>/<월>/ 에 저장
-└── iPhone_USB/      ← 이 스크립트가 DCIM 구조 그대로 저장
-    ├── DCIM/100APPLE/IMG_0001.HEIC
-    ├── DCIM/100APPLE/IMG_0002.MOV
-    └── .iphone-usb-sync.state
+└── iPhone_USB/      ← 이 스크립트가 기기(UDID) 별 하위 폴더에 DCIM 구조 그대로 저장
+    ├── iphone_a/    ← UDID 별 폴더 (별칭 또는 UDID 앞 8자리)
+    │   ├── DCIM/100APPLE/IMG_0001.HEIC
+    │   ├── DCIM/100APPLE/IMG_0002.MOV
+    │   └── .iphone-usb-sync.state
+    └── iphone_b/
+        └── …
 ```
 
 - `photo_index.py` 는 `/mnt/ssd` 전체를 스캔하므로 복사 후 새 사진이 대시보드에 나타납니다.

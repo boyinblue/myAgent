@@ -1408,6 +1408,54 @@
     .wol-actions .wol-wake { background: #0f766e; }
     #wolNote { display: block; margin-top: 8px; min-height: 16px; font-size: 12px; }
 
+    /* Settings 탭: 📱 iPhone USB 자동 복사 (static/iphone_usb.js) */
+    .usb-panel { margin: 0 30px 24px; padding: 16px; border: 1px solid #e2e8f0; border-radius: 8px; background: #fff; font-size: 14px; color: #1f2937; }
+    .usb-panel .sub { color: #64748b; font-size: 12px; }
+    .usb-panel .bad { color: #b91c1c; }
+    .usb-panel .ok { color: #047857; }
+    .usb-top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-bottom: 10px; }
+    .usb-badge { display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #e2e8f0; color: #475569; white-space: nowrap; }
+    .usb-badge.on { background: #dcfce7; color: #166534; }
+    .usb-badge.working { background: #dbeafe; color: #1d4ed8; }
+    .usb-badge.bad { background: #fee2e2; color: #b91c1c; }
+    .usb-panel .usb-toggle { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; font-size: 13px; cursor: pointer; }
+    .usb-panel .usb-toggle input { width: 17px; height: 17px; accent-color: #4f46e5; cursor: pointer; }
+    .usb-top .usb-sync { margin-left: auto; padding: 8px 14px; font-size: 13px; background: #0f766e; }
+    .usb-top .usb-sync:disabled { background: #94a3b8; cursor: not-allowed; }
+    .usb-hint { margin: 8px 0; padding: 10px 12px; border: 1px solid #fde68a; border-radius: 6px; background: #fffbeb; font-size: 12px; line-height: 1.7; color: #78350f; }
+    .usb-hint code { display: inline-block; padding: 1px 6px; border-radius: 4px; background: #fef3c7; font-size: 12px; word-break: break-all; }
+    #usbStatusLine { display: block; margin: 4px 0 10px; min-height: 16px; }
+    .usb-devices { display: grid; gap: 10px; }
+    .usb-device { border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px; background: #f8fafc; }
+    .usb-device.connected { border-color: #86efac; background: #f0fdf4; }
+    .usb-device-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-bottom: 8px; }
+    .usb-device-name { font-size: 14px; color: #0f172a; }
+    .usb-chips { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+    .usb-chip { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: #e2e8f0; color: #475569; }
+    .usb-chip.on { background: #dcfce7; color: #166534; }
+    .usb-chip.off { background: #f1f5f9; color: #64748b; }
+    .usb-chip.new { background: #e0e7ff; color: #3730a3; }
+    .usb-udid { margin-left: auto; font-size: 11px; color: #64748b; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .usb-device-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 8px 10px; align-items: end; }
+    .usb-device-grid label { display: block; font-size: 12px; font-weight: 600; color: #334155; }
+    .usb-device-grid input[type="text"] { display: block; width: 100%; margin-top: 4px; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 14px; background: #fff; }
+    .usb-device-grid input[type="text"]:focus { outline: none; border-color: #6366f1; box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.15); }
+    .usb-device-grid .usb-auto { padding-bottom: 8px; white-space: nowrap; }
+    .usb-device-meta { margin-top: 8px; font-size: 12px; color: #64748b; }
+    .usb-device-meta.bad { color: #b91c1c; }
+    .usb-device-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    .usb-device-actions button { padding: 7px 12px; font-size: 13px; }
+    .usb-device-actions .usb-save { background: #4f46e5; }
+    .usb-device-actions .usb-sync-one { background: #0f766e; }
+    .usb-device-actions .usb-dry { background: #64748b; }
+    .usb-device-actions button:disabled { background: #94a3b8; cursor: not-allowed; }
+    #usbNote { display: block; margin-top: 8px; min-height: 16px; font-size: 12px; }
+    .usb-recent { margin-top: 10px; border-top: 1px solid #e2e8f0; padding-top: 8px; }
+    .usb-recent summary { cursor: pointer; font-weight: 600; font-size: 13px; color: #475569; }
+    .usb-recent ul { margin: 8px 0 0; padding-left: 18px; font-size: 12px; color: #334155; display: grid; gap: 4px; }
+    .usb-recent li.warn { color: #92400e; }
+    .usb-recent li.bad { color: #b91c1c; }
+
     .calendar-header {
       display: flex;
       align-items: center;
@@ -1851,6 +1899,14 @@
       #tab-settings .wol-advanced-grid label:first-child { grid-column: 1 / -1; }
       #tab-settings .wol-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
       #tab-settings .wol-actions button { width: 100%; min-width: 0; padding: 9px 6px; font-size: 13px; white-space: nowrap; }
+      /* Settings 탭 📱 iPhone USB 자동 복사: 좁은 화면에서 한 줄씩 */
+      #tab-settings .usb-panel { margin: 0 30px 20px; padding: 12px; }
+      #tab-settings .usb-top .usb-sync { margin-left: 0; width: 100%; }
+      #tab-settings .usb-device-grid { grid-template-columns: 1fr; }
+      #tab-settings .usb-device-grid input[type="text"] { font-size: 16px; }   /* iOS 는 16px 미만 입력칸에 포커스하면 화면을 확대합니다 */
+      #tab-settings .usb-device-actions { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+      #tab-settings .usb-device-actions button { width: 100%; min-width: 0; padding: 8px 4px; font-size: 12px; white-space: nowrap; }
+      #tab-settings .usb-udid { margin-left: 0; }
       .hide-candidates-panel { margin: 0 10px 12px; padding: 10px 12px; }
     }
 
@@ -2402,6 +2458,28 @@
       </div>
       {% if is_admin_user %}
       <div class="tab-heading" style="padding-top:8px;">
+        <h3>📱 iPhone USB 자동 복사</h3>
+        <p>아이폰을 USB로 연결하면 새 사진·동영상만 골라 사진 SSD로 자동 복사합니다. 기기마다 UDID로 구분해 별칭·저장 폴더·자동 복사를 따로 정합니다.</p>
+      </div>
+      <div class="usb-panel" id="iphoneUsbPanel">
+        <div class="usb-top">
+          <span id="usbBadge" class="usb-badge">확인 중...</span>
+          <label class="usb-toggle" for="usbEnabled"><input type="checkbox" id="usbEnabled"> USB 자동 복사 켜기</label>
+          <label class="usb-toggle" for="usbAutoDefault"><input type="checkbox" id="usbAutoDefault"> 새 기기 자동 복사</label>
+          <button type="button" id="usbSyncAllBtn" class="usb-sync" disabled>🔄 지금 전체 복사</button>
+        </div>
+        <div id="usbInstallHint" class="usb-hint" style="display:none;"></div>
+        <div id="usbStatusLine" class="sub" role="status"></div>
+        <div id="usbDevices" class="usb-devices"><p class="sub">불러오는 중...</p></div>
+        <div id="usbNote" class="sub" role="status"></div>
+        <details class="usb-recent">
+          <summary>최근 기록</summary>
+          <ul id="usbRecent"><li class="sub">최근 기록이 없습니다.</li></ul>
+        </details>
+      </div>
+      {% endif %}
+      {% if is_admin_user %}
+      <div class="tab-heading" style="padding-top:8px;">
         <h3>👥 사용자 계정 관리</h3>
         <p>대시보드에 로그인할 수 있는 계정을 만들고 관리합니다. 비밀번호는 단방향 해시로만 저장되며 화면·저장소에 남지 않습니다.</p>
       </div>
@@ -2627,6 +2705,7 @@
       loadCrawlProgress();
       window.backupPanel.open();
       window.wolPanel.open();
+      if (window.iphoneUsbPanel) window.iphoneUsbPanel.open();
       if (document.getElementById('userAdminPanel')) loadUsers();
     }
   }
@@ -8233,6 +8312,7 @@
 <script src="{{ url_for('static', filename='history.js') }}"></script>
 <script src="{{ url_for('static', filename='backup.js') }}"></script>
 <script src="{{ url_for('static', filename='wol.js') }}"></script>
+<script src="{{ url_for('static', filename='iphone_usb.js') }}"></script>
 <script>showTabFromUrl();  // history.js·backup.js 가 준비된 뒤에 주소의 탭을 엽니다</script>
 <script type="module" src="{{ url_for('static', filename='office.js') }}"></script>
 </body>

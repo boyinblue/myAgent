@@ -9,6 +9,8 @@ ConditionPathExists=/usr/local/bin/iphone-usb-sync.sh
 Type=oneshot
 # install.sh 가 현재 사용자 계정으로 바꿔 설치합니다
 User=@SERVICE_USER@
+# udev(케이블 연결) 자동 실행임을 알려, 대시보드에서 '자동 복사'를 꺼 둔 기기는 건너뛰게 합니다
+Environment="AUTO_TRIGGER=1"
 ExecStart=/usr/local/bin/iphone-usb-sync.sh
 # 첫 연결에 사진·동영상이 많으면 오래 걸릴 수 있어 넉넉히 잡습니다
 TimeoutStartSec=1800

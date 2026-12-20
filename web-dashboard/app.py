@@ -111,7 +111,7 @@ ADMIN_TIMEOUT_SECONDS = _admin_timeout_seconds_from_env()
 # /api/admin/status · /api/health(60초) · /api/office(사무실 폴링) · 크롤 진행 폴링 · /static
 ADMIN_TIMEOUT_PASSIVE_PATHS = frozenset({
     '/api/admin/status', '/api/auth/me', '/api/health', '/api/office',
-    '/api/crawl-status', '/api/crawl-progress',
+    '/api/crawl-status', '/api/crawl-progress', '/api/iphone-usb/status',
 })
 ADMIN_TIMEOUT_PASSIVE_PREFIXES = ('/static/',)
 # 민감 사진은 관리자 로그인(is_admin)만으로 볼 수 있습니다 — 예전 2차 비밀번호는 없앴습니다.
@@ -559,6 +559,8 @@ from backup import register_backup_routes  # Settings 탭 Drive 백업·복원 A
 register_backup_routes(app, is_authenticated, is_admin)
 from wol_api import register_wol_routes  # Settings 탭 ⚡ PC 깨우기(Wake-on-LAN) API
 register_wol_routes(app, is_authenticated, is_admin)
+from iphone_usb import register_iphone_usb_routes  # Settings 탭 📱 iPhone USB 자동 복사 API (관리자 전용)
+register_iphone_usb_routes(app, is_authenticated, is_admin)
 from faces import register_face_routes  # 사진 관리 탭 👥 인물 라벨링(얼굴) API (관리자 전용)
 register_face_routes(app, is_authenticated, is_admin)
 

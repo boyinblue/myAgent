@@ -49,3 +49,11 @@ DRY_RUN=0
 
 # 시험용: 마운트 대신 이 폴더(그 안의 DCIM)에서 복사합니다. 평소에는 비워 두세요.
 SOURCE_DIR=""
+
+# udev 자동 실행(서비스)이 부를 때 1 — 대시보드에서 '자동 복사'를 꺼 둔 기기는 건너뛰게 합니다
+AUTO_TRIGGER=0
+# 새 기기 자동 복사 기본값 (비워 두면 대시보드 설정 config.auto_sync_default 를 따릅니다)
+#AUTO_SYNC_DEFAULT=1
+# 대시보드가 관리하는 기기 등록부·진행 상태 JSON (비워 두면 REPO_DIR/data/iphone_usb_*.json, gitignore 됨)
+#DEVICES_FILE=""
+#STATUS_FILE=""

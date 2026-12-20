@@ -60,6 +60,8 @@ myAgent/
 | `static/backup.js` | Settings 탭 Drive 백업·복원 화면 |
 | `history.py` | History 탭 API (`/api/history`). 가족 연표의 인물·시점 |
 | `static/history.js` | History 탭 화면 (연표 그래프, 시점 등록 창) |
+| `iphone_usb.py` | Settings 탭 📱 iPhone USB 자동 복사 API (`/api/iphone-usb/*`, 관리자 전용). UDID 별 별칭·하위 폴더·자동 복사 설정, 진행 상태, 수동 복사 |
+| `static/iphone_usb.js` | Settings 탭 iPhone USB 자동 복사 화면 (Porter 상태도 이 상태 JSON 을 읽습니다) |
 | `start.log` | 백그라운드 실행 시 시작 메시지, 서버 로그 및 오류 기록 |
 | `python.exe` | 일반 Python 실행 파일. 콘솔 창 표시 |
 | `pythonw.exe` | 콘솔 창 없이 Python 프로그램 실행 |
