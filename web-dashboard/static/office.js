@@ -24,12 +24,13 @@ const LOOKS = {
   porter: { shirt: '#16a34a', hair: '#78350f', skin: '#dba57b', style: 'cap', icons: ['📱', '📦'] },
   echo: { shirt: '#ca8a04', hair: '#4c1d95', skin: '#f6d3b3', style: 'bun', icons: ['💬', '✉️'] },
   scribe: { shirt: '#be123c', hair: '#713f12', skin: '#e8b48a', style: 'long', icons: ['🎙️', '📝'] },
+  face: { shirt: '#ec4899', hair: '#78350f', skin: '#f6d3b3', style: 'bun', icons: ['🙂', '👥', '🏷️'] },
 };
 const FALLBACK_LOOK = { shirt: '#64748b', hair: '#111827', skin: '#f2c9a5', style: 'short', icons: ['⚙️'] };
 
 // 문은 왼쪽 벽, 통로는 z = 0. 직원은 책상 뒤에 앉아 카메라 쪽을 봅니다.
 const DOOR = { x: -7, z: 0 };
-const COLUMNS = [-4.6, -1.4, 1.8, 5];
+const COLUMNS = [-5.2, -2.6, 0, 2.6, 5.2];   // 5칸씩 한 줄 (0~4 = 첫째 줄, 5~9 = 둘째 줄)
 const ROWS = [-2.1, 2.5];
 const SEAT_BACK = 0.85;      // 책상 중심에서 의자까지
 
@@ -204,7 +205,7 @@ staffList.addEventListener('keydown', (ev) => {
 // ---------------------------------------------------------------- 업무 보고 팝업
 // 직원(3D 책상·목록 이름)을 누르면 바로 부르지 않고, 지금 하고 있는 일을 보고하는 팝업을 띄웁니다.
 // 팝업의 '부르기 (출근시키기)' 를 눌러야 POST /api/office/call 이 나갑니다 (관리자가 아니면 로그인 창).
-const CALLABLE = ['crawler', 'pixel', 'scout', 'reel', 'cloud', 'scribe'];   // 퇴근·취침 중일 때 불러 출근시킬 수 있는 직원
+const CALLABLE = ['crawler', 'pixel', 'scout', 'reel', 'cloud', 'scribe', 'face'];   // 퇴근·취침 중일 때 불러 출근시킬 수 있는 직원
 const REPORT_LABELS = { working: '작업 중', sleeping: '취침', off: '퇴근' };
 const REPORT_WHY_NOT = {
   working: '지금 작업 중이라 부를 필요가 없습니다.',
@@ -292,6 +293,16 @@ const REPORT_STYLE = `
 .office-recent-text b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .office-recent-text small { font-size: 11px; color: #64748b; }
 .office-report-empty { margin: 0; font-size: 12px; color: #94a3b8; }
+.office-face-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 0; }
+.office-face-stats div { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 8px 10px; min-width: 0; text-align: center; }
+.office-face-stats dt { margin: 0 0 2px; font-size: 11px; color: #64748b; }
+.office-face-stats dd { margin: 0; font-size: 15px; font-weight: 700; color: #1e293b; font-variant-numeric: tabular-nums; word-break: break-word; }
+.office-face-scanline { margin: 8px 0 0; font-size: 12px; color: #475569; line-height: 1.45; word-break: keep-all; overflow-wrap: anywhere; }
+.office-face-scanline.running { color: #9d174d; font-weight: 600; }
+.office-face-bar { position: relative; height: 8px; margin-top: 6px; border-radius: 999px; background: #fce7f3; overflow: hidden; }
+.office-face-bar i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #f472b6, #ec4899); transition: width 0.6s ease; }
+.office-face-bar.indeterminate i { width: 40%; animation: officeIndeterminate 1.4s ease-in-out infinite; }
+.office-report-foot .office-face-link { flex: 1 1 100%; border-color: #f9a8d4; background: #fdf2f8; color: #9d174d; }
 .office-report-foot { margin-top: 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .office-report-hint { flex: 1 1 100%; margin: 0; font-size: 12px; color: #64748b; }
 .office-report-foot button { flex: 1 1 auto; min-width: 0; padding: 10px 14px; border-radius: 10px; font-size: 14px; font-weight: 700; cursor: pointer; border: 1px solid #cbd5e1; background: #fff; color: #334155; }
@@ -415,6 +426,39 @@ function porterWorkHtml(s) {
     </section>`;
 }
 
+// 페이스 팝업: 얼굴·그룹 현황 숫자와 지금 도는 얼굴 스캔 진행률
+function faceWorkHtml(s) {
+  const st = s.face_stats || {};
+  const scan = s.face_scan || {};
+  const faces = Number(st.faces) || 0;
+  const groups = Number(st.groups) || 0;
+  const people = Number(st.people) || 0;
+  const running = Boolean(scan.running);
+  const done = Number(scan.done) || 0;
+  const total = Number(scan.total) || 0;
+  const pct = total > 0 ? Math.max(0, Math.min(100, Math.round((done * 100) / total))) : null;
+  const bar = running
+    ? (pct !== null
+      ? `<div class="office-face-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" aria-label="얼굴 스캔 ${pct}%"><i style="width:${pct}%"></i></div>`
+      : '<div class="office-face-bar indeterminate" role="progressbar" aria-label="얼굴 스캔 진행 중"><i></i></div>')
+    : '';
+  const scanText = running
+    ? (scan.last_message || `얼굴 스캔 중 · ${done}/${total}장`)
+    : (scan.last_message || '');
+  const scanLine = scanText
+    ? `<p class="office-face-scanline${running ? ' running' : ''}">${escapeHtml(scanText)}${running && pct !== null ? ` · ${pct}%` : ''}</p>`
+    : '';
+  return `<section class="office-report-section">
+      <h4 class="office-report-label">얼굴 · 그룹 현황</h4>
+      <dl class="office-face-stats">
+        <div><dt>얼굴</dt><dd>${faces.toLocaleString()}개</dd></div>
+        <div><dt>그룹</dt><dd>${groups.toLocaleString()}개</dd></div>
+        <div><dt>이름</dt><dd>${people.toLocaleString()}명</dd></div>
+      </dl>
+      ${scanLine}${bar}
+    </section>`;
+}
+
 function openStaffReport(key) {
   const staff = lastStaff.find((s) => s.key === key);
   if (!staff) { toast('직원 정보를 아직 불러오지 못했습니다.'); return; }
@@ -427,6 +471,7 @@ function openStaffReport(key) {
     reportEl.addEventListener('click', (ev) => {
       if (ev.target === reportEl) { closeStaffReport(); return; }
       if (ev.target.closest('[data-report-close]')) { closeStaffReport(); return; }
+      if (ev.target.closest('[data-open-face-labeling]')) { closeStaffReport(); openFaceLabeling(); return; }
       const callBtn = ev.target.closest('[data-report-call]');
       if (!callBtn) return;
       const k = callBtn.dataset.reportCall;
@@ -450,6 +495,12 @@ function closeStaffReport() {
   reportKey = null;
   lastReportHtml = '';
   if (reportEl) reportEl.hidden = true;
+}
+
+// 페이스 팝업의 '👥 인물 라벨링 열기': 사진 관리 페이지의 인물 라벨링 상자를 펼쳐 보여 줍니다
+function openFaceLabeling() {
+  if (typeof window.openFaceLabelingPage === 'function') { window.openFaceLabelingPage(); return; }
+  if (typeof window.switchTab === 'function') window.switchTab('photo-manage');
 }
 
 function renderStaffReport() {
@@ -484,6 +535,9 @@ function renderStaffReport() {
       ${p.skills.length ? `<ul class="office-profile-skills" aria-label="주요 업무">${p.skills.map((k) => `<li>${escapeHtml(k)}</li>`).join('')}</ul>` : ''}
     </div>`;
   const workSection = (s.key === 'porter' || Array.isArray(s.transfers) || Array.isArray(s.recent)) ? porterWorkHtml(s) : '';
+  const faceSection = (s.key === 'face' || s.face_stats) ? faceWorkHtml(s) : '';
+  const faceLink = (s.key === 'face' && window.dashboardAdminAuthenticated)
+    ? '<button type="button" class="office-face-link" data-open-face-labeling>👥 인물 라벨링 열기</button>' : '';
   const html = `<div class="office-report" role="dialog" aria-modal="true" aria-labelledby="officeReportTitle">
     <button type="button" class="office-report-close" data-report-close aria-label="닫기">✕</button>
     ${profileHtml}
@@ -497,6 +551,7 @@ function renderStaffReport() {
       ${photo ? `<figure class="office-report-photo"><img src="/api/photos/${encodeURIComponent(photo.id)}/image?size=s" alt="사진 미리보기" onerror="this.closest('figure').remove()"><figcaption>${escapeHtml(photo.label)}</figcaption></figure>` : ''}
     </section>
     ${workSection}
+    ${faceSection}
     <section class="office-report-section">
       <h4 class="office-report-label">최근 전달 내역</h4>
       ${handoffsHtml}
@@ -505,6 +560,7 @@ function renderStaffReport() {
       ${canCall
         ? `<button type="button" class="office-report-call" data-report-call="${escapeHtml(s.key)}">부르기 (출근시키기)</button><button type="button" data-report-close>닫기</button>`
         : `${whyNot ? `<p class="office-report-hint">${escapeHtml(whyNot)}</p>` : ''}<button type="button" data-report-close>닫기</button>`}
+      ${faceLink}
     </footer>
   </div>`;
   if (html === lastReportHtml) return;   // 내용이 그대로면 다시 그리지 않아 깜빡임·애니메이션 끊김을 막습니다
@@ -633,7 +689,7 @@ function createScene(THREE, initialStaff, initialHandoffs = []) {
 
   // ---- 방
   box(scene, 14.2, 0.2, 9.3, '#c8a67c', 0, -0.1, 0).castShadow = false;                 // 바닥
-  box(scene, 12.4, 0.02, 1.5, '#8fa3bf', 0.6, 0.01, 0);                                  // 통로 카펫
+  box(scene, 12.8, 0.02, 1.5, '#8fa3bf', 0, 0.01, 0);                                   // 통로 카펫
   const WALL = '#e8e4dc';
   const WALL_H = 3;
   box(scene, 14.4, WALL_H, 0.2, WALL, -0.1, WALL_H / 2, -4.75);                           // 뒷벽
@@ -832,7 +888,7 @@ function createScene(THREE, initialStaff, initialHandoffs = []) {
       this.body = makePerson(this.look);
       this.tag = label();
       this.seat = new THREE.Vector3(x, 0, z - SEAT_BACK);
-      const side = x - 1.6;   // 책상 사이 빈 길
+      const side = x - 1.3;   // 책상 사이 빈 길 (5칸 간격 2.6 의 가운데)
       this.path = [                       // 문 밖 → 통로 → 책상 사이 → 자리
         new THREE.Vector3(DOOR.x - 1.4, 0, DOOR.z), new THREE.Vector3(DOOR.x + 0.4, 0, DOOR.z),
         new THREE.Vector3(side, 0, 0), new THREE.Vector3(side, 0, this.seat.z), this.seat];

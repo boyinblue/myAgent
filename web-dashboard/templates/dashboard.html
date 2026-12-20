@@ -4780,6 +4780,20 @@
     switchTab('photo-manage');
     window.scrollTo(0, 0);
   }
+  // 사무실 Face 팝업의 '👥 인물 라벨링 열기': 사진 관리 페이지를 열고 인물 라벨링 상자를 펼쳐 보여 줍니다
+  function openFaceLabelingPage() {
+    openPhotoManagePage();
+    const box = document.getElementById('photoFacesBox');
+    if (!box) return;
+    if (!box.open) box.open = true;   // ontoggle 로 loadFacesPanel 이 불립니다
+    else loadFacesPanel();
+    setTimeout(() => {
+      box.scrollIntoView({ block: 'start' });
+      box.classList.remove('photo-flash');
+      void box.offsetWidth;
+      box.classList.add('photo-flash');
+    }, 80);
+  }
   function backToPhotos() { switchTab('photos'); }
 
   // 헬스체크 '사진 날짜 주의' 링크: 🛠 사진 관리로 옮겨 📅 파일명 날짜 채우기 버튼을 보여 줍니다 (카드 안에서 직접 처리하지 않음)

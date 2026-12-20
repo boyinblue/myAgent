@@ -28,6 +28,7 @@ import backup
 import crawl_runner
 import disks
 import drive_backup
+import faces
 import photo_ai
 import photo_index as pix
 import photo_share
@@ -476,7 +477,84 @@ def _scribe(conn):
     return busy, _epoch(last), _progress(photo_stt.STT_LOG) if busy else ""
 
 
-# 앉는 자리 순서: office.js 가 4칸씩 한 줄로 배치합니다 (0~3 = 첫째 줄, 4~7 = 둘째 줄).
+def _face_scan():
+    """얼굴 스캔 상태 스냅샷 (face 스캔·자동 그룹화 진행률). faces 모듈이 깨져도 사무실은 멈추지 않게."""
+    try:
+        return faces.get_face_scan_state() or {}
+    except Exception:
+        return {}
+
+
+def _face_stats(conn):
+    """Face 팝업에 보여 줄 숫자 — 얼굴·미분류 그룹·이름 붙인 사람 수."""
+    empty = {"faces": 0, "groups": 0, "people": 0, "labeled": 0, "unassigned": 0}
+    if conn is None:
+        return empty
+    try:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'photo_faces'").fetchone():
+            return empty
+        info = faces.pf.face_stats(conn)
+    except Exception:
+        return empty
+    return {
+        "faces": int(info.get("face_count") or 0),
+        "groups": int(info.get("cluster_count") or 0),
+        "people": int(info.get("people_count") or 0),
+        "labeled": int(info.get("labeled_count") or 0),
+        "unassigned": int(info.get("unassigned_count") or 0),
+    }
+
+
+def _face_summary(conn):
+    """Face 가 퇴근해 있을 때 보여 줄 DB 요약 ("얼굴 N개 · 그룹 M개" / "대기 중")."""
+    stats = _face_stats(conn)
+    if not stats["faces"]:
+        return "대기 중"
+    parts = [f"얼굴 {stats['faces']:,}개", f"그룹 {stats['groups']:,}개"]
+    if stats["people"]:
+        parts.append(f"이름 {stats['people']:,}명")
+    return " · ".join(parts)
+
+
+def _face(conn):
+    """Face: 얼굴 스캔이 도는 동안은 작업 중, 끝나고 LINGER_SECONDS 안에는 작업 중,
+    그 뒤 NAP_SECONDS 까지는 취침(잠시 휴식), 그 다음은 퇴근(DB 요약)입니다."""
+    scan = _face_scan()
+    now = time.time()
+    if scan.get("running"):
+        done, total = int(scan.get("done") or 0), int(scan.get("total") or 0)
+        found = int(scan.get("faces_found") or 0)
+        started = _epoch(scan.get("started_at")) or now
+        if total > 0:
+            detail = f"얼굴 스캔 중 · {done}/{total}장 · 얼굴 {found}개 발견"
+        else:
+            detail = scan.get("last_message") or "얼굴 스캔 준비 중…"
+        return True, started, detail
+    finished = _epoch(scan.get("finished_at"))
+    if finished and now - finished <= LINGER_SECONDS + NAP_SECONDS:
+        detail = scan.get("last_message") or "얼굴 정리 마치고 휴식 중"
+        return False, finished, detail
+    return False, finished or 0.0, _face_summary(conn)
+
+
+def _face_photo(conn):
+    """Face 가 지금 살펴보는 사진 id (생각 말풍선). 얼굴이 검출된 최신 사진 중
+    민감·숨김 사진은 _pixel_photo 와 똑같이 알려주지 않습니다."""
+    if conn is None:
+        return None
+    try:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'photo_faces'").fetchone():
+            return None
+        row = conn.execute(
+            f"""SELECT p.id FROM photo_faces f JOIN photos p ON p.sha256 = f.sha256
+                WHERE NOT {photos.SENSITIVE_SQL} AND NOT {photos.HIDDEN_SQL}
+                ORDER BY f.id DESC LIMIT 1""").fetchone()
+        return row["id"] if row else None
+    except Exception:
+        return None
+
+
+# 앉는 자리 순서: office.js 가 5칸씩 한 줄로 배치합니다 (0~4 = 첫째 줄, 5~9 = 둘째 줄).
 # Porter 는 Pixel 과 Scribe 사이에 앉아 양쪽으로 사진·동영상을 건넵니다.
 STAFF = [
     ("crawler", "Crawler", "콘텐츠 수집", _crawler),
@@ -487,6 +565,7 @@ STAFF = [
     ("reel", "Reel", "동영상 변환", _reel),
     ("cloud", "Cloud", "Drive 백업", _cloud),
     ("echo", "Echo", "텔레그램 응대", _echo),
+    ("face", "Face", "인물 라벨링", _face),
 ]
 
 # 직원별 프로필 카드 (업무 보고 팝업 맨 위). 색은 3D 사무실의 옷 색(office.js LOOKS.shirt)과 맞춥니다.
@@ -539,6 +618,12 @@ PROFILES = {
         "hours": "상시 대기 · 메시지 즉시", "skills": ["텔레그램 응대", "명령 라우팅", "기록 요약"],
         "color": "#ca8a04",
     },
+    "face": {
+        "avatar": "🧑‍🤝‍🧑", "role": "인물 라벨링", "dept": "얼굴 검출 · 그룹화",
+        "bio": "사진 속 얼굴을 찾아 비슷한 사람끼리 묶어 둡니다. 이름을 붙여 주시면 앞으로는 알아서 챙겨요.",
+        "hours": "호출 시 즉시 · 자동 그룹화", "skills": ["얼굴 검출", "자동 묶기", "인물 라벨링"],
+        "color": "#ec4899",
+    },
 }
 
 
@@ -550,7 +635,7 @@ def _profile(key):
 
 
 # 생각 말풍선에 보여줄 미리보기 사진 (작업 중일 때만). 직원 키 -> 사진 id 를 찾는 함수
-THINK_PHOTO = {"pixel": _pixel_photo, "porter": _porter_photo}
+THINK_PHOTO = {"pixel": _pixel_photo, "porter": _porter_photo, "face": _face_photo}
 
 
 def staff_state(busy, last_active, now):
@@ -633,6 +718,12 @@ def _collect():
             if key == "porter":   # 포터 작업 목록: 진행 중인 전달(transfers)과 최근 완료 전달(recent)
                 entry["transfers"] = transfers
                 entry["recent"] = recent
+            if key == "face":     # 페이스: 얼굴·그룹 현황과 스캔 진행률 (팝업 카드)
+                entry["face_stats"] = _face_stats(conn)
+                scan = _face_scan()
+                entry["face_scan"] = {k: scan.get(k) for k in (
+                    "running", "done", "total", "faces_found", "matched", "errors",
+                    "started_at", "finished_at", "last_message", "stopped")}
             staff.append(entry)
         handoffs = _handoffs_view(conn)
     finally:
@@ -710,6 +801,13 @@ def _call_scribe(conn):
     return True, f"동영상 {count:,}개 음성 인식을 시작했습니다."
 
 
+def _call_face(conn):
+    try:
+        return faces.start_face_scan_from_office()
+    except Exception as exc:   # 시작하지 못해도 사무실 호출이 500 으로 끊기지 않게
+        return False, f"얼굴 스캔을 시작하지 못했습니다: {type(exc).__name__}: {exc}"
+
+
 # 직원 -> (부르는 함수, 관리자만). 자리를 눌러 일을 시작하는 것은 열람이 아니므로 모두 관리자만 할 수 있습니다.
 CALLS = {
     "crawler": (_call_crawler, True),
@@ -720,6 +818,7 @@ CALLS = {
     "porter": (_call_porter, True),
     "echo": (_call_echo, True),
     "scribe": (_call_scribe, True),
+    "face": (_call_face, True),
 }
 
 

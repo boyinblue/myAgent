@@ -68,6 +68,15 @@ def get_scan_state():
         return _scan_snapshot_locked()
 
 
+def get_face_scan_state():
+    """사무실 직원 Face 가 읽는 가벼운 스캔 상태 스냅샷 (스레드 안전한 복사본).
+
+    돌려주는 필드: running, done, total, faces_found, matched, errors, last_error,
+    started_at, finished_at, last_message, stopped (그 밖의 limit·only_people·redo 포함).
+    """
+    return get_scan_state()
+
+
 def _scan_update(**changes):
     with _SCAN_LOCK:
         _scan_state.update(changes)
@@ -207,22 +216,27 @@ def _scan_worker(limit, only_people, redo):
         _invalidate()
 
 
-def _scan_engine_block(engine):
-    """얼굴 스캔을 시작할 수 없는 엔진 상태면 503 응답을 돌려줍니다."""
+def _scan_engine_error(engine):
+    """얼굴 스캔을 시작할 수 없는 엔진 상태면 (code, 안내 문구), 시작할 수 있으면 None."""
     if not engine.get("reachable"):
-        return jsonify({
-            "error": "얼굴 검출 엔진(llm-dashboard PC)에 연결하지 못했습니다. PC가 켜져 있고 llm-dashboard가 실행 중인지 확인해 주세요.",
-            "code": "engine_unreachable", "remote_engine": engine}), 503
+        return ("engine_unreachable",
+                "얼굴 검출 엔진(llm-dashboard PC)에 연결하지 못했습니다. PC가 켜져 있고 llm-dashboard가 실행 중인지 확인해 주세요.")
     if not engine.get("available"):
         hint = engine.get("install_hint") or ""
-        return jsonify({
-            "error": "얼굴 검출 엔진(InsightFace)이 설치되어 있지 않습니다." + (f" {hint}" if hint else ""),
-            "code": "engine_unavailable", "remote_engine": engine}), 503
+        return ("engine_unavailable",
+                "얼굴 검출 엔진(InsightFace)이 설치되어 있지 않습니다." + (f" {hint}" if hint else ""))
     if not engine.get("loaded") and engine.get("error"):
-        return jsonify({
-            "error": f"얼굴 검출 엔진 로드 오류: {engine.get('error')}",
-            "code": "engine_error", "remote_engine": engine}), 503
+        return "engine_error", f"얼굴 검출 엔진 로드 오류: {engine.get('error')}"
     return None
+
+
+def _scan_engine_block(engine):
+    """얼굴 스캔을 시작할 수 없는 엔진 상태면 503 응답을 돌려줍니다."""
+    err = _scan_engine_error(engine)
+    if not err:
+        return None
+    code, message = err
+    return jsonify({"error": message, "code": code, "remote_engine": engine}), 503
 
 
 def register_face_routes(app, is_authenticated, is_admin):
@@ -484,11 +498,94 @@ def api_face_crop(face_id):
 
 # ---------------------------------------------------------------- 묶기·이름 지정·관리
 
+def _begin_face_scan(limit=SCAN_DEFAULT_LIMIT, only_people=True, redo=False):
+    """얼굴 스캔을 배경 스레드로 시작하고 (HTTP 상태, 응답 본문) 을 돌려줍니다.
+
+    POST /api/faces/scan 과 사무실 직원 Face 의 '부르기'(start_face_scan_from_office)가
+    똑같은 엔진 확인·진행 상태 초기화·_scan_worker 를 함께 씁니다.
+    """
+    global _scan_thread
+    limit = min(max(int(limit), 0), SCAN_MAX_LIMIT)
+    only_people = only_people is not False
+    redo = redo is True
+
+    def running_payload():
+        return {"error": "이미 얼굴 스캔이 진행 중입니다. 끝난 뒤 다시 시도해 주세요.",
+                "code": "scan_running", "scan": _scan_snapshot_locked()}
+
+    with _SCAN_LOCK:
+        if _scan_state.get("running"):
+            return 409, running_payload()
+
+    conn, _ = _db()
+    if conn is None:
+        return 404, {"error": "photo index DB가 없습니다"}
+    conn.close()
+
+    try:
+        ai_cfg = photo_ai.load_ai_config()
+        engine = pf.remote_engine_status(ai_cfg.get("base_url") or "", timeout=REMOTE_STATUS_TIMEOUT,
+                                         token=ai_cfg.get("token") or None)
+    except Exception as exc:
+        engine = {"reachable": False, "available": False, "loaded": False,
+                  "error": f"{type(exc).__name__}: {exc}"}
+    err = _scan_engine_error(engine)
+    if err:
+        code, message = err
+        return 503, {"error": message, "code": code, "remote_engine": engine}
+
+    with _SCAN_LOCK:
+        if _scan_state.get("running"):
+            return 409, running_payload()
+        _scan_state.clear()
+        _scan_state.update(_default_scan_state())
+        _scan_state.update({
+            "running": True, "started_at": pix.now_iso(), "finished_at": None,
+            "limit": limit, "only_people": only_people, "redo": redo,
+            "last_message": "스캔 준비 중…",
+        })
+        snapshot = _scan_snapshot_locked()
+    worker = threading.Thread(target=_scan_worker, args=(limit, only_people, redo),
+                              name="face-scan", daemon=True)
+    _scan_thread = worker
+    worker.start()
+    return 202, {"ok": True, "started": True, "scan": snapshot}
+
+
+def start_face_scan_from_office(limit=SCAN_DEFAULT_LIMIT, only_people=True):
+    """사무실 직원 Face 의 '부르기' 에서 얼굴 스캔을 시작합니다 (관리자 확인은 office API 에서 먼저 함).
+
+    POST /api/faces/scan 과 같은 _begin_face_scan · _scan_worker 를 씁니다.
+    이미 진행 중·엔진 연결 불가·InsightFace 없음·DB 없음 모두 (False, 한국어 안내) 로 돌려주고
+    어떤 경우에도 예외를 밖으로 던지지 않습니다.
+    """
+    try:
+        if isinstance(limit, bool) or limit is None:
+            raw = SCAN_DEFAULT_LIMIT
+        elif isinstance(limit, str):
+            key = limit.strip().lower()
+            raw = 0 if key in ("", "all", "전체") else int(limit)
+        else:
+            raw = int(limit)
+    except (TypeError, ValueError):
+        raw = SCAN_DEFAULT_LIMIT
+    limit = min(max(raw, 0), SCAN_MAX_LIMIT)
+    try:
+        status, payload = _begin_face_scan(limit, only_people is not False, False)
+    except Exception as exc:   # 무슨 일이 있어도 사무실 호출이 500 으로 끊기지 않게
+        return False, f"얼굴 스캔을 시작하지 못했습니다: {type(exc).__name__}: {exc}"
+    if status == 202:
+        scope = "전체" if limit == 0 else f"최대 {limit:,}장"
+        return True, f"얼굴 스캔을 시작했습니다. ({scope})"
+    if status == 409:
+        return False, "이미 얼굴 스캔이 진행 중입니다. 끝나면 다시 불러 주세요."
+    return False, payload.get("error") or "얼굴 스캔을 시작하지 못했습니다."
+
+
 @bp.route("/api/faces/scan", methods=["POST"])
 def api_faces_scan():
     """얼굴 스캔을 배경에서 시작합니다. body: {limit?: 50, only_people?: true, redo?: false}
     진행 상태는 GET /api/faces/status 의 scan 에서 확인합니다."""
-    global _scan_thread
     denied = _require_admin()
     if denied:
         return denied
@@ -509,48 +606,10 @@ def api_faces_scan():
         return jsonify({"error": "limit 은 숫자여야 합니다 (0 = 전체)"}), 400
     if limit < 0:
         return jsonify({"error": "limit 은 0 이상이어야 합니다"}), 400
-    limit = min(limit, SCAN_MAX_LIMIT)
     only_people = body.get("only_people", True) is not False
     redo = body.get("redo", False) is True
-
-    with _SCAN_LOCK:
-        if _scan_state.get("running"):
-            return jsonify({"error": "이미 얼굴 스캔이 진행 중입니다. 끝난 뒤 다시 시도해 주세요.",
-                            "code": "scan_running", "scan": _scan_snapshot_locked()}), 409
-
-    conn, _ = _db()
-    if conn is None:
-        return jsonify({"error": "photo index DB가 없습니다"}), 404
-    conn.close()
-
-    try:
-        ai_cfg = photo_ai.load_ai_config()
-        engine = pf.remote_engine_status(ai_cfg.get("base_url") or "", timeout=REMOTE_STATUS_TIMEOUT,
-                                         token=ai_cfg.get("token") or None)
-    except Exception as exc:
-        engine = {"reachable": False, "available": False, "loaded": False,
-                  "error": f"{type(exc).__name__}: {exc}"}
-    blocked = _scan_engine_block(engine)
-    if blocked:
-        return blocked
-
-    with _SCAN_LOCK:
-        if _scan_state.get("running"):
-            return jsonify({"error": "이미 얼굴 스캔이 진행 중입니다. 끝난 뒤 다시 시도해 주세요.",
-                            "code": "scan_running", "scan": _scan_snapshot_locked()}), 409
-        _scan_state.clear()
-        _scan_state.update(_default_scan_state())
-        _scan_state.update({
-            "running": True, "started_at": pix.now_iso(), "finished_at": None,
-            "limit": limit, "only_people": only_people, "redo": redo,
-            "last_message": "스캔 준비 중…",
-        })
-        snapshot = _scan_snapshot_locked()
-    worker = threading.Thread(target=_scan_worker, args=(limit, only_people, redo),
-                              name="face-scan", daemon=True)
-    _scan_thread = worker
-    worker.start()
-    return jsonify({"ok": True, "started": True, "scan": snapshot}), 202
+    status, payload = _begin_face_scan(limit, only_people, redo)
+    return jsonify(payload), status
 
 
 @bp.route("/api/faces/cluster", methods=["POST"])

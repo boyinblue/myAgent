@@ -81,8 +81,8 @@ class PorterSeatTest(unittest.TestCase):
         columns = re.search(r"const COLUMNS = \[([^\]]+)\]", js).group(1).split(",")
         rows = re.search(r"const ROWS = \[([^\]]+)\]", js).group(1).split(",")
         per_row = len(columns)
-        self.assertEqual(per_row, 4)
-        self.assertEqual(len(office.STAFF), per_row * len(rows))
+        self.assertEqual(per_row, 5)   # 9번째 직원 Face 를 넣어 5칸씩 한 줄로 바뀌었습니다
+        self.assertLessEqual(len(office.STAFF), per_row * len(rows))
         self.assertEqual({idx // per_row for idx in (i, i + 1, i + 2)}, {i // per_row})
 
         # office.js 에 모습(LOOKS)도 모두 있는지
