@@ -12,6 +12,7 @@
 """
 
 import hashlib
+import json
 import os
 import re
 import sys
@@ -21,6 +22,7 @@ import time
 import unittest
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 WEB_DASHBOARD_DIR = Path(__file__).resolve().parents[1]
@@ -205,6 +207,8 @@ class FaceEmployeeDefinitionTest(OfficeFaceTestBase):
         self.assertIn("얼굴", profile["bio"])
         self.assertIn("그룹화", profile["dept"])
         self.assertIn("호출", profile["hours"])
+        self.assertIn("자동", profile["hours"])
+        self.assertEqual(office.PROFILES["face"]["hours"], "인물 사진 도착 시 자동 · 호출 가능")
 
 
 class FaceStatesTest(OfficeFaceTestBase):
@@ -468,6 +472,360 @@ class FaceCallTest(OfficeFaceTestBase):
         resp = self.call("post", "/api/office/call", json={"key": "face"})
         self.assertEqual(resp.status_code, 403)
         self.assertEqual(resp.get_json().get("code"), "admin_required")
+
+
+class FaceAutoScanTest(OfficeFaceTestBase):
+    """Pixel 분석 완료 → Face 자동 출근(auto_trigger_face_scan) 테스트."""
+
+    def setUp(self):
+        super().setUp()
+        faces_api.reset_auto_scan_state()
+        self.addCleanup(faces_api.reset_auto_scan_state)
+        env = mock.patch.dict(os.environ, {}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop(faces_api.AUTO_SCAN_ENV, None)
+        os.environ.pop(faces_api.AUTO_SCAN_COOLDOWN_ENV, None)
+        # 다른 테스트(test_auth_page·test_users_auth)가 앱 전체에 남긴 TESTING=True 를 이 테스트 동안만 끕니다
+        old_testing = dashboard_app.app.config.get("TESTING")
+        dashboard_app.app.config["TESTING"] = False
+
+        def restore_testing():
+            if old_testing is None:
+                dashboard_app.app.config.pop("TESTING", None)
+            else:
+                dashboard_app.app.config["TESTING"] = old_testing
+
+        self.addCleanup(restore_testing)
+
+    def allow_auto_scan(self):
+        """단위 테스트 실행 중 가드(_running_under_test_runner)를 잠시 끄고 실제 동작을 확인합니다."""
+        p = mock.patch.object(faces_api, "_running_under_test_runner", return_value=False)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def fast_scan(self):
+        def fake_scan(limit, only_people, redo, progress, log):
+            progress({"done": 1, "total": 1, "faces": 2, "matched": 0, "failed": 0, "stopped": False})
+            return {"scanned": 1, "faces": 2, "matched": 0, "failed": 0, "no_source": 0, "stopped": False}
+        return fake_scan
+
+    def wait_scan_finished(self, timeout=3.0):
+        deadline = time.time() + timeout
+        st = faces_api.get_face_scan_state()
+        while time.time() < deadline:
+            st = faces_api.get_face_scan_state()
+            if not st.get("running"):
+                return st
+            time.sleep(0.02)
+        self.fail(f"얼굴 스캔이 {timeout}초 안에 끝나지 않았습니다: {st}")
+
+    def test_starts_scan_when_engine_available_and_cooldown_elapsed(self):
+        self.allow_auto_scan()
+        gate = threading.Event()
+        seen = {}
+
+        def fake_scan(limit, only_people, redo, progress, log):
+            seen.update(limit=limit, only_people=only_people, redo=redo)
+            progress({"done": 1, "total": 2, "faces": 2, "matched": 0, "failed": 0, "stopped": False})
+            gate.wait(3)
+            return {"scanned": 1, "faces": 2, "matched": 0, "failed": 0, "no_source": 0, "stopped": False}
+
+        try:
+            with mock.patch.object(pf, "remote_engine_status", return_value=ENGINE_OK) as engine_mock, \
+                 mock.patch.object(faces_api, "_execute_scan", side_effect=fake_scan):
+                res = faces_api.auto_trigger_face_scan(photo_ids=[3, 7], source="pixel")
+                self.assertTrue(res["started"], res)
+                self.assertEqual(res["reason"], "started")
+                engine_mock.assert_called_once()
+                self.assertEqual(seen, {"limit": 50, "only_people": True, "redo": False})
+                self.assertTrue(faces_api.get_scan_state()["running"])
+                # 3D 사무실 전달 애니메이션: Pixel → Face (마지막 인물 사진 id)
+                handoff = office._handoffs[-1]
+                self.assertEqual(handoff["from"], "pixel")
+                self.assertEqual(handoff["to"], ["face"])
+                self.assertEqual(handoff["photo_id"], 7)
+                # 스캔이 도는 동안에는 또 시작하지 않고 깔끔하게 건너뜁니다
+                again = faces_api.auto_trigger_face_scan(photo_ids=[8])
+                self.assertFalse(again["started"])
+                self.assertEqual(again["reason"], "already_running")
+                gate.set()
+                st = self.wait_scan_finished()
+        finally:
+            gate.set()
+        self.assertIn("완료", st["last_message"])
+        self.assertEqual(st["faces_found"], 2)
+
+        # 쿨다운 안에는 엔진에 묻지도 않고 다시 시작하지 않습니다
+        with mock.patch.object(pf, "remote_engine_status") as engine_mock, \
+             mock.patch.object(faces_api, "_execute_scan") as exec_mock:
+            cooled = faces_api.auto_trigger_face_scan(photo_ids=[9])
+        self.assertFalse(cooled["started"])
+        self.assertEqual(cooled["reason"], "cooldown")
+        self.assertGreater(cooled["retry_after"], 0)
+        engine_mock.assert_not_called()
+        exec_mock.assert_not_called()
+
+        # 상태 응답(/api/faces/status)에도 자동 출근 기록이 함께 나옵니다
+        self.make_admin(True)
+        auto = self.call("get", "/api/faces/status").get_json()["auto_scan"]
+        self.assertTrue(auto["enabled"])
+        self.assertEqual(auto["last_reason"], "started")
+        self.assertTrue(auto["last_started_at"])
+        self.assertTrue(auto["last_attempt_at"])
+        self.assertGreater(auto["cooldown_remaining"], 0)
+        self.assertEqual(auto["cooldown_seconds"], 300)
+
+    def test_skips_when_already_running(self):
+        self.allow_auto_scan()
+        with faces_api._SCAN_LOCK:
+            faces_api._scan_state.update(running=True, started_at=pix.now_iso())
+        with mock.patch.object(pf, "remote_engine_status") as engine_mock, \
+             mock.patch.object(faces_api, "_execute_scan") as exec_mock:
+            res = faces_api.auto_trigger_face_scan(photo_ids=[1])
+        self.assertFalse(res["started"])
+        self.assertEqual(res["reason"], "already_running")
+        engine_mock.assert_not_called()
+        exec_mock.assert_not_called()
+        self.assertFalse(office._handoffs)
+
+    def test_skips_within_cooldown_and_cooldown_can_be_tuned(self):
+        self.allow_auto_scan()
+        faces_api._auto_scan_state["last_attempt_at"] = time.time()
+        with mock.patch.object(pf, "remote_engine_status") as engine_mock, \
+             mock.patch.object(faces_api, "_execute_scan") as exec_mock:
+            res = faces_api.auto_trigger_face_scan(photo_ids=[1])
+        self.assertFalse(res["started"])
+        self.assertEqual(res["reason"], "cooldown")
+        self.assertIn("초 뒤", res["message"])
+        engine_mock.assert_not_called()
+        exec_mock.assert_not_called()
+
+        # DASHBOARD_FACE_AUTO_SCAN_COOLDOWN=0 이면 쿨다운 없이 바로 시작합니다
+        with mock.patch.dict(os.environ, {faces_api.AUTO_SCAN_COOLDOWN_ENV: "0"}), \
+             mock.patch.object(pf, "remote_engine_status", return_value=ENGINE_OK), \
+             mock.patch.object(faces_api, "_execute_scan", side_effect=self.fast_scan()):
+            res = faces_api.auto_trigger_face_scan(photo_ids=[1])
+            self.assertTrue(res["started"], res)
+            self.wait_scan_finished()
+
+    def test_skips_cleanly_when_engine_unreachable_or_unavailable(self):
+        self.allow_auto_scan()
+        cases = [
+            ({"reachable": False, "available": False, "loaded": False, "error": "연결 실패"},
+             "engine_unreachable", "연결하지 못했습니다"),
+            ({"reachable": True, "available": False, "loaded": False, "error": "insightface 없음",
+              "install_hint": "pip install insightface onnxruntime"}, "engine_unavailable", "InsightFace"),
+            ({"reachable": True, "available": True, "loaded": False, "error": "모델 로드 실패"},
+             "engine_error", "모델 로드 실패"),
+        ]
+        for engine, reason, needle in cases:
+            with self.subTest(reason=reason):
+                faces_api.reset_auto_scan_state()
+                with mock.patch.object(pf, "remote_engine_status", return_value=engine), \
+                     mock.patch.object(faces_api, "_execute_scan") as exec_mock:
+                    res = faces_api.auto_trigger_face_scan(photo_ids=[1])
+                    exec_mock.assert_not_called()
+                self.assertFalse(res["started"])
+                self.assertEqual(res["reason"], reason)
+                self.assertIn(needle, res["message"])
+                self.assertFalse(faces_api.get_scan_state()["running"])
+                self.assertFalse(office._handoffs)
+
+        # 엔진 상태 확인이 예외를 던져도 조용히 건너뜁니다
+        faces_api.reset_auto_scan_state()
+        with mock.patch.object(pf, "remote_engine_status", side_effect=RuntimeError("설정 파일 깨짐")):
+            res = faces_api.auto_trigger_face_scan(photo_ids=[1])
+        self.assertFalse(res["started"])
+        self.assertEqual(res["reason"], "engine_unreachable")
+
+    def test_opt_out_env_disables_auto_scan(self):
+        self.allow_auto_scan()
+        with mock.patch.dict(os.environ, {faces_api.AUTO_SCAN_ENV: "0"}), \
+             mock.patch.object(pf, "remote_engine_status") as engine_mock, \
+             mock.patch.object(faces_api, "_execute_scan") as exec_mock:
+            res = faces_api.auto_trigger_face_scan(photo_ids=[1])
+            self.assertFalse(faces_api.auto_scan_enabled())
+        self.assertFalse(res["started"])
+        self.assertEqual(res["reason"], "disabled")
+        engine_mock.assert_not_called()
+        exec_mock.assert_not_called()
+        self.assertFalse(faces_api.get_scan_state()["running"])
+        self.assertFalse(office._handoffs)
+
+    def test_never_spawns_thread_under_testing_or_unittest(self):
+        # 단위 테스트 실행 중 가드(기본값)에서는 시작하지 않습니다
+        with mock.patch.object(faces_api, "_running_under_test_runner", return_value=True), \
+             mock.patch.object(pf, "remote_engine_status") as engine_mock, \
+             mock.patch.object(faces_api, "_execute_scan") as exec_mock:
+            res = faces_api.auto_trigger_face_scan(photo_ids=[1])
+        self.assertEqual(res["reason"], "disabled")
+        engine_mock.assert_not_called()
+        exec_mock.assert_not_called()
+        # Flask app.config["TESTING"] 이어도 시작하지 않습니다
+        fake_app = mock.Mock()
+        fake_app.config = {"TESTING": True}
+        with mock.patch.object(faces_api, "_running_under_test_runner", return_value=False), \
+             mock.patch.object(pf, "remote_engine_status") as engine_mock, \
+             mock.patch.object(faces_api, "_execute_scan") as exec_mock:
+            res = faces_api.auto_trigger_face_scan(photo_ids=[1], app=fake_app)
+        self.assertEqual(res["reason"], "disabled")
+        engine_mock.assert_not_called()
+        exec_mock.assert_not_called()
+        self.assertFalse(faces_api.get_scan_state()["running"])
+
+    def test_internal_auto_scan_endpoint_only_accepts_direct_loopback(self):
+        self.allow_auto_scan()
+        # 집 LAN(루프백 아님) 요청은 거부
+        resp = self.client.post("/internal/faces/auto-scan", json={"photo_ids": [1]},
+                                environ_base={"REMOTE_ADDR": "192.168.0.30"})
+        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(resp.get_json().get("code"), "internal_only")
+        # ngrok·Apache 프록시를 거친 루프백 요청도 거부
+        with mock.patch.object(pf, "remote_engine_status", return_value=ENGINE_OK), \
+             mock.patch.object(faces_api, "_execute_scan") as exec_mock:
+            resp = self.client.post("/internal/faces/auto-scan", json={"photo_ids": [1]},
+                                    environ_base={"REMOTE_ADDR": "127.0.0.1",
+                                                  "HTTP_X_FORWARDED_FOR": "203.0.113.9"})
+            self.assertEqual(resp.status_code, 403)
+            exec_mock.assert_not_called()
+        # 루프백에서 프록시 없이 직접 온 요청만 스캔을 시작합니다
+        with mock.patch.object(pf, "remote_engine_status", return_value=ENGINE_OK), \
+             mock.patch.object(faces_api, "_execute_scan", side_effect=self.fast_scan()):
+            resp = self.client.post("/internal/faces/auto-scan", json={"photo_ids": [2, 5]},
+                                    environ_base={"REMOTE_ADDR": "127.0.0.1"})
+            self.assertEqual(resp.status_code, 202, resp.get_data(as_text=True))
+            body = resp.get_json()
+            self.assertTrue(body["started"], body)
+            self.assertEqual(body["reason"], "started")
+        self.wait_scan_finished()
+        handoff = office._handoffs[-1]
+        self.assertEqual(handoff["from"], "pixel")
+        self.assertEqual(handoff["to"], ["face"])
+        self.assertEqual(handoff["photo_id"], 5)
+        # 엔진이 꺼져 있으면 조용히 200 started=false
+        faces_api.reset_auto_scan_state()
+        with mock.patch.object(pf, "remote_engine_status",
+                               return_value={"reachable": False, "available": False, "loaded": False}), \
+             mock.patch.object(faces_api, "_execute_scan") as exec_mock:
+            resp = self.client.post("/internal/faces/auto-scan", json={"photo_ids": [1]},
+                                    environ_base={"REMOTE_ADDR": "127.0.0.1"})
+            self.assertEqual(resp.status_code, 200)
+            self.assertFalse(resp.get_json()["started"])
+            self.assertEqual(resp.get_json()["reason"], "engine_unreachable")
+            exec_mock.assert_not_called()
+
+    def test_pixel_handoff_posts_only_for_person_photos_and_fails_silently(self):
+        # 사람 사진이 없으면 요청하지 않습니다
+        with mock.patch("urllib.request.urlopen") as urlopen_mock:
+            res = photo_ai.handoff_person_photos_to_face({"done": 3, "person_ids": []})
+        self.assertFalse(res["requested"])
+        self.assertEqual(res["reason"], "no_person_photos")
+        urlopen_mock.assert_not_called()
+        # 중간에 멈췄으면 요청하지 않습니다
+        with mock.patch("urllib.request.urlopen") as urlopen_mock:
+            res = photo_ai.handoff_person_photos_to_face({"done": 3, "person_ids": [4]}, finished=False)
+        self.assertFalse(res["requested"])
+        self.assertEqual(res["reason"], "not_finished")
+        urlopen_mock.assert_not_called()
+        # 단위 테스트 실행 중에는 자동으로 부르지 않습니다
+        with mock.patch.object(photo_ai, "_running_under_test_runner", return_value=True), \
+             mock.patch("urllib.request.urlopen") as urlopen_mock:
+            res = photo_ai.handoff_person_photos_to_face({"done": 1, "person_ids": [4]})
+        self.assertFalse(res["requested"])
+        self.assertEqual(res["reason"], "disabled")
+        urlopen_mock.assert_not_called()
+        # DASHBOARD_FACE_AUTO_SCAN=0 이면 끄기
+        with mock.patch.object(photo_ai, "_running_under_test_runner", return_value=False), \
+             mock.patch.dict(os.environ, {photo_ai.FACE_AUTO_SCAN_ENV: "0"}), \
+             mock.patch("urllib.request.urlopen") as urlopen_mock:
+            res = photo_ai.handoff_person_photos_to_face({"done": 1, "person_ids": [4]})
+        self.assertFalse(res["requested"])
+        self.assertEqual(res["reason"], "disabled")
+        urlopen_mock.assert_not_called()
+
+        # 사람 사진이 있으면 대시보드 내부 경로로 POST
+        captured = {}
+
+        class FakeResp:
+            status = 202
+
+            def __init__(self, payload):
+                self.payload = payload
+
+            def read(self, n=-1):
+                return self.payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            captured["url"] = req.full_url
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            captured["timeout"] = timeout
+            return FakeResp(json.dumps({"ok": True, "started": True, "reason": "started"}).encode())
+
+        with mock.patch.object(photo_ai, "_running_under_test_runner", return_value=False), \
+             mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            res = photo_ai.handoff_person_photos_to_face({"done": 2, "person_ids": [10, 11]},
+                                                         dashboard_url="http://127.0.0.1:5000")
+        self.assertTrue(res["requested"])
+        self.assertTrue(res["ok"])
+        self.assertEqual(captured["url"], "http://127.0.0.1:5000/internal/faces/auto-scan")
+        self.assertEqual(captured["body"]["source"], "pixel")
+        self.assertEqual(captured["body"]["photo_ids"], [10, 11])
+        self.assertEqual(captured["body"]["person_count"], 2)
+        self.assertEqual(captured["body"]["processed"], 2)
+        # 대시보드가 꺼져 있어도 예외 없이 조용히 실패합니다
+        with mock.patch.object(photo_ai, "_running_under_test_runner", return_value=False), \
+             mock.patch("urllib.request.urlopen", side_effect=OSError("connection refused")):
+            res = photo_ai.handoff_person_photos_to_face({"done": 1, "person_ids": [4]})
+        self.assertTrue(res["requested"])
+        self.assertFalse(res["ok"])
+
+    def test_analyze_rows_and_cmd_analyze_hand_person_photos_to_face(self):
+        # _analyze_rows: 사람 사진만 person_ids 에 쌓습니다
+        def fake_analyze(conn, cfg, photo_id, src, model):
+            if photo_id == 1:
+                return {"caption": "공원에서 웃고 있는 가족", "tags": ["인물", "가족"], "has_person": True}
+            return {"caption": "바다 풍경", "tags": ["풍경"], "has_person": False}
+
+        stats = {"done": 0, "person_ids": []}
+        args = SimpleNamespace(verbose=False)
+        with mock.patch.object(photo_ai.pix, "_connected_roots", return_value=[]), \
+             mock.patch.object(photo_ai.pix, "_find_source",
+                               side_effect=lambda conn, roots, pid: Path(f"/tmp/img{pid}.jpg")), \
+             mock.patch.object(photo_ai, "set_current"), \
+             mock.patch.object(photo_ai, "_analyze_with_reconnect", side_effect=fake_analyze):
+            finished = photo_ai._analyze_rows(None, {"base_url": "http://x"}, {}, args, "vision",
+                                              [{"id": 1}, {"id": 2}], stats=stats)
+        self.assertTrue(finished)
+        self.assertEqual(stats, {"done": 2, "person_ids": [1]})
+
+        # cmd_analyze: 분석이 끝나면 모은 사람 사진을 Face handoff 로 넘깁니다
+        handed = {}
+
+        def fake_rows(conn, cfg, pcfg, args2, model, rows, stats=None):
+            if stats is not None:
+                stats["done"] = int(stats.get("done") or 0) + 1
+                stats.setdefault("person_ids", []).append(7)
+            return True
+
+        def fake_handoff(st, finished=True):
+            handed.update(st)
+            handed["finished"] = finished
+            return {"requested": True, "ok": True}
+
+        with mock.patch.object(photo_ai, "pick_model", return_value="vision"), \
+             mock.patch.object(photo_ai, "todo", return_value=[{"id": 7}]), \
+             mock.patch.object(photo_ai, "_analyze_rows", side_effect=fake_rows), \
+             mock.patch.object(photo_ai, "handoff_person_photos_to_face", side_effect=fake_handoff):
+            photo_ai.cmd_analyze(None, {"base_url": "http://x"}, {},
+                                 SimpleNamespace(model=None, limit=0))
+        self.assertEqual(handed, {"done": 1, "person_ids": [7], "finished": True})
 
 
 class FaceOfficeJsTest(unittest.TestCase):

@@ -61,6 +61,11 @@ AI_LOCK = pix.PROJECT_ROOT / ".runtime" / "photo_ai.lock"
 AI_LOG = pix.PROJECT_ROOT / "logs" / "photo_ai.log"
 AI_CURRENT = pix.PROJECT_ROOT / ".runtime" / "photo_ai_current"   # 지금 분석 중인 사진 id (대시보드 사무실 화면용)
 RETRY_ERRORS_AFTER_DAYS = 1   # 실패한 사진을 다시 시도하기까지
+FACE_AUTO_SCAN_ENV = "DASHBOARD_FACE_AUTO_SCAN"      # "0" 이면 Pixel → Face 자동 출근 끄기 (대시보드 faces.py 와 같은 이름)
+FACE_AUTO_HANDOFF_PATH = "/internal/faces/auto-scan"  # 대시보드 내부 전용 Face 자동 출근 요청 경로
+DASHBOARD_LOCAL_URL_ENV = "MYAGENT_DASHBOARD_URL"
+DEFAULT_DASHBOARD_URL = "http://127.0.0.1:5000"
+FACE_AUTO_HANDOFF_TIMEOUT = 3.0
 DEFAULTS = {
     "base_url": "",        # 비우면 config.json photo_ai.base_url → 환경 변수 PHOTO_AI_BASE_URL (예: http://<llm-dashboard-host>:8770/v1)
     "model": "",            # 비우면 올라가 있는 비전 모델 중 첫 번째
@@ -1144,24 +1149,94 @@ def todo(conn, cfg, args=None):
     return rows
 
 
+def _running_under_test_runner():
+    """단위 테스트(unittest/pytest) 안에서는 자동 출근 요청을 보내지 않습니다."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    main_mod = sys.modules.get("__main__")
+    spec = getattr(main_mod, "__spec__", None)
+    if str(getattr(spec, "name", "") or "").split(".")[0] in ("unittest", "pytest"):
+        return True
+    main_file = os.path.basename(getattr(main_mod, "__file__", "") or "")
+    if main_file.startswith("test_") or main_file.endswith("_test.py") or main_file in ("pytest", "py.test"):
+        return True
+    return False
+
+
+def face_auto_scan_enabled():
+    """Pixel 분석 뒤 Face 자동 출근을 부를지. DASHBOARD_FACE_AUTO_SCAN=0 이거나 단위 테스트 실행 중이면 꺼짐."""
+    raw = str(os.environ.get(FACE_AUTO_SCAN_ENV, "1") or "1").strip().lower()
+    if raw in ("0", "false", "off", "no"):
+        return False
+    if _running_under_test_runner():
+        return False
+    return True
+
+
+def handoff_person_photos_to_face(stats, finished=True, dashboard_url=None, timeout=FACE_AUTO_HANDOFF_TIMEOUT):
+    """Pixel 이 분석을 깨끗이 마쳤고 사람 사진이 하나 이상 있으면 대시보드의 Face 자동 출근을 부릅니다.
+
+    - 사람이 안 찍힌 사진만 분석했거나 중간에 멈췄으면 부르지 않습니다.
+    - 대시보드(127.0.0.1:5000)가 꺼져 있거나 응답하지 않아도 예외 없이 조용히 넘어갑니다 (분석 결과는 이미 저장됨).
+    - DASHBOARD_FACE_AUTO_SCAN=0 이거나 단위 테스트 실행 중이면 요청하지 않습니다.
+    돌려줌: {"requested": bool, "ok": bool, "reason": str, ...}
+    """
+    stats = stats if isinstance(stats, dict) else {}
+    done = int(stats.get("done") or 0)
+    person_ids = [int(x) for x in (stats.get("person_ids") or []) if isinstance(x, int) and not isinstance(x, bool)]
+    if not finished:
+        return {"requested": False, "ok": False, "reason": "not_finished"}
+    if done <= 0 or not person_ids:
+        return {"requested": False, "ok": False, "reason": "no_person_photos"}
+    if not face_auto_scan_enabled():
+        return {"requested": False, "ok": False, "reason": "disabled"}
+    base = str(dashboard_url or os.environ.get(DASHBOARD_LOCAL_URL_ENV, "") or DEFAULT_DASHBOARD_URL).strip().rstrip("/")
+    url = base + FACE_AUTO_HANDOFF_PATH
+    payload = json.dumps({"source": "pixel", "processed": done, "person_count": len(person_ids),
+                          "photo_ids": person_ids[-5:]}).encode("utf-8")
+    try:
+        import urllib.request
+        req = urllib.request.Request(url, data=payload, method="POST",
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200) or 200
+            body = resp.read(4096).decode("utf-8", "replace")
+        try:
+            data = json.loads(body) if body else {}
+        except ValueError:
+            data = {}
+        result = {"requested": True, "ok": 200 <= int(status) < 300, "status": int(status), "response": data}
+        print(f"[*] 사람 사진 {len(person_ids)}장 → Face 자동 출근 요청 "
+              f"({result['response'].get('reason') or status})", flush=True)
+        return result
+    except Exception as exc:   # 대시보드가 꺼져 있어도 분석 결과는 그대로 둡니다
+        print(f"[i] Face 자동 출근 요청을 건너뜀: {type(exc).__name__}", flush=True)
+        return {"requested": True, "ok": False, "reason": f"{type(exc).__name__}: {exc}"}
+
+
 def cmd_analyze(conn, cfg, pcfg, args):
-    """목록을 다 분석하면 그사이 새로 스캔된 사진이 있는지 다시 보고, 있으면 이어서 합니다."""
+    """목록을 다 분석하면 그사이 새로 스캔된 사진이 있는지 다시 보고, 있으면 이어서 합니다.
+    분석이 끝나면 사람 사진이 있는 경우 Face(인물 라벨링)에게 넘겨 자동 얼굴 스캔을 부릅니다."""
     model = pick_model(cfg, args.model)
     tried = set()
+    stats = {"done": 0, "person_ids": []}
+    finished = True
     while True:
         rows = [r for r in todo(conn, cfg, args) if r["id"] not in tried]
         if args.limit:
             rows = rows[:args.limit]
         if not rows and tried:
-            return
+            break
         tried.update(r["id"] for r in rows)
-        finished = _analyze_rows(conn, cfg, pcfg, args, model, rows)
+        finished = _analyze_rows(conn, cfg, pcfg, args, model, rows, stats=stats)
         if not finished or args.limit or not rows:
-            return
+            break
+    handoff_person_photos_to_face(stats, finished=finished)
 
 
-def _analyze_rows(conn, cfg, pcfg, args, model, rows):
-    """rows 를 차례로 분석합니다. 중간에 멈췄으면 False."""
+def _analyze_rows(conn, cfg, pcfg, args, model, rows, stats=None):
+    """rows 를 차례로 분석합니다. 중간에 멈췄으면 False.
+    stats(dict)가 주어지면 done·person_ids(사람 사진 id)를 그 안에 쌓습니다."""
     print(f"[*] 모델 {model} 로 {len(rows)}장 분석 ({cfg['base_url']})", flush=True)
     roots = pix._connected_roots(pcfg)
     done = failed = no_source = streak = 0
@@ -1177,6 +1252,11 @@ def _analyze_rows(conn, cfg, pcfg, args, model, rows):
             res = _analyze_with_reconnect(conn, cfg, r["id"], src, model)
             done += 1
             streak = 0
+            if stats is not None:
+                stats["done"] = int(stats.get("done") or 0) + 1
+                if (res.get("has_person") is True or _has_person_tag(res.get("tags"))
+                        or _caption_has_person(res.get("caption"))):
+                    stats.setdefault("person_ids", []).append(r["id"])
             if args.verbose:
                 print(f"[+] {r['id']}: {res['caption']} [{', '.join(res['tags'])}]", flush=True)
         except LLMError as exc:

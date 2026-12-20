@@ -7,14 +7,19 @@
 - 얼굴 크롭은 원본 사진(photo_files → 연결된 매체)에서 Pillow 로 잘라 160×160 JPEG 로 돌려줍니다.
   얼굴 검출 때 쓴 사진 방향(EXIF 회전 + 대시보드 보기 회전)과 같은 방향으로 잘라 bbox 를 맞춥니다.
 - 클러스터링·임베딩 계산은 tools/photo_faces.py 의 순수 파이썬 구현을 그대로 씁니다.
+- Pixel(tools/photo_ai.py)이 사람 사진 분석을 마치면 /internal/faces/auto-scan(로컬 전용)을 불러
+  Face 가 스스로 출근합니다 (auto_trigger_face_scan · 쿨다운 300초 · DASHBOARD_FACE_AUTO_SCAN=0 이면 꺼짐).
 """
 
 import io
 import os
 import sqlite3
+import sys
 import threading
+import time
+from datetime import datetime
 
-from flask import Blueprint, Response, jsonify, request, send_file
+from flask import Blueprint, Response, current_app, jsonify, request, send_file
 
 import photo_ai
 import photo_faces as pf
@@ -41,9 +46,22 @@ CROP_CACHE_DIR = pix.THUMB_DIR.parent / "face_crops"
 SCAN_DEFAULT_LIMIT = 50         # 대시보드 🔍 얼굴 스캔 기본 사진 수 (0 = 전체)
 SCAN_MAX_LIMIT = 50000
 
+# Pixel(tools/photo_ai.py)이 사람 사진 분석을 마치면 Face 가 스스로 출근합니다.
+# - DASHBOARD_FACE_AUTO_SCAN=0 으로 끌 수 있고, TESTING·단위 테스트 실행 중에는 스레드를 띄우지 않습니다.
+# - 사진이 한 장씩 들어와도 GPU 를 계속 붙잡지 않도록 자동 출근 사이에 쿨다운(기본 300초)을 둡니다.
+AUTO_SCAN_ENV = "DASHBOARD_FACE_AUTO_SCAN"
+AUTO_SCAN_COOLDOWN_ENV = "DASHBOARD_FACE_AUTO_SCAN_COOLDOWN"
+AUTO_SCAN_COOLDOWN_SECONDS = 300
+AUTO_SCAN_SOURCE = "pixel"
+INTERNAL_AUTO_SCAN_PATH = "/internal/faces/auto-scan"
+_PROXY_HEADERS = ("X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "Forwarded", "X-Real-IP")
+_INTERNAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
 # 배경 얼굴 스캔의 진행 상태 (GET /api/faces/status 의 scan 필드로 나갑니다)
 _SCAN_LOCK = threading.Lock()
 _scan_thread = None
+_AUTO_LOCK = threading.Lock()
+_auto_scan_state = {"last_attempt_at": 0.0, "last_started_at": 0.0, "last_reason": None, "last_message": ""}
 
 
 def _default_scan_state():
@@ -92,6 +110,13 @@ def _reset_scan_state():
         _scan_state.update(_default_scan_state())
         _scan_thread = None
         return True
+
+
+def reset_auto_scan_state():
+    """테스트용: 자동 출근 쿨다운·마지막 결과 기록을 처음으로 되돌립니다."""
+    with _AUTO_LOCK:
+        _auto_scan_state.update({"last_attempt_at": 0.0, "last_started_at": 0.0,
+                                 "last_reason": None, "last_message": ""})
 
 
 def _on_scan_progress(info):
@@ -313,6 +338,7 @@ def api_faces_status():
                   "error": f"{type(exc).__name__}: {exc}"}
     data["remote_engine"] = engine
     data["scan"] = get_scan_state()
+    data["auto_scan"] = auto_scan_status(current_app._get_current_object())
     return jsonify(data)
 
 
@@ -498,11 +524,12 @@ def api_face_crop(face_id):
 
 # ---------------------------------------------------------------- 묶기·이름 지정·관리
 
-def _begin_face_scan(limit=SCAN_DEFAULT_LIMIT, only_people=True, redo=False):
+def _begin_face_scan(limit=SCAN_DEFAULT_LIMIT, only_people=True, redo=False, engine=None):
     """얼굴 스캔을 배경 스레드로 시작하고 (HTTP 상태, 응답 본문) 을 돌려줍니다.
 
-    POST /api/faces/scan 과 사무실 직원 Face 의 '부르기'(start_face_scan_from_office)가
-    똑같은 엔진 확인·진행 상태 초기화·_scan_worker 를 함께 씁니다.
+    POST /api/faces/scan 과 사무실 직원 Face 의 '부르기'(start_face_scan_from_office),
+    Pixel 분석 뒤 자동 출근(auto_trigger_face_scan)이 같은 엔진 확인·진행 상태 초기화·
+    _scan_worker 를 함께 씁니다. engine 이 주어지면 그 확인 결과를 그대로 씁니다.
     """
     global _scan_thread
     limit = min(max(int(limit), 0), SCAN_MAX_LIMIT)
@@ -522,13 +549,14 @@ def _begin_face_scan(limit=SCAN_DEFAULT_LIMIT, only_people=True, redo=False):
         return 404, {"error": "photo index DB가 없습니다"}
     conn.close()
 
-    try:
-        ai_cfg = photo_ai.load_ai_config()
-        engine = pf.remote_engine_status(ai_cfg.get("base_url") or "", timeout=REMOTE_STATUS_TIMEOUT,
-                                         token=ai_cfg.get("token") or None)
-    except Exception as exc:
-        engine = {"reachable": False, "available": False, "loaded": False,
-                  "error": f"{type(exc).__name__}: {exc}"}
+    if engine is None:
+        try:
+            ai_cfg = photo_ai.load_ai_config()
+            engine = pf.remote_engine_status(ai_cfg.get("base_url") or "", timeout=REMOTE_STATUS_TIMEOUT,
+                                             token=ai_cfg.get("token") or None)
+        except Exception as exc:
+            engine = {"reachable": False, "available": False, "loaded": False,
+                      "error": f"{type(exc).__name__}: {exc}"}
     err = _scan_engine_error(engine)
     if err:
         code, message = err
@@ -580,6 +608,214 @@ def start_face_scan_from_office(limit=SCAN_DEFAULT_LIMIT, only_people=True):
     if status == 409:
         return False, "이미 얼굴 스캔이 진행 중입니다. 끝나면 다시 불러 주세요."
     return False, payload.get("error") or "얼굴 스캔을 시작하지 못했습니다."
+
+
+# ---------------------------------------------------------------- Pixel → Face 자동 출근
+
+def _running_under_test_runner():
+    """단위 테스트(unittest/pytest) 안에서는 자동 스레드를 띄우지 않습니다 (iphone_usb·pi_metrics 와 같은 규칙)."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    main_mod = sys.modules.get("__main__")
+    spec = getattr(main_mod, "__spec__", None)
+    if str(getattr(spec, "name", "") or "").split(".")[0] in ("unittest", "pytest"):
+        return True
+    main_file = os.path.basename(getattr(main_mod, "__file__", "") or "")
+    if main_file.startswith("test_") or main_file.endswith("_test.py") or main_file in ("pytest", "py.test"):
+        return True
+    return False
+
+
+def auto_scan_enabled(app=None):
+    """자동 얼굴 스캔 사용 여부. DASHBOARD_FACE_AUTO_SCAN=0 · TESTING · 단위 테스트 실행 중이면 꺼짐."""
+    raw = str(os.environ.get(AUTO_SCAN_ENV, "1") or "1").strip().lower()
+    if raw in ("0", "false", "off", "no"):
+        return False
+    if app is not None and bool(getattr(app, "config", {}).get("TESTING")):
+        return False
+    if _running_under_test_runner():
+        return False
+    return True
+
+
+def auto_scan_cooldown():
+    raw = str(os.environ.get(AUTO_SCAN_COOLDOWN_ENV, "") or "").strip()
+    try:
+        value = float(raw) if raw else float(AUTO_SCAN_COOLDOWN_SECONDS)
+    except ValueError:
+        value = float(AUTO_SCAN_COOLDOWN_SECONDS)
+    return max(0.0, value)
+
+
+def _epoch_to_iso(ts):
+    try:
+        value = float(ts or 0.0)
+    except (TypeError, ValueError):
+        value = 0.0
+    if value <= 0:
+        return None
+    return datetime.fromtimestamp(value).astimezone().isoformat(timespec="seconds")
+
+
+def get_auto_scan_state():
+    """자동 출근 기록의 복사본."""
+    with _AUTO_LOCK:
+        return dict(_auto_scan_state)
+
+
+def auto_scan_status(app=None):
+    """GET /api/faces/status 의 auto_scan 필드: 켜져 있는지·쿨다운·마지막 시도 결과."""
+    with _AUTO_LOCK:
+        state = dict(_auto_scan_state)
+    cooldown = auto_scan_cooldown()
+    last_attempt = float(state.get("last_attempt_at") or 0.0)
+    remaining = 0
+    if last_attempt and cooldown > 0:
+        remaining = max(0, int(cooldown - (time.time() - last_attempt)))
+    return {
+        "enabled": auto_scan_enabled(app),
+        "cooldown_seconds": cooldown,
+        "cooldown_remaining": remaining,
+        "last_attempt_at": _epoch_to_iso(last_attempt),
+        "last_started_at": _epoch_to_iso(state.get("last_started_at")),
+        "last_reason": state.get("last_reason"),
+        "last_message": state.get("last_message") or "",
+    }
+
+
+def _record_auto_attempt(reason, message, started=False):
+    now = time.time()
+    with _AUTO_LOCK:
+        _auto_scan_state["last_attempt_at"] = now
+        _auto_scan_state["last_reason"] = reason
+        _auto_scan_state["last_message"] = str(message or "")
+        if started:
+            _auto_scan_state["last_started_at"] = now
+
+
+def _clean_photo_ids(photo_ids):
+    out = []
+    for value in photo_ids or []:
+        if isinstance(value, bool):
+            continue
+        try:
+            num = int(value)
+        except (TypeError, ValueError):
+            continue
+        if num > 0:
+            out.append(num)
+    return out
+
+
+def auto_trigger_face_scan(source=AUTO_SCAN_SOURCE, photo_ids=None, reason="", app=None,
+                           limit=None, only_people=True):
+    """Pixel 이 사람 사진 분석을 마치면 Face 를 자동으로 출근시킵니다 (스레드는 여기 한곳에서만 시작).
+
+    건너뛰는 경우(모두 예외 없이 결과 dict 로 돌려줍니다):
+      - DASHBOARD_FACE_AUTO_SCAN=0 · TESTING · 단위 테스트 실행 중 → reason="disabled"
+      - 이미 얼굴 스캔이 진행 중 → reason="already_running"
+      - 쿨다운(기본 300초) 안 → reason="cooldown" (엔진에 묻지도 않고 바로 돌려줌)
+      - photo index DB 없음 → reason="no_db"
+      - llm-dashboard 연결 불가 / InsightFace 없음 / 모델 로드 오류 → reason=engine_unreachable·engine_unavailable·engine_error
+    돌려줌: {"started": bool, "reason": str, "message": str, ...}
+    """
+    source = str(source or AUTO_SCAN_SOURCE)
+    out = {"started": False, "reason": "", "message": "", "source": source}
+    try:
+        if not auto_scan_enabled(app):
+            out.update(reason="disabled", message="자동 얼굴 스캔이 꺼져 있습니다.")
+            return out
+        with _SCAN_LOCK:
+            if _scan_state.get("running"):
+                out.update(reason="already_running", message="이미 얼굴 스캔이 진행 중입니다.")
+                return out
+        cooldown = auto_scan_cooldown()
+        with _AUTO_LOCK:
+            last_attempt = float(_auto_scan_state.get("last_attempt_at") or 0.0)
+        if cooldown > 0 and last_attempt and time.time() - last_attempt < cooldown:
+            remaining = max(1, int(cooldown - (time.time() - last_attempt)) + 1)
+            out.update(reason="cooldown", message=f"방금 얼굴 스캔을 확인해 잠시 쉬는 중입니다 ({remaining}초 뒤 다시).",
+                       retry_after=remaining)
+            return out
+
+        conn, _ = _db()
+        if conn is None:
+            out.update(reason="no_db", message="photo index DB가 없습니다")
+            return out
+        conn.close()
+
+        try:
+            ai_cfg = photo_ai.load_ai_config()
+            engine = pf.remote_engine_status(ai_cfg.get("base_url") or "", timeout=REMOTE_STATUS_TIMEOUT,
+                                             token=ai_cfg.get("token") or None)
+        except Exception as exc:
+            engine = {"reachable": False, "available": False, "loaded": False,
+                      "error": f"{type(exc).__name__}: {exc}"}
+        err = _scan_engine_error(engine)
+        if err:
+            code, message = err
+            _record_auto_attempt(code, message)
+            out.update(reason=code, message=message, remote_engine=engine)
+            return out
+
+        scan_limit = SCAN_DEFAULT_LIMIT if limit is None else limit
+        status, payload = _begin_face_scan(scan_limit, only_people is not False, False, engine=engine)
+        if status == 202:
+            message = "인물 사진이 도착해 얼굴 스캔을 자동으로 시작했습니다."
+            _record_auto_attempt("started", message, started=True)
+            # 3D 사무실에 Pixel → Face 전달 애니메이션을 남깁니다 (office 는 faces 를 import 하므로 함수 안에서 가져옴)
+            ids = _clean_photo_ids(photo_ids)
+            try:
+                import office
+                office.record_handoff(["face"], photo_id=(max(ids) if ids else None), kind="photo", sender=source)
+            except Exception:
+                pass
+            out.update(started=True, reason="started", message=message, scan=payload.get("scan"))
+            return out
+        if status == 409:
+            out.update(reason="already_running", message="이미 얼굴 스캔이 진행 중입니다.")
+            return out
+        code = payload.get("code") or "engine_error"
+        message = payload.get("error") or "얼굴 스캔을 시작하지 못했습니다."
+        _record_auto_attempt(code, message)
+        out.update(reason=code, message=message, remote_engine=payload.get("remote_engine") or engine)
+        return out
+    except Exception as exc:   # 자동 출근 실패가 사진 분석·화면을 막지 않게
+        out.update(reason="error", message=f"{type(exc).__name__}: {exc}")
+        return out
+
+
+def _is_internal_request():
+    """라즈베리파이 자신(루프백)에서 프록시를 거치지 않고 직접 온 요청인지.
+    Apache·ngrok 은 프록시 헤더를 붙이고, 집 LAN·외부에서 직접 부른 요청은 루프백이 아니라서 거부됩니다."""
+    if (request.remote_addr or "").strip() not in {"127.0.0.1", "::1"}:
+        return False
+    if any(name in request.headers for name in _PROXY_HEADERS):
+        return False
+    host = (request.headers.get("Host") or "").strip().lower()
+    if host.startswith("["):
+        hostname = host[1:].split("]", 1)[0]
+    else:
+        hostname = host.split(":", 1)[0]
+    return hostname in _INTERNAL_HOSTS
+
+
+@bp.route(INTERNAL_AUTO_SCAN_PATH, methods=["POST"])
+def api_internal_face_auto_scan():
+    """Pixel(tools/photo_ai.py)이 사람 사진 분석을 마치면 부르는 내부 전용 자동 출근 요청.
+
+    관리자 세션이 아니라 '이 라즈베리파이 자신에서 직접' 온 요청만 받습니다 (/api 밖 내부 경로).
+    body: {source?: "pixel", processed?: int, person_count?: int, photo_ids?: [int]}
+    """
+    if not _is_internal_request():
+        return jsonify({"error": "forbidden", "code": "internal_only"}), 403
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        body = {}
+    result = auto_trigger_face_scan(source=str(body.get("source") or AUTO_SCAN_SOURCE),
+                                    photo_ids=_clean_photo_ids(body.get("photo_ids")),
+                                    app=current_app._get_current_object())
+    return jsonify({"ok": bool(result.get("started")), **result}), (202 if result.get("started") else 200)
 
 
 @bp.route("/api/faces/scan", methods=["POST"])
