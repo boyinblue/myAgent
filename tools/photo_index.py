@@ -28,6 +28,10 @@
                                                       # 파일 이름에 시각이 있는데 촬영일(EXIF)이 없는 사진의
                                                       # 원본 파일에 그 시각을 써 넣기 (JPEG·PNG·WebP, 픽셀은 그대로)
                                                       # 이름은 20190823_212041·2019-08-01-15-07-42·"2024-05-10 14-30-22" 모두 읽습니다
+    python tools/photo_index.py backfill-unix-dates [--dry-run] [--limit N]
+                                                      # 촬영일(taken_at)이 비어 있는 카카오톡 등 유닉스 타임스탬프
+                                                      # 파일 이름(kakaotalk_1404707634212.jpg)을 KST 시각으로 DB 에 채움
+                                                      # (이미 촬영일이 있는 사진은 덮어쓰지 않음)
     python tools/photo_index.py mark-old [--apply]    # 설정한 해(sensitive_until_year)까지의 사진을 모두 민감 사진으로
     python tools/photo_index.py hide-rules list       # 폴더 키워드 자동 숨김 규칙 목록 (로컬 DB 전용)
     python tools/photo_index.py hide-rules add <키워드> [--tag <태그>]
@@ -1037,18 +1041,65 @@ def analyze_image(path, ext):
 # 파일 이름의 날짜·시각: 20190823_212041 · 2019-08-01-15-07-42 · "2024-05-10 14-30-22" · 2024-05-10T14:30:22
 # 날짜와 시각 사이는 -, _, ., 공백, T 중 하나나 둘(공백이 두 개인 이름도 있음)까지 받습니다.
 _NAME_DATETIME = re.compile(r"(?<!\d)((?:19|20)\d{2})[-_.]?(\d{2})[-_.]?(\d{2})[-_ .T]{0,2}(\d{2})[-_.:]?(\d{2})[-_.:]?(\d{2})(?!\d)")
+# 카카오톡 등이 붙이는 파일 이름의 유닉스 타임스탬프: kakaotalk_1404707634212.jpg · 1404707634212.jpg · 1404707634_1.jpg
+# 13자리 밀리초 또는 10자리 초 — 한국 시간(KST, UTC+9)으로 읽습니다.
+UNIX_FILENAME_TZ = timezone(timedelta(hours=9))
+UNIX_FILENAME_MIN = datetime(2010, 1, 1, 0, 0, 0, tzinfo=UNIX_FILENAME_TZ)
+_UNIX_NAME_MS = re.compile(r"(?<!\d)(1\d{12})(?!\d)")
+_UNIX_NAME_SEC = re.compile(r"(?<!\d)(1\d{9})(?!\d)")
+DATE_SOURCE_FILENAME = "filename"
+DATE_SOURCE_FILENAME_UNIX = "filename_unix"
 _ISO6709 = re.compile(r"^([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)?")
 
 
-def _name_datetime(name):
-    """파일 이름의 날짜·시각 (예: 20190823_212041, 2019-08-01-15-07-42). 휴대폰·카메라는 현지 시각으로 붙입니다."""
-    m = _NAME_DATETIME.search(name)
-    if not m:
-        return None
+def _unix_ref_now(now=None):
+    if now is None:
+        return datetime.now(UNIX_FILENAME_TZ)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=UNIX_FILENAME_TZ)
+    return now.astimezone(UNIX_FILENAME_TZ)
+
+
+def unix_filename_datetime(name, now=None):
+    """파일 이름 속 유닉스 타임스탬프(13자리 ms 또는 10자리 초)를 KST 시각(ISO)으로 돌려줍니다.
+    안전 범위(2010-01-01 00:00:00 KST ~ 현재 시각+1일)를 벗어나면 None — 숫자 ID·1970년 오인식을 막습니다."""
+    text = str(name or "")
+    m = _UNIX_NAME_MS.search(text)
+    if m:
+        seconds = int(m.group(1)) / 1000.0
+    else:
+        m = _UNIX_NAME_SEC.search(text)
+        if not m:
+            return None
+        seconds = int(m.group(1))
     try:
-        return datetime(*map(int, m.groups())).isoformat()
-    except ValueError:
+        dt = datetime.fromtimestamp(seconds, UNIX_FILENAME_TZ)
+    except (OverflowError, OSError, ValueError):
         return None
+    if dt < UNIX_FILENAME_MIN or dt > _unix_ref_now(now) + timedelta(days=1):
+        return None
+    return dt.replace(tzinfo=None).isoformat(timespec="seconds")
+
+
+def filename_datetime_with_source(name, now=None):
+    """파일 이름의 날짜·시각과 그 출처(date_source). 기존 이름 날짜 → 'filename', 유닉스 타임스탬프 → 'filename_unix'."""
+    text = str(name or "")
+    m = _NAME_DATETIME.search(text)
+    if m:
+        try:
+            return datetime(*map(int, m.groups())).isoformat(), DATE_SOURCE_FILENAME
+        except ValueError:
+            pass
+    value = unix_filename_datetime(text, now=now)
+    if value:
+        return value, DATE_SOURCE_FILENAME_UNIX
+    return None, None
+
+
+def _name_datetime(name, now=None):
+    """파일 이름의 날짜·시각 (예: 20190823_212041, 2019-08-01-15-07-42, kakaotalk_1404707634212).
+    휴대폰·카메라·카카오톡은 현지 시각(KST)으로 붙입니다."""
+    return filename_datetime_with_source(name, now=now)[0]
 
 
 # ---------------------------------------------------------------- 파일 이름 시각 → EXIF 촬영일
@@ -1682,18 +1733,18 @@ def sync_exif_change(conn, row, new_sha, size, mtime, ctime, taken_at):
 
 
 def _fill_exif_before_hash(path, ext, db_taken_at=None):
-    """스캔 중 새 파일·바뀐 파일: 촬영일(EXIF)이 없고 이름에 시각이 있으면 그 시각을 EXIF 로 씁니다.
-    채웠으면 write_datetime_original 결과, 아니면 None."""
-    name_dt = _name_datetime(path.name)
+    """스캔 중 새 파일·바뀐 파일: 촬영일(EXIF)이 없고 이름에 시각이 있으면(날짜·시각 또는 카카오톡 등
+    유닉스 타임스탬프) 그 시각을 EXIF 로 씁니다. 채웠으면 write_datetime_original 결과(+date_source), 아니면 None."""
+    name_dt, date_source = filename_datetime_with_source(path.name)
     if not name_dt:
         return None
     if db_taken_at and db_taken_at[:19] != name_dt:
         return None         # DB 에 다른 촬영일이 있으면(사람이 고친 값 등) 파일을 건드리지 않습니다
     cur = exif_taken_at(path)
     if cur["error"] or cur["taken_at"]:
-        return None
+        return None         # 이미 EXIF 촬영일이 있는 사진은 절대 덮어쓰지 않습니다
     try:
-        return write_datetime_original(path, name_dt)
+        res = write_datetime_original(path, name_dt)
     except ValueError as exc:
         if ext == ".webp" and "EXIF 를 새로 넣지 않습니다" in str(exc):
             return None     # WebP 는 EXIF 가 이미 있는 파일만 고칩니다 (스캔 로그를 채우지 않게 조용히 건너뜀)
@@ -1702,6 +1753,9 @@ def _fill_exif_before_hash(path, ext, db_taken_at=None):
     except OSError as exc:
         print(f"[!] {path.name}: EXIF 촬영일을 쓰지 못했습니다 — {exc}", flush=True)
         return None
+    if isinstance(res, dict):
+        res["date_source"] = date_source
+    return res
 
 
 def fill_exif_file(conn, roots, file_id, dry_run=False):
@@ -1717,7 +1771,7 @@ def fill_exif_file(conn, roots, file_id, dry_run=False):
         return {"status": "skipped", "reason": "파일 기록이 없습니다"}
     out = {"media": row["media"], "rel_path": row["rel_path"]}
     name = row["file_name"] or row["rel_path"].rsplit("/", 1)[-1]
-    name_dt = _name_datetime(name)
+    name_dt, date_source = filename_datetime_with_source(name)
     if not name_dt:
         return {**out, "status": "skipped", "reason": "파일 이름에 날짜·시각이 없습니다"}
     if row["taken_at"]:
@@ -1754,7 +1808,7 @@ def fill_exif_file(conn, roots, file_id, dry_run=False):
         return {**out, "status": "skipped", "reason": str(exc)[:200]}
     # 자동 처리 기록은 아래 sync_exif_change 의 커밋에 함께 들어갑니다 (파일을 고쳤으니 기록도 남김)
     record_auto_log(conn, "exif_fill", target=f"{row['media']}:{row['rel_path']}", photo_id=row["photo_id"],
-                    sha256=row["sha256"], detail=f"파일명 시각 기록 ({res['taken_at']})")
+                    sha256=row["sha256"], detail=f"파일명 시각 기록 ({res['taken_at']}, date_source={date_source})")
     new_sha = sha256_file(path)
     sync = sync_exif_change(conn, row, new_sha, res["size"], res["mtime"], res["ctime"], res["taken_at"])
     return {**out, "status": "filled", "taken_at": res["taken_at"], "format": res["format"],
@@ -1799,6 +1853,66 @@ def cmd_fill_exif_dates(conn, cfg, media_names=None, dry_run=False, limit=0):
     if dirty:
         compute_similar_pairs(conn)   # 내용이 바뀌어 사진 행이 나뉘거나 합쳐졌습니다
     return 0
+
+
+def backfill_unix_filename_dates(conn, dry_run=False, limit=0, now=None):
+    """DB 에 촬영일(taken_at)이 비어 있는 사진 가운데 파일 이름이 카카오톡 등 유닉스 타임스탬프
+    (`kakaotalk_1404707634212.jpg` · `1404707634_1.jpg`)인 것의 taken_at 을 KST 시각으로 채웁니다.
+
+    - 이미 촬영일이 있는 사진(taken_at IS NOT NULL)은 절대 덮어쓰지 않습니다.
+    - 원본 파일·EXIF 는 건드리지 않고 DB 의 photos.taken_at 만 채웁니다.
+    - 처리한 사진은 photo_auto_log(action='exif_fill')에 date_source=filename_unix 로 기록합니다.
+    반환: {"candidates": 후보 수, "updated": 채운 수, "items": [...]}
+    """
+    rows = conn.execute(
+        """SELECT p.id AS photo_id, p.sha256, f.rel_path, f.file_name, m.name AS media
+           FROM photos p JOIN photo_files f ON f.photo_id = p.id AND COALESCE(f.missing, 0) = 0
+                JOIN media m ON m.id = f.media_id
+           WHERE p.taken_at IS NULL OR TRIM(p.taken_at) = ''
+           ORDER BY p.id, f.id""").fetchall()
+    items, seen = [], set()
+    for r in rows:
+        photo_id = r["photo_id"]
+        if photo_id in seen:
+            continue
+        name = r["file_name"] or str(r["rel_path"] or "").rsplit("/", 1)[-1]
+        when = unix_filename_datetime(name, now=now)
+        if not when:
+            continue
+        seen.add(photo_id)
+        items.append({"photo_id": photo_id, "sha256": r["sha256"], "media": r["media"],
+                      "rel_path": r["rel_path"], "taken_at": when,
+                      "date_source": DATE_SOURCE_FILENAME_UNIX})
+        if limit and len(items) >= limit:
+            break
+    if dry_run:
+        return {"candidates": len(items), "updated": 0, "items": items}
+    updated = 0
+    for item in items:
+        cur = conn.execute(
+            "UPDATE photos SET taken_at = ? WHERE id = ? AND (taken_at IS NULL OR TRIM(taken_at) = '')",
+            (item["taken_at"], item["photo_id"]))
+        if not cur.rowcount:
+            continue            # 그사이 다른 작업이 촬영일을 채웠으면 그대로 둡니다
+        updated += 1
+        record_auto_log(conn, "exif_fill", target=f"{item['media']}:{item['rel_path']}",
+                        photo_id=item["photo_id"], sha256=item["sha256"],
+                        detail=f"파일명 유닉스 타임스탬프 기록 ({item['taken_at']}, date_source={DATE_SOURCE_FILENAME_UNIX})")
+    conn.commit()
+    return {"candidates": len(items), "updated": updated, "items": items}
+
+
+def cmd_backfill_unix_dates(conn, dry_run=False, limit=0, now=None):
+    """`backfill-unix-dates` — taken_at 이 비어 있는 카카오톡 등 유닉스 타임스탬프 파일 이름 사진의 촬영일을 채웁니다."""
+    res = backfill_unix_filename_dates(conn, dry_run=dry_run, limit=limit, now=now)
+    print(f"[*] 파일 이름 유닉스 타임스탬프 후보 {res['candidates']:,}장" + (" — 미리보기" if dry_run else ""))
+    for item in res["items"][:20]:
+        print(f"  [{'planned' if dry_run else 'filled'}] {item['media']}:{item['rel_path']} → {item['taken_at']}")
+    if res["candidates"] > 20:
+        print(f"  … 외 {res['candidates'] - 20:,}장")
+    print(f"[+] {'미리보기' if dry_run else '완료'}: "
+          + (f"{res['candidates']:,}장" if dry_run else f"{res['updated']:,}장 채움"))
+    return res
 
 
 def ffprobe(path):
@@ -1947,21 +2061,21 @@ def iter_files(root, excludes, extensions, errors=None):
 
 _NAME_DATE = re.compile(r"(?<!\d)((?:19|20)\d{2})[-_.]?(?:0[1-9]|1[0-2])[-_.]?(?:[0-2]\d|3[01])(?!\d)")
 _NAME_DAY = re.compile(r"(?<!\d)((?:19|20)\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?([0-2]\d|3[01])(?!\d)")
-_NAME_EPOCH_MS = re.compile(r"^(1\d{12})(?!\d)")          # 카카오톡 등이 붙이는 이름 (1436140918314.jpeg)
 _YEAR_FOLDER = re.compile(r"(?:^|/)(\d{2})년도")           # Pictures/15년도/...
 _YEAR_MONTH_FOLDER = re.compile(r"(?:^|/)((?:19|20)\d{2})/(0[1-9]|1[0-2])/")   # iPhone/<기기>/2026/12/ (아이폰 앱이 만드는 폴더)
 
 
 def name_day(name):
-    """파일 이름에 있는 날짜(YYYY-MM-DD). 없으면 None."""
+    """파일 이름에 있는 날짜(YYYY-MM-DD). 없으면 None.
+    카카오톡 등의 유닉스 타임스탬프(13자리 ms·10자리 초)는 KST 날짜로 읽습니다."""
     m = _NAME_DAY.search(name)
     if m:
         try:
             return datetime(*map(int, m.groups())).date().isoformat()
         except ValueError:
             pass
-    m = _NAME_EPOCH_MS.match(name)
-    return datetime.fromtimestamp(int(m[1]) / 1000).date().isoformat() if m else None
+    value = unix_filename_datetime(name)
+    return value[:10] if value else None
 
 
 def folder_year_month(folder):
@@ -2032,7 +2146,9 @@ def is_old_photo(taken_at, files, until_year):
     for rel, modified in files:
         name = rel.rsplit("/", 1)[-1]
         years += [int(y) for y in _NAME_DATE.findall(name)]
-        years += [datetime.fromtimestamp(int(ms) / 1000).year for ms in _NAME_EPOCH_MS.findall(name)]
+        unix_dt = unix_filename_datetime(name)
+        if unix_dt:
+            years.append(int(unix_dt[:4]))
         years += [2000 + int(y) for y in _YEAR_FOLDER.findall(rel)]
         if modified:
             years.append(int(modified[:4]))
@@ -2356,7 +2472,7 @@ def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None):
         print(f"[!] {rel}: {exc}")
         if filled:   # EXIF 는 썼는데 파일을 다시 읽지 못했습니다 — 쓴 사실은 남겨 둡니다
             record_auto_log(conn, "exif_fill", target=f"{m['name']}:{rel}",
-                            detail=f"파일명 시각 기록 ({filled['taken_at']}) — 파일을 다시 읽지 못해 DB 반영은 못함")
+                            detail=f"파일명 시각 기록 ({filled['taken_at']}, date_source={filled.get('date_source', DATE_SOURCE_FILENAME)}) — 파일을 다시 읽지 못해 DB 반영은 못함")
         stats["errors"] += 1
         return None
     row = conn.execute("SELECT id FROM photos WHERE sha256 = ?", (digest,)).fetchone()
@@ -2365,6 +2481,10 @@ def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None):
         stats["duplicate_content"] += 1
     else:
         meta = analyze_video(path, ext) if ext in VIDEO_EXTENSIONS else analyze_image(path, ext)
+        if not meta.get("taken_at"):
+            # EXIF 촬영일이 비어 있으면 파일 이름의 유닉스 타임스탬프(카카오톡 등, KST)로 채웁니다.
+            # (EXIF 를 쓸 수 없는 형식이거나 EXIF 쓰기를 건너뛴 경우에도 taken_at 이 비지 않게)
+            meta["taken_at"] = unix_filename_datetime(path.name)
         cols = ["sha256", "size_bytes", "first_indexed_at", "analyzed_at"] + [c for c in PHOTO_COLUMNS if c in meta]
         vals = [digest, st.st_size, ts, ts] + [meta[c] for c in PHOTO_COLUMNS if c in meta]
         try:
@@ -2399,7 +2519,7 @@ def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None):
     )
     if filled:   # 자동으로 EXIF 촬영일을 쓴 사실을 사진 id·sha256 과 함께 남깁니다 (아래 커밋에 같이)
         record_auto_log(conn, "exif_fill", target=f"{m['name']}:{rel}", photo_id=photo_id, sha256=digest,
-                        detail=f"파일명 시각 기록 ({filled['taken_at']})")
+                        detail=f"파일명 시각 기록 ({filled['taken_at']}, date_source={filled.get('date_source', DATE_SOURCE_FILENAME)})")
     if prev and prev[2] and prev[2] != photo_id:
         if filled:
             # 픽셀은 그대로고 EXIF 만 바뀐 경우: 태그·AI 분석·좋아요·설명·회전까지 새 내용으로 옮깁니다
@@ -3748,6 +3868,10 @@ def main():
     p_fill.add_argument("--media", action="append", help="이 이름의 매체만 (여러 번 가능)")
     p_fill.add_argument("--dry-run", action="store_true", help="바꿀 파일만 보여 주고 원본은 건드리지 않음")
     p_fill.add_argument("--limit", type=int, default=0, help="최대 처리 수 (테스트용)")
+    p_unix = sub.add_parser("backfill-unix-dates",
+                            help="비어 있는 촬영일을 파일 이름의 유닉스 타임스탬프(카카오톡 등, KST)로 채우기")
+    p_unix.add_argument("--dry-run", action="store_true", help="채울 사진만 보여 주고 DB 는 그대로")
+    p_unix.add_argument("--limit", type=int, default=0, help="최대 처리 수 (테스트용)")
     p_sim = sub.add_parser("similar")
     p_sim.add_argument("--max-distance", type=int, default=6)
     p_sim.add_argument("--limit", type=int, default=20)
@@ -3780,8 +3904,8 @@ def main():
             print(f"[i] 동영상 변환이 이미 실행 중이라 건너뜁니다 ({TRANSCODE_LOCK})")
             return 0
         print(f"[*] {datetime.now().isoformat(timespec='seconds')} {args.cmd} 시작", flush=True)
-    elif args.cmd in ("scan", "rehash", "quality", "pairs", "thumbs") or (args.cmd == "fill-exif-dates" and not args.dry_run):
-        lock = acquire_scan_lock("fill-exif" if args.cmd == "fill-exif-dates" else args.cmd)
+    elif args.cmd in ("scan", "rehash", "quality", "pairs", "thumbs") or (args.cmd in ("fill-exif-dates", "backfill-unix-dates") and not args.dry_run):
+        lock = acquire_scan_lock({"fill-exif-dates": "fill-exif", "backfill-unix-dates": "unix-dates"}.get(args.cmd, args.cmd))
         if lock is None:
             print(f"[i] 다른 사진 스캔이 실행 중이라 건너뜁니다 ({SCAN_LOCK})")
             return 0
@@ -3827,6 +3951,8 @@ def main():
         cmd_quality(conn, cfg, args.limit)
     elif args.cmd == "fill-exif-dates":
         cmd_fill_exif_dates(conn, cfg, args.media, args.dry_run, args.limit)
+    elif args.cmd == "backfill-unix-dates":
+        cmd_backfill_unix_dates(conn, args.dry_run, args.limit)
     elif args.cmd == "thumbs":
         cmd_thumbs(conn, cfg, args.workers, args.limit)
     elif args.cmd == "transcode":
