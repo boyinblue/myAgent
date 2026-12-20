@@ -573,10 +573,17 @@ def migrate(conn):
     rule_cols = {r[1] for r in conn.execute("PRAGMA table_info(hidden_folder_rules)")}
     if rule_cols and "action" not in rule_cols:
         conn.execute("ALTER TABLE hidden_folder_rules ADD COLUMN action TEXT NOT NULL DEFAULT 'hide'")
-    # 예전 photo_faces 테이블에는 무시(ignored) 컬럼이 없으므로 기본값 0 으로 추가합니다.
+    # 예전 photo_faces 테이블에는 무시(ignored)·source·updated_at 컬럼이 없을 수 있으므로 보탭니다.
+    # (얼굴 라벨 되돌리기·이동·무시 저장이 이 컬럼들을 씁니다 — 없으면 OperationalError 가 납니다)
     face_cols = {r[1] for r in conn.execute("PRAGMA table_info(photo_faces)")}
     if face_cols and "ignored" not in face_cols:
         conn.execute("ALTER TABLE photo_faces ADD COLUMN ignored INTEGER NOT NULL DEFAULT 0")
+    if face_cols and "source" not in face_cols:
+        conn.execute("ALTER TABLE photo_faces ADD COLUMN source TEXT DEFAULT 'auto'")
+    if face_cols and "updated_at" not in face_cols:
+        conn.execute("ALTER TABLE photo_faces ADD COLUMN updated_at TEXT")
+        conn.execute("UPDATE photo_faces SET updated_at = COALESCE(created_at, ?) WHERE updated_at IS NULL",
+                     (now_iso(),))
     conn.commit()
 
 

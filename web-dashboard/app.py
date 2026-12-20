@@ -526,6 +526,31 @@ def _admin_required():
     return jsonify({'error': ADMIN_REQUIRED_MESSAGE, 'code': 'admin_required'}), 403
 
 
+@app.errorhandler(500)
+def handle_internal_server_error(error):
+    """처리되지 않은 예외가 났을 때 /api/ 요청은 HTML 500 페이지 대신 JSON 오류를 돌려줍니다.
+    (프론트의 readApiJson 이 JSON 을 기대하므로, HTML 이 내려가면 원인을 알 수 없는 오류가 됩니다."""
+    original = getattr(error, 'original_exception', None) or error
+    try:
+        app.logger.error('Unhandled error on %s %s: %s: %s', request.method, request.path,
+                         type(original).__name__, original, exc_info=original)
+    except Exception:
+        pass
+    if (request.path or '').startswith('/api/'):
+        detail = f"{type(original).__name__}: {str(original)[:300]}" if str(original) else type(original).__name__
+        try:
+            admin = is_admin()
+        except Exception:
+            admin = False
+        payload = {'error': '서버 내부 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.', 'code': 'internal_error'}
+        if admin:
+            payload['detail'] = detail
+        return jsonify(payload), 500
+    if hasattr(error, 'get_response'):
+        return error.get_response()
+    return 'Internal Server Error', 500
+
+
 def require_admin():
     """관리자가 아니면 403 응답(admin_required)을, 관리자면 None 을 돌려줍니다."""
     if not is_authenticated() or not is_admin():

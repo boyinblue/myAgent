@@ -295,6 +295,50 @@ def _db():
     return photos_api._db()
 
 
+DB_BUSY_TIMEOUT_MS = 30000     # 다른 작업(스캔·AI 분석)과 겹쳐도 잠김을 잠깐 기다립니다
+DB_LOCK_RETRIES = 3
+DB_LOCK_RETRY_DELAY = 0.35      # 초 — 잠김 시 0.35 → 0.7 → 1.05초 간격으로 다시 시도
+
+
+def _db_busy():
+    """얼굴 쓰기용 DB 연결: busy_timeout 30초를 건고 돌려줍니다."""
+    conn, cfg = _db()
+    if conn is not None:
+        try:
+            conn.execute(f"PRAGMA busy_timeout = {DB_BUSY_TIMEOUT_MS}")
+        except sqlite3.Error:
+            pass
+    return conn, cfg
+
+
+def _is_db_locked(exc):
+    text = str(exc).lower()
+    return "locked" in text or "busy" in text
+
+
+def _retry_locked(conn, fn, attempts=DB_LOCK_RETRIES):
+    """DB 잠김(database is locked/busy) OperationalError 는 잠깐 쉬었다 다시 시도합니다."""
+    for i in range(max(1, attempts)):
+        try:
+            return fn()
+        except sqlite3.OperationalError as exc:
+            if not _is_db_locked(exc) or i >= attempts - 1:
+                raise
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            time.sleep(DB_LOCK_RETRY_DELAY * (i + 1))
+
+
+def _db_busy_response(exc):
+    """DB 잠김·잠시 사용할 수 없음 → HTML 500 이 아닌 JSON 503."""
+    return jsonify({
+        "error": f"DB가 사용 중입니다. 잠시 후 다시 시도해 주세요. ({exc})",
+        "code": "db_busy",
+    }), 503
+
+
 def _invalidate():
     try:
         photos_api._invalidate_caches()
@@ -1167,16 +1211,18 @@ def api_faces_cluster():
     except (TypeError, ValueError):
         threshold = pf.CLUSTER_THRESHOLD
     threshold = min(max(threshold, 0.05), 0.95)
-    conn, _ = _db()
+    conn, _ = _db_busy()
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
-        res = pf.cluster_unassigned_faces(conn, threshold)
+        res = _retry_locked(conn, lambda: pf.cluster_unassigned_faces(conn, threshold))
         total_faces = int(conn.execute(
             "SELECT COUNT(*) FROM photo_faces WHERE COALESCE(ignored, 0) = 0").fetchone()[0])
         unassigned = int(conn.execute(
             "SELECT COUNT(*) FROM photo_faces WHERE person_id IS NULL AND COALESCE(ignored, 0) = 0"
         ).fetchone()[0])
+    except sqlite3.OperationalError as exc:
+        return _db_busy_response(exc)
     finally:
         conn.close()
     assigned = int(res.get("clustered") or 0)
@@ -1206,17 +1252,19 @@ def api_faces_assign():
         return jsonify({"error": "잘못된 요청입니다"}), 400
     name = body.get("name")
     tag_photos = body.get("tag_photos", True) is not False
-    conn, _ = _db()
+    conn, _ = _db_busy()
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
         if body.get("cluster_id") is not None:
-            res = pf.assign_cluster_to_person(conn, body.get("cluster_id"), name, tag_photos=tag_photos)
+            res = _retry_locked(conn, lambda: pf.assign_cluster_to_person(
+                conn, body.get("cluster_id"), name, tag_photos=tag_photos))
         elif body.get("face_ids") is not None:
             face_ids = body.get("face_ids")
             if not isinstance(face_ids, list):
                 return jsonify({"error": "face_ids 는 얼굴 id 목록이어야 합니다"}), 400
-            res = pf.assign_faces_to_person(conn, face_ids, name, tag_photos=tag_photos)
+            res = _retry_locked(conn, lambda: pf.assign_faces_to_person(
+                conn, face_ids, name, tag_photos=tag_photos))
         else:
             return jsonify({"error": "cluster_id 또는 face_ids 가 필요합니다"}), 400
     except LookupError as exc:
@@ -1225,6 +1273,8 @@ def api_faces_assign():
         return jsonify({"error": str(exc)}), 400
     except sqlite3.IntegrityError as exc:
         return jsonify({"error": f"이미 같은 이름이 있습니다: {exc}"}), 409
+    except sqlite3.OperationalError as exc:
+        return _db_busy_response(exc)
     finally:
         conn.close()
     _invalidate()
@@ -1240,14 +1290,14 @@ def api_faces_person_update(person_id):
     body = request.get_json(silent=True) or {}
     if not isinstance(body, dict):
         return jsonify({"error": "잘못된 요청입니다"}), 400
-    conn, _ = _db()
+    conn, _ = _db_busy()
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
         if body.get("merge_into_id") is not None:
-            res = pf.merge_people(conn, person_id, body.get("merge_into_id"))
+            res = _retry_locked(conn, lambda: pf.merge_people(conn, person_id, body.get("merge_into_id")))
         elif "name" in body:
-            res = pf.rename_person(conn, person_id, body.get("name"))
+            res = _retry_locked(conn, lambda: pf.rename_person(conn, person_id, body.get("name")))
         else:
             return jsonify({"error": "name 또는 merge_into_id 가 필요합니다"}), 400
     except LookupError as exc:
@@ -1256,6 +1306,8 @@ def api_faces_person_update(person_id):
         return jsonify({"error": str(exc)}), 400
     except sqlite3.IntegrityError as exc:
         return jsonify({"error": f"이미 같은 이름이 있습니다: {exc}"}), 409
+    except sqlite3.OperationalError as exc:
+        return _db_busy_response(exc)
     finally:
         conn.close()
     _invalidate()
@@ -1269,15 +1321,17 @@ def api_faces_unassign(face_id):
     denied = _require_admin()
     if denied:
         return denied
-    conn, _ = _db()
+    conn, _ = _db_busy()
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
-        res = pf.unassign_face(conn, face_id)
+        res = _retry_locked(conn, lambda: pf.unassign_face(conn, face_id))
     except LookupError as exc:
         return jsonify({"error": str(exc)}), 404
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
+    except sqlite3.OperationalError as exc:
+        return _db_busy_response(exc)
     finally:
         conn.close()
     _invalidate()
@@ -1297,15 +1351,17 @@ def api_faces_move(face_id):
         return jsonify({"error": "person_id 가 필요합니다"}), 400
     if isinstance(body.get("person_id"), bool):
         return jsonify({"error": "person_id 가 올바르지 않습니다"}), 400
-    conn, _ = _db()
+    conn, _ = _db_busy()
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
-        res = pf.move_face_to_person(conn, face_id, body.get("person_id"))
+        res = _retry_locked(conn, lambda: pf.move_face_to_person(conn, face_id, body.get("person_id")))
     except LookupError as exc:
         return jsonify({"error": str(exc)}), 404
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
+    except sqlite3.OperationalError as exc:
+        return _db_busy_response(exc)
     finally:
         conn.close()
     _invalidate()
@@ -1319,15 +1375,17 @@ def api_faces_ignore(face_id):
     denied = _require_admin()
     if denied:
         return denied
-    conn, _ = _db()
+    conn, _ = _db_busy()
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
-        res = pf.ignore_face(conn, face_id)
+        res = _retry_locked(conn, lambda: pf.ignore_face(conn, face_id))
     except LookupError as exc:
         return jsonify({"error": str(exc)}), 404
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
+    except sqlite3.OperationalError as exc:
+        return _db_busy_response(exc)
     finally:
         conn.close()
     _invalidate()
@@ -1340,15 +1398,17 @@ def api_faces_person_delete(person_id):
     denied = _require_admin()
     if denied:
         return denied
-    conn, _ = _db()
+    conn, _ = _db_busy()
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
-        res = pf.delete_person(conn, person_id)
+        res = _retry_locked(conn, lambda: pf.delete_person(conn, person_id))
     except LookupError as exc:
         return jsonify({"error": str(exc)}), 404
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
+    except sqlite3.OperationalError as exc:
+        return _db_busy_response(exc)
     finally:
         conn.close()
     _invalidate()
