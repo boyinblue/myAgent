@@ -592,6 +592,8 @@ from storage_overflow import register_storage_overflow_routes  # Settings 탭 �
 register_storage_overflow_routes(app, is_authenticated, is_admin)
 from faces import register_face_routes  # 사진 관리 탭 👥 인물 라벨링(얼굴) API (관리자 전용)
 register_face_routes(app, is_authenticated, is_admin)
+from voc import register_voc_routes  # 💬 VOC 등록 → GitHub 이슈 자동 생성 API
+register_voc_routes(app, is_authenticated, is_admin, session_user)
 # Settings 탭 Health Check 🌡️ 라즈베리파이 온도·쓰로틀 그래프 API (읽기 전용)
 pi_metrics.register_pi_metrics_routes(app, is_authenticated)
 

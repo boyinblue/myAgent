@@ -1321,6 +1321,53 @@
     .admin-login-card #adminLoginError { margin-top: 10px; color: #b91c1c; font-size: 13px; }
     .admin-login-card .modal-actions { margin-top: 18px; }
 
+    /* 헤더 💬 VOC 버튼 · VOC 작성 모달 · 설정 탭 VOC 패널 */
+    .voc-open-btn { padding: 6px 10px; font-size: 13px; background: rgba(255,255,255,0.22); color: #fff; border: 1px solid rgba(255,255,255,0.5); border-radius: 999px; cursor: pointer; white-space: nowrap; font-weight: 700; }
+    .voc-open-btn:hover { background: rgba(255,255,255,0.34); }
+    .voc-modal { background: rgba(15, 23, 42, 0.55); z-index: 1300; }
+    .voc-modal-card { width: 520px; max-height: 90vh; overflow-y: auto; }
+    .voc-field { display: block; margin-bottom: 12px; font-size: 13px; font-weight: 600; color: #334155; }
+    .voc-field input, .voc-field select, .voc-field textarea { display: block; width: 100%; box-sizing: border-box; margin-top: 5px; padding: 9px 11px; border: 1px solid var(--border-strong); border-radius: var(--radius-btn); font-size: 14px; font-family: inherit; font-weight: 400; background: #fff; }
+    .voc-field textarea { resize: vertical; min-height: 110px; }
+    .voc-include-context { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #475569; margin-bottom: 8px; cursor: pointer; }
+    .voc-result { font-size: 13px; margin: 6px 0 4px; word-break: break-word; }
+    .voc-result.ok { color: #047857; }
+    .voc-result.bad { color: #b91c1c; }
+    .voc-result a { color: #4338ca; font-weight: 700; }
+    .voc-panel { margin: 0 30px 24px; padding: 16px; border: 1px solid var(--border-subtle); border-radius: var(--radius-card); background: #fff; font-size: 14px; color: #1f2937; }
+    .voc-panel .sub { color: #64748b; font-size: 12px; }
+    .voc-panel .bad { color: #b91c1c; }
+    .voc-panel .ok { color: #047857; }
+    .voc-top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
+    .voc-top .voc-status { margin-right: auto; font-size: 12.5px; color: #64748b; }
+    .voc-new-btn, .voc-refresh-btn, .voc-save-btn, .voc-retry-btn { padding: 7px 12px; border-radius: 8px; border: 1px solid var(--border-subtle); background: #f8fafc; color: #334155; font-size: 12.5px; cursor: pointer; }
+    .voc-new-btn { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: #fff; border: none; font-weight: 700; }
+    .voc-list { display: flex; flex-direction: column; gap: 8px; }
+    .voc-item { border: 1px solid #e2e8f0; border-radius: 10px; padding: 10px 12px; background: #f8fafc; }
+    .voc-item-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .voc-item-title { font-weight: 700; color: #0f172a; overflow-wrap: anywhere; }
+    .voc-badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11.5px; font-weight: 700; background: #e2e8f0; color: #475569; white-space: nowrap; }
+    .voc-badge.created { background: #dcfce7; color: #166534; }
+    .voc-badge.failed { background: #fee2e2; color: #991b1b; }
+    .voc-badge.pending { background: #fef3c7; color: #92400e; }
+    .voc-badge.ok { background: #dcfce7; color: #166534; }
+    .voc-badge.warn { background: #fef3c7; color: #92400e; }
+    .voc-item-meta { margin-top: 4px; font-size: 12px; color: #64748b; }
+    .voc-item-body { margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; color: #334155; }
+    .voc-item details { margin-top: 6px; }
+    .voc-item summary { cursor: pointer; font-size: 12px; color: #475569; }
+    .voc-item-error { margin-top: 5px; font-size: 12px; color: #b91c1c; overflow-wrap: anywhere; }
+    .voc-item-actions { margin-top: 7px; display: flex; flex-wrap: wrap; gap: 6px; }
+    .voc-config { margin-top: 14px; padding-top: 12px; border-top: 1px dashed #cbd5e1; }
+    .voc-config h4 { margin: 0 0 10px; font-size: 13.5px; color: #334155; }
+    .voc-admin-only { font-size: 11px; font-weight: 700; color: #64748b; background: #e2e8f0; padding: 1px 6px; border-radius: 999px; margin-left: 4px; }
+    .voc-config-grid { display: grid; grid-template-columns: 1fr; gap: 8px; }
+    .voc-config-grid label { display: block; font-size: 12.5px; font-weight: 600; color: #475569; }
+    .voc-config-grid input[type="text"], .voc-config-grid input[type="password"] { display: block; width: 100%; box-sizing: border-box; margin-top: 4px; padding: 8px 10px; border: 1px solid var(--border-strong); border-radius: 8px; font-size: 13px; background: #fff; font-weight: 400; }
+    .voc-config-grid label.voc-toggle, .voc-clear-token { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; cursor: pointer; }
+    .voc-config-status { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+    .voc-config-actions { margin-top: 10px; }
+
     .posts-list {
       padding: 20px 30px 30px;
     }
@@ -2055,6 +2102,10 @@
       .header-user { position: static; flex: none; gap: 4px; }
       .user-badge { padding: 4px 8px; font-size: 11.5px; max-width: 130px; }
       .logout-btn { padding: 5px 8px; font-size: 11.5px; }
+      .voc-open-btn { padding: 4px 8px; font-size: 11.5px; }
+      .voc-panel { margin: 0 12px 20px; padding: 12px; }
+      .voc-field input, .voc-field select, .voc-field textarea { font-size: 16px; }   /* iOS 는 16px 미만 입력칸에 포커스하면 화면을 확대합니다 */
+      .voc-config-grid input[type="text"], .voc-config-grid input[type="password"] { font-size: 16px; }
       .user-admin-panel { padding: 10px; }
       .user-create-form input, .user-create-form select { flex: 1 1 100%; }
       .user-create-form button { flex: 1 1 100%; }
@@ -2301,6 +2352,7 @@
       </h1>
       <p>개인 아카이브 · 사진 · 서버 통합 관리</p>
       <div class="header-user" id="headerUser">
+        <button type="button" class="voc-open-btn" id="vocOpenBtn" onclick="openVocModal()" title="버그·개선 요청을 보내 주세요">💬 VOC</button>
         <span class="user-badge" id="userBadge" title="로그인한 사용자">👤 <b id="userName">{{ current_user.username if current_user and current_user.source == 'env' else ((current_user.display_name or current_user.username) if current_user else '') }}</b>
         </span>
         <button type="button" class="logout-btn" id="logoutBtn" onclick="logoutSession()">로그아웃</button>
@@ -3065,6 +3117,43 @@
       </div>
       {% endif %}
 
+      <h3 class="settings-group-title">💬 개선 요청 (VOC)</h3>
+      <div class="tab-heading" style="padding-top:8px;">
+        <h3>💬 VOC / 개선 요청</h3>
+        <p>버그나 개선 아이디어를 남기면 GitHub 저장소에 Issue로 자동 등록됩니다.</p>
+      </div>
+      <div class="voc-panel" id="vocPanel">
+        <div class="voc-top">
+          <span id="vocStatusLine" class="voc-status" role="status">불러오는 중...</span>
+          <button type="button" id="vocNewBtn" class="voc-new-btn" onclick="openVocModal()">✏️ 새 VOC 작성</button>
+          <button type="button" id="vocRefreshBtn" class="voc-refresh-btn" onclick="loadVocList()">🔄 새로고침</button>
+        </div>
+        <div id="vocList" class="voc-list"><p class="sub">불러오는 중...</p></div>
+        {% if is_admin_user %}
+        <div class="voc-config" id="vocConfigBox">
+          <h4>⚙️ GitHub 이슈 연동 설정 <span class="voc-admin-only">관리자 전용</span></h4>
+          <div class="voc-config-grid">
+            <label for="vocRepoInput">대상 저장소 (owner/repo)
+              <input type="text" id="vocRepoInput" placeholder="boyinblue/myAgent" autocomplete="off" autocapitalize="none" spellcheck="false">
+            </label>
+            <label class="voc-toggle" for="vocEnabledInput"><input type="checkbox" id="vocEnabledInput"> VOC 등록 시 GitHub 이슈 자동 생성</label>
+            <label for="vocTokenInput">GitHub 토큰 (선택 — 비우면 기존 토큰 유지)
+              <input type="password" id="vocTokenInput" placeholder="새 토큰을 입력할 때만 채우세요" autocomplete="new-password" spellcheck="false">
+            </label>
+          </div>
+          <div class="voc-config-status">
+            <span id="vocTokenBadge" class="voc-badge">확인 중...</span>
+            <span id="vocGhBadge" class="voc-badge">확인 중...</span>
+            <label class="voc-clear-token" for="vocClearToken"><input type="checkbox" id="vocClearToken"> 저장된 토큰 삭제</label>
+          </div>
+          <div class="voc-config-actions">
+            <button type="button" id="vocConfigSaveBtn" class="voc-save-btn">💾 설정 저장</button>
+          </div>
+          <div id="vocConfigNote" class="sub" role="status"></div>
+        </div>
+        {% endif %}
+      </div>
+
       <h3 class="settings-group-title">🔐 관리자 전용</h3>
       {% if is_admin_user %}
       <div class="tab-heading" style="padding-top:8px;">
@@ -3126,6 +3215,34 @@
         <div class="modal-actions">
           <button type="button" onclick="closeAdminLogin(false)" class="btn-secondary">취소</button>
           <button type="submit" id="adminLoginSubmit">로그인</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- VOC 작성 모달 -->
+    <div id="vocModal" class="modal-overlay voc-modal" role="dialog" aria-modal="true" aria-labelledby="vocModalTitle" style="display:none;">
+      <form id="vocForm" class="modal-card voc-modal-card" autocomplete="off">
+        <h3 id="vocModalTitle">💬 VOC · 개선 요청</h3>
+        <p>불편한 점이나 개선 아이디어를 남겨 주세요. 등록하면 GitHub 저장소에 Issue로 자동 등록됩니다.</p>
+        <label class="voc-field" for="vocCategoryInput">유형
+          <select id="vocCategoryInput" name="category">
+            <option value="bug">🐞 버그</option>
+            <option value="feature">✨ 개선 요청</option>
+            <option value="other">💬 기타</option>
+          </select>
+        </label>
+        <label class="voc-field" for="vocTitleInput">제목 (최대 120자)
+          <input type="text" id="vocTitleInput" name="title" maxlength="120" placeholder="한 줄로 요약해 주세요" required>
+        </label>
+        <label class="voc-field" for="vocBodyInput">내용 (최대 4000자)
+          <textarea id="vocBodyInput" name="body" rows="6" maxlength="4000" placeholder="어떤 화면에서 무엇이 불편했는지 적어 주세요" required></textarea>
+        </label>
+        <label class="voc-include-context" for="vocIncludeContext"><input type="checkbox" id="vocIncludeContext" checked> 현재 화면(탭) 정보 포함</label>
+        <div id="vocFormNote" class="sub" role="status"></div>
+        <div id="vocResult" class="voc-result" role="status"></div>
+        <div class="modal-actions">
+          <button type="button" onclick="closeVocModal()" class="btn-secondary">취소</button>
+          <button type="submit" id="vocSubmitBtn" class="btn-primary">📨 등록</button>
         </div>
       </form>
     </div>
@@ -3279,6 +3396,7 @@
       loadCrawlProgress();
       window.backupPanel.open();
       window.wolPanel.open();
+      if (window.vocPanel) window.vocPanel.open();
       if (window.iphoneUsbPanel) window.iphoneUsbPanel.open();
       if (window.storageOverflowPanel) window.storageOverflowPanel.open();
       if (document.getElementById('userAdminPanel')) loadUsers();
@@ -10916,6 +11034,7 @@
 <script src="{{ url_for('static', filename='wol.js') }}"></script>
 <script src="{{ url_for('static', filename='iphone_usb.js') }}"></script>
 <script src="{{ url_for('static', filename='storage_overflow.js') }}"></script>
+<script src="{{ url_for('static', filename='voc.js') }}"></script>
 <script>showTabFromUrl();  // history.js·backup.js 가 준비된 뒤에 주소의 탭을 엽니다</script>
 <script type="module" src="{{ url_for('static', filename='office.js') }}"></script>
 </body>

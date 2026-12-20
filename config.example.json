@@ -160,5 +160,11 @@
     "max_tags": 12,
     "skip_sensitive": false
   },
+  "github_voc": {
+    "enabled": true,
+    "repo": "boyinblue/myAgent",
+    "token": "",
+    "labels": ["voc"]
+  },
   "log_level": "INFO"
 }

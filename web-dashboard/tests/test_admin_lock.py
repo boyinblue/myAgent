@@ -40,6 +40,9 @@ ADMIN_ERROR = "관리자 로그인이 필요합니다. 로그인한 뒤 다시 �
 LOGIN_ENDPOINTS = {"/api/auth/login", "/api/auth/logout", "/api/admin/login", "/api/admin/logout"}
 # 열람하면 자동으로 쌓이는 읽기 부수효과(노출·클릭 수) — 사용자가 누르는 '작업'이 아니므로 유지
 READ_SIDE_EFFECT_ENDPOINTS = {"/api/photos/impressions", "/api/photos/<int:photo_id>/click"}
+# 로그인한 사용자 누구나 등록할 수 있는 사용자 의견(2026-12-20 VOC → GitHub 이슈 자동 생성 요청)
+# — 설정 변경(PUT /api/voc/config)·재등록(POST /api/voc/<voc_id>/retry)은 관리자 전용으로 남습니다.
+USER_ALLOWED_ENDPOINTS = {"/api/voc"}
 
 
 def _concrete(path):
@@ -144,6 +147,8 @@ class AdminLockTest(unittest.TestCase):
         for rule, methods in self.mutating_rules():
             if rule in LOGIN_ENDPOINTS or rule in READ_SIDE_EFFECT_ENDPOINTS:
                 continue
+            if rule in USER_ALLOWED_ENDPOINTS:
+                continue   # /api/voc 의 POST 만 로그인 사용자 허용 (PUT·retry 는 아래에서 계속 검사)
             if rule.startswith("/api/phone/"):
                 continue   # 아이폰 앱 전용 기기 토큰 인증 체계
             path = _concrete(rule)
@@ -160,7 +165,8 @@ class AdminLockTest(unittest.TestCase):
     def test_locked_rules_include_day_notes_day_tags_like_notes_taken_at_history_office_crawl(self):
         """요청에서 특히 꼽은 대상들이 빠짐없이 잠겼는지 이름으로 한 번 더 확인합니다."""
         locked = {rule for rule, _ in self.mutating_rules() if rule not in LOGIN_ENDPOINTS
-                  and rule not in READ_SIDE_EFFECT_ENDPOINTS and not rule.startswith("/api/phone/")}
+                  and rule not in READ_SIDE_EFFECT_ENDPOINTS and rule not in USER_ALLOWED_ENDPOINTS
+                  and not rule.startswith("/api/phone/")}
         for must in (
             "/api/day-notes/<day>",
             "/api/photos/day-tags/<day>",
