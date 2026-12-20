@@ -28,6 +28,7 @@ import office
 import photo_ai
 import photo_index as pix
 import photo_stt
+import storage_overflow
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CHUNK = 1 << 20
@@ -91,6 +92,8 @@ def register_phone_routes(app, start_scan=None, scan_running=None):
         _scan_hook["start"] = start_scan
     if scan_running:
         _scan_hook["running"] = scan_running
+    # 저장공간 부족으로 보조 드라이브에 임시 저장했던 파일이 원래 매체로 옮겨지면 그때 인덱싱합니다.
+    storage_overflow.add_migration_hook(_on_overflow_migrated)
     app.register_blueprint(bp)
 
 
@@ -220,7 +223,10 @@ def api_phone_upload():
                 _drain()
                 return jsonify({"error": f"저장 매체를 쓸 수 없습니다 — {sub}"}), 503
 
-            incoming = root / sub / ".incoming"   # 점으로 시작하는 폴더는 사진 스캔에서 빠집니다
+            # 원래 매체 여유가 기준보다 낮으면 보조 드라이브에 임시 저장합니다.
+            # 받는 도중의 .incoming 임시 파일도 고른 드라이브에 써서 원래 매체를 더 채우지 않습니다.
+            target_root, overflowed = storage_overflow.pick_target_dir(root)
+            incoming = target_root / sub / ".incoming"   # 점으로 시작하는 폴더는 사진 스캔에서 빠집니다
             incoming.mkdir(parents=True, exist_ok=True)
             _remove_stale_parts(incoming)
             tmp = incoming / f"{uuid.uuid4().hex}.part"
@@ -264,14 +270,19 @@ def api_phone_upload():
                     if not dup:
                         device = _clean(_header("X-Device-Name"), "iPhone")
                         when = created or datetime.now()
-                        folder = root / sub / device / f"{when:%Y}" / f"{when:%m}"
+                        folder = target_root / sub / device / f"{when:%Y}" / f"{when:%m}"
                         folder.mkdir(parents=True, exist_ok=True)
                         dest = _unique(folder / file_name)
                         os.replace(tmp, dest)
                         if created:
                             ts = created.timestamp()
                             os.utime(dest, (ts, ts))
-                        rel = str(dest.relative_to(root))
+                        rel = str(dest.relative_to(target_root))   # 원래 매체 기준 상대 경로 (이동 후에도 같은 경로)
+                        if overflowed:
+                            # 공간이 생기면 원래 매체의 <root>/<rel> 로 자동 이동하도록 기록합니다
+                            storage_overflow.record_staged(
+                                sha256=digest, staging_path=dest, target_path=root / rel,
+                                size_bytes=size, source="phone_upload", rel_path=rel, primary_dir=str(root))
                     conn.execute(
                         """INSERT INTO phone_uploads (device_id, asset_id, sha256, rel_path, file_name, size_bytes,
                                created_at, uploaded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
@@ -280,12 +291,19 @@ def api_phone_upload():
                     conn.commit()
                 _touch_activity()   # saved·duplicate 로 끝난 것도 방금 한 일로 칩니다
                 status = "duplicate" if dup else "saved"
-                if status == "saved":   # 새로 저장한 파일은 바로 인덱싱해 Pixel·Scribe 에게 건넵니다
-                    try:
-                        _after_upload_saved(conn, root, rel)
-                    except Exception as exc:   # 이 단계가 어려도 저장 성공 응답은 그대로 돌려줍니다
-                        print(f"[!] 업로드 후 처리 실패 ({rel}): {type(exc).__name__}: {exc}", flush=True)
-                return jsonify({"status": status, "sha256": digest, "path": rel})
+                if status == "saved":
+                    if overflowed:
+                        # 원래 매체로 옮겨진 뒤 _on_overflow_migrated 훅이 인덱싱과 Pixel·Scribe 전달을 이어서 합니다
+                        print(f"[i] 저장공간 부족으로 보조 드라이브에 임시 저장: {rel} → {root / rel}", flush=True)
+                    else:   # 새로 저장한 파일은 바로 인덱싱해 Pixel·Scribe 에게 건넵니다
+                        try:
+                            _after_upload_saved(conn, root, rel)
+                        except Exception as exc:   # 이 단계가 어려도 저장 성공 응답은 그대로 돌려줍니다
+                            print(f"[!] 업로드 후 처리 실패 ({rel}): {type(exc).__name__}: {exc}", flush=True)
+                payload = {"status": status, "sha256": digest, "path": rel}
+                if status == "saved" and overflowed:
+                    payload["staged"] = True
+                return jsonify(payload)
             except ValueError as exc:
                 return jsonify({"error": str(exc)}), 400
             except OSError as exc:
@@ -378,6 +396,25 @@ def _trigger_scribe(conn, photo_id):
         return "not_in_todo"
     photo_stt.start_background()
     return "started"
+
+
+def _on_overflow_migrated(item):
+    """보조 드라이브에 임시 저장했던 파일이 원래 매체로 옮겨진 뒤 그 자리에서 인덱싱·분석을 이어갑니다."""
+    if item.get("source") not in (None, "", "phone_upload"):
+        return
+    rel = str(item.get("rel_path") or "")
+    primary = str(item.get("primary_dir") or "")
+    if not rel or not primary:
+        return
+    root = Path(primary)
+    if not (root / rel).is_file():
+        print(f"[!] 오버플로 이동 후 파일이 없습니다: {root / rel}", flush=True)
+        return
+    conn = _db()
+    try:
+        _after_upload_saved(conn, root, rel)
+    finally:
+        conn.close()
 
 
 def _after_upload_saved(conn, root, rel):

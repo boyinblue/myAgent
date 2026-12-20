@@ -562,6 +562,8 @@ from wol_api import register_wol_routes  # Settings 탭 ⚡ PC 깨우기(Wake-on
 register_wol_routes(app, is_authenticated, is_admin)
 from iphone_usb import register_iphone_usb_routes  # Settings 탭 📱 iPhone USB 자동 복사 API (관리자 전용)
 register_iphone_usb_routes(app, is_authenticated, is_admin)
+from storage_overflow import register_storage_overflow_routes  # Settings 탭 💾 저장공간 부족 임시 저장(오버플로) API (관리자 전용)
+register_storage_overflow_routes(app, is_authenticated, is_admin)
 from faces import register_face_routes  # 사진 관리 탭 👥 인물 라벨링(얼굴) API (관리자 전용)
 register_face_routes(app, is_authenticated, is_admin)
 # Settings 탭 Health Check 🌡️ 라즈베리파이 온도·쓰로틀 그래프 API (읽기 전용)

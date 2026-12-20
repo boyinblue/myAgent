@@ -660,7 +660,7 @@
     .photo-notes .photo-notes-hint { color: #64748b; font-size: 11px; margin: 2px 0 0; }
     .photo-notes .photo-notes-buttons { display: flex; gap: 6px; margin-top: 8px; }
     .photo-cell .photo-video-badge { position: absolute; top: 4px; left: 32px; background: rgba(15,23,42,0.75); color: #fff; font-size: 11px; padding: 1px 6px; border-radius: 10px; }
-    .photo-viewer-image video { max-width: 100%; max-height: 100%; background: #000; }
+    .photo-viewer-image video { max-width: 100%; max-height: 100%; background: #000; transform-origin: center center; }
     .photo-video-note { position: absolute; left: 0; right: 0; bottom: 16px; text-align: center; color: #fff; font-size: 13px; }
     .photo-video-note a { color: #a5b4fc; margin-left: 8px; }
     .photo-viewer-image { position: relative; }
@@ -1576,6 +1576,33 @@
     .usb-recent li.warn { color: #92400e; }
     .usb-recent li.bad { color: #b91c1c; }
 
+    /* Settings 탭: 💾 저장공간 부족 임시 저장 (오버플로) (static/storage_overflow.js) */
+    .overflow-panel { margin: 0 30px 24px; padding: 16px; border: 1px solid #e2e8f0; border-radius: 8px; background: #fff; font-size: 14px; color: #1f2937; }
+    .overflow-panel .sub { color: #64748b; font-size: 12px; }
+    .overflow-panel .bad { color: #b91c1c; }
+    .overflow-panel .ok { color: #047857; }
+    .overflow-top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-bottom: 10px; }
+    .overflow-panel .overflow-toggle { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; font-size: 13px; cursor: pointer; }
+    .overflow-panel .overflow-toggle input { width: 17px; height: 17px; accent-color: #4f46e5; cursor: pointer; }
+    .overflow-badge { margin-left: auto; display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #e2e8f0; color: #475569; white-space: nowrap; }
+    .overflow-badge.on { background: #dcfce7; color: #166534; }
+    .overflow-badge.working { background: #dbeafe; color: #1d4ed8; }
+    .overflow-badge.bad { background: #fee2e2; color: #b91c1c; }
+    .overflow-field { display: block; margin-bottom: 10px; font-size: 13px; font-weight: 600; color: #334155; }
+    .overflow-field input { display: block; width: 100%; max-width: 520px; margin-top: 6px; padding: 9px 11px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 15px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .overflow-field input:focus { outline: none; border-color: #6366f1; box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.15); }
+    .overflow-min-field input { max-width: 140px; }
+    .overflow-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    .overflow-actions button { padding: 8px 14px; font-size: 13px; }
+    .overflow-actions .overflow-save { background: #4f46e5; }
+    .overflow-actions .overflow-migrate { background: #0f766e; }
+    .overflow-status { margin-top: 10px; font-size: 12px; color: #334155; line-height: 1.6; }
+    .overflow-recent { margin-top: 10px; border-top: 1px solid #e2e8f0; padding-top: 8px; }
+    .overflow-recent summary { cursor: pointer; font-weight: 600; font-size: 13px; color: #475569; }
+    .overflow-recent ul { margin: 8px 0 0; padding-left: 18px; font-size: 12px; color: #334155; display: grid; gap: 4px; }
+    .overflow-recent li.warn { color: #92400e; }
+    .overflow-recent li.bad { color: #b91c1c; }
+
     .calendar-header {
       display: flex;
       align-items: center;
@@ -2032,6 +2059,13 @@
       #tab-settings .usb-device-actions { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
       #tab-settings .usb-device-actions button { width: 100%; min-width: 0; padding: 8px 4px; font-size: 12px; white-space: nowrap; }
       #tab-settings .usb-udid { margin-left: 0; }
+      /* Settings 탭 💾 저장공간 부족 임시 저장: 좁은 화면에서 한 줄씩 */
+      #tab-settings .overflow-panel { margin: 0 30px 20px; padding: 12px; }
+      #tab-settings .overflow-field input { max-width: none; font-size: 16px; }   /* iOS 는 16px 미만 입력칸에 포커스하면 화면을 확대합니다 */
+      #tab-settings .overflow-min-field input { max-width: 140px; }
+      #tab-settings .overflow-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+      #tab-settings .overflow-actions button { width: 100%; min-width: 0; padding: 8px 4px; font-size: 12px; }
+      #tab-settings .overflow-badge { margin-left: 0; }
       .hide-candidates-panel { margin: 0 10px 12px; padding: 10px 12px; }
     }
 
@@ -2694,6 +2728,36 @@
           <ul id="usbRecent"><li class="sub">최근 기록이 없습니다.</li></ul>
         </details>
       </div>
+      <div class="tab-heading" style="padding-top:8px;">
+        <h3>💾 저장공간 부족 임시 저장 (오버플로)</h3>
+        <p>사진 매체의 여유 공간이 기준 아래로 떨어지면 보조 드라이브에 먼저 저장하고, 공간이 생기면 원래 매체로 자동으로 옮깁니다.</p>
+      </div>
+      <div class="overflow-panel" id="storageOverflowPanel">
+        <div class="overflow-top">
+          <span id="overflowBadge" class="overflow-badge">확인 중...</span>
+          <label class="overflow-toggle" for="overflowEnabled"><input type="checkbox" id="overflowEnabled"> 임시 저장 켜기</label>
+          <label class="overflow-toggle" for="overflowAutoMigrate"><input type="checkbox" id="overflowAutoMigrate"> 공간이 생기면 자동으로 옮기기</label>
+        </div>
+        <label class="overflow-field" for="overflowDir">임시 저장 경로 (보조 드라이브)
+          <input type="text" id="overflowDir" placeholder="/mnt/backup/myagent-staging" autocomplete="off" autocapitalize="none" spellcheck="false">
+          <span class="sub">보조 드라이브의 빈 폴더 경로를 적어 주세요. 비우고 저장하면 해제됩니다.</span>
+        </label>
+        <label class="overflow-field overflow-min-field" for="overflowMinFree">최소 여유 공간 (GB)
+          <input type="number" id="overflowMinFree" min="0" max="100000" step="0.5" value="5" inputmode="decimal">
+          <span class="sub">원래 매체의 여유가 이 값 아래로 떨어지면 임시 저장합니다 (기본 5GB).</span>
+        </label>
+        <div class="overflow-actions">
+          <button type="button" id="overflowSaveBtn" class="overflow-save">💾 저장</button>
+          <button type="button" id="overflowMigrateBtn" class="overflow-migrate">지금 옮기기</button>
+          <button type="button" id="overflowRefreshBtn" class="sub-btn">🔄 새로고침</button>
+        </div>
+        <div id="overflowStatusLine" class="overflow-status" role="status">불러오는 중...</div>
+        <div id="overflowNote" class="sub" role="status"></div>
+        <details class="overflow-recent">
+          <summary>임시 저장·이동 기록</summary>
+          <ul id="overflowItems"><li class="sub">기록이 없습니다.</li></ul>
+        </details>
+      </div>
       {% endif %}
       {% if is_admin_user %}
       <div class="tab-heading" style="padding-top:8px;">
@@ -2955,6 +3019,7 @@
       window.backupPanel.open();
       window.wolPanel.open();
       if (window.iphoneUsbPanel) window.iphoneUsbPanel.open();
+      if (window.storageOverflowPanel) window.storageOverflowPanel.open();
       if (document.getElementById('userAdminPanel')) loadUsers();
     }
   }
@@ -7520,7 +7585,14 @@
       else if (ev.key === '-') zoomViewerBy(1 / 1.5);
       else if (ev.key === '0') resetViewerZoom();
     });
-    window.addEventListener('resize', () => applyViewerZoom());
+    const reapplyVideoRotation = () => {
+      const v = document.getElementById('photoViewerVideo');
+      if (v && v.parentElement.classList.contains('video') && v.style.display !== 'none') {
+        applyViewerVideoRotation(viewerVideoRotation(photoState.viewerDetail || {}));
+      }
+    };
+    window.addEventListener('resize', () => { applyViewerZoom(); reapplyVideoRotation(); });
+    document.addEventListener('fullscreenchange', reapplyVideoRotation);
   }
   setupViewerZoom();
   setupPhotoTips();
@@ -7695,7 +7767,21 @@
     const data = await readApiJson(resp);
     if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
     photoState.rot[id] = data.rotation;
-    showViewerImage(id, data.rotation);
+    const viewed = photoState.viewerDetail && photoState.viewerDetail.id === id ? photoState.viewerDetail : null;
+    const viewerOpen = document.getElementById('photoViewer').style.display !== 'none';
+    if (viewed) viewed.rotation = data.rotation;
+    if (viewed && viewed.media_type === 'video' && viewerOpen) {
+      // 동영상은 원본을 다시 받지 않고 지금 보이는 <video> 의 CSS 변환만 즉시 바꿉니다
+      const v = document.getElementById('photoViewerVideo');
+      if (v) v.poster = photoImgUrl(id, 'l', 0);
+      if (v && v.parentElement.classList.contains('video') && v.style.display !== 'none') {
+        applyViewerVideoRotation(data.rotation);
+      } else {
+        showViewerImage(id, data.rotation);   // 브라우저용 변환을 기다리는 동안 보여 주는 대표 장면
+      }
+    } else {
+      showViewerImage(id, data.rotation);
+    }
     document.querySelectorAll(`.photo-cell[data-id="${id}"] img`).forEach((img) => { img.src = photoImgUrl(id, 's', data.rotation); });
   }
 
@@ -9257,10 +9343,47 @@
     v.replaceChildren();   // 이전 동영상의 자막
     v.load();
     v.style.display = 'none';
+    v.style.transform = '';
+    v.style.width = '';
+    v.style.height = '';
+    v.style.maxWidth = '';
+    v.style.maxHeight = '';
+    delete v.dataset.rotation;
+    v.onloadedmetadata = null;
     document.getElementById('photoViewerImg').style.display = '';
     v.parentElement.classList.remove('video');
     const note = document.getElementById('photoVideoNote');
     if (note) note.remove();
+  }
+
+  // 동영상 보기 회전: 원본 파일은 그대로 두고 <video> 를 CSS 로 돌립니다 (실시간·무손실).
+  // 90°/270° 는 가로·세로가 바뀌므로, 돌린 bounding box 가 틀 안에 들어오도록 scale 을 다시 계산합니다.
+  function viewerVideoRotation(d) {
+    if (d && d.id != null && photoState.rot && photoState.rot[d.id] != null) return photoState.rot[d.id] || 0;
+    return (d && d.rotation) || 0;
+  }
+
+  function applyViewerVideoRotation(rotation) {
+    const v = document.getElementById('photoViewerVideo');
+    if (!v) return;
+    const deg = ((Number(rotation) || 0) % 360 + 360) % 360;
+    v.dataset.rotation = String(deg);
+    const box = v.parentElement;
+    const W = box ? box.clientWidth : 0, H = box ? box.clientHeight : 0;
+    const w = v.videoWidth || v.offsetWidth || 16, h = v.videoHeight || v.offsetHeight || 9;
+    if (!W || !H || !w || !h) {
+      v.style.transform = deg ? `rotate(${deg}deg)` : '';
+      return;
+    }
+    const base = Math.min(W / w, H / h, 1);            // 회전 전 크기를 틀 안에 맞춤
+    const swapped = Math.min(H / w, W / h, 1);         // 90°/270° 로 가로·세로가 바뀐 뒤 맞는 크기
+    const scale = (deg === 90 || deg === 270) && base > 0 ? swapped / base : 1;
+    v.style.maxWidth = 'none';
+    v.style.maxHeight = 'none';
+    v.style.width = `${w * base}px`;
+    v.style.height = `${h * base}px`;
+    v.style.transformOrigin = 'center center';
+    v.style.transform = (deg || Math.abs(scale - 1) > 1e-6) ? `rotate(${deg}deg) scale(${scale})` : '';
   }
 
   // 동영상: 미리보기 장면을 포스터로 두고 원본을 스트리밍. 브라우저가 못 여는 형식(AVI, WMV, 일부 HEVC)은 내려받기 안내
@@ -9270,6 +9393,9 @@
     const sens = photoSensitiveOn() ? '&show_sensitive=1' : '';
     const v = document.getElementById('photoViewerVideo');
     v.parentElement.classList.add('video');
+    v.onloadedmetadata = () => {
+      if (photoState.viewerId === d.id) applyViewerVideoRotation(viewerVideoRotation(photoState.viewerDetail || d));
+    };
     const img = document.getElementById('photoViewerImg');
     const url = `/api/photos/${d.id}/video?x=1${sens}`;
     const note = (msg) => {
@@ -9280,7 +9406,8 @@
       img.parentElement.appendChild(el);
     };
     const play = (src) => {
-      v.poster = photoImgUrl(d.id, 'l', d.rotation || 0);
+      // 포스터는 회전 0 썸네일을 쓰고 회전은 <video> CSS 변환 한 곳에서만 적용합니다 (이중 회전 방지)
+      v.poster = photoImgUrl(d.id, 'l', 0);
       if (d.subtitle) {
         v.replaceChildren(Object.assign(document.createElement('track'), { kind: 'subtitles', label: '음성 인식', srclang: 'ko',
           src: `/api/photos/${d.id}/subtitle.vtt?x=1${sens}`, default: true }));
@@ -9288,6 +9415,7 @@
       v.src = src;
       v.style.display = '';
       img.style.display = 'none';
+      applyViewerVideoRotation(viewerVideoRotation(d));
     };
     const compat = () => playCompatVideo(d, sens, play, note);
     const playable = ['mp4', 'mov', 'm4v', 'webm'].includes((d.format || '').toLowerCase());
@@ -9511,6 +9639,7 @@
 <script src="{{ url_for('static', filename='backup.js') }}"></script>
 <script src="{{ url_for('static', filename='wol.js') }}"></script>
 <script src="{{ url_for('static', filename='iphone_usb.js') }}"></script>
+<script src="{{ url_for('static', filename='storage_overflow.js') }}"></script>
 <script>showTabFromUrl();  // history.js·backup.js 가 준비된 뒤에 주소의 탭을 엽니다</script>
 <script type="module" src="{{ url_for('static', filename='office.js') }}"></script>
 </body>
