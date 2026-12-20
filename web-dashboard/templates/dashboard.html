@@ -234,6 +234,8 @@
     .photo-cell.disconnected img { opacity: 0.55; filter: grayscale(0.35); }
     .photo-cell .photo-disconnected-badge { position: absolute; top: 4px; left: 4px; z-index: 2; background: rgba(180,83,9,0.92); color: #fff; font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 10px; line-height: 1.35; pointer-events: none; }
     .photo-cell .photo-missing-inline-badge { position: absolute; top: 4px; left: 4px; z-index: 2; background: rgba(180,83,9,0.78); color: #fff; font-size: 11px; padding: 1px 6px; border-radius: 10px; line-height: 1.35; pointer-events: none; }
+    /* 🔌 배지가 있는 동영상 칸은 ▶ 길이 배지를 그 아래줄로 내려 겹치지 않게 합니다 */
+    .photo-cell.has-missing .photo-video-badge { top: 26px; left: 4px; }
     .photo-cell .photo-dbpurge-btn { position: absolute; right: 4px; bottom: 36px; z-index: 2; border: 1px solid rgba(180,83,9,0.85); background: rgba(255,251,235,0.94); color: #92400e; font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 10px; cursor: pointer; line-height: 1.35; }
     .photo-cell .photo-dbpurge-btn:hover { background: #fef3c7; }
     .photo-cell .photo-dbpurge-btn:disabled { opacity: 0.5; cursor: not-allowed; }
@@ -812,6 +814,23 @@
     .photo-viewer-info button.photo-viewer-face-chip { display: inline-flex; align-items: center; gap: 4px; margin: 0 4px 4px 0; padding: 3px 9px; font-size: 12px; border-radius: 12px; border: 1px solid #c7d2fe; background: #eef2ff; color: #3730a3; cursor: pointer; }
     .photo-viewer-info button.photo-viewer-face-chip:hover { background: #e0e7ff; }
     .photo-viewer-face-chip.unlabeled { display: inline-flex; align-items: center; margin: 0 4px 4px 0; padding: 3px 9px; font-size: 12px; border-radius: 12px; border: 1px solid #e2e8f0; background: #f1f5f9; color: #64748b; }
+    .photo-viewer-face-item { display: inline-flex; align-items: center; gap: 3px; margin: 0 6px 4px 0; }
+    .photo-viewer-face-item .photo-viewer-face-chip { margin: 0; }
+    .photo-viewer-info button.photo-viewer-face-unassign { padding: 2px 7px; font-size: 11px; border-radius: 10px; border: 1px solid #fca5a5; background: #fef2f2; color: #b91c1c; cursor: pointer; }
+    .photo-viewer-info button.photo-viewer-face-unassign:hover { background: #fee2e2; }
+    /* 사진 뷰어 태그 칩의 × 제거 버튼 (관리자 전용) */
+    .photo-tag-item { display: inline-flex; align-items: center; gap: 2px; margin: 0 4px 4px 0; }
+    .photo-tag-item .photo-tag { margin: 0; }
+    .photo-viewer-info button.photo-tag-remove { width: 18px; height: 18px; padding: 0; font-size: 12px; line-height: 1; border-radius: 999px; border: 1px solid #fca5a5; background: #fff; color: #b91c1c; cursor: pointer; }
+    .photo-viewer-info button.photo-tag-remove:hover { background: #fee2e2; }
+    .photo-tag.face { background: #fef3c7; color: #92400e; }
+    .photo-tag.face:hover { background: #fde68a; }
+    .photo-face-box .photo-face-unassign { margin-left: 4px; border: 1px solid rgba(248,113,113,0.6); background: rgba(127,29,29,0.9); color: #fecaca; font-size: 10px; font-weight: 600; padding: 1px 5px; border-radius: 999px; cursor: pointer; pointer-events: auto; }
+    .photo-face-box .photo-face-unassign:hover { background: #991b1b; color: #fff; }
+    .photo-face-box .photo-face-tag { display: inline-flex; align-items: center; }
+    .photo-face-box:focus-within { border-color: #fde047; background: rgba(253,224,71,0.14); box-shadow: 0 0 0 1px rgba(0,0,0,0.78), 0 0 16px rgba(253,224,71,0.7); }
+    .photo-face-box:focus-within .photo-face-tag { opacity: 1; pointer-events: auto; }
+    .photo-face-box:hover .photo-face-tag, .photo-face-box:focus-visible .photo-face-tag { pointer-events: auto; }
     .photo-viewer-info { width: 320px; padding: 42px 16px 16px; overflow-y: auto; font-size: 12px; color: #334155; }
     .photo-viewer-info dt { font-weight: 600; margin-top: 6px; }
     .photo-viewer-info dd { margin-left: 0; word-break: break-all; }
@@ -5591,7 +5610,7 @@
   }
 
   // ---------------- Photos 탭 ----------------
-  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, personTag: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null, viewerFaces: null, liked: {}, disliked: {} };
+  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, personTag: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null, viewerFaces: null, viewerTagSources: {}, liked: {}, disliked: {} };
 
   // 사진은 두 화면에 그립니다. 사진 탭(#tab-photos)은 보기(전체·하루씩·폴더·태그·지도),
   // 사진 관리 페이지(#tab-photo-manage)는 정리(같은 사진·비슷한 사진·휴지통)와 민감 사진만 보기. 지금 보이는 쪽에만 그립니다
@@ -6446,6 +6465,7 @@
     const hasLive = item.has_live_file != null ? !!item.has_live_file : !!(item.file_count > 0);
     const disconnected = !!item.disconnected || (missingN > 0 && !hasLive);
     if (disconnected) cls.push('disconnected');
+    if (missingN > 0) cls.push('has-missing');
     if (bestId !== null && item.id === bestId) cls.push('best');
     if (item.sensitive) cls.push('sensitive');
     if (item.hidden) cls.push('hidden-photo');
@@ -7343,7 +7363,8 @@
     const chips = faces.map((face) => {
       if (photoFaceIsLabeled(face)) {
         const name = String(face.person_name).trim();
-        return `<button type="button" class="photo-viewer-face-chip" data-name="${escapeHtml(name)}" onclick="openViewerPersonPhotos(this.dataset.name)" title="${escapeHtml(name)} 태그가 붙은 사진 보기">👤 ${escapeHtml(name)}</button>`;
+        const fid = Number(face.face_id);
+        return `<span class="photo-viewer-face-item"><button type="button" class="photo-viewer-face-chip" data-name="${escapeHtml(name)}" onclick="openViewerPersonPhotos(this.dataset.name)" title="${escapeHtml(name)} 태그가 붙은 사진 보기">👤 ${escapeHtml(name)}</button><button type="button" class="photo-viewer-face-unassign" data-face-id="${fid}" onclick="unassignViewerFace(this.dataset.faceId)" title="이 얼굴을 잘못 지정했나요? 미분류로 되돌리기">↩ 빼기</button></span>`;
       }
       return '<span class="photo-viewer-face-chip unlabeled" title="이름이 지정되지 않은 얼굴입니다">미분류</span>';
     }).join('');
@@ -7372,7 +7393,11 @@
       const clickAttr = labeled ? ' onclick="event.stopPropagation(); openViewerPersonPhotos(this.dataset.name)" onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault(); event.stopPropagation(); openViewerPersonPhotos(this.dataset.name);}"' : '';
       const y = Number(face.bbox_y != null ? face.bbox_y : (face.bbox && face.bbox.y)) || 0;
       const below = y < 0.08 ? ' below' : '';
-      return `<div class="photo-face-box${labeled ? ' labeled' : ''}${below}" data-face-id="${Number(face.face_id)}"${nameAttr} style="left:${pct.left};top:${pct.top};width:${pct.width};height:${pct.height};" ${roleAttr} aria-label="${ariaLabel}" onpointerdown="event.stopPropagation()" ondblclick="event.stopPropagation()"${clickAttr}><span class="photo-face-tag">${escapeHtml(label)}</span></div>`;
+      const fid = Number(face.face_id);
+      const unassignBtn = labeled
+        ? `<button type="button" class="photo-face-unassign" data-face-id="${fid}" onpointerdown="event.stopPropagation()" onkeydown="event.stopPropagation()" onclick="event.stopPropagation(); unassignViewerFace(this.dataset.faceId)" title="이 얼굴을 잘못 지정했나요? 미분류로 되돌리기" aria-label="${escapeHtml(label)} 얼굴 미분류로 되돌리기">↩ 빼기</button>`
+        : '';
+      return `<div class="photo-face-box${labeled ? ' labeled' : ''}${below}" data-face-id="${fid}"${nameAttr} style="left:${pct.left};top:${pct.top};width:${pct.width};height:${pct.height};" ${roleAttr} aria-label="${ariaLabel}" onpointerdown="event.stopPropagation()" ondblclick="event.stopPropagation()"${clickAttr}><span class="photo-face-tag">${escapeHtml(label)}${unassignBtn}</span></div>`;
     }).join('');
     overlay.hidden = false;
     positionPhotoFaceOverlay();
@@ -7425,6 +7450,91 @@
     photoState.viewerFaces = { id, faces: data.faces };
     renderViewerFaceChips(data.faces);
     renderPhotoFaceOverlay(data.faces);
+  }
+
+  // 얼굴 하나를 잘못 지정했을 때: 기존 POST /api/faces/<face_id>/unassign 으로 미분류로 되돌립니다 (관리자)
+  async function unassignViewerFace(faceId) {
+    const fid = Number(faceId);
+    if (!fid) return;
+    if (!(await ensurePhotoAdmin('얼굴 라벨을 되돌리려면 관리자 로그인이 필요합니다.'))) return;
+    const faces = (photoState.viewerFaces && photoState.viewerFaces.faces) || [];
+    const face = faces.find((f) => Number(f.face_id) === fid);
+    const name = face && face.person_name ? String(face.person_name).trim() : '';
+    const msg = `이 얼굴을 ${name ? `'${name}' ` : ''}미분류로 되돌릴까요?\n\n` +
+      '이 사진에서 이 얼굴의 인물 연결이 풀립니다. 같은 사진에 이 이름의 다른 얼굴이 없으면 사진의 인물 태그도 빠집니다.\n' +
+      '(다른 사진의 라벨과 등록된 인물 자체는 그대로 남습니다.)';
+    if (!confirm(msg)) return;
+    const viewing = photoState.viewerId;
+    try {
+      const { resp, data } = await adminSend(`/api/faces/${fid}/unassign`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+      }, '얼굴 라벨을 되돌리려면 관리자 로그인이 필요합니다.');
+      if (!resp.ok) throw new Error(data.error || resp.status);
+      if (viewing) await openPhotoViewer(viewing);
+      refreshAfterFaceScan();
+    } catch (e) {
+      alert('❌ ' + (e && e.message ? e.message : e));
+    }
+  }
+
+  // 사진 뷰어 태그 칩의 ×: 일반 태그는 POST /api/photos/bulk/tags 로 빼고,
+  // 인물 라벨 태그(source='face')는 이 사진의 해당 얼굴을 미분류로 되돌려 재스캔·재동기화 때 다시 붙지 않게 합니다.
+  async function removeViewerTag(tag, source) {
+    const clean = String(tag || '').trim();
+    const id = photoState.viewerId;
+    if (!clean || !id) return;
+    if (!(await ensurePhotoAdmin('태그를 빼려면 관리자 로그인이 필요합니다.'))) return;
+    if (source === 'face') {
+      if (!confirm(`'${clean}' 인물 태그를 뺄까요?\n\n이 사진에서 '${clean}'으로 지정된 얼굴을 미분류로 되돌립니다.\n(다른 사진의 라벨과 등록된 인물 자체는 그대로 남습니다.)`)) return;
+      let faces = (photoState.viewerFaces && photoState.viewerFaces.id === id && photoState.viewerFaces.faces) || null;
+      if (!faces) {
+        try {
+          const sens = photoSensitiveOn() ? '?show_sensitive=1' : '';
+          const resp = await fetch(`/api/faces/photo/${id}${sens}`, { cache: 'no-store' });
+          const data = await readApiJson(resp);
+          if (resp.ok && Array.isArray(data.faces)) faces = data.faces;
+        } catch (e) { faces = []; }
+      }
+      const targets = (faces || []).filter((f) => String(f.person_name || '').trim().toLowerCase() === clean.toLowerCase());
+      try {
+        if (targets.length) {
+          for (const f of targets) {
+            const { resp, data } = await adminSend(`/api/faces/${Number(f.face_id)}/unassign`, {
+              method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+            }, '인물 태그를 빼려면 관리자 로그인이 필요합니다.');
+            if (!resp.ok) throw new Error(data.error || resp.status);
+          }
+        } else {
+          // 연결된 얼굴을 찾지 못한 오래된 얼굴 태그는 태그 행만 정리합니다
+          const { resp, data } = await adminSend('/api/photos/bulk/tags', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ids: [id], add: [], remove: [clean] }),
+          }, '태그를 빼려면 관리자 로그인이 필요합니다.');
+          if (!resp.ok) throw new Error(data.error || resp.status);
+        }
+        photoState.tags = null;
+        if (photoState.viewerId === id) await openPhotoViewer(id);
+        if (targets.length) refreshAfterFaceScan();
+        else { if (photoState.initialized) reloadPhotos(); loadPhotoFacets(); }
+      } catch (e) {
+        alert('❌ ' + (e && e.message ? e.message : e));
+      }
+      return;
+    }
+    if (!confirm(`'${clean}' 태그를 이 사진에서 뺄까요?\n\n사진 내용(같은 사진의 다른 사본)에 함께 적용됩니다.`)) return;
+    try {
+      const { resp, data } = await adminSend('/api/photos/bulk/tags', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: [id], add: [], remove: [clean] }),
+      }, '태그를 빼려면 관리자 로그인이 필요합니다.');
+      if (!resp.ok) throw new Error(data.error || resp.status);
+      photoState.tags = null;
+      if (photoState.viewerId === id) await openPhotoViewer(id);
+      if (photoState.initialized) reloadPhotos();
+      loadPhotoFacets();
+    } catch (e) {
+      alert('❌ ' + (e && e.message ? e.message : e));
+    }
   }
 
   function openViewerPersonPhotos(name) {
@@ -7484,6 +7594,8 @@
     photoState.disliked[d.id] = !!d.disliked;
     photoState.viewerAi = d.ai;
     photoState.viewerDetail = d;
+    photoState.viewerTagSources = {};
+    (d.tag_items || []).forEach((it) => { if (it && it.tag) photoState.viewerTagSources[it.tag] = it.source || 'ai'; });
     photoState.viewerNotes = { id: d.id, note: d.note || '', user_tags: d.user_tags || [], links: d.links || [] };
     photoState.viewerTakenAt = d.taken_at || '';
     showViewerVideo(d);
@@ -7576,8 +7688,32 @@
   }
 
   // 사람이 입력하는 설명·태그·관련 링크. 사진 내용 기준이라 같은 사진의 다른 사본에도 함께 보입니다
+  // 사진 뷰어 태그 출처: 상세 응답의 tag_items([{tag, source: user|ai|face}]) → 없으면 마지막 상세의 map → 기본 'ai'
+  function viewerTagSource(tag, items) {
+    if (Array.isArray(items)) {
+      const hit = items.find((it) => it && it.tag === tag);
+      if (hit) return hit.source || 'ai';
+    }
+    const map = photoState.viewerTagSources || {};
+    return map[tag] || 'ai';
+  }
+
+  // 사진 뷰어 태그 칩 + 관리자 전용 × 제거 버튼. 인물 라벨 태그(source='face')는 얼굴 연결까지 되돌리도록 안내합니다.
+  function viewerTagChipHtml(tag, source) {
+    const src = source || 'ai';
+    const cls = 'photo-tag' + (src === 'user' ? ' user' : src === 'face' ? ' face' : '');
+    const safe = escapeHtml(tag);
+    const label = `<button type="button" class="${cls}" data-tag="${encodeURIComponent(tag)}" onclick="openPhotoTag(decodeURIComponent(this.dataset.tag))">${src === 'face' ? '👤 ' : '#'}${safe}</button>`;
+    if (!photoState.admin) return label;
+    const title = src === 'face'
+      ? '인물 태그 빼기 — 이 사진에서 이 이름의 얼굴을 미분류로 되돌립니다'
+      : '이 사진에서 태그 빼기';
+    const rm = `<button type="button" class="photo-tag-remove" data-tag="${encodeURIComponent(tag)}" data-source="${src}" onclick="event.stopPropagation(); removeViewerTag(decodeURIComponent(this.dataset.tag), this.dataset.source)" title="${title}" aria-label="${safe} 태그 빼기">×</button>`;
+    return `<span class="photo-tag-item">${label}${rm}</span>`;
+  }
+
   function photoNotesHtml(n) {
-    const tags = n.user_tags.map((t) => `<button type="button" class="photo-tag user" data-tag="${encodeURIComponent(t)}" onclick="openPhotoTag(decodeURIComponent(this.dataset.tag))">#${escapeHtml(t)}</button>`).join('');
+    const tags = n.user_tags.map((t) => viewerTagChipHtml(t, 'user')).join('');
     const links = n.links.map((l) => `<li>🔗 <a href="${escapeHtml(l.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(l.title || l.url)}</a></li>`).join('');
     const empty = !n.note && !tags && !links;
     return `<div class="photo-notes" id="photoNotesBox">
@@ -7676,7 +7812,7 @@
   // busy: 분석 중인 엔진 ('local' | 'gemini'), 없으면 ''
   function photoAiHtml(d, busy = '') {
     const ai = d.ai || {};
-    const tags = (ai.tags || []).map((t) => `<button type="button" class="photo-tag" data-tag="${encodeURIComponent(t)}" onclick="openPhotoTag(decodeURIComponent(this.dataset.tag))">#${escapeHtml(t)}</button>`).join('');
+    const tags = (ai.tags || []).map((t) => viewerTagChipHtml(t, viewerTagSource(t, d.tag_items))).join('');
     const local = `<button type="button" onclick="${ai.caption ? `askPhotoAi(${d.id}, 'local')` : `analyzePhoto(${d.id}, 'local')`}">${ai.caption ? '🤖 다시 분석' : '🤖 AI 분석'}</button>`;
     // 민감 사진은 외부로 보내지 않습니다 (지정을 풀면 다시 보이도록 숨김만 합니다)
     const gemini = `<button type="button"${photoState.viewerDetail?.sensitive ? ' style="display:none;"' : ''} onclick="askPhotoAi(${d.id}, 'gemini')">✨ 제미나이에게 물어보기</button>`;
@@ -10091,9 +10227,9 @@
     if (!(await ensurePhotoAdmin('사진 DB를 정리하려면 관리자 로그인이 필요합니다.'))) return;
     const photoId = Number(btn.dataset.photoId || 0);
     const disconnected = btn.dataset.disconnected === '1';
-    const msg = `이 사진의 사라진 파일 DB 행 ${ids.length}개를 정리할까요?\n\n` +
+    const msg = `이 항목(사진·동영상)의 사라진 파일 DB 행 ${ids.length}개를 정리할까요?\n\n` +
       (disconnected
-        ? '⚠️ 다른 사본이 없는 단독 원본이라 사진의 DB 정보(태그·설명·플래그·얼굴 등)까지 함께 지워집니다.\n'
+        ? '⚠️ 다른 사본이 없는 단독 원본이라 사진·동영상의 DB 정보(태그·설명·플래그·얼굴 등)까지 함께 지워집니다.\n'
         : '다른 위치에 살아 있는 사본이 있어 사라진 파일 행만 정리합니다.\n') +
       '원본 파일은 디스크에서 지우지 않고 DB 행만 정리합니다 (되돌릴 수 없음).';
     if (!confirm(msg)) return;
@@ -10194,6 +10330,9 @@
     stopViewerVideo();
     if (d.media_type !== 'video') return;
     const sens = photoSensitiveOn() ? '&show_sensitive=1' : '';
+    // 원본 파일이 없는 disconnected 동영상은 재생을 시도하지 않고 캐시된 미리보기(썸네일)와 안내줄만 보여 줍니다
+    const hasLive = d.has_live_file != null ? !!d.has_live_file : (d.files || []).some((f) => !f.missing);
+    if (!hasLive) return;
     const v = document.getElementById('photoViewerVideo');
     v.parentElement.classList.add('video');
     v.onloadedmetadata = () => {

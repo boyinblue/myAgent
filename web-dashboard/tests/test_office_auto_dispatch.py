@@ -336,14 +336,23 @@ class AutoDispatchTickTest(AutoDispatchTestBase):
         self.assertEqual(res["face"]["count"], 0)
         trigger.assert_not_called()
 
-    def test_sensitive_and_hidden_person_photos_are_not_counted(self):
+    def test_sensitive_person_photo_not_counted_but_hidden_is(self):
         self.add_photo("d" * 64, person=True, sensitive=True)
-        self.add_photo("e" * 64, person=True, hidden=True)
         with mock.patch.object(faces_api, "auto_trigger_face_scan") as trigger:
             res = office.run_auto_dispatch_tick()
         self.assertEqual(res["face"]["reason"], "no_work")
         self.assertEqual(res["face"]["count"], 0)
         trigger.assert_not_called()
+        # 숨김 사진은 얼굴 스캔·라벨링 대상에 포함되므로 Face 가 할 일로 셉니다
+        office.reset_auto_dispatch_state()
+        self.add_photo("e" * 64, person=True, hidden=True)
+        started = {"started": True, "reason": "started", "message": "ok"}
+        with mock.patch.object(faces_api, "auto_trigger_face_scan", return_value=started) as trigger2:
+            res2 = office.run_auto_dispatch_tick()
+        self.assertTrue(res2["face"]["started"])
+        self.assertEqual(res2["face"]["reason"], "started")
+        self.assertEqual(res2["face"]["count"], 1)
+        trigger2.assert_called_once()
 
     def test_at_most_one_new_dispatch_per_tick(self):
         self.add_photo("a" * 64, person=True)

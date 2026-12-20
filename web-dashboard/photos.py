@@ -1191,6 +1191,10 @@ def api_photo_detail(photo_id):
         detail["missing_file_count"] = len(missing_files)
         detail["missing_file_ids"] = [f["id"] for f in missing_files]
         detail["disconnected"] = bool(missing_files) and not detail["has_live_file"]
+        # 태그마다 출처(source: user | ai | face) — 사진 뷰어의 태그 × 버튼이 인물 라벨 태그(face)인지
+        # 일반 태그인지 구분해 올바르게 처리(face 는 얼굴 연결을 미분류로 되돌림)하도록 내려 줍니다.
+        detail["tag_items"] = [{"tag": t["tag"], "source": t["source"] or "ai"} for t in conn.execute(
+            "SELECT tag, source FROM photo_tags WHERE sha256 = ? ORDER BY rowid", (row["sha256"],))]
         detail.update(_user_notes(conn, row["sha256"]))
         ai = photo_ai.photo_ai_info(conn, row["sha256"])
         if ai:  # 사람이 붙인 태그는 '내 메모' 쪽에 따로 보여줍니다

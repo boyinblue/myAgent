@@ -42,6 +42,7 @@ except Exception:  # pragma: no cover
 
 import app as dashboard_app  # noqa: E402
 import faces as faces_api  # noqa: E402
+import photo_faces as pf  # noqa: E402
 import photo_index as pix  # noqa: E402
 import photos  # noqa: E402
 
@@ -96,7 +97,7 @@ class PhotoDisconnectedAndViewerFacesTest(unittest.TestCase):
             return getattr(self.client, method)(path, environ_base={"REMOTE_ADDR": "127.0.0.1"}, **kw)
 
     def add_photo(self, files, *, faces=(), width=None, height=None, orientation=None, rotation=0,
-                  sensitive=False):
+                  sensitive=False, media_type="image", duration=None):
         """files: [(media_id, rel_path, missing)]. faces: [(bbox_x, bbox_y, bbox_w, bbox_h, score, person_id, cluster_id, ignored)]."""
         self._n += 1
         sha = hashlib.sha256(f"disconnected-viewer-{self._n}".encode()).hexdigest()
@@ -104,8 +105,9 @@ class PhotoDisconnectedAndViewerFacesTest(unittest.TestCase):
         try:
             pid = conn.execute(
                 "INSERT INTO photos (sha256, size_bytes, format, media_type, taken_at, first_indexed_at, "
-                "width, height, orientation) VALUES (?, 1234, 'JPEG', 'image', ?, ?, ?, ?, ?)",
-                (sha, f"{DAY}T09:00:00", pix.now_iso(), width, height, orientation)).lastrowid
+                "width, height, orientation, duration) VALUES (?, 1234, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (sha, "MP4" if media_type == "video" else "JPEG", media_type, f"{DAY}T09:00:00", pix.now_iso(),
+                 width, height, orientation, duration)).lastrowid
             file_ids = []
             for media_id, rel, missing in files:
                 fid = conn.execute(
@@ -222,6 +224,37 @@ class PhotoDisconnectedAndViewerFacesTest(unittest.TestCase):
         self.assertEqual(da["missing_file_count"], 0)
         self.assertFalse(da["disconnected"])
 
+    def test_disconnected_video_gets_same_list_detail_and_db_purge_fields(self):
+        """동영상도 사진과 같은 disconnected 배지·상세 안내·DB 삭제 정보를 받습니다."""
+        v = self.add_photo([(1, "2024/v/clip.MP4", 1)], media_type="video", duration=12)
+        self.make_admin(True)
+        data = self.call("get", "/api/photos?has=missing&per_page=60").get_json()
+        by_id = {it["id"]: it for it in data["items"]}
+        self.assertIn(v["id"], by_id)
+        item = by_id[v["id"]]
+        self.assertEqual(item["media_type"], "video")
+        self.assertEqual(item["duration"], 12)
+        self.assertTrue(item["disconnected"])
+        self.assertFalse(item["has_live_file"])
+        self.assertEqual(item["missing_file_count"], 1)
+        self.assertEqual(item["missing_file_ids"], [v["file_ids"][0]])
+        self.assertEqual(item["missing_files"][0]["media"], "SSD")
+        self.assertEqual(item["file_count"], 0)
+        # 상세(뷰어)도 사진과 같은 disconnected 정보를 내려줍니다
+        d = self.call("get", f"/api/photos/{v['id']}").get_json()
+        self.assertEqual(d["media_type"], "video")
+        self.assertTrue(d["disconnected"])
+        self.assertFalse(d["has_live_file"])
+        self.assertEqual(d["missing_file_ids"], [v["file_ids"][0]])
+        self.assertEqual([f["missing"] for f in d["files"]], [1])
+        # 원본 영상 스트림은 원본이 없으면 404 (뷰어는 캐시된 미리보기와 안내줄만 보여 줍니다)
+        self.assertEqual(self.call("get", f"/api/photos/{v['id']}/video").status_code, 404)
+        # 카드·뷰어의 DB에서 삭제가 쓰는 기존 정리 API 가 동영상도 그대로 정리합니다
+        res = self.call("post", "/api/photos/missing/purge", json={"file_ids": [v["file_ids"][0]]}).get_json()
+        self.assertEqual((res["deleted_files"], res["deleted_photos"]), (1, 1))
+        self.assertEqual(self.call("get", f"/api/photos/{v['id']}").status_code, 404)
+        self.assertEqual(self.call("get", "/api/photos?has=missing&per_page=60").get_json()["items"], [])
+
     def test_missing_filter_and_disconnected_detail_require_admin(self):
         b = self.add_photo([(1, "2024/b/IMG_2.JPG", 1)])
         self.make_user()
@@ -324,6 +357,28 @@ class PhotoDisconnectedAndViewerFacesTest(unittest.TestCase):
         self.assertEqual(ok.status_code, 200)
         self.assertEqual(ok.get_json()["count"], 1)
 
+    # ---- 2-b. 숨김 사진은 얼굴 스캔·라벨링에 포함(민감 사진만 제외) ----
+
+    def test_face_scan_candidates_include_hidden_but_not_sensitive(self):
+        normal = self.add_photo([(1, "2024/h/IMG_1.JPG", 0)])
+        hidden = self.add_photo([(1, "2024/h/IMG_2.JPG", 0)])
+        sensitive = self.add_photo([(1, "2024/h/IMG_3.JPG", 0)])
+        conn = pix.connect(self.db_path)
+        try:
+            pix.mark_hidden(conn, [hidden["sha256"]])
+            pix.mark_sensitive(conn, [sensitive["sha256"]])
+            conn.commit()
+            cand = [r[1] for r in pf.scan_candidates(conn)]
+            self.assertIn(normal["sha256"], cand)
+            self.assertIn(hidden["sha256"], cand)          # 숨김 사진도 얼굴 스캔 대상
+            self.assertNotIn(sensitive["sha256"], cand)    # 민감 사진만 계속 제외
+            with mock.patch.object(pf, "_load_scan_state", return_value={}):
+                pending = [r[1] for r in pf.pending_scan_candidates(conn)]
+            self.assertIn(hidden["sha256"], pending)
+            self.assertNotIn(sensitive["sha256"], pending)
+        finally:
+            conn.close()
+
     # ---- 3. 인물 이름 태그(source='face') · 등록 인물 이름으로 사진 필터 ----
 
     def test_person_tag_filter_matches_face_tags_and_person_names(self):
@@ -360,6 +415,45 @@ class PhotoDisconnectedAndViewerFacesTest(unittest.TestCase):
         self.assertEqual(self.call("get", "/api/photos?tag=없는사람").get_json()["items"], [])
 
 
+    def test_photo_detail_tag_items_and_viewer_tag_removal_flows(self):
+        person_id = self.add_person("홍길동")
+        photo = self.add_photo([(1, "2024/t/IMG_30.JPG", 0)],
+                               faces=[(0.1, 0.1, 0.2, 0.2, 0.9, person_id, None, 0)])
+        conn = pix.connect(self.db_path)
+        try:
+            for tag, source in (("여행", "user"), ("바다", "ai"), ("홍길동", "face")):
+                conn.execute("INSERT INTO photo_tags (sha256, tag, source) VALUES (?, ?, ?)",
+                             (photo["sha256"], tag, source))
+            conn.commit()
+        finally:
+            conn.close()
+        self.make_admin(True)
+        d = self.call("get", f"/api/photos/{photo['id']}").get_json()
+        items = {it["tag"]: it["source"] for it in d["tag_items"]}
+        self.assertEqual(items, {"여행": "user", "바다": "ai", "홍길동": "face"})
+        self.assertEqual(d["user_tags"], ["여행"])
+        self.assertIn("바다", d["ai"]["tags"])
+        self.assertIn("홍길동", d["ai"]["tags"])
+        self.assertNotIn("여행", d["ai"]["tags"])
+
+        # 일반 태그 ×: POST /api/photos/bulk/tags {ids:[id], add:[], remove:[tag]}
+        resp = self.call("post", "/api/photos/bulk/tags", json={"ids": [photo["id"]], "add": [], "remove": ["바다"]})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:300])
+        d = self.call("get", f"/api/photos/{photo['id']}").get_json()
+        items = {it["tag"]: it["source"] for it in d["tag_items"]}
+        self.assertEqual(items, {"여행": "user", "홍길동": "face"})
+
+        # 인물 라벨 태그 ×: 얼굴을 미분류로 되돌리면(source='face' 태그도 함께 빠짐) — POST /api/faces/<id>/unassign
+        resp = self.call("post", f"/api/faces/{photo['face_ids'][0]}/unassign", json={})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:300])
+        d = self.call("get", f"/api/photos/{photo['id']}").get_json()
+        items = {it["tag"]: it["source"] for it in d["tag_items"]}
+        self.assertEqual(items, {"여행": "user"})
+        # 얼굴 연결은 풀고 다른 사진·등록 인물은 건드리지 않습니다
+        self.assertEqual(self.scalar("SELECT person_id FROM photo_faces WHERE id = ?", (photo["face_ids"][0],)), None)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM people WHERE id = ?", (person_id,)), 1)
+
+
 class PhotoDisconnectedViewerTemplateTest(unittest.TestCase):
     """dashboard.html 배선·JS 구문·도우미 함수 확인."""
 
@@ -388,6 +482,10 @@ class PhotoDisconnectedViewerTemplateTest(unittest.TestCase):
                        "if (sel.value === 'missing' && !photoState.admin)",
                        'function resetMissingHasFilter()', 'resetMissingHasFilter();',
                        'function photoMissingNoticeHtml(d)', 'photo-missing-notice',
+                       '.photo-cell.has-missing .photo-video-badge',
+                       "if (missingN > 0) cls.push('has-missing');",
+                       "const hasLive = d.has_live_file != null ? !!d.has_live_file : (d.files || []).some((f) => !f.missing);",
+                       "if (!hasLive) return;",
                        'DB에서 삭제', 'photoViewerMissingNotice',
                        "data-file-ids=\"${ids}\"", "data-photo-id=\"${Number(d.id)}\"",
                        "fetch('/api/photos/missing/purge'", "body: JSON.stringify({ file_ids: ids })",
@@ -397,6 +495,16 @@ class PhotoDisconnectedViewerTemplateTest(unittest.TestCase):
                        "has_live_file", "missing_file_ids", "missing_file_count",
                        "const disconnected = !!item.disconnected || (missingN > 0 && !hasLive);"):
             self.assertIn(needle, TEMPLATE, f"템플릿에 {needle!r} 가 없습니다")
+        # disconnected 배지·DB 삭제 버튼·뷰어 안내 함수는 media_type 으로 거르지 않습니다 (동영상도 동일)
+        notice = self._fn("photoMissingNoticeHtml")
+        self.assertNotIn("media_type", notice)
+        cell = self._fn("photoCell")
+        badge_part = cell[cell.index("const disconnectedBadge = disconnected"):cell.index("const badge =")]
+        self.assertNotIn("media_type", badge_part)
+        purge_part = cell[cell.index("const dbPurgeBtn = photoState.admin"):cell.index("return `")]
+        self.assertNotIn("media_type", purge_part)
+        video_fn = self._fn("showViewerVideo")
+        self.assertLess(video_fn.index("if (!hasLive) return;"), video_fn.index("v.onloadedmetadata"))
 
     def test_face_overlay_hover_box_and_person_chip_wiring(self):
         for needle in ('photo-face-overlay', 'photo-face-box', 'photo-face-tag',
@@ -422,7 +530,26 @@ class PhotoDisconnectedViewerTemplateTest(unittest.TestCase):
         self.assertIn("const labeled = photoFaceIsLabeled(face);", body)
         self.assertIn("const clickAttr = labeled ?", body)
         self.assertIn("openViewerPersonPhotos(this.dataset.name)", body)
-        self.assertIn("data-face-id=\"${Number(face.face_id)}\"", body)
+        self.assertIn("data-face-id=\"${fid}\"", body)
+
+    def test_viewer_tag_remove_and_face_unassign_wiring(self):
+        for needle in ("function viewerTagSource(tag, items)", "function viewerTagChipHtml(tag, source)",
+                       "photo-tag-item", "photo-tag-remove", ".photo-tag.face",
+                       "src === 'face' ? ' face' : ''", "👤 ",
+                       "removeViewerTag(decodeURIComponent(this.dataset.tag), this.dataset.source)",
+                       "if (!photoState.admin) return label;",
+                       "async function removeViewerTag(tag, source)",
+                       "body: JSON.stringify({ ids: [id], add: [], remove: [clean] })",
+                       "source === 'face'", "/api/photos/bulk/tags",
+                       "photo-viewer-face-unassign", "photo-face-unassign", "↩ 빼기",
+                       "async function unassignViewerFace(faceId)",
+                       "/api/faces/${fid}/unassign", "/api/faces/${Number(f.face_id)}/unassign",
+                       "photoState.viewerTagSources = {}", "d.tag_items", "tag_items",
+                       "viewerTagChipHtml(t, 'user')",
+                       "viewerTagChipHtml(t, viewerTagSource(t, d.tag_items))",
+                       "if (photoState.viewerId === id) await openPhotoViewer(id);",
+                       "refreshAfterFaceScan();"):
+            self.assertIn(needle, TEMPLATE, f"템플릿에 {needle!r} 가 없습니다")
 
     def test_main_script_passes_esprima_and_no_duplicate_static_ids(self):
         m = re.search(r"<script>\n(.*?)\n</script>", TEMPLATE, re.S)
@@ -472,6 +599,36 @@ class PhotoDisconnectedViewerTemplateTest(unittest.TestCase):
                           "{id: 5, missing: 1, media: 'SSD', rel_path: 'x.JPG'}]})")
         self.assertIn("🔌 Disconnected", no_btn)
         self.assertNotIn("DB에서 삭제", no_btn)
+        # 동영상(media_type='video')도 같은 안내줄과 DB 삭제 버튼이 나옵니다
+        ctx.eval("photoState = { admin: true };")
+        video_notice = ctx.eval("photoMissingNoticeHtml({id: 13, media_type: 'video', has_live_file: false, "
+                                "files: [{id: 8, missing: 1, media: 'SSD', rel_path: '2024/v/clip.MP4'}]})")
+        self.assertIn("🔌 Disconnected", video_notice)
+        self.assertIn("DB에서 삭제", video_notice)
+        self.assertIn('data-file-ids="8"', video_notice)
+        self.assertIn('data-photo-id="13"', video_notice)
+
+        # 뷰어 태그 칩 × / 인물 태그 출처 구분
+        ctx.eval("photoState = { admin: true, viewerTagSources: {} };")
+        ctx.eval(self._fn("viewerTagSource") + "\n" + self._fn("viewerTagChipHtml"))
+        self.assertEqual(ctx.eval("viewerTagSource('홍길동', [{tag: '홍길동', source: 'face'}])"), "face")
+        self.assertEqual(ctx.eval("viewerTagSource('바다', [{tag: '바다', source: 'ai'}])"), "ai")
+        self.assertEqual(ctx.eval("viewerTagSource('몰라', [{tag: '바다', source: 'ai'}])"), "ai")
+        ctx.eval("photoState.viewerTagSources = { '홍길동': 'face' };")
+        self.assertEqual(ctx.eval("viewerTagSource('홍길동', null)"), "face")
+        user_chip = ctx.eval("viewerTagChipHtml('여행', 'user')")
+        self.assertIn("photo-tag user", user_chip)
+        self.assertIn("photo-tag-remove", user_chip)
+        self.assertIn('data-source="user"', user_chip)
+        self.assertIn("removeViewerTag", user_chip)
+        face_chip = ctx.eval("viewerTagChipHtml('홍길동', 'face')")
+        self.assertIn("photo-tag face", face_chip)
+        self.assertIn("👤 홍길동", face_chip)
+        self.assertIn('data-source="face"', face_chip)
+        ctx.eval("photoState = { admin: false, viewerTagSources: {} };")
+        plain = ctx.eval("viewerTagChipHtml('여행', 'user')")
+        self.assertNotIn("photo-tag-remove", plain)
+        self.assertNotIn("×", plain)
 
 
 if __name__ == "__main__":

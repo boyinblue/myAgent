@@ -492,7 +492,7 @@ class PhotoFacesCoreTest(unittest.TestCase):
         self.assertIn("error", st)
         self.assertEqual(pf.remote_engine_status("")["reachable"], False)
 
-    def test_scan_candidates_skip_sensitive_and_hidden_photos(self):
+    def test_scan_candidates_include_hidden_and_skip_sensitive_photos(self):
         normal = self.add_photo()
         sensitive = self.add_photo()
         hidden = self.add_photo()
@@ -505,8 +505,12 @@ class PhotoFacesCoreTest(unittest.TestCase):
             cand = [r[1] for r in pf.scan_candidates(conn)]
             self.assertIn(normal["sha256"], cand)
             self.assertNotIn(sensitive["sha256"], cand)   # 민감 사진은 자동 스캔에서 제외
-            self.assertNotIn(hidden["sha256"], cand)      # 숨김 사진도 제외
+            self.assertIn(hidden["sha256"], cand)          # 숨김 사진은 얼굴 스캔·라벨링에 포함
             self.assertNotIn(already["sha256"], cand)     # 이미 얼굴이 저장된 사진은 제외
+            with mock.patch.object(pf, "_load_scan_state", return_value={}):
+                pending = [r[1] for r in pf.pending_scan_candidates(conn)]
+            self.assertIn(hidden["sha256"], pending)
+            self.assertNotIn(sensitive["sha256"], pending)
         finally:
             conn.close()
 

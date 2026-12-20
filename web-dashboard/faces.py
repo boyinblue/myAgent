@@ -3,7 +3,7 @@
 
 - 사진 속 얼굴(photo_faces)과 이름 붙인 사람(people)을 관리합니다.
 - 모든 /api/faces/* 요청은 관리자(is_admin)만 쓸 수 있습니다 (비관리자·익명은 403 admin_required).
-  민감(photo_flags.sensitive)·숨김(photo_flags.hidden) 사진의 얼굴도 이 화면 밖으로 나가지 않습니다.
+  민감 사진(photo_flags.sensitive=1)은 자동 얼굴 스캔에서 제외하고, 숨김 사진(hidden=1)은 포함합니다.
 - 얼굴 크롭은 원본 사진(photo_files → 연결된 매체)에서 Pillow 로 잘라 160×160 JPEG 로 돌려줍니다.
   얼굴 검출 때 쓴 사진 방향(EXIF 회전 + 대시보드 보기 회전)과 같은 방향으로 잘라 bbox 를 맞춥니다.
   `?size=480` 처럼 더 큰 크롭을 요청할 수 있습니다 (64~800px 로 제한).
@@ -229,7 +229,7 @@ def _scan_worker(limit, only_people, redo):
                 if only_people:
                     message = "새로 스캔할 사진이 없습니다. '인물 사진 우선'을 끄고 다시 시도해 보세요."
                 else:
-                    message = "새로 스캔할 사진이 없습니다. (이미 얼굴을 스캔한 사진이거나 민감·숨김 사진뿐이에요)"
+                    message = "새로 스캔할 사진이 없습니다. (이미 얼굴을 스캔한 사진이거나 민감 사진뿐이에요)"
                 message += cluster_note
                 _scan_update(running=False, finished_at=pix.now_iso(), done=0, total=total,
                              faces_found=0, matched=0, errors=0, stopped=False,

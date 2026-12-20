@@ -951,7 +951,7 @@ def reset_auto_dispatch_state():
 
 
 def _pending_person_photo_rows(conn):
-    """아직 얼굴을 스캔하지 않은 인물 사진 후보 (얼굴 없다고 기록한 사진·민감·숨김 제외)."""
+    """아직 얼굴을 스캔하지 않은 인물 사진 후보 (얼굴 없다고 기록한 사진·민감 제외, 숨김은 포함)."""
     return photo_faces.pending_scan_candidates(conn, only_people=True)
 
 

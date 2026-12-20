@@ -10,8 +10,8 @@
   관리자가 대시보드 🛠 사진 관리 → 👥 인물 라벨링에서 그룹에 이름을 한 번만 붙이면
   photo_faces.person_id 와 photo_tags(source='face') 가 연결됩니다.
 - numpy/sklearn 없이 표준 라이브러리(struct, math)만으로 동작합니다 (라즈베리파이).
-- 민감 사진(photo_flags.sensitive=1)과 숨김 사진(photo_flags.hidden=1)은 자동 스캔에서 빼 둡니다
-  (people·photo_faces 는 민감·숨김 표시와 별개입니다).
+- 민감 사진(photo_flags.sensitive=1)은 자동 스캔에서 빼 둡니다(숨김 사진은 포함).
+  (people·photo_faces 는 민감·숨김 표시와 별개입니다 — 숨김 사진에 얼굴을 붙여도 사진은 계속 숨김입니다.)
 - 얼굴 검출에 쓸 사진은 photo_ai.prepare_image 로 EXIF 방향·대시보드 회전을 반영해 줄인 JPEG 로 보냅니다.
   대시보드의 얼굴 크롭(web-dashboard/faces.py)도 같은 방향으로 잘라 씁니다.
 
@@ -679,8 +679,10 @@ def _people_shas(conn, shas):
 
 
 def scan_candidates(conn, only_people=False):
-    """아직 얼굴을 저장하지 않은 사진(민감·숨김 제외, 이미지)을 최근 순으로 돌려줍니다.
-    무시된 얼굴(ignored=1)도 '이미 검토한 사진'으로 남겨 두어 같은 사진을 다시 스캔·부활시키지 않습니다."""
+    """아직 얼굴을 저장하지 않은 사진(민감 제외 · 숨김 포함, 이미지)을 최근 순으로 돌려줍니다.
+    민감 사진(photo_flags.sensitive=1)만 자동 스캔에서 빼고, 숨김 사진(photo_flags.hidden=1)은
+    얼굴 라벨링에 포함합니다. 무시된 얼굴(ignored=1)도 '이미 검토한 사진'으로 남겨 두어
+    같은 사진을 다시 스캔·부활시키지 않습니다."""
     rows = conn.execute(
         """SELECT p.id, p.sha256, COALESCE(fl.rotation, 0) AS rotation
            FROM photos p
@@ -690,7 +692,6 @@ def scan_candidates(conn, only_people=False):
              AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
              AND NOT EXISTS (SELECT 1 FROM photo_faces pf WHERE pf.sha256 = p.sha256)
              AND NOT EXISTS (SELECT 1 FROM photo_flags fls WHERE fls.sha256 = p.sha256 AND fls.sensitive = 1)
-             AND NOT EXISTS (SELECT 1 FROM photo_flags flh WHERE flh.sha256 = p.sha256 AND flh.hidden = 1)
            ORDER BY p.taken_at IS NULL, p.taken_at DESC, p.id DESC""").fetchall()
     if only_people:
         people = _people_shas(conn, [r[1] for r in rows])
