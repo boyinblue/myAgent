@@ -1454,6 +1454,128 @@ def api_photo_hidden():
         conn.close()
 
 
+# ---------------------------------------------------------------- 🙈 폴더 키워드 자동 숨김 규칙 (관리자 전용 · 로컬 DB 전용)
+# photo_files.rel_path 의 폴더 부분(파일 이름 제외)에 키워드가 들어 있는 사진에 사용자 태그를 붙이고
+# 숨김 사진(photo_flags.hidden = 1)으로 표시합니다. 규칙은 Pi 의 로컬 photo_index.db 에만 저장됩니다.
+
+def _hidden_rules_list(conn):
+    """규칙 목록 + 규칙별 일치 사진 수 (읽기 전용)."""
+    try:
+        return pix.list_hidden_folder_rules(conn)
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc):
+            return []
+        raise
+
+
+@bp.route("/api/photos/hidden-rules")
+def api_photo_hidden_rules():
+    """🙈 폴더 키워드 자동 숨김 규칙 목록 (관리자 전용 — 비관리자·비로그인 403 admin_required)."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        rules = _hidden_rules_list(conn)
+        return jsonify({"ok": True, "success": True, "rules": rules})
+    except sqlite3.OperationalError as exc:
+        return jsonify({"error": f"사진 DB 가 바쁩니다. 잠시 뒤 다시 시도하세요 ({exc})"}), 503
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/hidden-rules", methods=["POST"])
+def api_photo_hidden_rules_add():
+    """🙈 폴더 키워드 자동 숨김 규칙 추가 (관리자 전용).
+    body: {keyword: "키워드1, 키워드2" | keywords: ["키워드1", "키워드2"], tag?: "태그", apply_now?: true}
+    쉼표로 구분한 키워드를 한 번에 받을 수 있고, apply_now 가 참이면 추가 직후 바로 적용합니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"error": "잘못된 요청입니다"}), 400
+    try:
+        if body.get("keywords") is not None:
+            raw = body.get("keywords")
+            if not isinstance(raw, list):
+                raise ValueError("keywords 는 키워드 목록이어야 합니다")
+        else:
+            raw = body.get("keyword")
+        keywords = pix.parse_hidden_keywords(raw)
+        tag_given = "tag" in body
+        tag = pix.normalize_hidden_tag(body.get("tag")) if tag_given else None
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        added, updated = [], []
+        for kw in keywords:
+            status, _rid, saved = pix.add_hidden_folder_rule(conn, kw, tag, update_existing_tag=tag_given)
+            (added if status == "added" else updated).append(saved)
+        out = {"ok": True, "success": True, "added": added, "updated": updated,
+               "rules": _hidden_rules_list(conn)}
+        if body.get("apply_now"):
+            res = pix.apply_hidden_folder_rules(conn)
+            _invalidate_caches()
+            out["apply"] = res
+            out["rules"] = _hidden_rules_list(conn)
+        return jsonify(out)
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/hidden-rules/<int:rule_id>", methods=["DELETE"])
+def api_photo_hidden_rules_delete(rule_id):
+    """🙈 폴더 키워드 자동 숨김 규칙 삭제 (관리자 전용).
+    규칙만 지우고 이미 붙은 태그·숨김 표시는 그대로 둡니다 (앞으로 자동 적용만 멈춤)."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        row = conn.execute("SELECT id, keyword FROM hidden_folder_rules WHERE id = ?", (rule_id,)).fetchone()
+        if row is None:
+            return jsonify({"error": "규칙을 찾을 수 없습니다"}), 404
+        conn.execute("DELETE FROM hidden_folder_rules WHERE id = ?", (rule_id,))
+        conn.commit()
+        return jsonify({"ok": True, "success": True, "deleted": rule_id, "keyword": row["keyword"],
+                        "rules": _hidden_rules_list(conn)})
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/hidden-rules/apply", methods=["POST"])
+def api_photo_hidden_rules_apply():
+    """🙈 켜진 폴더 키워드 규칙을 인덱싱된 사진 전체에 다시 적용 (관리자 전용).
+    body: {dry_run?: true} — dry_run 이면 DB 를 바꾸지 않고 일치·처리 숫자만 돌려줍니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"error": "잘못된 요청입니다"}), 400
+    dry_run = bool(body.get("dry_run"))
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        res = pix.apply_hidden_folder_rules(conn, dry_run=dry_run)
+        if not dry_run:
+            _invalidate_caches()
+        out = {"ok": True, "success": True, "dry_run": dry_run}
+        out.update(res)
+        return jsonify(out)
+    finally:
+        conn.close()
+
+
 @bp.route("/api/photos/day-hidden-count")
 def api_photo_day_hidden_count():
     """그날 하루 보기 화면용: 보이는 사진 수(visible_count)와, 관리자에게만 숨김 사진 수(hidden_count).
@@ -1935,6 +2057,7 @@ AUTO_LOG_LABELS = {"exif_fill": "📅 EXIF 날짜", "auto_unmark_sensitive": "�
                    "auto_mark_sensitive": "🔒 AI 민감 지정", "old_mark_sensitive": "🔒 오래된 사진 지정",
                    "missing_delete": "🗑 누락 삭제", "restore_sensitive": "🔒 자동 해제 복구",
                    "manual_approve_unmark_sensitive": "🔓 승인 민감 해제",
+                   "auto_hide_folder_rule": "🙈 폴더 규칙 숨김",
                    # 예전 일회성 작업의 기록 이름 — 지금은 기능이 없어졌지만 예전 기록을 읽으려고 남겨 둡니다
                    "sensitive_to_hidden": "🙈 민감→숨김 일괄 전환"}
 

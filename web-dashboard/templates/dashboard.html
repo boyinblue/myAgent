@@ -419,6 +419,27 @@
     .photo-auto-detail { flex: 1; min-width: 0; color: #64748b; word-break: break-word; }
     .photo-auto-empty { padding: 12px; color: #64748b; }
     .photo-auto-hint { margin: 0; padding: 8px 12px; border-top: 1px solid #f1f5f9; color: #94a3b8; font-size: 11px; }
+    /* 🙈 폴더 키워드 자동 숨김 (사진 관리 페이지 · 관리자 · 로컬 DB 전용) */
+    .photo-hidden-rules { border: 1px solid #fde68a; border-radius: 10px; background: #fffbeb; margin-bottom: 12px; padding: 10px 12px; }
+    .photo-hidden-rules-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 4px; }
+    .photo-hidden-rules-head b { font-size: 14px; color: #78350f; }
+    .photo-hidden-rules-hint { color: #92400e; font-size: 12px; margin: 0 0 8px; }
+    .photo-hidden-rules-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 6px; }
+    .photo-hidden-rules-bar input { font: inherit; font-size: 12px; padding: 5px 8px; border: 1px solid #fcd34d; border-radius: 6px; background: #fff; min-width: 0; }
+    .photo-hidden-rules-bar input#photoHiddenRulesInput { flex: 1 1 220px; }
+    .photo-hidden-rules-bar input#photoHiddenRulesTag { flex: 1 1 140px; }
+    .photo-hidden-rules-bar button { font-size: 12px; padding: 5px 10px; background: #fff; color: #334155; border: 1px solid #cbd5e1; border-radius: 6px; cursor: pointer; }
+    .photo-hidden-rules-bar button.photo-hidden-rules-primary { background: #b45309; color: #fff; border-color: #b45309; font-weight: 600; }
+    .photo-hidden-rules-bar button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .photo-hidden-rules-list { display: flex; flex-direction: column; gap: 4px; }
+    .photo-hidden-rule-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 5px 8px; border: 1px solid #fde68a; border-radius: 8px; background: #fff; font-size: 12px; }
+    .photo-hidden-rule-chip { font-weight: 600; color: #78350f; background: #fef3c7; border-radius: 999px; padding: 1px 8px; }
+    .photo-hidden-rule-tag { color: #475569; }
+    .photo-hidden-rule-count { color: #64748b; margin-left: auto; }
+    .photo-hidden-rule-row button { border: 1px solid #e2e8f0; background: #fff; color: #b91c1c; border-radius: 6px; padding: 0 7px; font-size: 14px; line-height: 1.3; cursor: pointer; }
+    .photo-hidden-rule-row button:hover { background: #fef2f2; }
+    .photo-hidden-rules-empty { color: #92400e; font-size: 12px; padding: 4px 2px; margin: 0; }
+    .photo-auto-badge.folder { background: #fef3c7; color: #92400e; }
     /* 🛡️ 민감 사진 검토 (사진 관리 페이지): 자동 해제 복구 · 민감 해제 추천 (관리자 승인 필요) */
     .photo-review-block { padding: 10px 12px; border-top: 1px solid #f1f5f9; }
     .photo-review-block:first-of-type { border-top: none; }
@@ -2215,6 +2236,26 @@
             </select>
           </label>
         </div>
+        <!-- 🙈 폴더 키워드 자동 숨김: 사진의 폴더 경로(파일 이름 제외)에 키워드가 있으면 사용자 태그를 붙이고 숨김 사진(🙈)으로 표시 (관리자 전용 · 로컬 DB 전용) -->
+        <div class="photo-hidden-rules" id="photoHiddenRulesBox">
+          <div class="photo-hidden-rules-head">
+            <b>🙈 폴더 키워드 자동 숨김</b>
+            <span class="photo-auto-count" id="photoHiddenRulesCount"></span>
+          </div>
+          <p class="photo-hidden-rules-hint">사진이 들어 있는 <b>폴더 이름</b>(파일 이름 제외)에 키워드가 있으면, 그 키워드를 사용자 태그로 붙이고 <b>숨김 사진(🙈)</b>으로 표시합니다. 민감 사진(🔒)과는 별개입니다.</p>
+          <div class="photo-hidden-rules-bar">
+            <input type="text" id="photoHiddenRulesInput" placeholder="키워드1, 키워드2 (쉼표로 여러 개)" onkeydown="if(event.key==='Enter'){event.preventDefault(); addHiddenRules(true);}">
+            <input type="text" id="photoHiddenRulesTag" placeholder="붙일 태그 (선택 · 비우면 키워드 그대로)">
+            <button type="button" class="photo-hidden-rules-primary" onclick="addHiddenRules(true)" title="규칙을 저장하고 지금 인덱싱된 사진 전체에 바로 적용">추가하고 바로 적용</button>
+          </div>
+          <div class="photo-hidden-rules-bar">
+            <button type="button" onclick="applyHiddenRules(true)" title="DB 는 바꾸지 않고 일치하는 사진 수만 미리 보기">🔎 미리보기</button>
+            <button type="button" onclick="applyHiddenRules(false)" title="저장된 모든 규칙을 지금 인덱싱된 사진 전체에 다시 적용">🔄 전체 다시 적용</button>
+            <span class="photo-auto-status" id="photoHiddenRulesStatus"></span>
+          </div>
+          <div class="photo-hidden-rules-list" id="photoHiddenRulesList"></div>
+          <p class="photo-auto-hint">규칙은 이 Pi 의 로컬 DB 에만 저장되며 GitHub 에는 올라가지 않습니다. 앞으로 새 사진을 스캔할 때도 자동으로 적용됩니다. 규칙을 지워도 이미 붙은 태그·숨김은 그대로 남습니다.</p>
+        </div>
         <!-- 🛡️ 민감 사진 검토: 예전에 자동으로 풀린 사진 복구 · 비인물 민감 사진의 해제 추천 → 관리자 승인 (관리자) -->
         <details class="photo-auto photo-review" id="photoSensitiveReviewBox" ontoggle="if(this.open) loadSensitiveReview()">
           <summary>🛡️ 민감 사진 검토 <span class="photo-auto-count" id="photoSensitiveReviewCount"></span></summary>
@@ -2300,6 +2341,7 @@
               <option value="restore_sensitive">🔒 자동 해제 복구</option>
               <option value="manual_approve_unmark_sensitive">🔓 승인 민감 해제</option>
               <option value="sensitive_to_hidden">🙈 민감→숨김 일괄 전환</option>
+              <option value="auto_hide_folder_rule">🙈 폴더 규칙 숨김</option>
               <option value="auto_mark_sensitive">🔒 AI 민감 지정</option>
               <option value="old_mark_sensitive">🔒 오래된 사진 지정</option>
               <option value="missing_delete">🗑 누락 삭제</option>
@@ -2721,6 +2763,7 @@
       setPhotoMode(manageMode);
       initPhotos();
       loadPhotoAutoLog();   // 📜 자동 처리 히스토리 (관리자면 지난 기록을 바로 보여 줍니다)
+      loadHiddenRules();   // 🙈 폴더 키워드 자동 숨김 규칙
       placeFirstPhotoCursor(photoResultsEl().id);
     } else if (tabName === 'history') {
       window.historyTab.open();
@@ -4925,7 +4968,7 @@
     if (dayState.date && document.getElementById('tab-day').classList.contains('active')) loadDayHiddenStatus();
     // 사진 관리 페이지를 보는 중에 관리자 확인이 끝났으면 📜 자동 처리 히스토리도 이어서 읽습니다
     // (처음 들어갈 때는 관리자 여부를 확인하기 전에 히스토리 요청이 나갈 수 있어, 여기서 한 번 더 맞춥니다)
-    if (photoState.admin && onPhotoManagePage()) loadPhotoAutoLog();
+    if (photoState.admin && onPhotoManagePage()) { loadPhotoAutoLog(); loadHiddenRules(); }
     // 로그인해 둔 채로 서버가 다시 시작됐거나 세션이 끝나면, 관리자 전용 화면이 그대로 남지 않게 정리합니다
     if (wasAdmin && !photoState.admin && !skipViews) onPhotoAdminLost();
   }
@@ -4967,6 +5010,8 @@
     if (photoState.mode === 'trash' || photoState.mode === 'sensitive') setPhotoMode('duplicates');
     else reloadPhotos();
     loadPhotoAutoLog();   // 관리자 전용 기록이라, 내려오면 지우고 올라오면 다시 읽습니다
+    photoHiddenRules = { rules: [], loaded: false, busy: false };
+    renderHiddenRules();
   }
 
   async function photoAdminLogin() {
@@ -4976,6 +5021,7 @@
     loadPhotoFacets();
     reloadPhotos();
     loadPhotoAutoLog(true);   // 관리자로 올라오면 자동 처리 히스토리도 바로 읽습니다
+    loadHiddenRules();
   }
 
   async function initPhotos() {
@@ -8168,6 +8214,136 @@
     }
   }
 
+  // ---------------- 🙈 폴더 키워드 자동 숨김 규칙 (사진 관리 페이지 · 관리자) ----------------
+  // 사진의 폴더 경로(파일 이름 제외)에 키워드가 있으면 사용자 태그를 붙이고 숨김 사진(🙈)으로 표시합니다.
+  // 규칙은 Pi 의 로컬 DB 에만 저장되며 GitHub 에는 올라가지 않습니다.
+  let photoHiddenRules = { rules: [], loaded: false, busy: false };
+
+  function renderHiddenRules() {
+    const list = document.getElementById('photoHiddenRulesList');
+    const countEl = document.getElementById('photoHiddenRulesCount');
+    if (!list) return;
+    if (countEl) countEl.textContent = photoHiddenRules.loaded ? `· 규칙 ${photoHiddenRules.rules.length}개` : '';
+    if (!photoHiddenRules.rules.length) {
+      list.innerHTML = `<p class="photo-hidden-rules-empty">${photoHiddenRules.loaded ? '저장된 규칙이 없습니다.' : '불러오는 중…'}</p>`;
+      return;
+    }
+    list.innerHTML = photoHiddenRules.rules.map((r) => `<div class="photo-hidden-rule-row">
+      <span class="photo-hidden-rule-chip" title="폴더 이름에 이 키워드가 들어가면 숨김">${escapeHtml(r.keyword)}</span>
+      <span class="photo-hidden-rule-tag">태그: <b>${escapeHtml(r.effective_tag || r.keyword)}</b></span>
+      <span class="photo-hidden-rule-count">일치 ${Number(r.matched_photos || 0).toLocaleString()}장</span>
+      <button type="button" onclick="deleteHiddenRule(${Number(r.id)})" title="규칙 삭제 (이미 붙은 태그·숨김은 그대로 남습니다)" aria-label="규칙 삭제">×</button>
+    </div>`).join('');
+  }
+
+  async function loadHiddenRules() {
+    const list = document.getElementById('photoHiddenRulesList');
+    if (!list) return;
+    if (!photoState.admin) {
+      photoHiddenRules = { rules: [], loaded: false, busy: false };
+      list.innerHTML = '<p class="photo-hidden-rules-empty">관리자로 로그인하면 볼 수 있습니다.</p>';
+      return;
+    }
+    try {
+      const resp = await fetch('/api/photos/hidden-rules', { cache: 'no-store' });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      photoHiddenRules.rules = data.rules || [];
+      photoHiddenRules.loaded = true;
+      renderHiddenRules();
+    } catch (error) {
+      list.innerHTML = `<p class="photo-hidden-rules-empty">${escapeHtml('불러오지 못했습니다: ' + (error && error.message ? error.message : error))}</p>`;
+    }
+  }
+
+  async function addHiddenRules(applyNow = true) {
+    const status = document.getElementById('photoHiddenRulesStatus');
+    const input = document.getElementById('photoHiddenRulesInput');
+    const tagInput = document.getElementById('photoHiddenRulesTag');
+    if (!input) return;
+    const keyword = (input.value || '').trim();
+    const tag = tagInput ? (tagInput.value || '').trim() : '';
+    if (!keyword) { if (status) status.textContent = '키워드를 입력하세요 (쉼표로 여러 개)'; input.focus(); return; }
+    if (photoHiddenRules.busy) return;
+    photoHiddenRules.busy = true;
+    if (status) status.textContent = applyNow ? '규칙을 저장하고 적용하는 중…' : '규칙을 저장하는 중…';
+    try {
+      const body = { keyword, apply_now: !!applyNow };
+      if (tag) body.tag = tag;
+      const resp = await fetch('/api/photos/hidden-rules', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      photoHiddenRules.rules = data.rules || [];
+      photoHiddenRules.loaded = true;
+      renderHiddenRules();
+      input.value = '';
+      if (tagInput && (data.added || []).length) tagInput.value = '';
+      const n = (data.added || []).length;
+      const u = (data.updated || []).length;
+      const addedText = `규칙 ${n}개 추가${u ? ` · ${u}개 수정` : ''}`;
+      const res = data.apply;
+      if (status) {
+        status.textContent = res
+          ? `${addedText} · 적용 완료: 태그 ${res.tagged}개 추가 · 숨김 ${res.hidden}장 처리`
+          : `${addedText} (아직 적용 안 함)`;
+      }
+      if (photoState.initialized) reloadPhotos();
+    } catch (error) {
+      if (status) status.textContent = '';
+      alert('❌ ' + (error && error.message ? error.message : error));
+    } finally {
+      photoHiddenRules.busy = false;
+    }
+  }
+
+  async function applyHiddenRules(dryRun = false) {
+    const status = document.getElementById('photoHiddenRulesStatus');
+    if (!status || photoHiddenRules.busy) return;
+    photoHiddenRules.busy = true;
+    status.textContent = dryRun ? '미리보기 중…' : '전체 다시 적용하는 중…';
+    try {
+      const resp = await fetch('/api/photos/hidden-rules/apply', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dry_run: !!dryRun }),
+      });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      if (dryRun) {
+        status.textContent = `미리보기: ${data.matched_photos}장 일치 (태그 ${data.tagged}개 추가 예정 · 숨김 ${data.hidden}장 처리 예정 · 이미 처리 ${data.already_done}장)`;
+      } else {
+        status.textContent = `적용 완료: 태그 ${data.tagged}개 추가 · 숨김 ${data.hidden}장 처리 (이미 처리 ${data.already_done}장)`;
+        await loadHiddenRules();
+        if (photoState.initialized) reloadPhotos();
+      }
+    } catch (error) {
+      status.textContent = '';
+      alert('❌ ' + (error && error.message ? error.message : error));
+    } finally {
+      photoHiddenRules.busy = false;
+    }
+  }
+
+  async function deleteHiddenRule(ruleId) {
+    if (!confirm('이 규칙을 삭제할까요?\n\n이미 붙은 태그와 숨김 표시는 그대로 남고, 앞으로 자동 적용만 멈춥니다.')) return;
+    const status = document.getElementById('photoHiddenRulesStatus');
+    if (photoHiddenRules.busy) return;
+    photoHiddenRules.busy = true;
+    try {
+      const resp = await fetch(`/api/photos/hidden-rules/${Number(ruleId)}`, { method: 'DELETE' });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      photoHiddenRules.rules = data.rules || [];
+      photoHiddenRules.loaded = true;
+      renderHiddenRules();
+      if (status) status.textContent = `규칙 삭제 완료: ${data.keyword || ''}`;
+    } catch (error) {
+      alert('❌ ' + (error && error.message ? error.message : error));
+    } finally {
+      photoHiddenRules.busy = false;
+    }
+  }
+
   // ---------------- 📜 자동 처리 히스토리 (사진 관리 페이지) ----------------
   // 스캔·AI 분석이 저절로 한 일(EXIF 촬영일 채우기·민감 지정/해제·누락 삭제)의 기록. 관리자만 볼 수 있습니다.
   const PHOTO_AUTO_BADGE = {
@@ -8176,6 +8352,7 @@
     restore_sensitive: { label: '🔒 자동 해제 복구', cls: 'mark' },
     manual_approve_unmark_sensitive: { label: '🔓 승인 민감 해제', cls: 'unmark' },
     sensitive_to_hidden: { label: '🙈 민감→숨김 일괄 전환', cls: 'mark' },
+    auto_hide_folder_rule: { label: '🙈 폴더 규칙 숨김', cls: 'folder' },
     auto_mark_sensitive: { label: '🔒 AI 민감 지정', cls: 'mark' },
     old_mark_sensitive: { label: '🔒 오래된 사진 지정', cls: 'mark' },
     missing_delete: { label: '🗑 누락 삭제', cls: 'del' },
