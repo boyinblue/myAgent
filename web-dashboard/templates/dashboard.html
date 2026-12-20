@@ -8734,24 +8734,45 @@
     if (!d) return;
     const btn = document.getElementById('photoViewerFacesRescan');
     const status = document.getElementById('photoViewerFacesStatus');
-    if (btn) { btn.disabled = true; btn.textContent = '👥 인물 분석 중…'; }
-    if (status) { status.classList.remove('error'); status.textContent = '인물 다시 분석 중…'; }
     const sens = photoSensitiveOn() ? '?show_sensitive=1' : '';
+    const controller = new AbortController();
+    const startedAt = Date.now();
+    let elapsedTimer = null;
+    let timeoutTimer = null;
+    let timedOut = false;
+    const elapsedText = () => `${Math.max(0, Math.floor((Date.now() - startedAt) / 1000))}초`;
+    const paintProgress = () => {
+      if (btn && btn.isConnected) btn.textContent = `👥 인물 분석 중… ${elapsedText()}`;
+      if (photoState.viewerId === id) {
+        const st = document.getElementById('photoViewerFacesStatus');
+        if (st) { st.classList.remove('error'); st.textContent = `인물 다시 분석 중… ${elapsedText()}`; }
+      }
+    };
+    if (btn) { btn.disabled = true; btn.textContent = '👥 인물 분석 중… 0초'; }
+    if (status) { status.classList.remove('error'); status.textContent = '인물 다시 분석 중… 0초'; }
+    elapsedTimer = setInterval(paintProgress, 1000);
+    timeoutTimer = setTimeout(() => { timedOut = true; controller.abort(); }, 60000);
     let data;
     try {
       const { resp, data: body } = await adminSend(`/api/faces/rescan${sens}`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ photo_id: id }),
+        signal: controller.signal,
       }, '인물 라벨을 다시 분석하려면 관리자 로그인이 필요합니다.');
       data = body;
       if (!resp.ok) throw new Error(data.error || resp.status);
     } catch (e) {
+      const timeoutMessage = '인물 분석 응답이 지연되고 있습니다. LLM PC(얼굴 인식 엔진)가 켜져 있는지 또는 다른 DB 작업이 돌고 있는지 확인해 주세요.';
+      const message = timedOut ? timeoutMessage : (e && e.message ? e.message : String(e));
       if (photoState.viewerId === id) {
-        if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = '👥 인물 다시 분석'; }
         const st = document.getElementById('photoViewerFacesStatus');
-        if (st) { st.classList.add('error'); st.textContent = '❌ ' + (e && e.message ? e.message : e); }
+        if (st) { st.classList.add('error'); st.textContent = '❌ ' + message; }
       }
-      alert('❌ 인물 다시 분석을 하지 못했습니다: ' + (e && e.message ? e.message : e));
+      alert('❌ 인물 다시 분석을 하지 못했습니다: ' + message);
       return;
+    } finally {
+      if (elapsedTimer) clearInterval(elapsedTimer);
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = '👥 인물 다시 분석'; }
     }
     if (photoState.viewerId !== id || !photoState.viewerDetail || photoState.viewerDetail.id !== id) return;
     photoState.viewerFaces = { id, faces: data.faces || [] };

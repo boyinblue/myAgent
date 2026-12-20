@@ -44,6 +44,7 @@ AUTO_MATCH_THRESHOLD = 0.50   # 이미 이름 붙인 사람과 이 이상 닮으
 CLUSTER_THRESHOLD = 0.45      # 이름 없는 얼굴끼리 이 이상 닮으면 같은 그룹
 IGNORED_FACE_IOU = 0.5        # 다시 검출된 얼굴이 무시한 얼굴과 이만큼 겹치면 다시 저장하지 않음 (재스캔 부활 방지)
 FACE_MAX_SIDE = 1280          # 검출에 보낼 사진의 긴 변(px) — 충분히 크고 전송이 가볍게
+FACE_RESCAN_TIMEOUT = 45      # 대시보드 '인물 다시 분석' 단일 사진 요청 제한(초) — 모델 첫 로드도 1분 안에 응답
 FACE_SCAN_STATE = pix.PROJECT_ROOT / ".runtime" / "photo_faces_scanned.json"
 NAME_MAX_LEN = 40
 
@@ -845,7 +846,8 @@ def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
 
 
 def rescan_photo(conn, pcfg, ai_cfg, photo_id, max_side=FACE_MAX_SIDE,
-                 auto_match_threshold=AUTO_MATCH_THRESHOLD, detect_fn=None, log=print):
+                 auto_match_threshold=AUTO_MATCH_THRESHOLD, detect_fn=None, log=print,
+                 timeout=FACE_RESCAN_TIMEOUT):
     """한 사진만 지금 얼굴 검출해 photo_faces 를 갱신합니다 (대시보드 '👥 인물 다시 분석').
 
     - 기존 source='auto' 얼굴은 새 결과로 바뀝니다. source='manual'(사람이 이름 붙인 얼굴)과
@@ -872,7 +874,7 @@ def rescan_photo(conn, pcfg, ai_cfg, photo_id, max_side=FACE_MAX_SIDE,
         jpeg = photo_ai.prepare_image(src, int(max_side), int(row["rotation"] or 0))
     except Exception as exc:
         raise ValueError(f"이미지를 읽지 못했습니다: {type(exc).__name__}: {exc}")
-    result = detect(jpeg, ai_cfg.get("base_url") or "", timeout=300, token=ai_cfg.get("token") or None)
+    result = detect(jpeg, ai_cfg.get("base_url") or "", timeout=timeout, token=ai_cfg.get("token") or None)
     faces = result.get("faces") or []
     res = store_detected_faces(conn, row["sha256"], faces, auto_match_threshold=auto_match_threshold)
     # 얼굴이 없다고 기록해 둔 상태(zero_face)도 새 결과에 맞춥니다

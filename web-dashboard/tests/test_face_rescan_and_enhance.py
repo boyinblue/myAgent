@@ -45,6 +45,7 @@ except Exception:  # pragma: no cover
 
 import app as dashboard_app  # noqa: E402
 import enhance as enhance_api  # noqa: E402
+import faces as faces_api  # noqa: E402
 import photo_ai  # noqa: E402
 import photo_faces as pf  # noqa: E402
 import photo_index as pix  # noqa: E402
@@ -224,6 +225,8 @@ class FaceRescanApiTest(_ApiBase):
         data = resp.get_json()
         self.assertTrue(data["ok"])
         self.assertEqual(detect.call_count, 1)
+        self.assertEqual(detect.call_args.kwargs.get("timeout"), faces_api.RESCAN_TIMEOUT_SECONDS)
+        self.assertLessEqual(faces_api.RESCAN_TIMEOUT_SECONDS, 60)
         self.assertEqual(data["rescan"]["faces"], 3)     # ignored 자리 검출 1개는 빠짐
         self.assertEqual(data["rescan"]["matched"], 1)
         self.assertEqual(data["rescan"]["auto_removed"], 1)
@@ -297,10 +300,35 @@ class FaceRescanApiTest(_ApiBase):
         self.assertIn("인물 다시 분석을 하지 못했습니다", data["error"])
 
         with mock.patch.object(pf, "detect_faces_remote",
+                               side_effect=pf.FaceRemoteError("LLM Dashboard 에 연결하지 못했습니다: ReadTimeout", fatal=True)):
+            resp = self.call("post", "/api/faces/rescan", json={"photo_id": p["id"]})
+        self.assertEqual(resp.status_code, 503)
+        data = resp.get_json()
+        self.assertEqual(data["code"], "engine_timeout")
+        self.assertIn("인물 분석 응답이 지연되고 있습니다", data["error"])
+
+        with mock.patch.object(pf, "detect_faces_remote",
                                side_effect=pf.FaceRemoteError("검출 요청 오류 400", fatal=False)):
             resp = self.call("post", "/api/faces/rescan", json={"photo_id": p["id"]})
         self.assertEqual(resp.status_code, 502)
         self.assertEqual(resp.get_json()["code"], "face_detect_failed")
+
+    def test_rescan_locked_db_returns_db_busy_503(self):
+        p = self.add_photo(rel="2026/12/IMG_LOCK.JPG")
+        self.make_admin(True)
+        conn, _ = faces_api._db_busy(faces_api.RESCAN_DB_BUSY_TIMEOUT_MS)
+        try:
+            self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0],
+                             faces_api.RESCAN_DB_BUSY_TIMEOUT_MS)
+            self.assertLessEqual(faces_api.RESCAN_DB_BUSY_TIMEOUT_MS, 10000)
+        finally:
+            conn.close()
+        with mock.patch.object(pf, "rescan_photo", side_effect=sqlite3.OperationalError("database is locked")):
+            resp = self.call("post", "/api/faces/rescan", json={"photo_id": p["id"]})
+        self.assertEqual(resp.status_code, 503)
+        data = resp.get_json()
+        self.assertEqual(data["code"], "db_busy")
+        self.assertIn("DB가 사용 중입니다", data["error"])
 
 
 class EnhanceApiTest(_ApiBase):
@@ -535,8 +563,16 @@ class FaceRescanAndEnhanceTemplateTest(unittest.TestCase):
         body = _fn("rescanPhotoFaces")
         for needle in ("/api/faces/rescan${sens}", "photo_id: id", "renderViewerFaceChips",
                        "renderPhotoFaceOverlay", "photoViewerFacesStatus", "redrawPhotoAi(id)",
-                       "인물 다시 분석 중…"):
+                       "인물 다시 분석 중…", "new AbortController()", "signal: controller.signal",
+                       "setInterval(paintProgress, 1000)", "60000", "clearInterval(elapsedTimer)",
+                       "clearTimeout(timeoutTimer)", "finally {", "elapsedText()",
+                       "btn.disabled = false; btn.textContent = '👥 인물 다시 분석'",
+                       "인물 분석 응답이 지연되고 있습니다. LLM PC(얼굴 인식 엔진)가 켜져 있는지 또는 다른 DB 작업이 돌고 있는지 확인해 주세요."):
             self.assertIn(needle, body, needle)
+        finally_at = body.index("finally {")
+        self.assertIn("clearInterval(elapsedTimer)", body[finally_at:])
+        self.assertIn("clearTimeout(timeoutTimer)", body[finally_at:])
+        self.assertIn("btn.disabled = false", body[finally_at:])
         self.assertNotIn("reloadPhotos", body)
         self.assertNotIn("renderDayPhotos", body)
         self.assertIn("photoViewerFacesStatus", _fn("photoFacesBoxHtml"))

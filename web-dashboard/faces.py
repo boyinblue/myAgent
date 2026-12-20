@@ -40,6 +40,8 @@ _auth = {"is_authenticated": lambda: False, "is_admin": lambda: False}
 
 ADMIN_REQUIRED_MESSAGE = "관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요."
 REMOTE_STATUS_TIMEOUT = 1.5     # PC 가 잠들어 있으면 빨리 포기 (대시보드가 멈추지 않게)
+RESCAN_TIMEOUT_SECONDS = 45     # 단일 사진 '인물 다시 분석' LLM 응답 제한(초)
+RESCAN_DB_BUSY_TIMEOUT_MS = 5000  # 단일 재스캔은 DB 잠김을 길게 기다리지 않고 503 db_busy 로 빠르게 응답
 FACE_CROP_SIZE = 160            # 얼굴 미리보기 한 변(px)
 FACE_CROP_MIN_SIZE = 64         # ?size= 로 요청할 수 있는 최소·최대 크기
 FACE_CROP_MAX_SIZE = 800
@@ -300,12 +302,13 @@ DB_LOCK_RETRIES = 3
 DB_LOCK_RETRY_DELAY = 0.35      # 초 — 잠김 시 0.35 → 0.7 → 1.05초 간격으로 다시 시도
 
 
-def _db_busy():
-    """얼굴 쓰기용 DB 연결: busy_timeout 60초를 건고 돌려줍니다."""
+def _db_busy(timeout_ms=DB_BUSY_TIMEOUT_MS):
+    """얼굴 쓰기용 DB 연결: busy_timeout(기본 60초)을 걸고 돌려줍니다.
+    단일 사진 재스캔처럼 오래 기다리면 화면이 멈춘 것처럼 보이는 곳은 timeout_ms 를 짧게 넘깁니다."""
     conn, cfg = _db()
     if conn is not None:
         try:
-            conn.execute(f"PRAGMA busy_timeout = {DB_BUSY_TIMEOUT_MS}")
+            conn.execute(f"PRAGMA busy_timeout = {int(timeout_ms)}")
         except sqlite3.Error:
             pass
     return conn, cfg
@@ -815,7 +818,7 @@ def api_faces_rescan():
         photo_id = int(raw)
     except (TypeError, ValueError):
         return jsonify({"error": "photo_id 는 사진 번호(숫자)여야 합니다"}), 400
-    conn, cfg = _db_busy()
+    conn, cfg = _db_busy(RESCAN_DB_BUSY_TIMEOUT_MS)
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
@@ -824,7 +827,8 @@ def api_faces_rescan():
             return jsonify({"error": "not found"}), 404
         ai_cfg = photo_ai.load_ai_config()
         try:
-            stats = pf.rescan_photo(conn, cfg, ai_cfg, photo_id, log=lambda *a, **k: None)
+            stats = pf.rescan_photo(conn, cfg, ai_cfg, photo_id,
+                                    timeout=RESCAN_TIMEOUT_SECONDS, log=lambda *a, **k: None)
         except LookupError as exc:
             return jsonify({"error": str(exc)}), 404
         except FileNotFoundError as exc:
@@ -832,9 +836,22 @@ def api_faces_rescan():
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         except pf.FaceRemoteError as exc:
-            code = "engine_unreachable" if exc.fatal else "face_detect_failed"
-            status = 503 if exc.fatal else 502
-            return jsonify({"error": f"인물 다시 분석을 하지 못했습니다: {exc}", "code": code}), status
+            detail = str(exc)
+            lower = detail.lower()
+            if any(tok in lower for tok in ("timeout", "timed out", "시간 초과")):
+                return jsonify({
+                    "error": "인물 다시 분석을 하지 못했습니다: 인물 분석 응답이 지연되고 있습니다. "
+                             "LLM PC(얼굴 인식 엔진) 상태를 확인해 주세요.",
+                    "code": "engine_timeout",
+                }), 503
+            if exc.fatal:
+                return jsonify({
+                    "error": "인물 다시 분석을 하지 못했습니다: LLM PC(얼굴 인식 엔진)에 연결하지 못했습니다. "
+                             f"LLM PC가 켜져 있는지 확인해 주세요. ({detail})",
+                    "code": "engine_unreachable",
+                }), 503
+            return jsonify({"error": f"인물 다시 분석을 하지 못했습니다: {exc}",
+                            "code": "face_detect_failed"}), 502
         _invalidate()
         payload = _photo_faces_payload(conn, photo_id, prow)
         tag_rows = conn.execute("SELECT tag, source FROM photo_tags WHERE sha256 = ? ORDER BY rowid",
@@ -849,7 +866,10 @@ def api_faces_rescan():
                               (f" (자동 일치 {stats['matched']}개)" if stats.get("matched") else ""))
         return jsonify(payload)
     except sqlite3.OperationalError as exc:
-        return _db_busy_response(exc)
+        if _is_db_locked(exc):
+            return _db_busy_response(exc)
+        return jsonify({"error": f"사진 DB 오류가 발생했습니다. 잠시 후 다시 시도해 주세요. ({exc})",
+                        "code": "db_error"}), 503
     finally:
         conn.close()
 
