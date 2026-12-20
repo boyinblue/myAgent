@@ -564,6 +564,41 @@ class PhotoDisconnectedViewerTemplateTest(unittest.TestCase):
         self.assertEqual(dups, set(), f"중복 id: {dups}")
 
     @unittest.skipUnless(quickjs is not None, "quickjs 없음")
+    def test_photo_cell_renders_disconnected_badge_and_db_button_for_video_and_photo(self):
+        ctx = quickjs.Context()
+        ctx.eval("var photoState = { admin: true, selected: new Set() };")
+        ctx.eval("var escapeHtml = function (s) { return String(s == null ? '' : s); };")
+        ctx.eval("var formatTakenAt = function (s) { return s || ''; };")
+        ctx.eval("var formatDuration = function (s) { return Math.floor((s || 0) / 60) + ':' + String((s || 0) % 60).padStart(2, '0'); };")
+        ctx.eval("var photoImgUrl = function () { return ''; };")
+        ctx.eval(self._fn("photoCell"))
+        video = ctx.eval("photoCell({id: 5, media_type: 'video', duration: 12, disconnected: true, "
+                         "has_live_file: false, missing_file_count: 1, missing_file_ids: [99], file_count: 0, "
+                         "taken_at: '2026-12-18T09:00:00', rotation: 0, label: null})")
+        self.assertIn("photo-cell disconnected has-missing", video)
+        self.assertIn("🔌 Disconnected", video)
+        self.assertIn("photo-video-badge", video)
+        self.assertIn("▶ 0:12", video)
+        self.assertIn("photo-dbpurge-btn", video)
+        self.assertIn('data-file-ids="99"', video)
+        self.assertIn('data-photo-id="5"', video)
+        self.assertIn('data-disconnected="1"', video)
+        self.assertIn("purgePhotoMissing(this)", video)
+        photo = ctx.eval("photoCell({id: 6, media_type: 'image', disconnected: true, has_live_file: false, "
+                          "missing_file_count: 1, missing_file_ids: [77], file_count: 0, "
+                          "taken_at: '2026-12-18T09:00:00', rotation: 0, label: null})")
+        self.assertIn("photo-cell disconnected has-missing", photo)
+        self.assertIn("🔌 Disconnected", photo)
+        self.assertIn('data-file-ids="77"', photo)
+        self.assertNotIn("photo-video-badge", photo)
+        ctx.eval("photoState = { admin: false, selected: new Set() };")
+        user_video = ctx.eval("photoCell({id: 5, media_type: 'video', duration: 12, disconnected: true, "
+                               "has_live_file: false, missing_file_count: 1, missing_file_ids: [99], file_count: 0, "
+                               "taken_at: '2026-12-18T09:00:00', rotation: 0, label: null})")
+        self.assertIn("🔌 Disconnected", user_video)
+        self.assertNotIn("photo-dbpurge-btn", user_video)
+
+    @unittest.skipUnless(quickjs is not None, "quickjs 없음")
     def test_js_helpers_for_face_label_and_missing_notice(self):
         ctx = quickjs.Context()
         ctx.eval("var escapeHtml = function (s) { return String(s == null ? '' : s).replace(/[&<>\"']/g, "
