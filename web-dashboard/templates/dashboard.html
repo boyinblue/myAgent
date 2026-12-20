@@ -3,9 +3,37 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#667eea">
   <title>아카이브 대시보드</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop stop-color='%232c7be5'/%3E%3Cstop offset='1' stop-color='%2300a78e'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='%230f172a'/%3E%3Cpath d='M16 19c0-3.3 2.7-6 6-6h11c1.8 0 3.6.8 4.7 2.2l1.2 1.5c.8 1 2 1.5 3.3 1.5H48c3.3 0 6 2.7 6 6v19c0 3.3-2.7 6-6 6H22c-3.3 0-6-2.7-6-6V19z' fill='url(%23g)'/%3E%3Cpath d='M24 27h22M24 35h16' stroke='white' stroke-width='4' stroke-linecap='round'/%3E%3C/svg%3E">
   <style>
+    :root {
+      /* 핵심 팔레트 */
+      --brand: #667eea;
+      --brand-2: #764ba2;
+      --bg-gradient: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      --text-strong: #0f172a;
+      --text: #1f2937;
+      --text-muted: #64748b;
+      --text-subtle: #94a3b8;
+      --border-subtle: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --surface: #ffffff;
+      --surface-muted: #f8fafc;
+      /* 라운드·그림자·간격 */
+      --radius-card: 10px;
+      --radius-btn: 8px;
+      --shadow-card: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+      --shadow-pop: 0 10px 40px rgba(0, 0, 0, 0.1);
+      --space-xs: 4px;
+      --space-sm: 8px;
+      --space-md: 12px;
+      --space-lg: 16px;
+      --space-xl: 24px;
+      --space-2xl: 30px;
+      --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Apple SD Gothic Neo', 'Noto Sans KR', sans-serif;
+    }
+
     * {
       margin: 0;
       padding: 0;
@@ -13,8 +41,8 @@
     }
 
     body {
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      font-family: var(--font-sans);
+      background: var(--bg-gradient);
       min-height: 100vh;
       padding: 20px;
     }
@@ -24,19 +52,18 @@
       margin: 0 auto;
       background: white;
       border-radius: 12px;
-      box-shadow: 0 10px 40px rgba(0,0,0,0.1);
+      box-shadow: var(--shadow-pop);
       overflow: hidden;
     }
 
     header {
-      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      background: var(--bg-gradient);
       color: white;
       padding: 30px;
       text-align: center;
     }
 
     header { position: relative; }
-    .session-btn { position: absolute; top: 14px; right: 16px; padding: 6px 12px; font-size: 13px; background: rgba(255,255,255,0.18); color: #fff; border: 1px solid rgba(255,255,255,0.45); border-radius: 8px; }
     /* 헤더 오른쪽: 로그인한 사용자 표시 + 로그아웃 버튼 */
     .header-user { position: absolute; top: 12px; right: 16px; display: flex; align-items: center; gap: 6px; }
     .user-badge { display: inline-flex; align-items: center; gap: 4px; padding: 6px 10px; font-size: 13px; background: rgba(255,255,255,0.18); color: #fff; border: 1px solid rgba(255,255,255,0.45); border-radius: 999px; max-width: 280px; white-space: nowrap; }
@@ -44,7 +71,7 @@
     .logout-btn { padding: 6px 12px; font-size: 13px; background: rgba(15,23,42,0.28); color: #fff; border: 1px solid rgba(255,255,255,0.45); border-radius: 8px; cursor: pointer; white-space: nowrap; }
     .logout-btn:hover { background: rgba(15,23,42,0.42); }
     /* Settings 탭: 👥 사용자 계정 관리 (관리자 전용) */
-    .user-admin-panel { margin: 8px 0 4px; border: 1px solid #e2e8f0; border-radius: 12px; padding: 14px 16px; background: #f8fafc; }
+    .user-admin-panel { margin: 8px 30px 12px; border: 1px solid var(--border-subtle); border-radius: var(--radius-card); padding: 14px 16px; background: #f8fafc; }
     .user-create-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-start; }
     .user-create-form input, .user-create-form select { padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; background: #fff; min-width: 0; }
     .user-create-form input[type="text"] { flex: 1 1 150px; }
@@ -74,7 +101,7 @@
     .user-pw-form button.cancel { background: #e2e8f0; color: #334155; }
     .user-admin-empty { color: #94a3b8; font-size: 13px; padding: 6px 2px; }
     /* Settings 탭: 📊 Gemini API 사용 히스토리 (관리자 전용) */
-    .gemini-usage-panel { margin: 10px 0 4px; border: 1px solid #e2e8f0; border-radius: 12px; padding: 10px 14px; background: #f8fafc; }
+    .gemini-usage-panel { margin: 10px 30px 12px; border: 1px solid var(--border-subtle); border-radius: var(--radius-card); padding: 10px 14px; background: #f8fafc; }
     .gemini-usage-panel > summary { cursor: pointer; font-weight: 700; font-size: 14px; color: #0f172a; list-style: none; display: flex; align-items: center; gap: 6px; }
     .gemini-usage-panel > summary::-webkit-details-marker { display: none; }
     .gemini-usage-panel > summary::before { content: '▸'; color: #64748b; font-size: 12px; }
@@ -877,8 +904,8 @@
 
     .health-card {
       padding: 18px;
-      border: 1px solid #e5e7eb;
-      border-radius: 10px;
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-card);
       background: #fff;
       display: flex;
       flex-direction: column;
@@ -949,8 +976,8 @@
     .pi-metrics-card {
       margin: 0 30px 16px;
       padding: 16px 18px;
-      border: 1px solid #e5e7eb;
-      border-radius: 10px;
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-card);
       background: #fff;
     }
     .pi-metrics-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 10px; }
@@ -1038,8 +1065,9 @@
     .stat-card {
       background: white;
       padding: 20px;
-      border-radius: 8px;
-      box-shadow: 0 2px 8px rgba(0,0,0,0.05);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-card);
+      box-shadow: var(--shadow-card);
     }
 
     .stat-card h3 {
@@ -1133,10 +1161,10 @@
 
     button {
       padding: 12px 24px;
-      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      background: var(--bg-gradient);
       color: white;
       border: none;
-      border-radius: 6px;
+      border-radius: var(--radius-btn);
       font-size: 14px;
       font-weight: 600;
       cursor: pointer;
@@ -1152,14 +1180,39 @@
       cursor: not-allowed;
     }
 
+    /* 재사용 버튼 변형 (인라인 색 지정 대신) */
+    .btn-primary { background: var(--bg-gradient); color: #fff; }
+    .btn-secondary { background: #e2e8f0; color: #334155; }
+    .btn-danger { background: #dc2626; color: #fff; }
+    .btn-ghost { background: #f1f5f9; color: #334155; border: 1px solid var(--border-subtle); }
+
+    /* 공통 모달 (크롤링 · 관리자 로그인) */
+    .modal-overlay { position: fixed; inset: 0; align-items: center; justify-content: center; }
+    .crawl-modal { background: rgba(0, 0, 0, 0.5); z-index: 1000; }
+    .admin-login-modal { background: rgba(15, 23, 42, 0.58); z-index: 1400; }
+    .modal-card { background: #fff; border-radius: 12px; padding: 28px; width: 480px; max-width: 90vw; box-shadow: 0 8px 32px rgba(0, 0, 0, 0.2); }
+    .modal-card h3 { margin: 0 0 16px; font-size: 1.1rem; }
+    .modal-card p { margin: 0 0 12px; color: #555; font-size: 0.9rem; }
+    .modal-input { width: 100%; box-sizing: border-box; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: var(--radius-btn); font-size: 0.95rem; margin-bottom: 16px; }
+    .modal-actions { display: flex; gap: 10px; justify-content: flex-end; }
+    .modal-actions button { padding: 8px 18px; border-radius: var(--radius-btn); cursor: pointer; }
+    .admin-login-card { background: #fff; border-radius: 12px; padding: 28px; width: 420px; max-width: 90vw; box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25); }
+    .admin-login-card h3 { margin: 0 0 10px; }
+    .admin-login-card #adminLoginText { margin: 0 0 16px; color: #64748b; font-size: 13px; }
+    .admin-login-card #adminLoginUserRow { margin-bottom: 8px; }
+    .admin-login-card input[type="text"], .admin-login-card input[type="password"] { width: 100%; padding: 11px 12px; border: 1px solid var(--border-strong); border-radius: var(--radius-btn); font-size: 15px; }
+    .admin-login-card #adminPasswordConfirm { margin-top: 8px; }
+    .admin-login-card #adminLoginError { margin-top: 10px; color: #b91c1c; font-size: 13px; }
+    .admin-login-card .modal-actions { margin-top: 18px; }
+
     .posts-list {
       padding: 20px 30px 30px;
     }
 
     .post-item {
       background: white;
-      border: 1px solid #e9ecef;
-      border-radius: 8px;
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-card);
       padding: 20px;
       margin-bottom: 15px;
       transition: box-shadow 0.2s;
@@ -1504,7 +1557,7 @@
     .history-person-row.new { border-left-style: dashed; }
 
     /* Settings 탭: Drive 백업·복원 (static/backup.js) */
-    .backup-panel { margin: 0 30px 24px; padding: 16px; border: 1px solid #e2e8f0; border-radius: 8px; background: #fff; font-size: 14px; color: #1f2937; }
+    .backup-panel { margin: 0 30px 24px; padding: 16px; border: 1px solid var(--border-subtle); border-radius: var(--radius-card); background: #fff; font-size: 14px; color: #1f2937; }
     .backup-top { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
     .backup-panel .sub { color: #64748b; font-size: 12px; }
     .backup-panel .bad { color: #b91c1c; font-size: 13px; }
@@ -1524,7 +1577,7 @@
     .backup-preview p { margin: 10px 0; }
 
     /* Settings 탭: ⚡ PC 깨우기 (Wake-on-LAN) (static/wol.js) */
-    .wol-panel { margin: 0 30px 24px; padding: 16px; border: 1px solid #e2e8f0; border-radius: 8px; background: #fff; font-size: 14px; color: #1f2937; }
+    .wol-panel { margin: 0 30px 24px; padding: 16px; border: 1px solid var(--border-subtle); border-radius: var(--radius-card); background: #fff; font-size: 14px; color: #1f2937; }
     .wol-panel .sub { color: #64748b; font-size: 12px; }
     .wol-panel .bad { color: #b91c1c; }
     .wol-panel .ok { color: #047857; }
@@ -1549,7 +1602,7 @@
     #wolNote { display: block; margin-top: 8px; min-height: 16px; font-size: 12px; }
 
     /* Settings 탭: 📱 iPhone USB 자동 복사 (static/iphone_usb.js) */
-    .usb-panel { margin: 0 30px 24px; padding: 16px; border: 1px solid #e2e8f0; border-radius: 8px; background: #fff; font-size: 14px; color: #1f2937; }
+    .usb-panel { margin: 0 30px 24px; padding: 16px; border: 1px solid var(--border-subtle); border-radius: var(--radius-card); background: #fff; font-size: 14px; color: #1f2937; }
     .usb-panel .sub { color: #64748b; font-size: 12px; }
     .usb-panel .bad { color: #b91c1c; }
     .usb-panel .ok { color: #047857; }
@@ -1597,7 +1650,7 @@
     .usb-recent li.bad { color: #b91c1c; }
 
     /* Settings 탭: 💾 저장공간 부족 임시 저장 (오버플로) (static/storage_overflow.js) */
-    .overflow-panel { margin: 0 30px 24px; padding: 16px; border: 1px solid #e2e8f0; border-radius: 8px; background: #fff; font-size: 14px; color: #1f2937; }
+    .overflow-panel { margin: 0 30px 24px; padding: 16px; border: 1px solid var(--border-subtle); border-radius: var(--radius-card); background: #fff; font-size: 14px; color: #1f2937; }
     .overflow-panel .sub { color: #64748b; font-size: 12px; }
     .overflow-panel .bad { color: #b91c1c; }
     .overflow-panel .ok { color: #047857; }
@@ -1749,10 +1802,10 @@
     }
 
     .discover-card {
-      border: 1px solid #e9ecef;
-      border-radius: 8px;
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-card);
       padding: 10px;
-      background: #fafbff;
+      background: var(--surface);
     }
 
     .discover-card h4 {
@@ -1883,7 +1936,6 @@
       .brand-copy { align-items: flex-start; min-width: 0; overflow: hidden; }
       .brand-copy > span:last-child { display: block; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .brand-kicker { display: none; }
-      .session-btn { position: static; margin-top: 0; padding: 5px 10px; font-size: 12px; white-space: nowrap; flex: none; }
       .header-user { position: static; flex: none; gap: 4px; }
       .user-badge { padding: 4px 8px; font-size: 11.5px; max-width: 130px; }
       .logout-btn { padding: 5px 8px; font-size: 11.5px; }
@@ -2054,16 +2106,16 @@
       #photoMainPanel .photo-mobile-bar #photoPickBtn.active { background: #4f46e5; color: #fff; border-color: #4f46e5; }
 
       /* Settings 탭 상단: 마지막 검사 한 줄 + 버튼 두 개를 한 줄에 나란히 슬림하게 */
-      #tab-settings .health-toolbar { flex-direction: column; align-items: stretch; gap: 8px; padding: 8px 30px 6px; }
+      #tab-settings .health-toolbar { flex-direction: column; align-items: stretch; gap: 8px; padding: 8px 12px 6px; }
       #tab-settings .health-toolbar > span { font-size: 12px; line-height: 1.3; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       #tab-settings .health-toolbar .health-toolbar-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
       #tab-settings .health-toolbar .health-toolbar-actions button { width: 100%; min-width: 0; padding: 8px 6px; font-size: 13px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-radius: 8px; }
       /* Settings 탭 🌡️ 라즈베리파이 온도 · 쓰로틀: 좁은 화면에서는 두 그래프를 위아래로 */
-      #tab-settings .pi-metrics-card { margin: 0 30px 14px; padding: 12px; }
+      #tab-settings .pi-metrics-card { margin: 0 12px 14px; padding: 12px; }
       #tab-settings .pi-charts { grid-template-columns: minmax(0, 1fr); gap: 10px; }
       .pi-chart-block canvas { max-height: 170px; }
       /* Settings 탭 ⚡ PC 깨우기: 좁은 화면에서 여백·고급 설정·버튼을 1/2열로 정리 */
-      #tab-settings .wol-panel { margin: 0 30px 20px; padding: 12px; }
+      #tab-settings .wol-panel { margin: 0 12px 20px; padding: 12px; }
       #tab-settings .wol-panel .wol-state { margin-left: 0; flex-basis: 100%; white-space: normal; }
       #tab-settings .wol-field input { max-width: none; font-size: 16px; }   /* iOS 는 16px 미만 입력칸에 포커스하면 화면을 확대합니다 */
       #tab-settings .wol-advanced-grid { grid-template-columns: 1fr 1fr; gap: 8px; }
@@ -2071,7 +2123,7 @@
       #tab-settings .wol-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
       #tab-settings .wol-actions button { width: 100%; min-width: 0; padding: 9px 6px; font-size: 13px; white-space: nowrap; }
       /* Settings 탭 📱 iPhone USB 자동 복사: 좁은 화면에서 한 줄씩 */
-      #tab-settings .usb-panel { margin: 0 30px 20px; padding: 12px; }
+      #tab-settings .usb-panel { margin: 0 12px 20px; padding: 12px; }
       #tab-settings .usb-top .usb-sync { margin-left: 0; width: 100%; }
       #tab-settings .usb-device-grid { grid-template-columns: 1fr; }
       #tab-settings .usb-device-grid input[type="text"] { font-size: 16px; }   /* iOS 는 16px 미만 입력칸에 포커스하면 화면을 확대합니다 */
@@ -2079,12 +2131,31 @@
       #tab-settings .usb-device-actions button { width: 100%; min-width: 0; padding: 8px 4px; font-size: 12px; white-space: nowrap; }
       #tab-settings .usb-udid { margin-left: 0; }
       /* Settings 탭 💾 저장공간 부족 임시 저장: 좁은 화면에서 한 줄씩 */
-      #tab-settings .overflow-panel { margin: 0 30px 20px; padding: 12px; }
+      #tab-settings .overflow-panel { margin: 0 12px 20px; padding: 12px; }
       #tab-settings .overflow-field input { max-width: none; font-size: 16px; }   /* iOS 는 16px 미만 입력칸에 포커스하면 화면을 확대합니다 */
       #tab-settings .overflow-min-field input { max-width: 140px; }
       #tab-settings .overflow-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
       #tab-settings .overflow-actions button { width: 100%; min-width: 0; padding: 8px 4px; font-size: 12px; }
       #tab-settings .overflow-badge { margin-left: 0; }
+      /* 모바일 공통 여백: 사진·날짜 화면과 같은 12px 기준으로 맞춥니다 */
+      .tab-heading { padding: 14px 12px 4px; }
+      .tab-heading-compact { padding: 12px 12px 0; }
+      .controls { padding: 14px 12px; }
+      .posts-list { padding: 14px 12px 24px; }
+      .discover-home { padding: 14px 12px 0; }
+      .calendar-panel { padding: 12px 10px 14px; }
+      .stats { padding: 14px 12px; gap: 10px; }
+      .chart-container { padding: 14px 12px 20px; }
+      #tab-settings .settings-group-title { margin: 20px 12px 8px; }
+      #tab-settings .settings-subheading { padding: 2px 12px 0; }
+      #tab-settings .git-info { padding: 2px 12px 6px; }
+      #tab-settings .health-grid { padding: 0 12px 16px; gap: 10px; }
+      #tab-settings .service-log-panel { margin: 0 12px 20px; }
+      #tab-settings .backup-panel { margin: 0 12px 20px; }
+      #tab-settings .user-admin-panel,
+      #tab-settings .gemini-usage-panel { margin: 8px 12px 12px; }
+      .photo-manage-head { padding: 14px 12px 0; }
+      #tab-photo-manage .photo-panel { padding: 10px 12px 24px; }
       .hide-candidates-panel { margin: 0 10px 12px; padding: 10px 12px; }
     }
 
@@ -2204,7 +2275,7 @@
           <option value="">전체 플랫폼</option>
         </select>
         <button type="button" onclick="searchPosts()">🔍 검색</button>
-        <button type="button" onclick="resetFilters()" style="background:#64748b;">↺ 초기화</button>
+        <button type="button" onclick="resetFilters()" class="btn-secondary">↺ 초기화</button>
       </div>
 
       <!-- 🧹 비추억 글 후보 찾기: AI가 찾은 후보를 미리 보고 고른 글만 숨김 처리합니다 (관리자) -->
@@ -2543,7 +2614,7 @@
       <button type="button" onclick="clearPhotoSelection()" title="선택 해제">✕</button>
     </div>
 
-    <div id="photoViewer" class="photo-viewer" style="display:none;" onclick="if(event.target===this) closePhotoViewer()">
+    <div id="photoViewer" class="photo-viewer" role="dialog" aria-modal="true" aria-label="사진 상세보기" style="display:none;" onclick="if(event.target===this) closePhotoViewer()">
       <div class="photo-viewer-body">
         <button type="button" class="photo-viewer-close" onclick="closePhotoViewer()">✕</button>
         <div class="photo-viewer-image"><img id="photoViewerImg" alt="" draggable="false">
@@ -2589,7 +2660,7 @@
       </div>
     </div>
 
-    <div id="photoShare" class="photo-share" style="display:none;" onclick="if(event.target===this) closePhotoShare()">
+    <div id="photoShare" class="photo-share" role="dialog" aria-modal="true" aria-label="텔레그램으로 보내기" style="display:none;" onclick="if(event.target===this) closePhotoShare()">
       <div class="photo-share-body">
         <button type="button" class="photo-viewer-close" onclick="closePhotoShare()">✕</button>
         <h3>📤 텔레그램으로 보내기</h3>
@@ -2676,7 +2747,7 @@
         <span id="healthCheckedAt">아직 검사하지 않았습니다.</span>
         <div class="health-toolbar-actions">
           <button type="button" onclick="loadHealth()">상태 점검</button>
-          <button type="button" onclick="openServiceLog('google_drive', 'Google Drive')" style="background:#475569;">📄 상태 / Drive 로그</button>
+          <button type="button" onclick="openServiceLog('google_drive', 'Google Drive')" class="btn-secondary">📄 상태 / Drive 로그</button>
         </div>
       </div>
       <div class="pi-metrics-card" id="piMetricsCard">
@@ -2718,8 +2789,8 @@
             <button type="button" onclick="changeServiceLogLines(80)">80줄</button>
             <button type="button" onclick="changeServiceLogLines(120)">120줄</button>
             <button type="button" onclick="changeServiceLogLines(250)">250줄</button>
-            <button type="button" onclick="refreshServiceLog()" style="background:#0f766e;">새로고침</button>
-            <button type="button" onclick="closeServiceLog()" style="background:#64748b;">닫기</button>
+            <button type="button" onclick="refreshServiceLog()" class="btn-primary">새로고침</button>
+            <button type="button" onclick="closeServiceLog()" class="btn-secondary">닫기</button>
           </div>
         </div>
         <pre class="service-log-body" id="serviceLogBody">로그를 불러오는 중...</pre>
@@ -2867,36 +2938,32 @@
     </section>
 
     <!-- 크롤링 모달 -->
-    <div id="crawlModal" style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.5); z-index:1000; align-items:center; justify-content:center;">
-      <div style="background:#fff; border-radius:12px; padding:28px; width:480px; max-width:90vw; box-shadow:0 8px 32px rgba(0,0,0,0.2);">
-        <h3 style="margin:0 0 16px; font-size:1.1rem;">🔄 크롤링 실행</h3>
-        <p style="margin:0 0 12px; color:#555; font-size:0.9rem;">URL을 입력하면 단건 크롤링, 비워두면 전체 크롤링을 실행합니다.</p>
-        <input type="url" id="crawlUrlInput" placeholder="https://example.tistory.com/123 (선택사항)"
-          style="width:100%; box-sizing:border-box; padding:10px 12px; border:1px solid #ddd; border-radius:8px; font-size:0.95rem; margin-bottom:16px;">
-        <div style="display:flex; gap:10px; justify-content:flex-end;">
-          <button onclick="closeCrawlModal()" style="padding:8px 18px; border:1px solid #cbd5e1; background:#f3f4f6; color:#374151; border-radius:8px; cursor:pointer;">취소</button>
-          <button onclick="triggerCrawl()" style="padding:8px 18px; background:#4285f4; color:#fff; border:none; border-radius:8px; cursor:pointer; font-weight:600;">🚀 실행</button>
+    <div id="crawlModal" class="modal-overlay crawl-modal" role="dialog" aria-modal="true" aria-labelledby="crawlModalTitle" style="display:none;">
+      <div class="modal-card">
+        <h3 id="crawlModalTitle">🔄 크롤링 실행</h3>
+        <p>URL을 입력하면 단건 크롤링, 비워두면 전체 크롤링을 실행합니다.</p>
+        <input type="url" id="crawlUrlInput" class="modal-input" placeholder="https://example.tistory.com/123 (선택사항)">
+        <div class="modal-actions">
+          <button type="button" onclick="closeCrawlModal()" class="btn-secondary">취소</button>
+          <button type="button" onclick="triggerCrawl()" class="btn-primary">🚀 실행</button>
         </div>
       </div>
     </div>
 
     <!-- 사진 상세보기(z-index 1200) 위에서도 뜨도록 다른 모달보다 위에 둡니다 -->
-    <div id="adminLoginModal" style="display:none; position:fixed; inset:0; background:rgba(15,23,42,0.58); z-index:1400; align-items:center; justify-content:center;">
-      <form id="adminLoginForm" autocomplete="off" style="background:#fff; border-radius:12px; padding:28px; width:420px; max-width:90vw; box-shadow:0 8px 32px rgba(0,0,0,0.25);">
-        <h3 id="adminLoginTitle" style="margin:0 0 10px;">관리자 로그인</h3>
-        <p id="adminLoginText" style="margin:0 0 16px; color:#64748b; font-size:13px;"></p>
-        <div id="adminLoginUserRow" style="margin-bottom:8px;">
+    <div id="adminLoginModal" class="modal-overlay admin-login-modal" role="dialog" aria-modal="true" aria-labelledby="adminLoginTitle" style="display:none;">
+      <form id="adminLoginForm" class="admin-login-card" autocomplete="off">
+        <h3 id="adminLoginTitle">관리자 로그인</h3>
+        <p id="adminLoginText"></p>
+        <div id="adminLoginUserRow">
           <input type="text" id="adminLoginUser" name="admin_username" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="아이디"
-            value="{{ current_user.username if current_user else '' }}"
-            style="width:100%; padding:11px 12px; border:1px solid #cbd5e1; border-radius:8px; font-size:15px;">
+            value="{{ current_user.username if current_user else '' }}">
         </div>
-        <input type="password" id="adminLoginPw" autocomplete="off" placeholder="관리자 비밀번호"
-          style="width:100%; padding:11px 12px; border:1px solid #cbd5e1; border-radius:8px; font-size:15px;">
-        <input type="password" id="adminPasswordConfirm" autocomplete="new-password" placeholder="한 번 더 입력"
-          style="display:none; width:100%; margin-top:8px; padding:11px 12px; border:1px solid #cbd5e1; border-radius:8px; font-size:15px;">
-        <div id="adminLoginError" role="alert" style="display:none; margin-top:10px; color:#b91c1c; font-size:13px;"></div>
-        <div style="display:flex; gap:10px; justify-content:flex-end; margin-top:18px;">
-          <button type="button" onclick="closeAdminLogin(false)" style="background:#e2e8f0; color:#334155;">취소</button>
+        <input type="password" id="adminLoginPw" autocomplete="off" placeholder="관리자 비밀번호">
+        <input type="password" id="adminPasswordConfirm" autocomplete="new-password" placeholder="한 번 더 입력" style="display:none;">
+        <div id="adminLoginError" role="alert" style="display:none;"></div>
+        <div class="modal-actions">
+          <button type="button" onclick="closeAdminLogin(false)" class="btn-secondary">취소</button>
           <button type="submit" id="adminLoginSubmit">로그인</button>
         </div>
       </form>
@@ -3139,29 +3206,6 @@
     if (photoState.admin) return true;
     if (!(await adminLogin('민감 사진은 관리자만 볼 수 있습니다. 관리자 계정으로 로그인하면 바로 볼 수 있습니다.'))) return false;
     return photoState.admin;
-  }
-
-  async function toggleAdminSession() {
-    if (!photoState.admin) {
-      await photoAdminLogin();
-      return;
-    }
-    await fetch('/api/admin/logout', { method: 'POST' });
-    if (hiddenPostsMode) toggleHiddenPosts();
-    const wasSensitive = photoState.showSensitive;
-    const wasDayHidden = dayState.showHidden;
-    photoState.showSensitive = false;
-    dayState.showHidden = false;
-    await refreshPhotoAdmin({ skipViews: true });   // 아래에서 로그아웃 마무리를 합니다
-    resetHiddenHasFilter();   // 🙈 숨김 사진 조건은 관리자만 쓸 수 있으므로 같이 풉니다
-    closePhotoViewer();
-    closeServiceLog();
-    if (document.getElementById('tab-settings').classList.contains('active')) switchTab('dashboard');
-    loadHomeHealth();
-    if (wasSensitive) refreshSensitiveViews();
-    else if (wasDayHidden && document.getElementById('tab-day').classList.contains('active')) { renderDayPhotos(true); loadDayHiddenStatus(); }
-    // 휴지통은 관리자만 볼 수 있으므로, 로그아웃했으면 같은 사진 정리로 돌아갑니다
-    else if (photoState.initialized) { if (photoState.mode === 'trash') setPhotoMode('duplicates'); else reloadPhotos(); }
   }
 
   function closeAdminLogin(result) {
@@ -4535,12 +4579,6 @@
         ${titleHtml}
       </button>
     `;
-  }
-
-  function selectCalendarDate(dateKey) {
-    selectedDate = dateKey;
-    switchView('list');
-    loadPosts(1);
   }
 
   // ---------------- 날짜 페이지 ----------------
@@ -6102,17 +6140,6 @@
     openPhotoFolder(decodeURIComponent(el.dataset.key), decodeURIComponent(el.dataset.label));
   }
 
-  // 그 날짜에 찍은 사진 보기
-  function openPhotoDate(date) {
-    closePhotoViewer();
-    resetPhotoFilterInputs();
-    document.getElementById('photoFrom').value = date;
-    document.getElementById('photoTo').value = date;
-    document.getElementById('photoSort').value = 'taken_asc';
-    onPhotoYearChange(false);
-    setPhotoMode('all', true);
-  }
-
   function folderLabel(media, dir) {
     return `${media}:${dir || '(최상위)'}`;
   }
@@ -6580,10 +6607,6 @@
 
   function copySvg() {
     return '<svg class="copy-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></svg>';
-  }
-
-  function heartSvg() {
-    return '<svg class="heart" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>';
   }
 
   // 마우스: 클릭 = 그 사진만 선택(커서), 고른 사진을 다시 클릭 = 해제, Ctrl+클릭 = 추가/해제, Shift+클릭 = 범위, 더블클릭·Enter = 크게 보기.
@@ -8058,12 +8081,6 @@
       rehash: '해시 다시 계산 중', quality: '화질 분석 중', pairs: '비슷한 사진 계산 중',
       'fill-exif': '파일명 날짜 채우는 중',
     }[job] || '스캔 중';
-  }
-
-  // 동영상 변환은 스캔과 따로 돌아 스캔을 막지 않습니다. 로그의 "[*] 340/383 (…초)" 에서 진행 상황을 꺼냅니다
-  function transcodeLabel(t) {
-    const m = /(\d+)\/(\d+)/.exec(t.progress || '');
-    return '동영상 변환 중' + (m ? ` ${m[1]}/${m[2]}` : '');
   }
 
   async function startPhotoScan() {
