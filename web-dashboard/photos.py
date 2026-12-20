@@ -223,29 +223,79 @@ def forget_mounts():
         _mount_cache.clear()
 
 
-def _media_root(cfg, media_row):
-    """매체가 지금 연결돼 있으면 루트 경로, 아니면 None (60초 캐시)."""
+MOUNT_TTL = 60   # 매체 연결 상태 캐시 유지 시간(초)
+
+
+def _media_config_map(cfg):
+    """config.json 의 photo_index.media 를 이름 → 매체 설정 딕셔너리로."""
+    out = {}
+    for m in ((cfg or {}).get("media") or []):
+        if isinstance(m, dict) and m.get("name"):
+            out[m["name"]] = m
+    return out
+
+
+def _media_root(cfg, media_row, fresh=False):
+    """매체가 지금 연결돼 있으면 루트 경로, 아니면 None.
+    cfg 의 media 에 없는 매체는 이 함수로 알 수 없으므로 None 을 돌려줍니다(연결 여부 판단은 _media_connected_map 가 함).
+    fresh=True 면 캐시를 건너뛰고 지금 상태를 새로 확인합니다 (사진 상세의 정확한 표시용)."""
     name = media_row["name"]
+    m = _media_config_map(cfg).get(name)
+    if not m:
+        return None
+    key = (name, str(m.get("path") or ""), str(m.get("fs_uuid") or ""))
     now = time.time()
     with _mount_lock:
-        hit = _mount_cache.get(name)
-        if hit and hit[0] > now:
+        hit = _mount_cache.get(key)
+        if not fresh and hit and hit[0] > now:
             return hit[1]
-    root = None
-    for m in cfg["media"]:
-        if m.get("name") == name:
-            ok, _, _ = pix.check_medium(m)
-            if ok:
-                root = Path(m["path"]).resolve()
-            break
+    ok, _, _ = pix.check_medium(m)
+    root = Path(m["path"]).resolve() if ok and m.get("path") else None
     with _mount_lock:
-        _mount_cache[name] = (now + 60, root)
+        _mount_cache[key] = (now + MOUNT_TTL, root)
     return root
 
 
-def _filters(ignore_year=False):
+def _media_connected_map(cfg, names, fresh=False):
+    """매체 이름별 연결 여부 {name: bool}. 목록에서는 매체 단위로만 확인합니다 (사진마다 os.path.exists 를 하지 않음).
+    config.media 에 없는 매체는 연결 여부를 판단할 근거가 없으므로 True 로 봅니다 (설정 밖 매체·테스트 호환)."""
+    wanted = [n for n in dict.fromkeys(names or []) if n]
+    if not wanted:
+        return {}
+    cfg_map = _media_config_map(cfg)
+    out = {}
+    for name in wanted:
+        if name not in cfg_map:
+            out[name] = True
+        else:
+            out[name] = _media_root(cfg, {"name": name}, fresh=fresh) is not None
+    return out
+
+
+def _media_unmounted_clause(conn, cfg):
+    """연결 해제된 매체에만 살아 있는 파일(missing = 0)이 있는 사진 조건 (SQL, params).
+    연결 해제된 매체가 없으면 (None, []). 목록 필터(has=missing · has=disconnected)용입니다."""
+    if conn is None or cfg is None:
+        return None, []
+    rows = conn.execute("SELECT id, name FROM media").fetchall()
+    ok = _media_connected_map(cfg, [r["name"] for r in rows])
+    unmounted_ids = [r["id"] for r in rows if not ok.get(r["name"], True)]
+    if not unmounted_ids:
+        return None, []
+    marks = ",".join("?" * len(unmounted_ids))
+    # 살아 있는 행이 있지만, 연결된 매체(missing = 0 이면서 unmounted_ids 밖의 media_id)에 있는 행이 하나도 없는 사진
+    clause = (f"({LIVE_FILE_SQL} AND NOT EXISTS (SELECT 1 FROM photo_files fc "
+              f"WHERE fc.photo_id = p.id AND fc.missing = 0 AND fc.media_id NOT IN ({marks})))")
+    return clause, list(unmounted_ids)
+
+
+def _filters(ignore_year=False, conn=None, cfg=None):
     where, params = [], []
     a = request.args
+    unmounted_clause, unmounted_params = (None, [])
+    wants_missing = any(c.strip() in MISSING_FILTER_VALUES for c in (a.get("has") or "").split(","))
+    if wants_missing:
+        unmounted_clause, unmounted_params = _media_unmounted_clause(conn, cfg)
     if a.get("year") and not ignore_year:
         if a["year"] == "none":
             where.append("p.taken_at IS NULL")
@@ -342,10 +392,19 @@ def _filters(ignore_year=False):
         elif cond == "hidden":
             where.append(HIDDEN_SQL)      # 권한(관리자)은 api_photos·api_photo_neighbors·api_photo_geo·api_photo_days 가 먼저 확인합니다
         elif cond == "missing":
-            where.append(MISSING_FILE_SQL)   # 권한(관리자)은 api_photos·api_photo_neighbors·api_photo_geo·api_photo_days 가 먼저 확인합니다
+            # 사라진 파일 행(missing = 1)이 있거나, 매체가 연결 해제되어 지금 원본을 열 수 없는 사진
+            if unmounted_clause:
+                where.append(f"({MISSING_FILE_SQL} OR {unmounted_clause})")
+                params += unmounted_params
+            else:
+                where.append(MISSING_FILE_SQL)   # 권한(관리자)은 api_photos·api_photo_neighbors·api_photo_geo·api_photo_days 가 먼저 확인합니다
         elif cond == "disconnected":
-            # 살아 있는 원본이 하나도 없고 사라진 파일 행만 남은 사진
-            where.append(f"({MISSING_FILE_SQL} AND NOT {LIVE_FILE_SQL})")
+            # 살아 있는 원본이 하나도 없는 사진 (사라진 파일 행만 남음 · 또는 매체가 연결 해제되어 열 수 없음)
+            if unmounted_clause:
+                where.append(f"(({MISSING_FILE_SQL} AND NOT {LIVE_FILE_SQL}) OR {unmounted_clause})")
+                params += unmounted_params
+            else:
+                where.append(f"({MISSING_FILE_SQL} AND NOT {LIVE_FILE_SQL})")
     if a.get("gps") == "1":
         where.append("p.gps_latitude IS NOT NULL")
     return where, params
@@ -388,21 +447,24 @@ def _chunks(seq, size=BATCH_IN):
         yield seq[i:i + size]
 
 
-def _photo_summaries(conn, rows, admin, weights=None):
+def _photo_summaries(conn, rows, admin, weights=None, cfg=None):
     """목록에 쓸 요약을 사진 묶음 단위로. 사진마다 3번씩(파일·설명·태그) 조회하던 것을 묶음당 3번으로 줄입니다.
-    결과는 _photo_summary 와 같습니다 (SUMMARY_SELECT 행을 받습니다). weights 를 주면 항목에 추천 점수를 담습니다."""
+    결과는 _photo_summary 와 같습니다 (SUMMARY_SELECT 행을 받습니다). weights 를 주면 항목에 추천 점수를 담습니다.
+    cfg 를 주면 매체 연결 상태(매체 단위 · 60초 캐시)를 확인해, 살아 있는 파일 행이 있어도 그 매체가 연결 해제된
+    사진은 disconnected(disconnect_reason='media_unmounted')로 내려 줍니다."""
     weights = weights or {}
     rows = list(rows)
     if not rows:
         return []
     ids = [r["id"] for r in rows]
     shas = list({r["sha256"] for r in rows})
-    first_file = {}   # 사진마다 살아 있는 파일 중 id 가 가장 작은 것 (기존 ORDER BY f.id LIMIT 1 과 같은 파일)
+    live_files = {}   # 사진마다 살아 있는 파일 행(missing = 0). 첫 행(id 가장 작은)은 기존처럼 경로·이름에 씁니다
     for chunk in _chunks(ids):
         for f in conn.execute(
-                f"""SELECT f.photo_id, f.rel_path, m.name AS media FROM photo_files f JOIN media m ON m.id = f.media_id
+                f"""SELECT f.id, f.photo_id, f.rel_path, m.name AS media FROM photo_files f JOIN media m ON m.id = f.media_id
                     WHERE f.missing = 0 AND f.photo_id IN ({','.join('?' * len(chunk))}) ORDER BY f.id""", chunk):
-            first_file.setdefault(f["photo_id"], (f["media"], f["rel_path"]))
+            live_files.setdefault(f["photo_id"], []).append(
+                {"file_id": f["id"], "media": f["media"], "rel_path": f["rel_path"]})
     missing_files = {}   # 사진마다 missing = 1 인 파일 행 (디스크에서 사라진 사본 — disconnected 배지·DB 정리용)
     for chunk in _chunks(ids):
         for f in conn.execute(
@@ -410,6 +472,8 @@ def _photo_summaries(conn, rows, admin, weights=None):
                     WHERE f.missing = 1 AND f.photo_id IN ({','.join('?' * len(chunk))}) ORDER BY f.id""", chunk):
             missing_files.setdefault(f["photo_id"], []).append(
                 {"file_id": f["id"], "media": f["media"], "rel_path": f["rel_path"]})
+    media_names = sorted({f["media"] for fs in live_files.values() for f in fs})
+    media_ok = ({n: True for n in media_names} if cfg is None else _media_connected_map(cfg, media_names))
     notes = {}
     for chunk in _chunks(shas):
         for sha, note in conn.execute(
@@ -423,9 +487,20 @@ def _photo_summaries(conn, rows, admin, weights=None):
             tags.setdefault(sha, []).append(tag)
     items = []
     for row in rows:
-        media, rel_path = first_file.get(row["id"], (None, None))
+        lf = live_files.get(row["id"], [])
+        media, rel_path = (lf[0]["media"], lf[0]["rel_path"]) if lf else (None, None)
         mis = missing_files.get(row["id"], [])
         live_count = int(row["file_count"] or 0)
+        connected_live = [f for f in lf if media_ok.get(f["media"], True)]
+        connected_live_count = len(connected_live)
+        unmounted_media = sorted({f["media"] for f in lf if not media_ok.get(f["media"], True)})
+        # 매체가 연결 해제되어 지금 열 수 없는 파일 뿐이면 media_unmounted, DB 에서 사라진 파일 행만 남았으면 missing_in_db
+        if lf and connected_live_count == 0:
+            disconnect_reason = "media_unmounted"
+        elif mis and live_count == 0:
+            disconnect_reason = "missing_in_db"
+        else:
+            disconnect_reason = None
         # 살아 있는 사본이 없으면 missing 파일 경로로 파일 이름·폴더 제목을 대신합니다
         label_rel = rel_path or (mis[0]["rel_path"] if mis else None)
         item = {
@@ -436,12 +511,15 @@ def _photo_summaries(conn, rows, admin, weights=None):
             "camera": row["camera_model"],
             "size_bytes": row["size_bytes"],
             "file_count": live_count,
-            "has_live_file": live_count > 0,
+            "connected_live_count": connected_live_count,
+            "has_live_file": connected_live_count > 0,
             "missing_file_count": len(mis),
             "missing_file_ids": [m["file_id"] for m in mis],
             "missing_files": mis,
-            # 로컬에 살아 있는 원본이 하나도 없고 사라진 파일 행만 남은 사진
-            "disconnected": bool(mis) and live_count == 0,
+            # 로컬에 살아 있는 원본이 없거나 그 매체가 연결 해제된 사진
+            "disconnected": disconnect_reason is not None,
+            "disconnect_reason": disconnect_reason,
+            "unmounted_media": unmounted_media,
             "path": f"{media}:{rel_path}" if media is not None else None,
             "file_name": label_rel.rsplit("/", 1)[-1] if label_rel else None,
             "sharpness": row["sharpness"],
@@ -462,9 +540,9 @@ def _photo_summaries(conn, rows, admin, weights=None):
     return items
 
 
-def _photo_summary(conn, row, admin):
+def _photo_summary(conn, row, admin, cfg=None):
     """한 장 요약 (같은 모양을 한 장 묶음으로 만듭니다)."""
-    return _photo_summaries(conn, [row], admin)[0]
+    return _photo_summaries(conn, [row], admin, cfg=cfg)[0]
 
 
 SUMMARY_SELECT = f"""
@@ -499,7 +577,7 @@ ON_THIS_DAY_PER_YEAR = 3
 
 def photos_on_this_day(today):
     """지난 해들의 같은 날 찍은 사진·동영상. {연도: {"total": 수, "items": 좋아요한 것 먼저 몇 장}}. 민감 사진·숨김 사진은 제외합니다."""
-    conn, _ = _db()
+    conn, cfg = _db()
     if conn is None:
         return {}
     try:
@@ -513,7 +591,7 @@ def photos_on_this_day(today):
             year = years.setdefault(int(r["taken_at"][:4]), {"total": 0, "items": []})
             year["total"] += 1
             if len(year["items"]) < ON_THIS_DAY_PER_YEAR:
-                year["items"].append(_photo_summary(conn, r, False))
+                year["items"].append(_photo_summary(conn, r, False, cfg))
         return years
     finally:
         conn.close()
@@ -803,7 +881,7 @@ def api_photos():
     try:
         page = max(1, request.args.get("page", 1, type=int))
         per_page = min(PER_PAGE_MAX, max(1, request.args.get("per_page", 60, type=int)))
-        where, params = _filters()
+        where, params = _filters(conn=conn, cfg=cfg)
         where += [_visibility_clause()]
         # 기본 목록은 살아 있는 파일이 있는 사진만. has=missing 이면 사라진 파일만 남은 사진까지 보여 줍니다
         if not _filters_missing():
@@ -818,7 +896,7 @@ def api_photos():
         if sort == "weight":
             rows, total, weights = _weight_sorted_photos(conn, cfg, where_sql, params, page, per_page)
             return jsonify({"total": total, "page": page, "per_page": per_page,
-                            "items": _photo_summaries(conn, rows, admin, weights)})
+                            "items": _photo_summaries(conn, rows, admin, weights, cfg=cfg)})
         seed = request.args.get("seed", 0, type=int) & 0xFFFFFFFF
         order = {
             "taken_asc": "p.taken_at IS NULL, p.taken_at ASC, p.id",
@@ -831,7 +909,7 @@ def api_photos():
         rows = conn.execute(f"{SUMMARY_SELECT} WHERE {where_sql} ORDER BY {order} LIMIT ? OFFSET ?",
                             params + [per_page, (page - 1) * per_page]).fetchall()
         return jsonify({"total": total, "page": page, "per_page": per_page,
-                        "items": _photo_summaries(conn, rows, admin)})
+                        "items": _photo_summaries(conn, rows, admin, cfg=cfg)})
     finally:
         conn.close()
 
@@ -896,14 +974,14 @@ def api_photo_neighbors(photo_id):
     if denied:
         return denied
     order = "desc" if request.args.get("order") == "desc" else "asc"
-    conn, _ = _db()
+    conn, cfg = _db()
     if conn is None:
         return jsonify({"error": "not found"}), 404
     try:
         row = _get_visible_photo(conn, photo_id)
         if row is None:
             return jsonify({"error": "not found"}), 404
-        where, params = _filters()
+        where, params = _filters(conn=conn, cfg=cfg)
         where += [_visibility_clause()]
         if not _filters_missing():
             where.append(LIVE_FILE_SQL)
@@ -1040,11 +1118,11 @@ def api_photo_geo():
     denied = _missing_forbidden()
     if denied:
         return denied
-    conn, _ = _db()
+    conn, cfg = _db()
     if conn is None:
         return jsonify({"total": 0, "points": []})
     try:
-        where, params = _filters()
+        where, params = _filters(conn=conn, cfg=cfg)
         where += [_visibility_clause()]
         if not _filters_missing():
             where.append(LIVE_FILE_SQL)
@@ -1068,7 +1146,7 @@ def api_photo_duplicates():
     """같은 내용(SHA-256)이 2곳 이상에 있는 사진."""
     if not _auth["is_authenticated"]():
         return _unauthorized()
-    conn, _ = _db()
+    conn, cfg = _db()
     if conn is None:
         return jsonify({"groups": [], "total": 0})
     try:
@@ -1081,7 +1159,7 @@ def api_photo_duplicates():
         rows = conn.execute(f"{SUMMARY_SELECT} WHERE p.id IN ({sub}) ORDER BY p.size_bytes DESC LIMIT ? OFFSET ?",
                             [per_page, (page - 1) * per_page]).fetchall()
         admin = _auth["is_admin"]()
-        summaries = {it["id"]: it for it in _photo_summaries(conn, rows, admin)}
+        summaries = {it["id"]: it for it in _photo_summaries(conn, rows, admin, cfg=cfg)}
         groups = []
         for r in rows:
             frows = conn.execute(
@@ -1136,7 +1214,7 @@ def api_photo_similar():
                 ids = [best] + g[:23]
             rows = conn.execute(f"{SUMMARY_SELECT} WHERE p.id IN ({','.join('?' * len(ids))}) ORDER BY p.taken_at",
                                 ids).fetchall()
-            photos = _photo_summaries(conn, rows, admin)
+            photos = _photo_summaries(conn, rows, admin, cfg=cfg)
             photos.sort(key=lambda it: it["id"] != best)  # 추천 사진을 맨 앞에
             out.append({"count": len(g), "best_id": best, "photos": photos})
         return jsonify({"total": len(groups), "page": page, "groups": out, "max_distance": max_distance})
@@ -1165,7 +1243,7 @@ def _get_visible_photo(conn, photo_id, allow_sensitive=False):
 def api_photo_detail(photo_id):
     if not _auth["is_authenticated"]():
         return _unauthorized()
-    conn, _ = _db()
+    conn, cfg = _db()
     if conn is None:
         return jsonify({"error": "not found"}), 404
     try:
@@ -1186,11 +1264,51 @@ def api_photo_detail(photo_id):
             """SELECT f.id, f.media_id, m.name AS media, f.rel_path, f.size_bytes, f.modified_at, f.missing
                FROM photo_files f JOIN media m ON m.id = f.media_id WHERE f.photo_id = ? ORDER BY f.missing, m.name""",
             (photo_id,))]
+        # 상세에서는 매체 연결 상태를 새로 확인하고(fresh), 연결된 매체의 파일은 실제 존재(is_file)까지 봅니다.
+        # 매체가 설정(config.media)에 없는 경우는 디스크 확인을 할 수 없으므로 살아 있는 것으로 봅니다.
+        cfg_map = _media_config_map(cfg)
+        media_names = sorted({f["media"] for f in detail["files"] if f.get("media")})
+        media_ok = _media_connected_map(cfg, media_names, fresh=True)
+        roots = {}
+        for name in media_names:
+            if name in cfg_map and media_ok.get(name, True):
+                roots[name] = _media_root(cfg, {"name": name})   # 바로 위 fresh 확인이 채운 캐시를 씁니다
+        for f in detail["files"]:
+            name = f.get("media")
+            connected = bool(media_ok.get(name, True))
+            f["media_connected"] = connected
+            if f["missing"] or not connected:
+                f["exists"] = False
+            elif name not in cfg_map:
+                f["exists"] = None   # 설정에 없는 매체 — 디스크 확인 불가, 살아 있는 것으로 봅니다
+            else:
+                root = roots.get(name)
+                exists = False
+                if root is not None:
+                    try:
+                        p = (root / f["rel_path"]).resolve()
+                        exists = root in p.parents and p.is_file()
+                    except OSError:
+                        exists = False
+                f["exists"] = bool(exists)
+        live_files = [f for f in detail["files"] if not f["missing"]]
+        connected_live = [f for f in live_files if f["media_connected"]]
+        existing_live = [f for f in connected_live if f["exists"] is not False]   # exists=None(확인 불가)은 살아 있음으로
         missing_files = [f for f in detail["files"] if f["missing"]]
-        detail["has_live_file"] = any(not f["missing"] for f in detail["files"])
+        detail["has_live_file"] = bool(existing_live)
+        detail["connected_live_count"] = len(existing_live)
         detail["missing_file_count"] = len(missing_files)
         detail["missing_file_ids"] = [f["id"] for f in missing_files]
-        detail["disconnected"] = bool(missing_files) and not detail["has_live_file"]
+        detail["unmounted_media"] = sorted({f["media"] for f in live_files if not f["media_connected"]})
+        if live_files and not connected_live:
+            detail["disconnect_reason"] = "media_unmounted"
+        elif missing_files and not live_files:
+            detail["disconnect_reason"] = "missing_in_db"
+        elif connected_live and not existing_live:
+            detail["disconnect_reason"] = "file_not_found"
+        else:
+            detail["disconnect_reason"] = None
+        detail["disconnected"] = detail["disconnect_reason"] is not None
         # 태그마다 출처(source: user | ai | face) — 사진 뷰어의 태그 × 버튼이 인물 라벨 태그(face)인지
         # 일반 태그인지 구분해 올바르게 처리(face 는 얼굴 연결을 미분류로 되돌림)하도록 내려 줍니다.
         detail["tag_items"] = [{"tag": t["tag"], "source": t["source"] or "ai"} for t in conn.execute(
@@ -3065,7 +3183,7 @@ def api_photo_days():
     denied = _missing_forbidden()
     if denied:
         return denied
-    conn, _ = _db()
+    conn, cfg = _db()
     if conn is None:
         return jsonify({"days": [], "total": 0, "years": []})
     try:
@@ -3076,7 +3194,7 @@ def api_photo_days():
         visibility = [_visibility_clause()]
         if not _filters_missing():
             visibility.append(LIVE_FILE_SQL)
-        where, params = _filters(ignore_year=True)
+        where, params = _filters(ignore_year=True, conn=conn, cfg=cfg)
         where += visibility
         if year:
             where.append(f"substr({pix.PHOTO_DAY_SQL}, 1, 4) = ?")
@@ -3084,7 +3202,7 @@ def api_photo_days():
         # 기본은 오래된 날짜부터(1월→최신) — ?sort=taken_desc 를 명시했을 때만 최신 날짜부터
         direction = "DESC" if request.args.get("sort") == "taken_desc" else "ASC"
         # 연도 선택지: 연도 필터만 빼고 같은 가시성·다른 필터 조건으로 사진이 있는 해
-        year_where, year_params = _filters(ignore_year=True)
+        year_where, year_params = _filters(ignore_year=True, conn=conn, cfg=cfg)
         year_where += visibility
         year_rows = conn.execute(
             f"""SELECT DISTINCT substr(d, 1, 4) AS y FROM (

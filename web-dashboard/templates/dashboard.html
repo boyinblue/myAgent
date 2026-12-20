@@ -706,6 +706,9 @@
     .photo-viewer-info .photo-viewer-actions button:hover { background: #f1f5f9; }
     .photo-viewer-info .photo-viewer-actions button.danger { border-color: #dc2626; }
     .photo-viewer-info .photo-viewer-actions button.danger:hover { background: #fef2f2; }
+    /* 사진 상세보기의 민감·숨김 단일 토글: 켜져 있는 상태(is-on)를 테두리·배경으로 구분합니다 */
+    .photo-viewer-info .photo-viewer-actions button.photo-sensitive-toggle.is-on { border-color: #dc2626; background: #fef2f2; }
+    .photo-viewer-info .photo-viewer-actions button.photo-hidden-toggle.is-on { border-color: #7c3aed; background: #f5f3ff; }
     /* 사진 오른쪽 클릭 메뉴. 사본이 여러 개일 때 어느 파일인지 고르는 목록으로도 씁니다 */
     .photo-menu { position: fixed; z-index: 1260; min-width: 190px; max-width: min(420px, calc(100vw - 12px)); max-height: calc(100vh - 12px); overflow-y: auto; box-sizing: border-box;
       padding: 5px; background: #fff; border: 1px solid #cbd5e1; border-radius: 10px; box-shadow: 0 10px 28px rgba(15,23,42,0.3); outline: none; font-size: 13px; }
@@ -5077,13 +5080,16 @@
     const hidden = admin ? Number(d.hidden_count || 0) : 0;
     const viewing = admin && !!dayState.showHidden;
     const parts = [];
-    if (visible > 0) {
-      parts.push('<button type="button" class="day-hidden-primary" onclick="hideWholeDay()" title="이 날 사진을 모두 숨김 사진으로 처리합니다 (민감 사진과 별개)">🙈 그날 전체 숨김</button>');
-    }
-    if (admin && (hidden > 0 || viewing)) {
+    // 숨김/숨김 해제는 상태별 단일 버튼: 숨김 사진이 있으면 '전체 숨김 해제' 하나만, 없으면 '그날 전체 숨김' 하나만 보입니다
+    if (admin && hidden > 0) {
       parts.push(`<span class="day-hidden-info">🙈 숨김 사진 ${hidden.toLocaleString()}장</span>`);
       parts.push(`<button type="button" onclick="toggleDayHiddenView()" aria-pressed="${viewing}">${viewing ? '숨김 숨기기' : '숨김 보기'}</button>`);
-      if (hidden > 0) parts.push('<button type="button" onclick="unhideWholeDay()" title="이 날 숨김 사진을 모두 다시 보이게 합니다">👁 전체 숨김 해제</button>');
+      parts.push('<button type="button" onclick="unhideWholeDay()" title="이 날 숨김 사진을 모두 다시 보이게 합니다">👁 전체 숨김 해제</button>');
+    } else if (admin && viewing) {
+      parts.push(`<span class="day-hidden-info">🙈 숨김 사진 ${hidden.toLocaleString()}장</span>`);
+      parts.push(`<button type="button" onclick="toggleDayHiddenView()" aria-pressed="${viewing}">${viewing ? '숨김 숨기기' : '숨김 보기'}</button>`);
+    } else if (visible > 0) {
+      parts.push('<button type="button" class="day-hidden-primary" onclick="hideWholeDay()" title="이 날 사진을 모두 숨김 사진으로 처리합니다 (민감 사진과 별개)">🙈 그날 전체 숨김</button>');
     }
     bar.innerHTML = parts.join('');
     bar.style.display = parts.length ? '' : 'none';
@@ -6480,8 +6486,12 @@
       lb ? `${lb.kind === 'folder' ? '📁 ' : lb.kind === 'tag' ? '#' : ''}${escapeHtml(lb.text)}` : '',
       item.taken_at ? escapeHtml(date.slice(11, 16)) : '',
     ].filter(Boolean).join(' · ');
+    const disconnectReason = item.disconnect_reason || (missingN > 0 && !hasLive ? 'missing_in_db' : '');
+    const disconnectedTitle = disconnectReason === 'media_unmounted'
+      ? '매체가 연결되어 있지 않습니다 (다시 연결해 주세요)'
+      : '로컬에 원본 파일이 없어 연결이 끊긴 사진입니다 (DB에는 남아 있음)';
     const disconnectedBadge = disconnected
-      ? `<span class="photo-disconnected-badge" title="로컬에 원본 파일이 없어 연결이 끊긴 사진입니다 (DB에는 남아 있음)">🔌 Disconnected</span>`
+      ? `<span class="photo-disconnected-badge" title="${disconnectedTitle}">🔌 Disconnected</span>`
       : (missingN > 0 ? `<span class="photo-missing-inline-badge" title="사라진 파일 ${missingN}개 · 다른 사본은 연결되어 있습니다">⚠ ${missingN}</span>` : '');
     const badge = (item.hidden ? `<span class="photo-hidden-badge" title="숨김 사진">🙈</span>` : '') +
       disconnectedBadge +
@@ -6492,11 +6502,12 @@
     const voteBtns = `<button type="button" class="photo-like-btn${item.liked ? ' on' : ''}" onclick="event.stopPropagation(); toggleLike(${item.id})" title="좋아요" aria-label="좋아요" aria-pressed="${item.liked ? 'true' : 'false'}">👍</button><button type="button" class="photo-dislike-btn${item.disliked ? ' on' : ''}" onclick="event.stopPropagation(); toggleDislike(${item.id})" title="비추천" aria-label="비추천" aria-pressed="${item.disliked ? 'true' : 'false'}">👎</button>`;
     // 관리자 전용: 👍 추천 → 👎 비추천 → 🔒 민감 → 🙈 숨김 순서 (숨김은 민감과 별개, 2차 비밀번호 없음)
     const adminPhotoBtns = photoState.admin
-      ? `<button type="button" class="photo-sensitive-btn${item.sensitive ? ' on' : ''}" onclick="event.stopPropagation(); toggleSensitive(${item.id})" title="${item.sensitive ? '민감 해제' : '민감 사진으로 지정'}" aria-pressed="${item.sensitive ? 'true' : 'false'}">🔒</button>`
-        + `<button type="button" class="photo-hidden-btn${item.hidden ? ' on' : ''}" onclick="event.stopPropagation(); toggleHidden(${item.id})" title="${item.hidden ? '숨김 해제' : '숨김 사진으로 지정'}" aria-pressed="${item.hidden ? 'true' : 'false'}">${item.hidden ? '👁' : '🙈'}</button>`
+      ? `<button type="button" class="photo-sensitive-btn${item.sensitive ? ' on' : ''}" onclick="event.stopPropagation(); toggleSensitive(${item.id})" title="${item.sensitive ? '민감 해제' : '민감'}" aria-label="${item.sensitive ? '민감 해제' : '민감'}" aria-pressed="${item.sensitive ? 'true' : 'false'}">🔒</button>`
+        + `<button type="button" class="photo-hidden-btn${item.hidden ? ' on' : ''}" onclick="event.stopPropagation(); toggleHidden(${item.id})" title="${item.hidden ? '숨김 해제' : '숨김'}" aria-label="${item.hidden ? '숨김 해제' : '숨김'}" aria-pressed="${item.hidden ? 'true' : 'false'}">${item.hidden ? '👁' : '🙈'}</button>`
       : '';
     // 관리자 전용: 사라진 파일 행이 있으면 카드에서 바로 DB 정리 (원본 파일은 건드리지 않음)
-    const dbPurgeBtn = photoState.admin && missingIds.length
+    // 매체가 연결 해제된 사진(disconnect_reason = 'media_unmounted')은 살아 있는 파일 행을 지우면 안 되므로 DB 삭제 버튼을 내지 않습니다
+    const dbPurgeBtn = photoState.admin && missingIds.length && disconnectReason !== 'media_unmounted'
       ? `<button type="button" class="photo-dbpurge-btn" data-file-ids="${missingIds.join(',')}" data-photo-id="${item.id}" data-disconnected="${disconnected ? '1' : '0'}" onclick="event.stopPropagation(); purgePhotoMissing(this)" title="DB에서 삭제 — 사라진 파일 행을 DB에서 정리합니다 (디스크 원본은 건드리지 않음)" aria-label="DB에서 삭제">🗑 DB</button>`
       : '';
     return `<div class="${cls.join(' ')}" data-id="${item.id}" onclick="onPhotoClick(${item.id}, this, event)" ondblclick="onPhotoDblClick(${item.id}, this, event)" title="${escapeHtml((item.path || '') + sharp)}">
@@ -7055,9 +7066,10 @@
             startMovePhotoFile(id, f);
           })) });
       }
-      if (!one || !sensitive) items.push({ icon: '🔒', text: '민감 사진으로 지정', run: () => markSelectedPhotos(true) });
+      // 한 장이면 상태에 맞는 버튼 하나만, 여러 장이면 섞여 있을 수 있으므로 지정·해제를 모두 보여 줍니다
+      if (!one || !sensitive) items.push({ icon: '🔒', text: '민감', run: () => markSelectedPhotos(true) });
       if (!one || sensitive) items.push({ icon: '🔓', text: '민감 해제', run: () => markSelectedPhotos(false) });
-      if (!one || !hiddenPhoto) items.push({ icon: '🙈', text: '숨김 사진으로 지정', run: () => markSelectedHidden(true) });
+      if (!one || !hiddenPhoto) items.push({ icon: '🙈', text: '숨김', run: () => markSelectedHidden(true) });
       if (!one || hiddenPhoto) items.push({ icon: '👁', text: '숨김 해제', run: () => markSelectedHidden(false) });
       items.push('-', { icon: '🗑', text: '삭제', danger: true, run: bulkDeleteSelected });
     }
@@ -7313,19 +7325,37 @@
 
   // ---------------- 🔌 사라진 파일(Disconnected) 안내 · DB 정리 (사진 뷰어 · 관리자) ----------------
   function photoMissingNoticeHtml(d) {
-    const missing = (d.files || []).filter((f) => f.missing);
-    if (!missing.length) return '';
-    const noLive = d.has_live_file === false || !(d.files || []).some((f) => !f.missing);
-    const paths = missing.map((f) => `${f.media || ''}:${f.rel_path || ''}`.replace(/^:/, ''));
+    const files = d.files || [];
+    const missing = files.filter((f) => f.missing);
+    const reason = d.disconnect_reason || '';
+    const unmounted = Array.isArray(d.unmounted_media) ? d.unmounted_media.filter(Boolean) : [];
+    const mediaUnmounted = reason === 'media_unmounted' || (!!d.disconnected && d.has_live_file === false && unmounted.length > 0);
+    const fileNotFound = reason === 'file_not_found';
+    if (!missing.length && !mediaUnmounted && !fileNotFound) return '';
+    const noLive = d.has_live_file === false || !files.some((f) => !f.missing);
+    const targets = missing.length ? missing : files.filter((f) => !f.missing);
+    const paths = targets.map((f) => `${f.media || ''}:${f.rel_path || ''}`.replace(/^:/, ''));
     const pathText = paths.length > 1 ? `${paths[0]} 외 ${paths.length - 1}개` : (paths[0] || '');
-    const text = noLive
-      ? `🔌 Disconnected — 로컬에 원본 파일이 없습니다${pathText ? ` (${pathText})` : ''}`
-      : `🔌 사라진 파일 ${missing.length}개 — 다른 사본은 연결되어 있습니다${pathText ? ` (${pathText})` : ''}`;
+    const mediaText = unmounted.length ? `${unmounted.join(', ')} ` : '';
+    let text;
+    if (mediaUnmounted) {
+      text = `🔌 Disconnected — ${mediaText}매체가 연결되어 있지 않습니다 (다시 연결해 주세요)${pathText ? ` (${pathText})` : ''}`;
+    } else if (fileNotFound) {
+      text = `🔌 Disconnected — 원본 파일을 찾을 수 없습니다${pathText ? ` (${pathText})` : ''}`;
+    } else if (noLive) {
+      text = `🔌 Disconnected — 로컬에 원본 파일이 없습니다${pathText ? ` (${pathText})` : ''}`;
+    } else {
+      text = `🔌 사라진 파일 ${missing.length}개 — 다른 사본은 연결되어 있습니다${pathText ? ` (${pathText})` : ''}`;
+    }
     const ids = missing.map((f) => Number(f.id)).filter((n) => n > 0).join(',');
-    const btn = photoState.admin && ids
+    // 매체 연결이 끊긴 경우에는 missing = 0 인 살아 있는 행이므로 DB 정리 버튼을 내지 않습니다 (데이터 사고 방지)
+    const btn = photoState.admin && ids && !mediaUnmounted && !fileNotFound
       ? `<button type="button" class="photo-missing-purge-one" data-file-ids="${ids}" data-photo-id="${Number(d.id)}" data-disconnected="${noLive ? '1' : '0'}" onclick="purgePhotoMissing(this)">🗑 DB에서 삭제</button>`
       : '';
-    return `<div class="photo-missing-notice" id="photoViewerMissingNotice" title="${escapeHtml(paths.join('\n'))}"><span>${escapeHtml(text)}</span>${btn}</div>`;
+    const retry = mediaUnmounted
+      ? `<button type="button" class="photo-missing-retry" onclick="openPhotoViewer(${Number(d.id)})" title="매체를 다시 연결한 뒤 눌러 주세요">🔄 다시 확인</button>`
+      : '';
+    return `<div class="photo-missing-notice" id="photoViewerMissingNotice" title="${escapeHtml(paths.join('\n'))}"><span>${escapeHtml(text)}</span>${retry}${btn}</div>`;
   }
 
   // 사진 뷰어 정보 패널의 인물 레이블 칩 (모바일 터치에서도 같은 이동)
@@ -7576,9 +7606,10 @@
       `<button type="button"${cls ? ` class="${cls}"` : ''} onclick="${onclick}" aria-label="${name}" data-tip="${name}"${sub ? ` data-tip-sub="${sub}"` : ''}>${icon}</button>`;
     const hasFile = d.files.some((f) => !f.missing);
     // 관리자 전용: 👍 추천 → 👎 비추천 → 🔒 민감 → 🙈 숨김 순서 (숨김은 민감과 별개, 2차 비밀번호 없음)
+    // 민감·숨김은 상태별 단일 토글 버튼 하나만 보입니다: 켜져 있으면 '민감 해제'/'숨김 해제', 꺼져 있으면 '민감'/'숨김'
     const adminVoteBtns = photoState.admin
-      ? iconBtn(d.sensitive ? '🔓' : '🔒', d.sensitive ? '민감 해제' : '민감 사진으로 지정', `toggleSensitive(${d.id})`, '', 'photo-sensitive-toggle')
-        + iconBtn(d.hidden ? '👁' : '🙈', d.hidden ? '숨김 해제' : '숨김 사진으로 지정', `toggleHidden(${d.id})`, '숨김 사진과 별개', 'photo-hidden-toggle')
+      ? `<button type="button" class="photo-sensitive-toggle${d.sensitive ? ' is-on' : ''}" onclick="toggleSensitive(${d.id})" aria-label="${d.sensitive ? '민감 해제' : '민감'}" aria-pressed="${d.sensitive ? 'true' : 'false'}" data-tip="${d.sensitive ? '민감 해제' : '민감'}" data-tip-sub="${d.sensitive ? '누르면 일반 사진으로 돌립니다' : '민감 사진으로 지정'}">${d.sensitive ? '🔓' : '🔒'}</button>`
+        + `<button type="button" class="photo-hidden-toggle${d.hidden ? ' is-on' : ''}" onclick="toggleHidden(${d.id})" aria-label="${d.hidden ? '숨김 해제' : '숨김'}" aria-pressed="${d.hidden ? 'true' : 'false'}" data-tip="${d.hidden ? '숨김 해제' : '숨김'}" data-tip-sub="숨김 사진과 별개">${d.hidden ? '👁' : '🙈'}</button>`
       : '';
     const adminBtns = iconBtn('⟲', '왼쪽으로 90° 돌리기', `rotatePhoto(${d.id}, -90)`, '원본 파일은 그대로')
       + iconBtn('⟳', '오른쪽으로 90° 돌리기', `rotatePhoto(${d.id}, 90)`, '원본 파일은 그대로')
@@ -7605,7 +7636,7 @@
       ${row('노출', [d.exposure_time && d.exposure_time + 's', d.f_number && 'f/' + d.f_number, d.iso && 'ISO ' + d.iso, d.focal_length && d.focal_length + 'mm'].filter(Boolean).join(' · '))}
       ${row('GPS', gps)}${gps ? `<dd><a href="https://www.openstreetmap.org/?mlat=${d.gps_latitude}&mlon=${d.gps_longitude}#map=16/${d.gps_latitude}/${d.gps_longitude}" target="_blank" rel="noopener">지도에서 보기</a></dd>` : ''}
       ${row('선명도', d.sharpness != null ? `${Math.round(d.sharpness)} (노출 클리핑 ${((d.clipped_ratio || 0) * 100).toFixed(1)}%, 밝기 ${d.brightness})` : null)}${row('SHA-256', d.sha256)}${row('pHash', d.phash)}${row('해석 오류', d.error)}
-      <dt>파일 위치 (${d.files.length})</dt>${d.files.map((f) => `<dd>${escapeHtml(f.media + ':' + f.rel_path)}${f.missing ? ' (사라짐)' : ''}</dd>`).join('')}
+      <dt>파일 위치 (${d.files.length})</dt>${d.files.map((f) => `<dd>${escapeHtml(f.media + ':' + f.rel_path)}${f.missing ? ' (사라짐)' : (f.media_connected === false ? ' (매체 연결 끊김)' : (f.exists === false ? ' (파일 없음)' : ''))}</dd>`).join('')}
     </dl>
     <details style="margin-top:10px;"><summary>EXIF 전체 (${Object.keys(d.exif || {}).length})</summary><pre style="white-space:pre-wrap;font-size:11px;">${escapeHtml(JSON.stringify(d.exif, null, 1))}</pre></details>`;
     updateViewerNav();
@@ -8219,17 +8250,22 @@
   function syncSensitiveBtn(btn, on) {
     if (!btn) return;
     btn.classList.toggle('on', on);
-    btn.title = on ? '민감 해제' : '민감 사진으로 지정';
+    btn.title = on ? '민감 해제' : '민감';
+    btn.setAttribute('aria-label', on ? '민감 해제' : '민감');
     btn.setAttribute('aria-pressed', String(on));
   }
 
   // 크게 보기의 관리자 버튼(🔒/🔓, 📤, 📍, ✨ 제미나이)을 다시 그리지 않고 상태만 맞춥니다 (확대 배율·적던 메모를 잃지 않게)
+  // 민감·숨김은 버튼 하나가 상태에 따라 '민감' ↔ '민감 해제' · '숨김' ↔ '숨김 해제' 로 바뀝니다
   function syncViewerSensitive(on) {
     const v = document.querySelector('#photoViewerInfo .photo-sensitive-toggle');
     if (v) {
       v.textContent = on ? '🔓' : '🔒';
-      v.setAttribute('aria-label', on ? '민감 해제' : '민감 사진으로 지정');
-      v.setAttribute('data-tip', on ? '민감 해제' : '민감 사진으로 지정');
+      v.classList.toggle('is-on', !!on);
+      v.setAttribute('aria-label', on ? '민감 해제' : '민감');
+      v.setAttribute('aria-pressed', String(!!on));
+      v.setAttribute('data-tip', on ? '민감 해제' : '민감');
+      v.setAttribute('data-tip-sub', on ? '누르면 일반 사진으로 돌립니다' : '민감 사진으로 지정');
     }
     const share = document.getElementById('photoViewerShare');
     if (share) share.style.display = on ? 'none' : '';   // 민감 사진은 밖으로 보내지 않습니다
@@ -8284,8 +8320,11 @@
     const v = document.querySelector('#photoViewerInfo .photo-hidden-toggle');
     if (!v) return;
     v.textContent = on ? '👁' : '🙈';
-    v.setAttribute('aria-label', on ? '숨김 해제' : '숨김 사진으로 지정');
-    v.setAttribute('data-tip', on ? '숨김 해제' : '숨김 사진으로 지정');
+    v.classList.toggle('is-on', !!on);
+    v.setAttribute('aria-label', on ? '숨김 해제' : '숨김');
+    v.setAttribute('aria-pressed', String(!!on));
+    v.setAttribute('data-tip', on ? '숨김 해제' : '숨김');
+    v.setAttribute('data-tip-sub', '숨김 사진과 별개');
   }
 
   // 🙈 버튼의 겉모습(켜짐·아이콘·이름표·누름 상태)을 상태에 맞춥니다
@@ -8293,7 +8332,8 @@
     if (!btn) return;
     btn.classList.toggle('on', on);
     btn.textContent = on ? '👁' : '🙈';
-    btn.title = on ? '숨김 해제' : '숨김 사진으로 지정';
+    btn.title = on ? '숨김 해제' : '숨김';
+    btn.setAttribute('aria-label', on ? '숨김 해제' : '숨김');
     btn.setAttribute('aria-pressed', String(on));
   }
 
