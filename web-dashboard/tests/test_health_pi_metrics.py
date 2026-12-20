@@ -13,6 +13,7 @@
 실행: python3 -m unittest discover -s web-dashboard/tests -p "test_health*" -v
 """
 
+import json
 import os
 import re
 import subprocess
@@ -110,6 +111,94 @@ class _FakeResult:
     def __init__(self, stdout="", returncode=0):
         self.stdout = stdout
         self.returncode = returncode
+
+
+PMC_ADC_OUTPUT = """3V7_WL_SW_A current(0)=0.00100000A
+3V3_SYS_A current(1)=0.23600000A
+1V8_SYS_A current(2)=0.10000000A
+DDR_VDD2_A current(3)=0.06300000A
+VDD_CORE_A current(7)=2.15000000A
+3V7_WL_SW_V volt(3)=3.70000000V
+3V3_SYS_V volt(4)=3.30000000V
+1V8_SYS_V volt(5)=1.80000000V
+DDR_VDD2_V volt(6)=1.10000000V
+VDD_CORE_V volt(16)=0.88000000V
+EXT5V_V volt(24)=5.08301600V
+"""
+
+
+class PmicParseTest(unittest.TestCase):
+    def test_parse_pi5_pmic_output(self):
+        parsed = pi_metrics.parse_pmic_adc(PMC_ADC_OUTPUT)
+        self.assertEqual(parsed["ext5v_v"], 5.083)
+        # 3.7*0.001 + 3.3*0.236 + 1.8*0.1 + 1.1*0.063 + 0.88*2.15 = 2.9238 → 2.92
+        self.assertEqual(parsed["power_w"], 2.92)
+
+    def test_parse_includes_ext5v_pair_when_present(self):
+        text = PMC_ADC_OUTPUT + "EXT5V_A current(23)=0.00200000A\n"
+        parsed = pi_metrics.parse_pmic_adc(text)
+        self.assertEqual(parsed["ext5v_v"], 5.083)
+        self.assertEqual(parsed["power_w"], round(2.9238 + 5.083016 * 0.002, 2))
+
+    def test_parse_partial_ext5v_only_or_pairs_only(self):
+        only_ext = pi_metrics.parse_pmic_adc("EXT5V_V volt(24)=5.08301600V\n")
+        self.assertEqual(only_ext, {"ext5v_v": 5.083, "power_w": None})
+        only_pairs = pi_metrics.parse_pmic_adc("VDD_CORE_V volt(16)=0.88000000V\nVDD_CORE_A current(7)=2.00000000A\n")
+        self.assertEqual(only_pairs, {"ext5v_v": None, "power_w": 1.76})
+
+    def test_parse_unpaired_and_mismatched_lines_are_ignored(self):
+        text = "FOO_V volt(1)=3.00000000V\nBAR_A current(2)=1.00000000A\nBAZ_V volt(3)=0.50000000V\n"
+        self.assertEqual(pi_metrics.parse_pmic_adc(text), {"ext5v_v": None, "power_w": None})
+
+    def test_parse_missing_empty_or_garbage(self):
+        for bad in (None, "", "   \n", "hello world", "throttled=0x0", "EXT5V_V volt(24)=abcV"):
+            self.assertEqual(pi_metrics.parse_pmic_adc(bad), {"ext5v_v": None, "power_w": None}, f"{bad!r}")
+
+
+class ReadPmicPowerTest(unittest.TestCase):
+    def test_runner_command_and_timeout(self):
+        seen = {}
+
+        def runner(cmd, **kwargs):
+            seen["cmd"] = cmd
+            seen["timeout"] = kwargs.get("timeout")
+            return _FakeResult(PMC_ADC_OUTPUT)
+
+        parsed = pi_metrics.read_pmic_power(runner)
+        self.assertEqual(seen["cmd"], ["vcgencmd", "pmic_read_adc"])
+        self.assertEqual(seen["timeout"], 2.0)
+        self.assertEqual(parsed, {"ext5v_v": 5.083, "power_w": 2.92})
+
+    def test_missing_command_is_none(self):
+        def runner(cmd, **kwargs):
+            raise FileNotFoundError("vcgencmd")
+
+        self.assertIsNone(pi_metrics.read_pmic_power(runner))
+
+    def test_timeout_is_none(self):
+        def runner(cmd, **kwargs):
+            raise subprocess.TimeoutExpired(cmd, 2)
+
+        self.assertIsNone(pi_metrics.read_pmic_power(runner))
+
+    def test_failed_exit_or_garbage_is_none(self):
+        self.assertIsNone(pi_metrics.read_pmic_power(lambda cmd, **kw: _FakeResult("", returncode=1)))
+        self.assertIsNone(pi_metrics.read_pmic_power(lambda cmd, **kw: _FakeResult("not pmic output\n")))
+
+    def test_take_sample_records_pmic_fields(self):
+        def runner(cmd, **kwargs):
+            if cmd[1] == "get_throttled":
+                return _FakeResult("throttled=0x0\n")
+            return _FakeResult(PMC_ADC_OUTPUT)
+
+        sample = pi_metrics.take_sample(
+            now=datetime(2026, 12, 20, 9, 0, tzinfo=timezone(timedelta(hours=9))),
+            temp=48.2, runner=runner,
+        )
+        self.assertEqual(sample["temp_c"], 48.2)
+        self.assertEqual(sample["ext5v_v"], 5.083)
+        self.assertEqual(sample["power_w"], 2.92)
+        self.assertTrue(sample["available"])
 
 
 class ReadThrottledTest(unittest.TestCase):
@@ -216,6 +305,44 @@ class SamplerStoreTest(unittest.TestCase):
         self.assertEqual(data["sample_count"], 1)
         self.assertEqual(data["max_points"], 5)
         self.assertEqual(len(data["points"]), 1)
+
+    def test_backward_compatible_with_old_history_without_pmic_fields(self):
+        old_points = [
+            {"t": "2026-12-19T09:00:00+09:00", "ts": 1766106600.0, "temp_c": 47.5,
+             "throttled_raw": 0, "throttled_hex": "0x0", "throttled_now": False,
+             "throttled_past": False, "flags": [], "available": True},
+            {"t": "2026-12-19T09:01:00+09:00", "ts": 1766106660.0, "temp_c": 48.0,
+             "throttled_raw": 0, "throttled_hex": "0x0", "throttled_now": False,
+             "throttled_past": False, "flags": [], "available": True},
+        ]
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps({"points": old_points}), encoding="utf-8")
+        store = self._store()
+        self.assertEqual(store.load(), 2)
+        points = store.points()
+        self.assertEqual([p["temp_c"] for p in points], [47.5, 48.0])
+        for p in points:
+            self.assertIn("ext5v_v", p)
+            self.assertIn("power_w", p)
+            self.assertIsNone(p["ext5v_v"])
+            self.assertIsNone(p["power_w"])
+        cur = pi_metrics.snapshot(store)
+        self.assertIsNone(cur["ext5v_v"])
+        self.assertIsNone(cur["power_w"])
+        self.assertEqual(cur["temp_c"], 48.0)
+        data = pi_metrics.payload(store)
+        self.assertEqual(data["sample_count"], 2)
+        self.assertIsNone(data["current"]["ext5v_v"])
+        self.assertIsNone(data["current"]["power_w"])
+
+    def test_snapshot_includes_pmic_fields(self):
+        store = self._store()
+        store.record(sample=pi_metrics.take_sample(
+            now=self.base, temp=47.1, throttled_raw=0, ext5v_v=5.083, power_w=4.21,
+        ))
+        cur = pi_metrics.snapshot(store)
+        self.assertEqual(cur["ext5v_v"], 5.083)
+        self.assertEqual(cur["power_w"], 4.21)
 
     def test_sampler_disabled_by_env_or_testing(self):
         with mock.patch.dict(os.environ, {"DASHBOARD_PI_METRICS_SAMPLER": "0"}):
@@ -369,6 +496,114 @@ class TemplateWiringTest(unittest.TestCase):
         self.assertIsNotNone(m, "메인 스크립트를 찾지 못했습니다")
         js = re.sub(r"\{\{.*?\}\}", "null", m.group(1), flags=re.S)
         # esprima 4 는 ?. / ?? 를 모르므로 구문 검사용으로만 바꿔 넣습니다
+        js = js.replace("?.(", "(").replace("?.[", "[").replace("?.", ".").replace("??", "||")
+        esprima.parseScript(js)
+
+
+class DashboardPiMetricsCardTest(unittest.TestCase):
+    def _fn(self, name):
+        m = re.search(rf"(?:async\s+)?function\s+{name}\s*\(.*?\n  \}}", TEMPLATE, flags=re.S)
+        self.assertIsNotNone(m, f"{name} 함수를 찾지 못했습니다")
+        return m.group(0)
+
+    def _dashboard_html(self):
+        start = TEMPLATE.index('id="tab-dashboard"')
+        end = TEMPLATE.index('id="tab-contents"')
+        return TEMPLATE[start:end]
+
+    def test_dashboard_card_sits_right_below_health_check(self):
+        dash = self._dashboard_html()
+        self.assertIn('id="homePiMetricsCard"', dash)
+        self.assertIn('class="discover-card pi-metrics-card"', dash)
+        self.assertIn("🌡️ 라즈베리파이 온도 · 쓰로틀", dash)
+        self.assertLess(dash.index('id="homeHealth"'), dash.index('id="homePiMetricsCard"'))
+        self.assertLess(dash.index('id="homePiMetricsCard"'), dash.index('id="randomList"'))
+
+    def test_dashboard_card_has_badges_and_three_charts(self):
+        dash = self._dashboard_html()
+        for element_id in (
+            'homePiTempBadge', 'homePiThrottleBadge', 'homePiVoltBadge', 'homePiPowerBadge',
+            'homePiFlags', 'homePiMetricsEmpty', 'homePiCharts', 'homePiMetricsMeta',
+            'homePiPowerBlock', 'homePiPowerNote',
+        ):
+            self.assertIn(f'id="{element_id}"', dash, element_id)
+        for canvas_id in ('homePiTempChart', 'homePiThrottleChart', 'homePiPowerChart'):
+            self.assertIn(f'<canvas id="{canvas_id}"></canvas>', dash, canvas_id)
+        self.assertIn("전력 · 입력 전압", dash)
+
+    def test_settings_card_also_has_pmic_badges_and_chart(self):
+        settings_start = TEMPLATE.index('id="tab-settings"')
+        settings_html = TEMPLATE[settings_start:]
+        for element_id in ('piVoltBadge', 'piPowerBadge', 'piPowerBlock', 'piPowerNote'):
+            self.assertIn(f'id="{element_id}"', settings_html, element_id)
+        self.assertIn('<canvas id="piPowerChart"></canvas>', settings_html)
+        self.assertIn("전력 · 입력 전압", settings_html)
+
+    def test_canvas_ids_are_distinct_between_tabs(self):
+        for canvas_id in ('piTempChart', 'piThrottleChart', 'piPowerChart',
+                          'homePiTempChart', 'homePiThrottleChart', 'homePiPowerChart'):
+            self.assertEqual(TEMPLATE.count(f'<canvas id="{canvas_id}"></canvas>'), 1, canvas_id)
+        all_canvas_ids = re.findall(r'<canvas id="([^"]+)"', TEMPLATE)
+        self.assertEqual(len(all_canvas_ids), len(set(all_canvas_ids)))
+
+    def test_single_api_fetch_shared_by_both_tabs(self):
+        self.assertEqual(TEMPLATE.count("fetch('/api/health/pi-metrics')"), 1)
+        body = self._fn("loadPiMetrics")
+        self.assertIn("PI_METRICS_VIEW_KEYS", body)
+        self.assertIn("drawPiMetricsChartsIfVisible();", body)
+        badge_body = self._fn("renderPiMetricsBadges")
+        self.assertIn("PI_METRICS_VIEWS[viewKey]", badge_body)
+        for mapping in ('homePiTempBadge', 'homePiThrottleBadge', 'homePiVoltBadge', 'homePiPowerBadge',
+                        'homePiTempChart', 'homePiThrottleChart', 'homePiPowerChart', 'piVoltBadge', 'piPowerBadge'):
+            self.assertIn(mapping, TEMPLATE)
+
+    def test_dashboard_tab_switching_and_interval_refresh(self):
+        switch_body = self._fn("switchTab")
+        dash_branch = re.search(r"if \(tabName === 'dashboard'\) \{(.*?)\n    \}", switch_body, flags=re.S)
+        self.assertIsNotNone(dash_branch)
+        self.assertIn("loadHomeHealth();", dash_branch.group(1))
+        self.assertIn("loadPiMetrics();", dash_branch.group(1))
+        interval = re.search(
+            r"setInterval\(\(\) => \{ if \(\(isSettingsTabActive\(\) \|\| isDashboardTabActive\(\)\).*?loadPiMetrics\(\).*?\}, 60 \* 1000\);",
+            TEMPLATE,
+        )
+        self.assertIsNotNone(interval)
+        dash_active = self._fn("isDashboardTabActive")
+        self.assertIn("getElementById('tab-dashboard')", dash_active)
+        self.assertIn("classList.contains('active')", dash_active)
+
+    def test_charts_have_no_animation_and_update_immediately(self):
+        body = self._fn("drawPiMetricsCharts")
+        self.assertIn("if (!isSettingsTabActive()) return;", body)
+        self.assertIn("isDashboardTabActive()", body)
+        self.assertIn("piMetricsViewActive(viewKey)", body)
+        self.assertIn("animation: false,", body)
+        self.assertIn("animations: { colors: false, x: false, y: false },", body)
+        self.assertIn("transitions: { resize: { animation: { duration: 0 } } },", body)
+        self.assertIn("piTempChart.update('none');", body)
+        self.assertIn("piThrottleChart.update('none');", body)
+        self.assertIn("piPowerChart.update('none');", body)
+        self.assertIn("stepped: 'middle'", body)
+        self.assertIn("yAxisID: 'yPower'", body)
+        self.assertIn("yAxisID: 'yVolt'", body)
+
+    def test_pmic_badges_and_unavailable_note(self):
+        badges = self._fn("renderPiMetricsBadges")
+        self.assertIn("Number(volt).toFixed(2)", badges)
+        self.assertIn("Number(powerW).toFixed(1)", badges)
+        self.assertIn("volt < 4.70", badges)
+        self.assertIn("volt < 4.85", badges)
+        self.assertIn("보드 내부 PMIC 추정치 · USB 외장기기 제외", badges)
+        body = self._fn("drawPiMetricsCharts")
+        self.assertIn("PMIC 전력·입력 전압(EXT5V_V)을 읽을 수 없습니다", body)
+        self.assertIn("powerBlock.style.display = 'none'", body)
+        self.assertIn("powerNote.hidden = false", body)
+
+    def test_dashboard_script_passes_esprima(self):
+        import esprima
+        m = re.search(r"<script>\n(.*?)\n</script>", TEMPLATE, re.S)
+        self.assertIsNotNone(m)
+        js = re.sub(r"\{\{.*?\}\}", "null", m.group(1), flags=re.S)
         js = js.replace("?.(", "(").replace("?.[", "[").replace("?.", ".").replace("??", "||")
         esprima.parseScript(js)
 

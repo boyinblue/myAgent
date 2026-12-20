@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """Settings 탭 Health Check 의 🌡️ 라즈베리파이 온도 · 쓰로틀(throttled) 수집 · 이력 API.
 
-라즈베리파이에서 60초마다 CPU 온도(/sys/class/thermal/thermal_zone0/temp)와
-`vcgencmd get_throttled` 결과를 읽어 최대 24시간(1,440개) 이력을 메모리·디스크에 남기고,
-대시보드가 온도 선 그래프와 쓰로틀 단계 그래프로 보여 줍니다.
+라즈베리파이에서 60초마다 CPU 온도(/sys/class/thermal/thermal_zone0/temp),
+`vcgencmd get_throttled` 결과, (라즈베리파이 5라면) `vcgencmd pmic_read_adc` 의
+EXT5V 입력 전압과 보드 전력 추정치를 읽어 최대 24시간(1,440개) 이력을
+메모리·디스크에 남기고, 대시보드가 온도 선 그래프 · 쓰로틀 단계 그래프 ·
+전력·입력 전압 그래프로 보여 줍니다.
 
 - GET /api/health/pi-metrics   현재 값 + 이력(최대 24시간) JSON
 - /api/health 응답에도 현재 스냅샷(pi_metrics)을 함께 붙입니다 (app.py).
@@ -41,6 +43,7 @@ INTERVAL_SECONDS = 60.0
 SAMPLER_ENV = "DASHBOARD_PI_METRICS_SAMPLER"
 INTERVAL_ENV = "DASHBOARD_PI_METRICS_INTERVAL_SECONDS"
 VCGENCMD_TIMEOUT = 2.0
+PMIC_TIMEOUT = 2.0
 
 # `vcgencmd get_throttled` 비트 정의 (https://www.raspberrypi.com/documentation/computers/os.html)
 # bit 0~3: 지금 발생 중, bit 16~19: 부팅 후 한 번이라도 발생한 이력
@@ -56,6 +59,10 @@ FLAG_DEFS = (
 )
 
 _HEX_RE = re.compile(r"0x[0-9a-fA-F]+")
+# `vcgencmd pmic_read_adc` 한 줄: `3V3_SYS_A current(1)=0.23600000A` · `EXT5V_V volt(24)=5.08301600V`
+_PMIC_LINE_RE = re.compile(
+    r"^\s*([A-Za-z0-9_]+)\s+(?:volt|current)\(\d+\)\s*=\s*([-+]?\d+(?:\.\d+)?)\s*([AV])\s*$"
+)
 
 bp = Blueprint("pi_metrics", __name__)
 _auth = {"is_authenticated": lambda: False}
@@ -153,6 +160,63 @@ def read_throttled_hex(runner=None):
     return parse_throttled(getattr(result, "stdout", ""))
 
 
+def parse_pmic_adc(text):
+    """`vcgencmd pmic_read_adc` 출력(라즈베리파이 5 PMIC)을 파싱합니다.
+
+    돌려주는 값:
+      - ext5v_v: EXT5V_V 입력 전압(V, 소수 셋째 자리까지)
+      - power_w: 보드 전력 추정치(W, 소수 둘째 자리까지) — 이름이 같은 `*_V` 와 `*_A` 가
+        둘 다 있는 레일마다 V × A 를 더한 값. PMIC 로 읽히지 않는 USB 외장기기는 빠집니다.
+    읽을 수 없거나 해당 항목이 없으면 각각 None.
+    """
+    result = {"ext5v_v": None, "power_w": None}
+    if text is None:
+        return result
+    volts = {}
+    currents = {}
+    for line in str(text).splitlines():
+        m = _PMIC_LINE_RE.match(line.strip())
+        if not m:
+            continue
+        name, raw_value, unit = m.group(1), m.group(2), m.group(3)
+        try:
+            value = float(raw_value)
+        except ValueError:
+            continue
+        # 줄 끝 단위와 이름 접미사(_V/_A)가 맞는 항목만 씁니다
+        if unit == "V" and name.endswith("_V"):
+            volts[name[:-2]] = value
+            if name == "EXT5V_V":
+                result["ext5v_v"] = round(value, 3)
+        elif unit == "A" and name.endswith("_A"):
+            currents[name[:-2]] = value
+    paired = [base for base in volts if base in currents]
+    if paired:
+        result["power_w"] = round(sum(volts[base] * currents[base] for base in paired), 2)
+    return result
+
+
+def read_pmic_power(runner=None):
+    """`vcgencmd pmic_read_adc` 실행 → {'ext5v_v': ..., 'power_w': ...}.
+    라즈베리파이 5 가 아니거나 vcgencmd 가 없거나 실패하면 None."""
+    run = runner or subprocess.run
+    try:
+        result = run(
+            [VCGENCMD, "pmic_read_adc"],
+            capture_output=True,
+            text=True,
+            timeout=PMIC_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if getattr(result, "returncode", 0) not in (0, None):
+        return None
+    parsed = parse_pmic_adc(getattr(result, "stdout", ""))
+    if parsed["ext5v_v"] is None and parsed["power_w"] is None:
+        return None
+    return parsed
+
+
 def _now_iso(now=None):
     moment = now or datetime.now().astimezone()
     if moment.tzinfo is None:
@@ -160,14 +224,20 @@ def _now_iso(now=None):
     return moment
 
 
-def take_sample(now=None, temp=None, throttled_raw=None, temp_path=None, runner=None):
+def take_sample(now=None, temp=None, throttled_raw=None, temp_path=None, runner=None,
+                ext5v_v=None, power_w=None):
     """지금 값 하나를 읽어 샘플 dict 로 만듭니다.
-    temp / throttled_raw 를 넘기면 실제 센서 대신 그 값을 씁니다(테스트용)."""
+    temp / throttled_raw / ext5v_v / power_w 를 넘기면 실제 센서 대신 그 값을 씁니다(테스트용)."""
     moment = _now_iso(now)
     if temp is None:
         temp = read_cpu_temp(temp_path)
     if throttled_raw is None:
         throttled_raw = read_throttled_hex(runner)
+    if ext5v_v is None and power_w is None:
+        pmic = read_pmic_power(runner)
+        if pmic:
+            ext5v_v = pmic.get("ext5v_v")
+            power_w = pmic.get("power_w")
     decoded = decode_throttled(throttled_raw)
     return {
         "t": moment.isoformat(timespec="seconds"),
@@ -178,7 +248,10 @@ def take_sample(now=None, temp=None, throttled_raw=None, temp_path=None, runner=
         "throttled_now": decoded["throttled_now"],
         "throttled_past": decoded["throttled_past"],
         "flags": decoded["flags"],
-        "available": temp is not None or decoded["throttled_raw"] is not None,
+        "ext5v_v": ext5v_v,
+        "power_w": power_w,
+        "available": (temp is not None or decoded["throttled_raw"] is not None
+                      or ext5v_v is not None or power_w is not None),
     }
 
 
@@ -211,6 +284,9 @@ class PiMetricsStore:
                 continue
             if "available" not in item:
                 item = {**item, "available": item.get("temp_c") is not None or item.get("throttled_raw") is not None}
+            # PMIC 필드가 없던 옛 이력 파일도 그대로 읽습니다 (없으면 None)
+            if "ext5v_v" not in item or "power_w" not in item:
+                item = {**item, "ext5v_v": item.get("ext5v_v"), "power_w": item.get("power_w")}
             points.append(item)
         with self._lock:
             self._points = points[-self.max_points:]
@@ -283,7 +359,8 @@ def snapshot(store=None, live_if_empty=True):
         latest = take_sample()
     if latest is None:
         latest = decode_throttled(None)
-        latest.update({"temp_c": None, "t": None, "ts": None, "available": False})
+        latest.update({"temp_c": None, "ext5v_v": None, "power_w": None,
+                       "t": None, "ts": None, "available": False})
     return {
         "temp_c": latest.get("temp_c"),
         "throttled_raw": latest.get("throttled_raw"),
@@ -291,6 +368,8 @@ def snapshot(store=None, live_if_empty=True):
         "throttled_now": latest.get("throttled_now"),
         "throttled_past": latest.get("throttled_past"),
         "flags": latest.get("flags") or [],
+        "ext5v_v": latest.get("ext5v_v"),
+        "power_w": latest.get("power_w"),
         "sampled_at": latest.get("t"),
         "available": bool(latest.get("available")),
     }
