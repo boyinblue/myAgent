@@ -464,14 +464,15 @@ class TemplateWiringTest(unittest.TestCase):
 
     def test_pi_charts_disable_animation_and_defer_hidden_tab(self):
         body = self._fn("drawPiMetricsCharts")
-        self.assertIn("if (!isSettingsTabActive()) return;", body)
-        self.assertIn("animation: false,", body)
-        self.assertIn("animations: { colors: false, x: false, y: false },", body)
-        self.assertIn("transitions: { resize: { animation: { duration: 0 } } },", body)
+        self.assertIn("if (!piMetricsViewActive(viewKey)) return;", body)
+        options = self._fn("piBaseChartOptions")
+        self.assertIn("animation: false,", options)
+        self.assertIn("animations: { colors: false, x: false, y: false },", options)
+        self.assertIn("transitions: { resize: { animation: { duration: 0 } } },", options)
+        helper = self._fn("piCreateOrUpdateChart")
+        self.assertIn("chart.update('none');", helper)
         self.assertIn("piMetricsRaf = requestAnimationFrame(", body)
-        self.assertIn("piTempChart.update('none');", body)
-        self.assertIn("piThrottleChart.update('none');", body)
-        self.assertIn("stepped: 'middle'", body)
+        self.assertIn("stepped: 'middle'", TEMPLATE)
         self.assertNotIn("piTempChart.destroy()", TEMPLATE)
 
     def test_pi_load_fetches_endpoint_and_fills_badges(self):
@@ -523,15 +524,15 @@ class DashboardPiMetricsCardTest(unittest.TestCase):
         dash = self._dashboard_html()
         for element_id in (
             'homePiTempBadge', 'homePiThrottleBadge', 'homePiVoltBadge', 'homePiPowerBadge',
-            'homePiFlags', 'homePiMetricsEmpty', 'homePiMetricsMeta',
+            'homePiCpuBadge', 'homePiIowaitBadge', 'homePiMemBadge', 'homePiNetBadge', 'homePiDiskBadge',
+            'homePiFlags', 'homePiMetricsEmpty', 'homePiCharts', 'homePiMetricsMeta', 'homePiPowerNote',
         ):
             self.assertIn(f'id="{element_id}"', dash, element_id)
         self.assertIn("openPiMetricsDetails()", dash)
         self.assertIn("자세히 (그래프) → 설정", dash)
-        # 3개 그래프는 Dashboard 중복을 없애고 Settings #piMetricsCard 한 곳에서만 그립니다
-        self.assertNotIn('<canvas id="homePi', dash)
-        for removed_id in ('homePiCharts', 'homePiPowerBlock', 'homePiPowerNote'):
-            self.assertNotIn(f'id="{removed_id}"', dash, removed_id)
+        # 메인 Dashboard 카드에도 2열 미니 그래프 4종을 그립니다
+        for canvas_id in ('homePiTempCpuChart', 'homePiNetChart', 'homePiDiskChart', 'homePiThrottlePowerChart'):
+            self.assertIn(f'<canvas id="{canvas_id}"></canvas>', dash, canvas_id)
 
     def test_settings_card_also_has_pmic_badges_and_chart(self):
         settings_start = TEMPLATE.index('id="tab-settings"')
@@ -580,17 +581,21 @@ class DashboardPiMetricsCardTest(unittest.TestCase):
 
     def test_charts_have_no_animation_and_update_immediately(self):
         body = self._fn("drawPiMetricsCharts")
-        self.assertIn("if (!isSettingsTabActive()) return;", body)
+        self.assertIn("if (!piMetricsViewActive(viewKey)) return;", body)
         self.assertIn("piMetricsViewActive(viewKey)", body)
-        self.assertIn("animation: false,", body)
-        self.assertIn("animations: { colors: false, x: false, y: false },", body)
-        self.assertIn("transitions: { resize: { animation: { duration: 0 } } },", body)
-        self.assertIn("piTempChart.update('none');", body)
-        self.assertIn("piThrottleChart.update('none');", body)
-        self.assertIn("piPowerChart.update('none');", body)
-        self.assertIn("stepped: 'middle'", body)
-        self.assertIn("yAxisID: 'yPower'", body)
-        self.assertIn("yAxisID: 'yVolt'", body)
+        options = self._fn("piBaseChartOptions")
+        self.assertIn("animation: false,", options)
+        self.assertIn("animations: { colors: false, x: false, y: false },", options)
+        self.assertIn("transitions: { resize: { animation: { duration: 0 } } },", options)
+        helper = self._fn("piCreateOrUpdateChart")
+        self.assertIn("chart.update('none');", helper)
+        self.assertNotIn("destroy()", TEMPLATE)
+        for fn_name in ("piTempChartConfig", "piNetChartConfig", "piDiskChartConfig",
+                        "piThrottleChartConfig", "piPowerChartConfig", "piThrottlePowerChartConfig"):
+            self.assertIn("type: 'line'", self._fn(fn_name), fn_name)
+        self.assertIn("stepped: 'middle'", TEMPLATE)
+        self.assertIn("yAxisID: 'yPower'", TEMPLATE)
+        self.assertIn("yAxisID: 'yVolt'", TEMPLATE)
 
     def test_pmic_badges_and_unavailable_note(self):
         badges = self._fn("renderPiMetricsBadges")

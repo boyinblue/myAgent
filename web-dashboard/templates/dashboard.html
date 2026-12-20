@@ -1145,12 +1145,16 @@
     .pi-flags[hidden] { display: none; }
     .pi-flag { padding: 2px 8px; border-radius: 999px; font-size: 11px; background: #fee2e2; color: #991b1b; }
     .pi-flag.past { background: #fef3c7; color: #92400e; }
-    .pi-charts { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); gap: 14px; }
+    .pi-charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 10px; }
     .pi-chart-block { min-width: 0; }
     .pi-chart-wide { grid-column: 1 / -1; }
     .pi-chart-label { font-size: 12px; color: #64748b; margin-bottom: 4px; }
     .pi-chart-block canvas { max-height: 190px; }
     .pi-chart-wide canvas { max-height: 170px; }
+    .home-side .pi-charts { gap: 10px 12px; }
+    .home-side .pi-chart-block canvas { max-height: 155px; }
+    .home-side .pi-chart-label { font-size: 11.5px; }
+    @media (max-width: 640px) { .pi-charts { grid-template-columns: 1fr; } }
     .pi-metrics-empty { padding: 14px; border-radius: 8px; background: #f8fafc; color: #64748b; font-size: 12.5px; text-align: center; }
     .pi-metrics-empty[hidden] { display: none; }
     .pi-power-empty { margin-top: 10px; padding: 10px; border-radius: 8px; background: #f8fafc; color: #64748b; font-size: 12px; text-align: center; }
@@ -1161,6 +1165,8 @@
     .home-side .pi-metrics-card .pi-metrics-head { margin-bottom: 8px; }
     .home-side .pi-metrics-card .pi-metrics-head h3 { color: #1f2937; }
     .home-side .pi-metrics-card .pi-metrics-meta { margin-top: 6px; }
+    .home-side .pi-metrics-card .pi-metrics-badges { gap: 5px; }
+    .home-side .pi-metrics-card .pi-badge { font-size: 11.5px; padding: 2px 8px; }
 
     .service-log-panel {
       margin: 0 30px 30px;
@@ -2454,12 +2460,36 @@
               <div class="pi-metrics-badges">
                 <span class="pi-badge" id="homePiTempBadge">측정 중...</span>
                 <span class="pi-badge" id="homePiThrottleBadge">측정 중...</span>
+                <span class="pi-badge" id="homePiCpuBadge">CPU —</span>
+                <span class="pi-badge" id="homePiIowaitBadge">I/O 대기 —</span>
+                <span class="pi-badge" id="homePiMemBadge">메모리 —</span>
+                <span class="pi-badge" id="homePiNetBadge">네트 —</span>
+                <span class="pi-badge" id="homePiDiskBadge">디스크 —</span>
                 <span class="pi-badge" id="homePiVoltBadge">전압 —</span>
                 <span class="pi-badge" id="homePiPowerBadge">전력 —</span>
               </div>
             </div>
             <div class="pi-flags" id="homePiFlags" hidden></div>
             <div class="pi-metrics-empty" id="homePiMetricsEmpty" hidden></div>
+            <div class="pi-charts" id="homePiCharts">
+              <div class="pi-chart-block">
+                <div class="pi-chart-label">CPU 온도 (°C) · 사용률 (%)</div>
+                <canvas id="homePiTempCpuChart"></canvas>
+              </div>
+              <div class="pi-chart-block">
+                <div class="pi-chart-label">네트워크 대역폭 (RX / TX KB/s)</div>
+                <canvas id="homePiNetChart"></canvas>
+              </div>
+              <div class="pi-chart-block">
+                <div class="pi-chart-label">디스크 I/O (Read / Write MB/s)</div>
+                <canvas id="homePiDiskChart"></canvas>
+              </div>
+              <div class="pi-chart-block">
+                <div class="pi-chart-label">쓰로틀 · 전력 (W · V)</div>
+                <canvas id="homePiThrottlePowerChart"></canvas>
+              </div>
+            </div>
+            <div class="pi-power-empty" id="homePiPowerNote" hidden></div>
             <div class="pi-home-foot">
               <span class="pi-metrics-meta" id="homePiMetricsMeta">최근 24시간 · 60초 간격</span>
               <button type="button" class="btn-ghost pi-more-btn" onclick="openPiMetricsDetails()">📈 자세히 (그래프) → 설정</button>
@@ -3034,6 +3064,11 @@
           <div class="pi-metrics-badges">
             <span class="pi-badge" id="piTempBadge">측정 중...</span>
             <span class="pi-badge" id="piThrottleBadge">측정 중...</span>
+            <span class="pi-badge" id="piCpuBadge">CPU —</span>
+            <span class="pi-badge" id="piIowaitBadge">I/O 대기 —</span>
+            <span class="pi-badge" id="piMemBadge">메모리 —</span>
+            <span class="pi-badge" id="piNetBadge">네트 —</span>
+            <span class="pi-badge" id="piDiskBadge">디스크 —</span>
             <span class="pi-badge" id="piVoltBadge">전압 —</span>
             <span class="pi-badge" id="piPowerBadge">전력 —</span>
           </div>
@@ -3042,8 +3077,16 @@
         <div class="pi-metrics-empty" id="piMetricsEmpty" hidden></div>
         <div class="pi-charts" id="piCharts">
           <div class="pi-chart-block">
-            <div class="pi-chart-label">CPU 온도 (°C)</div>
+            <div class="pi-chart-label">CPU 온도 (°C) · 사용률 (%)</div>
             <canvas id="piTempChart"></canvas>
+          </div>
+          <div class="pi-chart-block">
+            <div class="pi-chart-label">네트워크 대역폭 (RX / TX KB/s)</div>
+            <canvas id="piNetChart"></canvas>
+          </div>
+          <div class="pi-chart-block">
+            <div class="pi-chart-label">디스크 I/O (Read / Write MB/s)</div>
+            <canvas id="piDiskChart"></canvas>
           </div>
           <div class="pi-chart-block">
             <div class="pi-chart-label">쓰로틀 여부 (0 정상 · 1 제한/저전압)</div>
@@ -3966,25 +4009,33 @@
     }
   }
 
-  // 🌡️ Settings 탭 상태 카드 + Dashboard 탭 미니 카드: 라즈베리파이 CPU 온도 · 쓰로틀(throttled) · PMIC 전력/입력 전압
+  // 🌡️ Settings 탭 상태 카드 + Dashboard 탭 미니 카드: 라즈베리파이 CPU 온도·사용률·네트워크·디스크 I/O·메모리·쓰로틀·PMIC 전력
   // 두 화면 모두 같은 /api/health/pi-metrics 응답(piMetricsData) 하나를 받아 배지를 채우고,
-  // 전체 그래프(온도·쓰로틀·전압·전력)는 Settings 탭의 #piMetricsCard 한 곳에서만 그립니다.
+  // 각 탭 카드의 미니 그래프를 같은 Chart.js 헬퍼로 그립니다 (Dashboard 4종 · Settings 5종).
   const PI_METRICS_VIEWS = {
     settings: {
       tempBadge: 'piTempBadge', throttleBadge: 'piThrottleBadge', voltBadge: 'piVoltBadge', powerBadge: 'piPowerBadge',
+      cpuBadge: 'piCpuBadge', iowaitBadge: 'piIowaitBadge', memBadge: 'piMemBadge', netBadge: 'piNetBadge', diskBadge: 'piDiskBadge',
       flags: 'piFlags', empty: 'piMetricsEmpty', charts: 'piCharts', meta: 'piMetricsMeta',
       powerBlock: 'piPowerBlock', powerNote: 'piPowerNote',
-      canvasTemp: 'piTempChart', canvasThrottle: 'piThrottleChart', canvasPower: 'piPowerChart',
+      canvasTemp: 'piTempChart', canvasNet: 'piNetChart', canvasDisk: 'piDiskChart',
+      canvasThrottle: 'piThrottleChart', canvasPower: 'piPowerChart',
     },
     home: {
       tempBadge: 'homePiTempBadge', throttleBadge: 'homePiThrottleBadge', voltBadge: 'homePiVoltBadge', powerBadge: 'homePiPowerBadge',
-      flags: 'homePiFlags', empty: 'homePiMetricsEmpty', meta: 'homePiMetricsMeta',
+      cpuBadge: 'homePiCpuBadge', iowaitBadge: 'homePiIowaitBadge', memBadge: 'homePiMemBadge', netBadge: 'homePiNetBadge', diskBadge: 'homePiDiskBadge',
+      flags: 'homePiFlags', empty: 'homePiMetricsEmpty', charts: 'homePiCharts', meta: 'homePiMetricsMeta',
+      powerNote: 'homePiPowerNote',
+      canvasTemp: 'homePiTempCpuChart', canvasNet: 'homePiNetChart', canvasDisk: 'homePiDiskChart',
+      canvasThrottlePower: 'homePiThrottlePowerChart',
     },
   };
   const PI_METRICS_VIEW_KEYS = Object.keys(PI_METRICS_VIEWS);
+  const PI_NEW_METRIC_FIELDS = ['cpu_pct', 'iowait_pct', 'mem_pct', 'net_rx_kbps', 'net_tx_kbps', 'disk_read_mbs', 'disk_write_mbs', 'load1'];
   let piMetricsData = null;
   const piChartState = {
-    settings: { temp: null, throttle: null, power: null },
+    settings: { temp: null, net: null, disk: null, throttle: null, power: null },
+    home: { temp: null, net: null, disk: null, throttlePower: null },
   };
   let piMetricsRaf = null;
   let piChartPoints = [];
@@ -3999,6 +4050,22 @@
 
   function piMetricsViewActive(viewKey) {
     return viewKey === 'home' ? isDashboardTabActive() : isSettingsTabActive();
+  }
+
+  function piNum(v) {
+    if (v === null || v === undefined || v === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function piSeries(points, field) {
+    return points.map((p) => piNum(p ? p[field] : null));
+  }
+
+  function piHasMetric(p) {
+    if (!p) return false;
+    const keys = ['temp_c', 'throttled_raw', 'ext5v_v', 'power_w'].concat(PI_NEW_METRIC_FIELDS);
+    return keys.some((k) => piNum(p[k]) !== null) || !!(p.flags && p.flags.length);
   }
 
   function piTimeLabel(sample) {
@@ -4081,6 +4148,52 @@
           powerBadge.title = '보드 내부 PMIC 추정치 · USB 외장기기 제외';
         }
       }
+      // 🖥 CPU 사용률 · I/O 대기 · 메모리 · 네트워크 대역폭 · 디스크 I/O 배지
+      const setBadge = (id, text, cls, title) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.textContent = text;
+        el.className = `pi-badge${cls ? ' ' + cls : ''}`;
+        el.title = title || '';
+      };
+      const cpu = piNum(cur && cur.cpu_pct);
+      const load = piNum(cur && cur.load1);
+      if (cpu === null) {
+        setBadge(view.cpuBadge, 'CPU —', '', 'CPU 사용률 (첫 샘플 뒤부터 계산됩니다)');
+      } else {
+        setBadge(view.cpuBadge, `CPU ${cpu.toFixed(0)}%`, cpu >= 90 ? 'hot' : cpu >= 75 ? 'warn' : 'ok',
+          `CPU 사용률 ${cpu.toFixed(1)}%` + (load !== null ? ` · Load ${load.toFixed(2)}` : ''));
+      }
+      const iowait = piNum(cur && cur.iowait_pct);
+      if (iowait === null) {
+        setBadge(view.iowaitBadge, 'I/O 대기 —', '', 'CPU가 디스크 I/O 완료를 기다린 비율');
+      } else {
+        setBadge(view.iowaitBadge, `I/O 대기 ${iowait.toFixed(0)}%`, iowait >= 30 ? 'hot' : iowait >= 10 ? 'warn' : '',
+          `CPU가 I/O 완료를 기다린 비율 ${iowait.toFixed(1)}%`);
+      }
+      const mem = piNum(cur && cur.mem_pct);
+      if (mem === null) {
+        setBadge(view.memBadge, '메모리 —', '', '메모리 사용률을 읽지 못했습니다');
+      } else {
+        setBadge(view.memBadge, `메모리 ${mem.toFixed(0)}%`, mem >= 95 ? 'hot' : mem >= 85 ? 'warn' : 'ok',
+          `메모리 사용률 ${mem.toFixed(1)}% (MemTotal - MemAvailable)`);
+      }
+      const rx = piNum(cur && cur.net_rx_kbps);
+      const tx = piNum(cur && cur.net_tx_kbps);
+      if (rx === null || tx === null) {
+        setBadge(view.netBadge, '네트 —', '', '네트워크 대역폭 (첫 샘플 뒤부터 계산됩니다)');
+      } else {
+        setBadge(view.netBadge, `네트 ↓${rx.toFixed(1)} ↑${tx.toFixed(1)} KB/s`, '',
+          '네트워크 대역폭 (lo 제외 · 물리 인터페이스 합산)');
+      }
+      const diskRead = piNum(cur && cur.disk_read_mbs);
+      const diskWrite = piNum(cur && cur.disk_write_mbs);
+      if (diskRead === null || diskWrite === null) {
+        setBadge(view.diskBadge, '디스크 —', '', '디스크 I/O (첫 샘플 뒤부터 계산됩니다)');
+      } else {
+        setBadge(view.diskBadge, `디스크 R${diskRead.toFixed(2)} W${diskWrite.toFixed(2)} MB/s`, '',
+          '디스크 I/O (파티션·가상 장치 제외한 부모 디스크 합산)');
+      }
     });
   }
 
@@ -4112,8 +4225,9 @@
 
   function drawPiMetricsChartsIfVisible() {
     if (!piMetricsData) return;
-    // 그래프는 Settings 탭 카드 한 곳에서만 그립니다 (Dashboard 카드는 배지만 보여 줍니다)
-    if (isSettingsTabActive()) drawPiMetricsCharts('settings');
+    PI_METRICS_VIEW_KEYS.forEach((viewKey) => {
+      if (piMetricsViewActive(viewKey)) drawPiMetricsCharts(viewKey);
+    });
   }
 
   // Dashboard 탭 🌡️ 카드의 '자세히 (그래프) → 설정' 링크: 설정 탭을 열고 라즈베리파이 그래프 카드로 스크롤합니다
@@ -4128,62 +4242,177 @@
     requestAnimationFrame(() => requestAnimationFrame(() => { if (isSettingsTabActive()) scrollToCard(); }));
   }
 
-  function drawPiMetricsCharts(viewKey = 'settings') {
-    // 숨김 탭(display: none)에서 그리면 캔버스 폭이 0이 되므로 설정 탭이 보일 때만 그립니다
-    if (!isSettingsTabActive()) return;
-    const view = PI_METRICS_VIEWS[viewKey];
-    if (!view || !view.canvasTemp) return;
-    const data = piMetricsData;
-    if (!data) return;
-    const points = data.points || [];
-    const cur = data.current || {};
-    const emptyEl = document.getElementById(view.empty);
-    const chartsEl = document.getElementById(view.charts);
-    const hasAny = points.some((p) => p.available !== false) || cur.available;
-    if (!points.length || !hasAny) {
-      if (chartsEl) chartsEl.style.display = 'none';
-      if (emptyEl) {
-        emptyEl.hidden = false;
-        emptyEl.textContent = points.length ? '라즈베리파이 온도 센서(vcgencmd)를 찾을 수 없습니다.' : '아직 수집된 라즈베리파이 샘플이 없습니다.';
-      }
-      return;
+  // 공용 Chart.js 옵션 헬퍼 — 두 탭의 모든 Pi 미니 그래프가 같은 애니메이션 없음·툴팁·축 설정을 씁니다
+  function piBaseChartOptions(opts) {
+    opts = opts || {};
+    const callbacks = {
+      title: (items) => items.length ? (piTimeLabel(piChartPoints[items[0].dataIndex]) || '') : '',
+    };
+    if (opts.label) callbacks.label = opts.label;
+    const tooltip = { callbacks: callbacks };
+    if (opts.filter) tooltip.filter = opts.filter;
+    const legendLabels = { boxWidth: 10, font: { size: 10 } };
+    if (opts.legendFilter) legendLabels.filter = opts.legendFilter;
+    const legend = opts.legend === false ? false : { display: true, labels: legendLabels };
+    const scales = { x: { ticks: { maxTicksLimit: opts.xTicks || 6, autoSkip: true, maxRotation: 0 } } };
+    if (opts.scales) {
+      Object.keys(opts.scales).forEach((axis) => { scales[axis] = opts.scales[axis]; });
     }
-    if (emptyEl) emptyEl.hidden = true;
-    if (chartsEl) chartsEl.style.display = '';
-    const canvasT = document.getElementById(view.canvasTemp);
-    const canvasH = document.getElementById(view.canvasThrottle);
-    if (!canvasT || !canvasH) return;
-    piChartPoints = points;
-    const labels = points.map(piTimeLabel);
-    const temps = points.map((p) => (p.temp_c === null || p.temp_c === undefined) ? null : p.temp_c);
-    const thr = points.map((p) => (p.throttled_now === true ? 1 : p.throttled_now === false ? 0 : null));
-    const power = points.map((p) => (p.power_w === null || p.power_w === undefined) ? null : p.power_w);
-    const volts = points.map((p) => (p.ext5v_v === null || p.ext5v_v === undefined) ? null : p.ext5v_v);
-    const hasPmic = points.some((p) => (p.power_w !== null && p.power_w !== undefined) || (p.ext5v_v !== null && p.ext5v_v !== undefined))
-      || (cur.power_w !== null && cur.power_w !== undefined) || (cur.ext5v_v !== null && cur.ext5v_v !== undefined);
-    const powerBlock = document.getElementById(view.powerBlock);
-    const powerNote = document.getElementById(view.powerNote);
-    if (hasPmic) {
-      if (powerBlock) powerBlock.style.display = '';
-      if (powerNote) powerNote.hidden = true;
-    } else {
-      if (powerBlock) powerBlock.style.display = 'none';
-      if (powerNote) {
-        powerNote.hidden = false;
-        powerNote.textContent = '이 기기에서는 PMIC 전력·입력 전압(EXT5V_V)을 읽을 수 없습니다. (라즈베리파이 5 전용)';
-      }
-    }
-    const canvasP = hasPmic ? document.getElementById(view.canvasPower) : null;
-    const nums = temps.filter((v) => v !== null);
-    const yMin = nums.length ? Math.max(0, Math.floor(Math.min(...nums) - 4)) : 30;
-    const yMax = nums.length ? Math.max(Math.ceil(Math.max(...nums) + 4), 85) : 85;
-    const threshold = temps.map((v) => (v === null ? null : 80));
-    const state = piChartState[viewKey];
-    let piTempChart = state.temp;
-    let piThrottleChart = state.throttle;
-    let piPowerChart = state.power;
+    return {
+      responsive: true,
+      maintainAspectRatio: true,
+      animation: false,
+      animations: { colors: false, x: false, y: false },
+      transitions: { resize: { animation: { duration: 0 } } },
+      interaction: { mode: 'index', intersect: false },
+      plugins: { legend: legend, tooltip: tooltip },
+      scales: scales,
+    };
+  }
 
-    const createPowerChart = () => new Chart(canvasP, {
+  // 공용 렌더링 헬퍼 — 이미 만든 차트는 destroy 없이 데이터만 바꿔 넣고 update('none') 으로 즉시 갱신합니다
+  function piCreateOrUpdateChart(state, key, canvas, config) {
+    let chart = state[key];
+    if (!chart) {
+      if (!canvas) return null;
+      chart = new Chart(canvas, config);
+      state[key] = chart;
+      return chart;
+    }
+    chart.data.labels = config.data.labels;
+    config.data.datasets.forEach((ds, i) => {
+      const target = chart.data.datasets[i];
+      if (!target) { chart.data.datasets[i] = ds; return; }
+      Object.keys(ds).forEach((k) => { target[k] = ds[k]; });
+    });
+    if (chart.data.datasets.length > config.data.datasets.length) {
+      chart.data.datasets.length = config.data.datasets.length;
+    }
+    Object.keys(config.options.scales || {}).forEach((axis) => {
+      const src = config.options.scales[axis];
+      const dst = chart.options.scales && chart.options.scales[axis];
+      if (!dst || !src) return;
+      if (src.min !== undefined) dst.min = src.min;
+      if (src.max !== undefined) dst.max = src.max;
+      if (src.display !== undefined) dst.display = src.display;
+      if (src.suggestedMin !== undefined) dst.suggestedMin = src.suggestedMin;
+      if (src.suggestedMax !== undefined) dst.suggestedMax = src.suggestedMax;
+    });
+    chart.update('none');
+    return chart;
+  }
+
+  function piTempChartConfig(labels, temps, cpus, threshold, yMin, yMax) {
+    return {
+      type: 'line',
+      data: {
+        labels,
+        datasets: [
+          {
+            label: 'CPU 온도', data: temps, yAxisID: 'yTemp', borderColor: '#2563eb', borderWidth: 2,
+            backgroundColor: 'rgba(37, 99, 235, 0.08)', fill: true, tension: 0.3,
+            pointRadius: 0, pointHitRadius: 8, spanGaps: true,
+            segment: { borderColor: (ctx) => { const v = ctx.p1.parsed.y; return v >= 80 ? '#dc2626' : v >= 70 ? '#f59e0b' : '#2563eb'; } }
+          },
+          {
+            label: 'CPU 사용률', data: cpus, yAxisID: 'yCpu', borderColor: '#10b981', borderWidth: 2,
+            backgroundColor: 'rgba(16, 185, 129, 0.08)', fill: false, tension: 0.3,
+            pointRadius: 0, pointHitRadius: 8, spanGaps: true
+          },
+          {
+            label: '80°C 기준선', data: threshold, yAxisID: 'yTemp', borderColor: 'rgba(220, 38, 38, 0.65)', borderWidth: 1,
+            borderDash: [5, 4], pointRadius: 0, pointHitRadius: 0, fill: false, tension: 0
+          }
+        ]
+      },
+      options: piBaseChartOptions({
+        filter: (item) => item.datasetIndex !== 2,
+        legendFilter: (item) => item.text !== '80°C 기준선',
+        label: (ctx) => {
+          if (ctx.datasetIndex === 0) return `CPU ${Number(ctx.parsed.y).toFixed(1)}°C`;
+          if (ctx.datasetIndex === 1) return `사용률 ${Number(ctx.parsed.y).toFixed(1)}%`;
+          return '80°C 기준선';
+        },
+        scales: {
+          yTemp: { position: 'left', min: yMin, max: yMax, title: { display: true, text: '°C', font: { size: 10 } }, ticks: { callback: (v) => `${v}°C` } },
+          yCpu: { position: 'right', min: 0, max: 100, grid: { drawOnChartArea: false }, title: { display: true, text: '%', font: { size: 10 } }, ticks: { callback: (v) => `${v}%` } }
+        }
+      })
+    };
+  }
+
+  function piNetChartConfig(labels, netRx, netTx) {
+    return {
+      type: 'line',
+      data: {
+        labels,
+        datasets: [
+          {
+            label: 'RX 수신', data: netRx, borderColor: '#0ea5e9', borderWidth: 2,
+            backgroundColor: 'rgba(14, 165, 233, 0.10)', fill: true, tension: 0.3,
+            pointRadius: 0, pointHitRadius: 8, spanGaps: true
+          },
+          {
+            label: 'TX 송신', data: netTx, borderColor: '#f59e0b', borderWidth: 2,
+            backgroundColor: 'rgba(245, 158, 11, 0.08)', fill: false, tension: 0.3,
+            pointRadius: 0, pointHitRadius: 8, spanGaps: true
+          }
+        ]
+      },
+      options: piBaseChartOptions({
+        label: (ctx) => `${ctx.datasetIndex === 0 ? 'RX' : 'TX'} ${Number(ctx.parsed.y).toFixed(1)} KB/s`,
+        scales: { y: { beginAtZero: true, title: { display: true, text: 'KB/s', font: { size: 10 } }, ticks: { callback: (v) => `${v}` } } }
+      })
+    };
+  }
+
+  function piDiskChartConfig(labels, diskRead, diskWrite) {
+    return {
+      type: 'line',
+      data: {
+        labels,
+        datasets: [
+          {
+            label: 'Read 읽기', data: diskRead, borderColor: '#6366f1', borderWidth: 2,
+            backgroundColor: 'rgba(99, 102, 241, 0.10)', fill: true, tension: 0.3,
+            pointRadius: 0, pointHitRadius: 8, spanGaps: true
+          },
+          {
+            label: 'Write 쓰기', data: diskWrite, borderColor: '#ef4444', borderWidth: 2,
+            backgroundColor: 'rgba(239, 68, 68, 0.08)', fill: false, tension: 0.3,
+            pointRadius: 0, pointHitRadius: 8, spanGaps: true
+          }
+        ]
+      },
+      options: piBaseChartOptions({
+        label: (ctx) => `${ctx.datasetIndex === 0 ? 'Read' : 'Write'} ${Number(ctx.parsed.y).toFixed(2)} MB/s`,
+        scales: { y: { beginAtZero: true, title: { display: true, text: 'MB/s', font: { size: 10 } }, ticks: { callback: (v) => `${v}` } } }
+      })
+    };
+  }
+
+  function piThrottleChartConfig(labels, thr) {
+    return {
+      type: 'line',
+      data: {
+        labels,
+        datasets: [{
+          label: '쓰로틀', data: thr, stepped: 'middle', borderColor: '#f97316', borderWidth: 2,
+          backgroundColor: 'rgba(249, 115, 22, 0.14)', fill: 'origin',
+          pointRadius: 0, pointHitRadius: 8, spanGaps: true
+        }]
+      },
+      options: piBaseChartOptions({
+        legend: false,
+        xTicks: 5,
+        label: (ctx) => piThrottleText(piChartPoints[ctx.dataIndex]),
+        scales: { y: { min: 0, max: 1, ticks: { stepSize: 1, callback: (v) => (v === 1 ? '제한' : '정상') } } }
+      })
+    };
+  }
+
+  function piPowerChartConfig(labels, power, volts) {
+    return {
       type: 'line',
       data: {
         labels,
@@ -4200,141 +4429,138 @@
           }
         ]
       },
-      options: {
-        responsive: true,
-        maintainAspectRatio: true,
-        animation: false,
-        animations: { colors: false, x: false, y: false },
-        transitions: { resize: { animation: { duration: 0 } } },
-        interaction: { mode: 'index', intersect: false },
-        plugins: {
-          legend: { display: true, labels: { boxWidth: 10, font: { size: 10 } } },
-          tooltip: {
-            callbacks: {
-              title: (items) => items.length ? (piTimeLabel(piChartPoints[items[0].dataIndex]) || '') : '',
-              label: (ctx) => ctx.datasetIndex === 0
-                ? `전력 ${Number(ctx.parsed.y).toFixed(2)}W (USB 외장기기 제외)`
-                : `EXT5V ${Number(ctx.parsed.y).toFixed(3)}V`
-            }
-          }
-        },
+      options: piBaseChartOptions({
+        label: (ctx) => ctx.datasetIndex === 0
+          ? `전력 ${Number(ctx.parsed.y).toFixed(2)}W (USB 외장기기 제외)`
+          : `EXT5V ${Number(ctx.parsed.y).toFixed(3)}V`,
         scales: {
-          x: { ticks: { maxTicksLimit: 6, autoSkip: true, maxRotation: 0 } },
           yPower: { position: 'left', beginAtZero: true, title: { display: true, text: 'W', font: { size: 10 } }, ticks: { callback: (v) => `${v}W` } },
           yVolt: { position: 'right', grid: { drawOnChartArea: false }, suggestedMin: 4.5, suggestedMax: 5.3, title: { display: true, text: 'V', font: { size: 10 } }, ticks: { callback: (v) => `${Number(v).toFixed(1)}V` } }
         }
-      }
-    });
+      })
+    };
+  }
 
-    if (piTempChart && piThrottleChart) {
-      // 이미 만든 차트는 없애지 않고 데이터만 바꿔 넣습니다 (애니메이션 없이 즉시)
-      piTempChart.data.labels = labels;
-      piTempChart.data.datasets[0].data = temps;
-      piTempChart.data.datasets[1].data = threshold;
-      piTempChart.options.scales.y.min = yMin;
-      piTempChart.options.scales.y.max = yMax;
-      piTempChart.update('none');
-      piThrottleChart.data.labels = labels;
-      piThrottleChart.data.datasets[0].data = thr;
-      piThrottleChart.update('none');
-      if (piPowerChart) {
-        piPowerChart.data.labels = labels;
-        piPowerChart.data.datasets[0].data = power;
-        piPowerChart.data.datasets[1].data = volts;
-        piPowerChart.update('none');
-      } else if (hasPmic && canvasP) {
-        piPowerChart = createPowerChart();
-        state.power = piPowerChart;
+  function piThrottlePowerChartConfig(labels, thr, power, volts, hasPmic) {
+    const datasets = [{
+      label: '쓰로틀', data: thr, yAxisID: 'yThr', stepped: 'middle', borderColor: '#f97316', borderWidth: 2,
+      backgroundColor: 'rgba(249, 115, 22, 0.10)', fill: false,
+      pointRadius: 0, pointHitRadius: 8, spanGaps: true
+    }];
+    const scales = {
+      yThr: { display: false, min: 0, max: 1 },
+      yPower: { display: hasPmic, position: 'left', beginAtZero: true, title: { display: true, text: 'W', font: { size: 10 } }, ticks: { callback: (v) => `${v}W` } },
+      yVolt: { display: hasPmic, position: 'right', grid: { drawOnChartArea: false }, suggestedMin: 4.5, suggestedMax: 5.3, title: { display: true, text: 'V', font: { size: 10 } }, ticks: { callback: (v) => `${Number(v).toFixed(1)}V` } }
+    };
+    if (hasPmic) {
+      datasets.push(
+        {
+          label: '보드 전력 (W)', data: power, yAxisID: 'yPower', borderColor: '#7c3aed', borderWidth: 2,
+          backgroundColor: 'rgba(124, 58, 237, 0.10)', fill: true, tension: 0.3,
+          pointRadius: 0, pointHitRadius: 8, spanGaps: true
+        },
+        {
+          label: 'EXT5V 입력 (V)', data: volts, yAxisID: 'yVolt', borderColor: '#0d9488', borderWidth: 2,
+          backgroundColor: 'rgba(13, 148, 136, 0.08)', fill: false, tension: 0.3,
+          pointRadius: 0, pointHitRadius: 8, spanGaps: true
+        }
+      );
+    }
+    return {
+      type: 'line',
+      data: { labels, datasets },
+      options: piBaseChartOptions({
+        label: (ctx) => {
+          const yAxisID = ctx.dataset.yAxisID;
+          if (yAxisID === 'yThr') return piThrottleText(piChartPoints[ctx.dataIndex]);
+          if (yAxisID === 'yPower') return `전력 ${Number(ctx.parsed.y).toFixed(2)}W (USB 외장기기 제외)`;
+          return `EXT5V ${Number(ctx.parsed.y).toFixed(3)}V`;
+        },
+        scales
+      })
+    };
+  }
+
+  function drawPiMetricsCharts(viewKey = 'settings') {
+    // 숨김 탭(display: none)에서 그리면 캔버스 폭이 0이 되므로 이 탭이 보일 때만 그립니다
+    if (!piMetricsViewActive(viewKey)) return;
+    const view = PI_METRICS_VIEWS[viewKey];
+    if (!view || !view.canvasTemp) return;
+    const data = piMetricsData;
+    if (!data) return;
+    const points = data.points || [];
+    const cur = data.current || {};
+    const emptyEl = document.getElementById(view.empty);
+    const chartsEl = document.getElementById(view.charts);
+    const hasAny = points.some((p) => p.available !== false || piHasMetric(p)) || piHasMetric(cur) || cur.available;
+    if (!points.length || !hasAny) {
+      if (chartsEl) chartsEl.style.display = 'none';
+      if (emptyEl) {
+        emptyEl.hidden = false;
+        emptyEl.textContent = points.length ? '라즈베리파이 측정값을 찾을 수 없습니다.' : '아직 수집된 라즈베리파이 샘플이 없습니다.';
       }
       return;
     }
+    if (emptyEl) emptyEl.hidden = true;
+    if (chartsEl) chartsEl.style.display = '';
+    const canvasT = document.getElementById(view.canvasTemp);
+    if (!canvasT) return;
+    piChartPoints = points;
+    const labels = points.map(piTimeLabel);
+    const temps = piSeries(points, 'temp_c');
+    const cpus = piSeries(points, 'cpu_pct');
+    const thr = points.map((p) => (p.throttled_now === true ? 1 : p.throttled_now === false ? 0 : null));
+    const power = piSeries(points, 'power_w');
+    const volts = piSeries(points, 'ext5v_v');
+    const netRx = piSeries(points, 'net_rx_kbps');
+    const netTx = piSeries(points, 'net_tx_kbps');
+    const diskRead = piSeries(points, 'disk_read_mbs');
+    const diskWrite = piSeries(points, 'disk_write_mbs');
+    const hasPmic = points.some((p) => (p.power_w !== null && p.power_w !== undefined) || (p.ext5v_v !== null && p.ext5v_v !== undefined))
+      || (cur.power_w !== null && cur.power_w !== undefined) || (cur.ext5v_v !== null && cur.ext5v_v !== undefined);
+    const powerBlock = view.powerBlock ? document.getElementById(view.powerBlock) : null;
+    const powerNote = view.powerNote ? document.getElementById(view.powerNote) : null;
+    if (viewKey === 'settings') {
+      if (hasPmic) {
+        if (powerBlock) powerBlock.style.display = '';
+        if (powerNote) powerNote.hidden = true;
+      } else {
+        if (powerBlock) powerBlock.style.display = 'none';
+        if (powerNote) {
+          powerNote.hidden = false;
+          powerNote.textContent = '이 기기에서는 PMIC 전력·입력 전압(EXT5V_V)을 읽을 수 없습니다. (라즈베리파이 5 전용)';
+        }
+      }
+    } else if (powerNote) {
+      powerNote.hidden = hasPmic;
+      if (!hasPmic) powerNote.textContent = 'PMIC 전력·입력 전압(EXT5V_V)은 라즈베리파이 5에서만 읽을 수 있습니다. (쓰로틀 그래프만 표시)';
+    }
+    const nums = temps.filter((v) => v !== null);
+    const yMin = nums.length ? Math.max(0, Math.floor(Math.min(...nums) - 4)) : 30;
+    const yMax = nums.length ? Math.max(Math.ceil(Math.max(...nums) + 4), 85) : 85;
+    const threshold = temps.map((v) => (v === null ? null : 80));
 
     // 처음 그릴 때는 한 프레임 기다려 탭이 보인 뒤의 컨테이너 최종 폭으로 캔버스를 만듭니다
     if (piMetricsRaf) cancelAnimationFrame(piMetricsRaf);
     piMetricsRaf = requestAnimationFrame(() => {
       piMetricsRaf = null;
       if (!piMetricsViewActive(viewKey) || !piMetricsData) return;
-      if (!piTempChart) {
-        piTempChart = new Chart(canvasT, {
-          type: 'line',
-          data: {
-            labels,
-            datasets: [
-              {
-                label: 'CPU 온도', data: temps, borderColor: '#2563eb', borderWidth: 2,
-                backgroundColor: 'rgba(37, 99, 235, 0.08)', fill: true, tension: 0.3,
-                pointRadius: 0, pointHitRadius: 8, spanGaps: true,
-                segment: { borderColor: (ctx) => { const v = ctx.p1.parsed.y; return v >= 80 ? '#dc2626' : v >= 70 ? '#f59e0b' : '#2563eb'; } }
-              },
-              {
-                label: '80°C 기준선', data: threshold, borderColor: 'rgba(220, 38, 38, 0.65)', borderWidth: 1,
-                borderDash: [5, 4], pointRadius: 0, pointHitRadius: 0, fill: false, tension: 0
-              }
-            ]
-          },
-          options: {
-            responsive: true,
-            maintainAspectRatio: true,
-            animation: false,
-            animations: { colors: false, x: false, y: false },
-            transitions: { resize: { animation: { duration: 0 } } },
-            interaction: { mode: 'index', intersect: false },
-            plugins: {
-              legend: { display: false },
-              tooltip: {
-                filter: (item) => item.datasetIndex === 0,
-                callbacks: {
-                  title: (items) => items.length ? (piTimeLabel(piChartPoints[items[0].dataIndex]) || '') : '',
-                  label: (ctx) => `CPU ${Number(ctx.parsed.y).toFixed(1)}°C`
-                }
-              }
-            },
-            scales: {
-              x: { ticks: { maxTicksLimit: 6, autoSkip: true, maxRotation: 0 } },
-              y: { min: yMin, max: yMax, ticks: { callback: (v) => `${v}°C` } }
-            }
-          }
-        });
-        state.temp = piTempChart;
-      }
-      if (!piThrottleChart) {
-        piThrottleChart = new Chart(canvasH, {
-          type: 'line',
-          data: {
-            labels,
-            datasets: [{
-              label: '쓰로틀', data: thr, stepped: 'middle', borderColor: '#f97316', borderWidth: 2,
-              backgroundColor: 'rgba(249, 115, 22, 0.14)', fill: 'origin',
-              pointRadius: 0, pointHitRadius: 8, spanGaps: true
-            }]
-          },
-          options: {
-            responsive: true,
-            maintainAspectRatio: true,
-            animation: false,
-            animations: { colors: false, x: false, y: false },
-            transitions: { resize: { animation: { duration: 0 } } },
-            interaction: { mode: 'index', intersect: false },
-            plugins: {
-              legend: { display: false },
-              tooltip: {
-                callbacks: {
-                  title: (items) => items.length ? (piTimeLabel(piChartPoints[items[0].dataIndex]) || '') : '',
-                  label: (ctx) => piThrottleText(piChartPoints[ctx.dataIndex])
-                }
-              }
-            },
-            scales: {
-              x: { ticks: { maxTicksLimit: 5, autoSkip: true, maxRotation: 0 } },
-              y: { min: 0, max: 1, ticks: { stepSize: 1, callback: (v) => (v === 1 ? '제한' : '정상') } }
-            }
-          }
-        });
-        state.throttle = piThrottleChart;
-      }
-      if (hasPmic && canvasP && !piPowerChart) {
-        piPowerChart = createPowerChart();
-        state.power = piPowerChart;
+      const state = piChartState[viewKey];
+      piCreateOrUpdateChart(state, 'temp', canvasT, piTempChartConfig(labels, temps, cpus, threshold, yMin, yMax));
+      const canvasNet = document.getElementById(view.canvasNet);
+      piCreateOrUpdateChart(state, 'net', canvasNet, piNetChartConfig(labels, netRx, netTx));
+      const canvasDisk = document.getElementById(view.canvasDisk);
+      piCreateOrUpdateChart(state, 'disk', canvasDisk, piDiskChartConfig(labels, diskRead, diskWrite));
+      if (viewKey === 'settings') {
+        const canvasH = document.getElementById(view.canvasThrottle);
+        piCreateOrUpdateChart(state, 'throttle', canvasH, piThrottleChartConfig(labels, thr));
+        if (hasPmic) {
+          const canvasP = document.getElementById(view.canvasPower);
+          piCreateOrUpdateChart(state, 'power', canvasP, piPowerChartConfig(labels, power, volts));
+        }
+      } else {
+        const canvasTP = document.getElementById(view.canvasThrottlePower);
+        piCreateOrUpdateChart(state, 'throttlePower', canvasTP, piThrottlePowerChartConfig(labels, thr, power, volts, hasPmic));
       }
     });
   }
