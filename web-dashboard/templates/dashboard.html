@@ -6731,8 +6731,9 @@
     const btn = document.querySelector(`.photo-overlaps .photo-recheck-btn[data-index="${i}"]`);
     if (btn) { btn.disabled = true; btn.textContent = '🔄 확인 중…'; }
     let data;
+    const sens = photoSensitiveOn() ? '?show_sensitive=1' : '';
     try {
-      const { resp, data: body } = await adminSend('/api/photos/folder-overlaps/recheck', {
+      const { resp, data: body } = await adminSend(`/api/photos/folder-overlaps/recheck${sens}`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ media_id: o.media_id, dirs: [o.a, o.b], limit: 30 }),
       }, '폴더 겹침을 다시 확인하려면 관리자 로그인이 필요합니다.');
