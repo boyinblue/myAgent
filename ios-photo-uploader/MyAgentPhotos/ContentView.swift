@@ -5,9 +5,33 @@ struct ContentView: View {
     @EnvironmentObject var uploader: Uploader
     @EnvironmentObject var settings: AppSettings
     @EnvironmentObject var network: NetworkMonitor
+    @StateObject private var recorder = VoiceRecorder.shared
     @State private var showSettings = false
+    @State private var selectedTab = 0
 
     var body: some View {
+        TabView(selection: $selectedTab) {
+            transferTab
+                .tabItem { Label("전송", systemImage: "photo.on.rectangle.angled") }
+                .tag(0)
+            VoiceRecordView(recorder: recorder)
+                .tabItem { Label("녹음", systemImage: "mic.fill") }
+                .tag(1)
+        }
+        .onOpenURL { url in handleDeepLink(url) }
+    }
+
+    /// 홈 화면 `🎙 빠른 녹음` 위젯(`myagentphotos://record`) → 녹음 탭으로 전환하고 즉시 녹음 시작.
+    /// 이미 녹음 중이면 VoiceRecorder.startRecording() 이 중복 시작을 무시합니다.
+    private func handleDeepLink(_ url: URL) {
+        guard url.scheme?.lowercased() == "myagentphotos" else { return }
+        let target = (url.host ?? "") + url.path
+        guard target.lowercased().contains("record") else { return }
+        selectedTab = 1
+        recorder.startRecording()
+    }
+
+    private var transferTab: some View {
         NavigationStack {
             List {
                 if !uploader.isAuthorized {

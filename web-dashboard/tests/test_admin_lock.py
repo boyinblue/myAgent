@@ -10,6 +10,7 @@
   - POST /api/auth/login, POST /api/auth/logout, POST /api/admin/login, POST /api/admin/logout : 로그인 자체
   - POST /api/photos/impressions, POST /api/photos/<id>/click : 열람하며 자동으로 쌓는 노출·클릭 수
   - /api/phone/... : 아이폰 앱 전용 기기 토큰 인증 체계
+  - POST /api/voice/upload : 아이폰 앱 음성 업로드 — 기기 토큰(PHONE_UPLOAD_TOKEN) 또는 로그인 사용자 허용 (삭제는 관리자 전용)
   (POST /api/admin/restart · /api/admin/restart-service · /api/admin/sensitive/unlock 모두 관리자 전용으로 잠금)
 
 실행: python3 -m unittest discover -s web-dashboard/tests -v
@@ -43,12 +44,16 @@ READ_SIDE_EFFECT_ENDPOINTS = {"/api/photos/impressions", "/api/photos/<int:photo
 # 로그인한 사용자 누구나 등록할 수 있는 사용자 의견(2026-12-20 VOC → GitHub 이슈 자동 생성 요청)
 # — 설정 변경(PUT /api/voc/config)·재등록(POST /api/voc/<voc_id>/retry)은 관리자 전용으로 남습니다.
 USER_ALLOWED_ENDPOINTS = {"/api/voc"}
+# 아이폰 앱 음성 업로드 — /api/phone/... 처럼 기기 토큰(Bearer PHONE_UPLOAD_TOKEN) 또는 로그인 사용자 허용.
+# 같은 경로의 DELETE /api/voice/<voice_id> 는 관리자 전용으로 그대로 잠깁니다.
+VOICE_UPLOAD_ENDPOINTS = {"/api/voice/upload"}
 
 
 def _concrete(path):
     """URL 규칙을 실제 경로로 (photo_id·file_id·event_id 등은 1, day 는 DAY)."""
     path = re.sub(r"<(?:int:)?photo_id>", "1", path)
     path = re.sub(r"<int:(?:file_id|event_id|post_id|user_id|person_id|face_id|rule_id)>", "1", path)
+    path = re.sub(r"<(?:int:)?voice_id>", "1", path)
     path = re.sub(r"<day>", DAY, path)
     return path
 
@@ -151,6 +156,8 @@ class AdminLockTest(unittest.TestCase):
                 continue   # /api/voc 의 POST 만 로그인 사용자 허용 (PUT·retry 는 아래에서 계속 검사)
             if rule.startswith("/api/phone/"):
                 continue   # 아이폰 앱 전용 기기 토큰 인증 체계
+            if rule in VOICE_UPLOAD_ENDPOINTS:
+                continue   # 아이폰 앱 음성 업로드 — 기기 토큰/로그인 사용자 허용 (DELETE 는 아래에서 계속 검사)
             path = _concrete(rule)
             for method in sorted(methods):
                 with self.subTest(method=method, rule=rule):
@@ -166,6 +173,7 @@ class AdminLockTest(unittest.TestCase):
         """요청에서 특히 꼽은 대상들이 빠짐없이 잠겼는지 이름으로 한 번 더 확인합니다."""
         locked = {rule for rule, _ in self.mutating_rules() if rule not in LOGIN_ENDPOINTS
                   and rule not in READ_SIDE_EFFECT_ENDPOINTS and rule not in USER_ALLOWED_ENDPOINTS
+                  and rule not in VOICE_UPLOAD_ENDPOINTS
                   and not rule.startswith("/api/phone/")}
         for must in (
             "/api/day-notes/<day>",
@@ -201,6 +209,7 @@ class AdminLockTest(unittest.TestCase):
             "/api/history/events/<int:event_id>",
             "/api/history/people",
             "/api/office/call",
+            "/api/voice/<voice_id>",
             "/api/disks",
             "/api/trigger-crawl",
             "/api/toggle-hide",
@@ -249,6 +258,18 @@ class AdminLockTest(unittest.TestCase):
             self.assertEqual(resp.status_code, 401)   # 관리자 403 이 아니라 기기 토큰 401
             resp = self.call("get", "/api/phone/ping", headers={"Authorization": "Bearer wrong"})
             self.assertEqual(resp.status_code, 401)
+
+    def test_voice_upload_uses_device_token_or_login_but_delete_stays_admin_only(self):
+        self.make_admin(False)
+        # 로컬 모드가 아닌 상태(기기 토큰 없음)에서는 관리자 403 이 아니라 401 기기 토큰 오류
+        with mock.patch.dict(os.environ, {"DASHBOARD_LOCAL_MODE": "0", "PHONE_UPLOAD_TOKEN": "0123456789abcdef-token"}):
+            resp = self.client.post("/api/voice/upload", environ_base={"REMOTE_ADDR": "203.0.113.10"})
+        self.assertEqual(resp.status_code, 401)
+        self.assertNotEqual((resp.get_json() or {}).get("code"), "admin_required")
+        # 삭제는 비관리자에게 403 admin_required
+        resp = self.call("delete", "/api/voice/1")
+        self.assertEqual(resp.status_code, 403)
+        self.assertEqual((resp.get_json() or {}).get("code"), "admin_required")
 
     # ---- 3. 열람(GET)은 비관리자도 그대로 ----
 

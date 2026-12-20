@@ -7,6 +7,9 @@ enum WidgetShared {
     static let defaultExternalURL = "https://angelia-nonpapistic-interregionally.ngrok-free.dev"
     static let officeWidgetKind = "MyAgentOfficeWidget"
     static let photoWidgetKind = "MyAgentPhotoWidget"
+    static let recordWidgetKind = "MyAgentRecordWidget"
+    /// 홈 화면 ‘🎙 빠른 녹음’ 위젯이 여는 딥링크 (앱이 열리자마자 녹음 시작)
+    static let recordDeepLink = "myagentphotos://record"
 
     /// App Group 이름 후보.
     /// Sideloadly·SideStore 같은 서명 도구는 무료 Apple ID 에서 App Group 이름을 팀 ID 를 붙여 다시 등록하고

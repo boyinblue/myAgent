@@ -56,10 +56,14 @@ targets:
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         NSPhotoLibraryUsageDescription: 사진 보관함의 사진을 myAgent 서버로 백업하려면 전체 사진 접근 권한이 필요합니다.
+        NSMicrophoneUsageDescription: 음성 메모를 녹음해 내 myAgent 서버로 전송하기 위해 마이크 권한이 필요합니다.
         NSLocalNetworkUsageDescription: 집 와이파이 안의 myAgent 서버(라즈베리파이)로 사진을 보냅니다.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true   # http://192.168.x.x 같은 집 안 주소 허용 (외부 주소는 https 필요)
-        UIBackgroundModes: [fetch, processing]
+        UIBackgroundModes: [fetch, processing, audio]
+        CFBundleURLTypes:
+          - CFBundleURLName: com.myagent.photos
+            CFBundleURLSchemes: [myagentphotos]   # 위젯 딥링크 myagentphotos://record → 즉시 녹음 시작
         BGTaskSchedulerPermittedIdentifiers:
           - com.myagent.photos.sync
           - com.myagent.photos.refresh

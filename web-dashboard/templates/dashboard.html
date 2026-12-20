@@ -536,6 +536,9 @@
     .photo-review-meta { color: #64748b; font-size: 12px; flex: 1 1 120px; }
     .photo-review-head button, .photo-review-bar button { font-size: 12px; padding: 4px 10px; background: #fff; color: #334155; border: 1px solid #cbd5e1; border-radius: 6px; cursor: pointer; }
     .photo-review-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0 8px; }
+    .photo-review-pager { display: flex; align-items: center; justify-content: center; gap: 10px; margin-top: 8px; font-size: 12px; color: #475569; }
+    .photo-review-pager button { font-size: 12px; padding: 4px 10px; background: #fff; color: #334155; border: 1px solid #cbd5e1; border-radius: 6px; cursor: pointer; }
+    .photo-review-pager button:disabled { opacity: 0.45; cursor: not-allowed; }
     .photo-review-bar button.photo-review-primary { background: #d97706; color: #fff; border: none; font-weight: 600; }
     .photo-review-bar button:disabled { opacity: 0.5; cursor: not-allowed; }
     .photo-review-hint { color: #64748b; font-size: 12px; margin: 0 0 6px; }
@@ -2742,12 +2745,13 @@
             </div>
             <p class="photo-review-hint">예전에 AI 분석이 사람이 안 찍혔다고 해서 자동으로 풀었던 민감 사진입니다. 다시 잠글 사진을 골라 복구하거나, 더 볼 필요 없으면 <b>검토 완료 (목록에서 빼기)</b>로 목록에서 뺍니다.</p>
             <div class="photo-review-bar">
-              <button type="button" onclick="selectAllSensitiveReview('restore', true)">전체 선택</button>
-              <button type="button" onclick="selectAllSensitiveReview('restore', false)">전체 해제</button>
+              <button type="button" title="현재 페이지의 사진만 선택합니다" onclick="selectAllSensitiveReview('restore', true)">이 페이지 전체 선택</button>
+              <button type="button" title="현재 페이지의 선택을 해제합니다" onclick="selectAllSensitiveReview('restore', false)">이 페이지 전체 해제</button>
               <button type="button" id="photoRestoreApply" class="photo-review-primary" onclick="applyRestoreSensitive()" disabled>선택한 사진 다시 잠그기</button>
               <button type="button" id="photoRestoreDismiss" onclick="applyAutoUnmarkedDismiss()" disabled>검토 완료 (목록에서 빼기)</button>
             </div>
             <div class="photo-review-list" id="photoRestoreList"></div>
+            <div class="photo-review-pager" id="photoRestorePager"></div>
           </div>
           <div class="photo-review-block">
             <div class="photo-review-head">
@@ -9600,8 +9604,9 @@
   // 2) 사람이 안 찍힌 민감 사진은 관리자에게 추천만 하고, 관리자가 고른 사진만 해제 승인 · '유지'는 추천 제외
   // 목록·경로·설명·썸네일은 관리자에게만 보입니다 (서버도 관리자인지 확인합니다).
   const SENSITIVE_REVIEW_PAGE = 50;
+  const RESTORE_PAGE_SIZE = 5;   // 🔄 자동 해제된 민감 사진 복구 목록은 한 페이지에 5장씩
   const sensitiveReview = {
-    restore: { items: [], loaded: false, loading: false },
+    restore: { items: [], loaded: false, loading: false, page: 1 },
     cand: { items: [], total: 0, loaded: false, loading: false },
   };
 
@@ -9615,10 +9620,48 @@
     return `/api/photos/${photoId}/image?size=s&show_sensitive=1`;
   }
 
-  function clearSensitiveReview() {
-    sensitiveReview.restore = { items: [], loaded: false, loading: false };
+  function resetSensitiveReview() {
+    sensitiveReview.restore = { items: [], loaded: false, loading: false, page: 1 };
     sensitiveReview.cand = { items: [], total: 0, loaded: false, loading: false };
     if (document.getElementById('photoSensitiveReviewBox')) renderSensitiveReview();
+  }
+
+  function clearSensitiveReview() {
+    resetSensitiveReview();
+  }
+
+  // 🔄 복구(restore) 목록 페이지 계산 — 5장씩, 범위를 벗어난 페이지는 마지막 유효 페이지로 보정
+  function restorePageCount(r) {
+    return Math.max(1, Math.ceil((r.items || []).length / RESTORE_PAGE_SIZE));
+  }
+
+  function clampRestorePage(r) {
+    const pages = restorePageCount(r);
+    r.page = Math.min(Math.max(1, Number(r.page) || 1), pages);
+    return r.page;
+  }
+
+  function restorePageItems(r) {
+    const page = clampRestorePage(r);
+    const start = (page - 1) * RESTORE_PAGE_SIZE;
+    return (r.items || []).slice(start, start + RESTORE_PAGE_SIZE);
+  }
+
+  function setSensitiveReviewPage(kind, page) {
+    if (kind !== 'restore') return;
+    sensitiveReview.restore.page = Number(page) || 1;
+    clampRestorePage(sensitiveReview.restore);
+    renderSensitiveReview();
+  }
+
+  function restorePagerHtml(r) {
+    const total = (r.items || []).length;
+    if (total <= RESTORE_PAGE_SIZE) return '';
+    const pages = restorePageCount(r);
+    const page = clampRestorePage(r);
+    return `<button type="button" onclick="setSensitiveReviewPage('restore', ${page - 1})" ${page <= 1 ? 'disabled' : ''}>‹ 이전</button>`
+      + `<span class="photo-review-pager-info">${page} / ${pages} 페이지 (총 ${total}건)</span>`
+      + `<button type="button" onclick="setSensitiveReviewPage('restore', ${page + 1})" ${page >= pages ? 'disabled' : ''}>다음 ›</button>`;
   }
 
   async function loadSensitiveReview() {
@@ -9659,6 +9702,7 @@
 
   function renderSensitiveReview() {
     const restoreList = document.getElementById('photoRestoreList');
+    const restorePager = document.getElementById('photoRestorePager');
     const candList = document.getElementById('photoUnmarkCandidatesList');
     if (!restoreList || !candList) return;
     const restoreMeta = document.getElementById('photoRestoreMeta');
@@ -9667,6 +9711,7 @@
     const more = document.getElementById('photoUnmarkMoreBtn');
     const unlocked = sensitiveReviewUnlocked();
     const r = sensitiveReview.restore, c = sensitiveReview.cand;
+    if (unlocked && r.loaded) clampRestorePage(r);
 
     if (countEl) {
       const parts = [];
@@ -9674,20 +9719,26 @@
       if (unlocked && c.loaded) parts.push(`해제 추천 ${Number(c.total).toLocaleString()}장`);
       countEl.textContent = parts.length ? '· ' + parts.join(' · ') : '';
     }
-    if (restoreMeta) restoreMeta.textContent = unlocked && r.loaded ? `${r.items.length}장` : '';
+    if (restoreMeta) restoreMeta.textContent = unlocked && r.loaded
+      ? (r.items.length > RESTORE_PAGE_SIZE
+          ? `${r.items.length}장 · ${Math.min(r.page, restorePageCount(r))}/${restorePageCount(r)}페이지`
+          : `${r.items.length}장`)
+      : '';
     if (candMeta) candMeta.textContent = unlocked && c.loaded
       ? `추천 ${Number(c.total).toLocaleString()}장 · ${c.items.length}장 표시` : '';
 
     if (!unlocked) {
       const msg = '<p class="photo-review-empty">관리자로 로그인하면 불러옵니다.</p>';
       restoreList.innerHTML = msg;
+      if (restorePager) restorePager.innerHTML = '';
       candList.innerHTML = msg;
       if (more) more.style.display = 'none';
     } else {
       restoreList.innerHTML = r.loading ? '<p class="photo-review-empty">불러오는 중…</p>'
         : !r.loaded ? '<p class="photo-review-empty">🔄 불러오기를 누르면 예전에 자동으로 풀린 사진을 찾습니다.</p>'
         : !r.items.length ? '<p class="photo-review-empty">남은 검토 대상이 없습니다.</p>'
-        : r.items.map((it) => sensitiveReviewItemHtml('restore', it)).join('');
+        : restorePageItems(r).map((it) => sensitiveReviewItemHtml('restore', it)).join('');
+      if (restorePager) restorePager.innerHTML = unlocked && r.loaded ? restorePagerHtml(r) : '';
       candList.innerHTML = c.loading && !c.items.length ? '<p class="photo-review-empty">불러오는 중…</p>'
         : !c.loaded ? '<p class="photo-review-empty">🔄 불러오기를 누르면 관리자 승인을 기다리는 민감 해제 추천을 찾습니다.</p>'
         : !c.items.length ? '<p class="photo-review-empty">남은 검토 대상이 없습니다.</p>'
@@ -9726,7 +9777,9 @@
     const done = new Set(shas || []);
     const before = store.items.length;
     store.items = store.items.filter((it) => !done.has(it.sha256));
-    if (kind === 'cand') {
+    if (kind === 'restore') {
+      clampRestorePage(store);   // 현재 페이지가 범위를 벗어나면 마지막 유효 페이지로 자동 보정
+    } else {
       const removed = totalDelta != null ? Number(totalDelta) : (before - store.items.length);
       store.total = Math.max(0, Number(store.total || 0) - Math.max(0, removed));
     }
@@ -9740,6 +9793,7 @@
   }
 
   function selectAllSensitiveReview(kind, on) {
+    // 복구(restore) 목록은 현재 페이지에 보이는 5장만 선택/해제합니다
     const listId = kind === 'restore' ? 'photoRestoreList' : 'photoUnmarkCandidatesList';
     const list = document.getElementById(listId);
     if (!list) return;
@@ -9757,10 +9811,10 @@
       const resp = await fetch('/api/photos/sensitive/auto-unmarked', { cache: 'no-store' });
       const data = await readApiJson(resp);
       if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-      sensitiveReview.restore = { items: data.items || [], loaded: true, loading: false };
+      sensitiveReview.restore = { items: data.items || [], loaded: true, loading: false, page: 1 };
       renderSensitiveReview();
     } catch (e) {
-      sensitiveReview.restore = { items: [], loaded: true, loading: false };
+      sensitiveReview.restore = { items: [], loaded: true, loading: false, page: 1 };
       renderSensitiveReview();
       const list = document.getElementById('photoRestoreList');
       if (list) list.innerHTML = `<p class="photo-review-empty" style="color:#b91c1c;">불러오지 못했습니다: ${escapeHtml(e.message)}</p>`;
