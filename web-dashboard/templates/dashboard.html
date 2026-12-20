@@ -4068,11 +4068,27 @@
     return keys.some((k) => piNum(p[k]) !== null) || !!(p.flags && p.flags.length);
   }
 
+  function piPad2(n) { return String(n).padStart(2, '0'); }
+
+  // 툴팁 제목용 전체 시각(MM-DD HH:MM, 24시간제)
   function piTimeLabel(sample) {
     if (!sample || !sample.t) return '';
     const at = new Date(sample.t);
     if (isNaN(at.getTime())) return '';
-    return at.toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
+    return `${piPad2(at.getMonth() + 1)}-${piPad2(at.getDate())} ${piPad2(at.getHours())}:${piPad2(at.getMinutes())}`;
+  }
+
+  // X축 눈금용 시각: HH:MM만 표시하고, 날짜가 바뀌는 첫 샘플만 MM-DD HH:MM으로 날짜를 함께 표시
+  function piAxisTimeLabel(sample, prevSample) {
+    if (!sample || !sample.t) return '';
+    const at = new Date(sample.t);
+    if (isNaN(at.getTime())) return '';
+    const time = `${piPad2(at.getHours())}:${piPad2(at.getMinutes())}`;
+    const prev = prevSample && prevSample.t ? new Date(prevSample.t) : null;
+    const sameDay = prev && !isNaN(prev.getTime())
+      && prev.getFullYear() === at.getFullYear() && prev.getMonth() === at.getMonth() && prev.getDate() === at.getDate();
+    if (sameDay) return time;
+    return `${piPad2(at.getMonth() + 1)}-${piPad2(at.getDate())} ${time}`;
   }
 
   function piThrottleText(sample) {
@@ -4254,7 +4270,24 @@
     const legendLabels = { boxWidth: 10, font: { size: 10 } };
     if (opts.legendFilter) legendLabels.filter = opts.legendFilter;
     const legend = opts.legend === false ? false : { display: true, labels: legendLabels };
-    const scales = { x: { ticks: { maxTicksLimit: opts.xTicks || 6, autoSkip: true, maxRotation: 0 } } };
+    // X축 시간 라벨 겹침 방지: 좁은 2열 카드(Dashboard)는 최대 5개, 넓은 설정 탭 카드는 7개까지만 가로로 표시
+    const compact = opts.compact === true;
+    const xTicks = {
+      autoSkip: true,
+      maxTicksLimit: opts.xTicks || (compact ? 5 : 7),
+      autoSkipPadding: 14,
+      maxRotation: 0,
+      minRotation: 0,
+      padding: 4,
+      font: { size: 10 },
+      callback: function tickLabel(value) {
+        const raw = (this && typeof this.getLabelForValue === 'function') ? this.getLabelForValue(value) : value;
+        const text = String(raw === null || raw === undefined ? '' : raw);
+        // 날짜가 붙은 눈금(MM-DD HH:MM)은 그대로, 나머지는 HH:MM만
+        return text.length > 5 && text.includes(' ') ? text : text.slice(-5);
+      },
+    };
+    const scales = { x: { ticks: xTicks } };
     if (opts.scales) {
       Object.keys(opts.scales).forEach((axis) => { scales[axis] = opts.scales[axis]; });
     }
@@ -4302,7 +4335,7 @@
     return chart;
   }
 
-  function piTempChartConfig(labels, temps, cpus, threshold, yMin, yMax) {
+  function piTempChartConfig(labels, temps, cpus, threshold, yMin, yMax, compact) {
     return {
       type: 'line',
       data: {
@@ -4326,6 +4359,7 @@
         ]
       },
       options: piBaseChartOptions({
+        compact: compact,
         filter: (item) => item.datasetIndex !== 2,
         legendFilter: (item) => item.text !== '80°C 기준선',
         label: (ctx) => {
@@ -4341,7 +4375,7 @@
     };
   }
 
-  function piNetChartConfig(labels, netRx, netTx) {
+  function piNetChartConfig(labels, netRx, netTx, compact) {
     return {
       type: 'line',
       data: {
@@ -4360,13 +4394,14 @@
         ]
       },
       options: piBaseChartOptions({
+        compact: compact,
         label: (ctx) => `${ctx.datasetIndex === 0 ? 'RX' : 'TX'} ${Number(ctx.parsed.y).toFixed(1)} KB/s`,
         scales: { y: { beginAtZero: true, title: { display: true, text: 'KB/s', font: { size: 10 } }, ticks: { callback: (v) => `${v}` } } }
       })
     };
   }
 
-  function piDiskChartConfig(labels, diskRead, diskWrite) {
+  function piDiskChartConfig(labels, diskRead, diskWrite, compact) {
     return {
       type: 'line',
       data: {
@@ -4385,13 +4420,14 @@
         ]
       },
       options: piBaseChartOptions({
+        compact: compact,
         label: (ctx) => `${ctx.datasetIndex === 0 ? 'Read' : 'Write'} ${Number(ctx.parsed.y).toFixed(2)} MB/s`,
         scales: { y: { beginAtZero: true, title: { display: true, text: 'MB/s', font: { size: 10 } }, ticks: { callback: (v) => `${v}` } } }
       })
     };
   }
 
-  function piThrottleChartConfig(labels, thr) {
+  function piThrottleChartConfig(labels, thr, compact) {
     return {
       type: 'line',
       data: {
@@ -4403,15 +4439,15 @@
         }]
       },
       options: piBaseChartOptions({
+        compact: compact,
         legend: false,
-        xTicks: 5,
         label: (ctx) => piThrottleText(piChartPoints[ctx.dataIndex]),
         scales: { y: { min: 0, max: 1, ticks: { stepSize: 1, callback: (v) => (v === 1 ? '제한' : '정상') } } }
       })
     };
   }
 
-  function piPowerChartConfig(labels, power, volts) {
+  function piPowerChartConfig(labels, power, volts, compact) {
     return {
       type: 'line',
       data: {
@@ -4430,6 +4466,7 @@
         ]
       },
       options: piBaseChartOptions({
+        compact: compact,
         label: (ctx) => ctx.datasetIndex === 0
           ? `전력 ${Number(ctx.parsed.y).toFixed(2)}W (USB 외장기기 제외)`
           : `EXT5V ${Number(ctx.parsed.y).toFixed(3)}V`,
@@ -4441,7 +4478,7 @@
     };
   }
 
-  function piThrottlePowerChartConfig(labels, thr, power, volts, hasPmic) {
+  function piThrottlePowerChartConfig(labels, thr, power, volts, hasPmic, compact) {
     const datasets = [{
       label: '쓰로틀', data: thr, yAxisID: 'yThr', stepped: 'middle', borderColor: '#f97316', borderWidth: 2,
       backgroundColor: 'rgba(249, 115, 22, 0.10)', fill: false,
@@ -4470,6 +4507,7 @@
       type: 'line',
       data: { labels, datasets },
       options: piBaseChartOptions({
+        compact: compact,
         label: (ctx) => {
           const yAxisID = ctx.dataset.yAxisID;
           if (yAxisID === 'yThr') return piThrottleText(piChartPoints[ctx.dataIndex]);
@@ -4506,7 +4544,8 @@
     const canvasT = document.getElementById(view.canvasTemp);
     if (!canvasT) return;
     piChartPoints = points;
-    const labels = points.map(piTimeLabel);
+    const labels = points.map((p, i) => piAxisTimeLabel(p, i ? points[i - 1] : null));
+    const compact = viewKey === 'home';
     const temps = piSeries(points, 'temp_c');
     const cpus = piSeries(points, 'cpu_pct');
     const thr = points.map((p) => (p.throttled_now === true ? 1 : p.throttled_now === false ? 0 : null));
@@ -4546,21 +4585,21 @@
       piMetricsRaf = null;
       if (!piMetricsViewActive(viewKey) || !piMetricsData) return;
       const state = piChartState[viewKey];
-      piCreateOrUpdateChart(state, 'temp', canvasT, piTempChartConfig(labels, temps, cpus, threshold, yMin, yMax));
+      piCreateOrUpdateChart(state, 'temp', canvasT, piTempChartConfig(labels, temps, cpus, threshold, yMin, yMax, compact));
       const canvasNet = document.getElementById(view.canvasNet);
-      piCreateOrUpdateChart(state, 'net', canvasNet, piNetChartConfig(labels, netRx, netTx));
+      piCreateOrUpdateChart(state, 'net', canvasNet, piNetChartConfig(labels, netRx, netTx, compact));
       const canvasDisk = document.getElementById(view.canvasDisk);
-      piCreateOrUpdateChart(state, 'disk', canvasDisk, piDiskChartConfig(labels, diskRead, diskWrite));
+      piCreateOrUpdateChart(state, 'disk', canvasDisk, piDiskChartConfig(labels, diskRead, diskWrite, compact));
       if (viewKey === 'settings') {
         const canvasH = document.getElementById(view.canvasThrottle);
-        piCreateOrUpdateChart(state, 'throttle', canvasH, piThrottleChartConfig(labels, thr));
+        piCreateOrUpdateChart(state, 'throttle', canvasH, piThrottleChartConfig(labels, thr, compact));
         if (hasPmic) {
           const canvasP = document.getElementById(view.canvasPower);
-          piCreateOrUpdateChart(state, 'power', canvasP, piPowerChartConfig(labels, power, volts));
+          piCreateOrUpdateChart(state, 'power', canvasP, piPowerChartConfig(labels, power, volts, compact));
         }
       } else {
         const canvasTP = document.getElementById(view.canvasThrottlePower);
-        piCreateOrUpdateChart(state, 'throttlePower', canvasTP, piThrottlePowerChartConfig(labels, thr, power, volts, hasPmic));
+        piCreateOrUpdateChart(state, 'throttlePower', canvasTP, piThrottlePowerChartConfig(labels, thr, power, volts, hasPmic, compact));
       }
     });
   }

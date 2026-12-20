@@ -475,6 +475,29 @@ class TemplateWiringTest(unittest.TestCase):
         self.assertIn("stepped: 'middle'", TEMPLATE)
         self.assertNotIn("piTempChart.destroy()", TEMPLATE)
 
+    def test_pi_x_axis_time_labels_do_not_overlap(self):
+        options = self._fn("piBaseChartOptions")
+        self.assertIn("autoSkip: true,", options)
+        self.assertIn("maxTicksLimit: opts.xTicks || (compact ? 5 : 7),", options)
+        self.assertIn("autoSkipPadding: 14,", options)
+        self.assertIn("maxRotation: 0,", options)
+        self.assertIn("minRotation: 0,", options)
+        self.assertIn("font: { size: 10 },", options)
+        self.assertIn("typeof this.getLabelForValue === 'function'", options)
+        body = self._fn("drawPiMetricsCharts")
+        self.assertIn("const compact = viewKey === 'home';", body)
+        self.assertIn("piAxisTimeLabel(p, i ? points[i - 1] : null)", body)
+        time_label = self._fn("piTimeLabel")
+        self.assertNotIn("toLocaleTimeString", time_label)
+        self.assertIn("${piPad2(at.getHours())}:${piPad2(at.getMinutes())}", time_label)
+        axis_label = self._fn("piAxisTimeLabel")
+        self.assertIn("if (sameDay) return time;", axis_label)
+        self.assertIn("return `${piPad2(at.getMonth() + 1)}-${piPad2(at.getDate())} ${time}`;", axis_label)
+        for fn_name in ("piTempChartConfig", "piNetChartConfig", "piDiskChartConfig",
+                        "piThrottleChartConfig", "piPowerChartConfig", "piThrottlePowerChartConfig"):
+            self.assertIn("compact: compact,", self._fn(fn_name), fn_name)
+        self.assertNotIn("xTicks: 5", TEMPLATE)
+
     def test_pi_load_fetches_endpoint_and_fills_badges(self):
         body = self._fn("loadPiMetrics")
         self.assertIn("fetch('/api/health/pi-metrics')", body)
