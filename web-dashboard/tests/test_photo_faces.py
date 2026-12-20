@@ -18,11 +18,13 @@
 
 import hashlib
 import io
+import json
 import os
 import re
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -34,6 +36,13 @@ if str(WEB_DASHBOARD_DIR) not in sys.path:
     sys.path.insert(0, str(WEB_DASHBOARD_DIR))
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
+
+import esprima  # noqa: E402
+
+try:   # 있으면 실제 JS 를 실행해 안내 문구까지 확인합니다 (없으면 건너뜀)
+    import quickjs  # noqa: E402
+except Exception:   # pragma: no cover
+    quickjs = None
 
 import app as dashboard_app  # noqa: E402
 import photo_index as pix  # noqa: E402
@@ -59,6 +68,12 @@ def blend(i, j, w=0.05, n=DIM):
     v = axis(i, n)
     v[j] = w
     return pf.normalize_vec(v)
+
+
+def _js_eval_json(ctx, fn_name, obj):
+    """quickjs 컨텍스트에서 JS 함수에 JSON 객체를 넘겨 결과를 돌려받습니다."""
+    literal = json.dumps(json.dumps(obj, ensure_ascii=False))
+    return ctx.eval(f"{fn_name}(JSON.parse({literal}))")
 
 
 class PhotoFacesCoreTest(unittest.TestCase):
@@ -501,6 +516,53 @@ class PhotoFacesCoreTest(unittest.TestCase):
         self.assertFalse(st["available"])
         self.assertIn("error", st)
 
+    def test_scan_faces_calls_progress_callback_for_each_photo(self):
+        from PIL import Image
+        media_dir = Path(self.tmp.name) / "media"
+        media_dir.mkdir()
+        for i in range(3):
+            photo = self.add_photo(taken=f"{DAY}T12:0{i}:00")
+            rel = self.rows("SELECT rel_path FROM photo_files WHERE photo_id=?", (photo["id"],))[0]["rel_path"]
+            dest = media_dir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (48, 48), (20 * i, 40, 60)).save(dest, "JPEG")
+        events, logs = [], []
+
+        def detect_fn(jpeg, base_url, timeout=60, token=None):
+            return {"faces": [{"norm_bbox": [0.1, 0.1, 0.2, 0.2], "score": 0.9, "embedding": axis(0)}]}
+
+        conn = pix.connect(self.db_path)
+        try:
+            with mock.patch.object(pix, "_connected_roots", return_value={"SSD": media_dir}), \
+                 mock.patch.object(pf, "FACE_SCAN_STATE", Path(self.tmp.name) / "scanned.json"):
+                res = pf.scan_faces(conn, {"media": [{"name": "SSD", "path": str(media_dir)}]},
+                                    {"base_url": "http://127.0.0.1:8770/v1"}, limit=2, only_people=False,
+                                    log=logs.append, detect_fn=detect_fn, progress=events.append)
+        finally:
+            conn.close()
+        self.assertEqual(res["scanned"], 2)
+        self.assertEqual(res["faces"], 2)
+        self.assertEqual(len(events), 2)
+        self.assertEqual([e["done"] for e in events], [1, 2])
+        self.assertEqual([e["total"] for e in events], [2, 2])
+        self.assertEqual(events[-1]["faces"], 2)
+        self.assertEqual(events[-1]["matched"], 0)
+        self.assertEqual(events[-1]["failed"], 0)
+        self.assertFalse(events[-1]["stopped"])
+
+    def test_scan_faces_calls_progress_with_zero_total_when_no_candidates(self):
+        events = []
+        conn = pix.connect(self.db_path)
+        try:
+            with mock.patch.object(pf, "FACE_SCAN_STATE", Path(self.tmp.name) / "scanned.json"):
+                res = pf.scan_faces(conn, {"media": []}, {"base_url": "http://127.0.0.1:8770/v1"},
+                                    log=lambda *_: None, progress=events.append)
+        finally:
+            conn.close()
+        self.assertEqual(res["scanned"], 0)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["done"], 0)
+        self.assertEqual(events[0]["total"], 0)
 
 class PhotoFacesApiTest(unittest.TestCase):
     """실제 Flask test client 로 관리자 전용 /api/faces/* 와 얼굴 크롭을 확인합니다."""
@@ -518,6 +580,8 @@ class PhotoFacesApiTest(unittest.TestCase):
         conn.close()
         self._n = 0
         self.client = dashboard_app.app.test_client()
+        faces_api._reset_scan_state()
+        self.addCleanup(faces_api._reset_scan_state)
         for p in (
             mock.patch.object(photos, "_db", side_effect=self._fresh_db),
             mock.patch.object(faces_api, "CROP_CACHE_DIR", self.crop_dir),
@@ -527,6 +591,16 @@ class PhotoFacesApiTest(unittest.TestCase):
         ):
             p.start()
             self.addCleanup(p.stop)
+
+    def wait_scan_finished(self, timeout=3.0):
+        deadline = time.time() + timeout
+        st = None
+        while time.time() < deadline:
+            st = self.call("get", "/api/faces/status").get_json()
+            if not (st.get("scan") or {}).get("running"):
+                return st["scan"]
+            time.sleep(0.02)
+        self.fail(f"얼굴 스캔이 {timeout}초 안에 끝나지 않았습니다: {st and st.get('scan')}")
 
     def _fresh_db(self):
         conn = pix.connect(self.db_path)
@@ -603,6 +677,7 @@ class PhotoFacesApiTest(unittest.TestCase):
             ("get", "/api/faces/clusters", {}),
             ("get", "/api/faces/people", {}),
             ("get", f"/api/faces/crop/{fid}", {}),
+            ("post", "/api/faces/scan", {"json": {}}),
             ("post", "/api/faces/cluster", {"json": {}}),
             ("post", "/api/faces/assign", {"json": {"cluster_id": 1, "name": "선우"}}),
             ("patch", f"/api/faces/people/{person_id}", {"json": {"name": "박선우"}}),
@@ -655,6 +730,12 @@ class PhotoFacesApiTest(unittest.TestCase):
         self.assertEqual(st["cluster_count"], 0)
         self.assertEqual(st["remote_engine"]["model"], "buffalo_l")
         self.assertTrue(st["remote_engine"]["reachable"])
+        # 스캔 상태도 함께 내려온다
+        self.assertIn("scan", st)
+        self.assertFalse(st["scan"]["running"])
+        for key in ("done", "total", "faces_found", "errors", "last_error", "started_at",
+                    "finished_at", "last_message"):
+            self.assertIn(key, st["scan"])
 
         # 자동 묶기
         resp = self.call("post", "/api/faces/cluster", json={"threshold": 0.45})
@@ -662,6 +743,11 @@ class PhotoFacesApiTest(unittest.TestCase):
         clustered = resp.get_json()
         self.assertEqual(clustered["clustered"], 3)
         self.assertEqual(clustered["cluster_count"], 2)
+        self.assertEqual(clustered["assigned"], 3)
+        self.assertEqual(clustered["clusters"], 2)
+        self.assertEqual(clustered["unassigned"], 3)
+        self.assertEqual(clustered["total_faces"], 3)
+        self.assertEqual(clustered["message"], "묶기 완료 · 2개 그룹 생성 (미분류 3개)")
 
         # 미분류 그룹 목록: 사진 수 많은 순(2장 그룹이 먼저), sample face ids/크롭 주소
         resp = self.call("get", "/api/faces/clusters?limit=40&min_size=1")
@@ -752,6 +838,166 @@ class PhotoFacesApiTest(unittest.TestCase):
         self.assertIn(resp.status_code, (400, 404))
         resp = self.call("delete", "/api/faces/people/99999")
         self.assertEqual(resp.status_code, 404)
+
+    def test_cluster_shows_clear_message_when_no_faces_scanned(self):
+        self.make_admin(True)
+        resp = self.call("post", "/api/faces/cluster", json={})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        data = resp.get_json()
+        self.assertEqual(data["total_faces"], 0)
+        self.assertEqual(data["assigned"], 0)
+        self.assertEqual(data["clusters"], 0)
+        self.assertEqual(data["unassigned"], 0)
+        self.assertEqual(data["message"], "아직 스캔된 얼굴이 없어요. 먼저 '🔍 얼굴 스캔'을 눌러 주세요.")
+        # 얼굴이 있지만 모두 이름이 붙은 경우에도 조용히 끝나지 않고 이유를 알려 준다
+        photo = self.add_photo([{"embedding": axis(0)}])
+        self.call("post", "/api/faces/assign", json={"face_ids": [photo["face_ids"][0]], "name": "선우"})
+        data = self.call("post", "/api/faces/cluster", json={}).get_json()
+        self.assertEqual(data["total_faces"], 1)
+        self.assertEqual(data["assigned"], 0)
+        self.assertEqual(data["unassigned"], 0)
+        self.assertEqual(data["message"], "모든 얼굴(1개)에 이미 이름이 붙어 있어요.")
+
+    # ---- 2-1. 배경 얼굴 스캔 ----
+
+    def test_scan_endpoint_starts_background_job_updates_status_and_returns_409(self):
+        self.make_admin(True)
+        gate = threading.Event()
+        called = {}
+
+        def fake_scan(limit, only_people, redo, progress, log):
+            called.update(limit=limit, only_people=only_people, redo=redo)
+            log("[*] 2장에서 얼굴을 검출합니다")
+            progress({"done": 1, "total": 2, "faces": 5, "matched": 1, "failed": 0, "no_source": 0, "stopped": False})
+            gate.wait(3)
+            progress({"done": 2, "total": 2, "faces": 8, "matched": 2, "failed": 0, "no_source": 0, "stopped": False})
+            return {"scanned": 2, "faces": 8, "matched": 2, "failed": 0, "no_source": 0, "stopped": False}
+
+        with mock.patch.object(faces_api, "_execute_scan", side_effect=fake_scan):
+            resp = self.call("post", "/api/faces/scan", json={})
+            self.assertEqual(resp.status_code, 202, resp.get_data(as_text=True))
+            body = resp.get_json()
+            self.assertTrue(body["ok"])
+            self.assertTrue(body["started"])
+            self.assertTrue(body["scan"]["running"])
+            self.assertEqual(body["scan"]["limit"], 50)
+            self.assertTrue(body["scan"]["only_people"])
+            # 첫 사진 진행 상황이 GET /api/faces/status.scan 에 나타난다
+            deadline = time.time() + 2
+            st = None
+            while time.time() < deadline:
+                st = self.call("get", "/api/faces/status").get_json()
+                if st["scan"]["done"] >= 1:
+                    break
+                time.sleep(0.02)
+            self.assertTrue(st["scan"]["running"])
+            self.assertEqual(st["scan"]["done"], 1)
+            self.assertEqual(st["scan"]["total"], 2)
+            self.assertEqual(st["scan"]["faces_found"], 5)
+            self.assertEqual(st["scan"]["matched"], 1)
+            self.assertIn("스캔 중", st["scan"]["last_message"])
+            self.assertTrue(st["scan"]["started_at"])
+
+            # 진행 중에 다시 시작하면 409 scan_running
+            resp2 = self.call("post", "/api/faces/scan", json={})
+            self.assertEqual(resp2.status_code, 409)
+            self.assertEqual(resp2.get_json()["code"], "scan_running")
+            self.assertTrue(resp2.get_json()["scan"]["running"])
+
+            gate.set()
+            scan = self.wait_scan_finished()
+        self.assertFalse(scan["running"])
+        self.assertEqual(scan["done"], 2)
+        self.assertEqual(scan["total"], 2)
+        self.assertEqual(scan["faces_found"], 8)
+        self.assertEqual(scan["matched"], 2)
+        self.assertEqual(scan["errors"], 0)
+        self.assertIsNone(scan["last_error"])
+        self.assertTrue(scan["finished_at"])
+        self.assertEqual(scan["last_message"], "완료 · 2장 중 얼굴 8개 발견 (자동 일치 2개)")
+        self.assertEqual(called, {"limit": 50, "only_people": True, "redo": False})
+
+    def test_scan_endpoint_accepts_limit_options_and_validates_input(self):
+        self.make_admin(True)
+        called = {}
+
+        def fake_scan(limit, only_people, redo, progress, log):
+            called.update(limit=limit, only_people=only_people, redo=redo)
+            return {"scanned": 0, "faces": 0, "matched": 0, "failed": 0, "no_source": 0, "stopped": False}
+
+        with mock.patch.object(faces_api, "_execute_scan", side_effect=fake_scan):
+            for bad in (-1, "abc", True):
+                resp = self.call("post", "/api/faces/scan", json={"limit": bad})
+                self.assertEqual(resp.status_code, 400, f"limit={bad!r} → {resp.status_code}")
+            self.assertFalse(self.call("get", "/api/faces/status").get_json()["scan"]["running"])
+
+            resp = self.call("post", "/api/faces/scan", json={"limit": 0, "only_people": False})
+            self.assertEqual(resp.status_code, 202)
+            self.assertEqual(resp.get_json()["scan"]["limit"], 0)
+            self.assertFalse(resp.get_json()["scan"]["only_people"])
+            scan = self.wait_scan_finished()
+            self.assertEqual(called, {"limit": 0, "only_people": False, "redo": False})
+            self.assertIn("새로 스캔할 사진이 없습니다", scan["last_message"])
+            self.assertNotIn("인물 사진 우선", scan["last_message"])
+            self.assertFalse(scan["running"])
+            # 기본값(인물 사진 우선)으로 후보가 없으면 끄고 다시 시도하라고 안내한다
+            resp = self.call("post", "/api/faces/scan", json={})
+            self.assertEqual(resp.status_code, 202)
+            scan = self.wait_scan_finished()
+            self.assertIn("인물 사진 우선", scan["last_message"])
+
+    def test_scan_endpoint_gives_graceful_errors_for_engine_problems(self):
+        self.make_admin(True)
+        cases = [
+            ({"reachable": False, "available": False, "loaded": False, "error": "연결 실패"},
+             "engine_unreachable", "PC"),
+            ({"reachable": True, "available": False, "loaded": False, "error": "insightface 없음",
+              "install_hint": "pip install insightface onnxruntime"}, "engine_unavailable", "pip install insightface"),
+            ({"reachable": True, "available": True, "loaded": False, "error": "모델 로드 실패"},
+             "engine_error", "모델 로드 실패"),
+        ]
+        for engine, code, needle in cases:
+            with self.subTest(code=code), \
+                 mock.patch.object(pf, "remote_engine_status", return_value=engine), \
+                 mock.patch.object(faces_api, "_execute_scan") as exec_mock:
+                resp = self.call("post", "/api/faces/scan", json={})
+                self.assertEqual(resp.status_code, 503)
+                data = resp.get_json()
+                self.assertEqual(data["code"], code)
+                self.assertIn(needle, data["error"])
+                exec_mock.assert_not_called()
+                self.assertFalse(self.call("get", "/api/faces/status").get_json()["scan"]["running"])
+        # available=True, loaded=False, 오류 없음 → 첫 검출 때 지연 로드하므로 시작할 수 있다
+        with mock.patch.object(pf, "remote_engine_status", return_value={
+                "reachable": True, "available": True, "loaded": False, "model": "buffalo_l"}), \
+             mock.patch.object(faces_api, "_execute_scan", return_value={
+                "scanned": 1, "faces": 2, "matched": 0, "failed": 0, "no_source": 0, "stopped": False}):
+            resp = self.call("post", "/api/faces/scan", json={})
+            self.assertEqual(resp.status_code, 202)
+            self.wait_scan_finished()
+
+    def test_scan_worker_records_exception_and_fatal_stop(self):
+        self.make_admin(True)
+        with mock.patch.object(faces_api, "_execute_scan", side_effect=RuntimeError("boom")):
+            resp = self.call("post", "/api/faces/scan", json={"limit": 5})
+            self.assertEqual(resp.status_code, 202)
+            scan = self.wait_scan_finished()
+        self.assertFalse(scan["running"])
+        self.assertTrue(scan["stopped"])
+        self.assertIn("RuntimeError: boom", scan["last_error"])
+        self.assertIn("스캔 오류", scan["last_message"])
+        self.assertTrue(scan["finished_at"])
+
+        def fatal_scan(limit, only_people, redo, progress, log):
+            log("[!] 중단: 얼굴 검출 요청 오류 503: InsightFace 없음")
+            return {"scanned": 1, "faces": 0, "matched": 0, "failed": 0, "no_source": 0, "stopped": True}
+
+        with mock.patch.object(faces_api, "_execute_scan", side_effect=fatal_scan):
+            self.assertEqual(self.call("post", "/api/faces/scan", json={}).status_code, 202)
+            scan = self.wait_scan_finished()
+        self.assertTrue(scan["stopped"])
+        self.assertIn("InsightFace 없음", scan["last_error"])
+        self.assertIn("중단됨", scan["last_message"])
 
     # ---- 3. 얼굴 크롭 ----
 
@@ -874,8 +1120,33 @@ class PhotoFacesApiTest(unittest.TestCase):
             'placeholder="이름 입력"', 'maxlength="40"', 'photo-faces-grid', 'photo-faces-engine',
             '/api/faces/status', '/api/faces/clusters', '/api/faces/people', '/api/faces/assign',
             '/api/faces/cluster', '/api/faces/crop/',
+            'id="photoFacesScanBtn"', '🔍 얼굴 스캔 (50장)', 'id="photoFacesScanLimit"',
+            '<option value="50" selected>50장</option>', '<option value="200">200장</option>',
+            '<option value="0">전체</option>', 'id="photoFacesScanOnlyPeople"', '인물 사진 우선',
+            'id="photoFacesScanLine"', 'id="photoFacesScanText"', 'id="photoFacesScanBar"',
+            'id="photoFacesScanFill"', 'runFaceScan()', 'updateFaceScanBtnLabel()',
+            'pollFaceScan', 'faceScanProgressText', 'faceClusterMessage',
+            "'/api/faces/scan'", '검출 엔진 · 대기 (첫 스캔 때 자동 로드)',
+            "아직 스캔된 얼굴이 없어요. 먼저 '🔍 얼굴 스캔'을 눌러 주세요.",
         ):
             self.assertIn(needle, html, f"템플릿에 {needle!r} 가 없습니다")
+        # 얼굴 스캔 버튼은 🔄 자동 묶기 와 같은 툴바(#photoFacesBox 안)에 있다
+        box_start = html.index('id="photoFacesBox"')
+        box_end = html.index('</details>', box_start)
+        box_html = html[box_start:box_end]
+        self.assertIn('id="photoFacesScanBtn"', box_html)
+        self.assertIn('id="photoFacesClusterBtn"', box_html)
+        self.assertIn('id="photoFacesScanLine"', box_html)
+        self.assertLess(box_html.index('id="photoFacesScanLine"'), box_html.index('id="photoFaceClusters"'))
+        # 메인 스크립트 전체 구문 검사 (esprima 4 는 ?. / ?? 를 모르므로 구문 검사용으로만 바꿔 넣음)
+        m = re.search(r"<script>\n(.*?)\n</script>", html, re.S)
+        self.assertIsNotNone(m, "메인 스크립트를 찾지 못했습니다")
+        js = re.sub(r"\{\{.*?\}\}", "null", m.group(1), flags=re.S)
+        js = js.replace("?.(", "(").replace("?.[", "[").replace("?.", ".").replace("??", "||")
+        esprima.parseScript(js)
+        if quickjs is not None:
+            ctx = quickjs.Context()
+            ctx.eval("function __faceScanSyntaxCheck() {\n" + js + "\n}")
         # #photoFacesBox 는 관리자 전용 #tab-photo-manage 를 감싼 {% if is_admin_user %} ~ {% endif %} 안에 있어야 함
         manage = html.index('id="tab-photo-manage"')
         box = html.index('id="photoFacesBox"')
@@ -918,6 +1189,49 @@ class PhotoFacesApiTest(unittest.TestCase):
                          "http://192.168.0.52:8770/api/faces/status")
         with self.assertRaises(pf.FaceRemoteError):
             pf.faces_detect_url("")
+
+
+@unittest.skipUnless(quickjs is not None, "quickjs 가 없어 JS 실행 검증을 건너뜁니다")
+class FaceScanJsTest(unittest.TestCase):
+    """얼굴 스캔 진행률·묶기 안내 문구를 실제 JS 로 실행해 확인합니다."""
+
+    @classmethod
+    def setUpClass(cls):
+        start = TEMPLATE.index("function faceScanProgressText(scan)")
+        end = TEMPLATE.index("function renderFaceScanLine()")
+        cls.js = TEMPLATE[start:end]
+        assert "faceClusterMessage" in cls.js
+
+    def setUp(self):
+        self.ctx = quickjs.Context()
+        self.ctx.eval(self.js)
+
+    def test_progress_text_while_running_and_finished(self):
+        running = _js_eval_json(self.ctx, "faceScanProgressText",
+                                {"running": True, "done": 12, "total": 50, "faces_found": 18})
+        self.assertEqual(running, "스캔 중 · 12/50장 · 얼굴 18개 발견")
+        preparing = _js_eval_json(self.ctx, "faceScanProgressText", {"running": True, "done": 0, "total": 0})
+        self.assertEqual(preparing, "스캔 준비 중…")
+        finished = _js_eval_json(self.ctx, "faceScanProgressText", {
+            "running": False, "done": 50, "total": 50, "faces_found": 23,
+            "finished_at": "2026-12-20T12:00:00", "last_message": "완료 · 50장 중 얼굴 23개 발견"})
+        self.assertEqual(finished, "완료 · 50장 중 얼굴 23개 발견")
+        fallback = _js_eval_json(self.ctx, "faceScanProgressText", {
+            "running": False, "done": 50, "total": 50, "faces_found": 23, "finished_at": "2026-12-20T12:00:00"})
+        self.assertEqual(fallback, "완료 · 50장 중 얼굴 23개 발견")
+        error = _js_eval_json(self.ctx, "faceScanProgressText", {
+            "running": False, "last_error": "InsightFace 없음", "finished_at": "2026-12-20T12:00:00"})
+        self.assertEqual(error, "⚠ InsightFace 없음")
+
+    def test_cluster_message_when_zero_faces_and_with_groups(self):
+        zero = _js_eval_json(self.ctx, "faceClusterMessage", {"total_faces": 0})
+        self.assertEqual(zero, "아직 스캔된 얼굴이 없어요. 먼저 '🔍 얼굴 스캔'을 눌러 주세요.")
+        grouped = _js_eval_json(self.ctx, "faceClusterMessage",
+                                {"total_faces": 10, "clusters": 3, "unassigned": 7})
+        self.assertEqual(grouped, "묶기 완료 · 3개 그룹 생성 (미분류 7개)")
+        backend = _js_eval_json(self.ctx, "faceClusterMessage",
+                                {"total_faces": 0, "message": "서버 안내 문구"})
+        self.assertEqual(backend, "서버 안내 문구")
 
 
 if __name__ == "__main__":

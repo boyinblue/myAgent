@@ -38,6 +38,156 @@ FACE_CROP_QUALITY = 84
 CLUSTERS_MAX_LIMIT = 200
 CLUSTERS_SAMPLE_COUNT = 4
 CROP_CACHE_DIR = pix.THUMB_DIR.parent / "face_crops"
+SCAN_DEFAULT_LIMIT = 50         # 대시보드 🔍 얼굴 스캔 기본 사진 수 (0 = 전체)
+SCAN_MAX_LIMIT = 50000
+
+# 배경 얼굴 스캔의 진행 상태 (GET /api/faces/status 의 scan 필드로 나갑니다)
+_SCAN_LOCK = threading.Lock()
+_scan_thread = None
+
+
+def _default_scan_state():
+    return {
+        "running": False, "done": 0, "total": 0, "faces_found": 0, "matched": 0,
+        "errors": 0, "last_error": None, "started_at": None, "finished_at": None,
+        "last_message": "", "limit": SCAN_DEFAULT_LIMIT, "only_people": True,
+        "redo": False, "stopped": False,
+    }
+
+
+_scan_state = _default_scan_state()
+
+
+def _scan_snapshot_locked():
+    return dict(_scan_state)
+
+
+def get_scan_state():
+    """지금 얼굴 스캔 상태의 복사본."""
+    with _SCAN_LOCK:
+        return _scan_snapshot_locked()
+
+
+def _scan_update(**changes):
+    with _SCAN_LOCK:
+        _scan_state.update(changes)
+
+
+def _reset_scan_state():
+    """테스트용: 스캔 상태를 처음으로 되돌립니다 (진행 중이 아닐 때만)."""
+    global _scan_thread
+    with _SCAN_LOCK:
+        if _scan_state.get("running"):
+            return False
+        _scan_state.clear()
+        _scan_state.update(_default_scan_state())
+        _scan_thread = None
+        return True
+
+
+def _on_scan_progress(info):
+    """tools/photo_faces.py scan_faces 가 사진마다 부르는 진행 콜백."""
+    info = info if isinstance(info, dict) else {}
+    done = int(info.get("done") or 0)
+    total = int(info.get("total") or 0)
+    faces = int(info.get("faces") or 0)
+    if total > 0:
+        msg = f"스캔 중 · {done}/{total}장 · 얼굴 {faces}개 발견"
+    elif done > 0:
+        msg = f"스캔 중 · {done}장 · 얼굴 {faces}개 발견"
+    else:
+        msg = "스캔 중…"
+    _scan_update(done=done, total=total, faces_found=faces,
+                 matched=int(info.get("matched") or 0),
+                 errors=int(info.get("failed") or 0),
+                 stopped=bool(info.get("stopped")), last_message=msg)
+
+
+def _scan_log(msg):
+    """scan_faces 의 log 출력을 받아 마지막 오류·메시지를 상태에 남깁니다."""
+    text = str(msg or "")
+    if text.startswith("[!]"):
+        _scan_update(last_error=text[3:].strip() or text, last_message=text)
+    elif text.startswith("[+]"):
+        _scan_update(last_message=text)
+
+
+def _execute_scan(limit, only_people, redo, progress, log):
+    """배경 스레드에서 실제 얼굴 스캔을 실행합니다 (테스트에서는 이 함수를 바꿔 끼웁니다)."""
+    conn, cfg = _db()
+    if conn is None:
+        raise RuntimeError("photo index DB가 없습니다")
+    try:
+        try:
+            conn.execute("PRAGMA busy_timeout = 30000")
+        except sqlite3.Error:
+            pass
+        ai_cfg = photo_ai.load_ai_config()
+        return pf.scan_faces(conn, cfg, ai_cfg, limit=limit, only_people=only_people, redo=redo,
+                             log=log, progress=progress)
+    finally:
+        conn.close()
+
+
+def _scan_worker(limit, only_people, redo):
+    try:
+        res = _execute_scan(limit=limit, only_people=only_people, redo=redo,
+                            progress=_on_scan_progress, log=_scan_log)
+        res = res if isinstance(res, dict) else {}
+        scanned = int(res.get("scanned") or 0)
+        faces = int(res.get("faces") or 0)
+        matched = int(res.get("matched") or 0)
+        failed = int(res.get("failed") or 0)
+        stopped = bool(res.get("stopped"))
+        with _SCAN_LOCK:
+            last_error = _scan_state.get("last_error")
+            total = int(_scan_state.get("total") or 0)
+        total = total or scanned
+        if stopped:
+            err = last_error or "스캔이 중간에 멈췄습니다."
+            message = f"중단됨 · {err}"
+            _scan_update(running=False, finished_at=pix.now_iso(), done=scanned, total=total,
+                         faces_found=faces, matched=matched, errors=failed, stopped=True,
+                         last_error=err, last_message=message)
+        elif scanned == 0 and failed == 0:
+            if only_people:
+                message = "새로 스캔할 사진이 없습니다. '인물 사진 우선'을 끄고 다시 시도해 보세요."
+            else:
+                message = "새로 스캔할 사진이 없습니다. (이미 얼굴을 스캔한 사진이거나 민감·숨김 사진뿐이에요)"
+            _scan_update(running=False, finished_at=pix.now_iso(), done=0, total=total,
+                         faces_found=0, matched=0, errors=0, stopped=False,
+                         last_error=None, last_message=message)
+        else:
+            message = f"완료 · {scanned}장 중 얼굴 {faces}개 발견"
+            if matched:
+                message += f" (자동 일치 {matched}개)"
+            _scan_update(running=False, finished_at=pix.now_iso(), done=scanned, total=total,
+                         faces_found=faces, matched=matched, errors=failed, stopped=False,
+                         last_error=None, last_message=message)
+    except Exception as exc:
+        message = f"{type(exc).__name__}: {exc}"
+        _scan_update(running=False, finished_at=pix.now_iso(), stopped=True,
+                     last_error=message, last_message=f"스캔 오류 · {message}")
+    finally:
+        _invalidate()
+
+
+def _scan_engine_block(engine):
+    """얼굴 스캔을 시작할 수 없는 엔진 상태면 503 응답을 돌려줍니다."""
+    if not engine.get("reachable"):
+        return jsonify({
+            "error": "얼굴 검출 엔진(llm-dashboard PC)에 연결하지 못했습니다. PC가 켜져 있고 llm-dashboard가 실행 중인지 확인해 주세요.",
+            "code": "engine_unreachable", "remote_engine": engine}), 503
+    if not engine.get("available"):
+        hint = engine.get("install_hint") or ""
+        return jsonify({
+            "error": "얼굴 검출 엔진(InsightFace)이 설치되어 있지 않습니다." + (f" {hint}" if hint else ""),
+            "code": "engine_unavailable", "remote_engine": engine}), 503
+    if not engine.get("loaded") and engine.get("error"):
+        return jsonify({
+            "error": f"얼굴 검출 엔진 로드 오류: {engine.get('error')}",
+            "code": "engine_error", "remote_engine": engine}), 503
+    return None
 
 
 def register_face_routes(app, is_authenticated, is_admin):
@@ -113,6 +263,7 @@ def api_faces_status():
         engine = {"reachable": False, "available": False, "loaded": False,
                   "error": f"{type(exc).__name__}: {exc}"}
     data["remote_engine"] = engine
+    data["scan"] = get_scan_state()
     return jsonify(data)
 
 
@@ -298,9 +449,80 @@ def api_face_crop(face_id):
 
 # ---------------------------------------------------------------- 묶기·이름 지정·관리
 
+@bp.route("/api/faces/scan", methods=["POST"])
+def api_faces_scan():
+    """얼굴 스캔을 배경에서 시작합니다. body: {limit?: 50, only_people?: true, redo?: false}
+    진행 상태는 GET /api/faces/status 의 scan 에서 확인합니다."""
+    global _scan_thread
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        body = {}
+    raw_limit = body.get("limit", SCAN_DEFAULT_LIMIT)
+    if raw_limit is None:
+        raw_limit = SCAN_DEFAULT_LIMIT
+    if isinstance(raw_limit, str):
+        key = raw_limit.strip().lower()
+        raw_limit = 0 if key in ("", "all", "전체") else raw_limit
+    if isinstance(raw_limit, bool):
+        return jsonify({"error": "limit 은 숫자여야 합니다 (0 = 전체)"}), 400
+    try:
+        limit = int(raw_limit)
+    except (TypeError, ValueError):
+        return jsonify({"error": "limit 은 숫자여야 합니다 (0 = 전체)"}), 400
+    if limit < 0:
+        return jsonify({"error": "limit 은 0 이상이어야 합니다"}), 400
+    limit = min(limit, SCAN_MAX_LIMIT)
+    only_people = body.get("only_people", True) is not False
+    redo = body.get("redo", False) is True
+
+    with _SCAN_LOCK:
+        if _scan_state.get("running"):
+            return jsonify({"error": "이미 얼굴 스캔이 진행 중입니다. 끝난 뒤 다시 시도해 주세요.",
+                            "code": "scan_running", "scan": _scan_snapshot_locked()}), 409
+
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    conn.close()
+
+    try:
+        ai_cfg = photo_ai.load_ai_config()
+        engine = pf.remote_engine_status(ai_cfg.get("base_url") or "", timeout=REMOTE_STATUS_TIMEOUT,
+                                         token=ai_cfg.get("token") or None)
+    except Exception as exc:
+        engine = {"reachable": False, "available": False, "loaded": False,
+                  "error": f"{type(exc).__name__}: {exc}"}
+    blocked = _scan_engine_block(engine)
+    if blocked:
+        return blocked
+
+    with _SCAN_LOCK:
+        if _scan_state.get("running"):
+            return jsonify({"error": "이미 얼굴 스캔이 진행 중입니다. 끝난 뒤 다시 시도해 주세요.",
+                            "code": "scan_running", "scan": _scan_snapshot_locked()}), 409
+        _scan_state.clear()
+        _scan_state.update(_default_scan_state())
+        _scan_state.update({
+            "running": True, "started_at": pix.now_iso(), "finished_at": None,
+            "limit": limit, "only_people": only_people, "redo": redo,
+            "last_message": "스캔 준비 중…",
+        })
+        snapshot = _scan_snapshot_locked()
+    worker = threading.Thread(target=_scan_worker, args=(limit, only_people, redo),
+                              name="face-scan", daemon=True)
+    _scan_thread = worker
+    worker.start()
+    return jsonify({"ok": True, "started": True, "scan": snapshot}), 202
+
+
 @bp.route("/api/faces/cluster", methods=["POST"])
 def api_faces_cluster():
-    """이름 없는 얼굴들을 비슷한 끼리 다시 묶습니다. body: {threshold?: 0.45}"""
+    """이름 없는 얼굴들을 비슷한 끼리 다시 묶습니다. body: {threshold?: 0.45}
+    결과에 assigned(묶인 얼굴 수), clusters(그룹 수), unassigned(이름 없는 얼굴 수),
+    total_faces(전체 얼굴 수), message(화면 안내 문구)를 함께 돌려줍니다."""
     denied = _require_admin()
     if denied:
         return denied
@@ -317,9 +539,25 @@ def api_faces_cluster():
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
         res = pf.cluster_unassigned_faces(conn, threshold)
-        return jsonify({"ok": True, "success": True, "threshold": threshold, **res})
+        total_faces = int(conn.execute("SELECT COUNT(*) FROM photo_faces").fetchone()[0])
+        unassigned = int(conn.execute(
+            "SELECT COUNT(*) FROM photo_faces WHERE person_id IS NULL").fetchone()[0])
     finally:
         conn.close()
+    assigned = int(res.get("clustered") or 0)
+    clusters = int(res.get("cluster_count") or 0)
+    if total_faces == 0:
+        message = "아직 스캔된 얼굴이 없어요. 먼저 '🔍 얼굴 스캔'을 눌러 주세요."
+    elif assigned == 0:
+        if unassigned == 0:
+            message = f"모든 얼굴({total_faces:,}개)에 이미 이름이 붙어 있어요."
+        else:
+            message = f"묶을 수 있는 얼굴이 없어요 (미분류 {unassigned:,}개 · 임베딩 없음)."
+    else:
+        message = f"묶기 완료 · {clusters:,}개 그룹 생성 (미분류 {unassigned:,}개)"
+    return jsonify({"ok": True, "success": True, "threshold": threshold, **res,
+                    "assigned": assigned, "clusters": clusters, "unassigned": unassigned,
+                    "total_faces": total_faces, "message": message})
 
 
 @bp.route("/api/faces/assign", methods=["POST"])

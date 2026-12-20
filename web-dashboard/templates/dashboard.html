@@ -453,8 +453,23 @@
     .photo-faces-status-text { font-size: 12px; color: #334155; flex: 1 1 200px; font-weight: 600; }
     .photo-faces-status button, .photo-faces-head button { font-size: 12px; padding: 4px 10px; background: #fff; color: #334155; border: 1px solid #cbd5e1; border-radius: 6px; cursor: pointer; }
     .photo-faces-status button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .photo-faces-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; }
+    .photo-faces-toolbar button { font-size: 12px; padding: 4px 10px; background: #fff; color: #334155; border: 1px solid #cbd5e1; border-radius: 6px; cursor: pointer; }
+    .photo-faces-toolbar button#photoFacesScanBtn { background: #2563eb; color: #fff; border-color: #2563eb; font-weight: 600; }
+    .photo-faces-toolbar button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .photo-faces-toolbar select { font-size: 12px; padding: 3px 6px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; color: #334155; }
+    .photo-faces-toolbar label { font-size: 11px; color: #475569; display: flex; align-items: center; gap: 3px; white-space: nowrap; }
+    .photo-faces-scanline { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 8px; min-height: 18px; }
+    .photo-faces-scanline-text { font-size: 12px; color: #475569; }
+    .photo-faces-scanline.running .photo-faces-scanline-text { color: #1d4ed8; font-weight: 600; }
+    .photo-faces-scanline.done .photo-faces-scanline-text { color: #166534; font-weight: 600; }
+    .photo-faces-scanline.warn .photo-faces-scanline-text { color: #92400e; font-weight: 600; }
+    .photo-faces-scanline.error .photo-faces-scanline-text { color: #b91c1c; font-weight: 600; }
+    .photo-faces-scan-bar { flex: 1 1 160px; min-width: 120px; height: 6px; background: #e2e8f0; border-radius: 999px; overflow: hidden; }
+    .photo-faces-scan-fill { height: 100%; width: 0%; background: #3b82f6; transition: width 0.3s ease; }
     .photo-faces-engine { font-size: 11px; border-radius: 999px; padding: 2px 8px; background: #f1f5f9; color: #475569; white-space: nowrap; }
     .photo-faces-engine.ok { background: #dcfce7; color: #166534; }
+    .photo-faces-engine.idle { background: #e0f2fe; color: #075985; }
     .photo-faces-engine.warn { background: #fef3c7; color: #92400e; }
     .photo-faces-engine.off { background: #fee2e2; color: #991b1b; }
     .photo-faces-hint { color: #64748b; font-size: 12px; margin: 0 0 8px; }
@@ -2242,9 +2257,22 @@
             <div class="photo-faces-status">
               <span class="photo-faces-status-text" id="photoFacesStatus">불러오는 중…</span>
               <span class="photo-faces-engine" id="photoFacesEngine" hidden></span>
+            </div>
+            <div class="photo-faces-toolbar">
+              <button type="button" id="photoFacesScanBtn" onclick="runFaceScan()" title="아직 얼굴을 스캔하지 않은 사진에서 얼굴을 찾아 저장합니다">🔍 얼굴 스캔 (50장)</button>
+              <select id="photoFacesScanLimit" onchange="updateFaceScanBtnLabel()" title="한 번에 스캔할 사진 수">
+                <option value="50" selected>50장</option>
+                <option value="200">200장</option>
+                <option value="0">전체</option>
+              </select>
+              <label title="AI 분석·태그에서 사람이 있을 만한 사진만 먼저 스캔"><input type="checkbox" id="photoFacesScanOnlyPeople" checked> 인물 사진 우선</label>
               <button type="button" id="photoFacesClusterBtn" onclick="runFaceCluster()" title="이름 없는 얼굴들을 비슷한 끼리 다시 묶습니다">🔄 자동 묶기</button>
             </div>
-            <p class="photo-faces-hint">얼굴 검출·저장은 서버에서 <code>python tools/photo_faces.py scan</code> 으로 합니다. 이름 없는 얼굴은 비슷한 끼리 묶어 두고, 여기서 이름을 한 번 붙이면 같은 사람 얼굴에 자동으로 이어집니다.</p>
+            <div class="photo-faces-scanline" id="photoFacesScanLine">
+              <span class="photo-faces-scanline-text" id="photoFacesScanText"></span>
+              <div class="photo-faces-scan-bar" id="photoFacesScanBar" hidden><div class="photo-faces-scan-fill" id="photoFacesScanFill"></div></div>
+            </div>
+            <p class="photo-faces-hint">🔍 얼굴 스캔을 누르면 서버가 아직 얼굴을 보지 않은 사진에서 얼굴을 찾아 저장합니다. 이름 없는 얼굴은 비슷한 끼리 묶어 두고, 여기서 이름을 한 번 붙이면 같은 사람 얼굴에 자동으로 이어집니다.</p>
             <div class="photo-faces-head">
               <b>미분류 얼굴 그룹</b>
               <span class="photo-faces-meta" id="photoFaceClustersMeta"></span>
@@ -7706,7 +7734,11 @@
   // ---------------- 👥 인물 라벨링 (사진 관리 페이지 · 관리자) ----------------
   // 이름 없는 얼굴 그룹에 이름을 한 번 붙이면 person_id 와 photo_tags(source='face') 가 연결됩니다.
   // /api/faces/* 는 모두 관리자 전용이고, 얼굴 목록·크롭도 관리자에게만 보입니다.
-  const faceState = { busy: false, status: null, clusters: [], clustersLoaded: false, people: [], peopleLoaded: false };
+  const faceState = {
+    busy: false, status: null, clusters: [], clustersLoaded: false, people: [], peopleLoaded: false,
+    scan: null, scanWasRunning: false, scanTimer: null, scanPolling: false,
+    clusterNotice: null, scanError: null,
+  };
 
   function faceCropUrl(faceId) { return `/api/faces/crop/${Number(faceId)}`; }
 
@@ -7729,15 +7761,18 @@
   }
 
   async function loadFaceStatus() {
+    let scan = null;
     try {
       const resp = await fetch('/api/faces/status', { cache: 'no-store' });
       const data = await readApiJson(resp);
       if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
       faceState.status = data;
+      scan = data.scan || null;
     } catch (e) {
       faceState.status = { error: e.message };
     }
     renderFaceStatus();
+    applyFaceScanState(scan);
   }
 
   function renderFaceStatus() {
@@ -7752,7 +7787,7 @@
       if (engineEl) engineEl.hidden = true;
       return;
     }
-    textEl.textContent = `얼굴 ${Number(st.face_count || 0).toLocaleString()}개 · 분류됨 ${Number(st.labeled_count || 0).toLocaleString()}개 · 미분류 그룹 ${Number(st.cluster_count || 0).toLocaleString()}개 · 등록 인물 ${Number(st.people_count || 0).toLocaleString()}명`;
+    textEl.textContent = `얼굴 ${Number(st.face_count || 0).toLocaleString()}개 · 분류함 ${Number(st.labeled_count || 0).toLocaleString()}개 · 미분류 그룹 ${Number(st.cluster_count || 0).toLocaleString()}개 · 등록 인물 ${Number(st.people_count || 0).toLocaleString()}명`;
     if (countEl) countEl.textContent = `· 미분류 ${Number(st.unassigned_count || 0).toLocaleString()}개`;
     if (engineEl) {
       const eng = st.remote_engine || {};
@@ -7766,11 +7801,178 @@
         engineEl.classList.add('warn');
         engineEl.textContent = '검출 엔진 · InsightFace 없음';
         engineEl.title = [eng.error, eng.install_hint].filter(Boolean).join('\n');
+      } else if (!eng.loaded && eng.error) {
+        engineEl.classList.add('warn');
+        engineEl.textContent = '검출 엔진 · 로드 오류';
+        engineEl.title = [eng.error, eng.install_hint].filter(Boolean).join('\n');
+      } else if (!eng.loaded) {
+        engineEl.classList.add('idle');
+        engineEl.textContent = '검출 엔진 · 대기 (첫 스캔 때 자동 로드)';
+        engineEl.title = ['첫 얼굴 스캔을 시작하면 InsightFace 모델을 자동으로 올립니다.',
+          eng.model ? `모델: ${eng.model}` : '', (eng.providers || []).join(', ')].filter(Boolean).join('\n');
       } else {
         engineEl.classList.add('ok');
-        engineEl.textContent = `검출 엔진 · ${eng.loaded ? '준비됨' : '대기'}${eng.model ? ' (' + eng.model + ')' : ''}`;
+        engineEl.textContent = `검출 엔진 · 준비함${eng.model ? ' (' + eng.model + ')' : ''}`;
         engineEl.title = (eng.providers || []).join(', ');
       }
+    }
+  }
+
+  // ---------------- 🔍 얼굴 스캔·진행률 ----------------
+  function faceScanLimitLabel() {
+    const sel = document.getElementById('photoFacesScanLimit');
+    if (!sel) return '50장';
+    const opt = sel.options && sel.options[sel.selectedIndex];
+    return (opt && opt.textContent) ? opt.textContent.trim() : '50장';
+  }
+
+  function updateFaceScanBtnLabel() {
+    const btn = document.getElementById('photoFacesScanBtn');
+    if (!btn) return;
+    if (faceState.scan && faceState.scan.running) { btn.textContent = '스캔 중…'; return; }
+    btn.textContent = `🔍 얼굴 스캔 (${faceScanLimitLabel()})`;
+  }
+
+  function faceScanProgressText(scan) {
+    if (!scan) return '';
+    const done = Number(scan.done || 0);
+    const total = Number(scan.total || 0);
+    const faces = Number(scan.faces_found || 0);
+    if (scan.running) {
+      if (!total && !done) return '스캔 준비 중…';
+      if (total > 0) return `스캔 중 · ${done}/${total}장 · 얼굴 ${faces}개 발견`;
+      return `스캔 중 · ${done}장 · 얼굴 ${faces}개 발견`;
+    }
+    if (scan.last_error) return `⚠ ${scan.last_error}`;
+    if (scan.finished_at) return scan.last_message || `완료 · ${done}장 중 얼굴 ${faces}개 발견`;
+    return '';
+  }
+
+  function faceClusterMessage(data) {
+    if (data && data.message) return data.message;
+    const total = Number((data && data.total_faces) || 0);
+    if (!total) return "아직 스캔된 얼굴이 없어요. 먼저 '🔍 얼굴 스캔'을 눌러 주세요.";
+    const clusters = Number((data && data.clusters) || 0);
+    const unassigned = Number((data && data.unassigned) || 0);
+    return `묶기 완료 · ${clusters.toLocaleString()}개 그룹 생성 (미분류 ${unassigned.toLocaleString()}개)`;
+  }
+
+  function renderFaceScanLine() {
+    const line = document.getElementById('photoFacesScanLine');
+    const textEl = document.getElementById('photoFacesScanText');
+    const bar = document.getElementById('photoFacesScanBar');
+    const fill = document.getElementById('photoFacesScanFill');
+    if (!line || !textEl) return;
+    const scan = faceState.scan || null;
+    const running = !!(scan && scan.running);
+    let text = '';
+    let kind = '';
+    let pct = null;
+    if (running) {
+      text = faceScanProgressText(scan);
+      kind = 'running';
+      const total = Number(scan.total || 0);
+      const done = Number(scan.done || 0);
+      pct = total > 0 ? Math.max(0, Math.min(100, Math.round(done * 100 / total))) : 0;
+    } else if (faceState.scanError) {
+      text = `⚠ ${faceState.scanError}`;
+      kind = 'error';
+    } else if (faceState.clusterNotice) {
+      text = faceState.clusterNotice.text || '';
+      kind = faceState.clusterNotice.kind || '';
+    } else if (scan && (scan.last_error || scan.finished_at)) {
+      text = faceScanProgressText(scan);
+      kind = scan.last_error ? 'error' : 'done';
+    } else {
+      text = '아직 얼굴 스캔 기록이 없어요. 🔍 얼굴 스캔을 눌러 시작하세요.';
+    }
+    line.className = 'photo-faces-scanline' + (kind ? ' ' + kind : '');
+    textEl.textContent = text;
+    if (bar) {
+      bar.hidden = pct === null;
+      if (fill && pct !== null) fill.style.width = pct + '%';
+    }
+  }
+
+  function applyFaceScanState(scan) {
+    const prevRunning = faceState.scanWasRunning;
+    const running = !!(scan && scan.running);
+    faceState.scan = scan || null;
+    faceState.scanWasRunning = running;
+    const btn = document.getElementById('photoFacesScanBtn');
+    if (btn) btn.disabled = running;
+    updateFaceScanBtnLabel();
+    renderFaceScanLine();
+    if (running) {
+      scheduleFaceScanPoll(1000);
+    } else if (prevRunning) {
+      faceState.clusterNotice = null;
+      refreshAfterFaceScan();
+    }
+  }
+
+  function scheduleFaceScanPoll(delay) {
+    if (faceState.scanTimer) clearTimeout(faceState.scanTimer);
+    faceState.scanTimer = setTimeout(pollFaceScan, delay);
+  }
+
+  async function pollFaceScan() {
+    faceState.scanTimer = null;
+    if (faceState.scanPolling) { scheduleFaceScanPoll(1000); return; }
+    faceState.scanPolling = true;
+    try {
+      const resp = await fetch('/api/faces/status', { cache: 'no-store' });
+      const data = await readApiJson(resp);
+      if (resp.ok) {
+        faceState.status = data;
+        renderFaceStatus();
+        applyFaceScanState(data.scan || null);
+      }
+    } catch (e) {
+      // 다음 폴링에서 다시 시도합니다
+    } finally {
+      faceState.scanPolling = false;
+    }
+    if (faceState.scan && faceState.scan.running && !faceState.scanTimer) {
+      scheduleFaceScanPoll(1000);
+    }
+  }
+
+  function refreshAfterFaceScan() {
+    loadFaceClusters();
+    loadFacePeople();
+    loadPhotoFacets();
+    if (photoState.initialized) reloadPhotos();
+  }
+
+  async function runFaceScan() {
+    if (faceState.scan && faceState.scan.running) return;
+    const btn = document.getElementById('photoFacesScanBtn');
+    const limitSel = document.getElementById('photoFacesScanLimit');
+    const onlyEl = document.getElementById('photoFacesScanOnlyPeople');
+    const limit = limitSel ? Number(limitSel.value || 50) : 50;
+    const onlyPeople = onlyEl ? !!onlyEl.checked : true;
+    faceState.scanError = null;
+    faceState.clusterNotice = null;
+    if (btn) { btn.disabled = true; btn.textContent = '스캔 시작 중…'; }
+    renderFaceScanLine();
+    try {
+      const { resp, data } = await adminSend('/api/faces/scan', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ limit, only_people: onlyPeople }),
+      }, '얼굴 스캔을 시작하려면 관리자 로그인이 필요합니다.');
+      if (resp.status === 409 && data && data.scan) {
+        applyFaceScanState(data.scan);
+        return;
+      }
+      if (!resp.ok) throw new Error(data.error || resp.status);
+      applyFaceScanState(data.scan || { running: true, done: 0, total: 0, faces_found: 0 });
+    } catch (e) {
+      faceState.scanError = e.message;
+      if (btn) btn.disabled = false;
+      updateFaceScanBtnLabel();
+      renderFaceScanLine();
+      alert('❌ ' + e.message);
     }
   }
 
@@ -7817,7 +8019,12 @@
     const list = faceState.clusters || [];
     if (meta) meta.textContent = list.length ? `${list.length}개 그룹` : '';
     if (!list.length) {
-      el.innerHTML = '<p class="photo-faces-empty">이름 없는 얼굴 그룹이 없습니다. 🔄 자동 묶기를 누르면 비슷한 얼굴끼리 묶습니다.</p>';
+      const st = faceState.status;
+      if (st && !st.error && Number(st.face_count || 0) === 0) {
+        el.innerHTML = '<p class="photo-faces-empty">아직 스캔된 얼굴이 없어요. 위의 🔍 얼굴 스캔을 눌러 얼굴을 먼저 찾아 주세요.</p>';
+      } else {
+        el.innerHTML = '<p class="photo-faces-empty">이름 없는 얼굴 그룹이 없습니다. 🔄 자동 묶기를 누르면 비슷한 얼굴끼리 묶습니다.</p>';
+      }
       return;
     }
     el.innerHTML = list.map(faceClusterCardHtml).join('');
@@ -7937,14 +8144,23 @@
     if (faceState.busy) return;
     const btn = document.getElementById('photoFacesClusterBtn');
     faceState.busy = true;
+    faceState.scanError = null;
     if (btn) { btn.disabled = true; btn.textContent = '묶는 중…'; }
     try {
       const { resp, data } = await adminSend('/api/faces/cluster', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}),
       }, '얼굴을 묶으려면 관리자 로그인이 필요합니다.');
       if (!resp.ok) throw new Error(data.error || resp.status);
+      const totalFaces = Number((data && data.total_faces) || 0);
+      faceState.clusterNotice = {
+        text: faceClusterMessage(data),
+        kind: totalFaces === 0 ? 'warn' : 'done',
+      };
       await Promise.all([loadFaceStatus(), loadFaceClusters(), loadFacePeople()]);
+      renderFaceScanLine();
     } catch (e) {
+      faceState.scanError = e.message;
+      renderFaceScanLine();
       alert('❌ ' + e.message);
     } finally {
       faceState.busy = false;

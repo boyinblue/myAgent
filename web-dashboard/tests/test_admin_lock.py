@@ -179,6 +179,7 @@ class AdminLockTest(unittest.TestCase):
             "/api/photos/sensitive/unmark-approve",
             "/api/photos/sensitive/unmark-dismiss",
             "/api/photos/hidden",
+            "/api/faces/scan",
             "/api/faces/cluster",
             "/api/faces/assign",
             "/api/faces/people/<int:person_id>",

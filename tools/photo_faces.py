@@ -606,11 +606,13 @@ def scan_candidates(conn, only_people=False):
 
 def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
                max_side=FACE_MAX_SIDE, auto_match_threshold=AUTO_MATCH_THRESHOLD, log=print,
-               detect_fn=None):
+               detect_fn=None, progress=None):
     """아직 얼굴을 저장하지 않은 사진을 검출해 photo_faces 에 저장합니다.
 
     얼굴이 하나도 없는 사진은 .runtime/photo_faces_scanned.json 에 적어 두어 다음 스캔에서 또 부르지 않습니다
     (--redo 면 그 기록도 무시하고 다시 검출).
+    progress: 대시보드 진행률 표시용 콜백(선택). 사진 한 장마다
+              {"done", "total", "scanned", "faces", "matched", "failed", "no_source", "stopped"} 를 받습니다.
     돌려줌: {"scanned", "faces", "matched", "failed", "no_source", "stopped"}
     """
     detect = detect_fn or detect_faces_remote
@@ -621,67 +623,82 @@ def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
         rows = [r for r in rows if r[1] not in zero_face]
     if limit and limit > 0:
         rows = rows[:limit]
+
+    def notify(n_done):
+        if progress is None:
+            return
+        try:
+            progress({"done": n_done, "total": len(rows), "scanned": stats["scanned"],
+                      "faces": stats["faces"], "matched": stats["matched"], "failed": stats["failed"],
+                      "no_source": stats["no_source"], "stopped": stats["stopped"]})
+        except Exception:
+            pass
+
+    stats = {"scanned": 0, "faces": 0, "matched": 0, "failed": 0, "no_source": 0, "stopped": False}
     if not rows:
         log("[i] 새로 얼굴을 검출할 사진이 없습니다.")
+        notify(0)
         return {"scanned": 0, "faces": 0, "matched": 0, "failed": 0, "no_source": 0, "stopped": False}
     roots = pix._connected_roots(pcfg)
-    stats = {"scanned": 0, "faces": 0, "matched": 0, "failed": 0, "no_source": 0, "stopped": False}
     t0 = time.time()
     log(f"[*] {len(rows)}장에서 얼굴을 검출합니다 ({ai_cfg.get('base_url') or '?'})")
     streak = 0
     for n, r in enumerate(rows, 1):
-        src = pix._find_source(conn, roots, r["id"])
-        if src is None:
-            stats["no_source"] += 1
-            continue
         try:
-            jpeg = photo_ai.prepare_image(src, int(max_side), int(r["rotation"] or 0))
-        except Exception as exc:
-            stats["failed"] += 1
-            streak += 1
-            log(f"[!] {r['id']} ({src.name}): 이미지를 읽지 못했습니다 — {type(exc).__name__}: {exc}")
-            if streak >= photo_ai.STOP_AFTER_CONSECUTIVE_FAILURES:
-                stats["stopped"] = True
-                break
-            continue
-        try:
-            result = detect(jpeg, ai_cfg.get("base_url") or "", timeout=60,
-                            token=ai_cfg.get("token") or None)
-        except FaceRemoteError as exc:
-            if exc.fatal:
-                log(f"[!] 중단: {exc}")
-                stats["stopped"] = True
-                break
-            stats["failed"] += 1
-            streak += 1
-            log(f"[!] {r['id']} ({src.name}): {exc}")
-            if streak >= photo_ai.STOP_AFTER_CONSECUTIVE_FAILURES:
-                stats["stopped"] = True
-                break
-            continue
-        except Exception as exc:   # 예상 밖 오류도 한 장 때문에 멈추지 않게
-            stats["failed"] += 1
-            streak += 1
-            log(f"[!] {r['id']} ({src.name}): {type(exc).__name__}: {exc}")
-            if streak >= photo_ai.STOP_AFTER_CONSECUTIVE_FAILURES:
-                stats["stopped"] = True
-                break
-            continue
-        faces = result.get("faces") or []
-        res = store_detected_faces(conn, r["sha256"], faces, auto_match_threshold=auto_match_threshold)
-        stats["scanned"] += 1
-        stats["faces"] += res["stored"]
-        stats["matched"] += res["matched"]
-        streak = 0
-        if faces:
-            zero_face.pop(r["sha256"], None)
-        else:
-            zero_face[r["sha256"]] = pix.now_iso()
-            _save_scan_state(state)
-        if n % 20 == 0:
-            el = time.time() - t0
-            log(f"[*] {n}/{len(rows)} ({el / n:.1f}초/장): 얼굴 {stats['faces']}, 자동 일치 {stats['matched']}, "
-                f"실패 {stats['failed']}, 매체 없음 {stats['no_source']}")
+            src = pix._find_source(conn, roots, r["id"])
+            if src is None:
+                stats["no_source"] += 1
+                continue
+            try:
+                jpeg = photo_ai.prepare_image(src, int(max_side), int(r["rotation"] or 0))
+            except Exception as exc:
+                stats["failed"] += 1
+                streak += 1
+                log(f"[!] {r['id']} ({src.name}): 이미지를 읽지 못했습니다 — {type(exc).__name__}: {exc}")
+                if streak >= photo_ai.STOP_AFTER_CONSECUTIVE_FAILURES:
+                    stats["stopped"] = True
+                    break
+                continue
+            try:
+                result = detect(jpeg, ai_cfg.get("base_url") or "", timeout=60,
+                                token=ai_cfg.get("token") or None)
+            except FaceRemoteError as exc:
+                if exc.fatal:
+                    log(f"[!] 중단: {exc}")
+                    stats["stopped"] = True
+                    break
+                stats["failed"] += 1
+                streak += 1
+                log(f"[!] {r['id']} ({src.name}): {exc}")
+                if streak >= photo_ai.STOP_AFTER_CONSECUTIVE_FAILURES:
+                    stats["stopped"] = True
+                    break
+                continue
+            except Exception as exc:   # 예상 밖 오류도 한 장 때문에 멈추지 않게
+                stats["failed"] += 1
+                streak += 1
+                log(f"[!] {r['id']} ({src.name}): {type(exc).__name__}: {exc}")
+                if streak >= photo_ai.STOP_AFTER_CONSECUTIVE_FAILURES:
+                    stats["stopped"] = True
+                    break
+                continue
+            faces = result.get("faces") or []
+            res = store_detected_faces(conn, r["sha256"], faces, auto_match_threshold=auto_match_threshold)
+            stats["scanned"] += 1
+            stats["faces"] += res["stored"]
+            stats["matched"] += res["matched"]
+            streak = 0
+            if faces:
+                zero_face.pop(r["sha256"], None)
+            else:
+                zero_face[r["sha256"]] = pix.now_iso()
+                _save_scan_state(state)
+            if n % 20 == 0:
+                el = time.time() - t0
+                log(f"[*] {n}/{len(rows)} ({el / n:.1f}초/장): 얼굴 {stats['faces']}, 자동 일치 {stats['matched']}, "
+                    f"실패 {stats['failed']}, 매체 없음 {stats['no_source']}")
+        finally:
+            notify(n)
     _save_scan_state(state)
     log(f"[+] 얼굴 검출 끝 ({time.time() - t0:.0f}초): 사진 {stats['scanned']}장, 얼굴 {stats['faces']}개, "
         f"자동 일치 {stats['matched']}, 실패 {stats['failed']}, 매체 없음 {stats['no_source']}")
