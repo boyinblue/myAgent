@@ -402,6 +402,299 @@ class IphoneUsbApiTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
 
 
+# ---------------------------------------------------------------- 1-b. USB 자동 감지·자동 복사 워처
+
+class AutoSyncWatcherTest(unittest.TestCase):
+    """대시보드 내 USB 자동 감지 워처 — 연결 세션당 1회 자동 복사, 재연결·다시 켜기 재트리거, 무한 반복 없음."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.devices_file = self.root / "data" / "iphone_usb_devices.json"
+        self.status_file = self.root / "data" / "iphone_usb_status.json"
+        self.runs_file = self.root / "data" / "iphone_usb_runs.json"
+        self.log_file = self.root / "logs" / "iphone_usb_sync.log"
+        for p in (
+            mock.patch.object(iphone_usb, "DEVICES_FILE", self.devices_file),
+            mock.patch.object(iphone_usb, "STATUS_FILE", self.status_file),
+            mock.patch.object(iphone_usb, "RUNS_FILE", self.runs_file),
+            mock.patch.object(iphone_usb, "LOG_FILE", self.log_file),
+            mock.patch.object(iphone_usb, "SCRIPT_PATH", SCRIPT),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+        self.connected = []
+        self.device_names = {UDID_A: "세진의 iPhone", UDID_B: "와이프의 iPhone"}
+
+        def fake_which(name):
+            return f"/usr/bin/{name}" if name in ("idevice_id", "ideviceinfo", "idevicepair", "ifuse") else None
+
+        def fake_run(argv, timeout):
+            if argv[0] == "idevice_id":
+                return FakeResult(stdout="\n".join(self.connected))
+            if argv[0] == "ideviceinfo":
+                return FakeResult(stdout=self.device_names.get(argv[2], ""))
+            return FakeResult(returncode=1)
+
+        for p in (mock.patch.object(iphone_usb.shutil, "which", side_effect=fake_which),
+                  mock.patch.object(iphone_usb, "_run_idevice", side_effect=fake_run)):
+            p.start()
+            self.addCleanup(p.stop)
+
+        iphone_usb.reset_cache()
+        self.addCleanup(iphone_usb.reset_cache)
+        self.client = dashboard_app.app.test_client()
+        with self.client.session_transaction() as sess:
+            sess["admin_authenticated"] = True
+            sess["admin_last_active"] = time.time()
+            sess.pop("role", None)
+
+    # ---- 도우미
+    def call(self, method, path, **kw):
+        with mock.patch.dict(os.environ, {"DASHBOARD_LOCAL_MODE": "1"}):
+            return getattr(self.client, method)(path, environ_base={"REMOTE_ADDR": "127.0.0.1"}, **kw)
+
+    def register(self, udid, **body):
+        resp = self.call("post", f"/api/iphone-usb/devices/{udid}", json=body)
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        return resp.get_json()["device"]
+
+    def set_config(self, **body):
+        resp = self.call("post", "/api/iphone-usb/config", json=body)
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        return resp.get_json()["config"]
+
+    def tick(self):
+        return iphone_usb.run_auto_sync_tick(force_probe=True)
+
+    def enable_fake_spawn(self):
+        procs, spawned = [], []
+
+        def fake_spawn(cmd, env):
+            proc = FakeProc(pid=5000 + len(procs))
+            procs.append(proc)
+            spawned.append({"cmd": list(cmd), "env": dict(env), "proc": proc})
+            return proc
+
+        p = mock.patch.object(iphone_usb, "_spawn", side_effect=fake_spawn)
+        p.start()
+        self.addCleanup(p.stop)
+        return spawned
+
+    def write_status(self, **data):
+        iphone_usb._write_json_atomic(self.status_file, data)
+
+    # ---- 테스트
+    def test_tick_calls_start_sync_once_per_connection_session(self):
+        self.register(UDID_A, alias="세진 iPhone", subfolder="sejin", auto_sync=True)
+        self.connected[:] = [UDID_A]
+        with mock.patch.object(iphone_usb, "start_sync", return_value={"started": True}) as start:
+            first = self.tick()
+            second = self.tick()
+        self.assertEqual(first["started"], [UDID_A])
+        self.assertEqual(second["started"], [])
+        start.assert_called_once_with(udid=UDID_A, dry_run=False, auto_trigger=True)
+
+    def test_auto_trigger_spawns_script_with_auto_trigger_env_and_no_loop(self):
+        self.register(UDID_A, alias="세진 iPhone", subfolder="sejin", auto_sync=True)
+        self.connected[:] = [UDID_A]
+        spawned = self.enable_fake_spawn()
+
+        first = self.tick()
+        self.assertEqual(first["started"], [UDID_A])
+        self.assertEqual(len(spawned), 1)
+        cmd, env = spawned[0]["cmd"], spawned[0]["env"]
+        self.assertEqual(cmd[0], str(SCRIPT))
+        self.assertEqual(cmd[cmd.index("--udid") + 1], UDID_A)
+        self.assertNotIn("--dry-run", cmd)
+        self.assertEqual(env["AUTO_TRIGGER"], "1")
+        self.assertEqual(env["DRY_RUN"], "0")
+        self.assertEqual(env["STATUS_FILE"], str(self.status_file))
+        self.assertEqual(env["DEVICES_FILE"], str(self.devices_file))
+
+        # 실행 중인 동안에는 점검을 건너뜀
+        while_running = self.tick()
+        self.assertEqual(while_running["started"], [])
+        self.assertEqual(while_running["reason"], "already_running")
+        self.assertEqual(len(spawned), 1)
+
+        # 복사가 끝난 뒤에도 같은 연결 세션이면 다시 시작하지 않음 (무한 반복 없음)
+        spawned[0]["proc"].running = False
+        after_done = self.tick()
+        self.assertEqual(after_done["started"], [])
+        self.assertEqual(len(spawned), 1)
+
+        runs = json.loads(self.runs_file.read_text(encoding="utf-8"))
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0]["udid"], UDID_A)
+        self.assertEqual(runs[0]["mode"], "auto")
+        self.assertFalse(runs[0]["dry_run"])
+
+    def test_unplug_and_replug_triggers_again(self):
+        self.register(UDID_A, alias="세진 iPhone", subfolder="sejin", auto_sync=True)
+        self.connected[:] = [UDID_A]
+        spawned = self.enable_fake_spawn()
+
+        self.assertEqual(self.tick()["started"], [UDID_A])
+        spawned[-1]["proc"].running = False
+        self.assertEqual(self.tick()["started"], [], "같은 연결 세션이면 다시 시작하지 않아야 합니다")
+        self.assertEqual(len(spawned), 1)
+
+        # 케이블을 뽑으면 세션 기록이 지워짐
+        self.connected[:] = []
+        empty = self.tick()
+        self.assertEqual(empty["connected"], [])
+        self.assertNotIn(UDID_A, iphone_usb._auto_synced_udids)
+
+        # 다시 꽂으면 새 연결 세션으로 한 번 더 자동 복사
+        self.connected[:] = [UDID_A]
+        self.assertEqual(self.tick()["started"], [UDID_A])
+        self.assertEqual(len(spawned), 2)
+        spawned[-1]["proc"].running = False
+        self.assertEqual(self.tick()["started"], [])
+        self.assertEqual(len(spawned), 2)
+
+    def test_auto_sync_false_does_not_trigger(self):
+        self.register(UDID_A, alias="세진 iPhone", subfolder="sejin", auto_sync=False)
+        self.connected[:] = [UDID_A]
+        spawned = self.enable_fake_spawn()
+        with mock.patch.object(iphone_usb, "start_sync") as start:
+            result = self.tick()
+        start.assert_not_called()
+        self.assertEqual(result["started"], [])
+        self.assertIn(UDID_A, result["skipped"])
+        self.assertEqual(spawned, [])
+
+    def test_global_enabled_false_does_not_trigger(self):
+        self.set_config(enabled=False, auto_sync_default=True)
+        self.connected[:] = [UDID_A]
+        spawned = self.enable_fake_spawn()
+        with mock.patch.object(iphone_usb, "start_sync") as start:
+            result = self.tick()
+        start.assert_not_called()
+        self.assertEqual(result["started"], [])
+        self.assertEqual(result["reason"], "disabled")
+        self.assertEqual(spawned, [])
+
+        # 꺼짐→켜짐으로 바꾸면 지금 연결된 기기가 다음 점검에서 자동 복사됨
+        self.set_config(enabled=True)
+        result = self.tick()
+        self.assertEqual(result["started"], [UDID_A])
+        self.assertEqual(len(spawned), 1)
+
+    def test_toggling_auto_sync_false_to_true_while_connected_triggers_next_tick(self):
+        self.register(UDID_A, alias="세진 iPhone", subfolder="sejin", auto_sync=True)
+        self.connected[:] = [UDID_A]
+        spawned = self.enable_fake_spawn()
+
+        self.assertEqual(self.tick()["started"], [UDID_A])
+        spawned[-1]["proc"].running = False
+
+        # 꺼 두면 다시 시작하지 않음 (이미 이번 세션은 복사됨)
+        self.register(UDID_A, auto_sync=False)
+        self.assertEqual(self.tick()["started"], [])
+        self.assertEqual(len(spawned), 1)
+
+        # 꺼짐→켜짐으로 바꾸면 지금 연결된 기기도 다음 점검에서 바로 다시 시작
+        self.register(UDID_A, auto_sync=True)
+        self.assertEqual(self.tick()["started"], [UDID_A])
+        self.assertEqual(len(spawned), 2)
+        spawned[-1]["proc"].running = False
+
+        # 처음부터 auto_sync=False 인 기기를 켜도 마찬가지
+        self.register(UDID_B, alias="와이프 iPhone", subfolder="wife", auto_sync=False)
+        self.connected[:] = [UDID_B]
+        self.assertEqual(self.tick()["started"], [])
+        self.assertEqual(len(spawned), 2)
+        self.register(UDID_B, auto_sync=True)
+        self.assertEqual(self.tick()["started"], [UDID_B])
+        self.assertEqual(len(spawned), 3)
+
+    def test_already_running_sync_skips_tick_safely(self):
+        self.register(UDID_A, alias="세진 iPhone", subfolder="sejin", auto_sync=True)
+        self.connected[:] = [UDID_A]
+        spawned = self.enable_fake_spawn()
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
+        self.write_status(active=True, state="copying", udid=UDID_A, updated_at=now, pid=0, dry_run=False)
+
+        with mock.patch.object(iphone_usb, "start_sync") as start:
+            result = self.tick()
+        start.assert_not_called()
+        self.assertEqual(result["started"], [])
+        self.assertEqual(result["reason"], "already_running")
+        self.assertEqual(spawned, [])
+
+        # 그 복사가 끝나면(외부·udev 실행으로 이미 이 세션을 처리함) 대시보드가 또 시작하지 않음
+        self.write_status(active=False, state="done", udid=UDID_A, updated_at=now, pid=0, dry_run=False)
+        self.assertEqual(self.tick()["started"], [])
+        self.assertEqual(spawned, [])
+
+        # 대시보드가 띄운 프로세스가 살아 있을 때도 점검을 건너뜀
+        iphone_usb.reset_cache()
+        self.connected[:] = [UDID_A]
+        self.write_status(active=False, state="idle", updated_at=now, pid=0)
+        with mock.patch.object(iphone_usb, "_proc", FakeProc(running=True)):
+            busy = self.tick()
+        self.assertEqual(busy["started"], [])
+        self.assertEqual(busy["reason"], "already_running")
+        self.assertEqual(spawned, [])
+
+    def test_unregistered_device_respects_auto_sync_default(self):
+        self.set_config(auto_sync_default=False)
+        self.connected[:] = [UDID_A]
+        spawned = self.enable_fake_spawn()
+        with mock.patch.object(iphone_usb, "start_sync") as start:
+            result = self.tick()
+        start.assert_not_called()
+        self.assertEqual(result["started"], [])
+        self.assertEqual(spawned, [])
+
+        # 미등록 기기 기본값을 켜면 지금 연결된 미등록 기기도 다음 점검에서 자동 복사
+        self.set_config(auto_sync_default=True)
+        result = self.tick()
+        self.assertEqual(result["started"], [UDID_A])
+        self.assertEqual(len(spawned), 1)
+        cmd = spawned[0]["cmd"]
+        self.assertEqual(cmd[cmd.index("--udid") + 1], UDID_A)
+        self.assertEqual(spawned[0]["env"]["AUTO_TRIGGER"], "1")
+
+    def test_skips_when_libimobiledevice_missing(self):
+        self.connected[:] = [UDID_A]
+        with mock.patch.object(iphone_usb.shutil, "which", return_value=None), \
+                mock.patch.object(iphone_usb, "start_sync") as start:
+            result = self.tick()
+        start.assert_not_called()
+        self.assertEqual(result["reason"], "libimobiledevice_missing")
+
+    def test_watcher_thread_starts_once_and_respects_opt_out(self):
+        fake_app = type("FakeApp", (), {"config": {}})()
+        testing_app = type("TestingApp", (), {"config": {"TESTING": True}})()
+
+        with mock.patch.dict(os.environ, {iphone_usb.WATCHER_ENV: "0"}):
+            self.assertIsNone(iphone_usb.start_auto_sync_watcher(fake_app))
+        with mock.patch.object(iphone_usb, "_running_under_test_runner", return_value=False):
+            # Flask app.config['TESTING'] 이면 안 띄움
+            self.assertIsNone(iphone_usb.start_auto_sync_watcher(testing_app))
+            with mock.patch.dict(os.environ, {"DASHBOARD_IPHONE_USB_POLL_SECONDS": "5"}):
+                os.environ.pop(iphone_usb.WATCHER_ENV, None)
+                with mock.patch.object(iphone_usb, "run_auto_sync_tick", return_value={"started": []}) as tick:
+                    first = iphone_usb.start_auto_sync_watcher(fake_app)
+                    second = iphone_usb.start_auto_sync_watcher(fake_app)
+                    try:
+                        self.assertIsNotNone(first)
+                        self.assertIs(second, first, "워처 스레드는 하나만 떠야 합니다")
+                        self.assertTrue(first.daemon)
+                        self.assertTrue(first.is_alive())
+                        self.assertEqual(first.name, "iphone-usb-auto-sync-watcher")
+                        time.sleep(0.1)
+                        self.assertGreaterEqual(tick.call_count, 1)
+                    finally:
+                        iphone_usb.stop_auto_sync_watcher()
+            self.assertFalse(first.is_alive())
+
+
 # ---------------------------------------------------------------- 2. Porter 상태
 
 class PorterUsbStatusTest(unittest.TestCase):

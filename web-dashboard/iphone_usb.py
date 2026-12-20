@@ -14,6 +14,11 @@
   iphone_usb_devices.json  UDID → {alias, subfolder, auto_sync, last_seen, last_sync_at, ...}
   iphone_usb_status.json   스크립트가 원자적으로 쓰는 지금 진행 상태
   iphone_usb_runs.json     대시보드에서 시작한 최근 복사 기록
+
+USB 자동 감지 워처(register_iphone_usb_routes 가 띄우는 데몬 스레드, 10초 주기):
+  udev 규칙이 설치돼 있지 않거나 이미 꽂혀 있던 아이폰도 대시보드가 직접 감지해,
+  연결 세션(꽂힘~뽑힘)당 1회 auto_sync 가 켜진 기기의 복사를 자동으로 시작합니다.
+  DASHBOARD_IPHONE_USB_WATCHER=0 이거나 단위 테스트 실행 중이면 띄우지 않습니다.
 """
 
 import copy
@@ -22,6 +27,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -56,6 +62,10 @@ STALE_SECONDS = 30 * 60         # 이보다 오래 갱신되지 않은 active �
 RUNS_MAX = 20
 WORKING_STATES = ("mounting", "copying", "indexing")
 
+AUTO_SYNC_POLL_SECONDS = 10.0        # USB 연결 자동 감지 워처 점검 주기(초)
+AUTO_SYNC_POLL_ENV = "DASHBOARD_IPHONE_USB_POLL_SECONDS"
+WATCHER_ENV = "DASHBOARD_IPHONE_USB_WATCHER"
+
 UDID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{3,63}$")
 SUBFOLDER_ALLOWED_RE = re.compile(r"^[\w.\- ]+$", re.UNICODE)
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -66,11 +76,22 @@ _conn_cache = {"at": 0.0, "data": None}
 _device_names = {}                 # udid -> (name, at)
 _proc = None                       # 대시보드가 띄운 마지막 복사 프로세스
 
+_auto_lock = threading.RLock()      # 자동 복사 세션(연결 1회) 기록 보호
+_auto_tick_lock = threading.Lock()  # 워처 점검 중복 실행 방지
+_auto_synced_udids = {}             # udid -> {"at": epoch, "started": bool, "trigger": "auto"|"manual"|"external"}
+_last_connected_udids = set()       # 직전 점검에서 연결되어 있던 UDID
+_watcher_lock = threading.Lock()
+_watcher_thread = None
+_watcher_stop_event = None
+
 
 def register_iphone_usb_routes(app, is_authenticated, is_admin):
     _auth["is_authenticated"] = is_authenticated
     _auth["is_admin"] = is_admin
     app.register_blueprint(bp)
+    # 대시보드가 살아 있는 동안 USB 연결을 주기적으로 확인해 연결 세션당 1회 자동 복사를 시작합니다.
+    # (udev 규칙이 없거나 이미 꽂혀 있던 아이폰도 잡힘 — 테스트·DASHBOARD_IPHONE_USB_WATCHER=0 이면 안 띄움)
+    start_auto_sync_watcher(app)
 
 
 def _admin_required():
@@ -256,7 +277,7 @@ def _status_live(st):
 
 
 def reset_cache():
-    """테스트용: 연결 확인 캐시와 프로세스 핸들을 비웁니다."""
+    """테스트용: 연결 확인 캐시·프로세스 핸들·자동 복사 세션 기록을 비웁니다."""
     global _proc
     with _conn_lock:
         _conn_cache["at"] = 0.0
@@ -264,6 +285,9 @@ def reset_cache():
         _device_names.clear()
     with _lock:
         _proc = None
+    with _auto_lock:
+        _auto_synced_udids.clear()
+        _last_connected_udids.clear()
 
 
 # ---------------------------------------------------------------- libimobiledevice 확인
@@ -476,6 +500,247 @@ def _spawn(cmd, env):
     return proc
 
 
+def start_sync(udid="", dry_run=False, auto_trigger=False):
+    """iphone-usb-sync.sh 를 백그라운드로 시작합니다 (수동 버튼·USB 자동 감지 워처 공용).
+
+    성공: {"started": True, "udid", "dry_run", "alias", "mode"}
+    실패: {"started": False, "code", "error", ...}  (code: disabled · libimobiledevice_missing ·
+          script_missing · already_running · spawn_failed)
+    """
+    reg = _registry()
+    if not reg["config"].get("enabled", True):
+        return {
+            "started": False, "code": "disabled",
+            "error": "USB 자동 복사가 꺼져 있습니다. 먼저 'USB 자동 복사 켜기'를 켜 주세요.",
+        }
+
+    missing = _missing_tools()
+    if missing:
+        return {
+            "started": False, "code": "libimobiledevice_missing",
+            "error": f"libimobiledevice 도구가 없어 복사할 수 없습니다 (없음: {', '.join(missing)}). {INSTALL_HINT}",
+            "missing_tools": missing, "install_hint": INSTALL_HINT,
+        }
+
+    script = Path(SCRIPT_PATH)
+    if not script.is_file():
+        return {
+            "started": False, "code": "script_missing",
+            "error": f"복사 스크립트를 찾을 수 없습니다: {script}",
+        }
+
+    if _is_running():
+        return {"started": False, "code": "already_running", "error": "이미 USB 복사가 진행 중입니다."}
+
+    cmd = [str(script)]
+    if udid:
+        cmd += ["--udid", udid]
+    if dry_run:
+        cmd += ["--dry-run"]
+
+    env = os.environ.copy()
+    env["STATUS_FILE"] = str(STATUS_FILE)
+    env["DEVICES_FILE"] = str(DEVICES_FILE)
+    env["AUTO_TRIGGER"] = "1" if auto_trigger else "0"
+    env["DRY_RUN"] = "1" if dry_run else "0"
+    if os.environ.get("MYAGENT_IPHONE_USB_LOCK_FILE"):
+        env["LOCK_FILE"] = os.environ["MYAGENT_IPHONE_USB_LOCK_FILE"]
+
+    try:
+        proc = _spawn(cmd, env)
+    except Exception as exc:
+        return {"started": False, "code": "spawn_failed", "error": f"복사 작업을 시작하지 못했습니다: {exc}"}
+
+    global _proc
+    with _lock:
+        _proc = proc
+
+    entry = reg["devices"].get(udid) if udid else None
+    alias = entry.get("alias") if isinstance(entry, dict) else ""
+    mode = "auto" if auto_trigger else "manual"
+    record = {"at": _iso_now(), "udid": udid, "alias": alias or "", "dry_run": dry_run, "mode": mode}
+    try:
+        _append_run(record)
+    except Exception:
+        pass
+    # 수동 복사를 눌러도 이 연결 세션은 처리된 것으로 표시해, 곧바로 워처가 또 시작하지 않게 합니다.
+    if udid and not dry_run:
+        with _auto_lock:
+            _auto_synced_udids[udid] = {"at": time.time(), "started": True, "trigger": mode}
+    return {"started": True, "udid": udid, "dry_run": dry_run, "alias": alias or "", "mode": mode}
+
+
+# ---------------------------------------------------------------- USB 자동 감지 워처
+
+def _running_under_test_runner():
+    """단위 테스트(unittest/pytest) 안에서는 백그라운드 워처 스레드를 띄우지 않습니다."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    main_mod = sys.modules.get("__main__")
+    spec = getattr(main_mod, "__spec__", None)
+    if str(getattr(spec, "name", "") or "").split(".")[0] in ("unittest", "pytest"):
+        return True
+    main_file = os.path.basename(getattr(main_mod, "__file__", "") or "")
+    if main_file.startswith("test_") or main_file.endswith("_test.py") or main_file in ("pytest", "py.test"):
+        return True
+    return False
+
+
+def watcher_enabled(app=None):
+    if str(os.environ.get(WATCHER_ENV, "1")).strip() == "0":
+        return False
+    if app is not None and bool(getattr(app, "config", {}).get("TESTING")):
+        return False
+    if _running_under_test_runner():
+        return False
+    return True
+
+
+def watcher_interval():
+    raw = os.environ.get(AUTO_SYNC_POLL_ENV, "")
+    try:
+        value = float(raw) if str(raw).strip() else AUTO_SYNC_POLL_SECONDS
+    except (TypeError, ValueError):
+        value = AUTO_SYNC_POLL_SECONDS
+    return max(0.2, value)
+
+
+def _auto_sync_watcher_loop(stop_event, interval):
+    while not stop_event.is_set():
+        try:
+            run_auto_sync_tick()
+        except Exception:
+            pass   # 워처 스레드는 어떤 오류에도 죽지 않습니다
+        stop_event.wait(interval)
+
+
+def start_auto_sync_watcher(app=None):
+    """USB 연결을 주기적으로 확인하는 데몬 스레드를 앱당 하나만 띄웁니다 (중복 방지)."""
+    global _watcher_thread, _watcher_stop_event
+    if not watcher_enabled(app):
+        return None
+    with _watcher_lock:
+        if _watcher_thread is not None and _watcher_thread.is_alive():
+            return _watcher_thread
+        stop_event = threading.Event()
+        thread = threading.Thread(
+            target=_auto_sync_watcher_loop, args=(stop_event, watcher_interval()),
+            name="iphone-usb-auto-sync-watcher", daemon=True,
+        )
+        _watcher_stop_event = stop_event
+        _watcher_thread = thread
+        thread.start()
+        return thread
+
+
+def stop_auto_sync_watcher(timeout=2.0):
+    """워처 스레드를 멈춥니다 (종료·테스트용)."""
+    global _watcher_thread, _watcher_stop_event
+    with _watcher_lock:
+        thread, event = _watcher_thread, _watcher_stop_event
+        _watcher_thread = None
+        _watcher_stop_event = None
+    if event is not None:
+        event.set()
+    if thread is not None and thread is not threading.current_thread():
+        thread.join(timeout)
+    return thread is None or not thread.is_alive()
+
+
+def _is_auto_synced(udid):
+    with _auto_lock:
+        return udid in _auto_synced_udids
+
+
+def run_auto_sync_tick(force_probe=False):
+    """USB 연결을 한 번 점검해 새로 연결된 기기(연결 세션당 1회)에 자동 복사를 시작합니다.
+
+    - libimobiledevice 가 없거나 전역 enabled 가 꺼져 있거나 이미 복사가 실행 중이면 시작하지 않습니다.
+    - 뽑힌 기기는 세션 기록에서 지워져 다시 꽂으면 또 한 번 자동 복사됩니다.
+    - 실패해도 10초마다 반복 실행하지 않도록 시작 전에 먼저 기록합니다
+      (다시 연결·수동 복사 버튼·auto_sync 를 꺼짐→켜짐으로 바꾸기 때만 재시도).
+    반환: {"started": [udid...], "connected": [udid...], "skipped": [udid...], "reason": str|None}
+    """
+    out = {"started": [], "connected": [], "skipped": [], "reason": None}
+    if not _auto_tick_lock.acquire(blocking=False):
+        out["reason"] = "tick_busy"
+        return out
+    try:
+        _run_auto_sync_tick(out, force_probe=force_probe)
+    finally:
+        _auto_tick_lock.release()
+    return out
+
+
+def _run_auto_sync_tick(out, force_probe=False):
+    if _missing_tools():
+        out["reason"] = "libimobiledevice_missing"
+        return
+    if not Path(SCRIPT_PATH).is_file():
+        out["reason"] = "script_missing"
+        return
+    try:
+        probe = _probe_connected(force=force_probe, timeout=FAST_CONNECTED_TIMEOUT)
+    except Exception as exc:
+        out["reason"] = f"probe_error: {type(exc).__name__}"
+        return
+    if not probe.get("available"):
+        out["reason"] = "libimobiledevice_unavailable"
+        return
+
+    connected = [d["udid"] for d in (probe.get("devices") or []) if isinstance(d, dict) and d.get("udid")]
+    out["connected"] = list(connected)
+    with _auto_lock:
+        # 연결이 끊긴 기기는 세션 기록에서 지워 → 다시 꽂으면 새 연결로 보고 한 번 더 자동 복사
+        for udid in [u for u in _auto_synced_udids if u not in connected]:
+            _auto_synced_udids.pop(udid, None)
+        _last_connected_udids.clear()
+        _last_connected_udids.update(connected)
+
+    reg = _registry()
+    if not reg["config"].get("enabled", True):
+        out["reason"] = "disabled"
+        return
+
+    if _is_running():
+        # 이미 실행 중인 복사(udev 서비스·수동 시작)가 실제 기기를 복사 중이면 그 기기는 이번 세션에서 처리된 것으로 봅니다
+        st = _status()
+        if _status_live(st) and st.get("udid") and not st.get("dry_run") and st["udid"] in connected:
+            with _auto_lock:
+                _auto_synced_udids.setdefault(st["udid"], {"at": time.time(), "started": True, "trigger": "external"})
+        out["reason"] = "already_running"
+        return
+
+    for udid in connected:
+        if _is_auto_synced(udid):
+            continue
+        entry = reg["devices"].get(udid)
+        if isinstance(entry, dict):
+            auto_sync = bool(entry.get("auto_sync", True))
+        else:
+            auto_sync = bool(reg["config"].get("auto_sync_default", True))
+        if not auto_sync:
+            out["skipped"].append(udid)
+            continue
+        with _auto_lock:
+            if udid in _auto_synced_udids:
+                continue
+            # 시작 전에 먼저 기록합니다 — 잠금·신뢰 오류로 바로 실패해도 10초마다 반복 실행하지 않게
+            _auto_synced_udids[udid] = {"at": time.time(), "started": False, "trigger": "auto"}
+        result = start_sync(udid=udid, dry_run=False, auto_trigger=True)
+        if result.get("started"):
+            with _auto_lock:
+                _auto_synced_udids[udid] = {"at": time.time(), "started": True, "trigger": "auto"}
+            out["started"].append(udid)
+        else:
+            # 다른 기기를 복사 중이라 못 띄운 경우에만 기록을 되돌려, 그 복사가 끝난 뒤 다음 점검에서 시작하게 합니다
+            if result.get("code") == "already_running":
+                with _auto_lock:
+                    _auto_synced_udids.pop(udid, None)
+            out["skipped"].append(udid)
+            out["reason"] = result.get("code") or "start_failed"
+
+
 # ---------------------------------------------------------------- API
 
 @bp.route("/api/iphone-usb/status", methods=["GET"])
@@ -527,6 +792,10 @@ def api_iphone_usb_device(udid):
     with _lock:
         reg = _registry()
         existing = reg["devices"].get(udid)
+        if isinstance(existing, dict):
+            prev_auto_sync = bool(existing.get("auto_sync", True))
+        else:
+            prev_auto_sync = bool(reg["config"].get("auto_sync_default", True))
         entry = dict(existing) if isinstance(existing, dict) else {
             "alias": "", "subfolder": "", "auto_sync": True, "device_name": "",
             "last_seen": None, "last_sync_at": None, "last_copied": 0, "last_skipped": 0,
@@ -553,6 +822,12 @@ def api_iphone_usb_device(udid):
         entry["updated_at"] = _iso_now()
         reg["devices"][udid] = entry
         _save_registry(reg)
+        auto_sync_reenabled = "auto_sync" in body and entry.get("auto_sync") is True and prev_auto_sync is False
+
+    if auto_sync_reenabled:
+        # 꺼져 있던 자동 복사를 켜면, 지금 연결된 기기도 다음 워처 점검에서 바로 자동 복사되게 합니다
+        with _auto_lock:
+            _auto_synced_udids.pop(udid, None)
 
     probe = _probe_connected()
     conn = next((d for d in probe.get("devices", []) if d.get("udid") == udid), None)
@@ -569,12 +844,25 @@ def api_iphone_usb_config():
         return jsonify({"error": "잘못된 요청입니다."}), 400
     with _lock:
         reg = _registry()
+        prev_config = dict(reg["config"])
         for key in ("enabled", "auto_sync_default"):
             if key in body:
                 if not isinstance(body[key], bool):
                     return jsonify({"error": f"{key} 는 true 또는 false 여야 합니다."}), 400
                 reg["config"][key] = body[key]
         _save_registry(reg)
+        enabled_reenabled = body.get("enabled") is True and not prev_config.get("enabled", True)
+        default_reenabled = (body.get("auto_sync_default") is True
+                             and not prev_config.get("auto_sync_default", True))
+    if enabled_reenabled:
+        # 전체 스위치를 꺼짐→켜짐으로 바꾸면 지금 연결된 기기도 다음 점검에서 자동 복사되게 세션 기록을 비웁니다
+        with _auto_lock:
+            _auto_synced_udids.clear()
+    elif default_reenabled:
+        # 미등록 기기 기본 자동 복사를 켜면, 미등록 기기들의 세션 기록만 지웁니다
+        with _auto_lock:
+            for u in [u for u in _auto_synced_udids if u not in reg["devices"]]:
+                _auto_synced_udids.pop(u, None)
     return jsonify({"success": True, "config": reg["config"]})
 
 
@@ -598,52 +886,8 @@ def api_iphone_usb_sync():
         udid = ""
     dry_run = bool(body.get("dry_run"))
 
-    reg = _registry()
-    if not reg["config"].get("enabled", True):
-        return jsonify({"error": "USB 자동 복사가 꺼져 있습니다. 먼저 'USB 자동 복사 켜기'를 켜 주세요."}), 409
-
-    missing = _missing_tools()
-    if missing:
-        return jsonify({
-            "error": f"libimobiledevice 도구가 없어 복사할 수 없습니다 (없음: {', '.join(missing)}). {INSTALL_HINT}",
-            "code": "libimobiledevice_missing", "missing_tools": missing, "install_hint": INSTALL_HINT,
-        }), 409
-
-    script = Path(SCRIPT_PATH)
-    if not script.is_file():
-        return jsonify({"error": f"복사 스크립트를 찾을 수 없습니다: {script}"}), 409
-
-    if _is_running():
-        return jsonify({"error": "이미 USB 복사가 진행 중입니다."}), 409
-
-    cmd = [str(script)]
-    if udid:
-        cmd += ["--udid", udid]
-    if dry_run:
-        cmd += ["--dry-run"]
-
-    env = os.environ.copy()
-    env["STATUS_FILE"] = str(STATUS_FILE)
-    env["DEVICES_FILE"] = str(DEVICES_FILE)
-    env["AUTO_TRIGGER"] = "0"
-    env["DRY_RUN"] = "1" if dry_run else "0"
-    if os.environ.get("MYAGENT_IPHONE_USB_LOCK_FILE"):
-        env["LOCK_FILE"] = os.environ["MYAGENT_IPHONE_USB_LOCK_FILE"]
-
-    try:
-        proc = _spawn(cmd, env)
-    except Exception as exc:
-        return jsonify({"error": f"복사 작업을 시작하지 못했습니다: {exc}"}), 500
-
-    global _proc
-    with _lock:
-        _proc = proc
-
-    entry = reg["devices"].get(udid) if udid else None
-    alias = entry.get("alias") if isinstance(entry, dict) else ""
-    record = {"at": _iso_now(), "udid": udid, "alias": alias or "", "dry_run": dry_run, "mode": "manual"}
-    try:
-        _append_run(record)
-    except Exception:
-        pass
-    return jsonify({"started": True, "udid": udid, "dry_run": dry_run, "alias": alias or ""})
+    result = start_sync(udid=udid, dry_run=dry_run, auto_trigger=False)
+    if result.get("started"):
+        return jsonify(result)
+    payload = {k: v for k, v in result.items() if k != "started"}
+    return jsonify(payload), 500 if result.get("code") == "spawn_failed" else 409
