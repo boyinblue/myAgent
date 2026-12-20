@@ -11,11 +11,17 @@
 
 마지막 작업 시각은 각 서비스가 남기는 기록(잠금 파일·로그·DB)에서 읽으므로
 대시보드를 재시작하거나 아무도 보고 있지 않았어도 상태가 이어집니다.
+
+대기 작업 자동 출근 워처(register_office_routes 가 띄우는 데몬 스레드, 3분 주기):
+  아직 스캔하지 않은 인물 사진(Face)이나 음성 인식하지 않은 동영상(Scribe)이 남아 있으면
+  대시보드가 스스로 출근시킵니다. 한 번 점검에 최대 한 명만 깨워 GPU 부담을 줄이고,
+  DASHBOARD_OFFICE_AUTO_DISPATCH=0 이거나 단위 테스트 실행 중이면 띄우지 않습니다.
 """
 
 import json
 import os
 import re
+import sys
 import threading
 import time
 from collections import deque
@@ -30,6 +36,7 @@ import disks
 import drive_backup
 import faces
 import photo_ai
+import photo_faces
 import photo_index as pix
 import photo_share
 import photo_stt
@@ -67,6 +74,9 @@ def register_office_routes(app, is_authenticated, is_admin):
     _auth["is_authenticated"] = is_authenticated
     _auth["is_admin"] = is_admin
     app.register_blueprint(bp)
+    # 대시보드가 살아 있는 동안 미스캔 인물 사진(Face)·미변환 동영상(Scribe) 대기분을 주기적으로
+    # 확인해 자동으로 출근시킵니다 (테스트·DASHBOARD_OFFICE_AUTO_DISPATCH=0 이면 안 띄움)
+    start_auto_dispatch_watcher(app)
 
 
 # ---------------------------------------------------------------- 기록 읽기
@@ -591,7 +601,7 @@ PROFILES = {
     "scribe": {
         "avatar": "🎙️", "role": "자막 기록가", "dept": "영상 음성 인식·자막",
         "bio": "영상 속 목소리를 듣고 글로 옮겨 적는 조용한 필기 담당.",
-        "hours": "상시 대기 · 새 영상 즉시", "skills": ["음성 인식", "한국어 자막", "동영상 분류"],
+        "hours": "동영상 대기 시 자동 · 호출 가능", "skills": ["음성 인식", "한국어 자막", "동영상 분류"],
         "color": "#be123c",
     },
     "scout": {
@@ -851,3 +861,286 @@ def api_office_call():
         _called[key] = time.time()
         _cache["data"] = None
     return jsonify({"started": started, "message": message})
+
+
+# ---------------------------------------------------------------- 대기 작업 자동 출근 워처 (Face·Scribe)
+
+# 대시보드가 살아 있는 동안 미스캔 인물 사진(Face)·미변환 동영상(Scribe) 대기분을 주기적으로 확인해
+# 할 일이 있으면 스스로 출근시킵니다. 한 번 점검에 최대 한 명만 깨워 GPU 부담을 줄이고,
+# start_auto_dispatch_watcher 가 띄우는 데몬 스레드 하나만 돕니다.
+AUTO_DISPATCH_ENV = "DASHBOARD_OFFICE_AUTO_DISPATCH"
+AUTO_DISPATCH_INTERVAL_ENV = "DASHBOARD_OFFICE_AUTO_DISPATCH_SECONDS"
+AUTO_DISPATCH_DELAY_ENV = "DASHBOARD_OFFICE_AUTO_DISPATCH_INITIAL_DELAY"
+AUTO_DISPATCH_INTERVAL_SECONDS = 180.0     # 3분마다 대기 작업 확인
+AUTO_DISPATCH_INITIAL_DELAY_SECONDS = 20.0 # 앱 시작 직후엔 잠깐 기다렸다 첫 점검 (시작이 빠르도록)
+SCRIBE_AUTO_START_ENV = "DASHBOARD_SCRIBE_AUTO_START"
+SCRIBE_AUTO_COOLDOWN_ENV = "DASHBOARD_SCRIBE_AUTO_COOLDOWN"
+SCRIBE_AUTO_COOLDOWN_SECONDS = 300
+SCRIBE_REACHABLE_TIMEOUT = 1.5             # llm-dashboard PC가 잠들어 있으면 빨리 포기
+FACE_DISPATCH_LIMIT = 50                   # 자동 출근 시 한 번에 스캔할 최대 사진 수
+
+_auto_dispatch_tick_lock = threading.Lock()   # 틱 점검 중복 실행 방지
+_auto_dispatch_state = {"last_tick_at": 0.0, "last_scribe_started_at": 0.0}
+_watcher_lock = threading.Lock()
+_watcher_thread = None
+_watcher_stop_event = None
+
+
+def _running_under_test_runner():
+    """단위 테스트(unittest/pytest) 안에서는 자동 출근 워처 스레드를 띄우지 않습니다 (iphone_usb·pi_metrics 와 같은 규칙)."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    main_mod = sys.modules.get("__main__")
+    spec = getattr(main_mod, "__spec__", None)
+    if str(getattr(spec, "name", "") or "").split(".")[0] in ("unittest", "pytest"):
+        return True
+    main_file = os.path.basename(getattr(main_mod, "__file__", "") or "")
+    if main_file.startswith("test_") or main_file.endswith("_test.py") or main_file in ("pytest", "py.test"):
+        return True
+    return False
+
+
+def _env_flag_enabled(name, default=True):
+    raw = str(os.environ.get(name, "") or "").strip().lower()
+    if not raw:
+        return default
+    return raw not in ("0", "false", "off", "no")
+
+
+def _env_float(name, default, minimum):
+    raw = str(os.environ.get(name, "") or "").strip()
+    try:
+        value = float(raw) if raw else float(default)
+    except ValueError:
+        value = float(default)
+    return max(minimum, value)
+
+
+def auto_dispatch_watcher_enabled(app=None):
+    """자동 출근 워처 사용 여부. DASHBOARD_OFFICE_AUTO_DISPATCH=0 · TESTING · 단위 테스트 실행 중이면 꺼짐."""
+    if not _env_flag_enabled(AUTO_DISPATCH_ENV, True):
+        return False
+    if app is not None and bool(getattr(app, "config", {}).get("TESTING")):
+        return False
+    if _running_under_test_runner():
+        return False
+    return True
+
+
+def auto_dispatch_interval():
+    return _env_float(AUTO_DISPATCH_INTERVAL_ENV, AUTO_DISPATCH_INTERVAL_SECONDS, 1.0)
+
+
+def auto_dispatch_initial_delay():
+    return _env_float(AUTO_DISPATCH_DELAY_ENV, AUTO_DISPATCH_INITIAL_DELAY_SECONDS, 0.0)
+
+
+def scribe_auto_enabled():
+    """Scribe 대기분 자동 시작 사용 여부. DASHBOARD_SCRIBE_AUTO_START=0 이면 꺼짐."""
+    return _env_flag_enabled(SCRIBE_AUTO_START_ENV, True)
+
+
+def scribe_auto_cooldown():
+    return _env_float(SCRIBE_AUTO_COOLDOWN_ENV, SCRIBE_AUTO_COOLDOWN_SECONDS, 0.0)
+
+
+def reset_auto_dispatch_state():
+    """테스트용: 자동 출근 워처의 쿨다운·마지막 점검 기록을 처음으로 되돌립니다."""
+    with _auto_dispatch_tick_lock:
+        _auto_dispatch_state.update({"last_tick_at": 0.0, "last_scribe_started_at": 0.0})
+
+
+def _pending_person_photo_rows(conn):
+    """아직 얼굴을 스캔하지 않은 인물 사진 후보 (얼굴 없다고 기록한 사진·민감·숨김 제외)."""
+    return photo_faces.pending_scan_candidates(conn, only_people=True)
+
+
+def _auto_dispatch_face(app=None):
+    """미스캔 인물 사진이 남아 있으면 Face 를 자동으로 출근시킵니다.
+
+    비활성·이미 스캔 중·쿨다운(기본 300초)·엔진 상태 확인은 faces.auto_trigger_face_scan 이 함께 봅니다.
+    """
+    out = {"checked": False, "started": False, "reason": "", "count": None, "message": ""}
+    if not faces.auto_scan_enabled(app):
+        out["reason"] = "disabled"
+        return out
+    try:
+        scan = faces.get_face_scan_state() or {}
+    except Exception:
+        scan = {}
+    if scan.get("running"):
+        out["reason"] = "already_running"
+        return out
+    try:
+        status = faces.auto_scan_status(app) or {}
+        remaining = int(status.get("cooldown_remaining") or 0)
+    except Exception:
+        remaining = 0
+    if remaining > 0:
+        out.update(reason="cooldown", retry_after=remaining)
+        return out
+
+    conn, _ = photos._db()
+    if conn is None:
+        out["reason"] = "no_db"
+        return out
+    try:
+        rows = _pending_person_photo_rows(conn)
+        count = len(rows)
+        photo_ids = [int(r["id"]) for r in rows[:FACE_DISPATCH_LIMIT]]
+    finally:
+        conn.close()
+    out.update(checked=True, count=count)
+    if count <= 0:
+        out["reason"] = "no_work"
+        return out
+
+    res = faces.auto_trigger_face_scan(photo_ids=photo_ids, reason="backlog", app=app,
+                                       limit=FACE_DISPATCH_LIMIT, only_people=True)
+    res = res if isinstance(res, dict) else {}
+    out.update(started=bool(res.get("started")), reason=res.get("reason") or "error",
+               message=res.get("message") or "")
+    if res.get("retry_after") is not None:
+        out["retry_after"] = res.get("retry_after")
+    return out
+
+
+def _auto_dispatch_scribe(app=None):
+    """음성 인식 대기 동영상이 남아 있으면 Scribe 를 자동으로 출근시킵니다 (PC가 깨어 있을 때만)."""
+    out = {"checked": False, "started": False, "reason": "", "count": None, "message": ""}
+    if not scribe_auto_enabled():
+        out["reason"] = "disabled"
+        return out
+    if _is_locked(photo_stt.STT_LOCK, lambda: pix._lock_holder(photo_stt.STT_LOCK)):
+        out["reason"] = "already_running"
+        return out
+    cooldown = scribe_auto_cooldown()
+    now = time.time()
+    last = float(_auto_dispatch_state.get("last_scribe_started_at") or 0.0)
+    if cooldown > 0 and last and now - last < cooldown:
+        remaining = max(1, int(cooldown - (now - last)) + 1)
+        out.update(reason="cooldown", retry_after=remaining)
+        return out
+    try:
+        cfg = photo_stt.load_stt_config()
+    except Exception as exc:
+        out.update(reason="config_error", message=f"{type(exc).__name__}: {exc}")
+        return out
+    if not isinstance(cfg, dict) or not str(cfg.get("base_url") or "").strip():
+        out["reason"] = "not_configured"
+        return out
+    conn, _ = photos._db()
+    if conn is None:
+        out["reason"] = "no_db"
+        return out
+    try:
+        rows = photo_stt.todo(conn, cfg)
+        count = len(rows)
+    finally:
+        conn.close()
+    out.update(checked=True, count=count)
+    if count <= 0:
+        out["reason"] = "no_work"
+        return out
+    try:
+        reachable = bool(photo_ai.llm_host_reachable(cfg.get("base_url"), timeout=SCRIBE_REACHABLE_TIMEOUT))
+    except Exception:
+        reachable = False
+    if not reachable:
+        out["reason"] = "pc_unreachable"
+        return out
+    try:
+        via = photo_stt.start_background()
+    except Exception as exc:
+        out.update(reason="error", message=f"{type(exc).__name__}: {exc}")
+        return out
+    if not via:   # 그사이 다른 경로가 먼저 시작함
+        out["reason"] = "already_running"
+        return out
+    _auto_dispatch_state["last_scribe_started_at"] = time.time()
+    out.update(started=True, reason="started", via=via,
+               message=f"동영상 {count:,}개 음성 인식 대기분을 자동으로 시작했습니다.")
+    return out
+
+
+def run_auto_dispatch_tick(app=None):
+    """대기 작업을 한 번 점검해, 할 일이 있으면 Face 또는 Scribe 한 명만 새로 출근시킵니다.
+
+    한 틱에 최대 1명만 깨워(PC가 막 깨어났을 때 무거운 모델 두 개가 동시에 뜨지 않게) GPU 부담을 줄입니다.
+    순서는 Face → Scribe 이며, Face 가 시작되지 못했으면(할 일 없음·엔진 문제·쿨다운 등) Scribe 도 점검합니다.
+    돌려줌: {"dispatched": "face"|"scribe"|None, "face": {...}, "scribe": {...}}
+    """
+    with _auto_dispatch_tick_lock:
+        result = {"dispatched": None,
+                  "face": {"checked": False, "started": False, "reason": "not_checked", "count": None},
+                  "scribe": {"checked": False, "started": False, "reason": "not_checked", "count": None}}
+        try:
+            try:
+                face_res = _auto_dispatch_face(app)
+            except Exception as exc:   # 어떤 오류에도 워처는 죽지 않고 결과만 남깁니다
+                face_res = {"checked": False, "started": False, "reason": "error",
+                            "count": None, "message": f"{type(exc).__name__}: {exc}"}
+            result["face"] = face_res
+            if face_res.get("started"):
+                result["dispatched"] = "face"
+                result["scribe"] = {"checked": False, "started": False,
+                                    "reason": "face_dispatched", "count": None}
+                return result
+            try:
+                scribe_res = _auto_dispatch_scribe(app)
+            except Exception as exc:
+                scribe_res = {"checked": False, "started": False, "reason": "error",
+                              "count": None, "message": f"{type(exc).__name__}: {exc}"}
+            result["scribe"] = scribe_res
+            if scribe_res.get("started"):
+                result["dispatched"] = "scribe"
+            return result
+        finally:
+            _auto_dispatch_state["last_tick_at"] = time.time()
+
+
+def _auto_dispatch_watcher_loop(stop_event, interval, initial_delay):
+    # 앱 시작 직후엔 잠깐 기다렸다가 첫 점검을 합니다 (시작이 빨라지도록)
+    if initial_delay > 0 and stop_event.wait(initial_delay):
+        return
+    while not stop_event.is_set():
+        try:
+            run_auto_dispatch_tick()
+        except Exception:
+            pass   # 워처 스레드는 어떤 오류에도 죽지 않습니다
+        if stop_event.wait(interval):
+            break
+
+
+def start_auto_dispatch_watcher(app=None):
+    """대기 작업 자동 출근 워처 데몬 스레드를 앱당 하나만 띄웁니다 (중복 방지)."""
+    global _watcher_thread, _watcher_stop_event
+    if not auto_dispatch_watcher_enabled(app):
+        return None
+    with _watcher_lock:
+        if _watcher_thread is not None and _watcher_thread.is_alive():
+            return _watcher_thread
+        stop_event = threading.Event()
+        thread = threading.Thread(
+            target=_auto_dispatch_watcher_loop,
+            args=(stop_event, auto_dispatch_interval(), auto_dispatch_initial_delay()),
+            name="office-auto-dispatch-watcher", daemon=True,
+        )
+        _watcher_stop_event = stop_event
+        _watcher_thread = thread
+        thread.start()
+        return thread
+
+
+def stop_auto_dispatch_watcher(timeout=2.0):
+    """워처 스레드를 멈춥니다 (종료·테스트용)."""
+    global _watcher_thread, _watcher_stop_event
+    with _watcher_lock:
+        thread, event = _watcher_thread, _watcher_stop_event
+        _watcher_thread = None
+        _watcher_stop_event = None
+    if event is not None:
+        event.set()
+    if thread is not None and thread is not threading.current_thread():
+        thread.join(timeout)
+    return thread is None or not thread.is_alive()

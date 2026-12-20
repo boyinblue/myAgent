@@ -604,6 +604,22 @@ def scan_candidates(conn, only_people=False):
     return rows
 
 
+def pending_scan_candidates(conn, only_people=False, redo=False):
+    """아직 얼굴을 저장하지 않은 사진 중, 이번 스캔에서 실제로 살펴볼 후보.
+
+    얼굴이 하나도 없어 .runtime/photo_faces_scanned.json(zero_face)에 적어 둔 사진은 뺍니다
+    (--redo 면 그 기록을 무시). 사무실 자동 출근 워처가 '스캔할 대기 사진 수'를 셀 때도
+    scan_faces 와 같은 기준을 쓰도록 이 함수를 함께 씁니다.
+    """
+    rows = scan_candidates(conn, only_people=only_people)
+    if redo:
+        return rows
+    zero_face = _load_scan_state().get("zero_face")
+    if not isinstance(zero_face, dict) or not zero_face:
+        return rows
+    return [r for r in rows if r[1] not in zero_face]
+
+
 def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
                max_side=FACE_MAX_SIDE, auto_match_threshold=AUTO_MATCH_THRESHOLD, log=print,
                detect_fn=None, progress=None):
@@ -618,9 +634,7 @@ def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
     detect = detect_fn or detect_faces_remote
     state = _load_scan_state()
     zero_face = state.setdefault("zero_face", {})
-    rows = scan_candidates(conn, only_people=only_people)
-    if not redo:
-        rows = [r for r in rows if r[1] not in zero_face]
+    rows = pending_scan_candidates(conn, only_people=only_people, redo=redo)
     if limit and limit > 0:
         rows = rows[:limit]
 
