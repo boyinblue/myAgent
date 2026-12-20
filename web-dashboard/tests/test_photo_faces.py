@@ -610,14 +610,15 @@ class PhotoFacesApiTest(unittest.TestCase):
 
     # ---- 도우미 ----
 
-    def add_photo(self, face_specs=(), *, taken=f"{DAY}T09:00:00"):
+    def add_photo(self, face_specs=(), *, taken=f"{DAY}T09:00:00", width=None, height=None, orientation=None):
         self._n += 1
         sha = hashlib.sha256(f"faces-api-{self._n}".encode()).hexdigest()
         conn = pix.connect(self.db_path)
         try:
             pid = conn.execute(
-                "INSERT INTO photos (sha256, size_bytes, format, media_type, taken_at, first_indexed_at) "
-                "VALUES (?, 100, 'JPEG', 'image', ?, ?)", (sha, taken, pix.now_iso())).lastrowid
+                "INSERT INTO photos (sha256, size_bytes, format, media_type, taken_at, first_indexed_at, "
+                "width, height, orientation) VALUES (?, 100, 'JPEG', 'image', ?, ?, ?, ?, ?)",
+                (sha, taken, pix.now_iso(), width, height, orientation)).lastrowid
             conn.execute(
                 "INSERT INTO photo_files (photo_id, media_id, rel_path, file_name, missing) VALUES (?, 1, ?, ?, 0)",
                 (pid, f"2026/12/IMG_{pid}.JPG", f"IMG_{pid}.JPG"))
@@ -677,6 +678,8 @@ class PhotoFacesApiTest(unittest.TestCase):
             ("get", "/api/faces/status", {"json": None}),
             ("get", "/api/faces/clusters", {}),
             ("get", "/api/faces/people", {}),
+            ("get", "/api/faces/group?cluster_id=1", {}),
+            ("get", "/api/faces/group?person_id=1", {}),
             ("get", f"/api/faces/crop/{fid}", {}),
             ("post", "/api/faces/scan", {"json": {}}),
             ("post", "/api/faces/cluster", {"json": {}}),
@@ -1145,6 +1148,158 @@ class PhotoFacesApiTest(unittest.TestCase):
             self.assertEqual(resp.status_code, 404)
             self.assertIn("연결", resp.get_json().get("error", ""))
 
+    # 얼굴 확대·원본 보기 모달용 그룹 얼굴 목록과 크롭 size 검증
+    def test_group_endpoint_returns_face_bbox_photo_metadata(self):
+        self.make_admin(True)
+        p1 = self.add_photo([{"embedding": axis(0), "score": 0.95, "bbox": (0.1, 0.2, 0.3, 0.4)}],
+                            taken="2026-12-18T09:00:00", width=400, height=300, orientation=1)
+        p2 = self.add_photo([{"embedding": blend(0, 3, 0.02), "score": 0.8, "bbox": (0.2, 0.2, 0.2, 0.2)}],
+                            taken="2026-12-17T18:30:00", width=600, height=800, orientation=1)
+        # p2 는 대시보드에서 90도 회전해 보는 중 → 보이는 방향 크기는 800×600
+        conn = pix.connect(self.db_path)
+        conn.execute("INSERT INTO photo_flags (sha256, rotation) VALUES (?, 90)", (p2["sha256"],))
+        conn.commit()
+        conn.close()
+        self.assertEqual(self.call("post", "/api/faces/cluster", json={"threshold": 0.45}).status_code, 200)
+        clusters = self.call("get", "/api/faces/clusters").get_json()["clusters"]
+        self.assertEqual(len(clusters), 1)
+        top = clusters[0]
+        cid = top["cluster_id"]
+
+        # 그룹 목록(samples)에도 같은 얼굴 정보가 함께 온다 (기존 키 유지)
+        sample = top["samples"][0]
+        self.assertEqual(sample["face_id"], top["sample_face_ids"][0])
+        self.assertEqual(sample["url"], f"/api/faces/crop/{sample['face_id']}")
+        self.assertEqual(sample["crop_url_large"], f"/api/faces/crop/{sample['face_id']}?size=480")
+        for key in ("photo_id", "bbox", "bbox_x", "bbox_y", "bbox_w", "bbox_h", "det_score",
+                    "score", "taken_at", "day", "filename", "rel_path", "media", "img_w", "img_h",
+                    "rotation", "sensitive", "hidden"):
+            self.assertIn(key, sample, f"samples 에 {key} 가 없습니다")
+        self.assertEqual(sample["photo_id"], p1["id"])
+        self.assertEqual(sample["filename"], f"IMG_{p1['id']}.JPG")
+        self.assertEqual(sample["rel_path"], f"2026/12/IMG_{p1['id']}.JPG")
+        self.assertEqual(sample["media"], "SSD")
+        self.assertEqual((sample["img_w"], sample["img_h"]), (400, 300))
+
+        resp = self.call("get", f"/api/faces/group?cluster_id={cid}")
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        data = resp.get_json()
+        self.assertEqual(data["kind"], "cluster")
+        self.assertEqual(data["cluster_id"], cid)
+        self.assertIsNone(data["person_id"])
+        self.assertEqual(data["label"], f"미분류 그룹 #{cid}")
+        self.assertEqual(data["total"], 2)
+        self.assertEqual(data["count"], 2)
+        self.assertEqual(data["photo_count"], 2)
+        self.assertEqual(data["limit"], 200)
+        self.assertEqual(data["offset"], 0)
+        faces = data["faces"]
+        self.assertEqual(len(faces), 2)
+        # 검출 점수 높은 순 (p1 얼굴이 먼저)
+        self.assertEqual(faces[0]["face_id"], p1["face_ids"][0])
+        self.assertEqual(faces[1]["face_id"], p2["face_ids"][0])
+        f0 = faces[0]
+        self.assertEqual(f0["photo_id"], p1["id"])
+        self.assertEqual(f0["sha256"], p1["sha256"])
+        self.assertEqual(f0["bbox"], {"x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4})
+        self.assertEqual((f0["bbox_x"], f0["bbox_y"], f0["bbox_w"], f0["bbox_h"]), (0.1, 0.2, 0.3, 0.4))
+        self.assertAlmostEqual(f0["det_score"], 0.95)
+        self.assertAlmostEqual(f0["score"], 0.95)
+        self.assertEqual(f0["taken_at"], "2026-12-18T09:00:00")
+        self.assertEqual(f0["day"], "2026-12-18")
+        self.assertEqual(f0["filename"], f"IMG_{p1['id']}.JPG")
+        self.assertEqual(f0["rel_path"], f"2026/12/IMG_{p1['id']}.JPG")
+        self.assertEqual(f0["media"], "SSD")
+        self.assertEqual((f0["img_w"], f0["img_h"]), (400, 300))
+        self.assertEqual(f0["rotation"], 0)
+        self.assertFalse(f0["sensitive"])
+        self.assertFalse(f0["hidden"])
+        self.assertIsNone(f0["person_id"])
+        self.assertEqual(f0["cluster_id"], cid)
+        self.assertEqual(f0["crop_url"], f"/api/faces/crop/{f0['face_id']}")
+        self.assertEqual(f0["crop_url_large"], f"/api/faces/crop/{f0['face_id']}?size=480")
+        f1 = faces[1]
+        self.assertEqual(f1["photo_id"], p2["id"])
+        self.assertEqual(f1["rotation"], 90)
+        self.assertEqual((f1["img_w"], f1["img_h"]), (800, 600))   # 90° 회전한 보이는 방향
+
+        # limit·offset 페이지
+        page = self.call("get", f"/api/faces/group?cluster_id={cid}&limit=1&offset=1").get_json()
+        self.assertEqual(page["total"], 2)
+        self.assertEqual(page["count"], 1)
+        self.assertEqual(page["offset"], 1)
+        self.assertEqual([f["face_id"] for f in page["faces"]], [p2["face_ids"][0]])
+        clamped = self.call("get", f"/api/faces/group?cluster_id={cid}&limit=99999").get_json()
+        self.assertEqual(clamped["limit"], 500)
+
+        # 이름을 붙이면 같은 얼굴이 사람(person_id) 목록으로 보인다
+        assigned = self.call("post", "/api/faces/assign", json={"cluster_id": cid, "name": "선우"}).get_json()
+        pid = assigned["person_id"]
+        people = self.call("get", "/api/faces/people").get_json()["people"]
+        self.assertEqual(people[0]["samples"][0]["photo_id"] in (p1["id"], p2["id"]), True)
+        self.assertIn("bbox_x", people[0]["samples"][0])
+        resp = self.call("get", f"/api/faces/group?person_id={pid}")
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        pdata = resp.get_json()
+        self.assertEqual(pdata["kind"], "person")
+        self.assertEqual(pdata["person_id"], pid)
+        self.assertEqual(pdata["person_name"], "선우")
+        self.assertEqual(pdata["label"], "등록 인물 · 선우")
+        self.assertEqual(pdata["total"], 2)
+        self.assertEqual({f["person_id"] for f in pdata["faces"]}, {pid})
+        self.assertEqual({f["person_name"] for f in pdata["faces"]}, {"선우"})
+        self.assertEqual({f["cluster_id"] for f in pdata["faces"]}, {None})
+
+        # 잘못된 요청
+        for path, status in (("/api/faces/group", 400),
+                             (f"/api/faces/group?cluster_id={cid}&person_id={pid}", 400),
+                             ("/api/faces/group?cluster_id=abc", 400),
+                             ("/api/faces/group?person_id=xyz", 400),
+                             ("/api/faces/group?cluster_id=99999", 404),
+                             ("/api/faces/group?person_id=99999", 404)):
+            with self.subTest(path=path):
+                resp = self.call("get", path)
+                self.assertEqual(resp.status_code, status, resp.get_data(as_text=True))
+                self.assertIn("error", resp.get_json())
+
+    def test_crop_size_parameter_returns_larger_jpeg_and_clamps_bounds(self):
+        from PIL import Image
+        self.make_admin(True)
+        img = Image.new("RGB", (400, 300), (30, 90, 180))
+        for x in range(100, 220):
+            for y in range(60, 200):
+                img.putpixel((x, y), (220, 60, 40))
+        src = self.media_dir / "IMG_SIZE.jpg"
+        img.save(src, "JPEG", quality=92)
+        bbox = (100 / 400, 60 / 300, 120 / 400, 140 / 300)
+        photo = self.add_photo([{"bbox": bbox, "embedding": axis(0)}])
+        fid = photo["face_ids"][0]
+        with mock.patch.object(photos, "_source_path", return_value=src):
+            for query, expect_size, suffix in (("?size=480", 480, "_s480.jpg"),
+                                               ("?size=99999", faces_api.FACE_CROP_MAX_SIZE, "_s800.jpg"),
+                                               ("?size=10", faces_api.FACE_CROP_MIN_SIZE, "_s64.jpg"),
+                                               ("?size=abc", 160, None),
+                                               ("", 160, None)):
+                with self.subTest(query=query):
+                    resp = self.call("get", f"/api/faces/crop/{fid}{query}")
+                    self.assertEqual(resp.status_code, 200, resp.get_data(as_text=False)[:200])
+                    self.assertEqual(resp.mimetype, "image/jpeg")
+                    self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
+                    data = resp.get_data()
+                    self.assertTrue(data[:2] == b"\xff\xd8")
+                    with Image.open(io.BytesIO(data)) as out:
+                        self.assertEqual(out.size, (expect_size, expect_size))
+                    resp.close()
+                    if suffix:
+                        self.assertTrue(list(self.crop_dir.glob(f"*{suffix}")))
+        # 크기 계산 도우미
+        self.assertEqual(faces_api._parse_crop_size(None), 160)
+        self.assertEqual(faces_api._parse_crop_size("480"), 480)
+        self.assertEqual(faces_api._parse_crop_size("0"), faces_api.FACE_CROP_MIN_SIZE)
+        self.assertEqual(faces_api._parse_crop_size("-5"), faces_api.FACE_CROP_MIN_SIZE)
+        self.assertEqual(faces_api._parse_crop_size("5000"), faces_api.FACE_CROP_MAX_SIZE)
+        self.assertEqual(faces_api._parse_crop_size("abc"), 160)
+
     def test_crop_applies_photo_rotation(self):
         from PIL import Image
         self.make_admin(True)
@@ -1223,6 +1378,17 @@ class PhotoFacesApiTest(unittest.TestCase):
             'pollFaceScan', 'faceScanProgressText', 'faceClusterMessage',
             "'/api/faces/scan'", '검출 엔진 · 대기 (첫 스캔 때 자동 로드)',
             "아직 스캔된 얼굴이 없어요. 먼저 '🔍 얼굴 스캔'을 눌러 주세요.",
+            # 얼굴 확대·원본 보기 모달
+            'id="facePreviewModal"', 'id="facePreviewImg"', 'id="facePreviewPhotoImg"',
+            'id="facePreviewPhotoWrap"', 'id="facePreviewBbox"', 'id="facePreviewPrev"',
+            'id="facePreviewNext"', 'id="facePreviewInfo"', 'id="facePreviewTabCrop"',
+            'id="facePreviewTabPhoto"', 'id="facePreviewOpenViewer"', 'id="facePreviewPhotoError"',
+            'openFacePreview(', 'closeFacePreview()', 'stepFacePreview(', 'setFacePreviewMode(',
+            'openFacePreviewInViewer()', 'facePreviewBboxPct', 'facePreviewPhotoUrl',
+            'facePreviewInfoHtml', 'facePreviewScoreText', 'facePreviewGroupLabel',
+            '/api/faces/group?', '원본 사진 (얼굴 표시)', '얼굴 확대', '사진 뷰어에서 열기',
+            'size=480', 'show_sensitive=1', 'face-preview-bbox', 'face-preview-crop',
+            'photo-faces-thumb', "'cluster'", "'person'",
         ):
             self.assertIn(needle, html, f"템플릿에 {needle!r} 가 없습니다")
         # 얼굴 스캔 버튼은 🔄 자동 묶기 와 같은 툴바(#photoFacesBox 안)에 있다
@@ -1327,6 +1493,56 @@ class FaceScanJsTest(unittest.TestCase):
         backend = _js_eval_json(self.ctx, "faceClusterMessage",
                                 {"total_faces": 0, "message": "서버 안내 문구"})
         self.assertEqual(backend, "서버 안내 문구")
+
+
+@unittest.skipUnless(quickjs is not None, "quickjs 가 없어 JS 실행 검증을 건너뜁니다")
+class FacePreviewJsTest(unittest.TestCase):
+    """얼굴 확대 모달의 박스 위치·신뢰도·촬영일·그룹 이름 도우미를 실제 JS 로 실행해 확인합니다."""
+
+    @classmethod
+    def setUpClass(cls):
+        start = TEMPLATE.index("function facePreviewBboxPct(face)")
+        end = TEMPLATE.index("function facePreviewInfoHtml(face, index, total)")
+        cls.js = TEMPLATE[start:end]
+        assert "facePreviewGroupLabel" in cls.js
+
+    def setUp(self):
+        self.ctx = quickjs.Context()
+        self.ctx.eval(self.js)
+
+    def _eval_obj(self, fn_name, obj):
+        literal = json.dumps(json.dumps(obj, ensure_ascii=False))
+        return json.loads(self.ctx.eval(f"JSON.stringify({fn_name}(JSON.parse({literal})))"))
+
+    def test_bbox_pct_and_clamping(self):
+        pct = self._eval_obj("facePreviewBboxPct",
+                             {"bbox_x": 0.25, "bbox_y": 0.1, "bbox_w": 0.5, "bbox_h": 0.4})
+        self.assertEqual(pct, {"left": "25.000%", "top": "10.000%", "width": "50.000%", "height": "40.000%"})
+        # 사진 밖으로 넘치지 않게 0..1 로 자른다
+        edge = self._eval_obj("facePreviewBboxPct",
+                              {"bbox_x": 0.8, "bbox_y": 0.9, "bbox_w": 0.5, "bbox_h": 0.5})
+        self.assertEqual(edge, {"left": "80.000%", "top": "90.000%", "width": "20.000%", "height": "10.000%"})
+        neg = self._eval_obj("facePreviewBboxPct",
+                             {"bbox_x": -0.2, "bbox_y": -0.1, "bbox_w": 0.3, "bbox_h": 0.2})
+        self.assertEqual(neg, {"left": "0.000%", "top": "0.000%", "width": "30.000%", "height": "20.000%"})
+        # 중첩 bbox({x,y,w,h}) 도 읽는다
+        nested = self._eval_obj("facePreviewBboxPct",
+                                {"bbox": {"x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4}})
+        self.assertEqual(nested, {"left": "10.000%", "top": "20.000%", "width": "30.000%", "height": "40.000%"})
+
+    def test_score_taken_and_group_label(self):
+        self.assertEqual(_js_eval_json(self.ctx, "facePreviewScoreText", {"det_score": 0.9}), "90.0% (0.900)")
+        self.assertEqual(_js_eval_json(self.ctx, "facePreviewScoreText", {"score": 0.85}), "85.0% (0.850)")
+        self.assertEqual(_js_eval_json(self.ctx, "facePreviewScoreText", {"score": 0}), "")
+        self.assertEqual(_js_eval_json(self.ctx, "facePreviewTakenText",
+                                       {"taken_at": "2026-12-18T09:05:00"}), "2026-12-18 09:05")
+        self.assertEqual(_js_eval_json(self.ctx, "facePreviewTakenText", {"day": "2026-12-18"}), "2026-12-18")
+        self.assertEqual(_js_eval_json(self.ctx, "facePreviewTakenText", {}), "")
+        self.assertEqual(_js_eval_json(self.ctx, "facePreviewGroupLabel", {"cluster_id": 3}), "미분류 그룹 #3")
+        self.assertEqual(_js_eval_json(self.ctx, "facePreviewGroupLabel", {"person_name": "선우"}),
+                         "등록 인물 · 선우")
+        self.assertEqual(_js_eval_json(self.ctx, "facePreviewGroupLabel", {"person_id": 2}), "등록 인물 #2")
+        self.assertEqual(_js_eval_json(self.ctx, "facePreviewGroupLabel", {}), "이름 없음")
 
 
 if __name__ == "__main__":

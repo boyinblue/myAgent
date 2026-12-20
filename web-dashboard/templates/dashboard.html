@@ -500,7 +500,9 @@
     .photo-faces-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 8px; max-height: 460px; overflow-y: auto; }
     .photo-faces-card { border: 1px solid #e2e8f0; border-radius: 10px; background: #fff; padding: 8px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
     .photo-faces-thumbs { display: flex; gap: 4px; flex-wrap: wrap; }
-    .photo-faces-thumb { width: 44px; height: 44px; border-radius: 8px; overflow: hidden; background: #f1f5f9; display: flex; align-items: center; justify-content: center; color: #94a3b8; font-size: 13px; flex: none; }
+    .photo-faces-thumb { width: 44px; height: 44px; border-radius: 8px; overflow: hidden; background: #f1f5f9; display: flex; align-items: center; justify-content: center; color: #94a3b8; font-size: 13px; flex: none; border: none; padding: 0; font-family: inherit; }
+    button.photo-faces-thumb { cursor: zoom-in; }
+    button.photo-faces-thumb:hover, button.photo-faces-thumb:focus-visible { box-shadow: 0 0 0 2px #60a5fa; outline: none; }
     .photo-faces-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
     .photo-faces-count { font-size: 12px; color: #475569; font-weight: 600; }
     .photo-faces-assign { display: flex; gap: 4px; }
@@ -516,6 +518,49 @@
     .photo-faces-person button.mini { font-size: 11px; padding: 2px 6px; background: #fff; color: #334155; border: 1px solid #cbd5e1; border-radius: 6px; cursor: pointer; white-space: nowrap; }
     .photo-faces-person button.mini.danger { color: #b91c1c; border-color: #fecaca; }
     .photo-faces-empty { color: #64748b; font-size: 12px; padding: 6px 2px; margin: 0; }
+    /* 👤 얼굴 확대·원본 보기 모달 (인물 라벨링 · 관리자): 큰 얼굴 크롭 ↔ 원본 사진(얼굴 박스 표시) */
+    .face-preview-modal { position: fixed; inset: 0; background: rgba(2,6,23,0.92); z-index: 1300; display: flex; align-items: center; justify-content: center; padding: 12px; }
+    .face-preview-body { position: relative; display: flex; gap: 14px; width: min(1180px, 96vw); max-height: 94vh; background: #0f172a; color: #e2e8f0; border-radius: 14px; padding: 14px; box-shadow: 0 20px 60px rgba(0,0,0,0.6); }
+    .face-preview-stage { position: relative; flex: 1 1 auto; min-width: 0; min-height: 260px; display: flex; align-items: center; justify-content: center; background: #020617; border-radius: 10px; padding: 34px 46px; }
+    .face-preview-view { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; min-width: 0; min-height: 0; }
+    .face-preview-crop { display: block; max-width: min(92vw, 480px); max-height: 68vh; width: auto; height: auto; border-radius: 12px; background: #1e293b; box-shadow: 0 0 0 1px rgba(148,163,184,0.35); }
+    .face-preview-crop[hidden] { display: none; }
+    .face-preview-photo-wrap { position: relative; display: inline-block; line-height: 0; max-width: 100%; max-height: 72vh; }
+    .face-preview-photo-wrap[hidden] { display: none; }
+    .face-preview-photo-wrap img { display: block; width: auto; height: auto; max-width: min(92vw, 760px); max-height: 72vh; border-radius: 4px; background: #1e293b; }
+    .face-preview-bbox { position: absolute; border: 3px solid #fde047; border-radius: 4px; box-sizing: border-box; box-shadow: 0 0 0 1px rgba(0,0,0,0.75), 0 0 16px rgba(253,224,71,0.9); pointer-events: none; }
+    .face-preview-photo-error { position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); max-width: 90%; padding: 6px 10px; border-radius: 8px; background: rgba(127,29,29,0.9); color: #fecaca; font-size: 12px; margin: 0; }
+    .face-preview-nav { position: absolute; top: 50%; transform: translateY(-50%); width: 40px; height: 40px; border-radius: 50%; border: 1px solid rgba(148,163,184,0.45); background: rgba(15,23,42,0.8); color: #f8fafc; font-size: 26px; line-height: 1; cursor: pointer; z-index: 2; }
+    .face-preview-nav:hover { background: rgba(30,41,59,0.96); }
+    .face-preview-nav:disabled { opacity: 0.25; cursor: default; }
+    .face-preview-prev { left: 8px; }
+    .face-preview-next { right: 8px; }
+    .face-preview-close { position: absolute; top: 8px; right: 8px; z-index: 3; width: 30px; height: 30px; padding: 0; border-radius: 50%; border: none; background: rgba(148,163,184,0.28); color: #f8fafc; font-size: 14px; line-height: 1; cursor: pointer; }
+    .face-preview-close:hover { background: rgba(148,163,184,0.45); }
+    .face-preview-side { width: 300px; flex: none; display: flex; flex-direction: column; gap: 10px; min-height: 0; overflow-y: auto; }
+    .face-preview-tabs { display: flex; gap: 6px; }
+    .face-preview-tabs button { flex: 1 1 0; padding: 7px 6px; font-size: 12px; border-radius: 8px; border: 1px solid rgba(148,163,184,0.35); background: rgba(30,41,59,0.65); color: #cbd5e1; cursor: pointer; }
+    .face-preview-tabs button.active { background: #2563eb; border-color: #3b82f6; color: #fff; font-weight: 700; }
+    .face-preview-tabs button:disabled { opacity: 0.4; cursor: not-allowed; }
+    .face-preview-info { font-size: 12px; color: #cbd5e1; }
+    .face-preview-info dl { margin: 6px 0 0; display: grid; grid-template-columns: auto 1fr; gap: 4px 8px; }
+    .face-preview-info dt { color: #94a3b8; font-weight: 600; white-space: nowrap; }
+    .face-preview-info dd { margin: 0; word-break: break-all; color: #f1f5f9; }
+    .face-preview-title { font-size: 14px; font-weight: 700; color: #f8fafc; }
+    .face-preview-sub { font-size: 12px; color: #94a3b8; margin-top: 2px; }
+    .face-preview-actions { margin-top: auto; display: flex; flex-direction: column; gap: 6px; }
+    .face-preview-actions button { padding: 9px 10px; font-size: 13px; border-radius: 8px; border: none; background: #f59e0b; color: #111827; font-weight: 700; cursor: pointer; }
+    .face-preview-actions button:hover { background: #fbbf24; }
+    .face-preview-actions button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .face-preview-empty { padding: 24px 8px; text-align: center; color: #94a3b8; font-size: 13px; margin: 0; }
+    @media (max-width: 800px) {
+      .face-preview-body { flex-direction: column; padding: 10px; gap: 10px; }
+      .face-preview-stage { padding: 30px 36px; min-height: 200px; }
+      .face-preview-crop { max-width: min(86vw, 360px); max-height: 40vh; }
+      .face-preview-photo-wrap img { max-width: min(86vw, 520px); max-height: 40vh; }
+      .face-preview-side { width: auto; max-height: 36vh; }
+      .face-preview-actions { margin-top: 0; }
+    }
     @media (max-width: 640px) {
       .photo-faces-grid { grid-template-columns: 1fr 1fr; max-height: 60vh; }
       .photo-faces-thumb { width: 38px; height: 38px; }
@@ -2463,6 +2508,35 @@
           </div>
           <video id="photoViewerVideo" controls playsinline preload="metadata" style="display:none;"></video></div>
         <div class="photo-viewer-info" id="photoViewerInfo"></div>
+      </div>
+    </div>
+
+    <!-- 👤 얼굴 확대·원본 보기 모달: 인물 라벨링의 얼굴 썸네일을 누르면 크게 보이고, 원본 사진 위에 얼굴 박스를 그립니다 -->
+    <div id="facePreviewModal" class="face-preview-modal" style="display:none;" onclick="if(event.target===this) closeFacePreview()" role="dialog" aria-modal="true" aria-label="얼굴 확대·원본 보기">
+      <div class="face-preview-body">
+        <button type="button" class="face-preview-close" onclick="closeFacePreview()" aria-label="닫기" title="닫기 (Esc)">✕</button>
+        <div class="face-preview-stage">
+          <button type="button" class="face-preview-nav face-preview-prev" id="facePreviewPrev" onclick="event.stopPropagation(); stepFacePreview(-1)" aria-label="이전 얼굴" title="이전 얼굴 (←)">‹</button>
+          <div class="face-preview-view" id="facePreviewView">
+            <img id="facePreviewImg" class="face-preview-crop" alt="얼굴 확대" draggable="false">
+            <div class="face-preview-photo-wrap" id="facePreviewPhotoWrap" hidden>
+              <img id="facePreviewPhotoImg" alt="원본 사진" draggable="false">
+              <div class="face-preview-bbox" id="facePreviewBbox"></div>
+            </div>
+          </div>
+          <p class="face-preview-photo-error" id="facePreviewPhotoError" hidden>원본 사진을 불러오지 못했습니다. 원본이 있는 매체가 연결되어 있는지 확인해 주세요.</p>
+          <button type="button" class="face-preview-nav face-preview-next" id="facePreviewNext" onclick="event.stopPropagation(); stepFacePreview(1)" aria-label="다음 얼굴" title="다음 얼굴 (→)">›</button>
+        </div>
+        <div class="face-preview-side">
+          <div class="face-preview-tabs" role="tablist" aria-label="보기 방식">
+            <button type="button" id="facePreviewTabCrop" class="active" role="tab" aria-selected="true" onclick="setFacePreviewMode('crop')">얼굴 확대</button>
+            <button type="button" id="facePreviewTabPhoto" role="tab" aria-selected="false" onclick="setFacePreviewMode('photo')">원본 사진 (얼굴 표시)</button>
+          </div>
+          <div class="face-preview-info" id="facePreviewInfo"></div>
+          <div class="face-preview-actions">
+            <button type="button" id="facePreviewOpenViewer" onclick="openFacePreviewInViewer()">🖼 사진 뷰어에서 열기</button>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -6514,6 +6588,14 @@
     if (ev.defaultPrevented || ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey) return;
     if (ev.target.closest?.('input, textarea, select, video, [contenteditable]')) return;
     const shown = (id) => document.getElementById(id).style.display !== 'none';
+    if (shown('facePreviewModal')) {
+      if (ev.key === 'Escape') { ev.preventDefault(); closeFacePreview(); }
+      else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
+        ev.preventDefault();
+        stepFacePreview(ev.key === 'ArrowLeft' ? -1 : 1);
+      }
+      return;
+    }
     if (['photoShare', 'historyModal', 'crawlModal', 'adminLoginModal'].some(shown)) return;
     if (shown('photoViewer')) {
       if (ev.key === 'Escape') closePhotoViewer();
@@ -8517,10 +8599,10 @@
     }
   }
 
-  function faceThumbsHtml(ids, max = 4) {
+  function faceThumbsHtml(ids, max = 4, kind = 'cluster', groupId = null) {
     const list = (ids || []).slice(0, max);
     if (!list.length) return '<span class="photo-faces-thumb" title="얼굴 미리보기 없음">👤</span>';
-    return list.map((id) => `<span class="photo-faces-thumb"><img src="${faceCropUrl(id)}" alt="" loading="lazy" onerror="this.parentElement.textContent='👤'"></span>`).join('');
+    return list.map((id) => `<button type="button" class="photo-faces-thumb" onclick="event.stopPropagation(); openFacePreview(${Number(id)}, '${kind}', ${Number(groupId)})" title="눌러서 얼굴 확대·원본 보기" aria-label="얼굴 ${Number(id)} 확대 보기"><img src="${faceCropUrl(id)}" alt="" loading="lazy" onerror="this.parentElement.textContent='👤'"></button>`).join('');
   }
 
   function faceClusterCardHtml(c) {
@@ -8528,7 +8610,7 @@
     const count = Number(c.count != null ? c.count : (c.photo_count || 0));
     const faces = Number(c.face_count || 0);
     return `<div class="photo-faces-card" data-cluster="${cid}">
-      <div class="photo-faces-thumbs">${faceThumbsHtml(c.sample_face_ids)}</div>
+      <div class="photo-faces-thumbs">${faceThumbsHtml(c.sample_face_ids, 4, 'cluster', cid)}</div>
       <div class="photo-faces-count">${count.toLocaleString()}장${faces && faces !== count ? ` · 얼굴 ${faces.toLocaleString()}개` : ''}</div>
       <div class="photo-faces-assign">
         <input type="text" maxlength="40" placeholder="이름 입력" onkeydown="if(event.key==='Enter') assignFaceCluster(${cid})">
@@ -8599,7 +8681,7 @@
     const name = escapeHtml(p.name || '');
     const count = Number(p.count != null ? p.count : (p.photo_count || 0));
     const thumb = p.sample_face_id
-      ? `<span class="photo-faces-thumb"><img src="${faceCropUrl(p.sample_face_id)}" alt="" loading="lazy" onerror="this.parentElement.textContent='👤'"></span>`
+      ? `<button type="button" class="photo-faces-thumb" onclick="event.stopPropagation(); openFacePreview(${Number(p.sample_face_id)}, 'person', ${pid})" title="눌러서 얼굴 확대·원본 보기" aria-label="${name} 얼굴 확대 보기"><img src="${faceCropUrl(p.sample_face_id)}" alt="" loading="lazy" onerror="this.parentElement.textContent='👤'"></button>`
       : '<span class="photo-faces-thumb">👤</span>';
     return `<div class="photo-faces-person" data-person="${pid}" data-name="${name}">
       ${thumb}
@@ -8708,6 +8790,234 @@
       if (btn) { btn.disabled = false; btn.textContent = '🔄 자동 묶기'; }
     }
   }
+
+  // ---------------- 👤 얼굴 확대·원본 보기 모달 (인물 라벨링 · 관리자) ----------------
+  // 얼굴 썸네일을 누르면 같은 그룹(또는 사람)의 얼굴을 ←/→ 로 넘겨 보며 큰 크롭과
+  // 원본 사진(얼굴 bbox 박스 표시)을 오갑니다. '사진 뷰어에서 열기' 로 기존 뷰어에 이어집니다.
+  const facePreview = {
+    kind: null, groupId: null, faces: [], index: 0, mode: 'crop',
+    token: 0, loading: false, pendingFaceId: null,
+  };
+
+  function faceCropLargeUrl(faceId, face) {
+    if (face && face.crop_url_large) return face.crop_url_large;
+    const base = (face && face.crop_url) || faceCropUrl(faceId);
+    return `${base}${base.includes('?') ? '&' : '?'}size=480`;
+  }
+
+  function facePreviewPhotoUrl(face, size = 'l') {
+    if (!face || !face.photo_id) return '';
+    const rot = Number(face.rotation || 0);
+    return `/api/photos/${Number(face.photo_id)}/image?size=${size}&show_sensitive=1${rot ? `&r=${rot}` : ''}`;
+  }
+
+  function facePreviewBboxPct(face) {
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    const num = (v) => { const n = Number(v); return isFinite(n) ? n : 0; };
+    const x = clamp(num(face && (face.bbox_x != null ? face.bbox_x : (face.bbox && face.bbox.x))), 0, 1);
+    const y = clamp(num(face && (face.bbox_y != null ? face.bbox_y : (face.bbox && face.bbox.y))), 0, 1);
+    const w = clamp(num(face && (face.bbox_w != null ? face.bbox_w : (face.bbox && face.bbox.w))), 0, 1 - x);
+    const h = clamp(num(face && (face.bbox_h != null ? face.bbox_h : (face.bbox && face.bbox.h))), 0, 1 - y);
+    const pct = (v) => `${(v * 100).toFixed(3)}%`;
+    return { left: pct(x), top: pct(y), width: pct(w), height: pct(h) };
+  }
+
+  function facePreviewScoreText(face) {
+    const score = Number(face && (face.det_score != null ? face.det_score : face.score));
+    if (!isFinite(score) || score <= 0) return '';
+    return `${(score * 100).toFixed(1)}% (${score.toFixed(3)})`;
+  }
+
+  function facePreviewTakenText(face) {
+    const raw = face && (face.taken_at || face.day);
+    if (!raw) return '';
+    return String(raw).replace('T', ' ').slice(0, 16);
+  }
+
+  function facePreviewGroupLabel(face) {
+    if (face && face.person_name) return `등록 인물 · ${face.person_name}`;
+    if (face && face.person_id) return `등록 인물 #${face.person_id}`;
+    if (face && face.cluster_id != null) return `미분류 그룹 #${face.cluster_id}`;
+    return '이름 없음';
+  }
+
+  function facePreviewInfoHtml(face, index, total) {
+    const row = (k, v) => (v === null || v === undefined || v === '') ? '' : `<dt>${k}</dt><dd>${escapeHtml(String(v))}</dd>`;
+    const dims = face.img_w && face.img_h ? `${face.img_w} × ${face.img_h}` : '';
+    const location = face.rel_path ? [face.media, face.rel_path].filter(Boolean).join(':') : '';
+    const bbox = face.bbox_x != null
+      ? `x ${(Number(face.bbox_x) * 100).toFixed(1)}% · y ${(Number(face.bbox_y) * 100).toFixed(1)}% · ${(Number(face.bbox_w) * 100).toFixed(1)}% × ${(Number(face.bbox_h) * 100).toFixed(1)}%`
+      : '';
+    const marks = [face.sensitive ? '🔒 민감 사진' : '', face.hidden ? '🙈 숨김 사진' : ''].filter(Boolean).join(' · ');
+    return `<div class="face-preview-title">${escapeHtml(facePreviewGroupLabel(face))}</div>
+      ${total > 1 ? `<div class="face-preview-sub">얼굴 ${Number(index) + 1} / ${Number(total)}</div>` : ''}
+      <dl>
+        ${row('사진 번호', face.photo_id ? `#${face.photo_id}` : '원본 없음')}
+        ${row('촬영일', facePreviewTakenText(face))}
+        ${row('파일', face.filename)}
+        ${row('위치', location)}
+        ${row('사진 크기', dims)}
+        ${row('검출 신뢰도', facePreviewScoreText(face))}
+        ${row('얼굴 위치', bbox)}
+        ${row('표시', marks)}
+      </dl>`;
+  }
+
+  function openFacePreview(faceId, kind, groupId) {
+    const fid = Number(faceId);
+    const gid = Number(groupId);
+    if (!fid || !gid || (kind !== 'cluster' && kind !== 'person')) return;
+    const modal = document.getElementById('facePreviewModal');
+    if (!modal) return;
+    const token = ++facePreview.token;
+    facePreview.kind = kind;
+    facePreview.groupId = gid;
+    facePreview.faces = [];
+    facePreview.index = 0;
+    facePreview.mode = 'crop';
+    facePreview.loading = true;
+    facePreview.pendingFaceId = fid;
+    modal.style.display = 'flex';
+    showFacePreviewFace({ face_id: fid, crop_url_large: faceCropLargeUrl(fid) }, 0, 0, true);
+    const q = kind === 'person' ? `person_id=${gid}` : `cluster_id=${gid}`;
+    fetch(`/api/faces/group?${q}&limit=500`, { cache: 'no-store' })
+      .then(async (resp) => {
+        const data = await readApiJson(resp);
+        if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+        return data;
+      })
+      .then((data) => {
+        if (token !== facePreview.token) return;
+        facePreview.loading = false;
+        facePreview.faces = Array.isArray(data.faces) ? data.faces : [];
+        let idx = facePreview.faces.findIndex((f) => Number(f.face_id) === fid);
+        if (idx < 0) idx = 0;
+        facePreview.index = idx;
+        if (!facePreview.faces.length) {
+          const info = document.getElementById('facePreviewInfo');
+          if (info) info.innerHTML = '<p class="face-preview-empty">이 그룹에 얼굴이 없습니다.</p>';
+          return;
+        }
+        renderFacePreview();
+      })
+      .catch((e) => {
+        if (token !== facePreview.token) return;
+        facePreview.loading = false;
+        const info = document.getElementById('facePreviewInfo');
+        if (info) info.innerHTML = `<p class="face-preview-empty">불러오지 못했습니다: ${escapeHtml(e.message)}</p>`;
+      });
+  }
+
+  function closeFacePreview() {
+    const modal = document.getElementById('facePreviewModal');
+    if (modal) modal.style.display = 'none';
+    facePreview.token++;
+    facePreview.faces = [];
+    facePreview.loading = false;
+    facePreview.pendingFaceId = null;
+    const img = document.getElementById('facePreviewImg');
+    if (img) img.removeAttribute('src');
+    const pimg = document.getElementById('facePreviewPhotoImg');
+    if (pimg) { pimg.removeAttribute('src'); delete pimg.dataset.src; }
+    const err = document.getElementById('facePreviewPhotoError');
+    if (err) err.hidden = true;
+  }
+
+  function renderFacePreview() {
+    const face = facePreview.faces[facePreview.index];
+    if (!face) return;
+    showFacePreviewFace(face, facePreview.index, facePreview.faces.length, false);
+  }
+
+  function stepFacePreview(delta) {
+    const n = facePreview.faces.length;
+    if (!n || facePreview.loading) return;
+    facePreview.index = (facePreview.index + (delta < 0 ? -1 : 1) + n) % n;
+    renderFacePreview();
+  }
+
+  function setFacePreviewMode(mode) {
+    facePreview.mode = mode === 'photo' ? 'photo' : 'crop';
+    renderFacePreview();
+  }
+
+  function showFacePreviewFace(face, index, total, loading) {
+    const cropImg = document.getElementById('facePreviewImg');
+    const photoWrap = document.getElementById('facePreviewPhotoWrap');
+    const photoImg = document.getElementById('facePreviewPhotoImg');
+    const photoErr = document.getElementById('facePreviewPhotoError');
+    const bboxEl = document.getElementById('facePreviewBbox');
+    const info = document.getElementById('facePreviewInfo');
+    const prev = document.getElementById('facePreviewPrev');
+    const next = document.getElementById('facePreviewNext');
+    const tabCrop = document.getElementById('facePreviewTabCrop');
+    const tabPhoto = document.getElementById('facePreviewTabPhoto');
+    const openBtn = document.getElementById('facePreviewOpenViewer');
+    const mode = facePreview.mode === 'photo' ? 'photo' : 'crop';
+    const hasPhoto = !!(face && face.photo_id);
+    if (cropImg) {
+      const cropUrl = faceCropLargeUrl(face.face_id, face);
+      if (mode !== 'photo' && cropImg.getAttribute('src') !== cropUrl) cropImg.src = cropUrl;
+      cropImg.hidden = mode === 'photo';
+    }
+    if (photoWrap) photoWrap.hidden = mode !== 'photo' || !hasPhoto;
+    if (photoImg && mode === 'photo' && hasPhoto) {
+      const url = facePreviewPhotoUrl(face, 'l');
+      if (photoImg.dataset.src !== url) {
+        if (photoErr) photoErr.hidden = true;
+        photoImg.dataset.src = url;
+        photoImg.src = url;
+      }
+    }
+    if (bboxEl) {
+      const pct = facePreviewBboxPct(face);
+      bboxEl.style.left = pct.left;
+      bboxEl.style.top = pct.top;
+      bboxEl.style.width = pct.width;
+      bboxEl.style.height = pct.height;
+    }
+    if (tabCrop) {
+      tabCrop.classList.toggle('active', mode === 'crop');
+      tabCrop.setAttribute('aria-selected', mode === 'crop' ? 'true' : 'false');
+    }
+    if (tabPhoto) {
+      tabPhoto.classList.toggle('active', mode === 'photo');
+      tabPhoto.setAttribute('aria-selected', mode === 'photo' ? 'true' : 'false');
+      tabPhoto.disabled = loading || !hasPhoto;
+      tabPhoto.title = hasPhoto ? '원본 사진 위에 이 얼굴 위치를 표시합니다' : '원본 사진을 찾을 수 없습니다';
+    }
+    if (prev) prev.disabled = loading || total < 2;
+    if (next) next.disabled = loading || total < 2;
+    if (openBtn) openBtn.disabled = loading || !hasPhoto;
+    if (info) {
+      info.innerHTML = loading
+        ? '<p class="face-preview-empty">얼굴 목록을 불러오는 중…</p>'
+        : facePreviewInfoHtml(face, index, total);
+    }
+  }
+
+  function openFacePreviewInViewer() {
+    const face = facePreview.faces[facePreview.index];
+    if (!face || !face.photo_id) return;
+    const photoId = Number(face.photo_id);
+    closeFacePreview();
+    // 민감 사진도 관리자는 바로 볼 수 있게 🔒 보기 상태로 (뷰어 상세 요청에 show_sensitive=1 이 붙습니다)
+    if (face.sensitive && photoState.admin && !photoState.showSensitive) {
+      photoState.showSensitive = true;
+      if (typeof renderPhotoLock === 'function') renderPhotoLock();
+    }
+    openPhotoViewer(photoId);
+  }
+
+  // 원본 사진을 불러오지 못했을 때(매체 연결 끊김 등) 안내 문구
+  (function setupFacePreviewModal() {
+    const pimg = document.getElementById('facePreviewPhotoImg');
+    if (pimg) pimg.addEventListener('error', () => {
+      const el = document.getElementById('facePreviewPhotoError');
+      if (el && facePreview.mode === 'photo') el.hidden = false;
+      delete pimg.dataset.src;
+    });
+  })();
 
   // ---------------- 🙈 폴더 키워드 자동 숨김 규칙 (사진 관리 페이지 · 관리자) ----------------
   // 사진의 폴더 경로(파일 이름 제외)에 키워드가 있으면 사용자 태그를 붙이고 숨김 사진(🙈)으로 표시합니다.

@@ -6,6 +6,9 @@
   민감(photo_flags.sensitive)·숨김(photo_flags.hidden) 사진의 얼굴도 이 화면 밖으로 나가지 않습니다.
 - 얼굴 크롭은 원본 사진(photo_files → 연결된 매체)에서 Pillow 로 잘라 160×160 JPEG 로 돌려줍니다.
   얼굴 검출 때 쓴 사진 방향(EXIF 회전 + 대시보드 보기 회전)과 같은 방향으로 잘라 bbox 를 맞춥니다.
+  `?size=480` 처럼 더 큰 크롭을 요청할 수 있습니다 (64~800px 로 제한).
+- GET /api/faces/group?cluster_id=… | person_id=… 은 얼굴 확대·원본 보기 모달이 쓰는 그룹·사람의
+  얼굴 전체 목록(bbox·사진 번호·촬영일·파일·검출 점수·사진 방향 크기)을 돌려줍니다.
 - 클러스터링·임베딩 계산은 tools/photo_faces.py 의 순수 파이썬 구현을 그대로 씁니다.
 - Pixel(tools/photo_ai.py)이 사람 사진 분석을 마치면 /internal/faces/auto-scan(로컬 전용)을 불러
   Face 가 스스로 출근합니다 (auto_trigger_face_scan · 쿨다운 300초 · DASHBOARD_FACE_AUTO_SCAN=0 이면 꺼짐).
@@ -38,8 +41,13 @@ _auth = {"is_authenticated": lambda: False, "is_admin": lambda: False}
 ADMIN_REQUIRED_MESSAGE = "관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요."
 REMOTE_STATUS_TIMEOUT = 1.5     # PC 가 잠들어 있으면 빨리 포기 (대시보드가 멈추지 않게)
 FACE_CROP_SIZE = 160            # 얼굴 미리보기 한 변(px)
+FACE_CROP_MIN_SIZE = 64         # ?size= 로 요청할 수 있는 최소·최대 크기
+FACE_CROP_MAX_SIZE = 800
+FACE_CROP_PREVIEW_SIZE = 480    # 얼굴 확대 모달의 기본 크롭 크기
 FACE_CROP_PADDING = 0.25        # bbox 둘레에 25% 여유
 FACE_CROP_QUALITY = 84
+FACES_GROUP_DEFAULT_LIMIT = 200
+FACES_GROUP_MAX_LIMIT = 500
 CLUSTERS_MAX_LIMIT = 200
 CLUSTERS_SAMPLE_COUNT = 4
 CROP_CACHE_DIR = pix.THUMB_DIR.parent / "face_crops"
@@ -293,8 +301,145 @@ def _invalidate():
         pass
 
 
-def _crop_url(face_id):
-    return f"/api/faces/crop/{int(face_id)}"
+def _crop_url(face_id, size=None):
+    url = f"/api/faces/crop/{int(face_id)}"
+    if size is not None:
+        url += f"?size={int(size)}"
+    return url
+
+
+def _parse_crop_size(raw):
+    """?size= 값을 64~800 사이로 안전하게 맞춥니다. 비었거나 숫자가 아니면 기본 160px."""
+    if raw is None or str(raw).strip() == "":
+        return FACE_CROP_SIZE
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return FACE_CROP_SIZE
+    return min(max(value, FACE_CROP_MIN_SIZE), FACE_CROP_MAX_SIZE)
+
+
+def _oriented_size(width, height, orientation, rotation):
+    """대시보드에 보이는 방향(EXIF 회전 + 보기 회전) 기준 사진의 가로·세로 길이."""
+    try:
+        w, h = int(width or 0), int(height or 0)
+        rot = int(rotation or 0) % 360
+        orient = int(orientation or 1)
+    except (TypeError, ValueError):
+        return None, None
+    if w <= 0 or h <= 0:
+        return None, None
+    if orient in (5, 6, 7, 8):     # EXIF Orientation 90° 회전 계열
+        w, h = h, w
+    if rot in (90, 270):
+        w, h = h, w
+    return w, h
+
+
+def _file_info_map(conn, photo_ids):
+    """photo_id → 대표 파일 위치(media/rel_path/file_name). 사진마다 살아 있는 첫 파일."""
+    ids = sorted({int(p) for p in photo_ids if p is not None})
+    out = {}
+    if not ids:
+        return out
+    marks = ",".join("?" * len(ids))
+    rows = conn.execute(
+        f"""SELECT f.photo_id, f.rel_path, f.file_name, m.name AS media
+            FROM photo_files f JOIN media m ON m.id = f.media_id
+            WHERE f.photo_id IN ({marks})
+            ORDER BY f.missing, m.id, f.id""", ids).fetchall()
+    for r in rows:
+        out.setdefault(int(r["photo_id"]), {
+            "rel_path": r["rel_path"],
+            "file_name": r["file_name"] or (os.path.basename(r["rel_path"]) if r["rel_path"] else None),
+            "media": r["media"],
+        })
+    return out
+
+
+def _face_select_sql(where_sql):
+    """photo_faces + 사진(방향·크기·촬영일) + 표시(회전·민감·숨김) + 사람 이름."""
+    return f"""SELECT pf.id AS face_id, pf.sha256, pf.bbox_x, pf.bbox_y, pf.bbox_w, pf.bbox_h,
+                      COALESCE(pf.score, 0) AS score, pf.person_id, pf.cluster_id,
+                      COALESCE(pf.source, 'auto') AS source,
+                      p.id AS photo_id, p.taken_at, p.width AS img_w, p.height AS img_h,
+                      p.orientation AS orientation, {pix.PHOTO_DAY_SQL} AS day,
+                      COALESCE(fl.rotation, 0) AS rotation,
+                      COALESCE(fl.sensitive, 0) AS sensitive, COALESCE(fl.hidden, 0) AS hidden,
+                      pe.name AS person_name
+               FROM photo_faces pf
+               LEFT JOIN photos p ON p.id = (SELECT id FROM photos WHERE sha256 = pf.sha256 ORDER BY id LIMIT 1)
+               LEFT JOIN photo_flags fl ON fl.sha256 = pf.sha256
+               LEFT JOIN people pe ON pe.id = pf.person_id
+               WHERE {where_sql}
+               ORDER BY COALESCE(pf.score, 0) DESC, pf.id ASC"""
+
+
+def _fetch_face_rows(conn, where_sql, params, limit=None, offset=0):
+    sql = _face_select_sql(where_sql)
+    args = list(params)
+    if limit is not None:
+        sql += " LIMIT ? OFFSET ?"
+        args += [int(limit), max(int(offset or 0), 0)]
+    return conn.execute(sql, args).fetchall()
+
+
+def _face_payload(row, file_info=None):
+    """얼굴 한 개의 확대·원본 보기용 정보. bbox 는 사진 안의 정규화 좌표(0..1)."""
+    fid = int(row["face_id"])
+    bx, by, bw, bh = (float(row["bbox_x"]), float(row["bbox_y"]),
+                      float(row["bbox_w"]), float(row["bbox_h"]))
+    score = float(row["score"] or 0)
+    rotation = int(row["rotation"] or 0)
+    w, h = _oriented_size(row["img_w"], row["img_h"], row["orientation"], rotation)
+    info = file_info or {}
+    rel_path = info.get("rel_path")
+    filename = info.get("file_name") or (os.path.basename(rel_path) if rel_path else None)
+    photo_id = row["photo_id"]
+    return {
+        "face_id": fid,
+        "id": fid,
+        "sha256": row["sha256"],
+        "photo_id": int(photo_id) if photo_id is not None else None,
+        "bbox": {"x": round(bx, 6), "y": round(by, 6), "w": round(bw, 6), "h": round(bh, 6)},
+        "bbox_x": bx, "bbox_y": by, "bbox_w": bw, "bbox_h": bh,
+        "score": score,
+        "det_score": score,
+        "source": row["source"],
+        "taken_at": row["taken_at"],
+        "day": row["day"],
+        "filename": filename,
+        "file_name": filename,
+        "rel_path": rel_path,
+        "media": info.get("media"),
+        "img_w": w,
+        "img_h": h,
+        "orientation": int(row["orientation"] or 1),
+        "rotation": rotation,
+        "sensitive": bool(row["sensitive"]),
+        "hidden": bool(row["hidden"]),
+        "person_id": int(row["person_id"]) if row["person_id"] is not None else None,
+        "person_name": row["person_name"],
+        "cluster_id": int(row["cluster_id"]) if row["cluster_id"] is not None else None,
+        "crop_url": _crop_url(fid),
+        "crop_url_large": _crop_url(fid, FACE_CROP_PREVIEW_SIZE),
+        "url": _crop_url(fid),
+    }
+
+
+def _face_payload_map(conn, face_ids):
+    ids = [int(i) for i in face_ids if i is not None]
+    if not ids:
+        return {}
+    marks = ",".join("?" * len(ids))
+    rows = _fetch_face_rows(conn, f"pf.id IN ({marks})", ids)
+    files = _file_info_map(conn, [r["photo_id"] for r in rows])
+    out = {}
+    for r in rows:
+        fid = int(r["face_id"])
+        pid = r["photo_id"]
+        out[fid] = _face_payload(r, files.get(int(pid)) if pid is not None else None)
+    return out
 
 
 def _samples(conn, where_sql, params, limit=CLUSTERS_SAMPLE_COUNT):
@@ -304,13 +449,21 @@ def _samples(conn, where_sql, params, limit=CLUSTERS_SAMPLE_COUNT):
     return [int(r[0]) for r in rows]
 
 
-def _samples_payload(ids):
+def _samples_payload(conn, ids):
+    metas = _face_payload_map(conn, ids)
+    samples = []
+    for i in ids:
+        item = {"face_id": i, "url": _crop_url(i)}
+        item.update(metas.get(int(i), {}))
+        item["face_id"] = int(i)
+        item["url"] = _crop_url(i)
+        samples.append(item)
     return {
         "sample_face_ids": ids,
         "sample_face_id": ids[0] if ids else None,
         "crop_urls": [_crop_url(i) for i in ids],
         "crop_url": _crop_url(ids[0]) if ids else None,
-        "samples": [{"face_id": i, "url": _crop_url(i)} for i in ids],
+        "samples": samples,
     }
 
 
@@ -379,7 +532,7 @@ def api_faces_clusters():
                 "count": int(row["photo_count"]),
                 "photo_count": int(row["photo_count"]),
                 "face_count": int(row["face_count"]),
-                **_samples_payload(ids),
+                **_samples_payload(conn, ids),
             })
     finally:
         conn.close()
@@ -415,11 +568,96 @@ def api_faces_people():
                 "photo_count": int(row["photo_count"]),
                 "face_count": int(row["face_count"]),
                 "tag": row["name"],
-                **_samples_payload(ids),
+                **_samples_payload(conn, ids),
             })
     finally:
         conn.close()
     return jsonify({"people": people, "count": len(people)})
+
+
+@bp.route("/api/faces/group")
+def api_faces_group():
+    """한 미분류 그룹(cluster_id) 또는 한 사람(person_id)의 얼굴 전체 — 얼굴 확대·원본 보기 모달용.
+
+    query: cluster_id=<id> 또는 person_id=<id> 중 하나, limit(기본 200·최대 500), offset(기본 0)
+    각 얼굴에 face_id·photo_id·bbox(정규화 x/y/w/h)·det_score·taken_at·day·filename·rel_path·media·
+    img_w·img_h(보이는 방향 기준)·rotation·sensitive·hidden·person_id·person_name·crop_url·
+    crop_url_large(480px) 가 들어갑니다.
+    """
+    denied = _require_admin()
+    if denied:
+        return denied
+    raw_cluster = request.args.get("cluster_id")
+    raw_person = request.args.get("person_id")
+    if raw_cluster is None and raw_person is None:
+        return jsonify({"error": "cluster_id 또는 person_id 가 필요합니다"}), 400
+    if raw_cluster is not None and raw_person is not None:
+        return jsonify({"error": "cluster_id 와 person_id 는 하나만 보내 주세요"}), 400
+    try:
+        cluster_id = int(raw_cluster) if raw_cluster is not None else None
+        person_id = int(raw_person) if raw_person is not None else None
+    except (TypeError, ValueError):
+        return jsonify({"error": "cluster_id·person_id 는 숫자여야 합니다"}), 400
+    try:
+        limit = int(request.args.get("limit", FACES_GROUP_DEFAULT_LIMIT))
+    except (TypeError, ValueError):
+        limit = FACES_GROUP_DEFAULT_LIMIT
+    limit = min(max(limit, 1), FACES_GROUP_MAX_LIMIT)
+    try:
+        offset = int(request.args.get("offset", 0))
+    except (TypeError, ValueError):
+        offset = 0
+    offset = max(offset, 0)
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        if cluster_id is not None:
+            row = conn.execute(
+                """SELECT COUNT(*) AS face_count, COUNT(DISTINCT sha256) AS photo_count
+                   FROM photo_faces WHERE cluster_id = ? AND person_id IS NULL""",
+                (cluster_id,)).fetchone()
+            total = int(row["face_count"] or 0)
+            if total == 0:
+                return jsonify({"error": "그룹을 찾을 수 없습니다"}), 404
+            kind = "cluster"
+            label = f"미분류 그룹 #{cluster_id}"
+            person_name = None
+            photo_count = int(row["photo_count"] or 0)
+            where_sql, where_args = "pf.cluster_id = ? AND pf.person_id IS NULL", (cluster_id,)
+        else:
+            prow = conn.execute("SELECT id, name FROM people WHERE id = ?", (person_id,)).fetchone()
+            if prow is None:
+                return jsonify({"error": "사람을 찾을 수 없습니다"}), 404
+            person_name = prow["name"]
+            total = int(conn.execute("SELECT COUNT(*) FROM photo_faces WHERE person_id = ?",
+                                     (person_id,)).fetchone()[0] or 0)
+            kind = "person"
+            label = f"등록 인물 · {person_name}"
+            photo_count = int(conn.execute(
+                "SELECT COUNT(DISTINCT sha256) FROM photo_faces WHERE person_id = ?",
+                (person_id,)).fetchone()[0] or 0)
+            where_sql, where_args = "pf.person_id = ?", (person_id,)
+        rows = _fetch_face_rows(conn, where_sql, where_args, limit=limit, offset=offset)
+        files = _file_info_map(conn, [r["photo_id"] for r in rows])
+        faces = [_face_payload(r, files.get(int(r["photo_id"])) if r["photo_id"] is not None else None)
+                 for r in rows]
+    finally:
+        conn.close()
+    return jsonify({
+        "ok": True,
+        "kind": kind,
+        "cluster_id": cluster_id,
+        "person_id": person_id,
+        "person_name": person_name,
+        "label": label,
+        "total": total,
+        "photo_count": photo_count,
+        "count": len(faces),
+        "offset": offset,
+        "limit": limit,
+        "faces": faces,
+    })
 
 
 # ---------------------------------------------------------------- 얼굴 크롭
@@ -480,10 +718,11 @@ def render_face_crop(src, bbox_x, bbox_y, bbox_w, bbox_h, rotation=0,
 
 @bp.route("/api/faces/crop/<int:face_id>")
 def api_face_crop(face_id):
-    """얼굴 미리보기 160×160 JPEG (관리자 전용, Cache-Control: no-store)."""
+    """얼굴 미리보기 JPEG (관리자 전용, Cache-Control: no-store). 기본 160×160, ?size=480 이면 480×480."""
     denied = _require_admin()
     if denied:
         return denied
+    size = _parse_crop_size(request.args.get("size"))
     conn, cfg = _db()
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
@@ -496,7 +735,10 @@ def api_face_crop(face_id):
         sha = row["sha256"]
         rot_row = conn.execute("SELECT COALESCE(rotation, 0) FROM photo_flags WHERE sha256 = ?", (sha,)).fetchone()
         rotation = int(rot_row[0]) if rot_row else 0
-        cache = CROP_CACHE_DIR / f"{int(row['id'])}_{sha[:12]}_r{rotation}.jpg"
+        cache_name = f"{int(row['id'])}_{sha[:12]}_r{rotation}.jpg"
+        if size != FACE_CROP_SIZE:
+            cache_name = f"{int(row['id'])}_{sha[:12]}_r{rotation}_s{size}.jpg"
+        cache = CROP_CACHE_DIR / cache_name
         if cache.exists():
             resp = send_file(cache, mimetype="image/jpeg")
             resp.headers["Cache-Control"] = "no-store"
@@ -505,7 +747,8 @@ def api_face_crop(face_id):
         if src is None:
             return jsonify({"error": "원본이 있는 매체가 연결되어 있지 않습니다"}), 404
         try:
-            data = render_face_crop(src, row["bbox_x"], row["bbox_y"], row["bbox_w"], row["bbox_h"], rotation)
+            data = render_face_crop(src, row["bbox_x"], row["bbox_y"], row["bbox_w"], row["bbox_h"], rotation,
+                                    size=size)
         except Exception as exc:
             return jsonify({"error": f"이미지를 열 수 없습니다: {type(exc).__name__}"}), 415
         try:
