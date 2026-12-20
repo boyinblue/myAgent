@@ -113,8 +113,12 @@ def _mtime(path):
 
 
 def _epoch(value):
+    # 스크립트가 남기는 date %z 표기(+0900)처럼 콜론 없는 오프셋도 datetime.fromisoformat 이
+    # 읽을 수 있게 맞춥니다 (예전 파이썬은 +09:00 형식만 받습니다)
+    raw = str(value).strip().replace("Z", "+00:00")
+    raw = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", raw)
     try:
-        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(raw)
     except ValueError:
         return 0.0
     return dt.timestamp()
@@ -298,30 +302,38 @@ PORTER_RECENT_MAX = 5        # 포터 작업 목록에 보여 줄 최근 완료 
 
 
 def _porter_usb_transfer(usb):
-    """진행 중인 USB 자동 복사(마운트·복사·인덱싱) 항목 하나."""
+    """진행 중인 USB 자동 복사(대기·마운트·복사·인덱싱) 항목 하나."""
     state = usb.get("state") or ""
     name = usb.get("display_name") or usb.get("status_name") or usb.get("device_name") or "iPhone"
     copied, skipped, failed = int(usb.get("copied") or 0), int(usb.get("skipped") or 0), int(usb.get("failed") or 0)
     total = int(usb.get("total") or 0)
     done = copied + skipped + failed
     percent = min(100, done * 100 // total) if state == "copying" and total > 0 else None
-    label = {"copying": "USB 복사 중", "indexing": "USB 인덱싱 중", "mounting": "USB 연결 중"}.get(state, "USB 작업 중")
+    label = {"waiting": "USB 연결 대기 중", "copying": "USB 복사 중", "indexing": "USB 인덱싱 중",
+             "mounting": "USB 연결 중"}.get(state, "USB 작업 중")
     return {
         "id": "usb", "kind": "usb", "active": True, "state": state,
         "label": f"{label} · {name}", "device": name,
-        "copied": copied, "skipped": skipped, "failed": failed, "total": total, "done": done,
+        "copied": copied, "skipped": skipped, "failed": failed, "skipped_dup": int(usb.get("skipped_dup") or 0),
+        "total": total, "done": done,
         "percent": percent, "current_file": usb.get("current_file") or "",
         "updated_at": usb.get("updated_at") or "",
     }
 
 
-def _porter_wifi_transfer(in_flight):
-    """진행 중인 Wi-Fi(앱) 수신 항목 하나. 받는 중인 파일의 전체 크기를 모르므로 percent 는 None(불확정)."""
+def _porter_wifi_transfer(in_flight, current=None):
+    """진행 중인 Wi-Fi(앱) 수신 항목 하나. 지금 받는 파일 이름·받은 바이트가 있으면 진행률(percent)도 보여 줍니다."""
+    current = current if isinstance(current, dict) else {}
+    size = int(current.get("size") or 0)
+    received = int(current.get("received") or 0)
+    percent = min(100, max(0, received * 100 // size)) if size > 0 else None
+    file_name = current.get("file_name") or ""
     return {
         "id": "wifi", "kind": "wifi", "active": True, "state": "receiving",
         "label": "앱(Wi-Fi/ngrok) 수신 중", "count": int(in_flight),
-        "copied": 0, "skipped": 0, "failed": 0, "total": 0, "done": 0,
-        "percent": None, "current_file": "", "updated_at": "",
+        "copied": 0, "skipped": 0, "failed": 0, "total": size, "done": received,
+        "size_bytes": size, "received_bytes": received,
+        "percent": percent, "current_file": file_name, "file_name": file_name, "updated_at": "",
     }
 
 
@@ -334,12 +346,13 @@ def _porter_recent(conn, usb=None, limit=PORTER_RECENT_MAX):
         name = usb.get("status_name") or usb.get("display_name") or usb.get("device_name") or "iPhone"
         copied, skipped, failed = int(usb.get("copied") or 0), int(usb.get("skipped") or 0), int(usb.get("failed") or 0)
         total = int(usb.get("total") or 0)
-        at = usb.get("last_sync_at") or usb.get("updated_at") or ""
+        at = usb.get("finished_at") or usb.get("last_sync_at") or usb.get("updated_at") or ""
         if at or copied or total:
             items.append({
                 "id": "usb:done", "kind": "usb", "active": False, "state": "done",
                 "label": f"USB 복사 완료 · {name}", "file_name": "", "media_type": "", "photo_id": None,
-                "device": name, "copied": copied, "skipped": skipped, "failed": failed, "total": total,
+                "device": name, "copied": copied, "skipped": skipped, "failed": failed,
+                "skipped_dup": int(usb.get("skipped_dup") or 0), "total": total,
                 "done": copied + skipped + failed, "uploaded_at": at, "at": at,
             })
     if conn is not None:
@@ -394,7 +407,7 @@ def _porter_flow(conn):
     except Exception:
         usb = {}
     usb_state = usb.get("state") or ""
-    usb_active = bool(usb.get("active")) and usb_state in ("mounting", "copying", "indexing")
+    usb_active = bool(usb.get("active")) and usb_state in ("waiting", "mounting", "copying", "indexing")
 
     # phone_uploads 에는 다 받은 뒤에만 기록이 남으므로, 큰 파일을 오래 받는 중이거나 이미 받은 사진(already)을
     # 확인하는 동안에도 Porter 가 작업 중이도록 phone_upload 가 세는 진행 중 개수·마지막 활동 시각을 함께 봅니다.
@@ -412,7 +425,7 @@ def _porter_flow(conn):
     if usb_active:
         transfers.append(_porter_usb_transfer(usb))
     if in_flight > 0:
-        transfers.append(_porter_wifi_transfer(in_flight))
+        transfers.append(_porter_wifi_transfer(in_flight, activity.get("current")))
     recent = _porter_recent(conn, usb)
 
     # 1) USB 자동 복사가 진행 중이면 가장 먼저 보여 줍니다 (마운트 · 복사 · 인덱싱).
@@ -428,6 +441,8 @@ def _porter_flow(conn):
                 detail += f" · {usb['current_file']}"
         elif usb_state == "indexing":
             detail = f"USB 인덱싱 중 ({name})"
+        elif usb_state == "waiting":
+            detail = f"USB 연결 준비 중 ({name})"
         else:
             detail = f"USB 연결 중 ({name})"
         return True, (_epoch(usb.get("updated_at")) or time.time()), detail, transfers, recent
@@ -746,8 +761,10 @@ def _collect():
 def api_office():
     if not _auth["is_authenticated"]():
         return jsonify({"error": "Unauthorized"}), 403
+    # 포터 팝업·진행 중 전달이 있으면 office.js 가 fresh=1 로 불러 2초 캐시를 건너뜁니다
+    fresh = request.args.get("fresh") == "1"
     with _lock:
-        if _cache["data"] is None or time.time() - _cache["at"] > CACHE_SECONDS:
+        if fresh or _cache["data"] is None or time.time() - _cache["at"] > CACHE_SECONDS:
             _cache["data"] = _collect()
             _cache["at"] = time.time()
         return jsonify(_cache["data"])

@@ -43,25 +43,49 @@ _schema_done = set()
 # 이미 받은 사진(already)·같은 내용(duplicate)을 확인하는 동안에도 Porter 가 작업 중임을 알 수 있게 여기서 따로 셉니다.
 _activity_lock = threading.Lock()
 _activity = {"in_flight": 0, "last_activity": 0.0}
+_active_uploads = {}   # token -> {file_name, size, received, started}: 지금 받는 중인 파일 (포터 진행 표시용)
 ACTIVITY_TOUCH_SECONDS = 1.0   # 청크를 받는 동안 마지막 활동 시각을 갱신하는 최소 간격(초)
 
 
 def upload_activity():
-    """지금 받고 있는 파일 개수와 마지막 업로드 활동 시각을 돌려줍니다. {in_flight: int, last_activity: float}"""
+    """지금 받고 있는 파일 개수·마지막 업로드 활동 시각과 가장 최근에 시작한 업로드의 파일 이름·크기·받은 바이트.
+    {"in_flight": int, "last_activity": float, "current": {file_name, size, received} | None}"""
     with _activity_lock:
-        return {"in_flight": _activity["in_flight"], "last_activity": _activity["last_activity"]}
+        current = None
+        if _activity["in_flight"] > 0 and _active_uploads:
+            token, item = max(_active_uploads.items(), key=lambda kv: kv[1].get("started", 0.0))
+            current = {"file_name": item.get("file_name", ""), "size": int(item.get("size") or 0),
+                       "received": int(item.get("received") or 0)}
+        return {"in_flight": _activity["in_flight"], "last_activity": _activity["last_activity"], "current": current}
 
 
-def _begin_upload():
+def _begin_upload(file_name="", size=0):
     """파일 하나를 받기 시작합니다 (finally 의 _end_upload 와 항상 짝을 이룹니다)."""
+    token = uuid.uuid4().hex
     with _activity_lock:
         _activity["in_flight"] += 1
         _activity["last_activity"] = time.time()
+        _active_uploads[token] = {"file_name": file_name or "", "size": int(size or 0), "received": 0, "started": time.time()}
+    return token
 
 
-def _end_upload():
+def _end_upload(token=None):
     with _activity_lock:
         _activity["in_flight"] = max(0, _activity["in_flight"] - 1)
+        if token is not None:
+            _active_uploads.pop(token, None)
+        elif _active_uploads:   # 토큰 없이 부른 경우(예전 호출부·테스트)에는 가장 최근 업로드를 정리합니다
+            _active_uploads.pop(max(_active_uploads.items(), key=lambda kv: kv[1].get("started", 0.0))[0], None)
+
+
+def _track_received(token, received):
+    """받는 중인 파일의 지금까지 받은 바이트 수를 기록합니다 (포터 진행률 표시용)."""
+    if token is None:
+        return
+    with _activity_lock:
+        item = _active_uploads.get(token)
+        if item is not None:
+            item["received"] = int(received)
 
 
 def _touch_activity(now=None):
@@ -209,19 +233,20 @@ def api_phone_upload():
     if not device_id or not asset_id:
         return jsonify({"error": "X-Device-Id, X-Asset-Id 헤더가 필요합니다"}), 400
 
-    _begin_upload()   # 어떤 경로로 끝나든 finally 에서 in_flight 를 되돌립니다
+    # 어떤 경로로 끝나든 finally 에서 in_flight 를 되돌립니다. 받는 중인 파일 이름·크기는 포터 진행 표시에 씁니다.
+    upload_token = _begin_upload(_header("X-File-Name")[:120], request.content_length or 0)
     try:
         conn = _db()
         try:
             prev = _known(conn, device_id, asset_id)
             if prev:
-                _drain()
+                _drain(upload_token)
                 _touch_activity()
                 return jsonify({"status": "already", "sha256": prev["sha256"], "path": prev["rel_path"]})
 
             root, sub = _root()
             if root is None:
-                _drain()
+                _drain(upload_token)
                 return jsonify({"error": f"저장 매체를 쓸 수 없습니다 — {sub}"}), 503
 
             # 원래 매체 여유가 기준보다 낮으면 보조 드라이브에 임시 저장합니다.
@@ -242,6 +267,7 @@ def api_phone_upload():
                         out.write(chunk)
                         h.update(chunk)
                         size += len(chunk)
+                        _track_received(upload_token, size)
                         now_t = time.time()   # 큰 동영상을 받는 동안에도 Porter 가 작업 중임을 알리도록 (1초에 한 번만)
                         if now_t - last_touch >= ACTIVITY_TOUCH_SECONDS:
                             _touch_activity(now_t)
@@ -318,7 +344,7 @@ def api_phone_upload():
         finally:
             conn.close()
     finally:
-        _end_upload()
+        _end_upload(upload_token)
 
 
 @bp.route("/api/phone/sync-done", methods=["POST"])
@@ -461,16 +487,19 @@ def _remove_stale_parts(incoming):
             pass
 
 
-def _drain():
+def _drain(token=None):
     """본문을 읽지 않고 응답하면 일부 클라이언트가 연결 오류로 보므로 버립니다 (최대 1GB, 이후는 연결 종료에 맡김).
-    이미 받은 사진(already)을 다시 보내 버릴 때도 큰 파일이면 오래 걸리므로 받는 동안 활동 시각을 갱신합니다."""
+    이미 받은 사진(already)을 다시 보내 버릴 때도 큰 파일이면 오래 걸리므로 받는 동안 활동 시각과 받은 바이트를 갱신합니다."""
     left = 1 << 30
+    drained = 0
     last_touch = time.time()
     while left > 0:
         chunk = request.stream.read(min(CHUNK, left))
         if not chunk:
             break
         left -= len(chunk)
+        drained += len(chunk)
+        _track_received(token, drained)
         now_t = time.time()
         if now_t - last_touch >= ACTIVITY_TOUCH_SECONDS:
             _touch_activity(now_t)

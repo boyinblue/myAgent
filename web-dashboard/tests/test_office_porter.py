@@ -237,6 +237,17 @@ class OfficeApiTest(unittest.TestCase):
         self.assertEqual(len(office._handoffs), office.HANDOFF_MAX)
         self.assertEqual([h["id"] for h in office._handoffs], list(range(6, 26)))
 
+    def test_office_api_fresh_param_bypasses_cache(self):
+        with mock.patch.object(iphone_usb, "get_porter_usb_status", return_value={}):
+            office._cache["data"] = {"stale": True}
+            office._cache["at"] = time.time()
+            with mock.patch.dict(os.environ, {"DASHBOARD_LOCAL_MODE": "1"}):
+                stale = self.client.get("/api/office", environ_base={"REMOTE_ADDR": "127.0.0.1"}).get_json()
+                fresh = self.client.get("/api/office?fresh=1", environ_base={"REMOTE_ADDR": "127.0.0.1"}).get_json()
+        self.assertTrue(stale.get("stale"))              # 캐시 2초 안에는 저장된 응답 그대로
+        self.assertIn("staff", fresh)                    # fresh=1 은 캐시를 건너뛰고 새로 수집
+        self.assertNotIn("stale", fresh)
+
 
 class PhoneUploadDispatchTest(unittest.TestCase):
     """실제 /api/phone/upload 로 올려서 인덱싱 → Pixel/Scribe 전달까지."""
@@ -575,6 +586,57 @@ class PorterUploadActivityTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_upload_activity_exposes_current_file_and_bytes(self):
+        data = jpeg_bytes()
+        seen = {}
+        real_root = phone_upload._root
+
+        def spy_root():
+            seen.update(phone_upload.upload_activity())
+            return real_root()
+
+        with mock.patch.object(phone_upload, "_root", side_effect=spy_root):
+            resp = self.upload(data, "asset-current", "IMG_CUR.JPG")
+        self.assertEqual(resp.status_code, 200)
+        cur = seen.get("current") or {}
+        self.assertEqual(cur.get("file_name"), "IMG_CUR.JPG")
+        self.assertEqual(cur.get("size"), len(data))
+        self.assertEqual(cur.get("received"), 0)
+        self.assertIsNone(phone_upload.upload_activity()["current"])
+
+    def test_actual_upload_appears_in_porter_recent_immediately(self):
+        resp = self.upload(jpeg_bytes(), "asset-recent-1", "IMG_RECENT.JPG")
+        self.assertEqual(resp.status_code, 200)
+        conn = self.db()
+        try:
+            with mock.patch.object(iphone_usb, "get_porter_usb_status", return_value={}):
+                busy, last, detail, transfers, recent = office._porter_flow(conn)
+        finally:
+            conn.close()
+        self.assertTrue(busy)
+        self.assertEqual(transfers, [])
+        self.assertEqual(recent[0]["file_name"], "IMG_RECENT.JPG")
+        self.assertEqual(recent[0]["kind"], "wifi")
+        self.assertTrue(recent[0]["saved"])
+        self.assertIsNotNone(recent[0]["photo_id"])
+
+    def test_wifi_transfer_shows_current_file_and_percent(self):
+        token = phone_upload._begin_upload("CLIP_BIG.MP4", 400)
+        phone_upload._track_received(token, 100)
+        try:
+            with mock.patch.object(iphone_usb, "get_porter_usb_status", return_value={}):
+                busy, last, detail, transfers, recent = office._porter_flow(None)
+        finally:
+            phone_upload._end_upload(token)
+        t = transfers[0]
+        self.assertEqual(t["kind"], "wifi")
+        self.assertEqual(t["count"], 1)
+        self.assertEqual(t["percent"], 25)
+        self.assertEqual((t["total"], t["done"]), (400, 100))
+        self.assertEqual((t["size_bytes"], t["received_bytes"]), (400, 100))
+        self.assertEqual(t["current_file"], "CLIP_BIG.MP4")
+        self.assertEqual(t["label"], "앱(Wi-Fi/ngrok) 수신 중")
+
     def test_already_keeps_porter_awake_without_new_db_row(self):
         data = jpeg_bytes()
         self.add_old_upload("asset-already", hashlib.sha256(data).hexdigest())
@@ -758,6 +820,32 @@ class PorterLiveWorkAndProfileTest(unittest.TestCase):
         self.assertEqual([(x["kind"], x["state"], x["percent"]) for x in transfers],
                          [("usb", "mounting", None)])
 
+    def test_usb_waiting_state_is_live_transfer(self):
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
+        porter = self.porter_from(self.usb(
+            active=True, state="waiting", display_name="세진의 iPhone", updated_at=now))
+        self.assertEqual(porter["state"], "working")
+        self.assertEqual(porter["detail"], "USB 연결 준비 중 (세진의 iPhone)")
+        self.assertEqual(len(porter["transfers"]), 1)
+        t = porter["transfers"][0]
+        self.assertEqual((t["kind"], t["state"], t["label"], t["percent"]),
+                         ("usb", "waiting", "USB 연결 대기 중 · 세진의 iPhone", None))
+
+    def test_usb_done_uses_finished_at_and_parses_colonless_offset(self):
+        status = self.usb(
+            active=False, state="done", status_name="세진 iPhone", display_name="세진 iPhone",
+            copied=3, skipped=1, skipped_dup=1, failed=0, total=4,
+            finished_at="2026-12-20T10:00:00+0900", last_sync_at=None,
+            updated_at="2026-12-20T09:59:59+0900")
+        porter = self.porter_from(status)
+        usb_done = porter["recent"][0]
+        self.assertEqual(usb_done["kind"], "usb")
+        self.assertEqual(usb_done["at"], "2026-12-20T10:00:00+0900")
+        self.assertEqual(usb_done["skipped_dup"], 1)
+        self.assertEqual(office._epoch("2026-12-20T10:00:00+0900"),
+                         office._epoch("2026-12-20T10:00:00+09:00"))
+        self.assertGreater(office._epoch("2026-12-20T10:00:00+0900"), 0.0)
+
     def test_wifi_in_flight_live_transfer(self):
         phone_upload._begin_upload()
         phone_upload._begin_upload()
@@ -876,8 +964,17 @@ class PorterLiveWorkAndProfileTest(unittest.TestCase):
         for token in ("office-profile", "office-profile-skills", "office-transfer-list",
                       "office-transfer-bar", "office-transfer-bar indeterminate", "office-pulse",
                       "office-transfer-badge", "진행 중 · 최근 작업", "진행 중", "%",
-                      "office-profile-bio"):
+                      "office-profile-bio", "FAST_POLL_MS", "hasLiveTransfers", "schedulePoll",
+                      "pollAgain", "cache: 'no-store'", "sizeText", "current_file"):
             self.assertIn(token, js)
+        self.assertIn("fetch(`/api/office${fresh ? '?fresh=1' : ''}`, { cache: 'no-store' })", js)
+        self.assertIn("const fresh = Boolean(reportKey) || hasLiveTransfers();", js)
+        self.assertIn("return hasLiveTransfers() ? FAST_POLL_MS : POLL_MS;", js)
+        self.assertIn("if (polling) { pollAgain = true; return; }", js)
+        poll_body = js[js.index("async function poll()"):js.index("// 탭이 안 보일 때는")]
+        self.assertIn("if (reportKey) renderStaffReport();", poll_body)
+        self.assertIn("schedulePoll();", poll_body)
+        self.assertNotIn("setInterval(poll, POLL_MS)", js)
         # esprima 4 는 ?. / ?? 를 모르므로 구문 검사용으로만 바꿔 넣습니다
         check = js.replace("?.(", "(").replace("?.[", "[").replace("?.", ".").replace("??", "||")
         esprima.parseScript(check)

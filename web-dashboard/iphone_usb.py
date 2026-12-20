@@ -239,6 +239,7 @@ def _normalize_status(raw):
         "total": _int(data.get("total")),
         "copied": _int(data.get("copied")),
         "skipped": _int(data.get("skipped")),
+        "skipped_dup": _int(data.get("skipped_dup")),
         "failed": _int(data.get("failed")),
         "current_file": str(data.get("current_file") or ""),
         "updated_at": str(data.get("updated_at") or ""),
@@ -412,8 +413,9 @@ def get_porter_usb_status():
     out = {
         "available": False, "active": False, "state": "idle", "udid": "", "device_name": "", "alias": "",
         "subfolder": "", "display_name": "", "status_name": "", "connected_name": "", "total": 0,
-        "copied": 0, "skipped": 0, "failed": 0, "current_file": "", "updated_at": "",
-        "last_error": None, "last_sync_at": None, "dry_run": False, "connected": [], "error": None,
+        "copied": 0, "skipped": 0, "skipped_dup": 0, "failed": 0, "current_file": "", "updated_at": "",
+        "last_error": None, "last_sync_at": None, "finished_at": None, "dry_run": False,
+        "connected": [], "error": None,
     }
     try:
         st = _status()
@@ -422,9 +424,10 @@ def get_porter_usb_status():
             "active": live, "state": st["state"],
             "udid": st["udid"], "device_name": st["device_name"], "alias": st["alias"],
             "subfolder": st["subfolder"], "total": st["total"], "copied": st["copied"],
-            "skipped": st["skipped"], "failed": st["failed"], "current_file": st["current_file"],
+            "skipped": st["skipped"], "skipped_dup": st["skipped_dup"], "failed": st["failed"],
+            "current_file": st["current_file"],
             "updated_at": st["updated_at"], "last_error": st["last_error"], "last_sync_at": st["last_sync_at"],
-            "dry_run": st["dry_run"],
+            "finished_at": st["finished_at"], "dry_run": st["dry_run"],
         })
         try:
             probe = _probe_connected(timeout=FAST_CONNECTED_TIMEOUT)

@@ -11,7 +11,8 @@
 // 화면을 처음 열 때는 이미 와 있는 직원을 걸어 들어오게 하지 않고 바로 자리에 둡니다.
 
 const THREE_URL = 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.min.js';
-const POLL_MS = 5000;
+const POLL_MS = 5000;        // 평상시 사무실 상태 확인 주기
+const FAST_POLL_MS = 2000;   // USB 복사·Wi-Fi 수신처럼 포터가 전달 중일 때는 2초마다
 const FRAME_MS = 1000 / 30;
 const WALK_SPEED = 2.2;
 
@@ -43,6 +44,7 @@ const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 let active = false;
 let pollTimer = null;
 let polling = false;
+let pollAgain = false;       // 폴링 중에 들어온 즉시 갱신 요청 (팝업 열기 등)을 끝난 뒤 바로 처리
 let scene3d = null;          // 만들어진 3D 장면 (실패하면 null 이고 목록만 보입니다)
 let scenePromise = null;
 let lastStaff = [];          // 마지막 /api/office 응답의 직원 상태 (업무 보고 팝업이 씁니다)
@@ -55,11 +57,26 @@ let lastReportHtml = '';     // 같은 내용으로 5초마다 다시 그리지 
 
 const escapeHtml = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
+function parseIso(value) {
+  if (!value) return null;
+  // 서버 스크립트가 date %z 로 남긴 '+0900' 형식도 브라우저가 읽게 '+09:00' 으로 맞춥니다
+  const d = new Date(String(value).replace(/([+-]\d{2})(\d{2})$/, '$1:$2'));
+  return isNaN(d.getTime()) ? null : d;
+}
+
 function whenText(iso) {
-  if (!iso) return '';
-  const d = new Date(iso);
+  const d = parseIso(iso);
+  if (!d) return '';
   const time = d.toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', hour12: false });
   return d.toDateString() === new Date().toDateString() ? time : `${d.getMonth() + 1}/${d.getDate()} ${time}`;
+}
+
+function sizeText(bytes) {
+  const n = Number(bytes) || 0;
+  if (n >= 1024 * 1024 * 1024) return `${(n / 1024 / 1024 / 1024).toFixed(2)}GB`;
+  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)}MB`;
+  if (n >= 1024) return `${Math.round(n / 1024)}KB`;
+  return `${n}B`;
 }
 
 function statusText(s) {
@@ -369,7 +386,7 @@ function profileOf(s) {
 // 포터 작업 목록: 진행 중인 전달(USB·Wi-Fi) 한 줄. percent 가 없으면 불확정(indeterminate) 막대로 보여 줍니다.
 function transferRow(t) {
   const percent = typeof t.percent === 'number' ? Math.max(0, Math.min(100, Math.round(t.percent))) : null;
-  const known = percent !== null && Number(t.total) > 0;
+  const known = percent !== null && (t.kind === 'wifi' || Number(t.total) > 0);
   const now = Date.now() / 1000;   // 5초마다 다시 그려도 진행 바·점멸의 박자가 이어지도록 음수 지연으로 시작 위치를 맞춥니다
   const bar = known
     ? `<div class="office-transfer-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}" aria-label="${escapeHtml(t.label)} ${percent}%"><i style="width:${percent}%"></i></div>`
@@ -377,6 +394,8 @@ function transferRow(t) {
   const parts = [];
   if (t.kind === 'wifi') {
     parts.push(`<span class="office-transfer-count">${Number(t.count) || 0}개 수신 중</span>`);
+    if (Number(t.size_bytes) > 0) parts.push(`<span>${escapeHtml(sizeText(t.received_bytes))} / ${escapeHtml(sizeText(t.size_bytes))}</span>`);
+    if (t.current_file) parts.push(`<span class="office-transfer-file" title="${escapeHtml(t.current_file)}">${escapeHtml(t.current_file)}</span>`);
   } else {
     const total = Number(t.total) || 0;
     const done = Number(t.done) || (Number(t.copied) || 0) + (Number(t.skipped) || 0) + (Number(t.failed) || 0);
@@ -578,11 +597,30 @@ function renderStaffReport() {
   if (focusSel) reportEl.querySelector(focusSel)?.focus({ preventScroll: true });
 }
 
+// 포터가 지금 전달 중(USB 대기·복사·인덱싱/Wi-Fi 수신)이면 더 자주 확인합니다
+function hasLiveTransfers() {
+  const porter = (lastStaff || []).find((s) => s.key === 'porter');
+  return Boolean(porter && Array.isArray(porter.transfers) && porter.transfers.length);
+}
+
+function pollDelay() {
+  return hasLiveTransfers() ? FAST_POLL_MS : POLL_MS;
+}
+
+function schedulePoll() {
+  clearTimeout(pollTimer);
+  pollTimer = null;
+  if (active && !document.hidden) pollTimer = setTimeout(poll, pollDelay());
+}
+
 async function poll() {
-  if (polling) return;
+  // 폴링 중에 부르면(팝업 열기 등) 끝난 뒤 바로 한 번 더 받아 빠진 갱신이 없게 합니다
+  if (polling) { pollAgain = true; return; }
   polling = true;
   try {
-    const resp = await fetch('/api/office');
+    // 팝업이 열려 있거나 전달 중이면 서버의 2초 캐시를 건너뛰고 최신 상태를 받습니다
+    const fresh = Boolean(reportKey) || hasLiveTransfers();
+    const resp = await fetch(`/api/office${fresh ? '?fresh=1' : ''}`, { cache: 'no-store' });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const { staff, storage, handoffs = [] } = await resp.json();
     lastStaff = staff;
@@ -608,19 +646,26 @@ async function poll() {
     summary.textContent = '상태를 불러오지 못함 — 다시 시도 중';
   } finally {
     polling = false;
+    if (pollAgain) {
+      pollAgain = false;
+      if (active && !document.hidden) {
+        poll();   // 진행 중에 들어온 요청은 즉시 이어서 처리 (그 안의 finally 가 다음 타이머를 잡습니다)
+      } else {
+        schedulePoll();   // 탭이 가려졌으면 다음 조회를 예약하지 않습니다
+      }
+    } else {
+      schedulePoll();   // 다음 주기는 방금 받은 transfers 를 보고 정합니다 (전달 중이면 2초)
+    }
   }
 }
 
 // 탭이 안 보일 때는 조회와 그리기를 모두 멈춥니다
 function refresh() {
   const on = active && !document.hidden;
-  clearInterval(pollTimer);
+  clearTimeout(pollTimer);
   pollTimer = null;
   if (scene3d) scene3d.setRunning(on);
-  if (on) {
-    poll();
-    pollTimer = setInterval(poll, POLL_MS);
-  }
+  if (on) poll();
 }
 
 window.office = { setActive(on) { if (active !== on) { active = on; refresh(); } } };
