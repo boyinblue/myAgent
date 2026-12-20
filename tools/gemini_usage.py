@@ -11,6 +11,7 @@ API 키·프롬프트·이미지 데이터는 절대 남기지 않습니다.
 
 import re
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -101,9 +102,18 @@ def _default_db_path():
 def _connect(db_path):
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), timeout=5)
-    conn.execute("PRAGMA busy_timeout = 5000")
-    conn.executescript(SCHEMA)
+    conn = sqlite3.connect(str(path), timeout=60.0)
+    conn.execute("PRAGMA busy_timeout = 60000")
+    try:
+        conn.execute("PRAGMA synchronous = NORMAL")
+        mode = conn.execute("PRAGMA journal_mode").fetchone()
+        if not mode or str(mode[0]).lower() != "wal":
+            conn.execute("PRAGMA journal_mode = WAL")
+    except sqlite3.Error:
+        pass
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "gemini_usage_log" not in tables:
+        conn.executescript(SCHEMA)
     return conn
 
 
@@ -142,14 +152,28 @@ def record_gemini_usage(feature, model, status, usage_metadata=None, latency_ms=
             target = Path(db_path)
         conn = _connect(target)
         try:
-            conn.execute(
-                """INSERT INTO gemini_usage_log
-                   (created_at, feature, model, status, prompt_tokens, output_tokens, total_tokens,
-                    latency_ms, ref, error)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                row,
-            )
-            conn.commit()
+            delays = (0.2, 0.5, 1.0, 2.0, 3.0)
+            for attempt in range(len(delays) + 1):
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute(
+                        """INSERT INTO gemini_usage_log
+                           (created_at, feature, model, status, prompt_tokens, output_tokens, total_tokens,
+                            latency_ms, ref, error)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        row,
+                    )
+                    conn.commit()
+                    break
+                except sqlite3.OperationalError as exc:
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error:
+                        pass
+                    text = str(exc).lower()
+                    if ("locked" not in text and "busy" not in text) or attempt >= len(delays):
+                        raise
+                    time.sleep(delays[attempt])
         finally:
             conn.close()
         return True

@@ -49,7 +49,9 @@ class ShareError(Exception):
 
 
 def ensure_tables(conn):
-    conn.executescript(SCHEMA)
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if not {"photo_share_recipients", "photo_share_log"} <= tables:
+        pix.with_db_retry(conn, lambda: conn.executescript(SCHEMA))
 
 
 def _env():
@@ -108,6 +110,7 @@ def recipients(conn):
 
 
 def add_recipient(conn, chat_id, name):
+    # (호출 쪽에서 pix.with_db_retry 로 감싸 잠김을 다시 시도합니다)
     ensure_tables(conn)
     name = (name or "").strip()[:40]
     if not name:
@@ -286,9 +289,12 @@ def send(conn, photo_ids, chat_ids, caption="", as_file=False):
         except ShareError as exc:
             failed.append({"chat_id": chat_id, "name": allowed[chat_id], "error": str(exc)})
             ok, err = 0, str(exc)
-        conn.executemany("INSERT INTO photo_share_log (sent_at, chat_id, sha256, as_file, ok, error) VALUES (?, ?, ?, ?, ?, ?)",
-                         [(now, chat_id, it["sha256"], int(as_file), ok, err) for it in items])
-        conn.commit()
+        def write_log():
+            conn.executemany("INSERT INTO photo_share_log (sent_at, chat_id, sha256, as_file, ok, error) VALUES (?, ?, ?, ?, ?, ?)",
+                             [(now, chat_id, it["sha256"], int(as_file), ok, err) for it in items])
+            conn.commit()
+
+        pix.with_db_retry(conn, write_log, immediate=True)
     return {"sent": sent, "skipped": skipped, "failed": failed}
 
 

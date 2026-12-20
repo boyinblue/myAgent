@@ -119,9 +119,12 @@ def transcribe(cfg, src, duration=None):
 
 
 def save(conn, sha256, model, subtitle=None, error=None):
-    conn.execute("UPDATE photos SET subtitle = COALESCE(?, subtitle), subtitle_model = ?, subtitle_error = ?, subtitle_at = ? "
-                 "WHERE sha256 = ?", (subtitle, model, error and error[:500], pix.now_iso(), sha256))
-    conn.commit()
+    # 무거운 ffmpeg·Whisper 호출이 끝난 뒤의 짧은 쓰기만 짧은 BEGIN IMMEDIATE 트랜잭션으로 기록합니다.
+    def write():
+        conn.execute("UPDATE photos SET subtitle = COALESCE(?, subtitle), subtitle_model = ?, subtitle_error = ?, subtitle_at = ? "
+                     "WHERE sha256 = ?", (subtitle, model, error and error[:500], pix.now_iso(), sha256))
+        conn.commit()
+    pix.with_db_retry(conn, write, immediate=True)
 
 
 def todo(conn, cfg, redo=False):
@@ -274,7 +277,7 @@ def main():
             return 0
         print(f"[*] {datetime.now().isoformat(timespec='seconds')} 음성 인식 시작", flush=True)
     conn = pix.connect(pcfg["db_path"])
-    conn.execute("PRAGMA busy_timeout = 30000")
+    conn.execute("PRAGMA busy_timeout = 60000")
     try:
         if args.cmd == "run":
             cmd_run(conn, cfg, pcfg, args)

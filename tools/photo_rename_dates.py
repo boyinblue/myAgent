@@ -127,7 +127,7 @@ def main():
     p_undo.add_argument("log_file")
     args = parser.parse_args()
     conn = pix.connect(pix.load_config()["db_path"])
-    conn.execute("PRAGMA busy_timeout = 30000")
+    conn.execute("PRAGMA busy_timeout = 60000")
     try:
         if args.cmd == "undo":
             return cmd_undo(conn, args.log_file)

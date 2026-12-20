@@ -161,7 +161,7 @@ def _execute_scan(limit, only_people, redo, progress, log):
         raise RuntimeError("photo index DB가 없습니다")
     try:
         try:
-            conn.execute("PRAGMA busy_timeout = 30000")
+            conn.execute("PRAGMA busy_timeout = 60000")
         except sqlite3.Error:
             pass
         ai_cfg = photo_ai.load_ai_config()
@@ -182,7 +182,7 @@ def _auto_cluster_after_scan(faces_found):
         return None
     try:
         try:
-            conn.execute("PRAGMA busy_timeout = 30000")
+            conn.execute("PRAGMA busy_timeout = 60000")
         except sqlite3.Error:
             pass
         if int(faces_found or 0) <= 0:
@@ -295,13 +295,13 @@ def _db():
     return photos_api._db()
 
 
-DB_BUSY_TIMEOUT_MS = 30000     # 다른 작업(스캔·AI 분석)과 겹쳐도 잠김을 잠깐 기다립니다
+DB_BUSY_TIMEOUT_MS = 60000     # 다른 작업(스캔·AI 분석)과 겹쳐도 잠김을 잠깐 기다립니다
 DB_LOCK_RETRIES = 3
 DB_LOCK_RETRY_DELAY = 0.35      # 초 — 잠김 시 0.35 → 0.7 → 1.05초 간격으로 다시 시도
 
 
 def _db_busy():
-    """얼굴 쓰기용 DB 연결: busy_timeout 30초를 건고 돌려줍니다."""
+    """얼굴 쓰기용 DB 연결: busy_timeout 60초를 건고 돌려줍니다."""
     conn, cfg = _db()
     if conn is not None:
         try:

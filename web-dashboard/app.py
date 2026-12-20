@@ -1606,8 +1606,9 @@ def _check_photo_dates() -> dict:
         db_path = photo_index.load_config()['db_path']
         if not db_path.exists():
             return {**service, 'status': 'not_configured', 'detail': '사진 DB 없음'}
-        conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=10)
+        conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=60.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 60000")
         try:
             found = photo_index.bulk_date_warnings(conn)
         finally:

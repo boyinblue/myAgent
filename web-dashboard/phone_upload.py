@@ -128,11 +128,12 @@ def _deny():
 
 def _db():
     cfg = pix.load_config()
-    conn = sqlite3.connect(cfg["db_path"], timeout=30)
+    conn = sqlite3.connect(cfg["db_path"], timeout=pix.DB_CONNECT_TIMEOUT)
     conn.row_factory = sqlite3.Row
+    pix.tune_connection(conn, cfg["db_path"])
     key = str(cfg["db_path"])
     if key not in _schema_done:
-        conn.executescript(SCHEMA)
+        pix.with_db_retry(conn, lambda: conn.executescript(SCHEMA))
         _schema_done.add(key)
     return conn
 
@@ -283,12 +284,15 @@ def api_phone_upload():
                             storage_overflow.record_staged(
                                 sha256=digest, staging_path=dest, target_path=root / rel,
                                 size_bytes=size, source="phone_upload", rel_path=rel, primary_dir=str(root))
-                    conn.execute(
-                        """INSERT INTO phone_uploads (device_id, asset_id, sha256, rel_path, file_name, size_bytes,
-                               created_at, uploaded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (device_id, asset_id, digest, rel, file_name, size,
-                         created.isoformat(timespec="seconds") if created else None, now))
-                    conn.commit()
+                    def record_upload():
+                        conn.execute(
+                            """INSERT INTO phone_uploads (device_id, asset_id, sha256, rel_path, file_name, size_bytes,
+                                   created_at, uploaded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (device_id, asset_id, digest, rel, file_name, size,
+                             created.isoformat(timespec="seconds") if created else None, now))
+                        conn.commit()
+
+                    pix.with_db_retry(conn, record_upload, immediate=True)
                 _touch_activity()   # saved·duplicate 로 끝난 것도 방금 한 일로 칩니다
                 status = "duplicate" if dup else "saved"
                 if status == "saved":
@@ -349,9 +353,14 @@ def _index_saved(conn, root, rel):
     ok, reason, info = pix.check_medium(m)
     if not ok:
         raise RuntimeError(f"매체를 인덱싱할 수 없습니다: {reason}")
-    _photo_schema(conn)
-    media_id = pix.upsert_medium(conn, m, info, root)
-    conn.commit()
+    pix.with_db_retry(conn, lambda: _photo_schema(conn))
+
+    def upsert():
+        mid = pix.upsert_medium(conn, m, info, root)
+        conn.commit()
+        return mid
+
+    media_id = pix.with_db_retry(conn, upsert, immediate=True)
     prev_row = conn.execute("SELECT size_bytes, modified_at, photo_id FROM photo_files WHERE media_id = ? AND rel_path = ?",
                             (media_id, rel)).fetchone()
     prev = tuple(prev_row) if prev_row else None

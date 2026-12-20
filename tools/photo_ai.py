@@ -985,6 +985,14 @@ def analyze_bytes(cfg, model, jpeg, hints=None, comment=None, previous=None, wan
 # ---------------------------------------------------------------- DB 기록
 
 def save_result(conn, sha256, model, result=None, error=None, photo_id=None):
+    """분석 결과를 짧은 BEGIN IMMEDIATE 트랜잭션으로 기록하고, 잠기면 지수 백오프로 다시 시도합니다."""
+    return pix.with_db_retry(
+        conn,
+        lambda: _save_result_body(conn, sha256, model, result=result, error=error, photo_id=photo_id),
+        immediate=True)
+
+
+def _save_result_body(conn, sha256, model, result=None, error=None, photo_id=None):
     """분석 결과(또는 실패 사유)를 기록합니다. 사람이 붙인 키워드(source=user)는 그대로 둡니다.
     위치를 묻지 않은 결과(location 키 없음)면 전에 알아낸 위치를 남겨 둡니다.
     AI 가 민감 표시를 새로 붙였으면 자동 처리 기록(photo_auto_log)에도 남깁니다 — 아래 커밋에 함께 들어갑니다.
@@ -1515,6 +1523,10 @@ def auto_unmarked_photos(conn):
 
 
 def restore_auto_unmarked(conn, shas=None, dry_run=False):
+    return pix.with_db_retry(conn, lambda: _restore_auto_unmarked(conn, shas=shas, dry_run=dry_run))
+
+
+def _restore_auto_unmarked(conn, shas=None, dry_run=False):
     """예전에 자동으로 풀린 민감 표시를 다시 잠급니다 (관리자 복구).
     shas: 다시 잠글 sha256 목록. None 이면 자동 해제된 사진 모두.
     dry_run=True 면 대상만 알려 주고 DB 는 그대로 둡니다.
@@ -1543,6 +1555,10 @@ def restore_auto_unmarked(conn, shas=None, dry_run=False):
 
 
 def dismiss_auto_unmarked(conn, shas):
+    return pix.with_db_retry(conn, lambda: _dismiss_auto_unmarked(conn, shas))
+
+
+def _dismiss_auto_unmarked(conn, shas):
     """자동 해제된 민감 사진 복구 목록에서 '검토 완료(목록에서 빼기)': 민감 표시는 풀린 상태(sensitive != 1)
     그대로 두고 복구 목록에서만 영구히 뺍니다. auto_unmarked_dismissed 에 사진 내용(sha256) 기준으로 남깁니다.
     돌려줌: {"requested", "dismissed", "skipped"}"""
@@ -1562,6 +1578,10 @@ def dismiss_auto_unmarked(conn, shas):
 
 
 def approve_unmark_sensitive(conn, shas):
+    return pix.with_db_retry(conn, lambda: _approve_unmark_sensitive(conn, shas))
+
+
+def _approve_unmark_sensitive(conn, shas):
     """관리자가 명시적으로 고른 비인물 민감 사진만 잠금을 풉니다 (전체 해제 없음).
     지금 sensitive = 1 이고 비인물(사람·나체 아님) 판정인 sha256 만 풉니다. 나머지는 skipped.
     푼 사진은 photo_auto_log 에 manual_approve_unmark_sensitive 로 남깁니다.
@@ -1586,6 +1606,10 @@ def approve_unmark_sensitive(conn, shas):
 
 
 def dismiss_sensitive_review(conn, shas):
+    return pix.with_db_retry(conn, lambda: _dismiss_sensitive_review(conn, shas))
+
+
+def _dismiss_sensitive_review(conn, shas):
     """민감 해제 추천에서 '유지(추천 제외)': 잠금(sensitive = 1)은 그대로 두고 추천 목록에서만 뺍니다.
     돌려줌: {"requested", "dismissed", "skipped"}"""
     wanted = list(dict.fromkeys(s.strip() for s in (shas or []) if isinstance(s, str) and s.strip()))
@@ -1618,6 +1642,10 @@ def _sensitive_samples(conn, shas, limit=SAMPLE_LIMIT):
 
 
 def unmark_non_people_sensitive(conn, dry_run=True):
+    return pix.with_db_retry(conn, lambda: _unmark_non_people_sensitive(conn, dry_run=dry_run))
+
+
+def _unmark_non_people_sensitive(conn, dry_run=True):
     """사람이 안 찍힌 민감 사진의 민감 표시를 CLI 에서 한꺼번에 풉니다 (관리자가 직접 실행하는 승인 작업).
     dry_run=True(기본)면 대상만 알려 주고 DB 는 그대로 둡니다 — 실제로 풀려면 --apply 를 줘야 합니다.
     {"dry_run", "count"(풀 대상 수), "unmarked"(실제로 푼 수), "samples"(예: id·경로·설명)} 을 돌려줍니다.
@@ -1710,7 +1738,7 @@ def main():
         AI_CURRENT.unlink(missing_ok=True)   # 지난번에 마지막으로 분석한 사진이 남아 있지 않게
         print(f"[*] {datetime.now().isoformat(timespec='seconds')} analyze 시작", flush=True)
     conn = pix.connect(pcfg["db_path"])
-    conn.execute("PRAGMA busy_timeout = 30000")
+    conn.execute("PRAGMA busy_timeout = 60000")
     try:
         if args.cmd == "analyze":
             cmd_analyze(conn, cfg, pcfg, args)

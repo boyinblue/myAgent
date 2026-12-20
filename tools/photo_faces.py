@@ -202,13 +202,12 @@ def store_detected_faces(conn, sha256, faces, auto_match_threshold=AUTO_MATCH_TH
     now = pix.now_iso()
     # 무시한(ignored=1) 얼굴은 지우지 않고 남깁니다 — 다시 스캔해도 같은 오검출이 되살아나지 않게
     #   같은 위치(bbox IoU >= IGNORED_FACE_IOU)의 검출은 건너뜁니다.
-    removed = conn.execute("DELETE FROM photo_faces WHERE sha256 = ? AND source = 'auto' "
-                           "AND COALESCE(ignored, 0) = 0", (sha256,)).rowcount
+    # 읽기·임베딩 비교(느린 계산)는 쓰기 트랜잭션 밖에서 먼저 끝냅니다.
     ignored_boxes = [(float(r[0]), float(r[1]), float(r[2]), float(r[3])) for r in conn.execute(
         "SELECT bbox_x, bbox_y, bbox_w, bbox_h FROM photo_faces "
         "WHERE sha256 = ? AND COALESCE(ignored, 0) = 1", (sha256,))]
     people_vecs = _load_people_embeddings(conn)
-    stored = matched = 0
+    prepared = []
     for face in faces or []:
         if not isinstance(face, dict):
             continue
@@ -231,17 +230,24 @@ def store_detected_faces(conn, sha256, faces, auto_match_threshold=AUTO_MATCH_TH
                     best_pid, best_sim = pid, sim
             if best_pid is not None and best_sim >= auto_match_threshold:
                 person_id = best_pid
-        conn.execute(
-            """INSERT INTO photo_faces (sha256, bbox_x, bbox_y, bbox_w, bbox_h, score, embedding,
-                                        person_id, cluster_id, source, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'auto', ?, ?)""",
-            (sha256, x, y, w, h, score, blob, person_id, now, now))
-        stored += 1
-        if person_id is not None:
-            matched += 1
-    _refresh_face_tags(conn, sha256)
-    conn.commit()
-    return {"stored": stored, "matched": matched, "auto_removed": int(removed or 0)}
+        prepared.append((x, y, w, h, score, blob, person_id))
+
+    def write():
+        removed = conn.execute("DELETE FROM photo_faces WHERE sha256 = ? AND source = 'auto' "
+                               "AND COALESCE(ignored, 0) = 0", (sha256,)).rowcount
+        for x, y, w, h, score, blob, person_id in prepared:
+            conn.execute(
+                """INSERT INTO photo_faces (sha256, bbox_x, bbox_y, bbox_w, bbox_h, score, embedding,
+                                            person_id, cluster_id, source, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'auto', ?, ?)""",
+                (sha256, x, y, w, h, score, blob, person_id, now, now))
+        _refresh_face_tags(conn, sha256)
+        conn.commit()
+        return int(removed or 0)
+
+    removed = pix.with_db_retry(conn, write, immediate=True)
+    return {"stored": len(prepared), "matched": sum(1 for row in prepared if row[6] is not None),
+            "auto_removed": removed}
 
 
 def cluster_unassigned_faces(conn, threshold=CLUSTER_THRESHOLD):
@@ -256,8 +262,7 @@ def cluster_unassigned_faces(conn, threshold=CLUSTER_THRESHOLD):
     """
     threshold = float(threshold)
     now = pix.now_iso()
-    conn.execute("UPDATE photo_faces SET cluster_id = NULL "
-                 "WHERE person_id IS NULL AND cluster_id IS NOT NULL AND COALESCE(ignored, 0) = 0")
+    # 읽기와 무거운 군집 계산(순수 파이썬)은 쓰기 트랜잭션 밖에서 먼저 합니다.
     rows = conn.execute(
         """SELECT id, score, embedding FROM photo_faces
            WHERE person_id IS NULL AND embedding IS NOT NULL AND COALESCE(ignored, 0) = 0
@@ -284,9 +289,16 @@ def cluster_unassigned_faces(conn, threshold=CLUSTER_THRESHOLD):
         if len(cluster["members"]) == 1:
             singleton += 1
         updates += [(idx, now, face_id) for face_id in cluster["members"]]
-    if updates:
-        conn.executemany("UPDATE photo_faces SET cluster_id = ?, updated_at = ? WHERE id = ?", updates)
-    conn.commit()
+
+    def write():
+        conn.execute("UPDATE photo_faces SET cluster_id = NULL "
+                     "WHERE person_id IS NULL AND cluster_id IS NOT NULL AND COALESCE(ignored, 0) = 0")
+        for i in range(0, len(updates), 500):
+            conn.executemany("UPDATE photo_faces SET cluster_id = ?, updated_at = ? WHERE id = ?",
+                             updates[i:i + 500])
+        conn.commit()
+
+    pix.with_db_retry(conn, write, immediate=True)
     return {"clustered": len(updates), "cluster_count": len(clusters), "singleton_count": singleton}
 
 
@@ -870,7 +882,7 @@ def main(argv=None):
 
     pcfg = pix.load_config()
     conn = pix.connect(pcfg["db_path"])
-    conn.execute("PRAGMA busy_timeout = 30000")
+    conn.execute("PRAGMA busy_timeout = 60000")
     try:
         if args.cmd == "status":
             cmd_status(conn, as_json=args.json)

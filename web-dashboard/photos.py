@@ -48,8 +48,8 @@ _auth = {"is_authenticated": lambda: False, "is_admin": lambda: False, "sensitiv
 _mount_cache = {}
 _mount_lock = threading.Lock()
 _similar_cache = {}
-# DB 연결 설정 — busy_timeout 30초: 스캔·AI 분석·얼굴 스캔이 쓰는 동안 잠김 error(500) 대신 잠깐 기다립니다.
-DB_BUSY_TIMEOUT_MS = 30000
+# DB 연결 설정 — busy_timeout 60초: 스캔·AI 분석·얼굴 스캔이 쓰는 동안 잠김 error(500) 대신 잠깐 기다립니다.
+DB_BUSY_TIMEOUT_MS = 60000
 DB_LOCK_RETRIES = 3
 DB_LOCK_RETRY_DELAY = 0.35      # 초 — 잠김 시 0.35 → 0.7초 간격으로 다시 시도
 _schema_ready = {}       # (DB 경로, inode) -> True (프로세스 안에서 스키마·인덱스 확인 완료)
@@ -129,18 +129,25 @@ def register_photo_routes(app, is_authenticated, is_admin, sensitive_unlocked):
     app.register_blueprint(bp)
 
 
+DB_BUSY_MESSAGE = "다른 백그라운드 작업(스캔/AI/얼굴 분석)이 DB를 사용 중입니다. 잠시 후 다시 시도해 주세요."
+
+
 def _is_db_locked(exc):
     text = str(exc).lower()
     return "locked" in text or "busy" in text
 
 
+def with_db_retry(conn, fn, **kwargs):
+    """사진 DB 공용 재시도 래퍼 — 잠김(locked/busy)이면 지수 백오프로 다시 시도합니다."""
+    return pix.with_db_retry(conn, fn, **kwargs)
+
+
 def _db_busy_response(exc):
     """DB 잠김·기타 SQLite 오류 → HTML 500 대신 JSON 503 (대시보드가 다시 시도·안내할 수 있게)."""
     if _is_db_locked(exc):
-        return jsonify({"error": f"사진 DB가 사용 중입니다. 잠시 후 다시 시도해 주세요. ({exc})",
-                        "code": "db_busy"}), 503
+        return jsonify({"error": DB_BUSY_MESSAGE, "code": "db_busy", "detail": str(exc)}), 503
     return jsonify({"error": f"사진 DB 오류가 발생했습니다. 잠시 후 다시 시도해 주세요. ({exc})",
-                    "code": "db_error"}), 503
+                    "code": "db_error", "detail": str(exc)}), 503
 
 
 @bp.errorhandler(sqlite3.OperationalError)
@@ -1261,16 +1268,20 @@ def api_photo_impressions():
         if not targets:
             return jsonify({"success": True, "updated": 0})
         ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        conn.executemany(
-            """INSERT INTO photo_flags (sha256, view_count, updated_at) VALUES (?, 1, ?)
-               ON CONFLICT(sha256) DO UPDATE SET
-                   view_count = COALESCE(photo_flags.view_count, 0) + 1, updated_at = excluded.updated_at""",
-            [(sha, ts) for sha in targets])
-        conn.commit()
+
+        def write_impressions():
+            conn.executemany(
+                """INSERT INTO photo_flags (sha256, view_count, updated_at) VALUES (?, 1, ?)
+                   ON CONFLICT(sha256) DO UPDATE SET
+                       view_count = COALESCE(photo_flags.view_count, 0) + 1, updated_at = excluded.updated_at""",
+                [(sha, ts) for sha in targets])
+            conn.commit()
+
+        with_db_retry(conn, write_impressions, immediate=True)
         _invalidate_weight_cache()
         return jsonify({"success": True, "updated": len(targets)})
     except sqlite3.Error as exc:
-        return jsonify({"error": f"사진 DB 오류: {exc}"}), 503
+        return _db_busy_response(exc)
     finally:
         conn.close()
 
@@ -1289,20 +1300,24 @@ def api_photo_click(photo_id):
         if row is None:
             return jsonify({"error": "not found"}), 404
         ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        conn.execute(
-            """INSERT INTO photo_flags (sha256, click_count, view_count, updated_at) VALUES (?, 1, 1, ?)
-               ON CONFLICT(sha256) DO UPDATE SET
-                   click_count = COALESCE(photo_flags.click_count, 0) + 1,
-                   view_count = MAX(COALESCE(photo_flags.view_count, 0), COALESCE(photo_flags.click_count, 0) + 1),
-                   updated_at = excluded.updated_at""",
-            (row["sha256"], ts))
-        conn.commit()
+
+        def write_click():
+            conn.execute(
+                """INSERT INTO photo_flags (sha256, click_count, view_count, updated_at) VALUES (?, 1, 1, ?)
+                   ON CONFLICT(sha256) DO UPDATE SET
+                       click_count = COALESCE(photo_flags.click_count, 0) + 1,
+                       view_count = MAX(COALESCE(photo_flags.view_count, 0), COALESCE(photo_flags.click_count, 0) + 1),
+                       updated_at = excluded.updated_at""",
+                (row["sha256"], ts))
+            conn.commit()
+
+        with_db_retry(conn, write_click, immediate=True)
         _invalidate_weight_cache()
         st = conn.execute("SELECT view_count, click_count FROM photo_flags WHERE sha256 = ?",
                           (row["sha256"],)).fetchone()
         return jsonify({"success": True, "view_count": st["view_count"], "click_count": st["click_count"]})
     except sqlite3.Error as exc:
-        return jsonify({"error": f"사진 DB 오류: {exc}"}), 503
+        return _db_busy_response(exc)
     finally:
         conn.close()
 
@@ -1809,11 +1824,15 @@ def api_photo_sensitive():
                    JOIN media m ON m.id = f.media_id WHERE m.name = ? AND f.rel_path LIKE ? ESCAPE '\\'""",
                 (media_name, esc + "/%"))]
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        conn.executemany(
-            """INSERT INTO photo_flags (sha256, sensitive, updated_at) VALUES (?, ?, ?)
-               ON CONFLICT(sha256) DO UPDATE SET sensitive = excluded.sensitive, updated_at = excluded.updated_at""",
-            [(s, sensitive, now) for s in shas])
-        conn.commit()
+
+        def write_sensitive():
+            conn.executemany(
+                """INSERT INTO photo_flags (sha256, sensitive, updated_at) VALUES (?, ?, ?)
+                   ON CONFLICT(sha256) DO UPDATE SET sensitive = excluded.sensitive, updated_at = excluded.updated_at""",
+                [(s, sensitive, now) for s in shas])
+            conn.commit()
+
+        with_db_retry(conn, write_sensitive, immediate=True)
         _invalidate_caches()
         return jsonify({"success": True, "updated": len(shas), "sensitive": bool(sensitive)})
     finally:
@@ -1882,12 +1901,17 @@ def api_photo_hidden():
         else:
             return jsonify({"error": "ids 또는 day 를 지정하세요"}), 400
         shas = list(dict.fromkeys(shas))
-        if hidden:
-            pix.mark_hidden(conn, shas)
-            updated = len(shas)
-        else:
-            updated = pix.unmark_hidden(conn, shas)
-        conn.commit()
+
+        def write_hidden():
+            if hidden:
+                pix.mark_hidden(conn, shas)
+                count = len(shas)
+            else:
+                count = pix.unmark_hidden(conn, shas)
+            conn.commit()
+            return count
+
+        updated = with_db_retry(conn, write_hidden, immediate=True)
         _invalidate_caches()
         out = {"ok": True, "success": True, "hidden": bool(hidden), "updated": updated}
         if day:
@@ -1925,7 +1949,7 @@ def api_photo_hidden_rules():
         rules = _hidden_rules_list(conn)
         return jsonify({"ok": True, "success": True, "rules": rules})
     except sqlite3.OperationalError as exc:
-        return jsonify({"error": f"사진 DB 가 바쁩니다. 잠시 뒤 다시 시도하세요 ({exc})"}), 503
+        return _db_busy_response(exc)
     finally:
         conn.close()
 
@@ -1967,10 +1991,13 @@ def api_photo_hidden_rules_add():
                 "SELECT id, keyword, action FROM hidden_folder_rules WHERE keyword = ? COLLATE NOCASE",
                 (kw,)).fetchone()
             old_action = pix.normalize_hidden_action(prev["action"], default="hide") if prev else None
-            status, rid, saved = pix.add_hidden_folder_rule(
-                conn, kw, tag, update_existing_tag=tag_given, action=action)
+            status, rid, saved = with_db_retry(
+                conn, lambda kw=kw: pix.add_hidden_folder_rule(
+                    conn, kw, tag, update_existing_tag=tag_given, action=action))
             if status == "updated" and action is not None and old_action and old_action != action:
-                rev = pix.revert_hidden_rule_action(conn, rid, prev["keyword"], old_action, action)
+                rev = with_db_retry(
+                    conn, lambda rid=rid, prev=prev: pix.revert_hidden_rule_action(
+                        conn, rid, prev["keyword"], old_action, action))
                 if rev["unhidden"] or rev["restored_priority"]:
                     reverted[saved] = rev
             (added if status == "added" else updated).append(saved)
@@ -1980,7 +2007,7 @@ def api_photo_hidden_rules_add():
             out["reverted"] = reverted
             _invalidate_caches()
         if body.get("apply_now"):
-            res = pix.apply_hidden_folder_rules(conn)
+            res = with_db_retry(conn, lambda: pix.apply_hidden_folder_rules(conn))
             _invalidate_caches()
             out["apply"] = res
             out["rules"] = _hidden_rules_list(conn)
@@ -2033,17 +2060,18 @@ def api_photo_hidden_rules_update(rule_id):
         if enabled is not None:
             kwargs["enabled"] = enabled
         try:
-            updated = pix.update_hidden_folder_rule(conn, rule_id, **kwargs)
+            updated = with_db_retry(conn, lambda: pix.update_hidden_folder_rule(conn, rule_id, **kwargs))
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         out = {"ok": True, "success": True, "updated": rule_id, "keyword": row["keyword"],
                "action": updated["action"], "action_label": updated["action_label"], "rule": updated}
         if action_given and old_action != action:
-            rev = pix.revert_hidden_rule_action(conn, rule_id, row["keyword"], old_action, action)
+            rev = with_db_retry(
+                conn, lambda: pix.revert_hidden_rule_action(conn, rule_id, row["keyword"], old_action, action))
             out["reverted"] = rev
             _invalidate_caches()
         if body.get("apply_now", True):
-            res = pix.apply_hidden_folder_rules(conn, keyword=row["keyword"])
+            res = with_db_retry(conn, lambda: pix.apply_hidden_folder_rules(conn, keyword=row["keyword"]))
             _invalidate_caches()
             out["apply"] = res
         out["rules"] = _hidden_rules_list(conn)
@@ -2066,8 +2094,11 @@ def api_photo_hidden_rules_delete(rule_id):
         row = conn.execute("SELECT id, keyword FROM hidden_folder_rules WHERE id = ?", (rule_id,)).fetchone()
         if row is None:
             return jsonify({"error": "규칙을 찾을 수 없습니다"}), 404
-        conn.execute("DELETE FROM hidden_folder_rules WHERE id = ?", (rule_id,))
-        conn.commit()
+        def delete_rule():
+            conn.execute("DELETE FROM hidden_folder_rules WHERE id = ?", (rule_id,))
+            conn.commit()
+
+        with_db_retry(conn, delete_rule, immediate=True)
         return jsonify({"ok": True, "success": True, "deleted": rule_id, "keyword": row["keyword"],
                         "rules": _hidden_rules_list(conn)})
     finally:
@@ -2089,7 +2120,7 @@ def api_photo_hidden_rules_apply():
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
-        res = pix.apply_hidden_folder_rules(conn, dry_run=dry_run)
+        res = with_db_retry(conn, lambda: pix.apply_hidden_folder_rules(conn, dry_run=dry_run))
         if not dry_run:
             _invalidate_caches()
         out = {"ok": True, "success": True, "dry_run": dry_run}
@@ -2160,7 +2191,7 @@ def api_photo_sensitive_auto_unmarked():
         items = photo_ai.auto_unmarked_photos(conn)
         return jsonify({"success": True, "total": len(items), "items": items})
     except sqlite3.OperationalError as exc:
-        return jsonify({"error": f"사진 DB 가 바쁩니다. 잠시 뒤 다시 시도하세요 ({exc})"}), 503
+        return _db_busy_response(exc)
     finally:
         conn.close()
 
@@ -2184,7 +2215,7 @@ def api_photo_sensitive_auto_unmarked_dismiss():
         res = photo_ai.dismiss_auto_unmarked(conn, shas)
         return jsonify({"ok": True, "success": True, **res})
     except sqlite3.OperationalError as exc:
-        return jsonify({"error": f"사진 DB 가 바쁩니다. 잠시 뒤 다시 시도하세요 ({exc})"}), 503
+        return _db_busy_response(exc)
     finally:
         conn.close()
 
@@ -2209,7 +2240,7 @@ def api_photo_sensitive_restore():
             _invalidate_caches()
         return jsonify({"success": True, **res})
     except sqlite3.OperationalError as exc:
-        return jsonify({"error": f"사진 DB 가 바쁩니다. 잠시 뒤 다시 시도하세요 ({exc})"}), 503
+        return _db_busy_response(exc)
     finally:
         conn.close()
 
@@ -2236,7 +2267,7 @@ def api_photo_sensitive_unmark_candidates():
         res = photo_ai.unmark_candidate_photos(conn, limit=limit, offset=offset)
         return jsonify({"success": True, **res})
     except sqlite3.OperationalError as exc:
-        return jsonify({"error": f"사진 DB 가 바쁩니다. 잠시 뒤 다시 시도하세요 ({exc})"}), 503
+        return _db_busy_response(exc)
     finally:
         conn.close()
 
@@ -2261,7 +2292,7 @@ def api_photo_sensitive_unmark_approve():
             _invalidate_caches()
         return jsonify({"success": True, **res})
     except sqlite3.OperationalError as exc:
-        return jsonify({"error": f"사진 DB 가 바쁩니다. 잠시 뒤 다시 시도하세요 ({exc})"}), 503
+        return _db_busy_response(exc)
     finally:
         conn.close()
 
@@ -2283,7 +2314,7 @@ def api_photo_sensitive_unmark_dismiss():
         res = photo_ai.dismiss_sensitive_review(conn, shas)
         return jsonify({"success": True, **res})
     except sqlite3.OperationalError as exc:
-        return jsonify({"error": f"사진 DB 가 바쁩니다. 잠시 뒤 다시 시도하세요 ({exc})"}), 503
+        return _db_busy_response(exc)
     finally:
         conn.close()
 
@@ -2524,7 +2555,7 @@ def api_photo_missing():
                         "orphan_photos_count": orphan_photos_count, "in_trash_count": in_trash_count,
                         "items": items, "limit": limit, "offset": offset})
     except sqlite3.OperationalError as exc:
-        return jsonify({"error": f"사진 DB 가 바쁩니다. 잠시 뒤 다시 시도하세요 ({exc})"}), 503
+        return _db_busy_response(exc)
     finally:
         conn.close()
 
@@ -2553,7 +2584,8 @@ def api_photo_missing_purge():
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
         res = pix.purge_missing_photo_files(conn, file_ids)
-        conn.commit()
+        if conn.in_transaction:
+            conn.commit()
         remaining_missing = conn.execute("SELECT COUNT(*) FROM photo_files WHERE missing = 1").fetchone()[0]
         remaining_orphan = conn.execute(_MISSING_ORPHAN_PHOTOS_SQL).fetchone()[0]
     except sqlite3.Error as exc:
@@ -2561,7 +2593,9 @@ def api_photo_missing_purge():
             conn.rollback()
         except sqlite3.Error:
             pass
-        return jsonify({"error": f"사진 DB 정리에 실패했습니다 ({exc})"}), 503
+        if _is_db_locked(exc):
+            return _db_busy_response(exc)
+        return jsonify({"error": f"사진 DB 정리에 실패했습니다 ({exc})", "code": "db_error"}), 503
     finally:
         conn.close()
     _invalidate_caches()
@@ -2700,12 +2734,18 @@ def api_photo_absent_purge():
                                 "SELECT COUNT(*) FROM photo_files WHERE missing = 1").fetchone()[0],
                             "remaining_orphan_photos": conn.execute(_MISSING_ORPHAN_PHOTOS_SQL).fetchone()[0]})
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        for chunk in _chunks(target_ids):
-            conn.execute(
-                f"UPDATE photo_files SET missing = 1, last_seen_at = ? WHERE missing = 0 AND id IN ({','.join('?' * len(chunk))})",
-                [now] + list(chunk))
+
+        def mark_missing():
+            for chunk in _chunks(target_ids):
+                conn.execute(
+                    f"UPDATE photo_files SET missing = 1, last_seen_at = ? WHERE missing = 0 AND id IN ({','.join('?' * len(chunk))})",
+                    [now] + list(chunk))
+            conn.commit()
+
+        with_db_retry(conn, mark_missing, immediate=True)
         res = pix.purge_missing_photo_files(conn, target_ids)
-        conn.commit()
+        if conn.in_transaction:
+            conn.commit()
         remaining_missing = conn.execute("SELECT COUNT(*) FROM photo_files WHERE missing = 1").fetchone()[0]
         remaining_orphan = conn.execute(_MISSING_ORPHAN_PHOTOS_SQL).fetchone()[0]
     except sqlite3.Error as exc:
@@ -2713,7 +2753,9 @@ def api_photo_absent_purge():
             conn.rollback()
         except sqlite3.Error:
             pass
-        return jsonify({"error": f"사진 DB 정리에 실패했습니다 ({exc})"}), 503
+        if _is_db_locked(exc):
+            return _db_busy_response(exc)
+        return jsonify({"error": f"사진 DB 정리에 실패했습니다 ({exc})", "code": "db_error"}), 503
     finally:
         conn.close()
     _invalidate_caches()
@@ -2745,11 +2787,15 @@ def api_photo_rotate(photo_id):
         if row is None:
             return jsonify({"error": "not found"}), 404
         rotation = ((row["rotation"] or 0) + degrees) % 360
-        conn.execute(
-            """INSERT INTO photo_flags (sha256, rotation, updated_at) VALUES (?, ?, ?)
-               ON CONFLICT(sha256) DO UPDATE SET rotation = excluded.rotation, updated_at = excluded.updated_at""",
-            (row["sha256"], rotation, datetime.now(timezone.utc).isoformat(timespec="seconds")))
-        conn.commit()
+
+        def write_rotation():
+            conn.execute(
+                """INSERT INTO photo_flags (sha256, rotation, updated_at) VALUES (?, ?, ?)
+                   ON CONFLICT(sha256) DO UPDATE SET rotation = excluded.rotation, updated_at = excluded.updated_at""",
+                (row["sha256"], rotation, datetime.now(timezone.utc).isoformat(timespec="seconds")))
+            conn.commit()
+
+        with_db_retry(conn, write_rotation, immediate=True)
         _invalidate_caches()
         return jsonify({"success": True, "rotation": rotation})
     finally:
@@ -2909,7 +2955,7 @@ def api_photo_auto_log():
     except sqlite3.OperationalError as exc:
         if "no such table" in str(exc):     # 예전 DB (아직 스캔을 한 번도 안 돌림)
             return jsonify({"available": False, "entries": [], "counts": [], "labels": AUTO_LOG_LABELS})
-        return jsonify({"error": f"사진 DB 가 바쁩니다. 잠시 뒤 다시 누르세요 ({exc})"}), 503
+        return _db_busy_response(exc)
     finally:
         conn.close()
 
@@ -2955,12 +3001,15 @@ def api_photo_vote(photo_id):
         row = _get_visible_photo(conn, photo_id, allow_sensitive=True)
         if row is None:
             return jsonify({"error": "not found"}), 404
-        conn.execute(
-            """INSERT INTO photo_flags (sha256, liked, disliked, updated_at) VALUES (?, ?, ?, ?)
-               ON CONFLICT(sha256) DO UPDATE SET liked = excluded.liked, disliked = excluded.disliked,
-                                                  updated_at = excluded.updated_at""",
-            (row["sha256"], liked, disliked, datetime.now(timezone.utc).isoformat(timespec="seconds")))
-        conn.commit()
+        def write_vote():
+            conn.execute(
+                """INSERT INTO photo_flags (sha256, liked, disliked, updated_at) VALUES (?, ?, ?, ?)
+                   ON CONFLICT(sha256) DO UPDATE SET liked = excluded.liked, disliked = excluded.disliked,
+                                                      updated_at = excluded.updated_at""",
+                (row["sha256"], liked, disliked, datetime.now(timezone.utc).isoformat(timespec="seconds")))
+            conn.commit()
+
+        with_db_retry(conn, write_vote, immediate=True)
         _invalidate_caches()
         return jsonify({"success": True, "vote": vote, "liked": bool(liked), "disliked": bool(disliked)})
     finally:
@@ -2983,19 +3032,22 @@ def api_photo_like(photo_id):
         if row is None:
             return jsonify({"error": "not found"}), 404
         ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        if liked:
-            conn.execute(
-                """INSERT INTO photo_flags (sha256, liked, disliked, updated_at) VALUES (?, 1, 0, ?)
-                   ON CONFLICT(sha256) DO UPDATE SET liked = 1, disliked = 0, updated_at = excluded.updated_at""",
-                (row["sha256"], ts))
-            disliked = 0
-        else:
-            conn.execute(
-                """INSERT INTO photo_flags (sha256, liked, updated_at) VALUES (?, 0, ?)
-                   ON CONFLICT(sha256) DO UPDATE SET liked = 0, updated_at = excluded.updated_at""",
-                (row["sha256"], ts))
-            disliked = 1 if row["disliked"] else 0
-        conn.commit()
+        disliked = 0 if liked else (1 if row["disliked"] else 0)
+
+        def write_like():
+            if liked:
+                conn.execute(
+                    """INSERT INTO photo_flags (sha256, liked, disliked, updated_at) VALUES (?, 1, 0, ?)
+                       ON CONFLICT(sha256) DO UPDATE SET liked = 1, disliked = 0, updated_at = excluded.updated_at""",
+                    (row["sha256"], ts))
+            else:
+                conn.execute(
+                    """INSERT INTO photo_flags (sha256, liked, updated_at) VALUES (?, 0, ?)
+                       ON CONFLICT(sha256) DO UPDATE SET liked = 0, updated_at = excluded.updated_at""",
+                    (row["sha256"], ts))
+            conn.commit()
+
+        with_db_retry(conn, write_like, immediate=True)
         _invalidate_caches()
         return jsonify({"success": True, "liked": bool(liked), "disliked": bool(disliked),
                         "vote": 1 if liked else (-1 if disliked else 0)})
@@ -3084,18 +3136,22 @@ def api_photo_notes(photo_id):
         if row is None:
             return jsonify({"error": "not found"}), 404
         sha, now = row["sha256"], datetime.now(timezone.utc).isoformat(timespec="seconds")
-        conn.execute(
-            """INSERT INTO photo_flags (sha256, note, updated_at) VALUES (?, ?, ?)
-               ON CONFLICT(sha256) DO UPDATE SET note = excluded.note, updated_at = excluded.updated_at""",
-            (sha, note or None, now))
-        # AI 가 붙인 같은 태그도 지우고 다시 넣어, 내 태그로 바꾸면서 입력한 순서를 지킵니다
-        conn.execute(f"DELETE FROM photo_tags WHERE sha256 = ? AND (source = 'user' OR tag IN ({','.join('?' * len(tags))}))",
-                     (sha, *tags))
-        conn.executemany("INSERT INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'user')", [(sha, t) for t in tags])
-        conn.execute("DELETE FROM photo_links WHERE sha256 = ?", (sha,))
-        conn.executemany("INSERT INTO photo_links (sha256, url, title, created_at) VALUES (?, ?, ?, ?)",
-                         [(sha, u, t, now) for u, t in links])
-        conn.commit()
+
+        def write_notes():
+            conn.execute(
+                """INSERT INTO photo_flags (sha256, note, updated_at) VALUES (?, ?, ?)
+                   ON CONFLICT(sha256) DO UPDATE SET note = excluded.note, updated_at = excluded.updated_at""",
+                (sha, note or None, now))
+            # AI 가 붙인 같은 태그도 지우고 다시 넣어, 내 태그로 바꾸면서 입력한 순서를 지킵니다
+            conn.execute(f"DELETE FROM photo_tags WHERE sha256 = ? AND (source = 'user' OR tag IN ({','.join('?' * len(tags))}))",
+                         (sha, *tags))
+            conn.executemany("INSERT INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'user')", [(sha, t) for t in tags])
+            conn.execute("DELETE FROM photo_links WHERE sha256 = ?", (sha,))
+            conn.executemany("INSERT INTO photo_links (sha256, url, title, created_at) VALUES (?, ?, ?, ?)",
+                             [(sha, u, t, now) for u, t in links])
+            conn.commit()
+
+        with_db_retry(conn, write_notes, immediate=True)
         _invalidate_caches()
         return jsonify({"success": True, **_user_notes(conn, sha)})
     finally:
@@ -3155,8 +3211,11 @@ def api_photo_taken_at(photo_id):
         row = _get_visible_photo(conn, photo_id, allow_sensitive=True)
         if row is None:
             return jsonify({"error": "not found"}), 404
-        conn.execute("UPDATE photos SET taken_at = ? WHERE id = ?", (taken_at, photo_id))
-        conn.commit()
+        def write_taken_at():
+            conn.execute("UPDATE photos SET taken_at = ? WHERE id = ?", (taken_at, photo_id))
+            conn.commit()
+
+        with_db_retry(conn, write_taken_at, immediate=True)
         _invalidate_caches()
         # 달력·하루씩 보기에서 이 사진이 들어가는 날짜 (촬영일이 없으면 파일 이름·수정일로 짐작한 날)
         day = conn.execute(f"SELECT {pix.PHOTO_DAY_SQL} FROM photos p WHERE p.id = ?", (photo_id,)).fetchone()[0]
@@ -3214,11 +3273,15 @@ def api_photo_bulk_tags():
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
         shas = _visible_shas(conn, ids)
-        conn.executemany("""INSERT INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'user')
-                            ON CONFLICT(sha256, tag) DO UPDATE SET source = 'user'""",
-                         [(s, t) for s in shas for t in add])
-        conn.executemany("DELETE FROM photo_tags WHERE sha256 = ? AND tag = ?", [(s, t) for s in shas for t in remove])
-        conn.commit()
+
+        def write_bulk_tags():
+            conn.executemany("""INSERT INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'user')
+                                ON CONFLICT(sha256, tag) DO UPDATE SET source = 'user'""",
+                             [(s, t) for s in shas for t in add])
+            conn.executemany("DELETE FROM photo_tags WHERE sha256 = ? AND tag = ?", [(s, t) for s in shas for t in remove])
+            conn.commit()
+
+        with_db_retry(conn, write_bulk_tags, immediate=True)
         _invalidate_caches()
         return jsonify({"success": True, "photos": len(shas), "added": add, "removed": remove})
     finally:
@@ -3252,21 +3315,25 @@ def api_photo_bulk_like():
     try:
         shas = _visible_shas(conn, ids)
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        if has_vote:
-            liked, disliked = _vote_bits(vote)
-            conn.executemany("""INSERT INTO photo_flags (sha256, liked, disliked, updated_at) VALUES (?, ?, ?, ?)
-                                ON CONFLICT(sha256) DO UPDATE SET liked = excluded.liked, disliked = excluded.disliked,
-                                                                   updated_at = excluded.updated_at""",
-                             [(s, liked, disliked, now) for s in shas])
-        elif vote == 1:
-            conn.executemany("""INSERT INTO photo_flags (sha256, liked, disliked, updated_at) VALUES (?, 1, 0, ?)
-                                ON CONFLICT(sha256) DO UPDATE SET liked = 1, disliked = 0, updated_at = excluded.updated_at""",
-                             [(s, now) for s in shas])
-        else:   # 예전 liked: false — 좋아요만 해제 (비추천은 그대로)
-            conn.executemany("""INSERT INTO photo_flags (sha256, liked, updated_at) VALUES (?, 0, ?)
-                                ON CONFLICT(sha256) DO UPDATE SET liked = 0, updated_at = excluded.updated_at""",
-                             [(s, now) for s in shas])
-        conn.commit()
+
+        def write_bulk_like():
+            if has_vote:
+                liked_, disliked_ = _vote_bits(vote)
+                conn.executemany("""INSERT INTO photo_flags (sha256, liked, disliked, updated_at) VALUES (?, ?, ?, ?)
+                                    ON CONFLICT(sha256) DO UPDATE SET liked = excluded.liked, disliked = excluded.disliked,
+                                                                       updated_at = excluded.updated_at""",
+                                 [(s, liked_, disliked_, now) for s in shas])
+            elif vote == 1:
+                conn.executemany("""INSERT INTO photo_flags (sha256, liked, disliked, updated_at) VALUES (?, 1, 0, ?)
+                                    ON CONFLICT(sha256) DO UPDATE SET liked = 1, disliked = 0, updated_at = excluded.updated_at""",
+                                 [(s, now) for s in shas])
+            else:   # 예전 liked: false — 좋아요만 해제 (비추천은 그대로)
+                conn.executemany("""INSERT INTO photo_flags (sha256, liked, updated_at) VALUES (?, 0, ?)
+                                    ON CONFLICT(sha256) DO UPDATE SET liked = 0, updated_at = excluded.updated_at""",
+                                 [(s, now) for s in shas])
+            conn.commit()
+
+        with_db_retry(conn, write_bulk_like, immediate=True)
         _invalidate_caches()
         liked, disliked = _vote_bits(vote) if has_vote else ((1, 0) if vote == 1 else (0, 0))
         return jsonify({"success": True, "photos": len(shas), "vote": vote,
@@ -3470,16 +3537,20 @@ def api_photo_day_tags(day):
             tags = _clean_tags((_json_object()).get("tags") or [])
             old = [r[0] for r in conn.execute("SELECT tag FROM day_tags WHERE date = ?", (day,))]
             gone = [t for t in old if t not in tags]
-            if gone:
-                conn.execute(
-                    f"""DELETE FROM photo_tags WHERE source = 'user' AND tag IN ({','.join('?' * len(gone))})
-                        AND sha256 IN (SELECT p.sha256 FROM photos p WHERE {pix.PHOTO_DAY_SQL} = ?)""", (*gone, day))
-            conn.execute("DELETE FROM day_tags WHERE date = ?", (day,))
-            now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-            conn.executemany("INSERT INTO day_tags (date, tag, created_at) VALUES (?, ?, ?)", [(day, t, now) for t in tags])
-            conn.commit()
+
+            def write_day_tags():
+                if gone:
+                    conn.execute(
+                        f"""DELETE FROM photo_tags WHERE source = 'user' AND tag IN ({','.join('?' * len(gone))})
+                            AND sha256 IN (SELECT p.sha256 FROM photos p WHERE {pix.PHOTO_DAY_SQL} = ?)""", (*gone, day))
+                conn.execute("DELETE FROM day_tags WHERE date = ?", (day,))
+                now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                conn.executemany("INSERT INTO day_tags (date, tag, created_at) VALUES (?, ?, ?)", [(day, t, now) for t in tags])
+                conn.commit()
+
+            with_db_retry(conn, write_day_tags, immediate=True)
             _invalidate_caches()
-            applied = pix.apply_day_tags(conn, day)
+            applied = with_db_retry(conn, lambda: pix.apply_day_tags(conn, day))
         tags = [r[0] for r in conn.execute("SELECT tag FROM day_tags WHERE date = ? ORDER BY rowid", (day,))]
         photos = conn.execute(f"SELECT COUNT(*) FROM photos p WHERE {pix.PHOTO_DAY_SQL} = ?", (day,)).fetchone()[0]
         return jsonify({"date": day, "tags": tags, "photos": photos, "applied": applied})
@@ -3545,12 +3616,16 @@ def api_photo_day_summary(day):
             except photo_ai.LLMError as exc:
                 return jsonify({"error": str(exc)}), 502
             now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-            conn.execute(
-                """INSERT INTO day_summaries (date, summary, photo_count, updated_at, model) VALUES (?, ?, ?, ?, ?)
-                   ON CONFLICT(date) DO UPDATE SET summary = excluded.summary, photo_count = excluded.photo_count,
-                       updated_at = excluded.updated_at, model = excluded.model""",
-                (day, summary, current, now, model))
-            conn.commit()
+
+            def write_summary():
+                conn.execute(
+                    """INSERT INTO day_summaries (date, summary, photo_count, updated_at, model) VALUES (?, ?, ?, ?, ?)
+                       ON CONFLICT(date) DO UPDATE SET summary = excluded.summary, photo_count = excluded.photo_count,
+                           updated_at = excluded.updated_at, model = excluded.model""",
+                    (day, summary, current, now, model))
+                conn.commit()
+
+            with_db_retry(conn, write_summary, immediate=True)
         out = {"date": day, "summary": None, "photo_count": current, "current_photo_count": current,
                "updated_at": None, "model": None, "stale": False}
         row = conn.execute("SELECT date, summary, photo_count, updated_at, model FROM day_summaries WHERE date = ?",

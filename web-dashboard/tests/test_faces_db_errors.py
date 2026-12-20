@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """인물 라벨링 쓰기(assign·unassign·move·ignore 등) DB 잠김 대응 · /api/ 500 JSON 오류 회귀 테스트
 
-- 얼굴 쓰기 엔드포인트는 PRAGMA busy_timeout = 30000 을 건고,
+- 얼굴 쓰기 엔드포인트는 PRAGMA busy_timeout >= 60000 을 건고,
   sqlite3.OperationalError(database is locked 등)가 나면 잠깐 쉬었다 다시 시도합니다.
 - 잠김이 계속되면 HTML 500 이 아니라 JSON 503 {"error": "DB가 사용 중입니다...", "code": "db_busy"} 를 돌려줍니다.
 - app.py 의 500 에러 핸들러는 /api/ 요청에 JSON {"error": ..., "code": "internal_error"} 을 돌려줍니다
@@ -100,7 +100,7 @@ class FacesDbErrorApiTest(unittest.TestCase):
     def test_busy_timeout_is_applied_on_face_write_connection(self):
         conn, _ = faces_api._db_busy()
         try:
-            self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 30000)
+            self.assertGreaterEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 60000)
         finally:
             conn.close()
         # 쓰기 엔드포인트들이 모두 _db_busy() 를 씁니다

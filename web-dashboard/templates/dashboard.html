@@ -511,9 +511,21 @@
     .photo-missing-empty { color: #166534; font-size: 12px; padding: 6px 2px; margin: 0; }
     .photo-missing-more { text-align: center; padding: 4px 0; }
     .photo-missing-more button { font-size: 12px; padding: 4px 10px; background: var(--surface); color: #334155; border: 1px solid var(--border-subtle); border-radius: 6px; cursor: pointer; }
+    /* 🔄 사진 DB 정리 진행률 바 (관리자 전용 · 배치 호출 중 고정 표시) */
+    .photo-db-progress { position: fixed; right: 16px; bottom: 16px; z-index: 3000; width: min(360px, calc(100vw - 32px));
+      background: #0f172a; color: #f8fafc; border-radius: 12px; padding: 12px 14px; box-shadow: 0 12px 32px rgba(15, 23, 42, 0.35); font-size: 12px; }
+    .photo-db-progress[hidden] { display: none; }
+    .photo-db-progress-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+    .photo-db-progress-head b { font-size: 13px; font-weight: 600; }
+    .photo-db-progress-elapsed { color: #cbd5e1; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .photo-db-progress-track { height: 10px; border-radius: 999px; background: rgba(248, 250, 252, 0.18); overflow: hidden; }
+    .photo-db-progress-fill { height: 100%; width: 0%; border-radius: 999px; background: linear-gradient(90deg, #38bdf8, #22c55e); transition: width 0.2s ease; }
+    .photo-db-progress-text { margin-top: 7px; color: #e2e8f0; line-height: 1.45; word-break: keep-all; }
+    .photo-db-progress.is-error .photo-db-progress-fill { background: #f97316; }
     @media (max-width: 640px) {
       .photo-missing-body { padding: 10px 12px; }
       .photo-missing-when { flex: 1 1 auto; }
+      .photo-db-progress { right: 8px; left: 8px; bottom: 8px; width: auto; }
     }
     /* 🛡️ 민감 사진 검토 (사진 관리 페이지): 자동 해제 복구 · 민감 해제 추천 (관리자 승인 필요) */
     .photo-review-block { padding: 10px 12px; border-top: 1px solid #f1f5f9; }
@@ -1051,8 +1063,6 @@
       overflow-wrap: anywhere;
     }
 
-    .llm-health-times { margin-top: 6px; color: #334155; }
-    .llm-health-inline { display: block; margin-top: 2px; font-size: 11px; color: #64748b; }
 
     .health-actions {
       display: flex;
@@ -2653,6 +2663,15 @@
             </select>
           </label>
         </div>
+        <!-- 🔄 사진 DB 정리 진행률 바 (관리자 전용 · 관리자 블록 안 · 배치 정리 중 DB 잠금 대기/진행률/경과 시간) -->
+        <div class="photo-db-progress" id="photoDbProgress" role="status" aria-live="polite" hidden>
+          <div class="photo-db-progress-head">
+            <b id="photoDbProgressTitle">사진 DB 정리</b>
+            <span class="photo-db-progress-elapsed" id="photoDbProgressElapsed">0초 경과</span>
+          </div>
+          <div class="photo-db-progress-track"><div class="photo-db-progress-fill" id="photoDbProgressFill"></div></div>
+          <div class="photo-db-progress-text" id="photoDbProgressText">DB 잠금 대기 중…</div>
+        </div>
         <!-- 🗑 사라진 파일 (원본 없음): 스캔에서 보이지 않아 missing = 1 로 남은 파일과 단독 원본(다른 사본 없음) 현황 · DB 정리 (관리자) -->
         <details class="photo-auto photo-missing" id="photoMissingBox" ontoggle="if(this.open) loadPhotoMissing()">
           <summary>🗑️ 사라진 파일 (원본 없음) <span class="photo-missing-count" id="photoMissingCount">0건</span></summary>
@@ -3838,13 +3857,12 @@
     return `${rel} (${abs})`;
   }
 
-  function llmHealthTimesHtml(h) {
+  // 마우스를 올렸을 때만(title 속성) 마지막 성공·실패 시각을 보여 줍니다 — 본문은 항목명과 짧은 상태 배지만
+  function llmHealthTooltip(h) {
     if (!h) return '';
     const src = (s) => (s ? ` · ${s}` : '');
-    return '<div class="health-detail llm-health-times">' +
-      `<div>마지막 요청 성공: ${escapeHtml(llmHealthTimeText(h.last_success_at))}${escapeHtml(src(h.last_success_source))}</div>` +
-      `<div>마지막 응답 끊김: ${escapeHtml(llmHealthTimeText(h.last_disconnect_at))}${escapeHtml(src(h.last_disconnect_source))}</div>` +
-      '</div>';
+    return `마지막 성공: ${llmHealthTimeText(h.last_success_at)}${src(h.last_success_source)}\n` +
+      `마지막 실패: ${llmHealthTimeText(h.last_disconnect_at)}${src(h.last_disconnect_source)}`;
   }
 
   async function loadHealth() {   // Settings 탭: 관리자라 항상 바로 검사합니다
@@ -3875,17 +3893,19 @@
           </div>` : '';
         // 제미나이 API·사진 날짜는 서버가 준 짧은 표기(한도 도달 · 주의 등)를 배지에 씁니다
         const badge = service.short || labels[service.status] || service.status;
+        // LLM 서버는 본문 설명을 빼고 항목명 + 짧은 배지만 — 상세 시각은 마우스를 올리면 title 로 보입니다
+        const titleText = service.llm_health ? llmHealthTooltip(service.llm_health) : (service.detail || '');
+        const detailHtml = service.llm_health ? '' : `<div class="health-detail">${escapeHtml(service.detail || '')}</div>`;
         return `
         <article class="health-card" data-service="${escapeHtml(service.name)}">
           <div>
-            <h3>
+            <h3${service.llm_health && titleText ? ` title="${escapeHtml(titleText)}"` : ''}>
               ${escapeHtml(service.name)}
-              <span class="health-status ${escapeHtml(service.status)}"${service.detail ? ` title="${escapeHtml(service.detail)}"` : ''}>
+              <span class="health-status ${escapeHtml(service.status)}"${titleText ? ` title="${escapeHtml(titleText)}"` : ''}>
                 ${escapeHtml(badge)}
               </span>
             </h3>
-            <div class="health-detail">${escapeHtml(service.detail || '')}</div>
-            ${service.llm_health ? llmHealthTimesHtml(service.llm_health) : ''}
+            ${detailHtml}
           </div>
           ${links}${buttons}
         </article>
@@ -4299,11 +4319,9 @@
       list.innerHTML = services.map((s) => {
         const bad = s.status === 'unhealthy';
         const note = s.short || notes[s.status] || s.status;
-        const llmNote = s.llm_health
-          ? ` · 마지막 성공 ${llmHealthTimeText(s.llm_health.last_success_at)} · 마지막 끊김 ${llmHealthTimeText(s.llm_health.last_disconnect_at)}`
-          : '';
-        return `<li class="${bad ? 'bad' : ''}" title="${escapeHtml(s.detail || '')}"><span class="office-dot ${escapeHtml(s.status)}"></span>
-          <span><b>${escapeHtml(s.name)}</b> ${escapeHtml(note)}${!s.short && (bad || s.status === 'warning') && s.detail ? ` · ${escapeHtml(s.detail)}` : ''}${llmNote ? `<span class="llm-health-inline">${escapeHtml(llmNote.replace(/^ · /, ''))}</span>` : ''}</span></li>`;
+        const titleText = s.llm_health ? llmHealthTooltip(s.llm_health) : (s.detail || '');
+        return `<li class="${bad ? 'bad' : ''}" title="${escapeHtml(titleText)}"><span class="office-dot ${escapeHtml(s.status)}"></span>
+          <span><b>${escapeHtml(s.name)}</b> ${escapeHtml(note)}${!s.short && (bad || s.status === 'warning') && s.detail ? ` · ${escapeHtml(s.detail)}` : ''}</span></li>`;
       }).join('');
     } catch (e) {
       summary.textContent = '';
@@ -7477,10 +7495,8 @@
       '남은 사본이 없는 사진은 DB 정보(태그·설명·플래그·얼굴 등)까지 함께 지워집니다 (되돌릴 수 없음).');
     if (!ok) return;
     try {
-      const { resp, data } = await adminSend('/api/photos/absent/purge', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ file_ids: fids }),
-      }, '사진 DB를 정리하려면 관리자 로그인이 필요합니다.');
-      if (!resp.ok) throw new Error(data.error || resp.status);
+      const data = await runPhotoDbPurge(fids, '/api/photos/absent/purge', '원본 없는 사진 DB 정리',
+        { useAdminSend: true, total: fids.length });
       const parts = [`파일 ${Number(data.deleted_files || 0).toLocaleString()}건`];
       if (data.deleted_photos) parts.push(`사진 정보 ${Number(data.deleted_photos).toLocaleString()}건`);
       alert(`✅ DB 정리 완료\n· 정리: ${parts.join(' · ')}\n· 남은 사라진 파일: ${Number(data.remaining_missing_files || 0).toLocaleString()}건`);
@@ -8816,16 +8832,15 @@
       '서버가 매체 연결과 파일이 실제로 없는지 지금 다시 확인한 뒤 DB 행만 정리합니다.\n' +
       '원본 파일은 디스크에서 지우지 않습니다 (되돌릴 수 없음).');
     if (!ok) return null;
-    const { resp, data } = await adminSend('/api/photos/absent/purge', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ file_ids: fidList }),
-    }, '사진 DB를 정리하려면 관리자 로그인이 필요합니다.');
-    if (!resp.ok) {
-      if (resp.status === 409 && data.code === 'media_unmounted') {
+    try {
+      return await runPhotoDbPurge(fidList, '/api/photos/absent/purge', '원본 없는 사진 DB 정리',
+        { useAdminSend: true, total: fidList.length });
+    } catch (e) {
+      if (e && e.data && e.data.code === 'media_unmounted') {
         throw new Error('매체가 연결되어 있지 않아 DB에서 삭제하지 않았습니다. 매체를 다시 연결한 뒤 다시 시도해 주세요.');
       }
-      throw new Error(data.error || resp.status);
+      throw e;
     }
-    return data;
   }
 
   // 뷰어에서 사진이 통째로 사라졌을 때 다음(없으면 이전) 사진으로 넘어가고, 없으면 뷰어를 닫습니다
@@ -10480,6 +10495,154 @@
     }).join('');
   }
 
+  // ---------------- 🔄 사진 DB 정리 진행률 바 (관리자 전용 · 프론트 배치 호출) ----------------
+  // 정리 대상을 80건씩 나눠 순차 호출하고, 매 배치마다 실제 진행률·경과 시간·DB 잠금 대기를 보여 줍니다.
+  // 기존 동기 API({file_ids:[...]}) 계약은 그대로라 HTTP 타임아웃 없이 100% 실제 진행률이 나옵니다.
+  const PHOTO_DB_PURGE_CHUNK = 80;
+  const photoDbProgressState = { timer: null, startedAt: 0 };
+
+  function photoDbProgressShow(title) {
+    const box = document.getElementById('photoDbProgress');
+    if (!box) return;
+    box.hidden = false;
+    box.classList.remove('is-error');
+    const titleEl = document.getElementById('photoDbProgressTitle');
+    if (titleEl) titleEl.textContent = title || '사진 DB 정리';
+    const fill = document.getElementById('photoDbProgressFill');
+    if (fill) fill.style.width = '0%';
+    const text = document.getElementById('photoDbProgressText');
+    if (text) text.textContent = 'DB 잠금 대기 중…';
+    const elapsed = document.getElementById('photoDbProgressElapsed');
+    if (elapsed) elapsed.textContent = '0초 경과';
+    photoDbProgressState.startedAt = Date.now();
+    clearInterval(photoDbProgressState.timer);
+    photoDbProgressState.timer = setInterval(() => {
+      const el = document.getElementById('photoDbProgressElapsed');
+      if (el) el.textContent = `${Math.floor((Date.now() - photoDbProgressState.startedAt) / 1000)}초 경과`;
+    }, 500);
+  }
+
+  function photoDbProgressUpdate(done, total, text) {
+    const box = document.getElementById('photoDbProgress');
+    if (!box) return;
+    const pct = total > 0 ? Math.max(0, Math.min(100, Math.round(done / total * 100))) : 0;
+    const fill = document.getElementById('photoDbProgressFill');
+    if (fill) fill.style.width = `${pct}%`;
+    const txt = document.getElementById('photoDbProgressText');
+    if (txt) txt.textContent = text || `정리 중: ${done.toLocaleString()} / ${total.toLocaleString()} (${pct}%)`;
+  }
+
+  function photoDbProgressFinish(text, ok = true) {
+    clearInterval(photoDbProgressState.timer);
+    photoDbProgressState.timer = null;
+    const box = document.getElementById('photoDbProgress');
+    if (!box) return;
+    box.classList.toggle('is-error', !ok);
+    const txt = document.getElementById('photoDbProgressText');
+    if (txt) txt.textContent = text;
+    if (ok) {
+      const fill = document.getElementById('photoDbProgressFill');
+      if (fill) fill.style.width = '100%';
+    }
+  }
+
+  function photoDbProgressHideSoon() {
+    setTimeout(() => {
+      const box = document.getElementById('photoDbProgress');
+      if (box) box.hidden = true;
+    }, 4000);
+  }
+
+  async function photoDbPurgeRequest(endpoint, ids, useAdminSend) {
+    const request = {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ file_ids: ids }),
+    };
+    if (useAdminSend) {
+      const { resp, data } = await adminSend(endpoint, request,
+        '사진 DB를 정리하려면 관리자 로그인이 필요합니다.');
+      if (!resp.ok) {
+        const err = new Error(data.error || `HTTP ${resp.status}`);
+        err.data = data;
+        throw err;
+      }
+      return data;
+    }
+    const resp = endpoint === '/api/photos/absent/purge'
+      ? await fetch('/api/photos/absent/purge', request)
+      : await fetch('/api/photos/missing/purge', request);
+    const data = await readApiJson(resp);
+    if (!resp.ok) {
+      const err = new Error(data.error || `HTTP ${resp.status}`);
+      err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
+  async function runPhotoDbPurge(fileIds, endpoint, title, opts = {}) {
+    const ids = [...new Set((fileIds || []).map(Number).filter((n) => n > 0))];
+    const total = Math.max(0, Number(opts.total != null ? opts.total : ids.length));
+    if (!opts.keepProgress) photoDbProgressShow(title);
+    let processed = 0, deletedFiles = 0, deletedPhotos = 0, deletedExtras = 0, last = null;
+    try {
+      for (let i = 0; i < ids.length; i += PHOTO_DB_PURGE_CHUNK) {
+        const chunk = ids.slice(i, i + PHOTO_DB_PURGE_CHUNK);
+        const beforePct = total > 0 ? Math.round(processed / total * 100) : 0;
+        photoDbProgressUpdate(processed, total,
+          `DB 잠금 대기 중… (${processed.toLocaleString()} / ${total.toLocaleString()}, ${beforePct}%)`);
+        const data = await photoDbPurgeRequest(endpoint, chunk, !!opts.useAdminSend);
+        last = data;
+        deletedFiles += Number(data.deleted_files || 0);
+        deletedPhotos += Number(data.deleted_photos || 0);
+        deletedExtras += Number(data.deleted_extras || 0);
+        processed += chunk.length;
+        const pct = total > 0 ? Math.min(100, Math.round(processed / total * 100)) : 100;
+        photoDbProgressUpdate(processed, total,
+          `정리 중: ${processed.toLocaleString()} / ${total.toLocaleString()} (${pct}%)`);
+      }
+      const remaining = last ? Number(last.remaining_missing_files != null ? last.remaining_missing_files : 0) : null;
+      photoDbProgressFinish(`정리 완료 · 파일 ${deletedFiles.toLocaleString()}건` +
+        (remaining != null ? ` · 남은 사라진 파일 ${remaining.toLocaleString()}건` : ''), true);
+      photoDbProgressHideSoon();
+      return {
+        deleted_files: deletedFiles, deleted_photos: deletedPhotos, deleted_extras: deletedExtras,
+        remaining_missing_files: last ? last.remaining_missing_files : undefined,
+        remaining_orphan_photos: last ? last.remaining_orphan_photos : undefined,
+        purged_file_ids: ids,
+      };
+    } catch (error) {
+      const remaining = Math.max(0, total - processed);
+      error = error && typeof error === 'object' ? error : new Error(String(error));
+      error.partial = { done: processed, total, remaining };
+      photoDbProgressFinish(`실패 · 완료 ${processed.toLocaleString()} / ${total.toLocaleString()} · 남은 ${remaining.toLocaleString()}건 — ` +
+        (error.message || error), false);
+      throw error;
+    }
+  }
+
+  async function collectPhotoMissingFileIds(total) {
+    const ids = [];
+    let offset = 0;
+    while (offset < total) {
+      const p = new URLSearchParams({ limit: '500', offset: String(offset) });
+      const resp = await fetch(`/api/photos/missing?${p}`, { cache: 'no-store' });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      const items = data.items || [];
+      for (const it of items) {
+        const n = Number(it.file_id);
+        if (n > 0) ids.push(n);
+      }
+      photoDbProgressUpdate(ids.length, total,
+        `대상 확인 중: ${ids.length.toLocaleString()} / ${total.toLocaleString()}`);
+      if (!items.length) break;
+      offset += items.length;
+      if (offset >= Number(data.missing_files_count || total)) break;
+    }
+    return ids;
+  }
+
   // ---------------- 🗑 사라진 파일 (원본 없음 · missing = 1) 현황 · DB 정리 (사진 관리 페이지 · 관리자) ----------------
   // 스캔에서 보이지 않아 missing = 1 로 남은 파일과, 남은 사본이 없어 고아가 된 사진을 보여 주고
   // 관리자가 확인한 뒤 DB 행만 정리합니다 (디스크의 원본 파일은 건드리지 않음 · 관리자 전용).
@@ -10636,12 +10799,23 @@
     const status = document.getElementById('photoMissingStatus');
     if (btn) btn.disabled = true;
     if (status) status.textContent = '정리하는 중…';
+    const title = single ? '사라진 파일 DB 정리' : '사라진 파일 DB 일괄 정리';
+    photoDbProgressShow(title);
     try {
-      const body = single ? { file_ids: [Number(fileId)] } : {};
-      const resp = await fetch('/api/photos/missing/purge', { method: 'POST',
-        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-      const data = await readApiJson(resp);
-      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      let ids, totalFiles;
+      if (single) {
+        ids = [Number(fileId)];
+        totalFiles = 1;
+      } else {
+        totalFiles = total;
+        if (photoMissing.items.length >= total && photoMissing.items.length > 0) {
+          ids = photoMissing.items.map((it) => Number(it.file_id)).filter((n) => n > 0);
+        } else {
+          ids = await collectPhotoMissingFileIds(total);
+        }
+      }
+      if (!ids.length) throw new Error('정리할 사라진 파일이 없습니다.');
+      const data = await runPhotoDbPurge(ids, '/api/photos/missing/purge', title, { total: totalFiles, keepProgress: true });
       const parts = [`파일 ${Number(data.deleted_files || 0).toLocaleString()}건`];
       if (data.deleted_photos) parts.push(`사진 정보 ${Number(data.deleted_photos).toLocaleString()}건`);
       alert(`✅ 사라진 파일 DB 정리 완료\n· 정리: ${parts.join(' · ')}\n· 남은 사라진 파일: ${Number(data.remaining_missing_files || 0).toLocaleString()}건`);
@@ -10650,7 +10824,12 @@
       reloadPhotos();
       loadPhotoFacets();
     } catch (error) {
-      if (status) status.textContent = '';
+      const partial = error && error.partial ? error.partial : null;
+      if (status) {
+        status.textContent = partial
+          ? `정리 중단 · ${partial.done.toLocaleString()} / ${partial.total.toLocaleString()} 완료, 남은 ${partial.remaining.toLocaleString()}건`
+          : '정리하지 못했습니다';
+      }
       alert('❌ ' + (error && error.message ? error.message : error));
     } finally {
       if (btn) btn.disabled = !(photoMissing.total > 0) || photoMissing.loading;
@@ -10683,15 +10862,9 @@
     if (!confirm(msg)) return;
     btn.disabled = true;
     try {
-      const { resp, data } = await adminSend(verifyAbsent ? '/api/photos/absent/purge' : '/api/photos/missing/purge', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ file_ids: ids }),
-      }, '사진 DB를 정리하려면 관리자 로그인이 필요합니다.');
-      if (!resp.ok) {
-        if (resp.status === 409 && data.code === 'media_unmounted') {
-          throw new Error('매체가 연결되어 있지 않아 DB에서 삭제하지 않았습니다. 매체를 다시 연결한 뒤 다시 시도해 주세요.');
-        }
-        throw new Error(data.error || resp.status);
-      }
+      const endpoint = verifyAbsent ? '/api/photos/absent/purge' : '/api/photos/missing/purge';
+      const data = await runPhotoDbPurge(ids, endpoint,
+        verifyAbsent ? '원본 없는 사진 DB 정리' : '사진 DB 정리', { useAdminSend: true, total: ids.length });
       const parts = [`파일 ${Number(data.deleted_files || 0).toLocaleString()}건`];
       if (data.deleted_photos) parts.push(`사진 정보 ${Number(data.deleted_photos).toLocaleString()}건`);
       alert(`✅ DB 정리 완료\n· 정리: ${parts.join(' · ')}\n· 남은 사라진 파일: ${Number(data.remaining_missing_files || 0).toLocaleString()}건`);
@@ -10703,7 +10876,11 @@
       }
       if (photoState.initialized) { reloadPhotos(); loadPhotoFacets(); }
     } catch (e) {
-      alert('❌ ' + (e && e.message ? e.message : e));
+      let err = e;
+      if (e && e.data && e.data.code === 'media_unmounted') {
+        err = new Error('매체가 연결되어 있지 않아 DB에서 삭제하지 않았습니다. 매체를 다시 연결한 뒤 다시 시도해 주세요.');
+      }
+      alert('❌ ' + (err && err.message ? err.message : err));
       if (btn.isConnected) btn.disabled = false;
     }
   }

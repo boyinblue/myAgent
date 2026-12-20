@@ -78,37 +78,47 @@ def _bad_input(exc):
 
 @bp.errorhandler(sqlite3.OperationalError)
 def _db_busy(exc):
-    return jsonify({"error": f"DB를 쓸 수 없습니다. 잠시 뒤 다시 시도하세요. ({exc})"}), 503
+    """DB 잠김 → 재시도 후에도 잠겨 있으면 JSON 503 db_busy 로 안내합니다."""
+    if photos._is_db_locked(exc):
+        return jsonify({"error": photos.DB_BUSY_MESSAGE, "code": "db_busy", "detail": str(exc)}), 503
+    return jsonify({"error": f"DB를 쓸 수 없습니다. 잠시 뒤 다시 시도하세요. ({exc})",
+                    "code": "db_error"}), 503
 
 
 def _connect():
     conn, _ = photos._db()
     if conn is None:
         raise BadInput("사진 DB가 없습니다. 먼저 사진을 스캔하세요.")
-    have = {r[0] for r in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (%s)" % ", ".join("?" * len(HISTORY_TABLES)),
-        HISTORY_TABLES)}
-    if have != set(HISTORY_TABLES):
-        conn.executescript(SCHEMA)
-    _migrate_kind(conn)
-    if not conn.execute("SELECT 1 FROM history_people").fetchone():
-        conn.executemany("INSERT OR IGNORE INTO history_people (id, name, color, kind) VALUES (?, ?, ?, ?)",
-                         [(i, name, color, kind) for i, (name, color, kind) in enumerate(DEFAULT_PEOPLE, 1)])
-        conn.commit()
-    _seed_car_lane(conn)
+
+    def prepare():
+        have = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (%s)" % ", ".join("?" * len(HISTORY_TABLES)),
+            HISTORY_TABLES)}
+        if have != set(HISTORY_TABLES):
+            conn.executescript(SCHEMA)
+        _migrate_kind(conn)
+        if not conn.execute("SELECT 1 FROM history_people").fetchone():
+            conn.executemany("INSERT OR IGNORE INTO history_people (id, name, color, kind) VALUES (?, ?, ?, ?)",
+                             [(i, name, color, kind) for i, (name, color, kind) in enumerate(DEFAULT_PEOPLE, 1)])
+            conn.commit()
+        _seed_car_lane(conn)
+
+    photos.with_db_retry(conn, prepare)
     return conn
 
 
 def _migrate_kind(conn):
-    """kind 열이 없는 예전 DB 에 열을 더하고, 인물로 들어가 있던 '자동차' 선을 자동차로 옮깁니다."""
+    """kind 열이 없는 예전 DB 에 열을 더하고, 인물로 들어가 있던 '자동차' 선을 자동차로 옮깁니다.
+    바꿀 것이 없으면 UPDATE 문을 실행하지 않아 읽기 요청이 쓰기 잠금을 잡지 않습니다."""
     columns = {r[1] for r in conn.execute("PRAGMA table_info(history_people)")}
     changed = False
     if "kind" not in columns:
         conn.execute("ALTER TABLE history_people ADD COLUMN kind TEXT NOT NULL DEFAULT 'person'")
         changed = True
-    cur = conn.execute("UPDATE history_people SET kind = 'car' WHERE name = ? AND kind = 'person'", (CAR_LANE[0],))
-    if cur.rowcount:
-        changed = True
+    if conn.execute("SELECT 1 FROM history_people WHERE name = ? AND kind = 'person' LIMIT 1", (CAR_LANE[0],)).fetchone():
+        cur = conn.execute("UPDATE history_people SET kind = 'car' WHERE name = ? AND kind = 'person'", (CAR_LANE[0],))
+        if cur.rowcount:
+            changed = True
     if changed:
         conn.commit()
 
@@ -203,8 +213,12 @@ def api_history_event(event_id=None):
         if event_id is not None and not conn.execute("SELECT 1 FROM history_events WHERE id = ?", (event_id,)).fetchone():
             return jsonify({"error": "이미 지워진 시점입니다."}), 404
         if request.method == "DELETE":
-            conn.execute("DELETE FROM history_event_people WHERE event_id = ?", (event_id,))
-            conn.execute("DELETE FROM history_events WHERE id = ?", (event_id,))
+            def delete_event():
+                conn.execute("DELETE FROM history_event_people WHERE event_id = ?", (event_id,))
+                conn.execute("DELETE FROM history_events WHERE id = ?", (event_id,))
+                conn.commit()
+
+            photos.with_db_retry(conn, delete_event, immediate=True)
         else:
             body = request.get_json(silent=True)
             if not isinstance(body, dict):
@@ -224,17 +238,22 @@ def api_history_event(event_id=None):
                 if body["photo_id"] is not None and (photo is None or photo["sensitive"]):
                     raise BadInput("쓸 수 없는 사진입니다.")
                 fields["photo_sha256"] = photo["sha256"] if photo else None
-            if event_id is None:
-                event_id = conn.execute(
-                    f"INSERT INTO history_events ({', '.join(fields)}) VALUES ({', '.join('?' * len(fields))})",
-                    list(fields.values())).lastrowid
-            else:
-                conn.execute(f"UPDATE history_events SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
-                             [*fields.values(), event_id])
-                conn.execute("DELETE FROM history_event_people WHERE event_id = ?", (event_id,))
-            conn.executemany("INSERT INTO history_event_people (event_id, person_id) VALUES (?, ?)",
-                             [(event_id, p) for p in people])
-        conn.commit()
+            def write_event():
+                if event_id is None:
+                    eid = conn.execute(
+                        f"INSERT INTO history_events ({', '.join(fields)}) VALUES ({', '.join('?' * len(fields))})",
+                        list(fields.values())).lastrowid
+                else:
+                    eid = event_id
+                    conn.execute(f"UPDATE history_events SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
+                                 [*fields.values(), event_id])
+                    conn.execute("DELETE FROM history_event_people WHERE event_id = ?", (event_id,))
+                conn.executemany("INSERT INTO history_event_people (event_id, person_id) VALUES (?, ?)",
+                                 [(eid, p) for p in people])
+                conn.commit()
+                return eid
+
+            event_id = photos.with_db_retry(conn, write_event, immediate=True)
         return jsonify({"id": event_id, **_snapshot(conn)})
     finally:
         conn.close()
@@ -257,9 +276,14 @@ def api_history_person_new():
         if not color:
             used = {r[0] for r in conn.execute("SELECT color FROM history_people")}
             color = next((c for c in PALETTE if c not in used), PALETTE[len(used) % len(PALETTE)])
-        person_id = conn.execute("INSERT INTO history_people (name, birth, color, kind) VALUES (?, ?, ?, ?)",
-                                 (name, birth, color, kind)).lastrowid
-        conn.commit()
+
+        def add_person():
+            pid = conn.execute("INSERT INTO history_people (name, birth, color, kind) VALUES (?, ?, ?, ?)",
+                               (name, birth, color, kind)).lastrowid
+            conn.commit()
+            return pid
+
+        person_id = photos.with_db_retry(conn, add_person, immediate=True)
         return jsonify({"id": person_id, **_snapshot(conn)})
     finally:
         conn.close()
@@ -279,10 +303,13 @@ def api_history_people():
              _kind(p.get("kind"), None), p.get("id")) for p in items]
     conn = _connect()
     try:
-        conn.executemany(
-            "UPDATE history_people SET name = ?, birth = ?, color = COALESCE(?, color), kind = COALESCE(?, kind) WHERE id = ?",
-            rows)
-        conn.commit()
+        def save_people():
+            conn.executemany(
+                "UPDATE history_people SET name = ?, birth = ?, color = COALESCE(?, color), kind = COALESCE(?, kind) WHERE id = ?",
+                rows)
+            conn.commit()
+
+        photos.with_db_retry(conn, save_people, immediate=True)
         return jsonify(_snapshot(conn))
     finally:
         conn.close()

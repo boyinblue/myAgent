@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """사진 대시보드 500 방어 · facets/태그 캐시 · singleflight · 성능 회귀 테스트
 
-- photos._db(): PRAGMA busy_timeout=30000 · WAL · synchronous=NORMAL.
+- photos._db(): PRAGMA busy_timeout>=60000 · WAL · synchronous=NORMAL.
 - 여러 스레드가 처음 동시에 _db() 를 불러도 스키마 확인·마이그레이션은 한 번만 (duplicate column 500 없음).
 - sqlite3.OperationalError(DB 잠김·스키마 오류)·OSError 는 HTML 500 대신 JSON 503 (code: db_busy/db_error/storage_error).
 - 잘못된 쿼리 파라미터·JSON 본문(배열·비숫자 id 등)으로 500 이 나지 않습니다.
@@ -161,7 +161,7 @@ class Photo500HardeningTest(_ApiBase):
     def test_db_connection_sets_busy_timeout_wal_and_synchronous(self):
         conn, cfg = photos._db()
         try:
-            self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 30000)
+            self.assertGreaterEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 60000)
             self.assertEqual(str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower(), "wal")
             self.assertEqual(conn.execute("PRAGMA synchronous").fetchone()[0], 1)   # NORMAL
         finally:

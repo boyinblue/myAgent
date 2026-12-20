@@ -59,7 +59,9 @@ class DedupeError(Exception):
 
 
 def ensure_tables(conn):
-    conn.executescript(SCHEMA)
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "photo_dedupe" not in tables:
+        pix.with_db_retry(conn, lambda: conn.executescript(SCHEMA))
 
 
 # ---------------------------------------------------------------- 규칙 점수

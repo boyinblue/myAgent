@@ -616,20 +616,112 @@ def migrate(conn):
     conn.commit()
 
 
-def connect(db_path):
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path, timeout=30)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 30000")
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous = NORMAL")
-    conn.executescript(SCHEMA)
+# ---------------------------------------------------------------- SQLite 연결·락 대응 공용 설정
+# 사진 DB(photo_index.db)는 스캐너·AI 분석·얼굴 스캔·음성 인식·대시보드가 함께 씁니다.
+# 모든 연결에 busy_timeout 60초·WAL·synchronous=NORMAL 을 걸고, 잠김(locked/busy)은 긴
+# 지수 백오프(0.2·0.5·1·2·3·5·5·10·10·15·20·30초, 총 약 97초 추가 대기)로 다시 시도합니다.
+# 쓰기 트랜잭션은 BEGIN IMMEDIATE 로 시작해 WAL 에서 읽기→쓰기 승격(upgrade) 중
+# busy_timeout 이 무시되는 즉시 SQLITE_BUSY 를 피합니다.
+DB_BUSY_TIMEOUT_MS = 60000
+DB_CONNECT_TIMEOUT = 60.0
+# 정리·배치 쓰기 경로처럼 오래 걸릴 수 있는 작업의 상한 (연결을 새로 열 때 선택적으로 사용)
+DB_WRITE_BUSY_TIMEOUT_MS = 120000
+DB_WRITE_CONNECT_TIMEOUT = 120.0
+DB_LOCK_RETRY_DELAYS = (0.2, 0.5, 1.0, 2.0, 3.0, 5.0, 5.0, 10.0, 10.0, 15.0, 20.0, 30.0)
+DB_PURGE_BATCH_SIZE = 150      # 대량 정리(purge) 때 한 트랜잭션에 커밋하는 행 수
+
+
+def is_db_locked(exc):
+    """SQLite 잠김 오류(database is locked / database is busy)인지."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    text = str(exc).lower()
+    return "locked" in text or "busy" in text
+
+
+def tune_connection(conn, db_path=None, busy_timeout_ms=None):
+    """모든 사진 DB 연결에 적용하는 PRAGMA: busy_timeout 60초·synchronous=NORMAL·WAL."""
+    timeout_ms = DB_BUSY_TIMEOUT_MS if busy_timeout_ms is None else int(busy_timeout_ms)
+    conn.execute(f"PRAGMA busy_timeout = {timeout_ms}")
+    try:
+        conn.execute("PRAGMA synchronous = NORMAL")
+    except sqlite3.Error:
+        pass
+    try:
+        mode = conn.execute("PRAGMA journal_mode").fetchone()
+        if not mode or str(mode[0]).lower() != "wal":
+            conn.execute("PRAGMA journal_mode = WAL")
+    except sqlite3.Error:
+        pass
+
+
+def begin_immediate(conn):
+    """쓰기 트랜잭션을 BEGIN IMMEDIATE 로 바로 시작합니다 (이미 트랜잭션 안이면 그대로)."""
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+
+
+def with_db_retry(conn, fn, *, immediate=False, commit=False, delays=None, sleep_fn=None):
+    """fn() 을 실행하다 SQLite 잠김(database is locked/busy)이 나면 잠깐 쉬었다 다시 시도합니다.
+
+    - immediate=True: 트랜잭션 밖이면 BEGIN IMMEDIATE 로 먼저 쓰기 잠금을 잡습니다.
+      (WAL 에서 DEFERRED 로 읽은 뒤 쓰기로 넘어갈 때의 즉시 SQLITE_BUSY 데드락을 막습니다)
+    - commit=True: fn 이 성공한 뒤 아직 트랜잭션이 열려 있으면 커밋합니다.
+    - 잠김이 아닌 OperationalError·다른 예외는 그대로 올리고, 남은 트랜잭션은 rollback 합니다.
+    - 기본값: DB_LOCK_RETRY_DELAYS (0.2·0.5·1·2·3·5·5·10·10·15·20·30초, 12회 재시도)
+      + 매 시도마다 연결의 busy_timeout(기본 60초) 만큼 기다립니다.
+    - 단위 테스트에서는 delays=(...) 작은 값이나 sleep_fn=lambda _: None 으로 빠르게 주입할 수 있습니다.
+    """
+    delays = DB_LOCK_RETRY_DELAYS if delays is None else tuple(delays)
+    sleeper = time.sleep if sleep_fn is None else sleep_fn
+    attempts = len(delays) + 1
+    for attempt in range(attempts):
+        try:
+            if immediate:
+                begin_immediate(conn)
+            result = fn()
+            if commit and conn.in_transaction:
+                conn.commit()
+            return result
+        except sqlite3.OperationalError as exc:
+            try:
+                if conn.in_transaction:
+                    conn.rollback()
+            except sqlite3.Error:
+                pass
+            if not is_db_locked(exc) or attempt >= attempts - 1:
+                raise
+            sleeper(delays[attempt])
+
+
+def _init_schema(conn):
+    """스키마·인덱스를 확인하고 빠진 것만 만듭니다 (이미 갖춰진 DB 에 매 연결마다 DDL 을 쓰지 않음)."""
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if not set(SCHEMA_REQUIRED_TABLES) <= tables:
+        conn.executescript(SCHEMA)
     migrate(conn)
     # 위 migrate 에서 새 인덱스까지 확인하지만, 새로 만든 DB 에서는 SCHEMA_INDEXES 가 이미 다 있어
     # PERF_INDEXES 가 건너뛰어질 수 있으므로 여기서 한 번 더 보장합니다 (전부 IF NOT EXISTS).
     index_names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
     if not set(SCHEMA_INDEXES) <= index_names:
         conn.executescript(PERF_INDEXES)
+    if conn.in_transaction:
+        conn.commit()
+
+
+SCHEMA_REQUIRED_TABLES = ("media", "photos", "photo_files", "photo_flags", "photo_similar_pairs", "photo_trash",
+                          "photo_ai", "photo_tags", "photo_links", "day_tags", "day_summaries", "photo_auto_log",
+                          "hidden_folder_rules", "sensitive_review_dismissed", "auto_unmarked_dismissed",
+                          "people", "photo_faces", "gemini_usage_log")
+
+
+def connect(db_path):
+    db_path = Path(db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=DB_CONNECT_TIMEOUT)
+    conn.row_factory = sqlite3.Row
+    tune_connection(conn, db_path)
+    with_db_retry(conn, lambda: _init_schema(conn))
     register_functions(conn)
     return conn
 
@@ -2056,121 +2148,39 @@ def carry_flags(conn, old_photo_id, new_photo_id):
 DELETE_GONE_GUARD_MIN = 50      # DB 에 이만큼 이상 있는데 한 개도 못 찾으면 삭제를 미룸
 
 
-def _delete_gone_photo_files(conn, media_id, rels):
-    """이 매체에서 사라진 파일의 photo_files 행을 지우고, 남은 위치가 하나도 없어진 사진(photos)을 정리합니다.
+def _purge_orphan_photos(conn, photo_ids, *, include_faces=True):
+    """파일 행이 모두 사라진 사진(photos)과 그 내용(sha256)에 딸린 표를 정리합니다.
 
-    같은 사진(sha256)이 다른 매체(연결되지 않은 매체 포함)에 남아 있으면 photos 행은 그대로 둡니다.
-    사진이 DB에서 완전히 사라졌을 때만 사진 내용(sha256)에 딸린 photo_similar_pairs·photo_ai·photo_tags·
-    photo_flags·photo_links 도 지웁니다. 커밋은 부르는 쪽에서 합니다.
-    지운 파일은 자동 처리 기록(photo_auto_log, action="missing_delete")에 남깁니다.
-    반환: {"deleted_missing": 지운 파일 행, "deleted_photos": 지운 사진, "deleted_extras": 지운 부속 행}
+    현재 열린 트랜잭션 안에서 실행하며 커밋은 부르는 쪽(with_db_retry 의 fn)이 합니다.
+    남은 파일 행(다른 위치·연결되지 않은 매체 포함)이 있는 사진은 그대로 둡니다.
+    반환: (지운 사진 수, 지운 부속 행 수)
     """
-    files = extras = 0
-    photo_ids = set()
-    gone = []       # 기록에 남길 (rel_path, photo_id, sha256)
-    for i in range(0, len(rels), 500):
-        chunk = rels[i:i + 500]
-        marks = ",".join("?" * len(chunk))
-        gone += [(r["rel_path"], r["photo_id"], r["sha256"]) for r in conn.execute(
-            f"SELECT f.rel_path, f.photo_id, p.sha256 FROM photo_files f LEFT JOIN photos p ON p.id = f.photo_id "
-            f"WHERE f.media_id = ? AND f.rel_path IN ({marks})", [media_id, *chunk])]
-        photo_ids.update(r[0] for r in conn.execute(
-            f"SELECT DISTINCT photo_id FROM photo_files WHERE media_id = ? AND rel_path IN ({marks}) "
-            "AND photo_id IS NOT NULL", [media_id, *chunk]))
-        files += conn.execute(f"DELETE FROM photo_files WHERE media_id = ? AND rel_path IN ({marks})",
-                              [media_id, *chunk]).rowcount
-    media_name = conn.execute("SELECT name FROM media WHERE id = ?", (media_id,)).fetchone()
-    media_name = media_name[0] if media_name else str(media_id)
-    record_auto_log_many(conn, [("missing_delete", pid, sha, f"{media_name}:{rel}", "스캔에서 파일이 보이지 않아 DB에서 지움")
-                                for rel, pid, sha in gone])
-    if not photo_ids:
-        return {"deleted_missing": files, "deleted_photos": 0, "deleted_extras": 0}
-    # 다른 위치(연결되지 않은 매체의 행도 포함)가 남아 있지 않은 사진만 고아입니다
-    ids = sorted(photo_ids)
+    ids = sorted({int(pid) for pid in photo_ids if pid is not None})
+    if not ids:
+        return 0, 0
     orphans = []
-    for i in range(0, len(ids), 500):
-        chunk = ids[i:i + 500]
+    for i in range(0, len(ids), 400):
+        chunk = ids[i:i + 400]
         marks = ",".join("?" * len(chunk))
         alive = {r[0] for r in conn.execute(
             f"SELECT DISTINCT photo_id FROM photo_files WHERE photo_id IN ({marks})", chunk)}
         orphans += [pid for pid in chunk if pid not in alive]
     if not orphans:
-        return {"deleted_missing": files, "deleted_photos": 0, "deleted_extras": 0}
-    shas = []
-    for i in range(0, len(orphans), 500):
-        chunk = orphans[i:i + 500]
-        marks = ",".join("?" * len(chunk))
-        shas += [r[0] for r in conn.execute(f"SELECT sha256 FROM photos WHERE id IN ({marks})", chunk)]
-        extras += conn.execute(f"DELETE FROM photo_similar_pairs WHERE a IN ({marks}) OR b IN ({marks})",
-                               chunk + chunk).rowcount
-        conn.execute(f"DELETE FROM photos WHERE id IN ({marks})", chunk)
-    # 사진 내용에 딸린 정보는 같은 사진이 나중에 다시 들어올 수도 있으므로, 같은 sha 가 DB에 없고
-    # 되돌릴 수 있는 정리함 기록도 없을 때만 지웁니다
-    for sha in shas:
-        if conn.execute("SELECT 1 FROM photos WHERE sha256 = ? LIMIT 1", (sha,)).fetchone():
-            continue
-        if conn.execute("SELECT 1 FROM photo_trash WHERE sha256 = ? AND restored_at IS NULL AND purged_at IS NULL LIMIT 1",
-                        (sha,)).fetchone():
-            continue
-        for table in ("photo_ai", "photo_flags", "photo_tags", "photo_links"):
-            extras += conn.execute(f"DELETE FROM {table} WHERE sha256 = ?", (sha,)).rowcount
-    return {"deleted_missing": files, "deleted_photos": len(shas), "deleted_extras": extras}
-
-
-def purge_missing_photo_files(conn, file_ids=None):
-    """사라짐(missing = 1) 표시된 photo_files 행을 DB 에서 정리합니다 (대시보드 사진 관리의 수동 정리).
-
-    file_ids 가 비어 있으면 missing = 1 인 행을 모두 정리합니다.
-    missing = 0 인 살아 있는 파일 행은 절대 지우지 않습니다.
-    남은 파일 행이 하나도 없어진 사진(photos)은 photo_similar_pairs 와 함께 지우고,
-    같은 내용(sha256)이 DB 에 남아 있지 않고 되돌릴 수 있는 정리함 기록도 없을 때만
-    사진 내용에 딸린 표(photo_ai·photo_flags·photo_tags·photo_links·photo_faces)도 지웁니다.
-    디스크의 원본 파일은 건드리지 않습니다. 커밋은 부르는 쪽에서 합니다.
-    반환: {"deleted_files": 지운 파일 행, "deleted_photos": 지운 사진, "deleted_extras": 지운 부속 행}
-    """
-    targets = []
-    if file_ids:
-        ids = sorted({int(i) for i in file_ids})
-        for i in range(0, len(ids), 500):
-            chunk = ids[i:i + 500]
-            marks = ",".join("?" * len(chunk))
-            targets += [(r[0], r[1]) for r in conn.execute(
-                f"SELECT id, photo_id FROM photo_files WHERE missing = 1 AND id IN ({marks})", chunk)]
-    else:
-        targets = [(r[0], r[1]) for r in conn.execute("SELECT id, photo_id FROM photo_files WHERE missing = 1")]
-    if not targets:
-        return {"deleted_files": 0, "deleted_photos": 0, "deleted_extras": 0}
-    files = 0
-    ids = [fid for fid, _ in targets]
-    for i in range(0, len(ids), 500):
-        chunk = ids[i:i + 500]
-        marks = ",".join("?" * len(chunk))
-        files += conn.execute(f"DELETE FROM photo_files WHERE missing = 1 AND id IN ({marks})", chunk).rowcount
-    # 남은 파일 행이 하나도 없는 사진만 고아입니다 (다른 위치·다른 매체의 살아 있는 사본이 있으면 그대로 둠)
-    photo_ids = sorted({pid for _, pid in targets if pid is not None})
-    orphans = []
-    for i in range(0, len(photo_ids), 500):
-        chunk = photo_ids[i:i + 500]
-        marks = ",".join("?" * len(chunk))
-        alive = {r[0] for r in conn.execute(
-            f"SELECT DISTINCT photo_id FROM photo_files WHERE photo_id IN ({marks})", chunk)}
-        orphans += [pid for pid in chunk if pid not in alive]
-    if not orphans:
-        return {"deleted_files": files, "deleted_photos": 0, "deleted_extras": 0}
+        return 0, 0
     deleted_photos = extras = 0
     shas = []
-    for i in range(0, len(orphans), 500):
-        chunk = orphans[i:i + 500]
+    for i in range(0, len(orphans), 400):
+        chunk = orphans[i:i + 400]
         marks = ",".join("?" * len(chunk))
         shas += [r[0] for r in conn.execute(f"SELECT sha256 FROM photos WHERE id IN ({marks})", chunk)]
         extras += conn.execute(f"DELETE FROM photo_similar_pairs WHERE a IN ({marks}) OR b IN ({marks})",
                                chunk + chunk).rowcount
         deleted_photos += conn.execute(f"DELETE FROM photos WHERE id IN ({marks})", chunk).rowcount
     # 사진 내용에 딸린 정보는 같은 사진이 나중에 다시 들어올 수도 있으므로, 같은 sha 가 DB에 없고
-    # 되돌릴 수 있는 정리함 기록도 없을 때만 지웁니다 (스캔 정리 _delete_gone_photo_files 와 같은 기준)
-    has_faces = conn.execute(
+    # 되돌릴 수 있는 정리함 기록도 없을 때만 지웁니다 (스캔 정리와 같은 기준)
+    has_faces = include_faces and conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'photo_faces'").fetchone()
-    for sha in shas:
+    for sha in dict.fromkeys(shas):
         if conn.execute("SELECT 1 FROM photos WHERE sha256 = ? LIMIT 1", (sha,)).fetchone():
             continue
         if conn.execute("SELECT 1 FROM photo_trash WHERE sha256 = ? AND restored_at IS NULL AND purged_at IS NULL LIMIT 1",
@@ -2180,6 +2190,116 @@ def purge_missing_photo_files(conn, file_ids=None):
             extras += conn.execute(f"DELETE FROM {table} WHERE sha256 = ?", (sha,)).rowcount
         if has_faces:
             extras += conn.execute("DELETE FROM photo_faces WHERE sha256 = ?", (sha,)).rowcount
+    return deleted_photos, extras
+
+
+def _delete_gone_photo_files(conn, media_id, rels):
+    """이 매체에서 사라진 파일의 photo_files 행을 지우고, 남은 위치가 하나도 없어진 사진(photos)을 정리합니다.
+
+    같은 사진(sha256)이 다른 매체(연결되지 않은 매체 포함)에 남아 있으면 photos 행은 그대로 둡니다.
+    사진이 DB에서 완전히 사라졌을 때만 사진 내용(sha256)에 딸린 photo_similar_pairs·photo_ai·photo_tags·
+    photo_flags·photo_links 도 지웁니다.
+    대량 정리도 스캐너·대시보드가 끼어들 수 있도록 150건 안팎의 짧은 배치로 나눠 커밋하고,
+    잠기면 지수 백오프로 다시 시도합니다.
+    지운 파일은 자동 처리 기록(photo_auto_log, action="missing_delete")에 남깁니다.
+    반환: {"deleted_missing": 지운 파일 행, "deleted_photos": 지운 사진, "deleted_extras": 지운 부속 행}
+    """
+    rels = list(rels)
+    media_name = conn.execute("SELECT name FROM media WHERE id = ?", (media_id,)).fetchone()
+    media_name = media_name[0] if media_name else str(media_id)
+    files = deleted_photos = extras = 0
+    for start in range(0, len(rels), DB_PURGE_BATCH_SIZE):
+        batch = rels[start:start + DB_PURGE_BATCH_SIZE]
+
+        def work(batch=batch):
+            gone = []       # 기록에 남길 (rel_path, photo_id, sha256)
+            photo_ids = set()
+            count = 0
+            for i in range(0, len(batch), 400):
+                chunk = batch[i:i + 400]
+                marks = ",".join("?" * len(chunk))
+                gone += [(r["rel_path"], r["photo_id"], r["sha256"]) for r in conn.execute(
+                    f"SELECT f.rel_path, f.photo_id, p.sha256 FROM photo_files f LEFT JOIN photos p ON p.id = f.photo_id "
+                    f"WHERE f.media_id = ? AND f.rel_path IN ({marks})", [media_id, *chunk])]
+                photo_ids.update(r[0] for r in conn.execute(
+                    f"SELECT DISTINCT photo_id FROM photo_files WHERE media_id = ? AND rel_path IN ({marks}) "
+                    "AND photo_id IS NOT NULL", [media_id, *chunk]))
+                count += conn.execute(f"DELETE FROM photo_files WHERE media_id = ? AND rel_path IN ({marks})",
+                                      [media_id, *chunk]).rowcount
+            if gone:
+                record_auto_log_many(conn, [("missing_delete", pid, sha, f"{media_name}:{rel}",
+                                             "스캔에서 파일이 보이지 않아 DB에서 지움")
+                                            for rel, pid, sha in gone])
+            dp, ex = _purge_orphan_photos(conn, photo_ids, include_faces=False)
+            conn.commit()
+            return count, dp, ex
+
+        count, dp, ex = with_db_retry(conn, work, immediate=True)
+        files += count
+        deleted_photos += dp
+        extras += ex
+    return {"deleted_missing": files, "deleted_photos": deleted_photos, "deleted_extras": extras}
+
+
+def purge_missing_photo_files(conn, file_ids=None, batch_size=None):
+    """사라짐(missing = 1) 표시된 photo_files 행을 DB 에서 정리합니다 (대시보드 사진 관리의 수동 정리).
+
+    file_ids 가 비어 있으면 missing = 1 인 행을 모두 정리합니다.
+    missing = 0 인 살아 있는 파일 행은 절대 지우지 않습니다.
+    남은 파일 행이 하나도 없어진 사진(photos)은 photo_similar_pairs 와 함께 지우고,
+    같은 내용(sha256)이 DB 에 남아 있지 않고 되돌릴 수 있는 정리함 기록도 없을 때만
+    사진 내용에 딸린 표(photo_ai·photo_flags·photo_tags·photo_links·photo_faces)도 지웁니다.
+    디스크의 원본 파일은 건드리지 않습니다.
+    다른 스캐너·대시보드가 끼어들 수 있도록 150건 안팎의 짧은 배치마다 BEGIN IMMEDIATE 로
+    커밋하고, 잠기면 지수 백오프로 다시 시도합니다.
+    반환: {"deleted_files": 지운 파일 행, "deleted_photos": 지운 사진, "deleted_extras": 지운 부속 행}
+    """
+    batch_size = max(1, int(batch_size or DB_PURGE_BATCH_SIZE))
+    targets = []
+    if file_ids:
+        ids = sorted({int(i) for i in file_ids})
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]
+            marks = ",".join("?" * len(chunk))
+            targets += [(r[0], r[1]) for r in conn.execute(
+                f"SELECT id, photo_id FROM photo_files WHERE missing = 1 AND id IN ({marks})", chunk)]
+    else:
+        targets = [(r[0], r[1]) for r in conn.execute(
+            "SELECT id, photo_id FROM photo_files WHERE missing = 1 ORDER BY id")]
+    if not targets:
+        return {"deleted_files": 0, "deleted_photos": 0, "deleted_extras": 0}
+    files = deleted_photos = extras = 0
+    for start in range(0, len(targets), batch_size):
+        batch = targets[start:start + batch_size]
+        fids = [fid for fid, _ in batch]
+
+        def work(fids=fids):
+            # 트랜잭션 안에서 다시 확인합니다 (그사이 다른 정리가 먼저 지웠을 수 있음)
+            rows = []
+            for i in range(0, len(fids), 400):
+                chunk = fids[i:i + 400]
+                marks = ",".join("?" * len(chunk))
+                rows += conn.execute(
+                    f"SELECT id, photo_id FROM photo_files WHERE missing = 1 AND id IN ({marks})", chunk).fetchall()
+            if not rows:
+                conn.commit()
+                return 0, 0, 0
+            real_ids = [r[0] for r in rows]
+            photo_ids = {r[1] for r in rows if r[1] is not None}
+            n = 0
+            for i in range(0, len(real_ids), 400):
+                chunk = real_ids[i:i + 400]
+                marks = ",".join("?" * len(chunk))
+                n += conn.execute(
+                    f"DELETE FROM photo_files WHERE missing = 1 AND id IN ({marks})", chunk).rowcount
+            dp, ex = _purge_orphan_photos(conn, photo_ids, include_faces=True)
+            conn.commit()
+            return n, dp, ex
+
+        n, dp, ex = with_db_retry(conn, work, immediate=True)
+        files += n
+        deleted_photos += dp
+        extras += ex
     return {"deleted_files": files, "deleted_photos": deleted_photos, "deleted_extras": extras}
 
 
@@ -2351,6 +2471,7 @@ def scan_medium(conn, m, cfg, limit=0, force=False):
         for rel in in_trash + hidden:
             newly += conn.execute("UPDATE photo_files SET missing = 1 WHERE media_id = ? AND rel_path = ? AND missing = 0",
                                   (media_id, rel)).rowcount
+        conn.commit()   # 아래 배치 정리(_delete_gone_photo_files)가 자기 트랜잭션을 열 수 있게 먼저 커밋
         stats["missing"] = len(gone)
         stats["newly_missing"] = newly
         stats["kept_in_trash"] = len(in_trash)
@@ -2470,13 +2591,17 @@ def trash_files(conn, cfg, file_ids, reason, batch, kept=None):
             skipped.append((label, f"이동 실패: {exc}"))
             continue
         k = (kept or {}).get(r["photo_id"], (None, None))
-        conn.execute(
-            """INSERT INTO photo_trash (batch, reason, sha256, photo_id, media_id, rel_path, trash_rel_path,
-                   size_bytes, kept_photo_id, kept_rel_path, moved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (batch, reason, r["sha256"], r["photo_id"], r["media_id"], r["rel_path"], trash_rel,
-             r["size_bytes"], k[0], k[1], now))
-        conn.execute("UPDATE photo_files SET missing = 1, last_seen_at = ? WHERE id = ?", (now, r["id"]))
-        conn.commit()  # 파일 하나 옮길 때마다 기록 (중간에 멈춰도 되돌릴 수 있게)
+
+        def record_move(r=r, k=k, trash_rel=trash_rel):
+            conn.execute(
+                """INSERT INTO photo_trash (batch, reason, sha256, photo_id, media_id, rel_path, trash_rel_path,
+                       size_bytes, kept_photo_id, kept_rel_path, moved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (batch, reason, r["sha256"], r["photo_id"], r["media_id"], r["rel_path"], trash_rel,
+                 r["size_bytes"], k[0], k[1], now))
+            conn.execute("UPDATE photo_files SET missing = 1, last_seen_at = ? WHERE id = ?", (now, r["id"]))
+            conn.commit()  # 파일 하나 옮길 때마다 기록 (중간에 멈춰도 되돌릴 수 있게)
+
+        with_db_retry(conn, record_move, immediate=True)
         moved += 1
     return {"moved": moved, "skipped": skipped}
 
@@ -2707,6 +2832,7 @@ def apply_hidden_folder_rules(conn, *, keyword=None, dry_run=False):
     matched_all = set()
     log_entries = []
     ts = now_iso()
+    pending_changes = 0
     for rule in rules:
         action = normalize_hidden_action(rule["action"], default="hide")
         log_action, detail_tpl = _HIDDEN_RULE_LOG_ACTIONS[action]
@@ -2771,6 +2897,12 @@ def apply_hidden_folder_rules(conn, *, keyword=None, dry_run=False):
                 target = f"{f['media']}:{f['rel_path']}" if f["media"] else f["rel_path"]
                 log_entries.append((log_action, f["photo_id"], sha, target,
                                     detail_tpl.format(keyword=rule["keyword"])))
+                pending_changes += 1
+                if pending_changes >= DB_PURGE_BATCH_SIZE:   # 대량 변경은 짧은 배치로 나눠 커밋 (락 장기 점유 방지)
+                    record_auto_log_many(conn, log_entries, created_at=ts)
+                    log_entries.clear()
+                    conn.commit()
+                    pending_changes = 0
     result["matched_photos"] = len(matched_all)
     if not dry_run:
         if log_entries:
@@ -2944,9 +3076,13 @@ def rename_file(conn, cfg, file_id, new_name):
                                      (row["media_id"], new_rel)).fetchone():
         raise ValueError("같은 이름의 파일이 이미 있습니다")
     os.rename(src, dest)
-    conn.execute("UPDATE photo_files SET rel_path = ?, file_name = ?, changed_at = ? WHERE id = ?",
-                 (new_rel, name, now_iso(), file_id))
-    conn.commit()
+
+    def record_rename():
+        conn.execute("UPDATE photo_files SET rel_path = ?, file_name = ?, changed_at = ? WHERE id = ?",
+                     (new_rel, name, now_iso(), file_id))
+        conn.commit()
+
+    with_db_retry(conn, record_rename, immediate=True)
     return new_rel
 
 
@@ -2984,8 +3120,13 @@ def move_file(conn, cfg, file_id, new_dir):
         raise ValueError("옮길 폴더에 같은 이름의 파일이 이미 있습니다")
     dest.parent.mkdir(parents=True, exist_ok=True)
     os.rename(src, dest)
-    conn.execute("UPDATE photo_files SET rel_path = ?, changed_at = ? WHERE id = ?", (new_rel, now_iso(), file_id))
-    conn.commit()
+
+    def record_move_path():
+        conn.execute("UPDATE photo_files SET rel_path = ?, changed_at = ? WHERE id = ?",
+                     (new_rel, now_iso(), file_id))
+        conn.commit()
+
+    with_db_retry(conn, record_move_path, immediate=True)
     if old_dir:
         old = (root / old_dir).resolve()
         try:
@@ -3022,10 +3163,14 @@ def restore_batch(conn, cfg, batch):
             skipped.append((label, f"이동 실패: {exc}"))
             continue
         now = now_iso()
-        conn.execute("UPDATE photo_trash SET restored_at = ? WHERE id = ?", (now, r["id"]))
-        conn.execute("UPDATE photo_files SET missing = 0, last_seen_at = ? WHERE media_id = ? AND rel_path = ?",
-                     (now, r["media_id"], r["rel_path"]))
-        conn.commit()
+
+        def record_restore(r=r, now=now):
+            conn.execute("UPDATE photo_trash SET restored_at = ? WHERE id = ?", (now, r["id"]))
+            conn.execute("UPDATE photo_files SET missing = 0, last_seen_at = ? WHERE media_id = ? AND rel_path = ?",
+                         (now, r["media_id"], r["rel_path"]))
+            conn.commit()
+
+        with_db_retry(conn, record_restore, immediate=True)
         restored += 1
     for root in {r for r in roots.values() if r}:
         _remove_empty_dirs(root / TRASH_DIR / batch)
