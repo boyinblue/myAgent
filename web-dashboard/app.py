@@ -131,6 +131,7 @@ import crawl_runner  # 로컬 크롤러 실행/상태 조회
 import disks  # 사진 디스크 상태·SSD 수명
 import pi_metrics  # Health Check 🌡️ 라즈베리파이 온도·쓰로틀 이력
 import gemini_status  # Gemini 한도 도달 기록
+import llm_health  # LLM 서버 마지막 성공·끊김 기록 (Health Check)
 import gemini_usage  # Gemini API 사용 히스토리 (gemini_usage_log)
 import photo_index
 import photo_ai
@@ -773,9 +774,9 @@ def api_admin_status():
         'configured': _admin_users_enabled(),
         'username': current['username'] if current else None,
         'role': current['role'] if current else None,
-        'sensitive_unlocked': is_admin(),
-        'sensitive_configured': True,
-        'sensitive_seconds_left': sensitive_seconds_left(),
+        **({'sensitive_unlocked': True,
+            'sensitive_configured': True,
+            'sensitive_seconds_left': sensitive_seconds_left()} if is_admin() else {}),
         'admin_seconds_left': admin_seconds_left(),
         'admin_timeout_seconds': int(ADMIN_TIMEOUT_SECONDS),
     })
@@ -1546,11 +1547,21 @@ def api_health():
     # 🌡️ 라즈베리파이 온도·쓰로틀 현재 스냅샷도 캐시 없이 최신 샘플로 붙입니다.
     data = {**data, 'git': BOOT_GIT_INFO, 'git_head': _current_git_info(),
             'pi_metrics': pi_metrics.snapshot()}
+    # LLM 서버 카드는 마지막 성공·끊김 시각을 늘 최신 상태로 보여 주도록 지금 다시 만듭니다 (프로브는 45초 캐시)
+    if any(s.get('name') == llm_health.SERVICE_NAME for s in data.get('services', [])):
+        try:
+            llm_service = llm_health.service_status()
+        except Exception as exc:
+            llm_service = {'name': llm_health.SERVICE_NAME, 'status': 'unhealthy', 'short': '응답 없음',
+                           'detail': f'{type(exc).__name__}: {exc}'}
+        data = {**data, 'services': [llm_service if s.get('name') == llm_health.SERVICE_NAME else s
+                                     for s in data['services']]}
     if not admin:
         data = {**data, 'services': [
             {'name': s['name'], 'status': s['status'], 'detail': '' if s['status'] in ('healthy', 'warning') else s['detail'],
              **({'link_tab': s['link_tab']} if s.get('link_tab') else {}),
-             **({'short': s['short']} if s.get('short') else {})}
+             **({'short': s['short']} if s.get('short') else {}),
+             **({'llm_health': s['llm_health']} if s.get('llm_health') else {})}
             for s in data['services']]}
     return jsonify(data)
 
@@ -1711,6 +1722,12 @@ def _check_services() -> dict:
 
     services.append(_check_photo_dates())
     services.append(_check_ssd())
+
+    try:
+        services.append(llm_health.service_status())
+    except Exception as exc:
+        services.append({'name': llm_health.SERVICE_NAME, 'status': 'unhealthy', 'short': '응답 없음',
+                         'detail': f'{type(exc).__name__}: {exc}'})
 
     # 제미나이 API · 사진 날짜는 배지에 짧은 상태(한도 도달 · 주의 등)를 함께 보여 줍니다.
     for service in services:

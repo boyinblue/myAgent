@@ -50,6 +50,7 @@ from urllib.parse import urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import photo_index as pix  # noqa: E402
 import wol  # noqa: E402  PC Wake-on-LAN (config.json llm_wol)
+import llm_health  # noqa: E402  LLM 서버 마지막 성공·끊김 기록
 
 try:   # 살짝 잘린 사진 파일도 열 수 있게 (기본 Pillow 는 OSError: image file is truncated)
     from PIL import ImageFile as _PILImageFile
@@ -539,7 +540,32 @@ def _is_connection_failure(exc):
     return isinstance(exc, (requests.ConnectionError, requests.Timeout))
 
 
-def _request(cfg, method, path, **kw):
+def _source_from_path(path):
+    """기록에 남길 호출 출처 기본값."""
+    if path.startswith("/audio/"):
+        return "stt"
+    if path.startswith("/faces/"):
+        return "faces"
+    if path.startswith("/models"):
+        return "models"
+    return "photo_ai"
+
+
+def _record_success(source, started):
+    try:
+        llm_health.record_success(source, latency_ms=(time.monotonic() - started) * 1000)
+    except Exception:
+        pass
+
+
+def _record_disconnect(source, error):
+    try:
+        llm_health.record_disconnect(source, error)
+    except Exception:
+        pass
+
+
+def _request(cfg, method, path, source=None, **kw):
     import requests
     if not cfg.get("base_url"):
         raise LLMError("photo_ai.base_url 이 설정되지 않았습니다. config.json 의 photo_ai.base_url "
@@ -547,6 +573,8 @@ def _request(cfg, method, path, **kw):
                        "(예: http://<llm-dashboard-host>:8770/v1)", fatal=True)
     if not cfg["token"]:
         raise LLMError(".env 에 LLM_DASHBOARD_TOKEN 이 없습니다 (LLM Dashboard 관리자 탭에서 발급)", fatal=True)
+    src = source or _source_from_path(path)
+    started = time.monotonic()
     url = cfg["base_url"] + path
     headers = {"Authorization": f"Bearer {cfg['token']}"}
     try:
@@ -564,19 +592,28 @@ def _request(cfg, method, path, **kw):
             try:
                 resp = requests.request(method, url, timeout=cfg["timeout"], headers=headers, **kw)
             except requests.RequestException as exc2:
+                _record_disconnect(src, f"{type(exc2).__name__}: {exc2}")
                 raise LLMError(f"LLM Dashboard 에 연결하지 못했습니다 ({cfg['base_url']}): {type(exc2).__name__}",
                                fatal=True, retry=True)
         else:
+            _record_disconnect(src, f"{type(exc).__name__}: {exc}")
             raise LLMError(f"LLM Dashboard 에 연결하지 못했습니다 ({cfg['base_url']}): {type(exc).__name__}", fatal=True, retry=True)
     if resp.status_code == 401 or resp.status_code == 403:
         raise LLMError(f"토큰이 거부됐습니다 ({resp.status_code}): {resp.text[:200]}", fatal=True)
     if resp.status_code == 409:
         raise LLMError(f"모델이 올라가 있지 않습니다 (LLM Dashboard 관리자가 올려야 함): {resp.text[:200]}", fatal=True)
     if resp.status_code >= 500:
+        _record_disconnect(src, f"HTTP {resp.status_code}: {resp.text[:160]}")
         raise LLMError(f"LLM Dashboard 오류 {resp.status_code}: {resp.text[:300]}")
     if resp.status_code >= 400:
         raise LLMError(f"요청 오류 {resp.status_code}: {resp.text[:300]}", fatal=True)
-    return resp.json()
+    try:
+        result = resp.json()
+    except ValueError as exc:   # 응답이 중간에 끊겨 JSON 이 깨진 경우
+        _record_disconnect(src, f"응답 끊김({type(exc).__name__})")
+        raise LLMError(f"LLM Dashboard 응답을 해석하지 못했습니다 (HTTP {resp.status_code})", retry=True)
+    _record_success(src, started)
+    return result
 
 
 def list_models(cfg):
@@ -711,7 +748,7 @@ def _ask_local(cfg, model, jpeg, prompt):
             ]},
         ],
     }
-    resp = _request(cfg, "POST", "/chat/completions", json=body)
+    resp = _request(cfg, "POST", "/chat/completions", json=body, source="photo_ai")
     try:
         return resp["choices"][0]["message"]["content"] or ""
     except (KeyError, IndexError, TypeError):
@@ -741,7 +778,7 @@ def summarize_day(cfg, day, material, photo_count, model=None):
             {"role": "user", "content": user},
         ],
     }
-    resp = _request(cfg, "POST", "/chat/completions", json=body)
+    resp = _request(cfg, "POST", "/chat/completions", json=body, source="day_summary")
     try:
         text = resp["choices"][0]["message"]["content"] or ""
     except (KeyError, IndexError, TypeError):
@@ -872,7 +909,7 @@ def _ask_gemini_body(cfg, body, feature="text", ref=""):
     raise LLMError(f"Gemini 요청 실패 ({last})", fatal=True)
 
 
-def ask_text(cfg, prompt, system=None, engine="gemini", model=None, feature="text", ref=""):
+def ask_text(cfg, prompt, system=None, engine="gemini", model=None, feature="text", ref="", source=None):
     """글만 있는 프롬프트를 LLM 에 보내 (응답 글자, 쓴 모델)을 돌려줍니다.
     engine='gemini' → Gemini(GEMINI_API_KEY, config.json photo_ai.gemini_models),
     engine='local' → LLM Dashboard /chat/completions (토큰·주소는 사진 분석과 같은 cfg).
@@ -887,7 +924,8 @@ def ask_text(cfg, prompt, system=None, engine="gemini", model=None, feature="tex
         "temperature": 0.1,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
     }
-    resp = _request(cfg, "POST", "/chat/completions", json=body)
+    resp = _request(cfg, "POST", "/chat/completions", json=body,
+                    source=source or (feature if feature and feature != "text" else "chat"))
     try:
         text = resp["choices"][0]["message"]["content"] or ""
     except (KeyError, IndexError, TypeError):

@@ -1042,6 +1042,7 @@
     .health-status.healthy { background: #dcfce7; color: #166534; }
     .health-status.unhealthy { background: #fee2e2; color: #991b1b; }
     .health-status.not_configured, .health-status.warning { background: #fef3c7; color: #92400e; }
+    .health-status.unknown { background: #e2e8f0; color: #475569; }
 
     .health-detail {
       color: #64748b;
@@ -1049,6 +1050,9 @@
       line-height: 1.5;
       overflow-wrap: anywhere;
     }
+
+    .llm-health-times { margin-top: 6px; color: #334155; }
+    .llm-health-inline { display: block; margin-top: 2px; font-size: 11px; color: #64748b; }
 
     .health-actions {
       display: flex;
@@ -2471,9 +2475,9 @@
       </div>
       <div class="day-section">
         <h3>📷 그날의 사진 <span class="count" id="dayPhotoCount"></span>
-          <button type="button" class="photo-lock" onclick="togglePhotoSensitive()">🔒</button></h3>
+          {% if is_admin_user %}<button type="button" class="photo-lock" onclick="togglePhotoSensitive()">🔒</button>{% endif %}</h3>
         <div class="day-tags" id="dayTags"></div>
-        <div class="day-hidden-bar" id="dayHiddenBar" style="display:none;"></div>
+        {% if is_admin_user %}<div class="day-hidden-bar" id="dayHiddenBar" style="display:none;"></div>{% endif %}
         <div class="photo-grid" id="dayPhotos"></div>
         <div class="photo-more"><button type="button" id="dayPhotoMore" style="display:none;" onclick="renderDayPhotos(false)">더 보기</button></div>
       </div>
@@ -2498,10 +2502,12 @@
             <button type="button" class="photo-manage-open" id="photoManageOpenBtn" onclick="openPhotoManagePage()" title="같은 사진 정리 · 비슷한 사진 정리 · 휴지통 · 스캔">🛠 사진 관리</button>
             {% endif %}
           </div>
+          {% if is_admin_user %}
           <span class="photo-admin" id="photoAdminBar" style="display:none;">
             <button type="button" id="photoFolderMarkBtn" onclick="markFolderSensitive()" title="선택한 폴더의 모든 사진"><span class="pm-full">🔒 폴더 전체 민감 지정</span><span class="pm-short">📁🔒</span></button>
           </span>
           <button type="button" id="photoSensitiveBtn" class="photo-lock" onclick="togglePhotoSensitive()">🔒</button>
+          {% endif %}
           <button type="button" id="photoAdminLoginBtn" onclick="photoAdminLogin()" style="margin-left:auto;">관리자</button>
         </div>
         <div class="photo-mobile-bar" id="photoMobileBar">
@@ -2528,7 +2534,7 @@
           <select id="photoHas" onchange="onPhotoHasChange()" title="조건으로 거르기">
             <option value="">조건 없음</option><option value="no_tags">🏷 태그 없는 사진</option><option value="no_caption">📝 설명 없는 사진</option>
             <option value="duplicate">👯 같은 사진이 여러 곳에</option><option value="similar">🪞 비슷한 사진이 있는</option>
-            <option value="no_date">📅 날짜 없는 사진</option><option value="sensitive">🔒 민감 사진</option><option value="hidden">🙈 숨김 사진</option>
+            <option value="no_date">📅 날짜 없는 사진</option>{% if is_admin_user %}<option value="sensitive">🔒 민감 사진</option><option value="hidden">🙈 숨김 사진</option>{% endif %}
             <option value="missing">🔌 로컬에 없는 파일 (Disconnected)</option>
           </select>
           <select id="photoTag" onchange="onPhotoTagSelectChange()" title="LLM 분석 키워드 · 인물 이름"><option value="">모든 키워드</option></select>
@@ -2745,6 +2751,7 @@
       <button type="button" onclick="bulkLikeSelected()" title="고른 사진 모두 좋아요">👍 좋아요</button>
       <button type="button" onclick="bulkDislikeSelected()" title="고른 사진 모두 비추천">👎 비추천</button>
       <button type="button" onclick="bulkTagSelected()" title="고른 사진에 태그 붙이기·떼기">🏷 태그</button>
+      {% if is_admin_user %}
       <span id="photoSelAdmin" style="display:contents;">
         <button type="button" onclick="shareSelectedPhotos()">📤 보내기</button>
         <button type="button" onclick="markSelectedPhotos(true)">🔒 민감</button>
@@ -2753,6 +2760,7 @@
         <button type="button" onclick="markSelectedHidden(false)" title="숨김 해제">👁 숨김 해제</button>
         <button type="button" class="danger" onclick="bulkDeleteSelected()">🗑 삭제</button>
       </span>
+      {% endif %}
       <button type="button" onclick="clearPhotoSelection()" title="선택 해제">✕</button>
     </div>
 
@@ -3293,7 +3301,7 @@
 
   // 비밀번호 창은 관리자 로그인 하나만 받습니다 (민감 사진 2차 비밀번호는 없앴습니다)
   const PASSWORD_KINDS = {
-    admin: { title: '관리자 로그인', text: 'Settings, 숨김 콘텐츠, 사진 관리에 관리자 아이디·비밀번호가 필요합니다.',
+    admin: { title: '관리자 로그인', text: '설정, 콘텐츠 정리, 사진 관리에 관리자 아이디·비밀번호가 필요합니다.',
       label: '관리자 비밀번호', submit: '로그인', autocomplete: 'off', url: '/api/admin/login' },
   };
   let passwordKind = 'admin';
@@ -3339,7 +3347,7 @@
       if (photoState.admin) return true;
       staleAdmin = true;   // 화면은 관리자였는데 서버 세션은 이미 끝났음
     }
-    const ok = await adminLogin(text || '관리자 로그인이 필요합니다. 사진의 회전·이름 변경·폴더 이동·민감 지정·삭제·텔레그램 보내기·AI 분석은 관리자만 할 수 있습니다.');
+    const ok = await adminLogin(text || '관리자 로그인이 필요합니다. 사진의 회전·이름 변경·폴더 이동·삭제·텔레그램 보내기·AI 분석은 관리자만 할 수 있습니다.');
     if (!ok) {
       if (staleAdmin) onPhotoAdminLost();
       return false;
@@ -3699,6 +3707,28 @@
     }
   }
 
+  // LLM 서버 Health Check: 마지막 요청 성공·응답 끊김 시각을 상대 시간 + 절대 시각(MM-DD HH:MM:SS)으로 보여 줍니다
+  function llmHealthTimeText(iso) {
+    if (!iso) return '기록 없음';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return String(iso);
+    const diff = Math.max(0, Math.round((Date.now() - d.getTime()) / 1000));
+    const rel = diff < 60 ? '방금 전' : diff < 3600 ? `${Math.floor(diff / 60)}분 전`
+      : diff < 86400 ? `${Math.floor(diff / 3600)}시간 전` : `${Math.floor(diff / 86400)}일 전`;
+    const pad = (n) => String(n).padStart(2, '0');
+    const abs = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    return `${rel} (${abs})`;
+  }
+
+  function llmHealthTimesHtml(h) {
+    if (!h) return '';
+    const src = (s) => (s ? ` · ${s}` : '');
+    return '<div class="health-detail llm-health-times">' +
+      `<div>마지막 요청 성공: ${escapeHtml(llmHealthTimeText(h.last_success_at))}${escapeHtml(src(h.last_success_source))}</div>` +
+      `<div>마지막 응답 끊김: ${escapeHtml(llmHealthTimeText(h.last_disconnect_at))}${escapeHtml(src(h.last_disconnect_source))}</div>` +
+      '</div>';
+  }
+
   async function loadHealth() {   // Settings 탭: 관리자라 항상 바로 검사합니다
     const grid = document.getElementById('healthGrid');
     const checkedAt = document.getElementById('healthCheckedAt');
@@ -3737,6 +3767,7 @@
               </span>
             </h3>
             <div class="health-detail">${escapeHtml(service.detail || '')}</div>
+            ${service.llm_health ? llmHealthTimesHtml(service.llm_health) : ''}
           </div>
           ${links}${buttons}
         </article>
@@ -4150,8 +4181,11 @@
       list.innerHTML = services.map((s) => {
         const bad = s.status === 'unhealthy';
         const note = s.short || notes[s.status] || s.status;
+        const llmNote = s.llm_health
+          ? ` · 마지막 성공 ${llmHealthTimeText(s.llm_health.last_success_at)} · 마지막 끊김 ${llmHealthTimeText(s.llm_health.last_disconnect_at)}`
+          : '';
         return `<li class="${bad ? 'bad' : ''}" title="${escapeHtml(s.detail || '')}"><span class="office-dot ${escapeHtml(s.status)}"></span>
-          <span><b>${escapeHtml(s.name)}</b> ${escapeHtml(note)}${!s.short && (bad || s.status === 'warning') && s.detail ? ` · ${escapeHtml(s.detail)}` : ''}</span></li>`;
+          <span><b>${escapeHtml(s.name)}</b> ${escapeHtml(note)}${!s.short && (bad || s.status === 'warning') && s.detail ? ` · ${escapeHtml(s.detail)}` : ''}${llmNote ? `<span class="llm-health-inline">${escapeHtml(llmNote.replace(/^ · /, ''))}</span>` : ''}</span></li>`;
       }).join('');
     } catch (e) {
       summary.textContent = '';
@@ -4884,7 +4918,7 @@
       : `<button type="button" onclick="generateDaySummary()">${d.summary ? '🔄 다시 요약' : '✨ 요약 생성'}</button>`;
     box.innerHTML = body + (message ? `<p style="color:#b91c1c;">${escapeHtml(message)}</p>` : '') + stale +
       `<div>${btn} <span class="day-summary-meta">${escapeHtml(meta)}</span></div>` +
-      '<p class="day-summary-meta" style="margin-left:0;margin-top:6px;">그날 사진 중 민감 사진은 빼고, AI 설명·태그·시각·위치를 보고 만듭니다.</p>';
+      '<p class="day-summary-meta" style="margin-left:0;margin-top:6px;">그날 사진의 AI 설명·태그·시각·위치를 보고 만듭니다.</p>';
   }
 
   async function generateDaySummary() {
@@ -5069,6 +5103,11 @@
   async function loadDayHiddenStatus() {
     const date = dayState.date;
     if (!date) return;
+    if (!photoState.admin) {   // 숨김 사진 기능은 관리자에게만 보이고 요청도 보내지 않습니다
+      dayState.dayHidden = null;
+      renderDayHiddenControls();
+      return;
+    }
     try {
       const data = await readApiJson(await fetch(`/api/photos/day-hidden-count?day=${date}`));
       if (dayState.date !== date) return;
@@ -5085,10 +5124,11 @@
     if (!bar) return;
     const d = dayState.dayHidden || {};
     const admin = photoState.admin;
-    const visible = Number(d.visible_count || 0);
+    const visible = admin ? Number(d.visible_count || 0) : 0;
     const hidden = admin ? Number(d.hidden_count || 0) : 0;
     const viewing = admin && !!dayState.showHidden;
     const parts = [];
+    if (!admin) { bar.innerHTML = ''; bar.style.display = 'none'; return; }
     // 숨김/숨김 해제는 상태별 단일 버튼: 숨김 사진이 있으면 '전체 숨김 해제' 하나만, 없으면 '그날 전체 숨김' 하나만 보입니다
     if (admin && hidden > 0) {
       parts.push(`<span class="day-hidden-info">🙈 숨김 사진 ${hidden.toLocaleString()}장</span>`);
@@ -5844,8 +5884,10 @@
     window.dashboardAdminAuthenticated = photoState.admin;
     window._adminStatusLoaded = true;   // 첫 상태 확인이 끝났는지 (로드 직후 Settings 클릭 레이스 방지)
     document.getElementById('homeHealthRefresh').style.display = photoState.admin ? '' : 'none';
-    document.getElementById('photoAdminBar').style.display = photoState.admin ? 'inline-flex' : 'none';
-    document.getElementById('photoAdminLoginBtn').style.display = photoState.admin ? 'none' : '';
+    const adminBar = document.getElementById('photoAdminBar');
+    if (adminBar) adminBar.style.display = photoState.admin ? 'inline-flex' : 'none';
+    const adminLoginBtn = document.getElementById('photoAdminLoginBtn');
+    if (adminLoginBtn) adminLoginBtn.style.display = photoState.admin ? 'none' : '';
     // 아래 두 버튼은 관리자에게만 있는 사진 관리 화면 안에 있습니다 (일반 사용자는 없음)
     const manageAdminBtn = document.getElementById('photoManageAdminBtn');
     if (manageAdminBtn) manageAdminBtn.style.display = photoState.admin ? 'none' : '';
@@ -6546,7 +6588,7 @@
     const disconnectedBadge = disconnected
       ? `<span class="photo-disconnected-badge" title="${disconnectedTitle}">🔌 Disconnected</span>`
       : (missingN > 0 ? `<span class="photo-missing-inline-badge" title="사라진 파일 ${missingN}개 · 다른 사본은 연결되어 있습니다">⚠ ${missingN}</span>` : '');
-    const badge = (item.hidden ? `<span class="photo-hidden-badge" title="숨김 사진">🙈</span>` : '') +
+    const badge = (photoState.admin && item.hidden ? `<span class="photo-hidden-badge" title="숨김 사진">🙈</span>` : '') +
       disconnectedBadge +
       (item.media_type === 'video' ? `<span class="photo-video-badge">▶ ${formatDuration(item.duration)}</span>` : '') +
       (item.file_count > 1 ? `<span class="photo-badge">${item.file_count}곳</span>` : '') +
@@ -7180,7 +7222,8 @@
     document.body.classList.toggle('selecting', n > 1);
     document.body.classList.toggle('selecting-one', n === 1);
     document.getElementById('photoSelCount').textContent = `${n.toLocaleString()}장 선택`;
-    document.getElementById('photoSelAdmin').style.display = photoState.admin ? 'contents' : 'none';
+    const selAdmin = document.getElementById('photoSelAdmin');
+    if (selAdmin) selAdmin.style.display = photoState.admin ? 'contents' : 'none';
   }
 
   function visiblePhotoCells() {

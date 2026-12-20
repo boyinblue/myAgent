@@ -391,8 +391,9 @@ class SensitiveReviewApiTest(unittest.TestCase):
         # 비관리자: 민감 사진은 목록·상세·이미지 어디에도 없고, 민감 필터는 403 admin_required
         self.make_admin(False)
         status = self.call("get", "/api/admin/status").get_json()
-        self.assertFalse(status["sensitive_unlocked"])
-        self.assertEqual(status["sensitive_seconds_left"], 0)
+        # 비관리자 응답에는 민감 사진 기능을 알 수 있는 상태 필드를 넣지 않습니다
+        for key in ("sensitive_unlocked", "sensitive_configured", "sensitive_seconds_left"):
+            self.assertNotIn(key, status)
         ids = [it["id"] for it in self.call("get", "/api/photos?per_page=60").get_json()["items"]]
         self.assertEqual(ids, [normal["id"]])
         ids = [it["id"] for it in self.call("get", "/api/photos?show_sensitive=1&per_page=60").get_json()["items"]]

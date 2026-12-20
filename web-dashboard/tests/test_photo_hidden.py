@@ -215,7 +215,7 @@ class PhotoHiddenApiTest(unittest.TestCase):
         self.make_admin(False)
         ids, data = self.ids_in_list()
         self.assertEqual({it["id"] for it in data["items"]}, {v1["id"], v2["id"], other["id"]})
-        self.assertTrue(all(it["hidden"] is False for it in data["items"]))
+        self.assertTrue(all("hidden" not in it for it in data["items"]))   # 비관리자 응답에 숨김 힌트 없음
         self.assertEqual(data["total"], 3)
 
         facets = self.call("get", "/api/photos/facets").get_json()

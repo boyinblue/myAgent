@@ -694,13 +694,13 @@ def _photo_summaries(conn, rows, admin, weights=None, cfg=None):
             "liked": bool(row["liked"]),
             "disliked": bool(row["disliked"]),
             "low_priority": bool(row["low_priority"]),
-            "hidden": bool(row["hidden"]),
             "media_type": row["media_type"],
             "duration": row["duration"],
             "label": _label_from(notes.get(row["sha256"]), label_rel, tags.get(row["sha256"])),
         }
         if admin:
             item["sensitive"] = bool(row["sensitive"])
+            item["hidden"] = bool(row["hidden"])
         if row["id"] in weights:
             item["weight"] = round(weights[row["id"]], 6)
         items.append(item)
@@ -1459,7 +1459,6 @@ def api_photo_detail(photo_id):
         detail = {k: row[k] for k in row.keys() if k not in ("exif_json", "sensitive", "hidden")}
         detail["liked"] = bool(row["liked"])
         detail["disliked"] = bool(row["disliked"])
-        detail["hidden"] = bool(row["hidden"])
         # 달력·하루 보기에서 이 사진이 들어가는 날짜 (모르면 null)
         detail["day"] = conn.execute(f"SELECT {pix.PHOTO_DAY_SQL} FROM photos p WHERE p.id = ?", (photo_id,)).fetchone()[0]
         try:
@@ -1528,6 +1527,7 @@ def api_photo_detail(photo_id):
         detail["ai"] = ai
         if _auth["is_admin"]():
             detail["sensitive"] = bool(row["sensitive"])
+            detail["hidden"] = bool(row["hidden"])
         return jsonify(detail)
     finally:
         conn.close()

@@ -35,6 +35,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import photo_index as pix  # noqa: E402
 import photo_ai  # noqa: E402
+import llm_health  # noqa: E402  LLM 서버 마지막 성공·끊김 기록
 
 EMBEDDING_DIM = 512
 EMBEDDING_BYTES = EMBEDDING_DIM * 4
@@ -553,11 +554,17 @@ def detect_faces_remote(image_bytes, base_url, timeout=120, token=None, min_scor
     if tok:
         headers["Authorization"] = f"Bearer {tok}"
     payload = {"image_base64": base64.b64encode(image_bytes).decode("ascii"), "min_score": float(min_score)}
+    started = time.monotonic()
     try:
         resp = requests.post(url, json=payload, headers=headers, timeout=timeout)
     except requests.RequestException as exc:
+        llm_health.record_disconnect("faces", f"{type(exc).__name__}: {exc}")
         raise FaceRemoteError(f"LLM Dashboard 에 연결하지 못했습니다 ({url}): {type(exc).__name__}", fatal=True)
-    return _parse_detect_response(resp.status_code, resp.text)
+    if resp.status_code >= 500:
+        llm_health.record_disconnect("faces", f"HTTP {resp.status_code}: {resp.text[:160]}")
+    result = _parse_detect_response(resp.status_code, resp.text)
+    llm_health.record_success("faces", latency_ms=(time.monotonic() - started) * 1000)
+    return result
 
 
 def _detect_faces_urllib(image_bytes, url, timeout, token, min_score):
@@ -570,12 +577,20 @@ def _detect_faces_urllib(image_bytes, url, timeout, token, min_score):
     if tok:
         headers["Authorization"] = f"Bearer {tok}"
     req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    started = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return _parse_detect_response(resp.status, resp.read().decode("utf-8", "replace"))
+            result = _parse_detect_response(resp.status, resp.read().decode("utf-8", "replace"))
+            llm_health.record_success("faces", latency_ms=(time.monotonic() - started) * 1000)
+            return result
     except urllib.error.HTTPError as exc:
-        return _parse_detect_response(exc.code, exc.read().decode("utf-8", "replace"))
+        if exc.code >= 500:
+            llm_health.record_disconnect("faces", f"HTTP {exc.code}")
+        result = _parse_detect_response(exc.code, exc.read().decode("utf-8", "replace"))
+        llm_health.record_success("faces", latency_ms=(time.monotonic() - started) * 1000)
+        return result
     except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        llm_health.record_disconnect("faces", f"{type(exc).__name__}: {exc}")
         raise FaceRemoteError(f"LLM Dashboard 에 연결하지 못했습니다 ({url}): {type(exc).__name__}", fatal=True)
 
 
@@ -618,6 +633,7 @@ def remote_engine_status(base_url, timeout=1.5, token=None):
         resp = requests.get(url, headers=headers, timeout=timeout)
         status, text = resp.status_code, resp.text
     except Exception as exc:
+        llm_health.record_disconnect("faces_status", f"{type(exc).__name__}: {exc}")
         return {"reachable": False, "available": False, "loaded": False,
                 "error": f"연결하지 못했습니다: {type(exc).__name__}"}
     try:
@@ -625,6 +641,8 @@ def remote_engine_status(base_url, timeout=1.5, token=None):
     except ValueError:
         data = None
     if status >= 400:
+        if status >= 500:
+            llm_health.record_disconnect("faces_status", f"HTTP {status}")
         detail = text[:200] if text else f"HTTP {status}"
         if isinstance(data, dict):
             detail = data.get("detail") or data.get("error") or detail
