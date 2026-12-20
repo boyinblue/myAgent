@@ -16,6 +16,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -78,6 +79,12 @@ class HiddenFolderRulesCoreTest(unittest.TestCase):
         tags = {(r["tag"], r["source"]) for r in self.conn.execute(
             "SELECT tag, source FROM photo_tags WHERE sha256 = ?", (sha,))}
         return (None if row is None else (int(row["hidden"] or 0), int(row["sensitive"] or 0))), tags
+
+    def flag_row(self, sha):
+        row = self.conn.execute(
+            "SELECT hidden, sensitive, low_priority FROM photo_flags WHERE sha256 = ?", (sha,)).fetchone()
+        return None if row is None else (int(row["hidden"] or 0), int(row["sensitive"] or 0),
+                                        int(row["low_priority"] or 0))
 
     def apply_logs(self):
         return self.conn.execute("SELECT * FROM photo_auto_log WHERE action = 'auto_hide_folder_rule'").fetchall()
@@ -211,6 +218,96 @@ class HiddenFolderRulesCoreTest(unittest.TestCase):
         pix.apply_hidden_folder_rules(self.conn)
         self.assertEqual(self.hidden_tags(q["sha256"]), (None, set()))
 
+    def test_actions_hide_low_priority_tag_only_apply_and_idempotent(self):
+        low = self.add_photo("2026/12/folder_alpha/IMG_1.JPG")
+        hidden = self.add_photo("2026/12/demo_trip/IMG_2.JPG")
+        tagged = self.add_photo("2026/12/sample_event/IMG_3.JPG")
+        pix.add_hidden_folder_rule(self.conn, "folder_alpha", action="low_priority")
+        pix.add_hidden_folder_rule(self.conn, "demo_trip", action="hide")
+        pix.add_hidden_folder_rule(self.conn, "sample_event", action="tag_only")
+        rules = {r["keyword"]: r["action"] for r in pix.list_hidden_folder_rules(self.conn)}
+        self.assertEqual(rules, {"folder_alpha": "low_priority", "demo_trip": "hide",
+                                 "sample_event": "tag_only"})
+        res = pix.apply_hidden_folder_rules(self.conn)
+        self.assertEqual((res["rules_checked"], res["matched_photos"], res["tagged"], res["hidden"],
+                          res["deprioritized"], res["already_done"]), (3, 3, 3, 1, 1, 0))
+        self.assertEqual(self.flag_row(low["sha256"]), (0, 0, 1))     # 숨김 아님, 우선순위만 낮춤
+        self.assertEqual(self.flag_row(hidden["sha256"]), (1, 0, 0))  # 숨김
+        self.assertIsNone(self.flag_row(tagged["sha256"]))          # 태그만 — 사진 상태는 그대로
+        for p, kw in ((low, "folder_alpha"), (hidden, "demo_trip"), (tagged, "sample_event")):
+            tags = {(r["tag"], r["source"]) for r in self.conn.execute(
+                "SELECT tag, source FROM photo_tags WHERE sha256 = ?", (p["sha256"],))}
+            self.assertEqual(tags, {(kw, "user")})
+        log_actions = {r["action"] for r in self.conn.execute("SELECT action FROM photo_auto_log")}
+        self.assertEqual(log_actions, {"auto_low_priority_folder_rule", "auto_hide_folder_rule", "auto_tag_folder_rule"})
+        second = pix.apply_hidden_folder_rules(self.conn)
+        self.assertEqual((second["tagged"], second["hidden"], second["deprioritized"], second["already_done"]),
+                         (0, 0, 0, 3))
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM photo_auto_log").fetchone()[0], 3)
+
+    def test_low_priority_dry_run_reports_deprioritized_without_flag(self):
+        p = self.add_photo("2026/12/folder_alpha/IMG_1.JPG")
+        pix.add_hidden_folder_rule(self.conn, "folder_alpha", action="low_priority")
+        res = pix.apply_hidden_folder_rules(self.conn, dry_run=True)
+        self.assertEqual((res["matched_photos"], res["tagged"], res["hidden"], res["deprioritized"],
+                          res["already_done"]), (1, 1, 0, 1, 0))
+        self.assertTrue(res["samples"][0]["would_deprioritize"])
+        self.assertFalse(res["samples"][0]["would_hide"])
+        self.assertEqual(self.flag_row(p["sha256"]), None)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM photo_auto_log").fetchone()[0], 0)
+
+    def test_update_rule_action_and_revert_previous_action(self):
+        p = self.add_photo("2026/12/demo_trip/IMG_1.JPG")
+        _, rid, _ = pix.add_hidden_folder_rule(self.conn, "demo_trip", action="hide")
+        pix.apply_hidden_folder_rules(self.conn)
+        self.assertEqual(self.flag_row(p["sha256"]), (1, 0, 0))
+        updated = pix.update_hidden_folder_rule(self.conn, rid, action="low_priority")
+        self.assertEqual(updated["action"], "low_priority")
+        rev = pix.revert_hidden_rule_action(self.conn, rid, "demo_trip", "hide", "low_priority")
+        self.assertEqual(rev["unhidden"], 1)
+        res = pix.apply_hidden_folder_rules(self.conn, keyword="demo_trip")
+        self.assertEqual((res["hidden"], res["deprioritized"], res["tagged"]), (0, 1, 0))
+        self.assertEqual(self.flag_row(p["sha256"]), (0, 0, 1))
+        updated = pix.update_hidden_folder_rule(self.conn, rid, action="tag_only")
+        self.assertEqual(updated["action"], "tag_only")
+        rev = pix.revert_hidden_rule_action(self.conn, rid, "demo_trip", "low_priority", "tag_only")
+        self.assertEqual(rev["restored_priority"], 1)
+        self.assertEqual(self.flag_row(p["sha256"]), (0, 0, 0))
+        self.assertIsNone(pix.update_hidden_folder_rule(self.conn, 99999, action="hide"))
+        for bad in ("bogus", "", 1):
+            with self.assertRaises(ValueError):
+                pix.normalize_hidden_action(bad)
+
+    def test_revert_hidden_respects_other_hide_rule_matching_same_photo(self):
+        p = self.add_photo("2026/12/demo_trip/sample_event/IMG_1.JPG")
+        _, rid, _ = pix.add_hidden_folder_rule(self.conn, "demo_trip", action="hide")
+        pix.add_hidden_folder_rule(self.conn, "sample_event", action="hide")
+        pix.apply_hidden_folder_rules(self.conn)
+        self.assertEqual(self.flag_row(p["sha256"])[0], 1)
+        rev = pix.revert_hidden_rule_action(self.conn, rid, "demo_trip", "hide", "low_priority")
+        self.assertEqual(rev["unhidden"], 0)
+        self.assertEqual(self.flag_row(p["sha256"])[0], 1)
+
+    def test_migration_adds_action_and_low_priority_columns_to_old_schema(self):
+        path = self.root / "old_rules.db"
+        old_schema = re.sub(r"^.*low_priority INTEGER DEFAULT 0.*\n", "", pix.SCHEMA, flags=re.M)
+        old_schema = re.sub(r"^.*action TEXT NOT NULL DEFAULT 'hide'.*\n", "", old_schema, flags=re.M)
+        conn = sqlite3.connect(path)
+        try:
+            conn.executescript(old_schema)
+            conn.execute("INSERT INTO hidden_folder_rules (keyword, tag, enabled, created_at) "
+                         "VALUES ('folder_alpha', NULL, 1, ?)", (pix.now_iso(),))
+            conn.commit()
+            self.assertNotIn("action", {r[1] for r in conn.execute("PRAGMA table_info(hidden_folder_rules)")})
+            self.assertNotIn("low_priority", {r[1] for r in conn.execute("PRAGMA table_info(photo_flags)")})
+            pix.migrate(conn)
+            self.assertIn("action", {r[1] for r in conn.execute("PRAGMA table_info(hidden_folder_rules)")})
+            self.assertIn("low_priority", {r[1] for r in conn.execute("PRAGMA table_info(photo_flags)")})
+            row = conn.execute("SELECT keyword, action FROM hidden_folder_rules WHERE keyword = 'folder_alpha'").fetchone()
+            self.assertEqual(tuple(row), ("folder_alpha", "hide"))
+        finally:
+            conn.close()
+
     def test_keyword_normalization_rejects_bad_input(self):
         self.assertEqual(pix.parse_hidden_keywords(" 키워드1, 키워드2 , 키워드1 "), ["키워드1", "키워드2"])
         self.assertEqual(pix.parse_hidden_keywords(["샘플그룹, 테스트폴더A", "비공개행사"]),
@@ -334,6 +431,15 @@ class HiddenFolderRulesApiTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def flag_row(self, sha):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT hidden, sensitive, low_priority FROM photo_flags WHERE sha256 = ?", (sha,)).fetchone()
+            return None if row is None else tuple(int(v or 0) for v in row)
+        finally:
+            conn.close()
+
     def test_all_endpoints_require_admin(self):
         p = self.add_photo("2024/샘플그룹/IMG_1.JPG")
         # DB 에 규칙이 하나 있어도 비관리자는 목록조차 볼 수 없습니다
@@ -344,6 +450,7 @@ class HiddenFolderRulesApiTest(unittest.TestCase):
         checks = [
             ("get", "/api/photos/hidden-rules", {}),
             ("post", "/api/photos/hidden-rules", {"json": {"keyword": "테스트폴더A"}}),
+            ("patch", "/api/photos/hidden-rules/1", {"json": {"action": "low_priority"}}),
             ("delete", "/api/photos/hidden-rules/1", {}),
             ("post", "/api/photos/hidden-rules/apply", {"json": {"dry_run": True}}),
         ]
@@ -461,6 +568,98 @@ class HiddenFolderRulesApiTest(unittest.TestCase):
         self.assertEqual(ids, [visible["id"]])
         self.assertNotIn(p["id"], ids)
 
+    def test_post_action_low_priority_and_tag_only(self):
+        low = self.add_photo("2024/folder_alpha/IMG_1.JPG")
+        tagged = self.add_photo("2024/sample_event/IMG_2.JPG")
+        self.make_admin(True)
+        resp = self.call("post", "/api/photos/hidden-rules",
+                         json={"keywords": ["folder_alpha"], "action": "low_priority", "apply_now": True})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:300])
+        data = resp.get_json()
+        self.assertEqual(data["rules"][0]["action"], "low_priority")
+        self.assertEqual((data["apply"]["tagged"], data["apply"]["hidden"], data["apply"]["deprioritized"]),
+                         (1, 0, 1))
+        self.assertEqual(self.flag_row(low["sha256"]), (0, 0, 1))
+        resp = self.call("post", "/api/photos/hidden-rules",
+                         json={"keyword": "sample_event", "action": "tag_only", "apply_now": True})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:300])
+        data = resp.get_json()
+        self.assertEqual(data["rules"][1]["action"], "tag_only")
+        self.assertEqual((data["apply"]["hidden"], data["apply"]["deprioritized"]), (0, 0))
+        self.assertIsNone(self.flag_row(tagged["sha256"]))
+        self.assertEqual(self.get_row(tagged["sha256"])[1], {("sample_event", "user")})
+        for bad in ("bogus", "", 1):
+            resp = self.call("post", "/api/photos/hidden-rules", json={"keyword": "folder_alpha", "action": bad})
+            self.assertEqual(resp.status_code, 400, f"{bad!r} → {resp.status_code}")
+
+    def test_patch_action_change_reverts_previous_effect_and_applies(self):
+        p = self.add_photo("2024/demo_trip/IMG_1.JPG")
+        self.make_admin(True)
+        data = self.call("post", "/api/photos/hidden-rules",
+                         json={"keyword": "demo_trip", "apply_now": True}).get_json()
+        rid = data["rules"][0]["id"]
+        self.assertEqual(self.flag_row(p["sha256"]), (1, 0, 0))
+        # hide → low_priority: 예전 자동 숨김을 풀고 우선순위 낮춤으로 바꿉니다
+        resp = self.call("patch", f"/api/photos/hidden-rules/{rid}", json={"action": "low_priority"})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:300])
+        out = resp.get_json()
+        self.assertEqual(out["action"], "low_priority")
+        self.assertEqual(out["reverted"]["unhidden"], 1)
+        self.assertEqual((out["apply"]["hidden"], out["apply"]["deprioritized"], out["apply"]["tagged"]),
+                         (0, 1, 0))
+        self.assertEqual(self.flag_row(p["sha256"]), (0, 0, 1))
+        # 숨김이 풀려서 기본 사진 목록에 다시 보입니다
+        ids = [it["id"] for it in self.call("get", "/api/photos").get_json()["items"]]
+        self.assertIn(p["id"], ids)
+        # low_priority → tag_only: 우선순위 낮춤만 되돌립니다
+        out = self.call("patch", f"/api/photos/hidden-rules/{rid}", json={"action": "tag_only"}).get_json()
+        self.assertEqual(out["reverted"]["restored_priority"], 1)
+        self.assertEqual(self.flag_row(p["sha256"]), (0, 0, 0))
+        self.assertEqual(out["rules"][0]["action"], "tag_only")
+        # tag_only → hide: 다시 숨깁니다
+        out = self.call("patch", f"/api/photos/hidden-rules/{rid}", json={"action": "hide"}).get_json()
+        self.assertEqual(out["apply"]["hidden"], 1)
+        self.assertEqual(self.flag_row(p["sha256"]), (1, 0, 0))
+        for bad in ({}, {"action": "bogus"}, {"action": 1}, {"enabled": "yes"}):
+            resp = self.call("patch", f"/api/photos/hidden-rules/{rid}", json=bad)
+            self.assertEqual(resp.status_code, 400, f"{bad!r} → {resp.status_code}")
+        resp = self.call("patch", "/api/photos/hidden-rules/99999", json={"action": "hide"})
+        self.assertEqual(resp.status_code, 404)
+
+    def test_low_priority_lowers_weight_random_and_days_cover_without_hiding(self):
+        low = self.add_photo("2024/folder_alpha/IMG_1.JPG")
+        normal = self.add_photo("2024/other/IMG_2.JPG")
+        self.make_admin(True)
+        resp = self.call("post", "/api/photos/hidden-rules",
+                         json={"keyword": "folder_alpha", "action": "low_priority", "apply_now": True})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:300])
+        self.assertEqual(self.flag_row(low["sha256"]), (0, 0, 1))
+        # 숨겨지지 않고 기본 목록에 보입니다
+        items = self.call("get", "/api/photos").get_json()["items"]
+        self.assertEqual({it["id"] for it in items}, {low["id"], normal["id"]})
+        # ⭐ 선호순: 일반 사진이 우선순위 낮춤 사진보다 앞, 점수도 더 높습니다
+        data = self.call("get", "/api/photos?sort=weight").get_json()
+        self.assertEqual([it["id"] for it in data["items"]], [normal["id"], low["id"]])
+        self.assertFalse(data["items"][0]["low_priority"])
+        self.assertTrue(data["items"][1]["low_priority"])
+        self.assertGreater(data["items"][0]["weight"], data["items"][1]["weight"])
+        # 🔀 섞어서: 씨앗이 달라도 한 장만 고르면 우선순위 낮춤 사진보다 일반 사진이 먼저 나옵니다
+        for seed in (1, 7, 42, 999):
+            data = self.call("get", f"/api/photos?sort=random&per_page=1&seed={seed}").get_json()
+            self.assertEqual(data["items"][0]["id"], normal["id"], f"seed={seed}")
+        # 📅 하루씩 보기 대표 사진: 우선순위 낮춤 사진이 인물 태그·선명도가 높아도 일반 사진을 고릅니다
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute("UPDATE photos SET sharpness = 900 WHERE id = ?", (low["id"],))
+            conn.execute("UPDATE photos SET sharpness = 10 WHERE id = ?", (normal["id"],))
+            conn.execute("INSERT OR REPLACE INTO photo_tags (sha256, tag, source) VALUES (?, '인물', 'ai')",
+                         (low["sha256"],))
+            conn.commit()
+        finally:
+            conn.close()
+        days = self.call("get", "/api/photos/days?from=2026-12-18&to=2026-12-18").get_json()
+        self.assertEqual(days["days"][0]["cover"], normal["id"])
+
     # ---- scan 자동 적용 훅 ----
 
     def test_scan_applies_enabled_rules_and_never_fails_scan(self):
@@ -540,6 +739,28 @@ class HiddenFolderRulesTemplateTest(unittest.TestCase):
         body = TEMPLATE[start:TEMPLATE.index("async function loadHiddenRules()", start)]
         self.assertIn("${escapeHtml(r.keyword)}", body)
         self.assertNotIn("${r.keyword}", body)
+
+    def test_action_selector_and_inline_action_change_wiring(self):
+        html = TEMPLATE
+        start = html.index('id="photoHiddenRulesBox"')
+        box_html = html[start:html.index('<!-- 🛡️ 민감 사진 검토', start)]
+        for needle in ('🏷 폴더 키워드 · 태그 노출 규칙', 'id="photoHiddenRulesAction"',
+                       '<option value="low_priority" selected>⬇ 우선순위 낮춤 (태그 + 뒤로 밀기)</option>',
+                       '<option value="hide">🙈 숨김 (태그 + 숨김 처리)</option>',
+                       '<option value="tag_only">🏷 태그만 등록</option>'):
+            self.assertIn(needle, box_html, f"규칙 카드에 {needle!r} 가 없습니다")
+        for needle in ("HIDDEN_RULE_ACTIONS", "hiddenRuleActionLabel", "hiddenRuleActionOptionsHtml",
+                       "function changeHiddenRuleAction(", "method: 'PATCH'",
+                       "photo-hidden-rule-action", "changeHiddenRuleAction(${Number(r.id)}, this.value, this)",
+                       "body = { keyword, action, apply_now: !!applyNow }",
+                       "hiddenRuleActionLabel(data.action)",
+                       "auto_low_priority_folder_rule", "auto_tag_folder_rule"):
+            self.assertIn(needle, TEMPLATE, f"템플릿에 {needle!r} 가 없습니다")
+        # 규칙 동작은 정해진 값만 드롭다운에 그립니다
+        start_js = TEMPLATE.index("const HIDDEN_RULE_ACTIONS = [")
+        const_body = TEMPLATE[start_js:TEMPLATE.index("function hiddenRuleActionLabel(", start_js)]
+        for action in ("hide", "low_priority", "tag_only"):
+            self.assertIn(action, const_body)
 
     def test_main_script_passes_esprima(self):
         import esprima

@@ -274,6 +274,7 @@ CREATE TABLE IF NOT EXISTS photo_flags (
     rotation INTEGER DEFAULT 0,         -- 보여줄 때 시계 방향으로 더 돌릴 각도 (0/90/180/270). 원본 파일은 그대로
     liked INTEGER DEFAULT 0,            -- 좋아요(👍 엄지척)
     disliked INTEGER DEFAULT 0,         -- 비추천(👎). liked 와 서로 배타적 (한쪽을 누르면 다른 쪽은 0)
+    low_priority INTEGER DEFAULT 0,     -- 1이면 노출 우선순위 낮춤 (폴더 키워드 규칙 low_priority · 숨김과 별개)
     note TEXT,                          -- 사람이 쓴 설명 (대시보드 사진 보기에서 입력)
     view_count INTEGER DEFAULT 0,       -- 사진 목록에서 노출된 횟수 (선호도 가중치)
     click_count INTEGER DEFAULT 0,      -- 상세보기를 연 횟수 (선호도 가중치)
@@ -371,13 +372,15 @@ CREATE TABLE IF NOT EXISTS photo_auto_log (
     detail TEXT NOT NULL DEFAULT ''
 );
 
--- 🙈 폴더 키워드 자동 숨김 규칙 (관리자 전용 · 이 기기의 로컬 DB 에만 저장, Git 에 올리지 않음).
+-- 🏷 폴더 키워드 규칙 (관리자 전용 · 이 기기의 로컬 DB 에만 저장, Git 에 올리지 않음).
 -- photo_files.rel_path 의 폴더 부분(파일 이름 제외)에 keyword 가 들어 있으면
--- 태그(tag 가 없으면 keyword 그대로, source='user')를 붙이고 photo_flags.hidden = 1 로 표시합니다.
+-- 태그(tag 가 없으면 keyword 그대로, source='user')를 붙이고 action 에 따라 처리합니다.
+-- action: hide(숨김) | low_priority(노출 우선순위 낮춤) | tag_only(태그만 등록)
 CREATE TABLE IF NOT EXISTS hidden_folder_rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     keyword TEXT UNIQUE NOT NULL,
     tag TEXT,                           -- NULL 이면 keyword 그대로 태그로 사용
+    action TEXT NOT NULL DEFAULT 'hide',  -- hide | low_priority | tag_only
     enabled INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
 );
@@ -508,6 +511,7 @@ def record_auto_log(conn, action, target=None, detail="", photo_id=None, sha256=
 
     action: exif_fill | old_mark_sensitive | missing_delete | auto_mark_sensitive | auto_unmark_sensitive
             | restore_sensitive | manual_approve_unmark_sensitive | sensitive_to_hidden | auto_hide_folder_rule
+            | auto_low_priority_folder_rule | auto_tag_folder_rule
     target: 파일 경로("매체:상대경로")나 사진 설명 — 화면에서 무엇에 대한 기록인지 보여 줍니다.
 
     커밋은 부르는 쪽에서 합니다. 그 처리가 들어가는 같은 트랜잭션에 기록이 함께 남도록 일부러 여기서
@@ -548,7 +552,7 @@ def migrate(conn):
         if col not in cols:
             conn.execute(f"ALTER TABLE photos ADD COLUMN {col} {typ}")
     flag_cols = {r[1] for r in conn.execute("PRAGMA table_info(photo_flags)")}
-    for col in ("rotation", "liked", "disliked", "view_count", "click_count", "hidden"):
+    for col in ("rotation", "liked", "disliked", "view_count", "click_count", "hidden", "low_priority"):
         if flag_cols and col not in flag_cols:
             conn.execute(f"ALTER TABLE photo_flags ADD COLUMN {col} INTEGER DEFAULT 0")
     ai_cols = {r[1] for r in conn.execute("PRAGMA table_info(photo_ai)")}
@@ -562,6 +566,10 @@ def migrate(conn):
     if not {'photo_auto_log', 'day_summaries', 'sensitive_review_dismissed', 'auto_unmarked_dismissed',
             'people', 'photo_faces', 'gemini_usage_log', 'hidden_folder_rules'} <= tables:
         conn.executescript(SCHEMA)
+    # 예전 hidden_folder_rules 테이블에는 동작(action) 컬럼이 없으므로 기본값 'hide' 로 추가합니다.
+    rule_cols = {r[1] for r in conn.execute("PRAGMA table_info(hidden_folder_rules)")}
+    if rule_cols and "action" not in rule_cols:
+        conn.execute("ALTER TABLE hidden_folder_rules ADD COLUMN action TEXT NOT NULL DEFAULT 'hide'")
     conn.commit()
 
 
@@ -1406,15 +1414,16 @@ def _move_content_rows(conn, old_sha, new_sha, copy_only=False):
     if old_sha == new_sha:
         return
     old = conn.execute(
-        "SELECT sensitive, hidden, rotation, liked, disliked, note, view_count, click_count FROM photo_flags WHERE sha256 = ?",
+        "SELECT sensitive, hidden, low_priority, rotation, liked, disliked, note, view_count, click_count FROM photo_flags WHERE sha256 = ?",
         (old_sha,)).fetchone()
     if old:
         conn.execute(
-            """INSERT INTO photo_flags (sha256, sensitive, hidden, rotation, liked, disliked, note, view_count, click_count, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """INSERT INTO photo_flags (sha256, sensitive, hidden, low_priority, rotation, liked, disliked, note, view_count, click_count, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(sha256) DO UPDATE SET
                    sensitive = MAX(COALESCE(photo_flags.sensitive, 0), COALESCE(excluded.sensitive, 0)),
                    hidden = MAX(COALESCE(photo_flags.hidden, 0), COALESCE(excluded.hidden, 0)),
+                   low_priority = MAX(COALESCE(photo_flags.low_priority, 0), COALESCE(excluded.low_priority, 0)),
                    rotation = COALESCE(photo_flags.rotation, excluded.rotation),
                    liked = MAX(COALESCE(photo_flags.liked, 0), COALESCE(excluded.liked, 0)),
                    disliked = MAX(COALESCE(photo_flags.disliked, 0), COALESCE(excluded.disliked, 0)),
@@ -1422,8 +1431,9 @@ def _move_content_rows(conn, old_sha, new_sha, copy_only=False):
                    view_count = COALESCE(photo_flags.view_count, 0) + COALESCE(excluded.view_count, 0),
                    click_count = COALESCE(photo_flags.click_count, 0) + COALESCE(excluded.click_count, 0),
                    updated_at = excluded.updated_at""",
-            (new_sha, old["sensitive"] or 0, old["hidden"] or 0, old["rotation"] or 0, old["liked"] or 0,
-             old["disliked"] or 0, old["note"], old["view_count"] or 0, old["click_count"] or 0, now_iso()))
+            (new_sha, old["sensitive"] or 0, old["hidden"] or 0, old["low_priority"] or 0, old["rotation"] or 0,
+             old["liked"] or 0, old["disliked"] or 0, old["note"], old["view_count"] or 0, old["click_count"] or 0,
+             now_iso()))
     conn.execute(
         """INSERT INTO photo_tags (sha256, tag, source) SELECT ?, tag, source FROM photo_tags WHERE sha256 = ?
            ON CONFLICT(sha256, tag) DO UPDATE SET source =
@@ -1967,24 +1977,26 @@ def carry_flags(conn, old_photo_id, new_photo_id):
                      (new_sha, old_sha, new_sha))
         moved = True
     old = conn.execute(
-        """SELECT sensitive, hidden, liked, disliked, note, view_count, click_count FROM photo_flags
-           WHERE sha256 = ? AND (sensitive = 1 OR hidden = 1 OR liked = 1 OR disliked = 1 OR COALESCE(note, '') != ''
-                                 OR COALESCE(view_count, 0) > 0 OR COALESCE(click_count, 0) > 0)""", (old_sha,)).fetchone()
+        """SELECT sensitive, hidden, low_priority, liked, disliked, note, view_count, click_count FROM photo_flags
+           WHERE sha256 = ? AND (sensitive = 1 OR hidden = 1 OR low_priority = 1 OR liked = 1 OR disliked = 1
+                                 OR COALESCE(note, '') != '' OR COALESCE(view_count, 0) > 0
+                                 OR COALESCE(click_count, 0) > 0)""", (old_sha,)).fetchone()
     if not old:
         return moved
     conn.execute(
-        """INSERT INTO photo_flags (sha256, sensitive, hidden, liked, disliked, note, view_count, click_count, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """INSERT INTO photo_flags (sha256, sensitive, hidden, low_priority, liked, disliked, note, view_count, click_count, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(sha256) DO UPDATE SET sensitive = MAX(COALESCE(photo_flags.sensitive, 0), excluded.sensitive),
                hidden = MAX(COALESCE(photo_flags.hidden, 0), excluded.hidden),
+               low_priority = MAX(COALESCE(photo_flags.low_priority, 0), excluded.low_priority),
                liked = MAX(COALESCE(photo_flags.liked, 0), excluded.liked),
                disliked = MAX(COALESCE(photo_flags.disliked, 0), excluded.disliked),
                note = COALESCE(photo_flags.note, excluded.note),
                view_count = COALESCE(photo_flags.view_count, 0) + COALESCE(excluded.view_count, 0),
                click_count = COALESCE(photo_flags.click_count, 0) + COALESCE(excluded.click_count, 0),
                updated_at = excluded.updated_at""",
-        (new_sha, old["sensitive"] or 0, old["hidden"] or 0, old["liked"] or 0, old["disliked"] or 0, old["note"],
-         old["view_count"] or 0, old["click_count"] or 0, now_iso()))
+        (new_sha, old["sensitive"] or 0, old["hidden"] or 0, old["low_priority"] or 0, old["liked"] or 0,
+         old["disliked"] or 0, old["note"], old["view_count"] or 0, old["click_count"] or 0, now_iso()))
     return True
 
 
@@ -2250,9 +2262,10 @@ def scan_medium(conn, m, cfg, limit=0, force=False):
         try:
             if conn.execute("SELECT 1 FROM hidden_folder_rules WHERE enabled = 1 LIMIT 1").fetchone():
                 res = apply_hidden_folder_rules(conn)
-                if res["matched_photos"] or res["tagged"] or res["hidden"]:
-                    print(f"[+] 폴더 키워드 자동 숨김: 일치 {res['matched_photos']}장 · 태그 {res['tagged']}개 추가 · "
-                          f"숨김 {res['hidden']}장 처리 · 이미 처리 {res['already_done']}장", flush=True)
+                if res["matched_photos"] or res["tagged"] or res["hidden"] or res["deprioritized"]:
+                    print(f"[+] 폴더 키워드 규칙: 일치 {res['matched_photos']}장 · 태그 {res['tagged']}개 추가 · "
+                          f"숨김 {res['hidden']}장 처리 · 우선순위 낮춤 {res['deprioritized']}장 처리 · "
+                          f"이미 처리 {res['already_done']}장", flush=True)
         except Exception as exc:
             try:
                 conn.rollback()
@@ -2370,9 +2383,20 @@ def apply_day_tags(conn, date=None):
     return conn.total_changes - before
 
 
-# ---------------------------------------------------------------- 🙈 폴더 키워드 자동 숨김 규칙
+# ---------------------------------------------------------------- 🏷 폴더 키워드 규칙 (태그 + 동작 선택)
 # 사용자가 정한 키워드가 사진의 폴더 경로(파일 이름 제외)에 들어 있으면 그 키워드를 사용자 태그로 붙이고
-# 숨김 사진(photo_flags.hidden = 1)으로 표시합니다. 규칙은 이 기기의 로컬 DB 에만 저장됩니다.
+# 규칙마다 고른 동작(hide=숨김 · low_priority=노출 우선순위 낮춤 · tag_only=태그만)을 적용합니다.
+# 규칙은 이 기기의 로컬 DB 에만 저장됩니다.
+
+HIDDEN_RULE_ACTIONS = ("hide", "low_priority", "tag_only")
+HIDDEN_RULE_ACTION_LABELS = {"hide": "숨김", "low_priority": "우선순위 낮춤", "tag_only": "태그만"}
+_HIDDEN_RULE_LOG_ACTIONS = {
+    "hide": ("auto_hide_folder_rule", "폴더 규칙: {keyword}"),
+    "low_priority": ("auto_low_priority_folder_rule", "폴더 규칙(우선순위 낮춤): {keyword}"),
+    "tag_only": ("auto_tag_folder_rule", "폴더 규칙(태그만): {keyword}"),
+}
+_UNSET = object()
+
 
 def normalize_hidden_keyword(raw):
     """규칙 키워드 하나를 다듬습니다. 비었거나 제어 문자가 있으면 ValueError."""
@@ -2402,6 +2426,21 @@ def normalize_hidden_tag(raw):
     if len(tag) > 100:
         raise ValueError("태그는 100자 이하로 입력하세요")
     return tag
+
+
+def normalize_hidden_action(raw, *, default=None):
+    """규칙 동작을 다듬습니다: hide(숨김) | low_priority(노출 우선순위 낮춤) | tag_only(태그만).
+    None·빈 값이면 default 를 돌려주고, default 도 없으면 ValueError."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        if default is not None:
+            return default
+        raise ValueError("규칙 동작을 골라야 합니다")
+    if not isinstance(raw, str):
+        raise ValueError("규칙 동작은 글자여야 합니다")
+    action = raw.strip().lower()
+    if action not in HIDDEN_RULE_ACTIONS:
+        raise ValueError("규칙 동작은 hide(숨김) · low_priority(우선순위 낮춤) · tag_only(태그만) 중 하나여야 합니다")
+    return action
 
 
 def parse_hidden_keywords(raw):
@@ -2445,18 +2484,21 @@ def _hidden_rule_files(conn):
 
 def list_hidden_folder_rules(conn):
     """hidden_folder_rules 목록과 규칙별 현재 일치 사진 수(고유 사진)."""
-    rules = conn.execute("SELECT id, keyword, tag, enabled, created_at FROM hidden_folder_rules ORDER BY id").fetchall()
+    rules = conn.execute("SELECT id, keyword, tag, action, enabled, created_at FROM hidden_folder_rules ORDER BY id").fetchall()
     files = _hidden_rule_files(conn) if rules else []
     dirs = [(f["sha256"], _folder_dir_lower(f["rel_path"])) for f in files]
     out = []
     for rule in rules:
         needle = rule["keyword"].lower()
         matched = {sha for sha, folder in dirs if needle in folder}
+        action = normalize_hidden_action(rule["action"], default="hide")
         out.append({
             "id": rule["id"],
             "keyword": rule["keyword"],
             "tag": rule["tag"],
             "effective_tag": (rule["tag"] or "").strip() or rule["keyword"],
+            "action": action,
+            "action_label": HIDDEN_RULE_ACTION_LABELS[action],
             "enabled": int(rule["enabled"] or 0),
             "created_at": rule["created_at"],
             "matched_photos": len(matched),
@@ -2464,50 +2506,94 @@ def list_hidden_folder_rules(conn):
     return out
 
 
-def add_hidden_folder_rule(conn, keyword, tag=None, *, update_existing_tag=False):
+def add_hidden_folder_rule(conn, keyword, tag=None, *, update_existing_tag=False, action=None):
     """규칙을 추가합니다. 같은 키워드(대소문자 무시)가 이미 있으면 그 행을 씁니다.
+    action 이 None 이면 새 규칙은 'hide'(예전 동작)이고, 기존 규칙은 원래 동작을 그대로 둡니다.
     반환: ("added" | "updated", rule_id, 저장된 keyword). 커밋은 여기서 합니다."""
     keyword = normalize_hidden_keyword(keyword)
     tag = normalize_hidden_tag(tag)
-    row = conn.execute("SELECT id, keyword, tag FROM hidden_folder_rules WHERE keyword = ? COLLATE NOCASE",
+    if action is not None:
+        action = normalize_hidden_action(action)
+    row = conn.execute("SELECT id, keyword, tag, action FROM hidden_folder_rules WHERE keyword = ? COLLATE NOCASE",
                        (keyword,)).fetchone()
     if row:
+        sets, params = [], []
         if update_existing_tag:
-            conn.execute("UPDATE hidden_folder_rules SET tag = ? WHERE id = ?", (tag, row["id"]))
+            sets.append("tag = ?")
+            params.append(tag)
+        if action is not None:
+            sets.append("action = ?")
+            params.append(action)
+        if sets:
+            conn.execute(f"UPDATE hidden_folder_rules SET {', '.join(sets)} WHERE id = ?", (*params, row["id"]))
         conn.commit()
         return "updated", row["id"], row["keyword"]
-    cur = conn.execute("INSERT INTO hidden_folder_rules (keyword, tag, enabled, created_at) VALUES (?, ?, 1, ?)",
-                       (keyword, tag, now_iso()))
+    cur = conn.execute(
+        "INSERT INTO hidden_folder_rules (keyword, tag, action, enabled, created_at) VALUES (?, ?, ?, 1, ?)",
+        (keyword, tag, action or "hide", now_iso()))
     conn.commit()
     return "added", cur.lastrowid, keyword
+
+
+def update_hidden_folder_rule(conn, rule_id, *, action=None, tag=_UNSET, enabled=None):
+    """규칙의 동작·태그·켜짐을 바꿉니다. 없는 규칙이면 None. 커밋은 여기서 합니다."""
+    row = conn.execute("SELECT id, keyword, tag, action, enabled, created_at FROM hidden_folder_rules WHERE id = ?",
+                       (rule_id,)).fetchone()
+    if row is None:
+        return None
+    sets, params = [], []
+    if action is not None:
+        sets.append("action = ?")
+        params.append(normalize_hidden_action(action))
+    if tag is not _UNSET:
+        sets.append("tag = ?")
+        params.append(normalize_hidden_tag(tag))
+    if enabled is not None:
+        sets.append("enabled = ?")
+        params.append(1 if enabled else 0)
+    if sets:
+        conn.execute(f"UPDATE hidden_folder_rules SET {', '.join(sets)} WHERE id = ?", (*params, rule_id))
+        conn.commit()
+    new = conn.execute("SELECT id, keyword, tag, action, enabled, created_at FROM hidden_folder_rules WHERE id = ?",
+                       (rule_id,)).fetchone()
+    action_now = normalize_hidden_action(new["action"], default="hide")
+    return {"id": new["id"], "keyword": new["keyword"], "tag": new["tag"], "action": action_now,
+            "action_label": HIDDEN_RULE_ACTION_LABELS[action_now], "enabled": int(new["enabled"] or 0),
+            "created_at": new["created_at"]}
 
 
 def apply_hidden_folder_rules(conn, *, keyword=None, dry_run=False):
     """hidden_folder_rules 의 켜진 규칙을 지금 인덱싱된 사진 전체에 적용합니다.
 
     rel_path 의 폴더 부분(파일 이름 제외)에 keyword 가 대소문자 구분 없이 들어 있으면 그 규칙의
-    태그(없으면 keyword)를 photo_tags(source='user')에 넣고 photo_flags.hidden = 1 로 표시합니다.
+    태그(없으면 keyword)를 photo_tags(source='user')에 넣고, 규칙 동작(action)에 따라 처리합니다.
+      - hide: photo_flags.hidden = 1 (숨김)
+      - low_priority: photo_flags.low_priority = 1 (숨김은 그대로 두고 노출 우선순위만 낮춤)
+      - tag_only: 태그만 붙이고 사진 상태는 그대로
     민감 표시(sensitive)·회전·좋아요·메모·조회수는 건드리지 않습니다.
-    이미 사용자 태그가 있고 숨김인 사진은 already_done 으로 세고 기록을 다시 남기지 않습니다 (idempotent).
+    이미 태그와 그 동작이 적용된 사진은 already_done 으로 세고 기록을 다시 남기지 않습니다 (idempotent).
     dry_run=True 면 DB 를 바꾸지 않고 처리될 숫자만 돌려줍니다.
-    반환: {rules_checked, matched_photos, tagged, hidden, already_done, samples}"""
-    sql = "SELECT id, keyword, tag FROM hidden_folder_rules WHERE enabled = 1"
+    반환: {rules_checked, matched_photos, tagged, hidden, deprioritized, already_done, samples}"""
+    sql = "SELECT id, keyword, tag, action FROM hidden_folder_rules WHERE enabled = 1"
     params = []
     if keyword is not None:
         sql += " AND keyword = ? COLLATE NOCASE"
         params.append(normalize_hidden_keyword(keyword))
     rules = conn.execute(sql + " ORDER BY id", params).fetchall()
     result = {"rules_checked": len(rules), "matched_photos": 0, "tagged": 0,
-              "hidden": 0, "already_done": 0, "samples": []}
+              "hidden": 0, "deprioritized": 0, "already_done": 0, "samples": []}
     if not rules:
         return result
     files = _hidden_rule_files(conn)
     hidden_shas = {r[0] for r in conn.execute("SELECT sha256 FROM photo_flags WHERE hidden = 1")}
+    low_priority_shas = {r[0] for r in conn.execute("SELECT sha256 FROM photo_flags WHERE low_priority = 1")}
     tag_sources = {}
     matched_all = set()
     log_entries = []
     ts = now_iso()
     for rule in rules:
+        action = normalize_hidden_action(rule["action"], default="hide")
+        log_action, detail_tpl = _HIDDEN_RULE_LOG_ACTIONS[action]
         needle = rule["keyword"].lower()
         tag = (rule["tag"] or "").strip() or rule["keyword"]
         matched = {}
@@ -2523,34 +2609,52 @@ def apply_hidden_folder_rules(conn, *, keyword=None, dry_run=False):
                 tag_sources[key] = row["source"] if row else ""
             tag_ok = tag_sources[key] == "user"
             hidden_ok = sha in hidden_shas
-            if tag_ok and hidden_ok:
+            low_ok = sha in low_priority_shas
+            action_ok = hidden_ok if action == "hide" else (low_ok if action == "low_priority" else True)
+            if tag_ok and action_ok:
                 result["already_done"] += 1
                 continue
             if len(result["samples"]) < 20:
                 result["samples"].append({
                     "photo_id": f["photo_id"], "media": f["media"], "rel_path": f["rel_path"],
-                    "keyword": rule["keyword"], "tag": tag,
-                    "would_tag": not tag_ok, "would_hide": not hidden_ok,
+                    "keyword": rule["keyword"], "tag": tag, "action": action,
+                    "would_tag": not tag_ok,
+                    "would_hide": action == "hide" and not hidden_ok,
+                    "would_deprioritize": action == "low_priority" and not low_ok,
                 })
             if dry_run:
                 if not tag_ok:
                     result["tagged"] += 1
-                if not hidden_ok:
+                if action == "hide" and not hidden_ok:
                     result["hidden"] += 1
+                elif action == "low_priority" and not low_ok:
+                    result["deprioritized"] += 1
                 continue
+            changed = False
             if not tag_ok:
                 conn.execute("""INSERT INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'user')
                                 ON CONFLICT(sha256, tag) DO UPDATE SET source = 'user'""", (sha, tag))
                 tag_sources[key] = "user"
                 result["tagged"] += 1
-            if not hidden_ok:
+                changed = True
+            if action == "hide" and not hidden_ok:
                 conn.execute("""INSERT INTO photo_flags (sha256, hidden, updated_at) VALUES (?, 1, ?)
                                 ON CONFLICT(sha256) DO UPDATE SET hidden = 1, updated_at = excluded.updated_at""",
                              (sha, ts))
                 hidden_shas.add(sha)
                 result["hidden"] += 1
-            target = f"{f['media']}:{f['rel_path']}" if f["media"] else f["rel_path"]
-            log_entries.append(("auto_hide_folder_rule", f["photo_id"], sha, target, f"폴더 규칙: {rule['keyword']}"))
+                changed = True
+            elif action == "low_priority" and not low_ok:
+                conn.execute("""INSERT INTO photo_flags (sha256, low_priority, updated_at) VALUES (?, 1, ?)
+                                ON CONFLICT(sha256) DO UPDATE SET low_priority = 1, updated_at = excluded.updated_at""",
+                             (sha, ts))
+                low_priority_shas.add(sha)
+                result["deprioritized"] += 1
+                changed = True
+            if changed:
+                target = f"{f['media']}:{f['rel_path']}" if f["media"] else f["rel_path"]
+                log_entries.append((log_action, f["photo_id"], sha, target,
+                                    detail_tpl.format(keyword=rule["keyword"])))
     result["matched_photos"] = len(matched_all)
     if not dry_run:
         if log_entries:
@@ -2559,29 +2663,87 @@ def apply_hidden_folder_rules(conn, *, keyword=None, dry_run=False):
     return result
 
 
+def revert_hidden_rule_action(conn, rule_id, keyword, old_action, new_action):
+    """규칙의 동작이 바뀌었을 때 그 규칙이 예전에 자동으로 적용했던 효과만 되돌립니다.
+      - hide → 다른 동작: 이 규칙이 auto_hide_folder_rule 로 숨긴 사진 중 다른 켜진 숨김 규칙이
+        일치하지 않는 사진의 hidden 을 0 으로.
+      - low_priority → 다른 동작: 이 규칙이 auto_low_priority_folder_rule 로 낮춘 사진 중 다른 켜진
+        우선순위 낮춤 규칙이 일치하지 않는 사진의 low_priority 를 0 으로.
+    반환: {"unhidden": n, "restored_priority": n}"""
+    out = {"unhidden": 0, "restored_priority": 0}
+    old_action = normalize_hidden_action(old_action, default="hide")
+    new_action = normalize_hidden_action(new_action, default="hide")
+    if old_action == new_action:
+        return out
+    if old_action == "hide" and new_action != "hide":
+        flag = "hidden"
+        log_action, detail_tpl, other_action = "auto_hide_folder_rule", "폴더 규칙: {keyword}", "hide"
+        out_key = "unhidden"
+    elif old_action == "low_priority" and new_action != "low_priority":
+        flag = "low_priority"
+        log_action = "auto_low_priority_folder_rule"
+        detail_tpl, other_action = "폴더 규칙(우선순위 낮춤): {keyword}", "low_priority"
+        out_key = "restored_priority"
+    else:
+        return out
+    needle = str(keyword or "").lower()
+    if not needle:
+        return out
+    folders = {}
+    for f in _hidden_rule_files(conn):
+        folders.setdefault(f["sha256"], set()).add(_folder_dir_lower(f["rel_path"]))
+    other_needles = [r["keyword"].lower() for r in conn.execute(
+        "SELECT keyword FROM hidden_folder_rules WHERE enabled = 1 AND id != ? AND COALESCE(action, 'hide') = ?",
+        (rule_id, other_action))]
+    logged = {r[0] for r in conn.execute(
+        "SELECT DISTINCT sha256 FROM photo_auto_log WHERE action = ? AND detail = ? AND sha256 IS NOT NULL",
+        (log_action, detail_tpl.format(keyword=keyword)))}
+    flagged = {r[0] for r in conn.execute(f"SELECT sha256 FROM photo_flags WHERE {flag} = 1")}
+    ts = now_iso()
+    changed = 0
+    for sha in logged & flagged:
+        dirs = folders.get(sha, set())
+        if not any(needle in d for d in dirs):
+            continue
+        if any(any(n in d for d in dirs) for n in other_needles):
+            continue
+        conn.execute(f"UPDATE photo_flags SET {flag} = 0, updated_at = ? WHERE sha256 = ?", (ts, sha))
+        changed += 1
+    if changed:
+        conn.commit()
+    out[out_key] = changed
+    return out
+
+
 def cmd_hide_rules(conn, args):
     """python tools/photo_index.py hide-rules list|add|apply|remove"""
     action = getattr(args, "hr_cmd", None)
     if action == "list":
         rules = list_hidden_folder_rules(conn)
         if not rules:
-            print("[i] 폴더 키워드 자동 숨김 규칙이 없습니다.")
+            print("[i] 폴더 키워드 규칙이 없습니다.")
             return 0
-        print(f"[*] 폴더 키워드 자동 숨김 규칙 {len(rules)}개")
+        print(f"[*] 폴더 키워드 규칙 {len(rules)}개")
         for r in rules:
             state = "" if r["enabled"] else " (꺼짐)"
-            print(f"- [{r['id']}] '{r['keyword']}' → 태그 '{r['effective_tag']}' · 일치 {r['matched_photos']}장{state}")
+            print(f"- [{r['id']}] '{r['keyword']}' → {r['action_label']} · 태그 '{r['effective_tag']}' · "
+                  f"일치 {r['matched_photos']}장{state}")
         return 0
     if action == "add":
         try:
             keywords = parse_hidden_keywords(args.keyword)
             tag = normalize_hidden_tag(args.tag)
+            rule_action = normalize_hidden_action(args.action) if getattr(args, "action", None) else None
         except ValueError as exc:
             print(f"[!] {exc}")
             return 1
         for kw in keywords:
-            status, rid, saved = add_hidden_folder_rule(conn, kw, tag, update_existing_tag=args.tag is not None)
-            print(f"[+] 규칙 {'추가' if status == 'added' else '수정'} [{rid}] '{saved}' → 태그 '{(tag or saved)}'")
+            status, rid, saved = add_hidden_folder_rule(
+                conn, kw, tag, update_existing_tag=args.tag is not None, action=rule_action)
+            row = conn.execute("SELECT action FROM hidden_folder_rules WHERE id = ?", (rid,)).fetchone()
+            act = normalize_hidden_action(row["action"] if row else None, default="hide")
+            print(f"[+] 규칙 {'추가' if status == 'added' else '수정'} [{rid}] '{saved}' → "
+                  f"{HIDDEN_RULE_ACTION_LABELS[act]} · 태그 '{(tag or saved)}'")
         print("[i] 적용: python tools/photo_index.py hide-rules apply")
         return 0
     if action == "apply":
@@ -2591,17 +2753,20 @@ def cmd_hide_rules(conn, args):
             print(f"[!] 규칙 적용 실패: {type(exc).__name__}: {exc}")
             return 1
         if not res["rules_checked"]:
-            print("[i] 적용할 폴더 키워드 자동 숨김 규칙이 없습니다.")
+            print("[i] 적용할 폴더 키워드 규칙이 없습니다.")
             return 0
         head = "[*] 미리보기 (DB 는 그대로)" if args.dry_run else "[+] 적용 완료"
         print(f"{head}: 규칙 {res['rules_checked']}개 · 일치 {res['matched_photos']}장 · "
-              f"태그 {res['tagged']}개 추가 · 숨김 {res['hidden']}장 처리 · 이미 처리 {res['already_done']}장")
+              f"태그 {res['tagged']}개 추가 · 숨김 {res['hidden']}장 처리 · "
+              f"우선순위 낮춤 {res['deprioritized']}장 처리 · 이미 처리 {res['already_done']}장")
         for s in res["samples"]:
             flags = []
             if s.get("would_tag"):
                 flags.append("태그")
             if s.get("would_hide"):
                 flags.append("숨김")
+            if s.get("would_deprioritize"):
+                flags.append("우선순위 낮춤")
             target = f"{s['media']}:{s['rel_path']}" if s.get("media") else s["rel_path"]
             print(f"    - {target} ({s['keyword']} · {'+'.join(flags) or '유지'})")
         if args.dry_run:
@@ -3321,12 +3486,14 @@ def main():
     sub.add_parser("pairs", help="비슷한 사진 쌍 다시 계산")
     p_old = sub.add_parser("mark-old", help="설정한 해까지의 사진을 모두 민감 사진으로 지정")
     p_old.add_argument("--apply", action="store_true", help="몇 장인지만 보지 않고 실제로 지정")
-    p_hr = sub.add_parser("hide-rules", help="폴더 키워드 자동 숨김 규칙 (로컬 DB 전용)")
+    p_hr = sub.add_parser("hide-rules", help="폴더 키워드 규칙 — 태그와 동작(숨김·우선순위 낮춤·태그만) (로컬 DB 전용)")
     hr_sub = p_hr.add_subparsers(dest="hr_cmd", required=True)
     hr_sub.add_parser("list", help="규칙 목록과 규칙별 일치 사진 수")
     p_hr_add = hr_sub.add_parser("add", help="규칙 추가 (쉼표로 여러 개)")
-    p_hr_add.add_argument("keyword", help="폴더 이름에 들어가면 숨길 키워드 (쉼표로 여러 개)")
+    p_hr_add.add_argument("keyword", help="폴더 이름에 들어가면 적용할 키워드 (쉼표로 여러 개)")
     p_hr_add.add_argument("--tag", default=None, help="붙일 태그 (없으면 키워드 그대로)")
+    p_hr_add.add_argument("--action", choices=HIDDEN_RULE_ACTIONS, default=None,
+                          help="hide(숨김) · low_priority(우선순위 낮춤) · tag_only(태그만). 없으면 hide")
     p_hr_apply = hr_sub.add_parser("apply", help="인덱싱된 사진 전체에 지금 적용")
     p_hr_apply.add_argument("--dry-run", action="store_true", help="바꿀 사진 수만 보여 주고 적용하지 않음")
     p_hr_remove = hr_sub.add_parser("remove", help="규칙 삭제 (이미 붙은 태그·숨김은 유지)")

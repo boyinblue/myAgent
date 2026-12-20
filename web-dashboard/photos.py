@@ -66,6 +66,7 @@ PHOTO_TAG_ALPHA = 0.5        # 최종 점수에서 태그 weight 가 차지하�
 PHOTO_TAG_TOP = 3            # 한 사진의 태그 중 상위 몇 개까지 평균낼지
 LIKED_BONUS = 3              # 좋아요(👍) 1개를 유효 클릭 몇 개로 칠지
 DISLIKED_PENALTY = 5         # 비추천(👎) 1개는 유효 클릭을 몇 개 빼는지 (좋아요보다 강한 부정 신호)
+LOW_PRIORITY_FACTOR = 0.35   # 폴더 규칙 '우선순위 낮춤(low_priority)' 사진의 추천 점수 배율 (비추천보다 약한 감점)
 # 태그 weight 는 전체 태그·사진을 훑어야 해서 facets 처럼 잠깐 재사용합니다. DB 가 바뀌면 키가 달라져 바로 새로 셉니다.
 _tag_weights_cache = {}      # (민감 사진 포함 여부, DB 서명) -> (만료 시각, {"global_ctr", "weights"})
 _tag_weights_lock = threading.Lock()
@@ -81,6 +82,7 @@ SIMILAR_FILTER_DISTANCE = 6   # '비슷한 사진 있음' 필터 기준 (비슷�
 UPDATED_SQL = ("(SELECT MAX(fu.changed_at) FROM photo_files fu WHERE fu.photo_id = p.id AND fu.missing = 0) DESC, p.id DESC")
 LIKED_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.liked = 1)"
 DISLIKED_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.disliked = 1)"
+LOW_PRIORITY_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.low_priority = 1)"
 # 하루씩 보기 대표 사진이 '사람이 찍힌 사진'을 먼저 고르도록 쓰는 태그 목록 (photo_ai.PERSON_TAGS 와 같은 기준)
 _PERSON_TAG_SQL_LIST = ",".join("'" + t.replace("'", "''") + "'" for t in sorted(photo_ai.PERSON_TAGS))
 
@@ -390,6 +392,7 @@ def _photo_summaries(conn, rows, admin, weights=None):
             "rotation": row["rotation"] or 0,
             "liked": bool(row["liked"]),
             "disliked": bool(row["disliked"]),
+            "low_priority": bool(row["low_priority"]),
             "hidden": bool(row["hidden"]),
             "media_type": row["media_type"],
             "duration": row["duration"],
@@ -412,7 +415,8 @@ SUMMARY_SELECT = f"""
     SELECT p.id, p.sha256, p.taken_at, p.width, p.height, p.camera_model, p.size_bytes, p.sharpness,
            COALESCE(p.media_type, 'image') AS media_type, p.duration,
            (SELECT COUNT(*) FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0) AS file_count,
-           {SENSITIVE_SQL} AS sensitive, {HIDDEN_SQL} AS hidden, {ROTATION_SQL} AS rotation, {LIKED_SQL} AS liked, {DISLIKED_SQL} AS disliked
+           {SENSITIVE_SQL} AS sensitive, {HIDDEN_SQL} AS hidden, {ROTATION_SQL} AS rotation, {LIKED_SQL} AS liked,
+           {DISLIKED_SQL} AS disliked, {LOW_PRIORITY_SQL} AS low_priority
     FROM photos p
 """
 
@@ -448,7 +452,7 @@ def photos_on_this_day(today):
         for r in conn.execute(
                 f"""{SUMMARY_SELECT} WHERE substr(p.taken_at, 6, 5) = ? AND substr(p.taken_at, 1, 4) < ? AND NOT {SENSITIVE_SQL} AND NOT {HIDDEN_SQL}
                     AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
-                    ORDER BY liked DESC, shuffle_key(p.id, {seed})""",
+                    ORDER BY liked DESC, {LOW_PRIORITY_SQL} ASC, shuffle_key(p.id, {seed})""",
                 (today.strftime("%m-%d"), today.strftime("%Y"))):
             year = years.setdefault(int(r["taken_at"][:4]), {"total": 0, "items": []})
             year["total"] += 1
@@ -597,9 +601,12 @@ def _tag_component(tags, tag_weights, global_ctr):
     return sum(top) / len(top)
 
 
-def _recommend_score(click_count, liked, view_count, tags, tag_weights, global_ctr, disliked=0):
-    return _photo_weight(click_count, liked, view_count, global_ctr, disliked) + PHOTO_TAG_ALPHA * _tag_component(
+def _recommend_score(click_count, liked, view_count, tags, tag_weights, global_ctr, disliked=0, low_priority=0):
+    score = _photo_weight(click_count, liked, view_count, global_ctr, disliked) + PHOTO_TAG_ALPHA * _tag_component(
         tags, tag_weights, global_ctr)
+    if low_priority:
+        score *= LOW_PRIORITY_FACTOR
+    return score
 
 
 def _facets_heavy(conn):
@@ -681,7 +688,8 @@ def _weight_sorted_photos(conn, cfg, where_sql, params, page, per_page):
     rows = conn.execute(
         f"""SELECT p.id, p.sha256, p.taken_at,
                    COALESCE(f.view_count, 0) AS view_count, COALESCE(f.click_count, 0) AS click_count,
-                   COALESCE(f.liked, 0) AS liked, COALESCE(f.disliked, 0) AS disliked
+                   COALESCE(f.liked, 0) AS liked, COALESCE(f.disliked, 0) AS disliked,
+                   COALESCE(f.low_priority, 0) AS low_priority
             FROM photos p LEFT JOIN photo_flags f ON f.sha256 = p.sha256
             WHERE {where_sql}""", params).fetchall()
     total = len(rows)
@@ -694,7 +702,7 @@ def _weight_sorted_photos(conn, cfg, where_sql, params, page, per_page):
     for r in rows:
         weights[r["id"]] = _recommend_score(
             r["click_count"], r["liked"], r["view_count"], tags_by_sha.get(r["sha256"]),
-            tag_weights, global_ctr, r["disliked"])
+            tag_weights, global_ctr, r["disliked"], r["low_priority"])
     ranked = sorted(rows, key=lambda r: (r["taken_at"] is not None, r["taken_at"] or "", r["id"]), reverse=True)
     ranked.sort(key=lambda r: weights[r["id"]], reverse=True)
     page_rows = ranked[(page - 1) * per_page: page * per_page]
@@ -746,7 +754,8 @@ def api_photos():
             "taken_asc": "p.taken_at IS NULL, p.taken_at ASC, p.id",
             "size_desc": "p.size_bytes DESC",
             "updated": UPDATED_SQL,
-            "random": _random_order_sql(seed),
+            # 무작위 순서에서도 우선순위 낮춤 사진은 일반 사진 뒤로 밀립니다 (섞기는 그 안에서).
+            "random": f"{LOW_PRIORITY_SQL} ASC, {_random_order_sql(seed)}",
         }.get(sort, "p.taken_at IS NULL, p.taken_at DESC, p.id DESC")
         total = conn.execute(f"SELECT COUNT(*) FROM photos p WHERE {where_sql}", params).fetchone()[0]
         rows = conn.execute(f"{SUMMARY_SELECT} WHERE {where_sql} ORDER BY {order} LIMIT ? OFFSET ?",
@@ -1454,9 +1463,10 @@ def api_photo_hidden():
         conn.close()
 
 
-# ---------------------------------------------------------------- 🙈 폴더 키워드 자동 숨김 규칙 (관리자 전용 · 로컬 DB 전용)
-# photo_files.rel_path 의 폴더 부분(파일 이름 제외)에 키워드가 들어 있는 사진에 사용자 태그를 붙이고
-# 숨김 사진(photo_flags.hidden = 1)으로 표시합니다. 규칙은 Pi 의 로컬 photo_index.db 에만 저장됩니다.
+# ---------------------------------------------------------------- 🏷 폴더 키워드 · 태그 노출 규칙 (관리자 전용 · 로컬 DB 전용)
+# photo_files.rel_path 의 폴더 부분(파일 이름 제외)에 키워드가 들어 있는 사진에 사용자 태그를 붙이고,
+# 규칙마다 고른 동작(hide=숨김 · low_priority=노출 우선순위 낮춤 · tag_only=태그만)을 적용합니다.
+# 규칙은 Pi 의 로컬 photo_index.db 에만 저장됩니다.
 
 def _hidden_rules_list(conn):
     """규칙 목록 + 규칙별 일치 사진 수 (읽기 전용)."""
@@ -1488,8 +1498,10 @@ def api_photo_hidden_rules():
 
 @bp.route("/api/photos/hidden-rules", methods=["POST"])
 def api_photo_hidden_rules_add():
-    """🙈 폴더 키워드 자동 숨김 규칙 추가 (관리자 전용).
-    body: {keyword: "키워드1, 키워드2" | keywords: ["키워드1", "키워드2"], tag?: "태그", apply_now?: true}
+    """🏷 폴더 키워드 규칙 추가 (관리자 전용).
+    body: {keyword: "키워드1, 키워드2" | keywords: ["키워드1", "키워드2"], tag?: "태그",
+           action?: "hide"|"low_priority"|"tag_only", apply_now?: true}
+    action 을 빼면 새 규칙은 hide(예전 동작)이고, 이미 있는 키워드는 원래 동작을 그대로 둡니다.
     쉼표로 구분한 키워드를 한 번에 받을 수 있고, apply_now 가 참이면 추가 직후 바로 적용합니다."""
     denied = _require_admin()
     if denied:
@@ -1507,23 +1519,100 @@ def api_photo_hidden_rules_add():
         keywords = pix.parse_hidden_keywords(raw)
         tag_given = "tag" in body
         tag = pix.normalize_hidden_tag(body.get("tag")) if tag_given else None
+        action_given = "action" in body
+        action = pix.normalize_hidden_action(body.get("action")) if action_given else None
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     conn, _ = _db()
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
-        added, updated = [], []
+        added, updated, reverted = [], [], {}
         for kw in keywords:
-            status, _rid, saved = pix.add_hidden_folder_rule(conn, kw, tag, update_existing_tag=tag_given)
+            prev = conn.execute(
+                "SELECT id, keyword, action FROM hidden_folder_rules WHERE keyword = ? COLLATE NOCASE",
+                (kw,)).fetchone()
+            old_action = pix.normalize_hidden_action(prev["action"], default="hide") if prev else None
+            status, rid, saved = pix.add_hidden_folder_rule(
+                conn, kw, tag, update_existing_tag=tag_given, action=action)
+            if status == "updated" and action is not None and old_action and old_action != action:
+                rev = pix.revert_hidden_rule_action(conn, rid, prev["keyword"], old_action, action)
+                if rev["unhidden"] or rev["restored_priority"]:
+                    reverted[saved] = rev
             (added if status == "added" else updated).append(saved)
         out = {"ok": True, "success": True, "added": added, "updated": updated,
                "rules": _hidden_rules_list(conn)}
+        if reverted:
+            out["reverted"] = reverted
+            _invalidate_caches()
         if body.get("apply_now"):
             res = pix.apply_hidden_folder_rules(conn)
             _invalidate_caches()
             out["apply"] = res
             out["rules"] = _hidden_rules_list(conn)
+        return jsonify(out)
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/hidden-rules/<int:rule_id>", methods=["PATCH"])
+def api_photo_hidden_rules_update(rule_id):
+    """🏷 폴더 키워드 규칙의 동작(숨김·우선순위 낮춤·태그만) 바꾸기 (관리자 전용).
+    body: {action?: "hide"|"low_priority"|"tag_only", tag?: "태그", enabled?: true|false, apply_now?: true}
+    동작이 바뀌면 그 규칙이 자동으로 했던 예전 동작(숨김·우선순위 낮춤)을 되돌린 뒤
+    바꾼 규칙을 바로 적용합니다 (apply_now 기본값 true)."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"error": "잘못된 요청입니다"}), 400
+    action_given = "action" in body
+    tag_given = "tag" in body
+    enabled_given = "enabled" in body
+    if not (action_given or tag_given or enabled_given):
+        return jsonify({"error": "바꿀 내용이 없습니다 (action · tag · enabled)"}), 400
+    try:
+        action = pix.normalize_hidden_action(body.get("action")) if action_given else None
+        tag = pix.normalize_hidden_tag(body.get("tag")) if tag_given else None
+        enabled = None
+        if enabled_given:
+            if not isinstance(body.get("enabled"), bool):
+                raise ValueError("enabled 는 true 또는 false 여야 합니다")
+            enabled = body.get("enabled")
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        row = conn.execute("SELECT id, keyword, tag, action, enabled FROM hidden_folder_rules WHERE id = ?",
+                           (rule_id,)).fetchone()
+        if row is None:
+            return jsonify({"error": "규칙을 찾을 수 없습니다"}), 404
+        old_action = pix.normalize_hidden_action(row["action"], default="hide")
+        kwargs = {}
+        if action is not None:
+            kwargs["action"] = action
+        if tag_given:
+            kwargs["tag"] = tag
+        if enabled is not None:
+            kwargs["enabled"] = enabled
+        try:
+            updated = pix.update_hidden_folder_rule(conn, rule_id, **kwargs)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        out = {"ok": True, "success": True, "updated": rule_id, "keyword": row["keyword"],
+               "action": updated["action"], "action_label": updated["action_label"], "rule": updated}
+        if action_given and old_action != action:
+            rev = pix.revert_hidden_rule_action(conn, rule_id, row["keyword"], old_action, action)
+            out["reverted"] = rev
+            _invalidate_caches()
+        if body.get("apply_now", True):
+            res = pix.apply_hidden_folder_rules(conn, keyword=row["keyword"])
+            _invalidate_caches()
+            out["apply"] = res
+        out["rules"] = _hidden_rules_list(conn)
         return jsonify(out)
     finally:
         conn.close()
@@ -2058,6 +2147,8 @@ AUTO_LOG_LABELS = {"exif_fill": "📅 EXIF 날짜", "auto_unmark_sensitive": "�
                    "missing_delete": "🗑 누락 삭제", "restore_sensitive": "🔒 자동 해제 복구",
                    "manual_approve_unmark_sensitive": "🔓 승인 민감 해제",
                    "auto_hide_folder_rule": "🙈 폴더 규칙 숨김",
+                   "auto_low_priority_folder_rule": "⬇ 폴더 규칙 우선순위 낮춤",
+                   "auto_tag_folder_rule": "🏷 폴더 규칙 태그만",
                    # 예전 일회성 작업의 기록 이름 — 지금은 기능이 없어졌지만 예전 기록을 읽으려고 남겨 둡니다
                    "sensitive_to_hidden": "🙈 민감→숨김 일괄 전환"}
 
@@ -2737,7 +2828,8 @@ def _photo_day_cover_sql(conn):
     flag_cols = ({r[1] for r in conn.execute("PRAGMA table_info(photo_flags)")}
                  if "photo_flags" in tables else set())
     disliked_sql = DISLIKED_SQL if "disliked" in flag_cols else "0"
-    return person_sql, disliked_sql
+    low_priority_sql = LOW_PRIORITY_SQL if "low_priority" in flag_cols else "0"
+    return person_sql, disliked_sql, low_priority_sql
 
 
 @bp.route("/api/photos/days")
@@ -2746,7 +2838,7 @@ def api_photo_days():
     ?page=1&per_page=70&sort=taken_asc (기본: 오래된 날짜부터, 1월→12월) · ?sort=taken_desc (최신 날짜부터)
     · ?year=YYYY (그 해만; 없음·빈 값·all이면 모든 해).
     사진 목록과 같은 필터를 씁니다. 대표 사진은 좋아요 → 인물 사진 → 사진(동영상보다) → 선명한 것 → 먼저 찍은 것 순
-    (비추천 사진은 뒤로). 응답의 years 는 고를 수 있는 연도 목록(내림차순)입니다."""
+    (비추천 사진과 폴더 규칙으로 우선순위를 낮춘 사진은 뒤로). 응답의 years 는 고를 수 있는 연도 목록(내림차순)입니다."""
     if not _auth["is_authenticated"]():
         return _unauthorized()
     denied = _hidden_forbidden()
@@ -2779,8 +2871,9 @@ def api_photo_days():
                     SELECT {pix.PHOTO_DAY_SQL} AS d FROM photos p WHERE {" AND ".join(year_where)})
                 WHERE d IS NOT NULL ORDER BY y DESC""", year_params).fetchall()
         years = [int(r["y"]) for r in year_rows if r["y"] and str(r["y"]).isdigit()]
-        person_sql, disliked_sql = _photo_day_cover_sql(conn)
+        person_sql, disliked_sql, low_priority_sql = _photo_day_cover_sql(conn)
         base = f"""SELECT p.id, {pix.PHOTO_DAY_SQL} AS d, {LIKED_SQL} AS liked, {disliked_sql} AS disliked,
+                          {low_priority_sql} AS low_priority,
                           {person_sql} AS has_person, COALESCE(p.media_type, 'image') AS media_type,
                           p.sharpness, p.taken_at, {ROTATION_SQL} AS rotation
                    FROM photos p WHERE {" AND ".join(where)}"""
@@ -2788,8 +2881,9 @@ def api_photo_days():
         rows = conn.execute(
             f"""SELECT d, count, id, rotation, media_type FROM (
                     SELECT d, id, rotation, media_type, COUNT(*) OVER (PARTITION BY d) AS count,
-                           ROW_NUMBER() OVER (PARTITION BY d ORDER BY liked DESC, disliked ASC, has_person DESC,
-                                              media_type = 'video', sharpness IS NULL, sharpness DESC, taken_at, id) AS rn
+                           ROW_NUMBER() OVER (PARTITION BY d ORDER BY liked DESC, disliked ASC, low_priority ASC,
+                                              has_person DESC, media_type = 'video', sharpness IS NULL, sharpness DESC,
+                                              taken_at, id) AS rn
                     FROM ({base}) WHERE d IS NOT NULL)
                 WHERE rn = 1 ORDER BY d {direction} LIMIT ? OFFSET ?""",
             params + [per_page, (page - 1) * per_page]).fetchall()
@@ -2812,7 +2906,8 @@ def api_photo_tags():
         rows = conn.execute(
             f"""SELECT tag, count, user, cover FROM (
                     SELECT t.tag, COUNT(*) OVER w AS count, MAX(t.source = 'user') OVER w AS user, p.id AS cover,
-                           ROW_NUMBER() OVER (PARTITION BY t.tag ORDER BY {LIKED_SQL} DESC, p.taken_at IS NULL, p.taken_at DESC, p.id DESC) AS rn
+                           ROW_NUMBER() OVER (PARTITION BY t.tag ORDER BY {LIKED_SQL} DESC, {LOW_PRIORITY_SQL} ASC,
+                                              p.taken_at IS NULL, p.taken_at DESC, p.id DESC) AS rn
                     FROM photo_tags t JOIN photos p ON p.sha256 = t.sha256
                     WHERE {_visibility_clause()}
                       AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
@@ -2836,9 +2931,10 @@ def api_photo_folders():
         allowed = _visible_live_ids(conn)
         folders = {}
         for r in conn.execute(
-                """SELECT f.photo_id, f.media_id, m.name, f.rel_path, p.taken_at, p.sharpness, {liked} AS liked
+                """SELECT f.photo_id, f.media_id, m.name, f.rel_path, p.taken_at, p.sharpness, {liked} AS liked,
+                          {low_priority} AS low_priority
                    FROM photo_files f JOIN media m ON m.id = f.media_id JOIN photos p ON p.id = f.photo_id
-                   WHERE f.missing = 0""".format(liked=LIKED_SQL)):
+                   WHERE f.missing = 0""".format(liked=LIKED_SQL, low_priority=LOW_PRIORITY_SQL)):
             if r["photo_id"] not in allowed:
                 continue
             key = (r["media_id"], pix.folder_of(r["rel_path"]))
@@ -2853,8 +2949,8 @@ def api_photo_folders():
             if t:
                 f["first"] = min(f["first"] or t, t)
                 f["last"] = max(f["last"] or t, t)
-            # 표지: 좋아요한 사진 우선, 그다음 가장 선명한 사진
-            score = (1 if r["liked"] else 0, r["sharpness"] or 0)
+            # 표지: 좋아요한 사진 우선, 그다음 우선순위 낮춤이 아닌 사진, 그다음 가장 선명한 사진
+            score = (1 if r["liked"] else 0, 0 if r["low_priority"] else 1, r["sharpness"] or 0)
             if f["cover_score"] is None or score > f["cover_score"]:
                 f["cover"], f["cover_score"] = r["photo_id"], score
         out = [{"key": f["key"], "media": f["media"], "dir": f["dir"], "count": len(f["ids"]),
