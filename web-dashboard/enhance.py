@@ -36,7 +36,7 @@ ADMIN_REQUIRED_MESSAGE = "관리자 로그인이 필요합니다. 로그인한 �
 MODES = ("auto", "lowlight", "portrait")
 MODE_LABELS = {"auto": "자동", "lowlight": "저조도", "portrait": "인물"}
 DEFAULT_MODE = "auto"
-DEFAULT_STRENGTH = 0.65
+DEFAULT_STRENGTH = 0.85
 MAX_SOURCE_SIDE = 4096          # llm-dashboard enhance 와 같은 최대 변 길이
 SOURCE_JPEG_QUALITY = 95
 UPSTREAM_TIMEOUT = 180          # 초 — llm-dashboard enhance 는 보통 수 초 (photo_ai.timeout 기본 180)
@@ -260,6 +260,14 @@ def _to_int(value, default=None):
         return default
 
 
+def _to_delta(value, default=None):
+    """'X-Enhance-Luma-Delta'('+8.0') · 'X-Enhance-Contrast-Delta'('+10.8%') 같은 부호·% 문자열을 숫자로."""
+    if value is None:
+        return default
+    text = str(value).strip().replace("%", "").replace("+", "")
+    return _to_float(text, default)
+
+
 def _upstream_error(resp):
     data = None
     try:
@@ -346,7 +354,9 @@ def call_llm_enhance(ai_cfg, image_bytes, mode, strength):
         "elapsed_ms": _to_float(_header(out_headers, "X-Enhance-Elapsed-Ms")),
         "width": _to_int(_header(out_headers, "X-Enhance-Width")),
         "height": _to_int(_header(out_headers, "X-Enhance-Height")),
-        "strength": _norm_strength(strength),
+        "strength": _norm_strength(_to_float(_header(out_headers, "X-Enhance-Strength"), strength)),
+        "luma_delta": _to_delta(_header(out_headers, "X-Enhance-Luma-Delta")),
+        "contrast_delta": _to_delta(_header(out_headers, "X-Enhance-Contrast-Delta")),
     }
     return bytes(body), meta
 
@@ -365,6 +375,27 @@ def _enhanced_url(photo_id, mode, strength):
     except Exception:
         pass
     return f"/api/photos/{int(photo_id)}/enhanced?{urlencode(q)}"
+
+
+def _add_enhance_meta_headers(resp, meta):
+    """보정본을 만든 엔진·모드·강도와 원본 대비 변화량을 응답 헤더로도 알려 줍니다(화면 보정 배지에 표시)."""
+    meta = meta if isinstance(meta, dict) else {}
+    engine = str(meta.get("engine") or "").strip()
+    if engine:
+        resp.headers["X-Enhance-Engine"] = engine
+    mode = str(meta.get("mode") or "").strip()
+    if mode:
+        resp.headers["X-Enhance-Mode"] = mode
+    strength = _to_float(meta.get("strength"))
+    if strength is not None:
+        resp.headers["X-Enhance-Strength"] = f"{_norm_strength(strength):.2f}"
+    luma = _to_delta(meta.get("luma_delta"))
+    if luma is not None:
+        resp.headers["X-Enhance-Luma-Delta"] = f"{luma:+.1f}"
+    contrast = _to_delta(meta.get("contrast_delta"))
+    if contrast is not None:
+        resp.headers["X-Enhance-Contrast-Delta"] = f"{contrast:+.1f}%"
+    return resp
 
 
 def _parse_mode_strength(body=None):
@@ -414,7 +445,7 @@ def api_photo_enhance(photo_id):
             meta.update({"ok": True, "success": True, "cached": True, "photo_id": photo_id,
                          "mode": mode, "strength": strength,
                          "url": _enhanced_url(photo_id, mode, strength)})
-            return jsonify(meta)
+            return _add_enhance_meta_headers(jsonify(meta), meta)
         src = photos_api._source_path(conn, cfg, photo_id)
         if src is None:
             return jsonify({"error": "원본이 있는 매체가 연결되어 있지 않습니다"}), 409
@@ -434,12 +465,13 @@ def api_photo_enhance(photo_id):
                         created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
             _atomic_write(meta_path_for(cache), json.dumps(meta, ensure_ascii=False).encode("utf-8"))
             _prune_cache(keep=cache)
-        return jsonify({"ok": True, "success": True, "cached": False, "photo_id": int(photo_id),
+        return _add_enhance_meta_headers(jsonify({"ok": True, "success": True, "cached": False, "photo_id": int(photo_id),
                         "mode": mode, "strength": strength,
                         "url": _enhanced_url(photo_id, mode, strength),
                         "engine": meta.get("engine") or "", "width": meta.get("width"),
                         "height": meta.get("height"), "elapsed_ms": meta.get("elapsed_ms"),
-                        "bytes": len(out_bytes)})
+                        "luma_delta": meta.get("luma_delta"), "contrast_delta": meta.get("contrast_delta"),
+                        "bytes": len(out_bytes)}), meta)
     finally:
         conn.close()
 
@@ -472,6 +504,7 @@ def api_photo_enhanced(photo_id):
             return jsonify({"error": "보정본 파일을 읽지 못했습니다"}), 404
         resp.headers["Cache-Control"] = "no-store"
         resp.headers["X-Enhance-Cached"] = "1"
+        _add_enhance_meta_headers(resp, _load_meta(cache))
         return resp
     finally:
         conn.close()

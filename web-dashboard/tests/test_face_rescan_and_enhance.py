@@ -348,7 +348,7 @@ class EnhanceApiTest(_ApiBase):
             self.assertTrue(data["ok"])
             self.assertFalse(data["cached"])
             self.assertEqual(data["mode"], "auto")
-            self.assertAlmostEqual(data["strength"], 0.65)
+            self.assertAlmostEqual(data["strength"], 0.85)
             self.assertEqual(data["engine"], "opencv")
             self.assertEqual((data["width"], data["height"]), (40, 30))
             self.assertIn(f"/api/photos/{p['id']}/enhanced?", data["url"])
@@ -356,7 +356,7 @@ class EnhanceApiTest(_ApiBase):
             args, kwargs = post.call_args
             self.assertEqual(args[0], "http://llm.test:8770/v1/images/enhance")
             self.assertEqual(kwargs["headers"]["Authorization"], "Bearer tok-123")
-            self.assertEqual(kwargs["data"], {"mode": "auto", "strength": "0.65"})
+            self.assertEqual(kwargs["data"], {"mode": "auto", "strength": "0.85"})
             self.assertIn("file", kwargs["files"])
             self.assertEqual(kwargs["files"]["file"][2], "image/jpeg")
             rec_ok.assert_called_once()
@@ -364,7 +364,7 @@ class EnhanceApiTest(_ApiBase):
             self.assertIsNotNone(rec_ok.call_args.kwargs.get("latency_ms"))
             rec_err.assert_not_called()
 
-            cache = enhance_api.cache_path_for(p["sha256"], 0, "auto", 0.65)
+            cache = enhance_api.cache_path_for(p["sha256"], 0, "auto", 0.85)
             self.assertTrue(cache.exists())
             self.assertTrue(enhance_api.meta_path_for(cache).exists())
             self.assertEqual(cache.read_bytes(), self.enhanced_bytes)
@@ -399,7 +399,7 @@ class EnhanceApiTest(_ApiBase):
             self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:300])
             self.assertEqual(resp.get_json()["mode"], "lowlight")
             self.assertEqual(post.call_args.kwargs["data"], {"mode": "lowlight", "strength": "0.40"})
-            self.assertNotEqual(enhance_api.cache_path_for(p["sha256"], 0, "auto", 0.65),
+            self.assertNotEqual(enhance_api.cache_path_for(p["sha256"], 0, "auto", 0.85),
                                 enhance_api.cache_path_for(p["sha256"], 0, "lowlight", 0.4))
 
     def test_enhance_uses_current_rotation_in_cache_key(self):
@@ -410,7 +410,7 @@ class EnhanceApiTest(_ApiBase):
             resp = self.call("post", f"/api/photos/{p['id']}/enhance", json={"mode": "portrait"})
         self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:300])
         self.assertEqual(post.call_count, 1)
-        self.assertTrue(enhance_api.cache_path_for(p["sha256"], 90, "portrait", 0.65).exists())
+        self.assertTrue(enhance_api.cache_path_for(p["sha256"], 90, "portrait", 0.85).exists())
 
     def test_enhance_validation_and_video_missing_source(self):
         img = self.add_photo(rel="2026/12/OK.JPG")
@@ -548,7 +548,7 @@ class FaceRescanAndEnhanceTemplateTest(unittest.TestCase):
                        "photoEnhanceBadge", "✨ 보정 모드", "원본 보기", "✨ 자동 보정"):
             self.assertIn(needle, html_fn, needle)
         req = _fn("requestPhotoEnhance")
-        for needle in ("/api/photos/${id}/enhance${sens}", "strength: 0.65", "force: !!force",
+        for needle in ("/api/photos/${id}/enhance${sens}", "strength: 0.85", "force: !!force",
                        "applyViewerEnhanceImage(id, st.url)", "보정 요청 중…"):
             self.assertIn(needle, req, needle)
         self.assertNotIn("reloadPhotos", req)

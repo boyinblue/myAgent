@@ -1,0 +1,915 @@
+# -*- coding: utf-8 -*-
+"""🎬 매일 오전 8시 'N년 전 오늘' 추억 영상 (ffmpeg 전용 · 임시 저장 · LLM 불필요).
+
+오늘의 MM-DD 와 같은 날 찍은 지난 해들의 사진·동영상을 모아 하나의 MP4 슬라이드쇼로 만듭니다.
+LLM/GPU 없이 라즈베리파이의 ffmpeg 만으로 동작하고, 사진 제목·촬영 연도는 이미 photo_index.db 에
+있는 값만 씁니다.
+
+- 영구 저장 없음: `.runtime/daily_memory/today.mp4` 와 `meta.json` 두 파일만 유지합니다.
+  새로 만들면 임시 파일에 쓴 뒤 `os.replace` 로 덮어쓰고, 남은 임시 파일은 정리합니다.
+- 민감·숨김 제외: photo_flags.sensitive = 1 또는 hidden = 1 인 사진·동영상은 절대 넣지 않습니다.
+  `missing = 0` 이고 실제 디스크에 파일이 있는 것만 씁니다.
+- 매일 08:00 (Asia/Seoul) 이후 오늘 영상이 아직 없으면 백그라운드 데몬 워처(`daily_memory_watcher`)가
+  하루 1회 자동으로 만듭니다. 실패하면 5분 → 15분 → 30분 간격으로 짧게 다시 시도합니다(하루 4회까지).
+- 관리자 수동 다시 만들기: POST /api/daily-memory/generate
+
+라우트
+    GET  /api/daily-memory/status   (로그인 사용자) 상태 JSON
+    GET  /api/daily-memory/video    (로그인 사용자) today.mp4 Range 스트리밍 (Cache-Control: no-store)
+    POST /api/daily-memory/generate (관리자)       지금 백그라운드로 다시 생성
+
+환경변수
+    DASHBOARD_DAILY_MEMORY_WATCHER=0          백그라운드 워처 끄기
+    DASHBOARD_DAILY_MEMORY_WATCHER_SECONDS    워처 점검 간격(초, 기본 60)
+    DASHBOARD_DAILY_MEMORY_DIR                저장 폴더(기본 .runtime/daily_memory)
+    DASHBOARD_DAILY_MEMORY_FONT               연도 배지에 쓸 한글 폰트 파일 경로
+    DASHBOARD_FFMPEG                          ffmpeg 실행 파일 경로(기본 PATH 의 ffmpeg)
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from collections import defaultdict
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+from flask import Blueprint, jsonify, request, send_file
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_TOOLS_DIR = PROJECT_ROOT / "tools"
+if str(_TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TOOLS_DIR))
+
+import photos  # noqa: E402  (photo_index.db 연결·원본 경로 확인은 사진 탭과 같은 규칙을 씁니다)
+
+try:
+    from zoneinfo import ZoneInfo
+    KST = ZoneInfo("Asia/Seoul")
+except Exception:   # pragma: no cover — tzdata 가 없는 환경
+    KST = timezone(timedelta(hours=9))
+
+# 저장 위치(임시 파일 2개만 유지) — 테스트에서는 이 값을 임시 폴더로 바꿔 씁니다
+RUNTIME_DIR = Path(os.environ.get("DASHBOARD_DAILY_MEMORY_DIR") or (PROJECT_ROOT / ".runtime" / "daily_memory"))
+VIDEO_NAME = "today.mp4"
+META_NAME = "meta.json"
+
+OUTPUT_WIDTH = 1280
+OUTPUT_HEIGHT = 720
+FPS = 30
+PHOTO_SECONDS = 2.5
+VIDEO_MAX_SECONDS = 4.0
+VIDEO_MIN_SECONDS = 0.2
+FADE_SECONDS = 0.35
+ZOOM_MAX = 1.05
+MAX_ITEMS = 15              # 영상에 넣는 사진·동영상 최대 장수 (연도별 고르게 샘플링)
+AUTO_HOUR = 8               # 매일 오전 8시 이후 첫 점검에서 오늘 영상을 만듭니다
+
+WATCHER_ENV = "DASHBOARD_DAILY_MEMORY_WATCHER"
+WATCHER_INTERVAL_ENV = "DASHBOARD_DAILY_MEMORY_WATCHER_SECONDS"
+WATCHER_INITIAL_DELAY_ENV = "DASHBOARD_DAILY_MEMORY_INITIAL_DELAY"
+WATCHER_INTERVAL_SECONDS = 60.0
+WATCHER_INITIAL_DELAY_SECONDS = 15.0
+
+FAIL_RETRY_DELAYS = (5 * 60, 15 * 60, 30 * 60)   # 실패 뒤 다시 시도하기까지의 간격(초)
+MAX_ATTEMPTS_PER_DAY = 4                          # 하루 최대 시도 횟수(첫 시도 + 재시도 3번)
+GENERATING_STALE_SECONDS = 600                    # 이보다 오래 'generating' 이면 중단된 것으로 봅니다
+FFMPEG_TIMEOUT_SECONDS = 600
+PREFLIGHT_TIMEOUT_SECONDS = 30
+
+ADMIN_REQUIRED_MESSAGE = "관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요."
+
+# 한글 폰트가 있는 곳(라즈베리파이 OS·우분투 공통 경로). 없으면 연도 숫자만(ASCII) 표시하고,
+# 그마저도 못 찾으면 배지를 생략합니다 — ffmpeg drawtext 로 인한 실패를 막는 안전한 fallback 입니다.
+KOREAN_FONT_CANDIDATES = (
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansKR-Regular.otf",
+    "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+    "/usr/share/fonts/truetype/nanum/NanumBarunGothic.ttf",
+    "/usr/share/fonts/pickle-hwp/NotoSansCJKkr-Regular.ttf",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+)
+FALLBACK_FONT_CANDIDATES = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+)
+
+bp = Blueprint("daily_memory", __name__)
+_auth = {"is_authenticated": lambda: False, "is_admin": lambda: False}
+
+_meta_lock = threading.RLock()          # meta·state 보호
+_generation_lock = threading.Lock()     # 한 번에 하나만 생성
+_state = {"generating": False, "started_at": None, "thread": None, "reason": None}
+
+_watcher_lock = threading.Lock()
+_watcher_thread = None
+_watcher_stop_event = None
+
+
+class DailyMemoryError(Exception):
+    """생성 실패 — 화면/상태 JSON 에 그대로 남길 한국어 사유."""
+
+
+# ---------------------------------------------------------------- 시간·파일 도우미
+
+def _now_kst(now=None):
+    if now is None:
+        return datetime.now(KST)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=KST)
+    return now.astimezone(KST)
+
+
+def _today_str(now=None):
+    return _now_kst(now).strftime("%Y-%m-%d")
+
+
+def _iso(now=None):
+    return _now_kst(now).isoformat(timespec="seconds")
+
+
+def _parse_iso(value):
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=KST)
+    return dt.astimezone(KST)
+
+
+def _meta_path():
+    return Path(RUNTIME_DIR) / META_NAME
+
+
+def _video_path():
+    return Path(RUNTIME_DIR) / VIDEO_NAME
+
+
+def _read_meta():
+    try:
+        with open(_meta_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_meta(meta):
+    """meta.json 을 임시 파일에 쓰고 원자적으로 교체합니다."""
+    folder = Path(RUNTIME_DIR)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = _meta_path()
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _prune_runtime_dir():
+    """today.mp4 · meta.json 외의 남은 임시 파일을 지웁니다 (디스크가 쌓이지 않게)."""
+    folder = Path(RUNTIME_DIR)
+    if not folder.is_dir():
+        return
+    keep = {VIDEO_NAME, META_NAME}
+    for entry in folder.iterdir():
+        if entry.name in keep:
+            continue
+        try:
+            if entry.is_file() or entry.is_symlink():
+                entry.unlink()
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- 후보 사진·동영상
+
+CANDIDATE_SQL = """
+SELECT p.id, p.sha256, p.taken_at, COALESCE(p.media_type, 'image') AS media_type,
+       p.duration, p.width, p.height,
+       COALESCE(fl.user_title, '') AS user_title,
+       COALESCE(ai.caption, '') AS caption
+FROM photos p
+LEFT JOIN photo_flags fl ON fl.sha256 = p.sha256
+LEFT JOIN photo_ai ai ON ai.sha256 = p.sha256
+WHERE p.taken_at IS NOT NULL
+  AND substr(p.taken_at, 6, 5) = ?
+  AND CAST(substr(p.taken_at, 1, 4) AS INTEGER) < ?
+  AND COALESCE(fl.sensitive, 0) = 0
+  AND COALESCE(fl.hidden, 0) = 0
+  AND (p.error IS NULL OR p.error = '')
+  AND EXISTS (SELECT 1 FROM photo_files f
+              WHERE f.photo_id = p.id AND COALESCE(f.missing, 0) = 0)
+ORDER BY p.taken_at ASC, p.id ASC
+"""
+
+
+def _spread(items, count):
+    """`items` 에서 시간순으로 고르게 `count` 장을 고릅니다 (맨 앞·맨 뒤 포함)."""
+    n = len(items)
+    if count <= 0 or n == 0:
+        return []
+    if count >= n:
+        return list(items)
+    if count == 1:
+        return [items[n // 2]]
+    idxs = sorted({int(round(i * (n - 1) / (count - 1))) for i in range(count)})
+    return [items[i] for i in idxs]
+
+
+def sample_items(items, limit=MAX_ITEMS):
+    """연도별로 고르게 최대 `limit` 장을 고르고, 오래된 → 최신(촬영일) 순으로 돌려줍니다.
+
+    - 연도를 번갈아 가며 한 장씩 채워 특정 해에 쏠리지 않게 합니다.
+    - 한 해 안에서는 하루 시간순으로 고르게 퍼진 사진을 뽑습니다.
+    """
+    valid = [it for it in (items or []) if it.get("taken_at")]
+    if not valid or limit <= 0:
+        return []
+    by_year = defaultdict(list)
+    for it in valid:
+        try:
+            year = int(str(it["taken_at"])[:4])
+        except (TypeError, ValueError):
+            continue
+        item = dict(it)
+        item["year"] = year
+        by_year[year].append(item)
+    for year in by_year:
+        by_year[year].sort(key=lambda it: (str(it.get("taken_at") or ""), int(it.get("id") or 0)))
+
+    years_sorted = sorted(by_year)
+    total_avail = sum(len(by_year[y]) for y in years_sorted)
+    target = min(limit, total_avail)
+    # 연도를 번갈아 한 장씩 몫을 나눠 주고(오래된 해부터), 부족한 해는 건너뜁니다.
+    alloc = {y: 0 for y in years_sorted}
+    remaining = target
+    while remaining > 0:
+        progressed = False
+        for year in years_sorted:
+            if remaining <= 0:
+                break
+            if alloc[year] < len(by_year[year]):
+                alloc[year] += 1
+                remaining -= 1
+                progressed = True
+        if not progressed:
+            break
+    # 정해진 몫을 그 해의 하루 시간선 안에서 고르게 펼쳐 뽑습니다.
+    picked = []
+    for year in years_sorted:
+        picked.extend(_spread(by_year[year], alloc[year]))
+    picked.sort(key=lambda it: (str(it.get("taken_at") or ""), int(it.get("id") or 0)))
+    return picked
+
+
+def collect_candidates(today=None, limit=MAX_ITEMS):
+    """오늘(MM-DD)과 같은 날 찍은 지난 해들의 사진·동영상 후보.
+
+    민감·숨김·missing 파일은 제외하고, 실제 디스크에 파일이 있는 것만 골라
+    연도별로 고르게 `limit` 장까지 돌려줍니다.
+    """
+    day = today.date() if isinstance(today, datetime) else (today or _now_kst().date())
+    conn, cfg = photos._db()
+    if conn is None:
+        return []
+    try:
+        rows = conn.execute(CANDIDATE_SQL, (day.strftime("%m-%d"), day.year)).fetchall()
+        valid = []
+        for row in rows:
+            pid = int(row["id"])
+            try:
+                path = photos._source_path(conn, cfg, pid)
+            except Exception:
+                path = None
+            if path is None or not Path(path).is_file():
+                continue   # 매체 연결 끊김·파일 없음 — 영상에 넣을 수 없습니다
+            media_type = str(row["media_type"] or "image").lower()
+            if media_type not in ("image", "video"):
+                media_type = "image"
+            valid.append({
+                "id": pid,
+                "sha256": row["sha256"],
+                "taken_at": str(row["taken_at"] or ""),
+                "year": int(str(row["taken_at"])[:4]),
+                "media_type": media_type,
+                "duration": row["duration"],
+                "width": row["width"],
+                "height": row["height"],
+                "path": str(path),
+                "user_title": str(row["user_title"] or "").strip(),
+                "caption": str(row["caption"] or "").strip(),
+            })
+        return sample_items(valid, limit=limit)
+    except Exception:
+        return []
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- ffmpeg
+
+FFMPEG_BIN = "ffmpeg"
+FFPROBE_BIN = "ffprobe"
+
+
+def _ffmpeg_exe():
+    """ffmpeg 실행 파일 경로. 환경변수 DASHBOARD_FFMPEG 로 바꿀 수 있습니다."""
+    return os.environ.get("DASHBOARD_FFMPEG") or FFMPEG_BIN
+
+
+def ffmpeg_available():
+    return bool(shutil.which(_ffmpeg_exe()))
+
+
+def find_font():
+    """연도 배지용 폰트 (경로, 한글지원여부). 없으면 (None, False)."""
+    env = (os.environ.get("DASHBOARD_DAILY_MEMORY_FONT") or "").strip()
+    if env and Path(env).is_file():
+        return env, True
+    for cand in KOREAN_FONT_CANDIDATES:
+        if Path(cand).is_file():
+            return cand, True
+    if shutil.which("fc-match"):
+        try:
+            out = subprocess.run(["fc-match", "-f", "%{file}", ":lang=ko"], capture_output=True,
+                                 text=True, timeout=5)
+            found = out.stdout.strip()
+            if out.returncode == 0 and found and Path(found).is_file():
+                return found, True
+        except (OSError, subprocess.SubprocessError):
+            pass
+    for cand in FALLBACK_FONT_CANDIDATES:
+        if Path(cand).is_file():
+            return cand, False
+    return None, False
+
+
+def _filter_quote(value):
+    """ffmpeg filtergraph 에 넣을 경로: 백슬래시를 / 로, 따옴표·콜론을 escape."""
+    text = str(value).replace("\\", "/")
+    return text.replace(":", "\\:").replace("'", "\\'")
+
+
+def _escape_text(value):
+    """drawtext text='...' 안에 넣을 문자열 escape."""
+    return str(value).replace("\\", "\\\\").replace("'", "\\'").replace(":", "\\:")
+
+
+def video_clip_seconds(item):
+    """동영상은 앞부분 최대 4초 (아주 짧으면 있는 만큼)."""
+    try:
+        dur = float(item.get("duration") or 0)
+    except (TypeError, ValueError):
+        dur = 0.0
+    if dur <= 0:
+        return VIDEO_MAX_SECONDS
+    return max(VIDEO_MIN_SECONDS, min(VIDEO_MAX_SECONDS, dur))
+
+
+def build_ffmpeg_command(items, output_path, use_zoom=True, badge=True, font=None):
+    """사진·동영상을 1280x720 30fps H.264(yuv420p) +faststart 슬라이드쇼로 만드는 ffmpeg 명령.
+
+    반환: (cmd 리스트, 예상 길이(초))
+    """
+    w, h, fps = OUTPUT_WIDTH, OUTPUT_HEIGHT, FPS
+    inputs = []
+    chains = []
+    labels = []
+    total = 0.0
+    for idx, item in enumerate(items):
+        kind = "video" if str(item.get("media_type") or "image").lower() == "video" else "image"
+        if kind == "video":
+            dur = video_clip_seconds(item)
+            inputs += ["-t", f"{dur:.3f}", "-i", str(item["path"])]
+            chain = [
+                f"scale={w}:{h}:force_original_aspect_ratio=decrease",
+                f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x111111",
+                "setsar=1",
+                f"fps={fps}",
+            ]
+        else:
+            dur = PHOTO_SECONDS
+            frames = max(1, int(round(dur * fps)))
+            if use_zoom:
+                # 정지 사진 한 프레임 → zoompan 이 2.5초(75프레임)를 만들며 아주 약하게 확대합니다.
+                inputs += ["-i", str(item["path"])]
+                step = round((ZOOM_MAX - 1.0) / max(1, frames - 1), 6)
+                chain = [
+                    f"scale={w}:{h}:force_original_aspect_ratio=decrease",
+                    f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x111111",
+                    "setsar=1",
+                    f"zoompan=z='min(zoom+{step},{ZOOM_MAX})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+                    f":d={frames}:s={w}x{h}:fps={fps}",
+                ]
+            else:
+                inputs += ["-loop", "1", "-framerate", str(fps), "-t", f"{dur:.3f}", "-i", str(item["path"])]
+                chain = [
+                    f"scale={w}:{h}:force_original_aspect_ratio=decrease",
+                    f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x111111",
+                    "setsar=1",
+                    f"fps={fps}",
+                ]
+        chain.append("format=yuv420p")
+        fade = min(FADE_SECONDS, max(0.08, dur / 4.0))
+        chain.append(f"fade=t=in:st=0:d={fade:.3f}")
+        chain.append(f"fade=t=out:st={max(0.0, dur - fade):.3f}:d={fade:.3f}")
+        if badge and font and font[0]:
+            korean = bool(font[1]) if isinstance(font, (tuple, list)) else True
+            font_path = font[0] if isinstance(font, (tuple, list)) else font
+            year = item.get("year") or str(item.get("taken_at") or "")[:4]
+            text = f"{year}년 오늘" if korean else f"{year}"
+            chain.append(
+                f"drawtext=fontfile='{_filter_quote(font_path)}':text='{_escape_text(text)}'"
+                f":expansion=none:fontcolor=white:fontsize=34:box=1:boxcolor=black@0.55:boxborderw=12"
+                f":x=28:y=h-th-28"
+            )
+        chain += [f"trim=duration={dur:.3f}", "setpts=PTS-STARTPTS", "format=yuv420p", "setparams=range=limited"]
+        chains.append(f"[{idx}:v]" + ",".join(chain) + f"[v{idx}]")
+        labels.append(f"[v{idx}]")
+        total += dur
+
+    graph = ";".join(chains) + ";" + "".join(labels) + f"concat=n={len(items)}:v=1:a=0[vout]"
+    cmd = [
+        _ffmpeg_exe(), "-y", "-v", "error", "-nostats", *inputs,
+        "-filter_complex", graph, "-map", "[vout]", "-an",
+        "-r", str(fps), "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-t", f"{total:.3f}",
+        str(output_path),
+    ]
+    return cmd, round(total, 3)
+
+
+def _probe_item(item):
+    """이 사진/동영상을 ffmpeg 가 실제로 열 수 있는지 짧게 확인합니다 (깨진 파일 하나로 전체가 실패하지 않게)."""
+    try:
+        if str(item.get("media_type") or "image") == "video":
+            cmd = [_ffmpeg_exe(), "-v", "error", "-nostats", "-t", "0.5", "-i", str(item["path"]), "-f", "null", "-"]
+        else:
+            cmd = [_ffmpeg_exe(), "-v", "error", "-nostats", "-i", str(item["path"]), "-frames:v", "1", "-f", "null", "-"]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=PREFLIGHT_TIMEOUT_SECONDS)
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _probe_duration(path):
+    """만들어진 영상의 실제 길이(초). ffprobe 가 없으면 None."""
+    if not shutil.which(FFPROBE_BIN):
+        return None
+    try:
+        res = subprocess.run(
+            [FFPROBE_BIN, "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(path)],
+            capture_output=True, text=True, timeout=15)
+        raw = (res.stdout or "").strip()
+        if res.returncode == 0 and raw:
+            value = float(raw)
+            return round(value, 2) if value > 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _render_video(items, out_path, font=None):
+    """여러 필터 구성을 차례로 시도해 MP4 를 만듭니다. (성공여부, 예상길이, 오류문)"""
+    plans = []
+    if font and font[0]:
+        plans.append((items, True, True))      # 1) 약한 줌 + 연도 배지
+        plans.append((items, True, False))     # 2) 배지(drawtext·폰트)가 문제면 배지 없이
+    else:
+        plans.append((items, True, False))     # 폰트 없음 → 배지 생략 (안전한 fallback)
+    plans.append((items, False, False))        # 3) zoompan 이 문제면 정지 프레임 반복으로
+    images_only = [it for it in items if str(it.get("media_type") or "image") != "video"]
+    if images_only and len(images_only) != len(items):
+        plans.append((images_only, False, False))   # 4) 동영상 디코딩이 문제면 사진만으로
+
+    seen = set()
+    last_err = ""
+    for plan_items, use_zoom, badge in plans:
+        if not plan_items:
+            continue
+        key = (tuple(it.get("id") for it in plan_items), use_zoom, badge)
+        if key in seen:
+            continue
+        seen.add(key)
+        cmd, total = build_ffmpeg_command(plan_items, out_path, use_zoom=use_zoom, badge=badge, font=font)
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=FFMPEG_TIMEOUT_SECONDS)
+        except FileNotFoundError:
+            return False, 0.0, "ffmpeg 명령을 찾을 수 없습니다"
+        except subprocess.TimeoutExpired:
+            last_err = "ffmpeg 시간이 너무 오래 걸립니다"
+            out_path.unlink(missing_ok=True)
+            continue
+        except OSError as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+            out_path.unlink(missing_ok=True)
+            continue
+        if res.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0:
+            return True, total, ""
+        last_err = (res.stderr or "").strip()[-400:] or f"ffmpeg 종료 코드 {res.returncode}"
+        out_path.unlink(missing_ok=True)
+    return False, 0.0, last_err
+
+
+# ---------------------------------------------------------------- 상태·생성
+
+def status_payload(now=None):
+    """화면·API 가 읽는 현재 상태.
+
+    status: ready | generating | no_memories | failed | ffmpeg_missing
+    """
+    today = _today_str(now)
+    with _meta_lock:
+        meta = _read_meta()
+        generating = bool(_state.get("generating"))
+    out = {
+        "status": "no_memories", "date": today, "item_count": 0, "years": [],
+        "duration_sec": 0.0, "generated_at": None, "size_bytes": 0, "error": None,
+        "attempts": 0, "last_attempt_at": None, "stale": False, "today": today,
+        "scheduled_hour": AUTO_HOUR,
+    }
+    if generating:
+        out["status"] = "generating"
+        out["date"] = meta.get("date") if meta.get("date") == today else today
+        out["attempts"] = int(meta.get("attempts") or 0) if meta.get("date") == today else 0
+        out["last_attempt_at"] = meta.get("last_attempt_at")
+        out["generated_at"] = meta.get("generated_at")
+        return out
+    if not meta:
+        return out
+    for key in ("status", "date", "item_count", "years", "duration_sec", "generated_at", "size_bytes",
+                "error", "attempts", "last_attempt_at"):
+        if key in meta:
+            out[key] = meta[key]
+    if out.get("status") == "generating":
+        # 이 프로세스에서 도는 중이 아니다 — 시작 시각이 오래됐으면 중단된 것으로 안내
+        out["status"] = "failed"
+        out["error"] = out.get("error") or "영상 생성이 중단되었습니다"
+    if out.get("status") == "ready":
+        video = _video_path()
+        if not video.is_file():
+            out["status"] = "failed"
+            out["error"] = "영상 파일이 없습니다"
+            out["size_bytes"] = 0
+        else:
+            try:
+                out["size_bytes"] = video.stat().st_size
+            except OSError:
+                out["size_bytes"] = 0
+    out["today"] = today
+    out["stale"] = out.get("date") != today
+    out["scheduled_hour"] = AUTO_HOUR
+    out["attempts"] = int(out.get("attempts") or 0)
+    if out.get("years") is None:
+        out["years"] = []
+    return out
+
+
+def _base_meta(today, status, *, attempts, now_iso, reason=None, **extra):
+    meta = {
+        "date": today, "status": status, "item_count": 0, "years": [],
+        "duration_sec": 0.0, "generated_at": None, "size_bytes": 0, "error": None,
+        "attempts": attempts, "started_at": now_iso, "last_attempt_at": now_iso,
+        "reason": reason,
+    }
+    meta.update(extra)
+    return meta
+
+
+def _finish_meta(meta):
+    with _meta_lock:
+        _write_meta(meta)
+    return meta
+
+
+def _generate_locked(now=None, reason="auto"):
+    """실제 생성 작업 (호출 쪽이 _generation_lock 을 잡고 _state['generating'] = True 로 둔 상태)."""
+    now_kst = _now_kst(now)
+    today = now_kst.strftime("%Y-%m-%d")
+    now_iso = now_kst.isoformat(timespec="seconds")
+    day = now_kst.date()
+
+    folder = Path(RUNTIME_DIR)
+    folder.mkdir(parents=True, exist_ok=True)
+
+    with _meta_lock:
+        old = _read_meta()
+        attempts = (int(old.get("attempts") or 0) + 1) if old.get("date") == today else 1
+        _write_meta(_base_meta(today, "generating", attempts=attempts, now_iso=now_iso, reason=reason))
+
+    tmp = folder / f"{Path(VIDEO_NAME).stem}.{os.getpid()}.{threading.get_ident()}.tmp.mp4"
+    try:
+        items = collect_candidates(day)
+        if not items:
+            meta = _base_meta(today, "no_memories", attempts=attempts, now_iso=now_iso, reason=reason)
+            return _finish_meta(meta)
+
+        if not ffmpeg_available():
+            meta = _base_meta(today, "ffmpeg_missing", attempts=attempts, now_iso=now_iso, reason=reason,
+                              error="ffmpeg 명령을 찾을 수 없습니다")
+            return _finish_meta(meta)
+
+        # 깨진 파일 하나가 전체 생성을 막지 않도록 열 수 있는 것만 남깁니다
+        playable = []
+        for item in items:
+            if _probe_item(item):
+                playable.append(item)
+        if not playable:
+            meta = _base_meta(today, "no_memories", attempts=attempts, now_iso=now_iso, reason=reason,
+                              error="읽을 수 있는 사진·동영상이 없습니다")
+            return _finish_meta(meta)
+
+        font = find_font()
+        ok, planned, err = _render_video(playable, tmp, font=font)
+        if not ok:
+            raise DailyMemoryError(err or "ffmpeg 가 영상을 만들지 못했습니다")
+
+        os.replace(tmp, _video_path())
+        size_bytes = _video_path().stat().st_size
+        duration = _probe_duration(_video_path())
+        if duration is None or duration <= 0:
+            duration = float(planned or 0.0)
+        years = sorted({int(it["year"]) for it in playable}, reverse=True)
+        meta = _base_meta(today, "ready", attempts=attempts, now_iso=now_iso, reason=reason,
+                          item_count=len(playable), years=years,
+                          duration_sec=round(float(duration), 2), generated_at=now_iso,
+                          size_bytes=int(size_bytes), error=None,
+                          items=[{"id": int(it["id"]), "year": int(it["year"]),
+                                  "media_type": it.get("media_type") or "image",
+                                  "taken_at": it.get("taken_at")} for it in playable])
+        return _finish_meta(meta)
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {exc}".strip()[:400]
+        meta = _base_meta(today, "failed", attempts=attempts, now_iso=now_iso, reason=reason, error=err)
+        return _finish_meta(meta)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        _prune_runtime_dir()
+
+
+def _begin_generation(now=None, reason="auto"):
+    """생성 잠금을 잡고 상태를 generating 으로 바꿉니다. 이미 도는 중이면 False."""
+    if not _generation_lock.acquire(blocking=False):
+        return False
+    with _meta_lock:
+        _state["generating"] = True
+        _state["started_at"] = _now_kst(now).isoformat(timespec="seconds")
+        _state["reason"] = reason
+    return True
+
+
+def _end_generation():
+    with _meta_lock:
+        _state["generating"] = False
+        _state["started_at"] = None
+        _state["reason"] = None
+        _state["thread"] = None
+    try:
+        _generation_lock.release()
+    except RuntimeError:
+        pass
+
+
+def generate(now=None, reason="manual"):
+    """오늘의 추억 영상을 지금 동기로 만듭니다. 이미 만들고 있으면 None. 예외를 밖으로 던지지 않습니다."""
+    if not _begin_generation(now=now, reason=reason):
+        return None
+    try:
+        return _generate_locked(now=now, reason=reason)
+    finally:
+        _end_generation()
+
+
+def _run_generation_in_thread(now, reason):
+    try:
+        _generate_locked(now=now, reason=reason)
+    except Exception:
+        pass   # _generate_locked 가 스스로 실패 meta 를 남깁니다
+    finally:
+        _end_generation()
+
+
+def start_generation(now=None, reason="manual"):
+    """백그라운드 스레드로 생성을 시작합니다. 이미 도는 중이면 started=False."""
+    if not _begin_generation(now=now, reason=reason):
+        return {"started": False, "status": "generating"}
+    thread = threading.Thread(target=_run_generation_in_thread, args=(now, reason),
+                              name="daily-memory-generate", daemon=True)
+    with _meta_lock:
+        _state["thread"] = thread
+    thread.start()
+    return {"started": True, "status": "generating"}
+
+
+# ---------------------------------------------------------------- 08:00 워처 (하루 1회)
+
+def is_due(now=None):
+    """지금 자동 생성할 때인가 — 매일 08:00(KST) 이후, 오늘 영상이 아직 없을 때만.
+
+    실패했으면 5분 → 15분 → 30분 간격으로 다시 시도하고 하루 MAX_ATTEMPTS_PER_DAY 번에서 멈춥니다.
+    """
+    now_kst = _now_kst(now)
+    if now_kst.hour < AUTO_HOUR:
+        return False
+    today = now_kst.strftime("%Y-%m-%d")
+    with _meta_lock:
+        if _state.get("generating"):
+            return False
+        meta = _read_meta()
+    if not meta or meta.get("date") != today:
+        return True   # 오늘은 아직 시도하지 않았습니다
+    status = meta.get("status")
+    if status == "ready":
+        return not _video_path().is_file()
+    if status in ("no_memories", "ffmpeg_missing"):
+        return False   # 오늘은 이미 판정을 마쳤습니다
+    if status == "generating":
+        # 이 프로세스가 도는 중이 아니다 — 시작한 지 얼마 안 됐으면 조금 더 기다리고,
+        # 오래됐으면(중단) 다시 시도합니다.
+        started = _parse_iso(meta.get("started_at"))
+        if started is not None and (now_kst - started).total_seconds() < GENERATING_STALE_SECONDS:
+            return False
+        return True
+    if status == "failed":
+        attempts = int(meta.get("attempts") or 0)
+        if attempts >= MAX_ATTEMPTS_PER_DAY:
+            return False
+        last = _parse_iso(meta.get("last_attempt_at") or meta.get("started_at"))
+        delay = FAIL_RETRY_DELAYS[min(max(attempts - 1, 0), len(FAIL_RETRY_DELAYS) - 1)]
+        if last is not None and (now_kst - last).total_seconds() < delay:
+            return False
+        return True
+    return True
+
+
+def run_watcher_tick(now=None):
+    """워처가 한 번 점검합니다. 조건이 맞으면 자동 생성을 시작합니다."""
+    if not is_due(now):
+        return {"started": False, "reason": "not_due"}
+    result = start_generation(now=now, reason="auto")
+    result["reason"] = "due" if result.get("started") else "already_generating"
+    return result
+
+
+def _running_under_test_runner():
+    """단위 테스트(unittest/pytest) 안에서는 워처 스레드를 띄우지 않습니다."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    main_mod = sys.modules.get("__main__")
+    spec = getattr(main_mod, "__spec__", None)
+    if str(getattr(spec, "name", "") or "").split(".")[0] in ("unittest", "pytest"):
+        return True
+    main_file = os.path.basename(getattr(main_mod, "__file__", "") or "")
+    if main_file.startswith("test_") or main_file.endswith("_test.py") or main_file in ("pytest", "py.test"):
+        return True
+    return False
+
+
+def _env_flag(name, default=True):
+    raw = str(os.environ.get(name, "") or "").strip().lower()
+    if not raw:
+        return default
+    return raw not in ("0", "false", "off", "no")
+
+
+def _env_float(name, default, minimum):
+    raw = str(os.environ.get(name, "") or "").strip()
+    try:
+        value = float(raw) if raw else float(default)
+    except ValueError:
+        value = float(default)
+    return max(minimum, value)
+
+
+def watcher_enabled(app=None):
+    if not _env_flag(WATCHER_ENV, True):
+        return False
+    if app is not None and bool(getattr(app, "config", {}).get("TESTING")):
+        return False
+    if _running_under_test_runner():
+        return False
+    return True
+
+
+def watcher_interval():
+    return _env_float(WATCHER_INTERVAL_ENV, WATCHER_INTERVAL_SECONDS, 1.0)
+
+
+def watcher_initial_delay():
+    return _env_float(WATCHER_INITIAL_DELAY_ENV, WATCHER_INITIAL_DELAY_SECONDS, 0.0)
+
+
+def _watcher_loop(stop_event, interval, initial_delay):
+    if initial_delay > 0 and stop_event.wait(initial_delay):
+        return
+    while not stop_event.is_set():
+        try:
+            run_watcher_tick()
+        except Exception:
+            pass   # 워처 스레드는 어떤 오류에도 죽지 않습니다
+        if stop_event.wait(interval):
+            break
+
+
+def start_watcher(app=None):
+    """매일 08:00 이후 오늘 영상을 만드는 데몬 스레드 하나만 띄웁니다."""
+    global _watcher_thread, _watcher_stop_event
+    if not watcher_enabled(app):
+        return None
+    with _watcher_lock:
+        if _watcher_thread is not None and _watcher_thread.is_alive():
+            return _watcher_thread
+        stop_event = threading.Event()
+        thread = threading.Thread(
+            target=_watcher_loop,
+            args=(stop_event, watcher_interval(), watcher_initial_delay()),
+            name="daily_memory_watcher", daemon=True,
+        )
+        _watcher_stop_event = stop_event
+        _watcher_thread = thread
+        thread.start()
+        return thread
+
+
+def stop_watcher(timeout=2.0):
+    global _watcher_thread, _watcher_stop_event
+    with _watcher_lock:
+        thread, event = _watcher_thread, _watcher_stop_event
+        _watcher_thread = None
+        _watcher_stop_event = None
+    if event is not None:
+        event.set()
+    if thread is not None and thread is not threading.current_thread():
+        thread.join(timeout)
+    return thread is None or not thread.is_alive()
+
+
+# ---------------------------------------------------------------- 라우트
+
+def _unauthorized():
+    return jsonify({"error": "Unauthorized"}), 403
+
+
+def _admin_required():
+    return jsonify({"error": ADMIN_REQUIRED_MESSAGE, "code": "admin_required"}), 403
+
+
+@bp.before_request
+def _require_login():
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    if request.method not in ("GET", "HEAD") and not _auth["is_admin"]():
+        return _admin_required()
+
+
+@bp.route("/api/daily-memory/status", methods=["GET"])
+def api_daily_memory_status():
+    return jsonify(status_payload())
+
+
+@bp.route("/api/daily-memory/video", methods=["GET"])
+def api_daily_memory_video():
+    payload = status_payload()
+    path = _video_path()
+    if payload.get("status") != "ready" or payload.get("stale") or not path.is_file():
+        return jsonify({"error": "오늘의 추억 영상이 아직 없습니다", "code": "not_ready",
+                        "status": payload.get("status")}), 404
+    try:
+        resp = send_file(path, mimetype="video/mp4", conditional=True)
+    except OSError:
+        return jsonify({"error": "영상 파일을 읽지 못했습니다"}), 404
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@bp.route("/api/daily-memory/generate", methods=["POST"])
+def api_daily_memory_generate():
+    result = start_generation(reason="manual")
+    payload = status_payload()
+    payload["started"] = bool(result.get("started"))
+    return jsonify(payload), (202 if result.get("started") else 200)
+
+
+def register_daily_memory_routes(app, is_authenticated, is_admin):
+    """Blueprint 를 붙이고 백그라운드 워처(매일 08:00)를 시작합니다."""
+    _auth["is_authenticated"] = is_authenticated
+    _auth["is_admin"] = is_admin
+    app.register_blueprint(bp)
+    start_watcher(app)

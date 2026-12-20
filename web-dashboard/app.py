@@ -600,6 +600,8 @@ from voice import register_voice_routes  # 🎙 아이폰 음성 메모 업로�
 register_voice_routes(app, is_authenticated, is_admin)
 # Settings 탭 Health Check 🌡️ 라즈베리파이 온도·쓰로틀 그래프 API (읽기 전용)
 pi_metrics.register_pi_metrics_routes(app, is_authenticated)
+from daily_memory import register_daily_memory_routes  # 🎬 매일 오전 8시 N년 전 오늘 추억 영상(ffmpeg, 임시 저장) API
+register_daily_memory_routes(app, is_authenticated, is_admin)
 
 
 def _client_ip() -> str:

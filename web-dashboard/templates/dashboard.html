@@ -1624,6 +1624,11 @@
 
     /* Dashboard 탭: 왼쪽 N년 전 오늘, 오른쪽 사무실·Random */
     .home-grid { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 16px; padding: 20px 30px 30px; align-items: start; }
+    /* Dashboard 맨 위 🎬 N년 전 오늘 영상 (매일 오전 8시 ffmpeg 자동 생성 · 임시 파일 1개만 유지) */
+    .daily-memory-card { margin: 20px 30px 0; }
+    .daily-memory-card .daily-memory-badge { font-size: 12px; font-weight: 500; color: #64748b; margin-left: 4px; }
+    .daily-memory-player { display: block; width: 100%; max-width: 900px; aspect-ratio: 16 / 9; margin: 0 auto; border-radius: 10px; background: #000; }
+    .daily-memory-note { margin: 8px 0 0; font-size: 12px; color: #64748b; text-align: center; }
     .home-side { display: grid; gap: 16px; min-width: 0; }
     .home-grid .discover-card { padding: 14px 16px; min-width: 0; }
     .home-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; }
@@ -2169,6 +2174,7 @@
       }
 
       .home-grid { padding: 16px; }
+      .daily-memory-card { margin: 16px 16px 0; }
       .history-bar { padding: 0 16px 12px; }
       .history-graph { padding: 0 12px 20px 0; }
       .history-card { gap: 8px; padding: 6px; }
@@ -2411,6 +2417,15 @@
       <div class="tab-heading tab-heading-compact">
         <h2>대시보드</h2>
         <p>오늘의 기록과 서버 상태를 한눈에 봅니다.</p>
+      </div>
+      <div class="discover-card daily-memory-card" id="dailyMemoryCard">
+        <div class="home-head">
+          <h4>🎬 N년 전 오늘 <span class="daily-memory-badge" id="dailyMemoryBadge"></span></h4>
+          <div class="btns">
+            <button type="button" id="dailyMemoryRegenBtn" onclick="regenerateDailyMemory()" hidden>🔄 다시 만들기</button>
+          </div>
+        </div>
+        <div id="dailyMemoryBody"><p class="home-empty">불러오는 중...</p></div>
       </div>
       <div class="home-grid">
         <div class="discover-card">
@@ -5365,7 +5380,106 @@
     const first = homeState.date === null;
     homeState.date = date;
     loadToday();
+    loadDailyMemory();
     if (first) { loadRandomPosts(true); loadRandomMedia(); }
+  }
+
+  // ---------------- 🎬 N년 전 오늘 추억 영상 (매일 오전 8시 ffmpeg 자동 생성 · 임시 저장) ----------------
+  const dailyMemoryState = { date: null, token: 0, timer: null };
+  const DAILY_MEMORY_POLL_MS = 3000;
+
+  async function loadDailyMemory() {
+    const token = ++dailyMemoryState.token;
+    try {
+      const resp = await fetch('/api/daily-memory/status', { cache: 'no-store' });
+      const data = await readApiJson(resp);
+      if (token !== dailyMemoryState.token) return;
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      dailyMemoryState.date = data.today || data.date || null;
+      renderDailyMemory(data);
+    } catch (e) {
+      if (token !== dailyMemoryState.token) return;
+      const body = document.getElementById('dailyMemoryBody');
+      if (body) body.innerHTML = `<p class="home-empty" style="color:#b91c1c;">추억 영상을 불러오지 못했습니다: ${escapeHtml(e.message)}</p>`;
+    }
+  }
+
+  function scheduleDailyMemoryPoll() {
+    clearTimeout(dailyMemoryState.timer);
+    dailyMemoryState.timer = setTimeout(() => { loadDailyMemory(); }, DAILY_MEMORY_POLL_MS);
+  }
+
+  function formatDailyMemoryTime(iso) {
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    return `${d.getMonth() + 1}월 ${d.getDate()}일 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')} 생성`;
+  }
+
+  function syncDailyMemoryAdminBtn() {
+    const btn = document.getElementById('dailyMemoryRegenBtn');
+    if (btn) btn.hidden = !window.dashboardAdminAuthenticated;
+  }
+
+  function renderDailyMemory(data) {
+    const body = document.getElementById('dailyMemoryBody');
+    const badge = document.getElementById('dailyMemoryBadge');
+    if (!body) return;
+    const status = data.status || 'no_memories';
+    const btn = document.getElementById('dailyMemoryRegenBtn');
+    if (btn) {
+      btn.hidden = !window.dashboardAdminAuthenticated;
+      btn.disabled = status === 'generating';
+      btn.textContent = status === 'generating' ? '⏳ 만드는 중…' : '🔄 다시 만들기';
+    }
+    if (badge) badge.textContent = '';
+    if (status === 'ready' && !data.stale) {
+      clearTimeout(dailyMemoryState.timer);
+      const years = (data.years || []).map((y) => String(y));
+      const parts = [];
+      if (years.length) parts.push(`${years.join(' · ')}년 오늘`);
+      if (data.item_count) parts.push(`${Number(data.item_count)}장`);
+      if (badge) badge.textContent = parts.join(' · ');
+      const made = data.generated_at ? formatDailyMemoryTime(data.generated_at) : '';
+      const dur = Number(data.duration_sec || 0);
+      const note = [made, dur > 0 ? `${Math.round(dur)}초` : ''].filter(Boolean).join(' · ');
+      body.innerHTML = `<video class="daily-memory-player" id="dailyMemoryVideo" controls playsinline preload="metadata" src="/api/daily-memory/video?t=${Date.now()}"></video>`
+        + (note ? `<p class="daily-memory-note">${escapeHtml(note)}</p>` : '');
+      return;
+    }
+    if (status === 'generating') {
+      body.innerHTML = '<p class="home-empty">🎞 오늘의 추억 영상을 만들고 있어요… 잠시만 기다려 주세요.</p>';
+      scheduleDailyMemoryPoll();
+      return;
+    }
+    clearTimeout(dailyMemoryState.timer);
+    if (status === 'ready' && data.stale) {
+      body.innerHTML = '<p class="home-empty">어제 만든 영상이에요. 오늘 영상은 오전 8시에 새로 만들어집니다.</p>';
+    } else if (status === 'failed') {
+      body.innerHTML = `<p class="home-empty" style="color:#b91c1c;">영상을 만들지 못했어요: ${escapeHtml(data.error || '알 수 없는 오류')}</p>`;
+    } else if (status === 'ffmpeg_missing') {
+      body.innerHTML = '<p class="home-empty">ffmpeg가 설치되어 있지 않아 추억 영상을 만들 수 없어요.</p>';
+    } else if (!data.generated_at && !data.last_attempt_at) {
+      body.innerHTML = '<p class="home-empty">오늘의 추억 영상은 매일 오전 8시에 자동으로 만들어집니다.</p>';
+    } else {
+      body.innerHTML = '<p class="home-empty">오늘 날짜의 과거 사진·동영상이 없어요.</p>';
+    }
+  }
+
+  async function regenerateDailyMemory() {
+    if (!(await ensurePhotoAdmin('추억 영상을 다시 만들려면 관리자 로그인이 필요합니다.'))) return;
+    const btn = document.getElementById('dailyMemoryRegenBtn');
+    if (btn) btn.disabled = true;
+    try {
+      const { resp, data } = await adminSend('/api/daily-memory/generate', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+      }, '추억 영상을 다시 만들려면 관리자 로그인이 필요합니다.');
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      renderDailyMemory(data);
+      if (data.status === 'generating') scheduleDailyMemoryPoll();
+    } catch (e) {
+      if (btn) btn.disabled = false;
+      alert('❌ 추억 영상을 다시 만들지 못했습니다: ' + (e && e.message ? e.message : e));
+    }
   }
 
   async function loadToday() {
@@ -6096,6 +6210,7 @@
     window.dashboardAdminAuthenticated = photoState.admin;
     window._adminStatusLoaded = true;   // 첫 상태 확인이 끝났는지 (로드 직후 Settings 클릭 레이스 방지)
     document.getElementById('homeHealthRefresh').style.display = photoState.admin ? '' : 'none';
+    syncDailyMemoryAdminBtn();
     const adminBar = document.getElementById('photoAdminBar');
     if (adminBar) adminBar.style.display = photoState.admin ? 'inline-flex' : 'none';
     const adminLoginBtn = document.getElementById('photoAdminLoginBtn');
@@ -8239,7 +8354,7 @@
   function enhanceStateFor(d) {
     const id = d ? Number(d.id) : null;
     if (!photoState.enhance || photoState.enhance.id !== id) {
-      photoState.enhance = { id, mode: photoState.enhanceMode || 'auto', showing: false, url: null, status: '', busy: false, error: false };
+      photoState.enhance = { id, mode: photoState.enhanceMode || 'auto', showing: false, url: null, status: '', busy: false, error: false, engine: '', luma_delta: null, contrast_delta: null };
     }
     return photoState.enhance;
   }
@@ -8255,12 +8370,19 @@
     const labels = { auto: '자동', lowlight: '저조도', portrait: '인물' };
     const modeOpt = (v, label) => `<option value="${v}"${mode === v ? ' selected' : ''}>${label}</option>`;
     const label = labels[mode] || mode;
+    const extras = [];
+    if (st.engine) extras.push(String(st.engine));
+    const luma = (st.luma_delta === null || st.luma_delta === undefined || st.luma_delta === '') ? NaN : Number(st.luma_delta);
+    if (Number.isFinite(luma)) extras.push(`밝기 ${luma >= 0 ? '+' : ''}${luma.toFixed(1)}`);
+    const contrast = (st.contrast_delta === null || st.contrast_delta === undefined || st.contrast_delta === '') ? NaN : Number(st.contrast_delta);
+    if (Number.isFinite(contrast)) extras.push(`대비 ${contrast >= 0 ? '+' : ''}${contrast.toFixed(1)}%`);
+    const engine = extras.length ? ` · ${escapeHtml(extras.join(' · '))}` : '';
     const btnLabel = st.busy ? '⏳ 보정 중…' : (st.showing ? '원본 보기' : (st.url ? '보정본 보기' : '✨ 자동 보정'));
     const btnTip = st.showing ? '원본 보기' : (st.url ? '보정본 보기' : '✨ 자동 보정');
     return `<div class="photo-enhance" id="photoEnhanceBox">
       <button type="button" id="photoViewerEnhanceBtn" class="${st.showing ? 'is-on' : ''}" onclick="togglePhotoEnhance(${Number(d.id)})" data-tip="${btnTip}" data-tip-sub="원본 파일은 그대로 두고 보정본을 캐시해 보여 줍니다"${st.busy ? ' disabled' : ''}>${btnLabel}</button>
       <select id="photoEnhanceMode" aria-label="보정 모드" title="보정 모드"${st.busy ? ' disabled' : ''} onchange="onPhotoEnhanceModeChange(${Number(d.id)}, this.value)">${modeOpt('auto', '자동')}${modeOpt('lowlight', '저조도')}${modeOpt('portrait', '인물')}</select>
-      <span class="photo-enhance-badge" id="photoEnhanceBadge"${st.showing ? '' : ' hidden'}>✨ 보정 모드 · ${label}</span>
+      <span class="photo-enhance-badge" id="photoEnhanceBadge"${st.showing ? '' : ' hidden'}>✨ 보정 모드 · ${label}${engine}</span>
       <span class="photo-enhance-status${st.error ? ' error' : ''}" id="photoEnhanceStatus" aria-live="polite">${st.busy ? '보정 요청 중…' : escapeHtml(st.status || '')}</span>
     </div>`;
   }
@@ -8338,13 +8460,22 @@
     syncViewerEnhance();
     const sens = photoSensitiveOn() ? '?show_sensitive=1' : '';
     let data;
+    let engine = '';
+    let lumaDelta = null;
+    let contrastDelta = null;
     try {
       const { resp, data: body } = await adminSend(`/api/photos/${id}/enhance${sens}`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode, strength: 0.65, force: !!force }),
+        body: JSON.stringify({ mode, strength: 0.85, force: !!force }),
       }, '사진 자동 보정은 관리자만 할 수 있습니다.');
       data = body;
       if (!resp.ok) throw new Error(data.error || resp.status);
+      const hdr = (name) => (resp.headers && resp.headers.get ? resp.headers.get(name) : null);
+      engine = String(hdr('X-Enhance-Engine') || data.engine || '').trim();
+      const lumaRaw = hdr('X-Enhance-Luma-Delta') !== null ? hdr('X-Enhance-Luma-Delta') : data.luma_delta;
+      const contrastRaw = hdr('X-Enhance-Contrast-Delta') !== null ? hdr('X-Enhance-Contrast-Delta') : data.contrast_delta;
+      if (lumaRaw !== null && lumaRaw !== undefined && String(lumaRaw).trim() !== '' && Number.isFinite(Number(lumaRaw))) lumaDelta = Number(lumaRaw);
+      if (contrastRaw !== null && contrastRaw !== undefined && String(contrastRaw).replace('%', '').trim() !== '' && Number.isFinite(Number(String(contrastRaw).replace('%', '')))) contrastDelta = Number(String(contrastRaw).replace('%', ''));
     } catch (e) {
       if (photoState.viewerId === id && photoState.enhance && photoState.enhance.id === id) {
         st.busy = false;
@@ -8357,6 +8488,9 @@
     }
     if (photoState.viewerId !== id || !photoState.viewerDetail || photoState.viewerDetail.id !== id) return false;
     if (!photoState.enhance || photoState.enhance.id !== id) enhanceStateFor(d);
+    st.engine = engine;
+    st.luma_delta = lumaDelta;
+    st.contrast_delta = contrastDelta;
     st.busy = false;
     st.error = false;
     st.showing = true;
@@ -8470,7 +8604,7 @@
     photoState.viewerAi = d.ai;
     photoState.viewerDetail = d;
     if (!photoState.enhance || photoState.enhance.id !== id) {
-      photoState.enhance = { id, mode: photoState.enhanceMode || 'auto', showing: false, url: null, status: '', busy: false, error: false };
+      photoState.enhance = { id, mode: photoState.enhanceMode || 'auto', showing: false, url: null, status: '', busy: false, error: false, engine: '', luma_delta: null, contrast_delta: null };
     }
     photoState.viewerTagSources = {};
     (d.tag_items || []).forEach((it) => { if (it && it.tag) photoState.viewerTagSources[it.tag] = it.source || 'ai'; });

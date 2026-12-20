@@ -1,0 +1,763 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""🎬 매일 오전 8시 'N년 전 오늘' 추억 영상(ffmpeg · 임시 저장 · LLM 불필요) 회귀 테스트
+
+- 후보 조회: 오늘 MM-DD · 작년 이전 · missing=0 · sensitive=0 · hidden=0 · 실제 디스크 파일 존재
+  → 민감·숨김·missing·올해·다른 날짜는 절대 들어가지 않습니다.
+- 연도별 고르게 최대 15장 샘플링, 오래된 → 최신 정렬.
+- ffmpeg 실생성: 1280x720 · 30fps · H.264 · yuv420p · +faststart, 사진 2.5초·동영상 최대 4초,
+  연도 배지(한글 폰트 없으면 안전하게 숫자만/생략).
+- 단일 임시 파일(.runtime/daily_memory/today.mp4 + meta.json)만 유지·덮어쓰기.
+- 08:00(KST) 이후 하루 1회 자동 생성 판정 · 실패 시 5/15/30분 백오프(하루 4회까지).
+- 권한: 상태·영상은 로그인 사용자, POST generate 는 관리자 전용(403 admin_required).
+- dashboard.html 🎬 N년 전 오늘 카드 · 보정 배지 엔진 표시 · 메인 스크립트 esprima 구문 검사.
+- enhance GET 응답의 X-Enhance-Engine · X-Enhance-Mode 헤더 전달.
+
+실행: cd web-dashboard && python3 -m unittest discover -s tests -v
+"""
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from datetime import date, datetime
+from pathlib import Path
+from unittest import mock
+
+WEB_DASHBOARD_DIR = Path(__file__).resolve().parents[1]
+TOOLS_DIR = WEB_DASHBOARD_DIR.parent / "tools"
+for _p in (WEB_DASHBOARD_DIR, TOOLS_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+try:
+    import quickjs  # noqa: E402
+except Exception:  # pragma: no cover
+    quickjs = None
+
+import app as dashboard_app  # noqa: E402
+import daily_memory as dm  # noqa: E402
+import enhance as enhance_api  # noqa: E402
+import photo_index as pix  # noqa: E402
+import photos  # noqa: E402
+
+TEMPLATE = (WEB_DASHBOARD_DIR / "templates" / "dashboard.html").read_text(encoding="utf-8")
+ADMIN_ERROR = "관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요."
+TODAY = date(2026, 12, 21)
+DAY = TODAY.isoformat()
+KST = dm.KST
+FFMPEG = shutil.which("ffmpeg")
+HAS_FFMPEG = FFMPEG is not None
+
+
+def _fn(name):
+    m = re.search(rf"(?:async\s+)?function\s+{name}\s*\(.*?\n  \}}", TEMPLATE, flags=re.S)
+    if not m:
+        raise AssertionError(f"{name} 함수를 찾지 못했습니다")
+    return m.group(0)
+
+
+class _DailyMemoryBase(unittest.TestCase):
+    """실제 Flask test client + 실제 photo_index.db(tmp) + 실제 디스크(tmp) 로 시험합니다."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.db_path = self.root / "photo_index.db"
+        self.ssd_dir = self.root / "ssd"
+        self.ssd_dir.mkdir()
+        self.runtime_dir = self.root / "daily_memory"
+        self.runtime_dir.mkdir()
+        conn = pix.connect(self.db_path)
+        conn.execute("INSERT INTO media (id, name, fs_uuid, fs_type, label) VALUES (1, 'SSD', 'u1', 'ext4', 'SSD')")
+        conn.commit()
+        conn.close()
+        self.media = [{"name": "SSD", "path": str(self.ssd_dir), "allow_root_filesystem": True}]
+        photos.forget_mounts()
+        self.addCleanup(photos.forget_mounts)
+
+        patchers = [
+            mock.patch.object(photos, "_db", side_effect=self._fresh_db),
+            mock.patch.object(dm, "RUNTIME_DIR", self.runtime_dir),
+            mock.patch.object(dm, "stop_watcher"),
+        ]
+        for p in patchers:
+            p.start()
+            self.addCleanup(p.stop)
+        self._n = 0
+        self.client = dashboard_app.app.test_client()
+
+    def _fresh_db(self):
+        conn = sqlite3.connect(self.db_path, timeout=10)
+        conn.row_factory = sqlite3.Row
+        pix.register_functions(conn)
+        conn.create_function("shuffle_key", 2, pix.shuffle_key, deterministic=True)
+        return conn, {"media": self.media, "db_path": self.db_path}
+
+    # ---- 도우미 ----
+
+    def add_photo(self, taken, *, media_type="image", sensitive=False, hidden=False, missing=0,
+                  on_disk=True, file_name=None, duration=None):
+        self._n += 1
+        sha = hashlib.sha256(f"daily-memory-{self._n}".encode()).hexdigest()
+        ext = "MP4" if media_type == "video" else "JPG"
+        name = file_name or f"IMG_{self._n:04d}.{ext}"
+        rel = f"{str(taken)[:4]}/{str(taken)[5:7]}/{name}"
+        conn = pix.connect(self.db_path)
+        try:
+            pid = conn.execute(
+                "INSERT INTO photos (sha256, size_bytes, format, media_type, duration, width, height, taken_at, first_indexed_at) "
+                "VALUES (?, 100, ?, ?, ?, ?, ?, ?, ?)",
+                (sha, "MP4" if media_type == "video" else "JPEG", media_type,
+                 duration if media_type == "video" else None,
+                 160 if media_type == "image" else 320, 120 if media_type == "image" else 180,
+                 str(taken), pix.now_iso())).lastrowid
+            conn.execute(
+                "INSERT INTO photo_files (photo_id, media_id, rel_path, file_name, missing) VALUES (?, 1, ?, ?, ?)",
+                (pid, rel, name, int(missing)))
+            if sensitive or hidden:
+                conn.execute("INSERT INTO photo_flags (sha256, sensitive, hidden) VALUES (?, ?, ?)",
+                             (sha, int(bool(sensitive)), int(bool(hidden))))
+            conn.commit()
+            if on_disk:
+                path = self.ssd_dir / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if media_type == "video":
+                    self._write_video(path, float(duration or 1.0))
+                else:
+                    self._write_image(path)
+            return {"id": int(pid), "sha256": sha, "rel": rel, "path": self.ssd_dir / rel}
+        finally:
+            conn.close()
+
+    def _write_image(self, path, size=(160, 120), color=(40, 80, 140)):
+        from PIL import Image
+        Image.new("RGB", size, color).save(path, "JPEG")
+
+    def _write_video(self, path, duration=1.0):
+        if not HAS_FFMPEG:
+            path.write_bytes(b"not-a-real-video")
+            return
+        subprocess.run(
+            [FFMPEG, "-y", "-v", "error", "-f", "lavfi",
+             "-i", f"testsrc=duration={duration}:size=160x120:rate=10",
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", str(path)],
+            check=True, timeout=60, capture_output=True)
+
+    def login(self, role=None):
+        with self.client.session_transaction() as sess:
+            sess.clear()
+            if role:
+                sess["authenticated"] = True
+                sess["user_id"] = 1 if role == "admin" else 2
+                sess["username"] = "boss" if role == "admin" else "viewer"
+                sess["display_name"] = sess["username"]
+                sess["role"] = role
+                sess["auth_source"] = "db"
+                if role == "admin":
+                    sess["admin_authenticated"] = True
+                    sess["admin_last_active"] = time.time()
+
+    def call(self, method, path, *, local_mode="1", remote="127.0.0.1", **kw):
+        env = {"DASHBOARD_LOCAL_MODE": local_mode}
+        with mock.patch.dict(os.environ, env):
+            return getattr(self.client, method)(path, environ_base={"REMOTE_ADDR": remote}, **kw)
+
+    def write_meta(self, **fields):
+        meta = {"date": DAY, "status": "ready", "attempts": 1, "started_at": f"{DAY}T08:00:00+09:00",
+                "last_attempt_at": f"{DAY}T08:00:00+09:00"}
+        meta.update(fields)
+        (self.runtime_dir / dm.META_NAME).write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        return meta
+
+
+class CandidateSelectionTest(_DailyMemoryBase):
+    def test_excludes_sensitive_hidden_missing_other_day_and_current_year(self):
+        keep = [
+            self.add_photo("2022-12-21T08:00:00"),
+            self.add_photo("2023-12-21T12:00:00"),
+            self.add_photo("2024-12-21T09:00:00"),
+            self.add_photo("2024-12-21T18:30:00"),
+        ]
+        excluded = [
+            self.add_photo("2024-12-21T10:00:00", sensitive=True),
+            self.add_photo("2024-12-21T10:30:00", hidden=True),
+            self.add_photo("2024-12-21T11:00:00", missing=1),          # DB missing=1 (파일은 있어도 제외)
+            self.add_photo("2024-12-21T11:30:00", on_disk=False),      # 실제 파일 없음
+            self.add_photo("2026-12-21T09:00:00"),                     # 올해
+            self.add_photo("2024-12-20T09:00:00"),                     # 다른 날짜
+        ]
+        items = dm.collect_candidates(TODAY)
+        self.assertEqual([it["id"] for it in items], [k["id"] for k in keep])
+        self.assertEqual([it["year"] for it in items], [2022, 2023, 2024, 2024])
+        excluded_ids = {e["id"] for e in excluded}
+        self.assertFalse(excluded_ids & {it["id"] for it in items})
+        # 파일 경로는 실제 디스크 파일
+        for it in items:
+            self.assertTrue(Path(it["path"]).is_file())
+
+    def test_year_balanced_sampling_caps_at_15_and_spreads_within_each_year(self):
+        from datetime import timedelta
+        for i in range(30):   # 2024: 30장 — 08:00 ~ 22:30
+            taken = datetime(2024, 12, 21, 8, 0) + timedelta(minutes=30 * i)
+            self.add_photo(taken.strftime("%Y-%m-%dT%H:%M:%S"))
+        for i in range(12):   # 2023: 12장 — 09:00 ~ 20:00
+            taken = datetime(2023, 12, 21, 9, 0) + timedelta(minutes=60 * i)
+            self.add_photo(taken.strftime("%Y-%m-%dT%H:%M:%S"))
+        self.add_photo("2022-12-21T07:00:00")
+        self.add_photo("2022-12-21T20:00:00")
+
+        items = dm.collect_candidates(TODAY)
+        self.assertEqual(len(items), dm.MAX_ITEMS)                 # 15장
+        counts = {}
+        for it in items:
+            counts[it["year"]] = counts.get(it["year"], 0) + 1
+        self.assertEqual(set(counts), {2022, 2023, 2024})
+        self.assertEqual(counts[2022], 2)
+        self.assertGreaterEqual(counts[2023], 5)
+        self.assertGreaterEqual(counts[2024], 5)
+        self.assertLessEqual(abs(counts[2023] - counts[2024]), 2)
+        # 오래된 → 최신 정렬
+        taken = [it["taken_at"] for it in items]
+        self.assertEqual(taken, sorted(taken))
+        # 한 해 안에서 하루의 앞·뒤까지 고르게 퍼짐 (2024년 사진은 아침~밤)
+        y2024 = [it["taken_at"] for it in items if it["year"] == 2024]
+        self.assertLessEqual(y2024[0], "2024-12-21T09:00:00")
+        self.assertGreaterEqual(y2024[-1], "2024-12-21T20:00:00")
+        # 중복 없음
+        self.assertEqual(len({it["id"] for it in items}), len(items))
+
+    def test_spread_helper(self):
+        self.assertEqual([x for x in dm._spread(list(range(10)), 4)], [0, 3, 6, 9])
+        self.assertEqual(dm._spread([1, 2, 3], 5), [1, 2, 3])
+        self.assertEqual(dm._spread(list(range(5)), 1), [2])
+        self.assertEqual(dm._spread([], 3), [])
+
+    def test_sample_items_tolerates_none_and_unsorted_input(self):
+        items = [
+            {"id": 3, "taken_at": "2024-12-21T12:00:00"},
+            {"id": 1, "taken_at": "2023-12-21T12:00:00"},
+            {"id": 2, "taken_at": "2024-12-21T08:00:00"},
+            {"id": 4, "taken_at": None},
+        ]
+        picked = dm.sample_items(items, limit=15)
+        self.assertEqual([it["id"] for it in picked], [1, 2, 3])
+        self.assertEqual([it["year"] for it in picked], [2023, 2024, 2024])
+        self.assertEqual(dm.sample_items([], limit=15), [])
+
+
+@unittest.skipUnless(HAS_FFMPEG, "ffmpeg 없음 — 실제 영상 생성 테스트를 건너뜁니다")
+class GenerateFlowTest(_DailyMemoryBase):
+    def _ffprobe(self, path):
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-show_entries", "stream=codec_name,width,height,pix_fmt,r_frame_rate", "-of", "json", str(path)],
+            capture_output=True, text=True, check=True, timeout=30)
+        return json.loads(out.stdout)
+
+    def test_generate_builds_mp4_with_photos_and_video_and_serves_range(self):
+        self.add_photo("2024-12-21T09:00:00")
+        self.add_photo("2024-12-21T18:00:00")
+        self.add_photo("2023-12-21T12:00:00")
+        self.add_photo("2022-12-21T10:00:00")
+        self.add_photo("2022-12-21T20:00:00", media_type="video", duration=1.5)
+        sensitive = self.add_photo("2024-12-21T11:00:00", sensitive=True)
+        hidden = self.add_photo("2024-12-21T12:00:00", hidden=True)
+
+        now = datetime(2026, 12, 21, 8, 0, 5, tzinfo=KST)
+        meta = dm.generate(now=now, reason="auto")
+        self.assertEqual(meta["status"], "ready", meta)
+        self.assertEqual(meta["date"], DAY)
+        self.assertEqual(meta["item_count"], 5)                     # 민감·숨김 2장 제외
+        self.assertEqual(meta["years"], [2024, 2023, 2022])
+        self.assertTrue(meta["generated_at"].startswith("2026-12-21T08:00:05"))
+        self.assertIsNone(meta["error"])
+        ids = {it["id"] for it in meta["items"]}
+        self.assertNotIn(sensitive["id"], ids)
+        self.assertNotIn(hidden["id"], ids)
+        # 사진 4장 × 2.5초 + 동영상 1.5초 = 11.5초
+        self.assertAlmostEqual(meta["duration_sec"], 11.5, delta=0.4)
+        self.assertGreater(meta["size_bytes"], 0)
+        self.assertEqual({p.name for p in self.runtime_dir.iterdir()}, {dm.VIDEO_NAME, dm.META_NAME})
+
+        # 결과 파일: 1280x720 · 30fps · H.264 · yuv420p · +faststart
+        info = self._ffprobe(self.runtime_dir / dm.VIDEO_NAME)
+        stream = info["streams"][0]
+        self.assertEqual(stream["codec_name"], "h264")
+        self.assertEqual((stream["width"], stream["height"]), (1280, 720))
+        self.assertEqual(stream["pix_fmt"], "yuv420p")
+        self.assertEqual(stream["r_frame_rate"], "30/1")
+        self.assertAlmostEqual(float(info["format"]["duration"]), 11.5, delta=0.4)
+        raw = (self.runtime_dir / dm.VIDEO_NAME).read_bytes()
+        self.assertIn(b"ftyp", raw[:32])                            # faststart(ftyp 앞부분)
+
+        # 상태 API - 로그인 사용자
+        self.login("user")
+        resp = self.call("get", "/api/daily-memory/status", local_mode="0")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        for key in ("status", "date", "item_count", "years", "duration_sec", "generated_at",
+                    "size_bytes", "error"):
+            self.assertIn(key, data)
+        self.assertEqual(data["status"], "ready")
+        self.assertEqual(data["item_count"], 5)
+        self.assertFalse(data["stale"])
+
+        # 영상 스트리밍 + Range 206 + no-store
+        resp = self.call("get", "/api/daily-memory/video", local_mode="0")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.mimetype, "video/mp4")
+        self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
+        resp.close()
+        resp = self.call("get", "/api/daily-memory/video", local_mode="0", headers={"Range": "bytes=0-3"})
+        self.assertEqual(resp.status_code, 206)
+        self.assertEqual(resp.data, raw[:4])
+        resp.close()
+
+    def test_scheduling_ignores_video_longer_than_4_seconds(self):
+        self.add_photo("2024-12-21T09:00:00", media_type="video", duration=12.0)
+        meta = dm.generate(now=datetime(2026, 12, 21, 8, 10, tzinfo=KST))
+        self.assertEqual(meta["status"], "ready", meta)
+        self.assertAlmostEqual(meta["duration_sec"], 4.0, delta=0.4)
+
+    def test_regenerate_overwrites_single_temp_file_and_cleans_leftovers(self):
+        self.add_photo("2024-12-21T09:00:00")
+        self.add_photo("2023-12-21T09:00:00")
+        first = dm.generate(now=datetime(2026, 12, 21, 8, 0, 0, tzinfo=KST))
+        self.assertEqual(first["status"], "ready", first)
+        video = self.runtime_dir / dm.VIDEO_NAME
+        first_stat = video.stat()
+
+        # 이전 찌꺼기(임시 파일)를 남겨 둔다
+        leftover = self.runtime_dir / "today.99999.1.tmp.mp4"
+        leftover.write_bytes(b"leftover")
+        # 같은 날 다시 만들면(사진 1장 추가) 파일을 새로 덮어쓰고 찌꺼기는 지운다
+        self.add_photo("2022-12-21T07:00:00")
+        second = dm.generate(now=datetime(2026, 12, 21, 8, 5, 0, tzinfo=KST))
+        self.assertEqual(second["status"], "ready", second)
+        self.assertEqual(second["item_count"], 3)
+        self.assertEqual(second["attempts"], 2)
+        self.assertNotEqual(second["generated_at"], first["generated_at"])
+        self.assertFalse(leftover.exists())
+        self.assertEqual({p.name for p in self.runtime_dir.iterdir()}, {dm.VIDEO_NAME, dm.META_NAME})
+        second_stat = video.stat()
+        self.assertNotEqual(first_stat.st_ino, second_stat.st_ino)   # 새 파일로 원자적 교체
+        self.assertGreater(second_stat.st_size, 0)
+
+    def test_no_memories_status_without_crash(self):
+        meta = dm.generate(now=datetime(2026, 12, 21, 8, 0, tzinfo=KST))
+        self.assertEqual(meta["status"], "no_memories")
+        self.assertEqual(meta["item_count"], 0)
+        self.assertEqual(meta["years"], [])
+        self.assertEqual(meta["duration_sec"], 0.0)
+        self.assertFalse((self.runtime_dir / dm.VIDEO_NAME).exists())
+        self.login("user")
+        data = self.call("get", "/api/daily-memory/status", local_mode="0").get_json()
+        self.assertEqual(data["status"], "no_memories")
+        self.assertEqual(self.call("get", "/api/daily-memory/video", local_mode="0").status_code, 404)
+
+    def test_ffmpeg_missing_records_status_without_crash(self):
+        self.add_photo("2024-12-21T09:00:00")
+        with mock.patch.object(dm, "ffmpeg_available", return_value=False):
+            meta = dm.generate(now=datetime(2026, 12, 21, 8, 0, tzinfo=KST))
+        self.assertEqual(meta["status"], "ffmpeg_missing")
+        self.assertIn("ffmpeg", meta["error"])
+        self.assertFalse((self.runtime_dir / dm.VIDEO_NAME).exists())
+
+    def test_ffmpeg_failure_records_failed_status(self):
+        self.add_photo("2024-12-21T09:00:00")
+        with mock.patch.object(dm, "_render_video", return_value=(False, 0.0, "boom")):
+            meta = dm.generate(now=datetime(2026, 12, 21, 8, 0, tzinfo=KST))
+        self.assertEqual(meta["status"], "failed")
+        self.assertIn("boom", meta["error"])
+        self.assertFalse((self.runtime_dir / dm.VIDEO_NAME).exists())
+
+    def test_unreadable_files_fall_back_or_report_no_memories(self):
+        self.add_photo("2024-12-21T09:00:00", on_disk=False)
+        meta = dm.generate(now=datetime(2026, 12, 21, 8, 0, tzinfo=KST))
+        self.assertEqual(meta["status"], "no_memories")
+
+
+class FfmpegCommandTest(unittest.TestCase):
+    """ffmpeg 가 없는 환경에서도 명령 구성·안전한 배지 fallback 을 검증합니다."""
+
+    def _items(self):
+        return [
+            {"id": 1, "year": 2024, "taken_at": "2024-12-21T09:00:00", "media_type": "image",
+             "path": "/tmp/a.jpg", "duration": None},
+            {"id": 2, "year": 2023, "taken_at": "2023-12-21T09:00:00", "media_type": "video",
+             "path": "/tmp/b.mp4", "duration": 9.0},
+        ]
+
+    def test_command_has_required_encoding_options_and_4s_video_trim(self):
+        cmd, total = dm.build_ffmpeg_command(self._items(), "/tmp/out.mp4", use_zoom=True, badge=False, font=None)
+        joined = " ".join(cmd)
+        self.assertIn("scale=1280:720", joined)
+        self.assertIn("zoompan", joined)
+        self.assertIn("-c:v libx264", joined)
+        self.assertIn("-pix_fmt yuv420p", joined)
+        self.assertIn("+faststart", joined)
+        self.assertIn("-r 30", joined)
+        self.assertIn("-t 4.000 -i /tmp/b.mp4", joined)       # 동영상은 앞 4초만
+        self.assertAlmostEqual(total, 2.5 + 4.0, places=3)
+        self.assertNotIn("drawtext", joined)                  # 폰트 없으면 배지 생략
+        # 오디오는 쓰지 않고
+        self.assertIn("-an", cmd)
+
+    def test_badge_uses_korean_text_or_year_only_fallback(self):
+        cmd, _ = dm.build_ffmpeg_command(self._items()[:1], "/tmp/out.mp4", font=("/fonts/x.ttf", True))
+        joined = " ".join(cmd)
+        self.assertIn("drawtext", joined)
+        self.assertIn("text='2024년 오늘'", joined)
+        self.assertIn("expansion=none", joined)
+
+        cmd, _ = dm.build_ffmpeg_command(self._items()[:1], "/tmp/out.mp4", font=("/fonts/x.ttf", False))
+        joined = " ".join(cmd)
+        self.assertIn("drawtext", joined)
+        self.assertIn("text='2024'", joined)
+        self.assertNotIn("년", joined)
+
+        cmd, _ = dm.build_ffmpeg_command(self._items()[:1], "/tmp/out.mp4", font=None)
+        self.assertNotIn("drawtext", " ".join(cmd))
+
+    def test_no_zoom_uses_looped_still(self):
+        cmd, _ = dm.build_ffmpeg_command(self._items()[:1], "/tmp/out.mp4", use_zoom=False, font=None)
+        joined = " ".join(cmd)
+        self.assertIn("-loop 1", joined)
+        self.assertNotIn("zoompan", joined)
+
+    def test_video_clip_seconds(self):
+        self.assertEqual(dm.video_clip_seconds({"duration": 12}), 4.0)
+        self.assertEqual(dm.video_clip_seconds({"duration": 1.5}), 1.5)
+        self.assertEqual(dm.video_clip_seconds({"duration": None}), 4.0)
+        self.assertEqual(dm.video_clip_seconds({"duration": 0}), 4.0)
+        self.assertEqual(dm.video_clip_seconds({"duration": 0.05}), dm.VIDEO_MIN_SECONDS)
+
+
+class SchedulingTest(_DailyMemoryBase):
+    def _at(self, hour, minute=0, second=0):
+        return datetime(2026, 12, 21, hour, minute, second, tzinfo=KST)
+
+    def test_due_only_after_8am_kst(self):
+        self.assertFalse(dm.is_due(self._at(7, 59, 59)))
+        self.assertTrue(dm.is_due(self._at(8, 0, 0)))
+        self.assertTrue(dm.is_due(datetime(2026, 12, 21, 8, 0)))   # naive → KST 로 해석
+
+    def test_done_once_per_day_and_new_day_due_again(self):
+        (self.runtime_dir / dm.VIDEO_NAME).write_bytes(b"x")
+        self.write_meta(status="ready")
+        self.assertFalse(dm.is_due(self._at(12, 0)))
+
+        (self.runtime_dir / dm.VIDEO_NAME).unlink()                 # 영상 파일이 사라지면 다시
+        self.assertTrue(dm.is_due(self._at(12, 0)))
+
+        self.write_meta(status="no_memories")
+        self.assertFalse(dm.is_due(self._at(12, 0)))
+        self.write_meta(status="ffmpeg_missing")
+        self.assertFalse(dm.is_due(self._at(12, 0)))
+
+        self.write_meta(status="ready", date="2026-12-20")          # 어제 영상 → 오늘 새로
+        self.assertTrue(dm.is_due(self._at(8, 1)))
+
+    def test_failed_retry_backoff_5_15_30_minutes_and_max_4_attempts(self):
+        self.write_meta(status="failed", attempts=1, last_attempt_at=f"{DAY}T08:00:00+09:00")
+        self.assertFalse(dm.is_due(self._at(8, 4)))
+        self.assertTrue(dm.is_due(self._at(8, 5)))
+
+        self.write_meta(status="failed", attempts=2, last_attempt_at=f"{DAY}T08:05:00+09:00")
+        self.assertFalse(dm.is_due(self._at(8, 19)))
+        self.assertTrue(dm.is_due(self._at(8, 20)))
+
+        self.write_meta(status="failed", attempts=3, last_attempt_at=f"{DAY}T08:20:00+09:00")
+        self.assertFalse(dm.is_due(self._at(8, 49)))
+        self.assertTrue(dm.is_due(self._at(8, 50)))
+
+        self.write_meta(status="failed", attempts=4, last_attempt_at=f"{DAY}T08:50:00+09:00")
+        self.assertFalse(dm.is_due(self._at(23, 0)))                # 하루 4회 시도 후 멈춤
+
+    def test_stale_generating_is_retried_but_fresh_one_waits(self):
+        self.write_meta(status="generating", started_at=f"{DAY}T08:00:00+09:00")
+        self.assertFalse(dm.is_due(self._at(8, 5)))                 # 아직 진행 중일 수 있음
+        self.assertTrue(dm.is_due(self._at(8, 15)))                 # 10분 지나면 중단으로 보고 다시
+
+    def test_watcher_tick_starts_generation_only_when_due(self):
+        with mock.patch.object(dm, "start_generation", return_value={"started": True, "status": "generating"}) as sg:
+            early = dm.run_watcher_tick(self._at(7, 30))
+            self.assertFalse(early["started"])
+            sg.assert_not_called()
+            due = dm.run_watcher_tick(self._at(8, 0))
+            self.assertTrue(due["started"])
+            sg.assert_called_once()
+            self.assertEqual(sg.call_args.kwargs.get("reason"), "auto")
+
+    def test_watcher_opt_out_and_thread_singleton(self):
+        testing_app = mock.Mock(config={"TESTING": True})
+        self.assertFalse(dm.watcher_enabled(testing_app))
+        self.assertIsNone(dm.start_watcher(testing_app))
+        with mock.patch.dict(os.environ, {"DASHBOARD_DAILY_MEMORY_WATCHER": "0"}):
+            self.assertFalse(dm.watcher_enabled(mock.Mock(config={})))
+            self.assertIsNone(dm.start_watcher(mock.Mock(config={})))
+
+        fake_app = mock.Mock(config={})
+        env = {"DASHBOARD_DAILY_MEMORY_WATCHER": "1", "DASHBOARD_DAILY_MEMORY_INITIAL_DELAY": "3600",
+               "DASHBOARD_DAILY_MEMORY_WATCHER_SECONDS": "3600"}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(dm, "_running_under_test_runner", return_value=False):
+            try:
+                thread = dm.start_watcher(fake_app)
+                self.assertIsNotNone(thread)
+                self.assertEqual(thread.name, "daily_memory_watcher")
+                self.assertTrue(thread.is_alive())
+                self.assertIs(dm.start_watcher(fake_app), thread)   # 하나만
+            finally:
+                self.assertTrue(dm.stop_watcher(timeout=3.0))
+
+
+class ApiAuthTest(_DailyMemoryBase):
+    def test_status_and_video_require_login(self):
+        resp = self.call("get", "/api/daily-memory/status", local_mode="0", remote="203.0.113.10")
+        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(resp.get_json().get("error"), "Unauthorized")
+        resp = self.call("get", "/api/daily-memory/video", local_mode="0", remote="203.0.113.10")
+        self.assertEqual(resp.status_code, 403)
+
+    def test_logged_in_user_can_read_status_but_cannot_generate(self):
+        self.login("user")
+        resp = self.call("get", "/api/daily-memory/status", local_mode="0")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertIn(data["status"], ("no_memories", "ready", "generating", "failed", "ffmpeg_missing"))
+        self.assertIn("date", data)
+        self.assertEqual(data["today"], DAY)
+
+        # 영상이 없으면 404 JSON
+        resp = self.call("get", "/api/daily-memory/video", local_mode="0")
+        self.assertEqual(resp.status_code, 404)
+        self.assertEqual(resp.get_json().get("code"), "not_ready")
+
+        # 비관리자 POST generate → 403 admin_required (test_admin_lock.py 와 같은 규칙)
+        resp = self.call("post", "/api/daily-memory/generate", local_mode="0", json={})
+        self.assertEqual(resp.status_code, 403)
+        body = resp.get_json()
+        self.assertEqual(body.get("code"), "admin_required")
+        self.assertEqual(body.get("error"), ADMIN_ERROR)
+
+    def test_non_admin_in_local_mode_is_still_forbidden_from_generate(self):
+        # 로컬 모드(인증은 통과)라도 관리자가 아니면 403 admin_required
+        resp = self.call("post", "/api/daily-memory/generate", local_mode="1", json={})
+        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(resp.get_json().get("code"), "admin_required")
+
+    def test_admin_generate_returns_202_generating_and_blocks_duplicates(self):
+        gate = threading.Event()
+        finished = threading.Event()
+
+        def slow_generate(now=None, reason="manual"):
+            gate.wait(5)
+            finished.set()
+            return {"status": "ready"}
+
+        self.login("admin")
+        with mock.patch.object(dm, "_generate_locked", side_effect=slow_generate):
+            resp = self.call("post", "/api/daily-memory/generate", local_mode="0", json={})
+            self.assertEqual(resp.status_code, 202, resp.get_data(as_text=True)[:200])
+            data = resp.get_json()
+            self.assertTrue(data["started"])
+            self.assertEqual(data["status"], "generating")
+
+            # 도는 동안 상태는 generating, 두 번째 요청은 started=False
+            self.assertEqual(self.call("get", "/api/daily-memory/status", local_mode="0").get_json()["status"],
+                             "generating")
+            resp2 = self.call("post", "/api/daily-memory/generate", local_mode="0", json={})
+            self.assertEqual(resp2.status_code, 200)
+            self.assertFalse(resp2.get_json()["started"])
+            gate.set()
+            self.assertTrue(finished.wait(5))
+            deadline = time.time() + 5
+            while dm._state.get("generating") and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(dm._state.get("generating"))
+
+
+class EnhanceHeaderTest(_DailyMemoryBase):
+    def setUp(self):
+        super().setUp()
+        self.cache_dir = self.root / "enhanced_cache"
+        self.cache_dir.mkdir()
+        p = mock.patch.object(enhance_api, "CACHE_DIR", self.cache_dir)
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.object(enhance_api, "DEFAULT_STRENGTH", 0.85)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_enhanced_response_exposes_engine_mode_and_delta_headers(self):
+        photo = self.add_photo("2024-12-21T09:00:00")
+        cache = enhance_api.cache_path_for(photo["sha256"], 0, "auto", 0.85)
+        cache.write_bytes(b"\xff\xd8\xff\xe0CACHED")
+        enhance_api.meta_path_for(cache).write_text(
+            json.dumps({"engine": "opencv", "mode": "auto", "strength": 0.85,
+                        "luma_delta": 8.0, "contrast_delta": 10.8, "width": 40, "height": 30}),
+            encoding="utf-8")
+        self.login("user")
+        resp = self.call("get", f"/api/photos/{photo['id']}/enhanced?mode=auto&strength=0.85", local_mode="0")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.headers.get("X-Enhance-Engine"), "opencv")
+        self.assertEqual(resp.headers.get("X-Enhance-Mode"), "auto")
+        self.assertEqual(resp.headers.get("X-Enhance-Strength"), "0.85")
+        self.assertEqual(resp.headers.get("X-Enhance-Luma-Delta"), "+8.0")
+        self.assertEqual(resp.headers.get("X-Enhance-Contrast-Delta"), "+10.8%")
+        self.assertEqual(resp.headers.get("X-Enhance-Cached"), "1")
+        resp.close()
+
+    def test_post_enhance_forwards_new_llm_headers_into_meta_and_response(self):
+        class _FakeResp:
+            status_code = 200
+            content = b"\xff\xd8\xff\xe0ENHANCED"
+            text = ""
+            headers = {
+                "Content-Type": "image/jpeg",
+                "X-Enhance-Engine": "pillow",
+                "X-Enhance-Mode": "auto",
+                "X-Enhance-Elapsed-Ms": "14.2",
+                "X-Enhance-Width": "40",
+                "X-Enhance-Height": "30",
+                "X-Enhance-Strength": "0.85",
+                "X-Enhance-Luma-Delta": "+8.0",
+                "X-Enhance-Contrast-Delta": "+10.8%",
+            }
+
+        photo = self.add_photo("2024-12-21T09:00:00")
+        self.login("admin")
+        with mock.patch.object(enhance_api.photo_ai, "load_ai_config",
+                               return_value={"base_url": "http://llm.test:8770/v1", "token": "tok-123"}), \
+                mock.patch("requests.post", return_value=_FakeResp()), \
+                mock.patch.object(enhance_api.llm_health, "record_success"):
+            resp = self.call("post", f"/api/photos/{photo['id']}/enhance", local_mode="0", json={"mode": "auto"})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:300])
+        data = resp.get_json()
+        self.assertEqual(data["engine"], "pillow")
+        self.assertAlmostEqual(data["strength"], 0.85)
+        self.assertEqual(data["luma_delta"], 8.0)
+        self.assertEqual(data["contrast_delta"], 10.8)
+        self.assertEqual(resp.headers.get("X-Enhance-Engine"), "pillow")
+        self.assertEqual(resp.headers.get("X-Enhance-Luma-Delta"), "+8.0")
+        self.assertEqual(resp.headers.get("X-Enhance-Contrast-Delta"), "+10.8%")
+        self.assertEqual(resp.headers.get("X-Enhance-Strength"), "0.85")
+        cache = enhance_api.cache_path_for(photo["sha256"], 0, "auto", 0.85)
+        meta = json.loads(enhance_api.meta_path_for(cache).read_text(encoding="utf-8"))
+        self.assertEqual(meta["engine"], "pillow")
+        self.assertEqual(meta["luma_delta"], 8.0)
+        self.assertEqual(meta["contrast_delta"], 10.8)
+        self.assertAlmostEqual(meta["strength"], 0.85)
+
+
+class DailyMemoryTemplateTest(unittest.TestCase):
+    def test_dashboard_has_daily_memory_card_with_video_and_admin_button(self):
+        start = TEMPLATE.index('id="tab-dashboard"')
+        end = TEMPLATE.index('id="tab-contents"')
+        dash = TEMPLATE[start:end]
+        for needle in ('id="dailyMemoryCard"', "🎬 N년 전 오늘", 'id="dailyMemoryBody"',
+                       'id="dailyMemoryBadge"', 'id="dailyMemoryRegenBtn"', "regenerateDailyMemory()",
+                       "🔄 다시 만들기"):
+            self.assertIn(needle, dash, needle)
+        # 관리자 버튼은 처음엔 hidden (관리자 확인 뒤 JS 가 켬)
+        self.assertRegex(dash, r'id="dailyMemoryRegenBtn"[^>]*hidden')
+
+        body = _fn("renderDailyMemory")
+        for needle in ('controls playsinline preload="metadata"', "/api/daily-memory/video",
+                       "년 오늘", "장", "만들고 있어요", "오늘 날짜의 과거 사진·동영상이 없어요",
+                       "ffmpeg가 설치되어 있지 않아", "어제 만든 영상이에요"):
+            self.assertIn(needle, body, needle)
+        self.assertIn("loadDailyMemory()", _fn("initHome"))
+        self.assertIn("syncDailyMemoryAdminBtn()", _fn("refreshPhotoAdmin"))
+
+        load = _fn("loadDailyMemory")
+        self.assertIn("/api/daily-memory/status", load)
+        self.assertIn("cache: 'no-store'", load)
+        regen = _fn("regenerateDailyMemory")
+        self.assertIn("/api/daily-memory/generate", regen)
+        self.assertIn("ensurePhotoAdmin", regen)
+        self.assertIn("method: 'POST'", regen)
+
+    def test_enhance_badge_shows_engine_and_delta_from_header_or_json(self):
+        html_fn = _fn("photoEnhanceHtml")
+        for needle in ("st.engine", "st.luma_delta", "st.contrast_delta", "밝기 ", "대비 ", "${engine}"):
+            self.assertIn(needle, html_fn, needle)
+        req = _fn("requestPhotoEnhance")
+        for needle in ("X-Enhance-Engine", "X-Enhance-Luma-Delta", "X-Enhance-Contrast-Delta",
+                       "data.engine", "st.engine = engine", "st.luma_delta = lumaDelta",
+                       "st.contrast_delta = contrastDelta"):
+            self.assertIn(needle, req, needle)
+
+    @unittest.skipUnless(quickjs is not None, "quickjs 없음")
+    def test_enhance_badge_with_engine_and_delta_in_quickjs(self):
+        ctx = quickjs.Context()
+        ctx.eval("var escapeHtml = function (s) { return String(s == null ? '' : s); };")
+        ctx.eval("var photoState = { admin: true, enhance: null, enhanceMode: 'auto' };")
+        ctx.eval(_fn("enhanceStateFor"))
+        ctx.eval(_fn("photoEnhanceHtml"))
+        ctx.eval("photoState.enhance = {id: 7, mode: 'auto', showing: true, url: 'u', status: '보정 완료', "
+                 "busy: false, error: false, engine: 'opencv', luma_delta: 8.0, contrast_delta: 10.8};")
+        html = ctx.eval("photoEnhanceHtml({id: 7, media_type: 'image'})")
+        self.assertIn("id=\"photoEnhanceBadge\">✨ 보정 모드 · 자동 · opencv · 밝기 +8.0 · 대비 +10.8%</span>", html)
+
+    @unittest.skipUnless(quickjs is not None, "quickjs 없음")
+    def test_render_daily_memory_states_in_quickjs(self):
+        ctx = quickjs.Context()
+        ctx.eval("""
+          var window = { dashboardAdminAuthenticated: true };
+          var elements = {
+            dailyMemoryBody: { innerHTML: '' },
+            dailyMemoryBadge: { textContent: '' },
+            dailyMemoryRegenBtn: { hidden: false, disabled: false, textContent: '' },
+          };
+          var document = { getElementById: function (id) { return elements[id] || null; } };
+          var dailyMemoryState = { date: null, token: 0, timer: null };
+          var DAILY_MEMORY_POLL_MS = 3000;
+          function escapeHtml(s) { return String(s == null ? '' : s); }
+          function clearTimeout() {}
+          function scheduleDailyMemoryPoll() {}
+          function formatDailyMemoryTime(iso) { return '12월 21일 08:00 생성'; }
+        """)
+        ctx.eval(_fn("renderDailyMemory"))
+        ctx.eval("renderDailyMemory({status: 'ready', stale: false, years: [2024, 2023], item_count: 8, "
+                 "duration_sec: 21.5, generated_at: '2026-12-21T08:00:00+09:00'})")
+        html = ctx.eval("elements.dailyMemoryBody.innerHTML")
+        self.assertIn("<video", html)
+        self.assertIn("controls playsinline preload=\"metadata\"", html)
+        self.assertIn("/api/daily-memory/video", html)
+        self.assertEqual(ctx.eval("elements.dailyMemoryBadge.textContent"), "2024 · 2023년 오늘 · 8장")
+        self.assertFalse(ctx.eval("elements.dailyMemoryRegenBtn.hidden"))
+
+        ctx.eval("renderDailyMemory({status: 'generating'})")
+        self.assertIn("만들고 있어요", ctx.eval("elements.dailyMemoryBody.innerHTML"))
+        self.assertTrue(ctx.eval("elements.dailyMemoryRegenBtn.disabled"))
+
+        ctx.eval("renderDailyMemory({status: 'no_memories', generated_at: '2026-12-21T08:00:00+09:00'})")
+        self.assertIn("오늘 날짜의 과거 사진·동영상이 없어요", ctx.eval("elements.dailyMemoryBody.innerHTML"))
+
+        ctx.eval("window.dashboardAdminAuthenticated = false;")
+        ctx.eval("renderDailyMemory({status: 'ready', stale: false, years: [2024], item_count: 1, duration_sec: 2.5})")
+        self.assertTrue(ctx.eval("elements.dailyMemoryRegenBtn.hidden"))
+
+    def test_main_script_passes_esprima(self):
+        import esprima
+        m = re.search(r"<script>\n(.*?)\n</script>", TEMPLATE, re.S)
+        self.assertIsNotNone(m, "메인 스크립트를 찾지 못했습니다")
+        js = re.sub(r"\{\{.*?\}\}", "null", m.group(1), flags=re.S)
+        js = js.replace("?.(", "(").replace("?.[", "[").replace("?.", ".").replace("??", "||")
+        esprima.parseScript(js)
+
+
+if __name__ == "__main__":
+    unittest.main()
