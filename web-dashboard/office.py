@@ -283,7 +283,92 @@ def _cloud(conn):
     return busy, _mtime(drive_backup.STATUS), detail
 
 
-def _porter(conn):
+PORTER_RECENT_MAX = 5        # 포터 작업 목록에 보여 줄 최근 완료 전달 개수
+
+
+def _porter_usb_transfer(usb):
+    """진행 중인 USB 자동 복사(마운트·복사·인덱싱) 항목 하나."""
+    state = usb.get("state") or ""
+    name = usb.get("display_name") or usb.get("status_name") or usb.get("device_name") or "iPhone"
+    copied, skipped, failed = int(usb.get("copied") or 0), int(usb.get("skipped") or 0), int(usb.get("failed") or 0)
+    total = int(usb.get("total") or 0)
+    done = copied + skipped + failed
+    percent = min(100, done * 100 // total) if state == "copying" and total > 0 else None
+    label = {"copying": "USB 복사 중", "indexing": "USB 인덱싱 중", "mounting": "USB 연결 중"}.get(state, "USB 작업 중")
+    return {
+        "id": "usb", "kind": "usb", "active": True, "state": state,
+        "label": f"{label} · {name}", "device": name,
+        "copied": copied, "skipped": skipped, "failed": failed, "total": total, "done": done,
+        "percent": percent, "current_file": usb.get("current_file") or "",
+        "updated_at": usb.get("updated_at") or "",
+    }
+
+
+def _porter_wifi_transfer(in_flight):
+    """진행 중인 Wi-Fi(앱) 수신 항목 하나. 받는 중인 파일의 전체 크기를 모르므로 percent 는 None(불확정)."""
+    return {
+        "id": "wifi", "kind": "wifi", "active": True, "state": "receiving",
+        "label": "앱(Wi-Fi/ngrok) 수신 중", "count": int(in_flight),
+        "copied": 0, "skipped": 0, "failed": 0, "total": 0, "done": 0,
+        "percent": None, "current_file": "", "updated_at": "",
+    }
+
+
+def _porter_recent(conn, usb=None, limit=PORTER_RECENT_MAX):
+    """포터가 마친 최근 전달(완료된 Wi-Fi 업로드와 방금 끝난 USB 복사) 목록. 최신이 위입니다.
+    민감 사진은 photo_id 를 숨기고 목록에서도 뺍니다(_porter_photo 와 같은 원칙)."""
+    items = []
+    usb = usb or {}
+    if usb.get("state") == "done" and not usb.get("active"):
+        name = usb.get("status_name") or usb.get("display_name") or usb.get("device_name") or "iPhone"
+        copied, skipped, failed = int(usb.get("copied") or 0), int(usb.get("skipped") or 0), int(usb.get("failed") or 0)
+        total = int(usb.get("total") or 0)
+        at = usb.get("last_sync_at") or usb.get("updated_at") or ""
+        if at or copied or total:
+            items.append({
+                "id": "usb:done", "kind": "usb", "active": False, "state": "done",
+                "label": f"USB 복사 완료 · {name}", "file_name": "", "media_type": "", "photo_id": None,
+                "device": name, "copied": copied, "skipped": skipped, "failed": failed, "total": total,
+                "done": copied + skipped + failed, "uploaded_at": at, "at": at,
+            })
+    if conn is not None:
+        try:
+            tables = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('phone_uploads', 'photos')")}
+            if "phone_uploads" in tables:
+                if "photos" in tables:
+                    # 민감 사진 제외 몫까지 넉넉히 최신 후보를 먼저 추린 뒤 사진 테이블과 이어 붙입니다
+                    sql = f"""SELECT u.rowid AS rid, u.file_name, u.size_bytes, u.uploaded_at, u.rel_path,
+                                     p.id AS photo_id, p.media_type AS media_type
+                              FROM (SELECT rowid, sha256, file_name, size_bytes, uploaded_at, rel_path
+                                    FROM phone_uploads ORDER BY uploaded_at DESC, rowid DESC LIMIT ?) u
+                              LEFT JOIN photos p ON p.sha256 = u.sha256
+                              WHERE p.id IS NULL OR NOT {photos.SENSITIVE_SQL}
+                              ORDER BY u.uploaded_at DESC, u.rowid DESC LIMIT ?"""
+                    params = (limit * 4, limit)
+                else:
+                    sql = """SELECT rowid AS rid, file_name, size_bytes, uploaded_at, rel_path,
+                                    NULL AS photo_id, NULL AS media_type
+                             FROM phone_uploads ORDER BY uploaded_at DESC, rowid DESC LIMIT ?"""
+                    params = (limit,)
+                for row in conn.execute(sql, params):
+                    at = row["uploaded_at"] or ""
+                    items.append({
+                        "id": f"wifi:{row['rid']}", "kind": "wifi", "active": False, "state": "done",
+                        "label": row["file_name"] or "사진", "file_name": row["file_name"] or "",
+                        "media_type": row["media_type"] or "", "photo_id": row["photo_id"],
+                        "size_bytes": row["size_bytes"], "saved": bool(row["rel_path"]),
+                        "device": "", "uploaded_at": at, "at": at,
+                    })
+        except Exception:   # 기록을 못 읽어도 포터 상태는 그대로 보여 줍니다
+            pass
+    items.sort(key=lambda item: _epoch(item.get("at")) or 0.0, reverse=True)
+    return items[:limit]
+
+
+def _porter_flow(conn):
+    """포터의 (작업 중?, 마지막 작업 시각, 설명, 진행 중 전달 목록, 최근 완료 전달 목록).
+    USB 복사와 Wi-Fi 수신이 동시에 진행 중이면 transfers 에 둘 다 들어갑니다."""
     last, today = None, 0
     if conn and conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'phone_uploads'").fetchone():
         midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
@@ -292,14 +377,35 @@ def _porter(conn):
             "SELECT MAX(uploaded_at), COALESCE(SUM(uploaded_at >= ?), 0) FROM phone_uploads", (since,)).fetchone()
     last = _epoch(last) if last else 0.0
 
-    # 1) USB 자동 복사가 진행 중이면 가장 먼저 보여 줍니다 (마운트 · 복사 · 인덱싱).
-    #    iphone_usb 는 STATUS_FILE 과 짧게 캐시된 연결 확인만 읽으므로 office 폴링을 막지 않습니다.
+    # iphone_usb 는 STATUS_FILE 과 짧게 캐시된 연결 확인만 읽으므로 office 폴링을 막지 않습니다.
     try:
         usb = iphone_usb.get_porter_usb_status() or {}
     except Exception:
         usb = {}
     usb_state = usb.get("state") or ""
-    if usb.get("active") and usb_state in ("mounting", "copying", "indexing"):
+    usb_active = bool(usb.get("active")) and usb_state in ("mounting", "copying", "indexing")
+
+    # phone_uploads 에는 다 받은 뒤에만 기록이 남으므로, 큰 파일을 오래 받는 중이거나 이미 받은 사진(already)을
+    # 확인하는 동안에도 Porter 가 작업 중이도록 phone_upload 가 세는 진행 중 개수·마지막 활동 시각을 함께 봅니다.
+    # phone_upload 는 이 모듈(office)을 import 하므로, 순환 import 를 피해 쓸 때 가져옵니다.
+    activity = {"in_flight": 0, "last_activity": 0.0}
+    try:
+        import phone_upload
+        activity = phone_upload.upload_activity()
+    except Exception:
+        pass
+    in_flight = int(activity.get("in_flight") or 0)
+
+    # 지금 전달 중인 작업 목록: USB 가 먼저, Wi-Fi 수신이 이어서 (둘 다 되면 둘 다)
+    transfers = []
+    if usb_active:
+        transfers.append(_porter_usb_transfer(usb))
+    if in_flight > 0:
+        transfers.append(_porter_wifi_transfer(in_flight))
+    recent = _porter_recent(conn, usb)
+
+    # 1) USB 자동 복사가 진행 중이면 가장 먼저 보여 줍니다 (마운트 · 복사 · 인덱싱).
+    if usb_active:
         name = usb.get("display_name") or "iPhone"
         if usb_state == "copying":
             done = int(usb.get("copied") or 0) + int(usb.get("skipped") or 0) + int(usb.get("failed") or 0)
@@ -313,22 +419,12 @@ def _porter(conn):
             detail = f"USB 인덱싱 중 ({name})"
         else:
             detail = f"USB 연결 중 ({name})"
-        return True, (_epoch(usb.get("updated_at")) or time.time()), detail
+        return True, (_epoch(usb.get("updated_at")) or time.time()), detail, transfers, recent
 
-    # phone_uploads 에는 다 받은 뒤에만 기록이 남으므로, 큰 파일을 오래 받는 중이거나 이미 받은 사진(already)을
-    # 확인하는 동안에도 Porter 가 작업 중이도록 phone_upload 가 세는 진행 중 개수·마지막 활동 시각을 함께 봅니다.
-    # phone_upload 는 이 모듈(office)을 import 하므로, 순환 import 를 피해 쓸 때 가져옵니다.
-    activity = {"in_flight": 0, "last_activity": 0.0}
-    try:
-        import phone_upload
-        activity = phone_upload.upload_activity()
-    except Exception:
-        pass
-    in_flight = int(activity.get("in_flight") or 0)
     last = max(last, float(activity.get("last_activity") or 0.0))
     if in_flight > 0:
         detail = f"{in_flight}개 받는 중" + (f" · 오늘 {today:,}개" if today else "")
-        return True, last, detail
+        return True, last, detail, transfers, recent
 
     # 2) USB 아이폰이 연결만 되어 있으면(대기 / 방금 복사 완료) Porter 가 자리에 앉아 기다립니다.
     connected = usb.get("connected") or []
@@ -342,11 +438,16 @@ def _porter(conn):
         else:
             name = usb.get("connected_name") or usb.get("display_name") or "iPhone"
             detail = f"USB 연결됨 ({name})"
-        return True, max(last, time.time()), detail
+        return True, max(last, time.time()), detail, transfers, recent
 
     # 3) 기존 Wi-Fi 업로드 기준 그대로
     busy = time.time() - last < 60
     detail = f"오늘 {today:,}개 받음" if today else ""
+    return busy, last, detail, transfers, recent
+
+
+def _porter(conn):
+    busy, last, detail, _, _ = _porter_flow(conn)
     return busy, last, detail
 
 
@@ -387,6 +488,66 @@ STAFF = [
     ("cloud", "Cloud", "Drive 백업", _cloud),
     ("echo", "Echo", "텔레그램 응대", _echo),
 ]
+
+# 직원별 프로필 카드 (업무 보고 팝업 맨 위). 색은 3D 사무실의 옷 색(office.js LOOKS.shirt)과 맞춥니다.
+PROFILES = {
+    "crawler": {
+        "avatar": "📰", "role": "콘텐츠 수집가", "dept": "뉴스·블로그 수집",
+        "bio": "세상 돌아가는 소식을 먼저 주워 오는 발 빠른 기록 담당.",
+        "hours": "정해진 시각 · 수동 호출", "skills": ["뉴스 크롤링", "아카이브 정리", "중복 링크 제거"],
+        "color": "#2563eb",
+    },
+    "pixel": {
+        "avatar": "🔍", "role": "이미지 분석관", "dept": "사진 AI 분석·태깅",
+        "bio": "사진 한 장 한 장을 들여다보고 무슨 장면인지 정리하는 관찰자.",
+        "hours": "상시 대기 · 새 사진 즉시", "skills": ["이미지 설명", "태그 분류", "민감 사진 제외"],
+        "color": "#db2777",
+    },
+    "porter": {
+        "avatar": "📦", "role": "사진 접수 담당", "dept": "아이폰 USB·Wi-Fi 전달",
+        "bio": "어느 길로 오든 사진은 일단 나를 거쳐 간다. 빠뜨리지 않고 차곡차곡.",
+        "hours": "상시 대기 · 전달 즉시", "skills": ["USB 자동 복사", "Wi-Fi 수신", "중복 해시 확인"],
+        "color": "#16a34a",
+    },
+    "scribe": {
+        "avatar": "🎙️", "role": "자막 기록가", "dept": "영상 음성 인식·자막",
+        "bio": "영상 속 목소리를 듣고 글로 옮겨 적는 조용한 필기 담당.",
+        "hours": "상시 대기 · 새 영상 즉시", "skills": ["음성 인식", "한국어 자막", "동영상 분류"],
+        "color": "#be123c",
+    },
+    "scout": {
+        "avatar": "🔭", "role": "사진 탐색가", "dept": "사진 SSD 스캔·색인",
+        "bio": "새로 들어온 파일을 제일 먼저 훑어 색인표에 올리는 탐색 담당.",
+        "hours": "상시 대기 · 수동 호출", "skills": ["매체 스캔", "중복 파일 탐지", "색인 갱신"],
+        "color": "#ea580c",
+    },
+    "reel": {
+        "avatar": "🎬", "role": "영상 변환가", "dept": "동영상 H.264·재생 변환",
+        "bio": "아이폰 영상을 어디서든 잘 돌아가는 모습으로 바꿔 주는 변환 담당.",
+        "hours": "상시 대기 · 변환 요청 시", "skills": ["H.264 변환", "재생 호환 변환", "진행률 기록"],
+        "color": "#7c3aed",
+    },
+    "cloud": {
+        "avatar": "☁️", "role": "백업 파수꾼", "dept": "Google Drive 백업",
+        "bio": "사진과 기록을 구름 위에 한 벌 더 남겨 두는 보험 담당.",
+        "hours": "상시 대기 · 수동 호출", "skills": ["드라이브 동기화", "증분 백업", "상태 기록"],
+        "color": "#0891b2",
+    },
+    "echo": {
+        "avatar": "💬", "role": "메신저 응대", "dept": "텔레그램 챗봇 응대",
+        "bio": "텔레그램에서 말을 걸면 가장 먼저 대답하는 창구 담당.",
+        "hours": "상시 대기 · 메시지 즉시", "skills": ["텔레그램 응대", "명령 라우팅", "기록 요약"],
+        "color": "#ca8a04",
+    },
+}
+
+
+def _profile(key):
+    profile = PROFILES.get(key)
+    if not profile:
+        return None
+    return dict(profile, skills=list(profile["skills"]))
+
 
 # 생각 말풍선에 보여줄 미리보기 사진 (작업 중일 때만). 직원 키 -> 사진 id 를 찾는 함수
 THINK_PHOTO = {"pixel": _pixel_photo, "porter": _porter_photo}
@@ -445,8 +606,12 @@ def _collect():
     staff = []
     try:
         for key, name, role, probe in STAFF:
+            transfers, recent = [], []
             try:
-                busy, last, detail = probe(conn)
+                if key == "porter":
+                    busy, last, detail, transfers, recent = _porter_flow(conn)
+                else:
+                    busy, last, detail = probe(conn)
             except Exception as exc:  # 한 서비스의 기록이 깨져도 나머지는 보여줍니다
                 busy, last, detail = False, 0.0, f"상태를 읽지 못함 ({type(exc).__name__})"
             if busy:
@@ -460,11 +625,15 @@ def _collect():
                     photo_id = THINK_PHOTO[key](conn)
                 except Exception:   # 미리보기를 못 찾아도 직원 상태는 보여줍니다
                     photo_id = None
-            staff.append({
+            entry = {
                 "key": key, "name": name, "role": role, "state": state, "detail": detail, "leave_in": leave_in,
                 "last_active": datetime.fromtimestamp(last).astimezone().isoformat(timespec="seconds") if last else None,
-                "photo_id": photo_id,
-            })
+                "photo_id": photo_id, "profile": _profile(key),
+            }
+            if key == "porter":   # 포터 작업 목록: 진행 중인 전달(transfers)과 최근 완료 전달(recent)
+                entry["transfers"] = transfers
+                entry["recent"] = recent
+            staff.append(entry)
         handoffs = _handoffs_view(conn)
     finally:
         if conn is not None:

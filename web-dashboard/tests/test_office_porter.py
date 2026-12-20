@@ -27,6 +27,7 @@ if str(WEB_DASHBOARD_DIR) not in sys.path:
     sys.path.insert(0, str(WEB_DASHBOARD_DIR))
 
 import app as dashboard_app  # noqa: E402
+import iphone_usb  # noqa: E402
 import office  # noqa: E402
 import phone_upload  # noqa: E402
 import photo_ai  # noqa: E402
@@ -656,6 +657,238 @@ class IndexFileRegressionTest(unittest.TestCase):
         pix.scan_medium(self.conn, self.m, self.cfg)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM photos").fetchone()[0], 2)
         self.assertEqual(self.conn.execute("SELECT SUM(missing) FROM photo_files").fetchone()[0], 0)
+
+
+class PorterLiveWorkAndProfileTest(unittest.TestCase):
+    """포터 작업 목록(실시간 전달 진행률 + 최근 완료 전달)과 전 직원 프로필 카드."""
+
+    UDID_A = "00008110-000A1B2C3D4E5F60"
+
+    def setUp(self):
+        reset_office_state()
+        self.addCleanup(reset_office_state)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.db_path = Path(self.tmp.name) / "photo_index.db"
+        conn = pix.connect(self.db_path)
+        conn.executescript(phone_upload.SCHEMA)
+        conn.commit()
+        conn.close()
+
+        def fresh_db():
+            c = pix.connect(self.db_path)
+            c.executescript(phone_upload.SCHEMA)
+            return c, {}
+
+        self.client = dashboard_app.app.test_client()
+        patches = [
+            mock.patch.object(office.photos, "_db", side_effect=fresh_db),
+            mock.patch.object(office, "_storage", return_value=[]),
+            mock.patch.object(office, "_medium_connected", return_value=False),
+            mock.patch.object(office, "_is_locked", return_value=False),
+            mock.patch.object(photo_ai, "current_photo", return_value=None),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def usb(self, **overrides):
+        base = {
+            "available": True, "active": False, "state": "idle", "udid": "", "device_name": "",
+            "alias": "", "subfolder": "", "display_name": "", "status_name": "", "connected_name": "",
+            "total": 0, "copied": 0, "skipped": 0, "failed": 0, "current_file": "",
+            "updated_at": "", "last_error": None, "last_sync_at": None, "dry_run": False,
+            "connected": [], "error": None,
+        }
+        base.update(overrides)
+        return base
+
+    def get_office(self):
+        office._cache["data"] = None   # 같은 테스트에서 상태를 바꿔 다시 부를 때 캐시를 건너뜁니다
+        office._cache["at"] = 0.0
+        with mock.patch.dict(os.environ, {"DASHBOARD_LOCAL_MODE": "1"}):
+            resp = self.client.get("/api/office", environ_base={"REMOTE_ADDR": "127.0.0.1"})
+        self.assertEqual(resp.status_code, 200)
+        return resp.get_json()
+
+    def porter_from(self, usb):
+        with mock.patch.object(iphone_usb, "get_porter_usb_status", return_value=usb):
+            data = self.get_office()
+        return {s["key"]: s for s in data["staff"]}["porter"]
+
+    def test_usb_copying_live_transfer_has_percent_and_current_file(self):
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
+        porter = self.porter_from(self.usb(
+            active=True, state="copying", udid=self.UDID_A, alias="세진의 iPhone",
+            display_name="세진의 iPhone", total=80, copied=12, skipped=2, failed=1,
+            current_file="DCIM/100APPLE/IMG_0012.HEIC", updated_at=now))
+
+        self.assertEqual(porter["state"], "working")
+        self.assertEqual(porter["detail"], "USB 복사 중 (세진의 iPhone) · 15/80장")
+        self.assertEqual(len(porter["transfers"]), 1)
+        t = porter["transfers"][0]
+        self.assertEqual(t["kind"], "usb")
+        self.assertTrue(t["active"])
+        self.assertEqual(t["state"], "copying")
+        self.assertEqual(t["label"], "USB 복사 중 · 세진의 iPhone")
+        self.assertEqual((t["copied"], t["skipped"], t["failed"], t["total"]), (12, 2, 1, 80))
+        self.assertEqual(t["done"], 15)
+        self.assertEqual(t["percent"], 18)                          # 15 * 100 // 80
+        self.assertEqual(t["current_file"], "DCIM/100APPLE/IMG_0012.HEIC")
+        self.assertEqual(porter["recent"], [])
+
+    def test_usb_indexing_live_transfer_is_indeterminate_and_keeps_detail(self):
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
+        porter = self.porter_from(self.usb(
+            active=True, state="indexing", display_name="세진의 iPhone", updated_at=now))
+        self.assertEqual(porter["state"], "working")
+        self.assertEqual(porter["detail"], "USB 인덱싱 중 (세진의 iPhone)")
+        t = porter["transfers"][0]
+        self.assertEqual(t["state"], "indexing")
+        self.assertEqual(t["label"], "USB 인덱싱 중 · 세진의 iPhone")
+        self.assertIsNone(t["percent"])                             # 전체 개수를 모르면 불확정 막대
+        self.assertTrue(t["active"])
+
+        # 마운트 중에도 진행 항목은 하나 보입니다
+        with mock.patch.object(iphone_usb, "get_porter_usb_status", return_value=self.usb(
+                active=True, state="mounting", display_name="와이프 iPhone", updated_at=now)):
+            busy, _, detail, transfers, _ = office._porter_flow(None)
+        self.assertTrue(busy)
+        self.assertEqual(detail, "USB 연결 중 (와이프 iPhone)")
+        self.assertEqual([(x["kind"], x["state"], x["percent"]) for x in transfers],
+                         [("usb", "mounting", None)])
+
+    def test_wifi_in_flight_live_transfer(self):
+        phone_upload._begin_upload()
+        phone_upload._begin_upload()
+        try:
+            porter = self.porter_from(self.usb())
+        finally:
+            phone_upload._end_upload()
+            phone_upload._end_upload()
+        self.assertEqual(porter["state"], "working")
+        self.assertEqual(porter["detail"], "2개 받는 중")
+        self.assertEqual(len(porter["transfers"]), 1)
+        t = porter["transfers"][0]
+        self.assertEqual(t["kind"], "wifi")
+        self.assertTrue(t["active"])
+        self.assertEqual(t["state"], "receiving")
+        self.assertEqual(t["label"], "앱(Wi-Fi/ngrok) 수신 중")
+        self.assertEqual(t["count"], 2)
+        self.assertEqual(t["total"], 0)
+        self.assertIsNone(t["percent"])
+
+    def test_usb_and_wifi_live_transfers_appear_together_usb_first(self):
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
+        status = self.usb(active=True, state="copying", display_name="세진의 iPhone",
+                          total=10, copied=4, current_file="DCIM/IMG_0004.HEIC", updated_at=now)
+        phone_upload._begin_upload()
+        try:
+            porter = self.porter_from(status)
+        finally:
+            phone_upload._end_upload()
+        self.assertEqual([t["kind"] for t in porter["transfers"]], ["usb", "wifi"])
+        self.assertEqual(porter["transfers"][0]["percent"], 40)
+        self.assertEqual(porter["transfers"][1]["count"], 1)
+        self.assertTrue(porter["detail"].startswith("USB 복사 중"), "USB 가 있으면 detail 도 USB 우선")
+
+    def test_idle_porter_has_empty_transfers_and_recent(self):
+        porter = self.porter_from(self.usb())
+        self.assertEqual(porter["state"], "off")
+        self.assertEqual(porter["transfers"], [])
+        self.assertEqual(porter["recent"], [])
+
+    def test_recent_completed_uploads_newest_first_and_sensitive_hidden(self):
+        conn = pix.connect(self.db_path)
+        try:
+            conn.executescript(phone_upload.SCHEMA)
+            now = pix.now_iso()
+            img_id = conn.execute(
+                "INSERT INTO photos (sha256, size_bytes, format, media_type, first_indexed_at) VALUES (?, 10, 'JPEG', 'image', ?)",
+                ("a" * 64, now)).lastrowid
+            clip_id = conn.execute(
+                "INSERT INTO photos (sha256, size_bytes, format, media_type, first_indexed_at) VALUES (?, 10, 'MP4', 'video', ?)",
+                ("b" * 64, now)).lastrowid
+            conn.execute(
+                """INSERT INTO phone_uploads (device_id, asset_id, sha256, rel_path, file_name, size_bytes, uploaded_at)
+                   VALUES ('dev', 'asset-img', ?, 'iPhone/iPhone/2026/12/IMG_0001.JPG', 'IMG_0001.JPG', 10, ?)""",
+                ("a" * 64, "2026-12-20T00:10:00+00:00"))
+            conn.execute(
+                """INSERT INTO phone_uploads (device_id, asset_id, sha256, rel_path, file_name, size_bytes, uploaded_at)
+                   VALUES ('dev', 'asset-clip', ?, 'iPhone/iPhone/2026/12/CLIP_0002.MP4', 'CLIP_0002.MP4', 20, ?)""",
+                ("b" * 64, "2026-12-20T00:20:00+00:00"))
+            pix.mark_sensitive(conn, ["a" * 64])               # 민감 사진은 목록에서 빠짐
+            conn.commit()
+        finally:
+            conn.close()
+
+        status = self.usb(
+            active=False, state="done", udid=self.UDID_A, alias="세진 iPhone", status_name="세진 iPhone",
+            display_name="세진 iPhone", connected=[{"udid": self.UDID_A, "display_name": "세진 iPhone"}],
+            connected_name="세진 iPhone", copied=3, skipped=2, failed=0, total=5,
+            last_sync_at="2026-12-20T10:00:00+09:00", updated_at="2026-12-20T01:00:00+00:00")
+        porter = self.porter_from(status)
+        self.assertEqual(porter["state"], "working")
+        self.assertEqual(porter["detail"], "USB 복사 완료 (세진 iPhone) · 3장")
+        self.assertEqual(porter["transfers"], [])
+        names = [r["label"] for r in porter["recent"]]
+        self.assertEqual(names, ["USB 복사 완료 · 세진 iPhone", "CLIP_0002.MP4"])
+        self.assertNotIn("IMG_0001.JPG", names)
+        usb_done, clip = porter["recent"]
+        self.assertEqual((usb_done["kind"], usb_done["active"], usb_done["copied"], usb_done["total"]),
+                         ("usb", False, 3, 5))
+        self.assertEqual((clip["kind"], clip["file_name"], clip["media_type"], clip["photo_id"]),
+                         ("wifi", "CLIP_0002.MP4", "video", clip_id))
+        self.assertNotEqual(clip["photo_id"], img_id)
+
+        # USB 상태가 없으면 완료된 앱 업로드만 최신순으로
+        porter = self.porter_from(self.usb())
+        self.assertEqual([r["label"] for r in porter["recent"]], ["CLIP_0002.MP4"])
+        self.assertEqual(porter["recent"][0]["photo_id"], clip_id)
+
+    def test_every_employee_has_complete_profile(self):
+        with mock.patch.object(iphone_usb, "get_porter_usb_status", return_value=self.usb()):
+            data = self.get_office()
+        keys = [row[0] for row in office.STAFF]
+        self.assertEqual([s["key"] for s in data["staff"]], keys)
+        self.assertEqual(set(office.PROFILES), set(keys))
+        for s in data["staff"]:
+            profile = s["profile"]
+            self.assertIsInstance(profile, dict, s["key"])
+            for field in ("avatar", "role", "dept", "bio", "hours", "color"):
+                self.assertIsInstance(profile.get(field), str, f"{s['key']}.{field}")
+                self.assertTrue(profile[field].strip(), f"{s['key']}.{field} 비어 있음")
+            self.assertRegex(profile["color"], r"^#[0-9a-fA-F]{6}$")
+            self.assertIsInstance(profile.get("skills"), list)
+            self.assertTrue(2 <= len(profile["skills"]) <= 4, s["key"])
+            for skill in profile["skills"]:
+                self.assertIsInstance(skill, str)
+                self.assertTrue(skill.strip())
+        # 기존 직원 이름과 자리별 역할은 그대로
+        by_key = {s["key"]: s for s in data["staff"]}
+        self.assertEqual(by_key["porter"]["name"], "Porter")
+        self.assertEqual(by_key["porter"]["role"], "아이폰 사진 접수")
+        self.assertEqual(by_key["pixel"]["name"], "Pixel")
+
+    def test_office_js_has_profile_card_and_live_transfer_ui_and_valid_syntax(self):
+        import esprima
+        js = (WEB_DASHBOARD_DIR / "static" / "office.js").read_text(encoding="utf-8")
+        for token in ("office-profile", "office-profile-skills", "office-transfer-list",
+                      "office-transfer-bar", "office-transfer-bar indeterminate", "office-pulse",
+                      "office-transfer-badge", "진행 중 · 최근 작업", "진행 중", "%",
+                      "office-profile-bio"):
+            self.assertIn(token, js)
+        # esprima 4 는 ?. / ?? 를 모르므로 구문 검사용으로만 바꿔 넣습니다
+        check = js.replace("?.(", "(").replace("?.[", "[").replace("?.", ".").replace("??", "||")
+        esprima.parseScript(check)
+        try:
+            import quickjs
+        except ImportError:
+            quickjs = None
+        if quickjs is not None:
+            # 함수 본문으로 감싸 실행하지 않고 컴파일(구문 검사)만 합니다
+            ctx = quickjs.Context()
+            ctx.eval("function __officeSyntaxCheck() {\n" + js + "\n}")
 
 
 if __name__ == "__main__":

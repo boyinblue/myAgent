@@ -5,7 +5,8 @@
 //   sleeping                책상에 엎드려 잠 (서버가 5분 뒤 off 로 바꿈)
 //   working/sleeping → off  일어나서 문으로 퇴근
 // /api/office 의 handoffs(포터 → 픽셀·스크리베)가 새로 생기면 포터 책상에서 대상 책상으로 패킷이 날아갑니다.
-// 자리를 누르면 그 직원의 업무 보고 팝업이 뜹니다 (지금 하는 일·마지막 활동·퇴근까지 남은 시간·사진 미리보기·최근 전달 내역).
+// 자리를 누르면 그 직원의 업무 보고 팝업이 뜹니다 (프로필 카드·지금 하는 일·마지막 활동·퇴근까지 남은 시간·사진 미리보기·최근 전달 내역).
+// 포터 팝업에는 진행 중인 USB·Wi-Fi 전달 진행률(office-transfer)과 마친 최근 작업(office-recent-list)이 맨 위에 붙습니다.
 // 팝업의 '부르기 (출근시키기)' 를 누르면 POST /api/office/call 로 직원을 부릅니다: 할 일이 있으면 시작하고, 없으면 와서 자다가 퇴근합니다.
 // 화면을 처음 열 때는 이미 와 있는 직원을 걸어 들어오게 하지 않고 바로 자리에 둡니다.
 
@@ -47,6 +48,7 @@ let lastStaff = [];          // 마지막 /api/office 응답의 직원 상태 (�
 let lastHandoffs = [];       // 마지막 /api/office 응답의 최근 전달 기록
 let reportKey = null;        // 지금 열린 업무 보고 팝업의 직원 키
 let reportEl = null;         // 팝업 배경 요소
+let lastReportHtml = '';     // 같은 내용으로 5초마다 다시 그리지 않기 위한 마지막 팝업 HTML
 
 // ---------------------------------------------------------------- 상태 목록
 
@@ -214,22 +216,40 @@ const REPORT_STYLE = `
 .office-report-backdrop { position: fixed; inset: 0; z-index: 1450; display: flex; align-items: center; justify-content: center;
   padding: 16px; background: rgba(15,23,42,0.6); -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px); }
 .office-report-backdrop[hidden] { display: none; }
-.office-report { position: relative; width: min(440px, 100%); max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); overflow-y: auto;
+.office-report { position: relative; width: min(440px, 100%); max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); overflow-y: auto; overflow-x: hidden;
   box-sizing: border-box; background: #fff; color: #0f172a; border-radius: 16px; box-shadow: 0 24px 60px rgba(15,23,42,0.35);
   padding: 20px 20px 16px; font-family: inherit; text-align: left; line-height: 1.45; }
+.office-report *, .office-report *::before, .office-report *::after { box-sizing: border-box; }
 .office-report-close { position: absolute; top: 10px; right: 10px; width: 32px; height: 32px; padding: 0; border-radius: 50%;
-  border: 1px solid #e2e8f0; background: #f8fafc; color: #334155; font-size: 14px; line-height: 1; cursor: pointer; }
+  border: 1px solid #e2e8f0; background: #f8fafc; color: #334155; font-size: 14px; line-height: 1; cursor: pointer; z-index: 1; }
 .office-report-close:hover { background: #e2e8f0; opacity: 1; }
 .office-report-head { display: flex; align-items: center; gap: 12px; padding-right: 36px; }
 .office-report-avatar { flex: none; width: 46px; height: 46px; border-radius: 50%; display: flex; align-items: center; justify-content: center;
   color: #fff; font-weight: 700; font-size: 18px; box-shadow: inset 0 -3px 0 rgba(0,0,0,0.15); }
 .office-report-title { margin: 0; font-size: 18px; font-weight: 700; line-height: 1.25; }
 .office-report-title small { margin-left: 6px; font-size: 12px; font-weight: 500; color: #64748b; }
-.office-report-badge { display: inline-flex; align-items: center; gap: 5px; margin-top: 4px; padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+.office-report-badge { display: inline-flex; align-items: center; gap: 5px; margin-top: 4px; padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; white-space: nowrap; }
 .office-report-badge::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .office-report-badge.working { background: #dcfce7; color: #166534; }
 .office-report-badge.sleeping { background: #fef3c7; color: #92400e; }
 .office-report-badge.off { background: #e2e8f0; color: #475569; }
+.office-profile { position: relative; overflow: hidden; margin: 0 0 4px; padding: 15px 14px 13px; border-radius: 14px;
+  background: #f8fafc; border: 1px solid #e2e8f0; }
+.office-profile::before { content: ''; position: absolute; top: 0; left: 0; right: 0; height: 4px; background: var(--office-accent, #64748b); }
+.office-profile-top { display: flex; align-items: flex-start; gap: 12px; min-width: 0; padding-right: 26px; }
+.office-profile-avatar { width: 52px; height: 52px; font-size: 25px; font-weight: 400; box-shadow: 0 4px 10px rgba(15,23,42,0.18); }
+.office-profile-id { flex: 1 1 0; min-width: 0; }
+.office-profile-id .office-report-title { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.office-profile-role { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; background: var(--office-accent, #475569);
+  color: #fff; font-size: 11px; font-weight: 700; line-height: 1.4; }
+.office-profile-sub { margin: 3px 0 0; font-size: 12px; color: #64748b; line-height: 1.4; overflow-wrap: anywhere; }
+.office-profile-sub b { font-weight: 600; color: #475569; }
+.office-profile .office-report-badge { margin-top: 6px; }
+.office-profile-bio { margin: 10px 0 0; padding: 1px 0 1px 10px; border-left: 3px solid var(--office-accent, #94a3b8);
+  font-size: 13px; color: #334155; line-height: 1.5; word-break: keep-all; overflow-wrap: anywhere; }
+.office-profile-skills { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+.office-profile-skills li { padding: 3px 9px; border-radius: 999px; background: #fff; border: 1px solid #e2e8f0;
+  font-size: 11px; font-weight: 600; color: #475569; white-space: nowrap; }
 .office-report-section { margin-top: 14px; }
 .office-report-label { margin: 0 0 5px; font-size: 11px; font-weight: 700; color: #64748b; }
 .office-report-doing { margin: 0; padding: 10px 12px; background: #f1f5f9; border-radius: 10px; font-size: 14px; font-weight: 600; line-height: 1.45; word-break: break-word; }
@@ -237,13 +257,40 @@ const REPORT_STYLE = `
 .office-report-meta div { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 8px 10px; min-width: 0; }
 .office-report-meta dt { margin: 0 0 2px; font-size: 11px; color: #64748b; }
 .office-report-meta dd { margin: 0; font-size: 13px; font-weight: 600; color: #1e293b; word-break: break-word; }
-.office-report-photo { margin: 10px 0 0; display: flex; align-items: center; gap: 10px; }
+.office-report-photo { margin: 10px 0 0; display: flex; align-items: center; gap: 10px; min-width: 0; }
 .office-report-photo img { width: 76px; height: 76px; object-fit: cover; border-radius: 10px; border: 1px solid #e2e8f0; background: #f1f5f9; flex: none; }
-.office-report-photo figcaption { font-size: 12px; color: #475569; }
+.office-report-photo figcaption { font-size: 12px; color: #475569; min-width: 0; }
+.office-transfer-list { list-style: none; margin: 0 0 8px; padding: 0; display: grid; gap: 8px; }
+.office-transfer { border: 1px solid #bfdbfe; border-radius: 12px; padding: 10px 12px; background: #f8fbff; min-width: 0; }
+.office-transfer.wifi { border-color: #bbf7d0; background: #f7fef9; }
+.office-transfer-top { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; min-width: 0; }
+.office-transfer-badge { flex: none; display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px;
+  background: #2563eb; color: #fff; font-size: 10px; font-weight: 700; line-height: 1.5; letter-spacing: 0.02em; }
+.office-transfer.wifi .office-transfer-badge { background: #16a34a; }
+.office-pulse { width: 6px; height: 6px; border-radius: 50%; background: #fff; animation: officePulse 1.2s ease-in-out infinite; }
+@keyframes officePulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.35; transform: scale(0.65); } }
+.office-transfer-title { flex: 1 1 150px; min-width: 0; font-size: 13px; font-weight: 700; color: #0f172a; overflow-wrap: anywhere; }
+.office-transfer-pct { margin-left: auto; font-size: 13px; font-weight: 800; color: #1d4ed8; font-variant-numeric: tabular-nums; }
+.office-transfer.wifi .office-transfer-pct { color: #15803d; }
+.office-transfer-bar { position: relative; height: 8px; margin-top: 8px; border-radius: 999px; background: #dbeafe; overflow: hidden; }
+.office-transfer.wifi .office-transfer-bar { background: #dcfce7; }
+.office-transfer-bar i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #60a5fa, #2563eb); transition: width 0.6s ease; }
+.office-transfer.wifi .office-transfer-bar i { background: linear-gradient(90deg, #4ade80, #16a34a); }
+.office-transfer-bar.indeterminate i { width: 40%; animation: officeIndeterminate 1.4s ease-in-out infinite; }
+@keyframes officeIndeterminate { 0% { transform: translateX(-110%); } 100% { transform: translateX(260%); } }
+.office-transfer-sub { margin-top: 6px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; font-size: 12px; color: #475569; min-width: 0; }
+.office-transfer-count { flex: none; font-weight: 700; color: #1e293b; font-variant-numeric: tabular-nums; }
+.office-transfer-file { flex: 1 1 120px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #64748b;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; }
 .office-report-handoffs { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
-.office-report-handoffs li { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border: 1px solid #e2e8f0; border-radius: 10px; font-size: 12px; color: #334155; }
+.office-report-handoffs li { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border: 1px solid #e2e8f0; border-radius: 10px; font-size: 12px; color: #334155; min-width: 0; }
 .office-report-handoffs img { width: 32px; height: 32px; object-fit: cover; border-radius: 6px; flex: none; background: #f1f5f9; }
 .office-report-handoffs .at { margin-left: auto; color: #64748b; white-space: nowrap; font-size: 11px; }
+.office-recent-list { margin-top: 2px; }
+.office-recent-icon { width: 32px; height: 32px; border-radius: 6px; flex: none; display: flex; align-items: center; justify-content: center; background: #f1f5f9; font-size: 15px; }
+.office-recent-text { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; line-height: 1.35; }
+.office-recent-text b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.office-recent-text small { font-size: 11px; color: #64748b; }
 .office-report-empty { margin: 0; font-size: 12px; color: #94a3b8; }
 .office-report-foot { margin-top: 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .office-report-hint { flex: 1 1 100%; margin: 0; font-size: 12px; color: #64748b; }
@@ -251,11 +298,27 @@ const REPORT_STYLE = `
 .office-report-foot .office-report-call { flex: 2 1 170px; border-color: #2563eb; background: #2563eb; color: #fff; }
 .office-report-foot .office-report-call:hover { background: #1d4ed8; opacity: 1; }
 .office-report-foot .office-report-call:disabled { opacity: 0.6; cursor: default; }
+@media (prefers-reduced-motion: reduce) {
+  .office-pulse, .office-transfer-bar.indeterminate i { animation: none; }
+  .office-transfer-bar.indeterminate i { width: 100%; opacity: 0.55; }
+  .office-transfer-bar i { transition: none; }
+}
+@media (max-width: 600px) {
+  .office-report-backdrop { padding: 12px; }
+  .office-report { width: 100%; padding: 18px 15px 14px; }
+  .office-profile { padding: 14px 12px 12px; }
+  .office-profile-top { padding-right: 30px; gap: 10px; }
+  .office-profile-avatar { width: 46px; height: 46px; font-size: 22px; }
+  .office-profile-skills li { white-space: normal; }
+  .office-report-foot button { min-height: 44px; }
+}
 @media (max-width: 480px) {
   .office-report-backdrop { padding: 10px; align-items: flex-end; }
   .office-report { padding: 16px 14px 14px; max-height: calc(100vh - 20px); max-height: calc(100dvh - 20px); }
   .office-report-title { font-size: 16px; }
   .office-report-doing { font-size: 13px; }
+  .office-transfer-title { flex-basis: 100%; order: 3; }
+  .office-transfer-pct { order: 2; }
 }
 `;
 
@@ -275,6 +338,81 @@ function relatedHandoffs(key) {   // 이 직원과 관련된 최신 1~3건 (최�
 
 function staffName(key) {
   return (lastStaff.find((s) => s.key === key) || {}).name || key;
+}
+
+// 직원 프로필 카드 (서버가 내려준 profile, 없으면 기존 정보로 대신합니다)
+function profileOf(s) {
+  const look = LOOKS[s.key] || FALLBACK_LOOK;
+  const p = s.profile || {};
+  return {
+    avatar: p.avatar || (s.name || '?').slice(0, 1),
+    role: p.role || s.role || '',
+    dept: p.dept || s.role || '',
+    bio: p.bio || '',
+    hours: p.hours || '',
+    skills: Array.isArray(p.skills) ? p.skills : [],
+    color: p.color || look.shirt,
+  };
+}
+
+// 포터 작업 목록: 진행 중인 전달(USB·Wi-Fi) 한 줄. percent 가 없으면 불확정(indeterminate) 막대로 보여 줍니다.
+function transferRow(t) {
+  const percent = typeof t.percent === 'number' ? Math.max(0, Math.min(100, Math.round(t.percent))) : null;
+  const known = percent !== null && Number(t.total) > 0;
+  const now = Date.now() / 1000;   // 5초마다 다시 그려도 진행 바·점멸의 박자가 이어지도록 음수 지연으로 시작 위치를 맞춥니다
+  const bar = known
+    ? `<div class="office-transfer-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}" aria-label="${escapeHtml(t.label)} ${percent}%"><i style="width:${percent}%"></i></div>`
+    : `<div class="office-transfer-bar indeterminate" role="progressbar" aria-label="${escapeHtml(t.label)} 진행 중"><i style="animation-delay:-${(now % 1.4).toFixed(2)}s"></i></div>`;
+  const parts = [];
+  if (t.kind === 'wifi') {
+    parts.push(`<span class="office-transfer-count">${Number(t.count) || 0}개 수신 중</span>`);
+  } else {
+    const total = Number(t.total) || 0;
+    const done = Number(t.done) || (Number(t.copied) || 0) + (Number(t.skipped) || 0) + (Number(t.failed) || 0);
+    if (total > 0) parts.push(`<span class="office-transfer-count">${done}/${total}장</span>`);
+    else if (done > 0) parts.push(`<span class="office-transfer-count">${done}장 처리</span>`);
+    if (Number(t.skipped) > 0) parts.push(`<span>건너뜀 ${Number(t.skipped)}</span>`);
+    if (Number(t.failed) > 0) parts.push(`<span>실패 ${Number(t.failed)}</span>`);
+    if (t.state === 'indexing') parts.push('<span>새 파일을 사진 목록에 반영하는 중</span>');
+    else if (t.state === 'mounting') parts.push('<span>아이폰을 연결하는 중</span>');
+    if (t.current_file) parts.push(`<span class="office-transfer-file" title="${escapeHtml(t.current_file)}">${escapeHtml(t.current_file)}</span>`);
+  }
+  if (!parts.length) parts.push('<span>진행 중</span>');
+  return `<li class="office-transfer ${escapeHtml(t.kind || '')}">
+    <div class="office-transfer-top">
+      <span class="office-transfer-badge"><i class="office-pulse" style="animation-delay:-${(now % 1.2).toFixed(2)}s"></i>진행 중</span>
+      <strong class="office-transfer-title">${escapeHtml(t.label || '전달 중')}</strong>
+      ${known ? `<span class="office-transfer-pct">${percent}%</span>` : ''}
+    </div>
+    ${bar}
+    <div class="office-transfer-sub">${parts.join('')}</div>
+  </li>`;
+}
+
+// 포터 작업 목록: 마친 최근 전달 한 줄 (파일 이름·시각, 사진이 있으면 작은 미리보기)
+function recentRow(r) {
+  const icon = r.kind === 'usb' ? '🔌' : (r.media_type === 'video' ? '🎬' : '🖼️');
+  const thumb = r.photo_id
+    ? `<img src="/api/photos/${encodeURIComponent(r.photo_id)}/image?size=s" alt="" onerror="this.remove()">`
+    : `<span class="office-recent-icon" aria-hidden="true">${icon}</span>`;
+  const title = r.kind === 'usb'
+    ? `${r.label || 'USB 복사 완료'}${Number(r.copied) > 0 ? ` · ${Number(r.copied)}장` : ''}`
+    : (r.file_name || r.label || '사진');
+  const meta = r.kind === 'usb' ? 'USB 자동 복사' : `앱 업로드${r.saved === false ? ' · 중복' : ''}`;
+  return `<li>${thumb}<span class="office-recent-text"><b>${escapeHtml(title)}</b><small>${escapeHtml(meta)}</small></span><span class="at">${escapeHtml(whenText(r.uploaded_at || r.at) || '')}</span></li>`;
+}
+
+// 포터 팝업 맨 위 작업 목록: 지금 전달 중인 진행률 다음에 최근에 마친 전달을 붙입니다.
+function porterWorkHtml(s) {
+  const transfers = Array.isArray(s.transfers) ? s.transfers : [];
+  const recent = Array.isArray(s.recent) ? s.recent : [];
+  const live = transfers.length ? `<ul class="office-transfer-list">${transfers.map(transferRow).join('')}</ul>` : '';
+  const done = recent.length ? `<ul class="office-report-handoffs office-recent-list">${recent.map(recentRow).join('')}</ul>` : '';
+  const empty = !transfers.length && !recent.length ? '<p class="office-report-empty">지금 전달 중인 작업이나 최근에 받은 기록이 없습니다.</p>' : '';
+  return `<section class="office-report-section">
+      <h4 class="office-report-label">진행 중 · 최근 작업</h4>
+      ${empty}${live}${done}
+    </section>`;
 }
 
 function openStaffReport(key) {
@@ -301,6 +439,7 @@ function openStaffReport(key) {
       if (ev.key === 'Escape' && reportKey) { ev.preventDefault(); closeStaffReport(); }
     });
   }
+  lastReportHtml = '';
   renderStaffReport();
   reportEl.hidden = false;
   reportEl.querySelector('.office-report-close')?.focus();
@@ -309,6 +448,7 @@ function openStaffReport(key) {
 
 function closeStaffReport() {
   reportKey = null;
+  lastReportHtml = '';
   if (reportEl) reportEl.hidden = true;
 }
 
@@ -316,7 +456,7 @@ function renderStaffReport() {
   if (!reportEl || !reportKey) return;
   const s = lastStaff.find((x) => x.key === reportKey);
   if (!s) { closeStaffReport(); return; }
-  const look = LOOKS[s.key] || FALLBACK_LOOK;
+  const p = profileOf(s);
   const related = relatedHandoffs(s.key);
   // 사진 미리보기: 지금 보고 있는 사진(staff.photo_id, 민감 사진은 서버가 이미 제외) → 없으면 최근 전달된 사진
   const photo = s.photo_id ? { id: s.photo_id, label: '지금 보고 있는 사진' }
@@ -329,17 +469,24 @@ function renderStaffReport() {
   const handoffsHtml = related.length ? `<ul class="office-report-handoffs">${related.map((h) => {
     const to = (h.to || []).map(staffName).join('·');
     const kind = h.kind === 'video' ? '🎬 동영상' : '🖼️ 사진';
-    return `<li>${h.photo_id ? `<img src="/api/photos/${h.photo_id}/image?size=s" alt="" onerror="this.remove()">` : `<span aria-hidden="true">${h.kind === 'video' ? '🎬' : '🖼️'}</span>`}<span>${escapeHtml(staffName(h.from))} → ${escapeHtml(to)} · ${kind}</span><span class="at">${escapeHtml(whenText(h.at))}</span></li>`;
+    return `<li>${h.photo_id ? `<img src="/api/photos/${encodeURIComponent(h.photo_id)}/image?size=s" alt="" onerror="this.remove()">` : `<span aria-hidden="true">${h.kind === 'video' ? '🎬' : '🖼️'}</span>`}<span>${escapeHtml(staffName(h.from))} → ${escapeHtml(to)} · ${kind}</span><span class="at">${escapeHtml(whenText(h.at))}</span></li>`;
   }).join('')}</ul>` : '<p class="office-report-empty">최근 전달 내역이 없습니다.</p>';
-  reportEl.innerHTML = `<div class="office-report" role="dialog" aria-modal="true" aria-labelledby="officeReportTitle">
-    <button type="button" class="office-report-close" data-report-close aria-label="닫기">✕</button>
-    <div class="office-report-head">
-      <span class="office-report-avatar" style="background:${escapeHtml(look.shirt)}" aria-hidden="true">${escapeHtml((s.name || '?').slice(0, 1))}</span>
-      <div>
-        <h3 class="office-report-title" id="officeReportTitle">${escapeHtml(s.name)} <small>${escapeHtml(s.role)}</small></h3>
-        <span class="office-report-badge ${escapeHtml(s.state)}">${escapeHtml(REPORT_LABELS[s.state] || s.state)}</span>
+  const profileHtml = `<div class="office-profile" style="--office-accent:${escapeHtml(p.color)}">
+      <div class="office-profile-top">
+        <span class="office-report-avatar office-profile-avatar" style="background:${escapeHtml(p.color)}" aria-hidden="true">${escapeHtml(p.avatar)}</span>
+        <div class="office-profile-id">
+          <h3 class="office-report-title" id="officeReportTitle">${escapeHtml(s.name)}<span class="office-profile-role">${escapeHtml(p.role)}</span></h3>
+          <p class="office-profile-sub"><b>${escapeHtml(p.dept)}</b>${p.hours ? ` · ${escapeHtml(p.hours)}` : ''}</p>
+          <span class="office-report-badge ${escapeHtml(s.state)}">${escapeHtml(REPORT_LABELS[s.state] || s.state)}</span>
+        </div>
       </div>
-    </div>
+      ${p.bio ? `<p class="office-profile-bio">“${escapeHtml(p.bio)}”</p>` : ''}
+      ${p.skills.length ? `<ul class="office-profile-skills" aria-label="주요 업무">${p.skills.map((k) => `<li>${escapeHtml(k)}</li>`).join('')}</ul>` : ''}
+    </div>`;
+  const workSection = (s.key === 'porter' || Array.isArray(s.transfers) || Array.isArray(s.recent)) ? porterWorkHtml(s) : '';
+  const html = `<div class="office-report" role="dialog" aria-modal="true" aria-labelledby="officeReportTitle">
+    <button type="button" class="office-report-close" data-report-close aria-label="닫기">✕</button>
+    ${profileHtml}
     <section class="office-report-section">
       <h4 class="office-report-label">지금 하고 있는 일</h4>
       <p class="office-report-doing">${escapeHtml(doing)}</p>
@@ -347,8 +494,9 @@ function renderStaffReport() {
         <div><dt>마지막 활동</dt><dd>${escapeHtml(whenText(s.last_active) || '기록 없음')}</dd></div>
         <div><dt>퇴근까지</dt><dd>${escapeHtml(leave)}</dd></div>
       </dl>
-      ${photo ? `<figure class="office-report-photo"><img src="/api/photos/${photo.id}/image?size=s" alt="사진 미리보기" onerror="this.closest('figure').remove()"><figcaption>${escapeHtml(photo.label)}</figcaption></figure>` : ''}
+      ${photo ? `<figure class="office-report-photo"><img src="/api/photos/${encodeURIComponent(photo.id)}/image?size=s" alt="사진 미리보기" onerror="this.closest('figure').remove()"><figcaption>${escapeHtml(photo.label)}</figcaption></figure>` : ''}
     </section>
+    ${workSection}
     <section class="office-report-section">
       <h4 class="office-report-label">최근 전달 내역</h4>
       ${handoffsHtml}
@@ -359,6 +507,19 @@ function renderStaffReport() {
         : `${whyNot ? `<p class="office-report-hint">${escapeHtml(whyNot)}</p>` : ''}<button type="button" data-report-close>닫기</button>`}
     </footer>
   </div>`;
+  if (html === lastReportHtml) return;   // 내용이 그대로면 다시 그리지 않아 깜빡임·애니메이션 끊김을 막습니다
+  // 5초 폴링으로 다시 그려도 읽던 위치와 키보드 초점을 유지합니다
+  const active = document.activeElement;
+  const focusSel = active && reportEl.contains(active)
+    ? ('reportClose' in active.dataset ? '[data-report-close]'
+      : active.dataset.reportCall ? `[data-report-call="${CSS.escape(active.dataset.reportCall)}"]` : null) : null;
+  const prev = reportEl.querySelector('.office-report');
+  const scrollTop = prev ? prev.scrollTop : 0;
+  lastReportHtml = html;
+  reportEl.innerHTML = html;
+  const next = reportEl.querySelector('.office-report');
+  if (next && scrollTop) next.scrollTop = scrollTop;
+  if (focusSel) reportEl.querySelector(focusSel)?.focus({ preventScroll: true });
 }
 
 async function poll() {
