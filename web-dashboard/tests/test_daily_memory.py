@@ -65,6 +65,9 @@ def _fn(name):
     return m.group(0)
 
 
+_REAL_SYNTH = dm.synthesize_music
+
+
 class _DailyMemoryBase(unittest.TestCase):
     """실제 Flask test client + 실제 photo_index.db(tmp) + 실제 디스크(tmp) 로 시험합니다."""
 
@@ -88,6 +91,8 @@ class _DailyMemoryBase(unittest.TestCase):
         patchers = [
             mock.patch.object(photos, "_db", side_effect=self._fresh_db),
             mock.patch.object(dm, "RUNTIME_DIR", self.runtime_dir),
+            mock.patch.object(dm, "MUSIC_DIR", self.root / "music"),
+            mock.patch.object(dm, "synthesize_music", side_effect=self._fake_synth),
             mock.patch.object(dm, "stop_watcher"),
         ]
         for p in patchers:
@@ -95,6 +100,17 @@ class _DailyMemoryBase(unittest.TestCase):
             self.addCleanup(p.stop)
         self._n = 0
         self.client = dashboard_app.app.test_client()
+
+    @staticmethod
+    def _fake_synth(path):
+        """실제 합성(약 3초) 대신 1초짜리 무음 WAV — 진짜 합성은 MusicPickTest 에서만 시험합니다."""
+        import wave
+        with wave.open(str(path), "wb") as out:
+            out.setnchannels(1)
+            out.setsampwidth(2)
+            out.setframerate(22050)
+            out.writeframes(b"\0\0" * 22050)
+        return Path(path)
 
     def _fresh_db(self):
         conn = sqlite3.connect(self.db_path, timeout=10)
@@ -284,10 +300,12 @@ class GenerateFlowTest(_DailyMemoryBase):
         ids = {it["id"] for it in meta["items"]}
         self.assertNotIn(sensitive["id"], ids)
         self.assertNotIn(hidden["id"], ids)
-        # 사진 4장 × 2.5초 + 동영상 1.5초 = 11.5초
-        self.assertAlmostEqual(meta["duration_sec"], 11.5, delta=0.4)
+        # 사진 4장 × 3.5초 + 동영상 1.5초(전환용 1.6초로 늘림) − 디졸브 4번 × 0.8초 = 12.4초
+        self.assertAlmostEqual(meta["duration_sec"], 12.4, delta=0.4)
         self.assertGreater(meta["size_bytes"], 0)
-        self.assertEqual({p.name for p in self.runtime_dir.iterdir()}, {dm.VIDEO_NAME, dm.META_NAME})
+        self.assertEqual(meta["music"], "synth")
+        self.assertEqual({p.name for p in self.runtime_dir.iterdir()},
+                         {dm.VIDEO_NAME, dm.META_NAME, dm.SYNTH_MUSIC_NAME})
 
         # 결과 파일: 1280x720 · 30fps · H.264 · yuv420p · +faststart
         info = self._ffprobe(self.runtime_dir / dm.VIDEO_NAME)
@@ -296,7 +314,8 @@ class GenerateFlowTest(_DailyMemoryBase):
         self.assertEqual((stream["width"], stream["height"]), (1280, 720))
         self.assertEqual(stream["pix_fmt"], "yuv420p")
         self.assertEqual(stream["r_frame_rate"], "30/1")
-        self.assertAlmostEqual(float(info["format"]["duration"]), 11.5, delta=0.4)
+        self.assertAlmostEqual(float(info["format"]["duration"]), 12.4, delta=0.4)
+        self.assertEqual([st["codec_name"] for st in info["streams"]], ["h264", "aac"])   # 배경 음악
         raw = (self.runtime_dir / dm.VIDEO_NAME).read_bytes()
         self.assertIn(b"ftyp", raw[:32])                            # faststart(ftyp 앞부분)
 
@@ -348,7 +367,8 @@ class GenerateFlowTest(_DailyMemoryBase):
         self.assertEqual(second["attempts"], 2)
         self.assertNotEqual(second["generated_at"], first["generated_at"])
         self.assertFalse(leftover.exists())
-        self.assertEqual({p.name for p in self.runtime_dir.iterdir()}, {dm.VIDEO_NAME, dm.META_NAME})
+        self.assertEqual({p.name for p in self.runtime_dir.iterdir()},
+                         {dm.VIDEO_NAME, dm.META_NAME, dm.SYNTH_MUSIC_NAME})
         second_stat = video.stat()
         self.assertNotEqual(first_stat.st_ino, second_stat.st_ino)   # 새 파일로 원자적 교체
         self.assertGreater(second_stat.st_size, 0)
@@ -375,7 +395,7 @@ class GenerateFlowTest(_DailyMemoryBase):
 
     def test_ffmpeg_failure_records_failed_status(self):
         self.add_photo("2024-12-21T09:00:00")
-        with mock.patch.object(dm, "_render_video", return_value=(False, 0.0, "boom")):
+        with mock.patch.object(dm, "_render_video", return_value=(False, 0.0, "boom", False)):
             meta = dm.generate(now=datetime(2026, 12, 21, 8, 0, tzinfo=KST))
         self.assertEqual(meta["status"], "failed")
         self.assertIn("boom", meta["error"])
@@ -408,10 +428,44 @@ class FfmpegCommandTest(unittest.TestCase):
         self.assertIn("+faststart", joined)
         self.assertIn("-r 30", joined)
         self.assertIn("-t 4.000 -i /tmp/b.mp4", joined)       # 동영상은 앞 4초만
-        self.assertAlmostEqual(total, 2.5 + 4.0, places=3)
+        self.assertAlmostEqual(total, 3.5 + 4.0 - dm.XFADE_SECONDS, places=3)   # 디졸브로 겹친 만큼 짧아짐
         self.assertNotIn("drawtext", joined)                  # 폰트 없으면 배지 생략
-        # 오디오는 쓰지 않고
+        # 음악을 주지 않으면 오디오는 쓰지 않고
         self.assertIn("-an", cmd)
+
+    def test_smooth_zoom_upscales_and_uses_frame_based_zoom(self):
+        cmd, _ = dm.build_ffmpeg_command(self._items()[:1], "/tmp/out.mp4", font=None)
+        joined = " ".join(cmd)
+        self.assertIn("scale=3840:2160", joined)              # 떨림을 줄이려고 3배로 키운 뒤 zoompan
+        self.assertIn("z='1+0.0500*on/104'", joined)          # 누적이 아닌 프레임 번호 기반 일정한 속도
+        self.assertNotIn("zoom+", joined)
+
+    def test_clips_are_joined_with_dissolve_and_short_video_padded(self):
+        items = self._items() + [{"id": 3, "year": 2022, "media_type": "video", "path": "/tmp/c.mp4",
+                                  "duration": 0.5}]
+        cmd, total = dm.build_ffmpeg_command(items, "/tmp/out.mp4", font=None)
+        graph = cmd[cmd.index("-filter_complex") + 1]
+        self.assertEqual(graph.count("xfade=transition=fade"), 2)
+        self.assertIn("offset=2.700", graph)                  # 3.5 - 0.8
+        self.assertIn("tpad=stop_mode=clone", graph)          # 0.5초 영상은 전환이 겹칠 수 있게 늘림
+        self.assertNotIn("concat=", graph)
+        self.assertAlmostEqual(total, 3.5 + 4.0 + dm.CLIP_MIN_SECONDS - 2 * dm.XFADE_SECONDS, places=3)
+
+    def test_no_transition_fallback_uses_concat(self):
+        cmd, total = dm.build_ffmpeg_command(self._items(), "/tmp/out.mp4", font=None, transition=False)
+        graph = cmd[cmd.index("-filter_complex") + 1]
+        self.assertIn("concat=n=2", graph)
+        self.assertNotIn("xfade", graph)
+        self.assertAlmostEqual(total, 7.5, places=3)
+
+    def test_music_is_looped_trimmed_faded_and_encoded_as_aac(self):
+        cmd, total = dm.build_ffmpeg_command(self._items(), "/tmp/out.mp4", font=None, music="/m/song.mp3")
+        joined = " ".join(cmd)
+        self.assertIn("-stream_loop -1 -i /m/song.mp3", joined)
+        self.assertIn("[2:a]atrim=duration=", joined)
+        self.assertIn("afade=t=out", joined)
+        self.assertIn("-c:a aac", joined)
+        self.assertNotIn("-an", cmd)
 
     def test_badge_uses_korean_text_or_year_only_fallback(self):
         cmd, _ = dm.build_ffmpeg_command(self._items()[:1], "/tmp/out.mp4", font=("/fonts/x.ttf", True))
@@ -441,6 +495,35 @@ class FfmpegCommandTest(unittest.TestCase):
         self.assertEqual(dm.video_clip_seconds({"duration": None}), 4.0)
         self.assertEqual(dm.video_clip_seconds({"duration": 0}), 4.0)
         self.assertEqual(dm.video_clip_seconds({"duration": 0.05}), dm.VIDEO_MIN_SECONDS)
+
+
+class MusicPickTest(_DailyMemoryBase):
+    def test_rotates_music_folder_by_date(self):
+        folder = self.root / "music"
+        folder.mkdir()
+        for name in ("a.mp3", "b.m4a", "notes.txt", ".hidden.mp3"):
+            (folder / name).write_bytes(b"x")
+        first, name1 = dm.pick_music(date(2026, 12, 21))
+        second, name2 = dm.pick_music(date(2026, 12, 22))
+        self.assertEqual({name1, name2}, {"a.mp3", "b.m4a"})
+        self.assertEqual(first.parent, folder)
+
+    def test_falls_back_to_cached_synth_and_can_be_disabled(self):
+        path, name = dm.pick_music(date(2026, 12, 21))
+        self.assertEqual(name, "synth")
+        self.assertEqual(path, self.runtime_dir / dm.SYNTH_MUSIC_NAME)
+        dm._prune_runtime_dir()
+        self.assertTrue(path.exists())                         # 정리할 때 합성 음악 캐시는 남김
+        with mock.patch.dict(os.environ, {"DASHBOARD_DAILY_MEMORY_MUSIC": "0"}):
+            self.assertEqual(dm.pick_music(date(2026, 12, 21)), (None, None))
+
+    def test_real_synth_writes_loop_of_eight_bars(self):
+        import wave
+        out = self.root / "bgm.wav"
+        _REAL_SYNTH(out)
+        with wave.open(str(out)) as wav:
+            seconds = wav.getnframes() / wav.getframerate()
+        self.assertAlmostEqual(seconds, 8 * 4 * 60 / 72, delta=0.05)
 
 
 class SchedulingTest(_DailyMemoryBase):

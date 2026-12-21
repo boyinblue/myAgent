@@ -5,7 +5,7 @@
 LLM/GPU 없이 라즈베리파이의 ffmpeg 만으로 동작하고, 사진 제목·촬영 연도는 이미 photo_index.db 에
 있는 값만 씁니다.
 
-- 영구 저장 없음: `.runtime/daily_memory/today.mp4` 와 `meta.json` 두 파일만 유지합니다.
+- 영구 저장 없음: `.runtime/daily_memory/today.mp4` 와 `meta.json` (+ 합성 배경 음악 캐시) 만 유지합니다.
   새로 만들면 임시 파일에 쓴 뒤 `os.replace` 로 덮어쓰고, 남은 임시 파일은 정리합니다.
 - 민감·숨김 제외: photo_flags.sensitive = 1 또는 hidden = 1 인 사진·동영상은 절대 넣지 않습니다.
   `missing = 0` 이고 실제 디스크에 파일이 있는 것만 씁니다.
@@ -23,16 +23,23 @@ LLM/GPU 없이 라즈베리파이의 ffmpeg 만으로 동작하고, 사진 제�
     DASHBOARD_DAILY_MEMORY_WATCHER_SECONDS    워처 점검 간격(초, 기본 60)
     DASHBOARD_DAILY_MEMORY_DIR                저장 폴더(기본 .runtime/daily_memory)
     DASHBOARD_DAILY_MEMORY_FONT               연도 배지에 쓸 한글 폰트 파일 경로
+    DASHBOARD_DAILY_MEMORY_MUSIC_DIR          배경 음악 폴더(기본 data/daily_memory_music).
+                                              mp3·m4a·ogg·wav·flac 를 넣어 두면 날짜마다 돌아가며 한 곡을 씁니다.
+                                              폴더가 비어 있으면 직접 합성한 잔잔한 피아노 루프를 씁니다.
+    DASHBOARD_DAILY_MEMORY_MUSIC=0            배경 음악 끄기
     DASHBOARD_FFMPEG                          ffmpeg 실행 파일 경로(기본 PATH 의 ffmpeg)
 """
 
 import json
+import math
 import os
 import shutil
 import subprocess
 import sys
 import threading
 import time
+import wave
+from array import array
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -60,11 +67,22 @@ META_NAME = "meta.json"
 OUTPUT_WIDTH = 1280
 OUTPUT_HEIGHT = 720
 FPS = 30
-PHOTO_SECONDS = 2.5
+PHOTO_SECONDS = 3.5        # 사진 한 장이 화면에 머무는 시간(앞뒤 전환 포함)
 VIDEO_MAX_SECONDS = 4.0
 VIDEO_MIN_SECONDS = 0.2
-FADE_SECONDS = 0.35
+CLIP_MIN_SECONDS = 1.6     # 아주 짧은 동영상은 마지막 프레임을 늘려 이 길이를 채웁니다(전환이 겹칠 수 있게)
+FADE_SECONDS = 0.35        # 전환 없는 fallback 에서 클립마다 쓰는 짧은 페이드
+XFADE_SECONDS = 0.8        # 클립 사이 디졸브(겹쳐 사라지기) 길이
+INTRO_FADE_SECONDS = 0.6
+OUTRO_FADE_SECONDS = 1.2
 ZOOM_MAX = 1.05
+ZOOM_UPSCALE = 3           # zoompan 전에 3배로 키워 정수 좌표 반올림으로 생기는 떨림을 1/3 픽셀로 줄입니다
+MUSIC_FADE_IN_SECONDS = 1.0
+MUSIC_FADE_OUT_SECONDS = 2.5
+MUSIC_VOLUME = 1.4
+MUSIC_EXTENSIONS = (".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".flac")
+MUSIC_DIR = Path(os.environ.get("DASHBOARD_DAILY_MEMORY_MUSIC_DIR") or (PROJECT_ROOT / "data" / "daily_memory_music"))
+SYNTH_MUSIC_NAME = "bgm_synth_v1.wav"   # 합성 배경 음악 캐시 (한 번 만들면 계속 씀)
 MAX_ITEMS = 15              # 영상에 넣는 사진·동영상 최대 장수 (연도별 고르게 샘플링)
 AUTO_HOUR = 8               # 매일 오전 8시 이후 첫 점검에서 오늘 영상을 만듭니다
 
@@ -181,7 +199,7 @@ def _prune_runtime_dir():
     folder = Path(RUNTIME_DIR)
     if not folder.is_dir():
         return
-    keep = {VIDEO_NAME, META_NAME}
+    keep = {VIDEO_NAME, META_NAME, SYNTH_MUSIC_NAME}
     for entry in folder.iterdir():
         if entry.name in keep:
             continue
@@ -380,53 +398,65 @@ def video_clip_seconds(item):
     return max(VIDEO_MIN_SECONDS, min(VIDEO_MAX_SECONDS, dur))
 
 
-def build_ffmpeg_command(items, output_path, use_zoom=True, badge=True, font=None):
+def _photo_chain(idx, dur, use_zoom):
+    """사진 한 장 → (입력 옵션, 필터 목록). 줌은 프레임 번호에 비례하는 일정한 속도로 아주 약하게."""
+    w, h, fps = OUTPUT_WIDTH, OUTPUT_HEIGHT, FPS
+    fit = [
+        f"scale={w}:{h}:force_original_aspect_ratio=decrease",
+        f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x111111",
+        "setsar=1",
+    ]
+    if not use_zoom:
+        return ["-loop", "1", "-framerate", str(fps), "-t", f"{dur:.3f}"], fit + [f"fps={fps}"]
+    frames = max(2, int(round(dur * fps)))
+    amount = ZOOM_MAX - 1.0
+    # 짝수 번째는 천천히 다가가고, 홀수 번째는 천천히 물러나 장면마다 같은 움직임이 반복되지 않게 합니다
+    if idx % 2 == 0:
+        zoom = f"1+{amount:.4f}*on/{frames - 1}"
+    else:
+        zoom = f"{ZOOM_MAX:.4f}-{amount:.4f}*on/{frames - 1}"
+    up = ZOOM_UPSCALE
+    return [], fit + [
+        f"scale={w * up}:{h * up}:flags=bicubic",
+        f"zoompan=z='{zoom}':x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2'"
+        f":d={frames}:s={w}x{h}:fps={fps}",
+    ]
+
+
+def build_ffmpeg_command(items, output_path, use_zoom=True, badge=True, font=None,
+                         music=None, transition=True):
     """사진·동영상을 1280x720 30fps H.264(yuv420p) +faststart 슬라이드쇼로 만드는 ffmpeg 명령.
 
+    transition=True 면 클립 사이를 xfade 디졸브로 겹쳐 잇고, music 이 있으면 AAC 배경 음악을 넣습니다.
     반환: (cmd 리스트, 예상 길이(초))
     """
     w, h, fps = OUTPUT_WIDTH, OUTPUT_HEIGHT, FPS
     inputs = []
     chains = []
-    labels = []
-    total = 0.0
+    durations = []
     for idx, item in enumerate(items):
         kind = "video" if str(item.get("media_type") or "image").lower() == "video" else "image"
         if kind == "video":
-            dur = video_clip_seconds(item)
-            inputs += ["-t", f"{dur:.3f}", "-i", str(item["path"])]
+            src = video_clip_seconds(item)
+            dur = max(src, CLIP_MIN_SECONDS) if transition else src
+            inputs += ["-t", f"{src:.3f}", "-i", str(item["path"])]
             chain = [
                 f"scale={w}:{h}:force_original_aspect_ratio=decrease",
                 f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x111111",
                 "setsar=1",
                 f"fps={fps}",
             ]
+            if dur > src:
+                chain.append(f"tpad=stop_mode=clone:stop_duration={dur - src + 0.1:.3f}")
         else:
             dur = PHOTO_SECONDS
-            frames = max(1, int(round(dur * fps)))
-            if use_zoom:
-                # 정지 사진 한 프레임 → zoompan 이 2.5초(75프레임)를 만들며 아주 약하게 확대합니다.
-                inputs += ["-i", str(item["path"])]
-                step = round((ZOOM_MAX - 1.0) / max(1, frames - 1), 6)
-                chain = [
-                    f"scale={w}:{h}:force_original_aspect_ratio=decrease",
-                    f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x111111",
-                    "setsar=1",
-                    f"zoompan=z='min(zoom+{step},{ZOOM_MAX})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
-                    f":d={frames}:s={w}x{h}:fps={fps}",
-                ]
-            else:
-                inputs += ["-loop", "1", "-framerate", str(fps), "-t", f"{dur:.3f}", "-i", str(item["path"])]
-                chain = [
-                    f"scale={w}:{h}:force_original_aspect_ratio=decrease",
-                    f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x111111",
-                    "setsar=1",
-                    f"fps={fps}",
-                ]
+            opts, chain = _photo_chain(idx, dur, use_zoom)
+            inputs += [*opts, "-i", str(item["path"])]
         chain.append("format=yuv420p")
-        fade = min(FADE_SECONDS, max(0.08, dur / 4.0))
-        chain.append(f"fade=t=in:st=0:d={fade:.3f}")
-        chain.append(f"fade=t=out:st={max(0.0, dur - fade):.3f}:d={fade:.3f}")
+        if not transition:
+            fade = min(FADE_SECONDS, max(0.08, dur / 4.0))
+            chain.append(f"fade=t=in:st=0:d={fade:.3f}")
+            chain.append(f"fade=t=out:st={max(0.0, dur - fade):.3f}:d={fade:.3f}")
         if badge and font and font[0]:
             korean = bool(font[1]) if isinstance(font, (tuple, list)) else True
             font_path = font[0] if isinstance(font, (tuple, list)) else font
@@ -437,20 +467,159 @@ def build_ffmpeg_command(items, output_path, use_zoom=True, badge=True, font=Non
                 f":expansion=none:fontcolor=white:fontsize=34:box=1:boxcolor=black@0.55:boxborderw=12"
                 f":x=28:y=h-th-28"
             )
-        chain += [f"trim=duration={dur:.3f}", "setpts=PTS-STARTPTS", "format=yuv420p", "setparams=range=limited"]
+        chain += [f"trim=duration={dur:.3f}", "setpts=PTS-STARTPTS", f"fps={fps}", "settb=AVTB",
+                  "format=yuv420p", "setparams=range=limited"]
         chains.append(f"[{idx}:v]" + ",".join(chain) + f"[v{idx}]")
-        labels.append(f"[v{idx}]")
-        total += dur
+        durations.append(dur)
 
-    graph = ";".join(chains) + ";" + "".join(labels) + f"concat=n={len(items)}:v=1:a=0[vout]"
+    n = len(items)
+    if transition and n > 1:
+        xf = min(XFADE_SECONDS, min(durations) / 2.0)
+        prev = "[v0]"
+        elapsed = durations[0]
+        for idx in range(1, n):
+            offset = elapsed - xf
+            out = f"[x{idx}]"
+            chains.append(f"{prev}[v{idx}]xfade=transition=fade:duration={xf:.3f}:offset={offset:.3f}{out}")
+            prev = out
+            elapsed = offset + durations[idx]
+        total = elapsed
+        joined = prev
+    else:
+        total = sum(durations)
+        if n > 1:
+            chains.append("".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[cat]")
+            joined = "[cat]"
+        else:
+            joined = "[v0]"
+    if transition:
+        intro = min(INTRO_FADE_SECONDS, total / 4.0)
+        outro = min(OUTRO_FADE_SECONDS, total / 4.0)
+        chains.append(f"{joined}fade=t=in:st=0:d={intro:.3f},"
+                      f"fade=t=out:st={max(0.0, total - outro):.3f}:d={outro:.3f}[vout]")
+    else:
+        chains.append(f"{joined}null[vout]")
+
+    audio_args = ["-an"]
+    if music:
+        inputs += ["-stream_loop", "-1", "-i", str(music)]
+        fin = min(MUSIC_FADE_IN_SECONDS, total / 4.0)
+        fout = min(MUSIC_FADE_OUT_SECONDS, total / 3.0)
+        chains.append(
+            f"[{n}:a]atrim=duration={total:.3f},asetpts=PTS-STARTPTS,"
+            f"aformat=sample_rates=44100:channel_layouts=stereo,volume={MUSIC_VOLUME},"
+            f"afade=t=in:st=0:d={fin:.3f},afade=t=out:st={max(0.0, total - fout):.3f}:d={fout:.3f}[aout]"
+        )
+        audio_args = ["-map", "[aout]", "-c:a", "aac", "-b:a", "128k"]
+
+    graph = ";".join(chains)
     cmd = [
         _ffmpeg_exe(), "-y", "-v", "error", "-nostats", *inputs,
-        "-filter_complex", graph, "-map", "[vout]", "-an",
+        "-filter_complex", graph, "-map", "[vout]", *audio_args,
         "-r", str(fps), "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
         "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-t", f"{total:.3f}",
         str(output_path),
     ]
     return cmd, round(total, 3)
+
+
+# ---------------------------------------------------------------- 배경 음악
+
+def music_enabled():
+    return _env_flag("DASHBOARD_DAILY_MEMORY_MUSIC", True)
+
+
+def _music_files():
+    folder = Path(MUSIC_DIR)
+    if not folder.is_dir():
+        return []
+    return sorted(p for p in folder.iterdir()
+                  if p.is_file() and p.suffix.lower() in MUSIC_EXTENSIONS and not p.name.startswith("."))
+
+
+# 다장조 C – G – Am – Em – F – C – F – G (한 마디 4박, 72bpm). 각 화음: (베이스, 아르페지오 음들) — MIDI 번호
+_SYNTH_BPM = 72
+_SYNTH_CHORDS = (
+    (48, (60, 64, 67, 72)), (43, (59, 62, 67, 71)), (45, (60, 64, 69, 72)), (40, (59, 64, 67, 71)),
+    (41, (60, 65, 69, 72)), (48, (60, 64, 67, 76)), (41, (60, 65, 69, 77)), (43, (59, 62, 67, 74)),
+)
+_SYNTH_RATE = 22050
+
+
+def _midi_hz(note):
+    return 440.0 * (2.0 ** ((note - 69) / 12.0))
+
+
+def synthesize_music(path):
+    """저작권 걱정 없는 잔잔한 피아노풍 루프(약 27초, 이어 붙여도 끊김 없음)를 WAV 로 만듭니다."""
+    rate = _SYNTH_RATE
+    beat = 60.0 / _SYNTH_BPM
+    bar = beat * 4
+    length = int(round(bar * len(_SYNTH_CHORDS) * rate))
+    buf = [0.0] * length
+
+    def add_note(start_sec, midi, amp, decay, ring):
+        f = _midi_hz(midi)
+        start = int(start_sec * rate)
+        count = int(ring * rate)
+        attack = int(0.012 * rate)
+        w1 = 2.0 * math.pi * f / rate
+        k = -1.0 / (decay * rate)
+        for i in range(count):
+            env = math.exp(k * i)
+            if i < attack:
+                env *= i / attack
+            ph = w1 * i
+            v = math.sin(ph) + 0.28 * math.sin(2 * ph) + 0.08 * math.sin(3 * ph)
+            buf[(start + i) % length] += amp * env * v   # 끝에서 넘치는 여운은 앞쪽으로 감아 루프를 매끄럽게
+
+    # 아르페지오 순서: 1-2-3-4-3-2-3-4 (8분음표)
+    pattern = (0, 1, 2, 3, 2, 1, 2, 3)
+    for b, (bass, notes) in enumerate(_SYNTH_CHORDS):
+        t0 = b * bar
+        add_note(t0, bass, 0.30, 1.8, 3.2)
+        add_note(t0 + 2 * beat, bass + 12, 0.10, 1.2, 2.0)
+        for j, pick in enumerate(pattern):
+            amp = 0.15 if j % 2 == 0 else 0.11
+            add_note(t0 + j * beat / 2, notes[pick], amp, 0.9, 1.8)
+
+    # 아주 짧은 잔향 (두 개의 피드백 지연, 루프 감기 포함)
+    for delay_sec, gain in ((0.113, 0.22), (0.171, 0.16)):
+        d = int(delay_sec * rate)
+        for _ in range(2):
+            for i in range(length):
+                buf[i] += gain * buf[i - d] * 0.5
+
+    peak = max(1e-6, max(abs(v) for v in buf))
+    scale = 0.55 * 32767 / peak
+    pcm = array("h", (int(max(-32767, min(32767, v * scale))) for v in buf))
+    tmp = Path(path).with_suffix(".tmp.wav")
+    with wave.open(str(tmp), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(rate)
+        out.writeframes(pcm.tobytes())
+    os.replace(tmp, path)
+    return Path(path)
+
+
+def pick_music(day=None):
+    """오늘 쓸 배경 음악 (경로, 이름). 음악 폴더의 곡을 날짜마다 돌아가며, 없으면 합성 루프. 끄면 (None, None)."""
+    if not music_enabled():
+        return None, None
+    files = _music_files()
+    if files:
+        day = day or _now_kst().date()
+        chosen = files[day.toordinal() % len(files)]
+        return chosen, chosen.name
+    synth = Path(RUNTIME_DIR) / SYNTH_MUSIC_NAME
+    try:
+        if not (synth.is_file() and synth.stat().st_size > 1000):
+            Path(RUNTIME_DIR).mkdir(parents=True, exist_ok=True)
+            synthesize_music(synth)
+        return synth, "synth"
+    except (OSError, wave.Error, ValueError):
+        return None, None
 
 
 def _probe_item(item):
@@ -483,33 +652,35 @@ def _probe_duration(path):
     return None
 
 
-def _render_video(items, out_path, font=None):
-    """여러 필터 구성을 차례로 시도해 MP4 를 만듭니다. (성공여부, 예상길이, 오류문)"""
-    plans = []
-    if font and font[0]:
-        plans.append((items, True, True))      # 1) 약한 줌 + 연도 배지
-        plans.append((items, True, False))     # 2) 배지(drawtext·폰트)가 문제면 배지 없이
-    else:
-        plans.append((items, True, False))     # 폰트 없음 → 배지 생략 (안전한 fallback)
-    plans.append((items, False, False))        # 3) zoompan 이 문제면 정지 프레임 반복으로
+def _render_video(items, out_path, font=None, music=None):
+    """여러 필터 구성을 차례로 시도해 MP4 를 만듭니다. (성공여부, 예상길이, 오류문, 음악포함여부)"""
+    has_font = bool(font and font[0])
+    plans = []   # (items, use_zoom, badge, transition, music)
+    if has_font:
+        plans.append((items, True, True, True, music))       # 1) 부드러운 줌 + 디졸브 + 배지 + 음악
+    plans.append((items, True, False, True, music))           # 2) 배지(drawtext·폰트)가 문제면 배지 없이
+    plans.append((items, False, False, True, music))          # 3) zoompan 이 문제면 정지 프레임으로
+    plans.append((items, False, False, False, music))         # 4) xfade 가 문제면 이어 붙이기로
+    plans.append((items, False, False, False, None))          # 5) 음악이 문제면 소리 없이
     images_only = [it for it in items if str(it.get("media_type") or "image") != "video"]
     if images_only and len(images_only) != len(items):
-        plans.append((images_only, False, False))   # 4) 동영상 디코딩이 문제면 사진만으로
+        plans.append((images_only, False, False, False, None))   # 6) 동영상 디코딩이 문제면 사진만으로
 
     seen = set()
     last_err = ""
-    for plan_items, use_zoom, badge in plans:
+    for plan_items, use_zoom, badge, transition, plan_music in plans:
         if not plan_items:
             continue
-        key = (tuple(it.get("id") for it in plan_items), use_zoom, badge)
+        key = (tuple(it.get("id") for it in plan_items), use_zoom, badge, transition, str(plan_music))
         if key in seen:
             continue
         seen.add(key)
-        cmd, total = build_ffmpeg_command(plan_items, out_path, use_zoom=use_zoom, badge=badge, font=font)
+        cmd, total = build_ffmpeg_command(plan_items, out_path, use_zoom=use_zoom, badge=badge, font=font,
+                                          music=plan_music, transition=transition)
         try:
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=FFMPEG_TIMEOUT_SECONDS)
         except FileNotFoundError:
-            return False, 0.0, "ffmpeg 명령을 찾을 수 없습니다"
+            return False, 0.0, "ffmpeg 명령을 찾을 수 없습니다", False
         except subprocess.TimeoutExpired:
             last_err = "ffmpeg 시간이 너무 오래 걸립니다"
             out_path.unlink(missing_ok=True)
@@ -519,10 +690,10 @@ def _render_video(items, out_path, font=None):
             out_path.unlink(missing_ok=True)
             continue
         if res.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0:
-            return True, total, ""
+            return True, total, "", bool(plan_music)
         last_err = (res.stderr or "").strip()[-400:] or f"ffmpeg 종료 코드 {res.returncode}"
         out_path.unlink(missing_ok=True)
-    return False, 0.0, last_err
+    return False, 0.0, last_err, False
 
 
 # ---------------------------------------------------------------- 상태·생성
@@ -634,7 +805,8 @@ def _generate_locked(now=None, reason="auto"):
             return _finish_meta(meta)
 
         font = find_font()
-        ok, planned, err = _render_video(playable, tmp, font=font)
+        music, music_name = pick_music(day)
+        ok, planned, err, with_music = _render_video(playable, tmp, font=font, music=music)
         if not ok:
             raise DailyMemoryError(err or "ffmpeg 가 영상을 만들지 못했습니다")
 
@@ -648,6 +820,7 @@ def _generate_locked(now=None, reason="auto"):
                           item_count=len(playable), years=years,
                           duration_sec=round(float(duration), 2), generated_at=now_iso,
                           size_bytes=int(size_bytes), error=None,
+                          music=music_name if with_music else None,
                           items=[{"id": int(it["id"]), "year": int(it["year"]),
                                   "media_type": it.get("media_type") or "image",
                                   "taken_at": it.get("taken_at")} for it in playable])
