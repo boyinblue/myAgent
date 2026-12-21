@@ -8116,9 +8116,25 @@
     return best;
   }
 
+  // 사진 탭 썸네일 목록에서 Delete/Backspace 로 지울 사진 IDs.
+  // 선택된 썸네일이 있으면 그 전체, 없으면 포커스(document.activeElement)가 걸린 썸네일 1장. 아니면 null
+  function photoThumbnailDeleteIds() {
+    const tab = document.getElementById('tab-photos');
+    if (!tab || !tab.classList.contains('active')) return null;
+    const viewer = document.getElementById('photoViewer');
+    if (viewer && viewer.style.display !== 'none') return null;   // 상세보기 안에서는 뷰어의 키 동작을 따릅니다
+    if (document.activeElement && document.activeElement.isContentEditable) return null;
+    if (photoState.selected && photoState.selected.size > 0) return [...photoState.selected];
+    const active = document.activeElement;
+    const cell = active && active.closest ? active.closest('.photo-cell[data-id]') : null;
+    if (!cell || !visiblePhotoCells().includes(cell)) return null;
+    const id = Number(cell.dataset.id);
+    return id > 0 ? [id] : null;
+  }
+
   function onPhotoKeydown(ev) {
     if (ev.defaultPrevented || ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey) return;
-    if (ev.target.closest?.('input, textarea, select, video, [contenteditable]')) return;
+    if (ev.target.closest?.('input, textarea, select, video, [contenteditable]') || ev.target.isContentEditable) return;
     const shown = (id) => document.getElementById(id).style.display !== 'none';
     if (shown('facePreviewModal')) {
       if (ev.key === 'Escape') { ev.preventDefault(); closeFacePreview(); }
@@ -8135,6 +8151,15 @@
         ev.preventDefault();
         stepPhotoViewer(ev.key === 'ArrowLeft' ? -1 : 1);   // 보이는 사진 목록 기준 이전/다음
       }
+      return;
+    }
+    // 사진 탭 썸네일에서 Delete/Backspace → 고른 사진 일괄 삭제(없으면 포커스된 썸네일 1장). 확인창·관리자 가드는 기존 삭제 흐름 그대로
+    if (ev.key === 'Delete' || ev.key === 'Backspace') {
+      if (ev.repeat) return;
+      const ids = photoThumbnailDeleteIds();
+      if (!ids) return;
+      ev.preventDefault();
+      bulkDeleteSelected(ids);
       return;
     }
     const cur = photoState.cursor;
@@ -8398,9 +8423,11 @@
     } catch (e) { alert('❌ ' + e.message); }
   }
 
-  async function bulkDeleteSelected() {
+  async function bulkDeleteSelected(idsArg) {
     if (!(await ensurePhotoAdmin())) return;
-    const ids = [...photoState.selected];
+    // Delete/Backspace 로 포커스된 썸네일 1장을 지울 때는 idsArg 로 그 사진만 넘깁니다
+    const ids = Array.isArray(idsArg) && idsArg.length ? idsArg.map(Number).filter((n) => n > 0) : [...photoState.selected];
+    if (!ids.length) return;
     if (!confirm(`고른 사진 ${ids.length}장을 삭제할까요?\n\n사진의 모든 사본 파일을 각 매체의 정리함(.photo_trash)으로 옮깁니다.\n🛠 사진 관리 → 🗑 휴지통에서 되돌릴 수 있습니다.`)) return;
     let data;
     try {
@@ -9235,14 +9262,20 @@
     return day ? `<button type="button" onclick="closePhotoViewer(); openDayPage('${day}')" aria-label="${day} 하루 보기" data-tip="${day} 하루 보기" data-tip-sub="그날 쓴 글·기록·사진을 한 페이지에서 봅니다">📅</button>` : '';
   }
 
-  function takenAtRowHtml(id) {
+  // <dd> 부분만 — 수정 취소·저장·삭제 뒤에는 이 <dd>만 바꿔 끼워 <dt>촬영일</dt>가 중복되지 않게 합니다
+  function takenAtDdHtml(id) {
     const value = formatTakenAt(photoState.viewerTakenAt);
-    return `<dt>촬영일</dt><dd class="photo-taken-at" id="photoTakenAtRow">
+    return `<dd class="photo-taken-at" id="photoTakenAtRow">
       <span class="photo-taken-at-value${value ? '' : ' empty'}">${value ? escapeHtml(value) : '없음'}</span>
       <span class="photo-taken-at-actions">
         <button type="button" onclick="editPhotoTakenAt(${id})" title="촬영일 바꾸기 (시각을 비우면 날짜만 저장)" aria-label="촬영일 바꾸기">✏️</button>
         ${value ? `<button type="button" class="danger" onclick="deletePhotoTakenAt(${id})" title="촬영일 지우기 (원본 파일 EXIF는 그대로)" aria-label="촬영일 지우기">✕</button>` : ''}
       </span></dd>`;
+  }
+
+  // 상세 화면을 처음 그릴 때만 <dt>촬영일</dt>와 <dd>를 함께 넣습니다
+  function takenAtRowHtml(id) {
+    return `<dt>촬영일</dt>${takenAtDdHtml(id)}`;
   }
 
   async function editPhotoTakenAt(id) {
@@ -9256,7 +9289,7 @@
       <input type="date" id="photoTakenAtDate" value="${date}" aria-label="촬영일">
       <input type="time" id="photoTakenAtTime" step="1" value="${time}" aria-label="촬영 시각 (비우면 날짜만)" title="비우면 날짜만 저장합니다">
       <button type="button" id="photoTakenAtSave" onclick="savePhotoTakenAt(${id})">💾 저장</button>
-      <button type="button" onclick="document.getElementById('photoTakenAtRow').outerHTML = takenAtRowHtml(${id})">취소</button>
+      <button type="button" onclick="document.getElementById('photoTakenAtRow').outerHTML = takenAtDdHtml(${id})">취소</button>
       <p class="photo-taken-at-hint">시각을 비우면 날짜만 저장합니다.</p></div>`;
     document.getElementById('photoTakenAtDate').focus();
   }
@@ -9299,7 +9332,7 @@
   function applyPhotoTakenAt(id, data) {
     photoState.viewerTakenAt = data.taken_at || '';
     const dd = document.getElementById('photoTakenAtRow');
-    if (dd) dd.outerHTML = takenAtRowHtml(id);
+    if (dd) dd.outerHTML = takenAtDdHtml(id);
     const dayBox = document.getElementById('photoViewerDay');
     if (dayBox) dayBox.innerHTML = photoViewerDayBtnHtml(data.day);
     refreshAfterBulk();  // 지금 보는 목록·달력·개수 다시 불러오기
