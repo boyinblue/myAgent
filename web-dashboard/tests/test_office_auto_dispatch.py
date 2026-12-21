@@ -525,6 +525,42 @@ class AutoDispatchWatcherTest(AutoDispatchTestBase):
         self.assertEqual(office._profile("scribe")["hours"], hours)
 
 
+class EngineStatusFallbackTest(unittest.TestCase):
+    """llm-dashboard 가 /api/faces/status 를 허용된 PC 에만 열어 두면(403) /v1/faces/detect 로 확인합니다."""
+
+    def setUp(self):
+        pf._detect_probe_cache.update(key=None, at=0.0, result=None)
+        self.addCleanup(pf._detect_probe_cache.update, key=None, at=0.0, result=None)
+
+    def _resp(self, status, body):
+        return mock.Mock(status_code=status, text=json.dumps(body, ensure_ascii=False))
+
+    def test_forbidden_status_falls_back_to_detect_probe_and_caches(self):
+        forbidden = self._resp(403, {"detail": "대시보드는 허용된 PC에서만 열 수 있습니다. API는 /v1 을 쓰세요."})
+        with mock.patch("requests.get", return_value=forbidden), \
+             mock.patch.object(pf, "detect_faces_remote", return_value={"ok": True, "count": 0}) as detect:
+            st = pf.remote_engine_status("http://pc:8770/v1", token="t" * 32)
+            self.assertTrue(st["reachable"] and st["available"] and st["loaded"])
+            self.assertEqual(st["via"], "detect_probe")
+            self.assertIsNone(faces_api._scan_engine_error(st))
+            pf.remote_engine_status("http://pc:8770/v1", token="t" * 32)
+        detect.assert_called_once()                                    # 두 번째는 캐시
+
+    def test_detect_probe_failure_reports_unreachable(self):
+        with mock.patch("requests.get", return_value=self._resp(404, {"detail": "Not Found"})), \
+             mock.patch.object(pf, "detect_faces_remote", side_effect=pf.FaceRemoteError("연결 실패", fatal=True)):
+            st = pf.remote_engine_status("http://pc:8770/v1")
+        self.assertFalse(st["reachable"])
+        self.assertIn("검출 확인 실패", st["error"])
+
+    def test_other_http_errors_do_not_probe(self):
+        with mock.patch("requests.get", return_value=self._resp(401, {"detail": "token"})), \
+             mock.patch.object(pf, "detect_faces_remote") as detect:
+            st = pf.remote_engine_status("http://pc:8770/v1")
+        self.assertFalse(st["reachable"])
+        detect.assert_not_called()
+
+
 class AutoDispatchGuardTest(unittest.TestCase):
     def test_running_under_test_runner_detects_unittest(self):
         # 실제 unittest 실행 중에는 가드가 켜져 워처·자동 출근이 저절로 뜨지 않습니다

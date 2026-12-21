@@ -627,6 +627,44 @@ def _parse_detect_response(status_code, text):
     return data
 
 
+DETECT_PROBE_TIMEOUT = 30.0       # 상태 주소가 막혔을 때 검출 주소로 확인 (모델을 처음 올리면 10초 남짓)
+DETECT_PROBE_CACHE_SECONDS = 120.0
+_detect_probe_cache = {"key": None, "at": 0.0, "result": None}
+
+
+def _blank_jpeg():
+    """얼굴 없는 64x64 회색 JPEG (검출 주소가 살아 있는지 확인용)."""
+    import io
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), (128, 128, 128)).save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+def _probe_detect_engine(base_url, token=None, timeout=DETECT_PROBE_TIMEOUT, reason=""):
+    """llm-dashboard 가 /api/faces/status 를 허용된 PC 에만 열어 둔 경우(403) 등,
+    /v1/faces/detect 에 빈 이미지를 보내 엔진이 실제로 동작하는지 확인합니다. 결과는 잠시 캐시합니다."""
+    key = (str(base_url or ""), bool(token))
+    now = time.time()
+    cached = _detect_probe_cache
+    if cached["key"] == key and cached["result"] is not None and now - cached["at"] < DETECT_PROBE_CACHE_SECONDS:
+        return dict(cached["result"])
+    try:
+        res = detect_faces_remote(_blank_jpeg(), base_url, timeout=max(float(timeout), 1.0), token=token)
+        ok = bool(isinstance(res, dict) and res.get("ok", True))
+        out = {"reachable": ok, "available": ok, "loaded": ok, "via": "detect_probe"}
+        if not ok:
+            out["error"] = "얼굴 검출 응답을 해석하지 못했습니다"
+    except FaceRemoteError as exc:
+        out = {"reachable": False, "available": False, "loaded": False, "via": "detect_probe",
+               "error": f"{reason} → 검출 확인 실패: {exc}"[:300]}
+    except Exception as exc:
+        out = {"reachable": False, "available": False, "loaded": False, "via": "detect_probe",
+               "error": f"{reason} → 검출 확인 실패: {type(exc).__name__}"[:300]}
+    cached.update(key=key, at=now, result=dict(out))
+    return out
+
+
 def remote_engine_status(base_url, timeout=1.5, token=None):
     """llm-dashboard 의 GET /api/faces/status 를 짧게 확인합니다 (PC 가 잠들어 있으면 실패해도 그만).
 
@@ -659,6 +697,9 @@ def remote_engine_status(base_url, timeout=1.5, token=None):
         detail = text[:200] if text else f"HTTP {status}"
         if isinstance(data, dict):
             detail = data.get("detail") or data.get("error") or detail
+        if status in (403, 404):
+            # 상태 주소만 막혔거나 없어진 경우 — 실제 검출 주소(/v1/faces/detect)로 확인합니다
+            return _probe_detect_engine(base_url, token=token, reason=f"HTTP {status}: {detail}"[:200])
         return {"reachable": False, "available": False, "loaded": False,
                 "error": f"HTTP {status}: {detail}"[:300]}
     if not isinstance(data, dict):
