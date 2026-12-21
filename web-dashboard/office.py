@@ -130,10 +130,16 @@ _DONE_OF = re.compile(r"^\[\*\] (\d+)/(\d+)")                                   
 _TOTAL = re.compile(r"^\[\*\] .*?(\d+)(?:장|개) (?:분석|음성 인식|H\.264 변환|만들기)")     # 시작할 때 적는 전체 개수
 _CHECKED = re.compile(r"^\[\*\] (\d+)개 확인")                                             # 사진 스캔
 _STARTED = re.compile(r"^\[\*\] \d{4}-\d\d-\d\dT\S+ \S+ 시작")
+# Reel(동영상 변환): "[*] [3/88] 변환 중: 이름 (1분 12초)" / "[+] [3/88] 완료: 이름 (12.3초)"
+_REEL = re.compile(r"^\[[*+]\] \[(\d+)/(\d+)\] (?:변환 중|완료): (.+)$")
+_REEL_SUFFIX = re.compile(r" \((?:\d+:\d{2}|\d+분 \d+초|\d+(?:\.\d+)?초)\)$")
 
 
-def _progress(path, size=16384):
-    """로그에서 이번 작업의 진행률만 짧게 ("40/275 (15%)"). 안내·오류 줄은 길어서 보여주지 않습니다."""
+def _progress(path, size=16384, limit=60):
+    """로그에서 이번 작업의 진행률만 짧게 ("40/275 (15%)"). 안내·오류 줄은 길어서 보여주지 않습니다.
+
+    동영상 변환은 지금 바꾸는(또는 방금 마친) 파일 이름을 진행 건수와 함께 보여 주고,
+    길면 limit 글자 안에서 잘라 … 를 붙입니다."""
     try:
         with open(path, "rb") as fh:
             fh.seek(0, 2)
@@ -145,6 +151,11 @@ def _progress(path, size=16384):
         if m := _DONE_OF.match(line):
             done, total = int(m[1]), int(m[2])
             return f"{done:,}/{total:,} ({done * 100 // max(total, 1)}%)"
+        if m := _REEL.match(line):
+            n, total = int(m[1]), int(m[2])
+            name = _REEL_SUFFIX.sub("", m[3])
+            detail = f"{n:,}/{total:,} ({n * 100 // max(total, 1)}%) · {name}"
+            return detail if len(detail) <= limit else detail[:limit - 1].rstrip() + "…"
         if m := _TOTAL.match(line):
             return f"0/{int(m[1]):,} (0%)"
         if m := _CHECKED.match(line):

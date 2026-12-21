@@ -3733,6 +3733,16 @@ def run_background(unit, log_path, command):
     return "process"
 
 
+def _duration_text(seconds):
+    """동영상 길이를 상태 줄에 짧게 적습니다 (0:42, 1분 12초). 모르면 빈 문자열."""
+    if not seconds or seconds <= 0:
+        return ""
+    sec = int(round(seconds))
+    if sec < 60:
+        return f"0:{sec:02d}"
+    return f"{sec // 60}분 {sec % 60}초"
+
+
 def cmd_transcode(conn, cfg, limit=0, quiet=False):
     """브라우저가 바로 못 여는 동영상(HEVC·AVI 등)의 H.264 변환본을 미리 만듭니다 (짧은 것부터, 한 번에 하나)."""
     roots = _connected_roots(cfg)
@@ -3751,12 +3761,16 @@ def cmd_transcode(conn, cfg, limit=0, quiet=False):
         src = _find_source(conn, roots, r["id"])
         if src is None:
             continue
+        dur = _duration_text(r["duration"])
+        print(f"[*] [{n}/{len(todo)}] 변환 중: {src.name}" + (f" ({dur})" if dur else ""), flush=True)
+        t_one = time.time()
         try:
             transcode_compat(src, compat_path(r["sha256"]), r["duration"])
             done += 1
+            print(f"[+] [{n}/{len(todo)}] 완료: {src.name} ({time.time() - t_one:.1f}초)", flush=True)
         except Exception as exc:
             failed += 1
-            print(f"[!] {src}: {exc}")
+            print(f"[!] {src}: {exc}", flush=True)
         if n % 20 == 0:
             print(f"[*] {n}/{len(todo)} ({time.time() - t0:.0f}초)", flush=True)
     print(f"[+] 동영상 변환 완료 ({time.time() - t0:.0f}초): {done}개, 실패 {failed}")
