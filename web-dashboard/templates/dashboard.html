@@ -2576,8 +2576,10 @@
         <div class="view-toggle">
           <button id="listModeBtn" class="active" onclick="switchView('list')">📝 리스트</button>
           <button id="calendarModeBtn" onclick="switchView('calendar')">📅 달력</button>
+          {% if is_admin_user %}
           <button id="hiddenPostsToggleBtn" onclick="toggleHiddenPosts()">🙈 숨김 글 보기</button>
           <button id="hideCandidatesBtn" onclick="openHideCandidates()" title="직접 숨긴 글(착장 등)을 예시로 AI가 비슷한 비추억 글을 찾아 줍니다 (관리자 · 네이버 블로그 제외)">🧹 비추억 글 후보 찾기</button>
+          {% endif %}
         </div>
         <input type="text" id="searchInput" class="search-box" placeholder="제목·본문 검색 (여러 단어는 모두 포함)">
         <select id="platformFilter">
@@ -2587,6 +2589,7 @@
         <button type="button" onclick="resetFilters()" class="btn-secondary">↺ 초기화</button>
       </div>
 
+      {% if is_admin_user %}
       <!-- 🧹 비추억 글 후보 찾기: AI가 찾은 후보를 미리 보고 고른 글만 숨김 처리합니다 (관리자) -->
       <div class="hide-candidates-panel" id="hideCandidatesPanel" style="display:none;">
         <div class="hide-candidates-head">
@@ -2609,6 +2612,7 @@
         </div>
         <div class="hide-candidates-list" id="hideCandidatesList"></div>
       </div>
+      {% endif %}
 
       <div class="discover-home">
         <div class="keyword-head">
@@ -2706,8 +2710,8 @@
           </span>
           <button type="button" id="photoSensitiveBtn" class="photo-lock" onclick="togglePhotoSensitive()">🔒</button>
           <button type="button" id="photoHiddenBtn" class="photo-hidden-view" onclick="togglePhotoHidden()" title="숨김 사진도 함께 보기" aria-pressed="false">🙈 숨김 보기</button>
-          {% endif %}
           <button type="button" id="photoAdminLoginBtn" onclick="photoAdminLogin()" style="margin-left:auto;">관리자</button>
+          {% endif %}
         </div>
         <div class="photo-mobile-bar" id="photoMobileBar">
           <button type="button" class="photo-filter-toggle" id="photoFilterToggleBtn" onclick="togglePhotoFilters()" aria-controls="photoFilters" aria-expanded="false">🔍 필터<span id="photoFilterCount"></span></button>
@@ -3346,8 +3350,8 @@
         {% endif %}
       </div>
 
-      <h3 class="settings-group-title">🔐 관리자 전용</h3>
       {% if is_admin_user %}
+      <h3 class="settings-group-title">🔐 관리자 전용</h3>
       <div class="tab-heading" style="padding-top:8px;">
         <h3>👥 사용자 계정 관리</h3>
         <p>대시보드에 로그인할 수 있는 계정을 만들고 관리합니다. 비밀번호는 단방향 해시로만 저장되며 화면·저장소에 남지 않습니다.</p>
@@ -3393,6 +3397,7 @@
     </div>
 
     <!-- 사진 상세보기(z-index 1200) 위에서도 뜨도록 다른 모달보다 위에 둡니다 -->
+    {% if is_admin_user %}
     <div id="adminLoginModal" class="modal-overlay admin-login-modal" role="dialog" aria-modal="true" aria-labelledby="adminLoginTitle" style="display:none;">
       <form id="adminLoginForm" class="admin-login-card" autocomplete="off">
         <h3 id="adminLoginTitle">관리자 로그인</h3>
@@ -3410,6 +3415,7 @@
         </div>
       </form>
     </div>
+    {% endif %}
 
     <!-- VOC 작성 모달 -->
     <div id="vocModal" class="modal-overlay voc-modal" role="dialog" aria-modal="true" aria-labelledby="vocModalTitle" style="display:none;">
@@ -3461,6 +3467,7 @@
   let adminLoginResolver = null;
   // 이 화면을 서버가 관리자로 그렸는지 (사진 관리 메뉴·계정 관리 화면이 HTML 에 있는지)
   const SERVER_IS_ADMIN = {{ 'true' if is_admin_user else 'false' }};
+  window.dashboardAdminAuthenticated = SERVER_IS_ADMIN;   // 첫 상태 확인 전에도 관리자 여부를 알 수 있게
   let activeLogService = 'google_drive';
   let activeLogLabel = 'Google Drive';
   let activeLogLines = 120;
@@ -3625,6 +3632,8 @@
   let passwordKind = 'admin';
 
   function askPassword(kind, text) {
+    const modal = document.getElementById('adminLoginModal');
+    if (!modal) return Promise.resolve(false);   // 관리자 UI 가 없는 일반 사용자 화면에서는 로그인 창을 띄우지 않습니다
     const spec = PASSWORD_KINDS[kind] || PASSWORD_KINDS.admin;
     const input = document.getElementById('adminLoginPw');
     const confirmInput = document.getElementById('adminPasswordConfirm');
@@ -3644,7 +3653,7 @@
     if (userRow) userRow.style.display = '';
     if (userInput && !userInput.value) userInput.value = {{ (current_user.username if current_user else '') | tojson }};
     confirmInput.style.display = 'none';
-    document.getElementById('adminLoginModal').style.display = 'flex';
+    modal.style.display = 'flex';
     setTimeout(() => (userInput && !userInput.value.trim() ? userInput : input).focus(), 50);
     return new Promise((resolve) => { adminLoginResolver = resolve; });
   }
@@ -3689,14 +3698,18 @@
   }
 
   function closeAdminLogin(result) {
-    document.getElementById('adminLoginModal').style.display = 'none';
-    document.getElementById('adminLoginPw').value = '';
-    document.getElementById('adminPasswordConfirm').value = '';
+    const modal = document.getElementById('adminLoginModal');
+    if (modal) modal.style.display = 'none';
+    const pwInput = document.getElementById('adminLoginPw');
+    if (pwInput) pwInput.value = '';
+    const confirmInput = document.getElementById('adminPasswordConfirm');
+    if (confirmInput) confirmInput.value = '';
     if (adminLoginResolver) adminLoginResolver(Boolean(result));
     adminLoginResolver = null;
   }
 
-  document.getElementById('adminLoginForm').addEventListener('submit', async (event) => {
+  const adminLoginForm = document.getElementById('adminLoginForm');
+  if (adminLoginForm) adminLoginForm.addEventListener('submit', async (event) => {
     event.preventDefault();
     const input = document.getElementById('adminLoginPw');
     const confirmInput = document.getElementById('adminPasswordConfirm');
@@ -5062,12 +5075,14 @@
       adminLogin().then((ok) => { if (ok) toggleHiddenPosts(); });
       return;
     }
+    const hiddenBtn = document.getElementById('hiddenPostsToggleBtn');
+    if (!hiddenBtn) return;   // 일반 사용자 화면에는 없는 관리자 버튼
     hiddenPostsMode = !hiddenPostsMode;
     selectedDate = '';
-    document.getElementById('hiddenPostsToggleBtn').textContent = hiddenPostsMode
+    hiddenBtn.textContent = hiddenPostsMode
       ? '↩ 일반 글 보기'
       : '🙈 숨김 글 보기';
-    document.getElementById('hiddenPostsToggleBtn').classList.toggle('active', hiddenPostsMode);
+    hiddenBtn.classList.toggle('active', hiddenPostsMode);
     if (currentView !== 'list') {
       switchView('list');
     }
@@ -6417,6 +6432,7 @@
   async function openHideCandidates() {
     if (!(await ensureAdmin('비추억 글 후보를 찾으려면 관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.'))) return;
     const panel = document.getElementById('hideCandidatesPanel');
+    if (!panel) return;
     panel.style.display = 'block';
     document.getElementById('hideCandidatesBtn')?.classList.add('active');
     panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });

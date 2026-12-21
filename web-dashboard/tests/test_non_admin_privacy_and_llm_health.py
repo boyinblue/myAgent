@@ -193,8 +193,11 @@ class NonAdminPrivacyTemplateTest(unittest.TestCase):
             self.assertNotIn(needle, body, f"비관리자 화면에 {needle} 가 남아 있습니다")
         self.assertNotIn("민감", body)
         self.assertNotIn("숨김 사진", body)
-        # 일반 사용자 관리자 로그인 버튼은 남습니다
-        self.assertIn('id="photoAdminLoginBtn"', body)
+        # 관리자 버튼·관리자 전용 제목·숨김 글 도구도 일반 사용자 HTML 에는 아예 렌더되지 않습니다
+        for needle in ('id="photoAdminLoginBtn"', 'id="hiddenPostsToggleBtn"', 'id="hideCandidatesBtn"',
+                       'id="hideCandidatesPanel"', '🔐 관리자 전용', 'id="adminLoginModal"'):
+            self.assertNotIn(needle, body, f"비관리자 화면에 {needle} 가 남아 있습니다")
+        self.assertNotIn("관리자", body)
 
     def test_admin_dashboard_markup_keeps_sensitive_hidden_photo_ui(self):
         html = self._render(True)
@@ -204,7 +207,9 @@ class NonAdminPrivacyTemplateTest(unittest.TestCase):
                        'markSelectedHidden(true)', 'togglePhotoSensitive()',
                        '<option value="sensitive">', '<option value="hidden">',
                        'id="photoHiddenRulesBox"', 'id="photoSensitiveReviewBox"',
-                       'id="tab-photo-manage"'):
+                       'id="tab-photo-manage"', 'id="photoAdminLoginBtn"', 'id="hiddenPostsToggleBtn"',
+                       'id="hideCandidatesBtn"', 'id="hideCandidatesPanel"', '🔐 관리자 전용',
+                       'id="adminLoginModal"'):
             self.assertIn(needle, body, f"관리자 화면에 {needle} 가 없습니다")
 
     def test_day_hidden_controls_and_fetch_are_admin_gated(self):

@@ -296,6 +296,30 @@ class UsersAuthTest(unittest.TestCase):
         self.assertNotIn(">일반<", badge)
         self.assertNotIn(">관리자<", badge)
 
+    def body_markup(self, html):
+        script_at = html.index("<script>\n")
+        style_end = html[:script_at].index("</style>")
+        return html[style_end:script_at]
+
+    def test_non_admin_dashboard_hides_all_admin_buttons_and_admin_heading(self):
+        self.make_db_user("viewer", "viewer-pw-123", role="user", display_name="일반 사용자")
+        self.assertEqual(self.login("viewer", "viewer-pw-123").status_code, 200)
+        html = self.request("get", "/dashboard").get_data(as_text=True)
+        body = self.body_markup(html)
+        for needle in ('id="photoAdminLoginBtn"', 'id="hiddenPostsToggleBtn"', 'id="hideCandidatesBtn"',
+                       'id="hideCandidatesPanel"', '🔐 관리자 전용', 'id="adminLoginModal"'):
+            self.assertNotIn(needle, body)
+        self.assertNotIn("관리자", body)   # 일반 사용자 HTML 본문에는 관리자 버튼·제목이 하나도 없습니다
+
+    def test_admin_dashboard_keeps_admin_buttons_and_admin_heading(self):
+        self.make_db_user("boss", "boss-pw-123", role="admin", display_name="대표 관리자")
+        self.assertEqual(self.login("boss", "boss-pw-123").status_code, 200)
+        html = self.request("get", "/dashboard").get_data(as_text=True)
+        body = self.body_markup(html)
+        for needle in ('id="photoAdminLoginBtn"', 'id="hiddenPostsToggleBtn"', 'id="hideCandidatesBtn"',
+                       'id="hideCandidatesPanel"', '🔐 관리자 전용', 'id="adminLoginModal"'):
+            self.assertIn(needle, body)
+
     def test_env_admin_header_shows_username_admin_without_display_name(self):
         with mock.patch.dict(os.environ, {"DASHBOARD_ADMIN_USERNAME": "admin",
                                           "DASHBOARD_ADMIN_PASSWORD": "env-secret-pw-9"}):
