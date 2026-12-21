@@ -470,9 +470,10 @@ class DayLinksApiTest(PostDayLinkerFixture):
         self.insert_link(12, "2025-11-03", [self.normal["id"]], title="해제한 글",
                          url="https://blog.naver.com/test/12", dismissed=1)
 
-        # 비로그인 GET 은 403
+        # 비로그인 GET 은 로그인 관문에서 401
         resp = self.call("get", "/api/day-links/2025-11-01")
-        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.get_json().get("code"), "login_required")
 
         # 일반 사용자: 공개 가능한 링크만, 사진 id 없음
         self.login(False)

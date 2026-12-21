@@ -23,6 +23,7 @@ if str(WEB_DASHBOARD_DIR) not in sys.path:
     sys.path.insert(0, str(WEB_DASHBOARD_DIR))
 
 import app as dashboard_app  # noqa: E402
+from _login_helper import login_viewer  # noqa: E402
 import photo_index as pix  # noqa: E402
 import photos  # noqa: E402
 
@@ -46,6 +47,8 @@ class PhotoNeighborsTest(unittest.TestCase):
             return pix.connect(self.db_path), {"media": [], "db_path": self.db_path}
 
         self.client = dashboard_app.app.test_client()
+
+        login_viewer(self.client)
         p = mock.patch.object(photos, "_db", side_effect=fresh_db)
         p.start()
         self.addCleanup(p.stop)
@@ -203,7 +206,8 @@ class PhotoNeighborsTest(unittest.TestCase):
             with self.client.session_transaction() as sess:
                 sess.clear()
             resp = self.client.get(f"/api/photos/{self.a}/neighbors")
-        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.get_json().get("code"), "login_required")
 
     def test_get_works_for_authenticated_non_admin(self):
         with self.client.session_transaction() as sess:

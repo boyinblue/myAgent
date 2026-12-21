@@ -30,6 +30,7 @@ if str(WEB_DASHBOARD_DIR) not in sys.path:
     sys.path.insert(0, str(WEB_DASHBOARD_DIR))
 
 import app as dashboard_app  # noqa: E402
+from _login_helper import login_viewer  # noqa: E402
 import faces as faces_api  # noqa: E402
 import iphone_usb  # noqa: E402
 import office  # noqa: E402
@@ -100,6 +101,8 @@ class OfficeFaceTestBase(unittest.TestCase):
             return c, {"media": [], "db_path": self.db_path}
 
         self.client = dashboard_app.app.test_client()
+
+        login_viewer(self.client)
         patches = [
             mock.patch.object(office.photos, "_db", side_effect=fresh_db),
             mock.patch.object(office, "_storage", return_value=[]),

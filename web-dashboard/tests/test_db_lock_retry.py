@@ -32,6 +32,7 @@ for _p in (WEB_DASHBOARD_DIR, TOOLS_DIR):
         sys.path.insert(0, str(_p))
 
 import app as dashboard_app  # noqa: E402
+from _login_helper import login_viewer  # noqa: E402
 import gemini_usage  # noqa: E402
 import history  # noqa: E402
 import phone_upload  # noqa: E402
@@ -92,6 +93,7 @@ class DbLockRetryTest(unittest.TestCase):
         photos.forget_mounts()
         self.addCleanup(photos.forget_mounts)
         self.client = dashboard_app.app.test_client()
+        login_viewer(self.client)
         self._orig_photos_db = photos._db
         p = mock.patch.object(photos, "_db", side_effect=self._fresh_db)
         p.start()

@@ -3487,6 +3487,13 @@
   // 관리자 요청이 거절됐다는 것은 화면이 아는 상태가 낡았다는 뜻입니다.
   // 상태 확인(/api/admin/status) 자신과, 이미 관리자가 아닌 화면은 건드리지 않습니다(되부름·군더더기 요청 방지).
   function noteApiAuthExpired(response) {
+    // 로그인 자체가 풀렸으면(서버 재시작·세션 만료) 사진·글이 남지 않게 곧바로 로그인 창으로 돌아갑니다.
+    // (응답 본문은 readApiJson 이 읽으므로 상태 코드만 봅니다 — 로그인 API 의 비밀번호 틀림 401 은 빼고)
+    const url = response.url || '';
+    if (response.status === 401 && !url.includes('/api/auth/') && !url.includes('/api/admin/login')) {
+      location.href = '/';
+      return;
+    }
     if ((response.url || '').includes('/api/admin/status')) return;
     if (!window.dashboardAdminAuthenticated) return;
     schedulePhotoAdminResync();

@@ -34,6 +34,7 @@ for path in (WEB_DASHBOARD_DIR, TOOLS_DIR):
         sys.path.insert(0, str(path))
 
 import app as dashboard_app  # noqa: E402
+from _login_helper import login_viewer  # noqa: E402
 import office  # noqa: E402
 import phone_upload  # noqa: E402
 import photo_ai  # noqa: E402
@@ -295,6 +296,7 @@ class StorageOverflowUnitTest(unittest.TestCase):
 
     def test_admin_api_requires_admin_and_works(self):
         client = dashboard_app.app.test_client()
+        login_viewer(client)
 
         def make_admin(on=True):
             with client.session_transaction() as sess:
@@ -461,6 +463,7 @@ class PhoneUploadOverflowTest(unittest.TestCase):
         self.ai_start = photo_ai.start_background
         self.handoff = office.record_handoff
         self.client = dashboard_app.app.test_client()
+        login_viewer(self.client)
         with so._hooks_lock:
             self._hooks_before = list(so._migration_hooks)
             if phone_upload._on_overflow_migrated not in so._migration_hooks:

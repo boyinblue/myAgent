@@ -46,6 +46,7 @@ except Exception:   # pragma: no cover
     quickjs = None
 
 import app as dashboard_app  # noqa: E402
+from _login_helper import login_viewer  # noqa: E402
 import photo_index as pix  # noqa: E402
 import photo_faces as pf  # noqa: E402
 import photos  # noqa: E402
@@ -585,6 +586,7 @@ class PhotoFacesApiTest(unittest.TestCase):
         conn.close()
         self._n = 0
         self.client = dashboard_app.app.test_client()
+        login_viewer(self.client)
         faces_api._reset_scan_state()
         self.addCleanup(faces_api._reset_scan_state)
         for p in (

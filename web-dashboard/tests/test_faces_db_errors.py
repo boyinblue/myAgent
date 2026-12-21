@@ -30,6 +30,7 @@ for _p in (WEB_DASHBOARD_DIR, TOOLS_DIR):
         sys.path.insert(0, str(_p))
 
 import app as dashboard_app  # noqa: E402
+from _login_helper import login_viewer  # noqa: E402
 import faces as faces_api  # noqa: E402
 import photo_faces as pf  # noqa: E402
 import photo_index as pix  # noqa: E402
@@ -48,6 +49,7 @@ class FacesDbErrorApiTest(unittest.TestCase):
         conn.commit()
         conn.close()
         self.client = dashboard_app.app.test_client()
+        login_viewer(self.client)
         p = mock.patch.object(photos, "_db", side_effect=self._fresh_db)
         p.start()
         self.addCleanup(p.stop)

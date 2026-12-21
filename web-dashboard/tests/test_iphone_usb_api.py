@@ -38,6 +38,7 @@ for path in (WEB_DASHBOARD_DIR, TOOLS_DIR):
 import esprima  # noqa: E402
 
 import app as dashboard_app  # noqa: E402
+from _login_helper import login_viewer  # noqa: E402
 import iphone_usb  # noqa: E402
 import office  # noqa: E402
 import phone_upload  # noqa: E402
@@ -106,6 +107,7 @@ class IphoneUsbApiTest(unittest.TestCase):
         iphone_usb.reset_cache()
         self.addCleanup(iphone_usb.reset_cache)
         self.client = dashboard_app.app.test_client()
+        login_viewer(self.client)
 
     # ---- 도우미
     def make_admin(self, on=True):
@@ -446,6 +448,7 @@ class AutoSyncWatcherTest(unittest.TestCase):
         iphone_usb.reset_cache()
         self.addCleanup(iphone_usb.reset_cache)
         self.client = dashboard_app.app.test_client()
+        login_viewer(self.client)
         with self.client.session_transaction() as sess:
             sess["admin_authenticated"] = True
             sess["admin_last_active"] = time.time()

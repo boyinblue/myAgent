@@ -25,6 +25,7 @@ if str(WEB_DASHBOARD_DIR) not in sys.path:
     sys.path.insert(0, str(WEB_DASHBOARD_DIR))
 
 import app as dashboard_app  # noqa: E402
+from _login_helper import login_viewer  # noqa: E402
 import photo_ai  # noqa: E402
 import post_hide_ai  # noqa: E402
 import gemini_status  # noqa: E402
@@ -415,6 +416,7 @@ class HideCandidatesApiTest(ArchiveDbCase):
     def setUp(self):
         super().setUp()
         self.client = dashboard_app.app.test_client()
+        login_viewer(self.client)
         p = mock.patch.object(dashboard_app, "get_db_connection", side_effect=self.archive_conn)
         p.start()
         self.addCleanup(p.stop)

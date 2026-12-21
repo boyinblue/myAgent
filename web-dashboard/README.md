@@ -357,16 +357,17 @@ C:\Users\<사용자명>\Documents\Projects\myAgent
 - Python 웹 서버가 백그라운드에서 실행됩니다.
 - 별도의 검은색 콘솔 창이 표시되지 않습니다.
 - 같은 PC에서는 `http://127.0.0.1:5000`으로 접속할 수 있습니다.
-- 같은 네트워크의 다른 PC에서는 실행 로그에 출력된 토큰 포함 LAN URL로 접속합니다.
+- 같은 네트워크의 다른 PC에서는 실행 로그에 출력된 LAN 주소로 접속해 로그인합니다.
 - 실행 로그는 `web-dashboard/start.log`에 기록됩니다.
 
 ## 보안 특징
 
-- **접속 토큰**: 발급한 URL은 기본 30일(43200분)·최대 100회까지 사용할 수 있고, `NGROK_TOKEN_MINUTES`(기본 43200)·`NGROK_TOKEN_MAX_USES`(기본 100)로 바꿀 수 있음
+- **로그인 필수**: 로그인하지 않으면 첫 화면(로그인 창)과 로그인 API 말고는 페이지·사진·동영상·API·정적 파일이 하나도 열리지 않습니다. 페이지는 첫 화면으로 돌려보내고 `/api/` 요청은 `401 {"code": "login_required"}`를 돌려줍니다 (`app.py`의 `_require_login`).
+- **집 LAN·접속 토큰은 로그인을 대신하지 않음**: `DASHBOARD_LOCAL_MODE=1`(집 LAN)이나 `?token=` 접속 링크로 들어와도 아이디·비밀번호 로그인 창이 먼저 나옵니다. 잘못되거나 만료된 링크는 안내 화면을 보여 줍니다.
+- **스스로 인증하는 경로**: 아이폰 앱 업로드 `/api/phone/*`·`POST /api/voice/upload`(Bearer 기기 토큰 `PHONE_UPLOAD_TOKEN`)와 Pi 내부 전용 `POST /internal/faces/auto-scan`은 관문을 지나 각자 인증을 검사합니다.
+- **아이폰 위젯**: 기기 토큰(Bearer)으로는 위젯이 쓰는 읽기 3가지만 열립니다 — `GET /api/office`, `GET /api/photos?sort=weight&per_page=1~12`, `GET /api/photos/<id>/image?size=s`. 비관리자 기준이라 민감·숨긴 사진은 빠지고, 다른 질의 조건·큰 사진·쓰기는 막힙니다.
 - **고정 주소**: ngrok 주소는 `NGROK_DOMAIN`(기본 `angelia-nonpapistic-interregionally.ngrok-free.dev`)으로 고정
-- **LAN 인증**: localhost 외의 직접 접속에는 제한시간·사용횟수 토큰 필요
-- **로컬 모드 제한**: `DASHBOARD_LOCAL_MODE=1`이면 `127.0.0.1:5000` 직접 접속과 라즈베리파이 Apache를 거치는 집 LAN(`localhost`·`*.local`·사설 IP) 접속은 토큰 없이 허용합니다. 프록시 경유 요청은 `X-Forwarded-For`의 마지막(프록시가 직접 본 실제 클라이언트) IP와 `Host`·`X-Forwarded-Host`·`X-Real-IP`를 함께 검증해, ngrok·공인 IP·외부 도메인이 하나라도 보이면 차단하고 토큰 인증을 요구합니다.
-- **인터넷 접속**: 포트를 직접 공개하지 않고 ngrok 토큰 URL 사용
+- **인터넷 접속**: 포트를 직접 공개하지 않고 ngrok 주소로 들어와 로그인합니다
 
 ### 집 안에서 HTTPS로 접속 (라즈베리파이)
 
@@ -394,7 +395,7 @@ sudo web-dashboard/https/setup.sh        # 처음 설정, 서버 인증서 갱�
 LAN 접속: http://192.168.x.x:5000/?token=...
 ```
 
-다른 PC에서는 두 번째 주소 전체를 사용합니다. Windows 방화벽이 접속을 막으면 관리자
+다른 PC에서는 두 번째 주소로 접속해 아이디·비밀번호로 로그인합니다. Windows 방화벽이 접속을 막으면 관리자
 PowerShell에서 사설 네트워크와 로컬 서브넷에만 포트 5000을 허용합니다.
 
 ```powershell

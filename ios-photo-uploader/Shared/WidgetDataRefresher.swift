@@ -9,8 +9,9 @@ import Foundation
 /// 인증:
 ///   - `Authorization: Bearer <PHONE_UPLOAD_TOKEN>` (기기 토큰) 을 항상 함께 보냅니다 (인증 없는 요청 없음).
 ///   - 외부(ngrok) 주소에는 `ngrok-skip-browser-warning: 1` 헤더를 붙입니다.
-///   - `/api/office`·`/api/photos` 는 집 LAN 에서는 로컬 모드로 통과하고, 집 밖(ngrok)에서는
-///     대시보드 접속 토큰(?token=)으로 받은 세션 쿠키를 붙여 읽습니다 (사용자가 선택 항목으로 넣은 경우).
+///   - 서버는 로그인하지 않은 요청을 모두 막지만, 기기 토큰이 맞으면 위젯이 쓰는 읽기 3가지
+///     (`/api/office`, `/api/photos?sort=weight&per_page≤12`, `/api/photos/<id>/image?size=s`)만 열어 줍니다.
+///     (집 LAN 로컬 모드·?token= 세션 쿠키만으로는 더 이상 열리지 않습니다.)
 ///   - 민감 사진은 서버가 기본으로 빼 주고, 응답에 sensitive=true 가 있으면 한 번 더 거릅니다.
 enum WidgetDataRefresher {
     static let lanProbeTimeout: TimeInterval = 2.5

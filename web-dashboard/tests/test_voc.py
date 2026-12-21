@@ -205,8 +205,8 @@ class VocConfigTest(VocTestCase):
 
     def test_config_endpoints_require_login(self):
         resp = self.client.get("/api/voc/config")
-        self.assertEqual(resp.status_code, 403)
-        self.assertEqual(resp.get_json().get("error"), "Unauthorized")
+        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.get_json().get("code"), "login_required")
 
 
 class VocGithubCreationTest(VocTestCase):
@@ -494,9 +494,9 @@ class VocAccessTest(VocTestCase):
         voc._save_items(items)
 
     def test_requires_login(self):
-        self.assertEqual(self.client.get("/api/voc").status_code, 403)
-        self.assertEqual(self.client.post("/api/voc", json={"title": "x", "body": "y"}).status_code, 403)
-        self.assertEqual(self.client.post("/api/voc/a1/retry").status_code, 403)
+        self.assertEqual(self.client.get("/api/voc").status_code, 401)
+        self.assertEqual(self.client.post("/api/voc", json={"title": "x", "body": "y"}).status_code, 401)
+        self.assertEqual(self.client.post("/api/voc/a1/retry").status_code, 401)
 
     def test_non_admin_sees_only_own_items_and_no_sensitive_hidden_fields(self):
         self.login("viewer", 2, role="user")

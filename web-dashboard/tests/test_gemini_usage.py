@@ -35,6 +35,7 @@ for _p in (WEB_DASHBOARD_DIR, TOOLS_DIR, CHATBOT_DIR):
         sys.path.insert(0, str(_p))
 
 import app as dashboard_app  # noqa: E402
+from _login_helper import login_viewer  # noqa: E402
 import faces as faces_api  # noqa: E402
 import gemini_status  # noqa: E402
 import gemini_usage  # noqa: E402
@@ -248,6 +249,7 @@ class GeminiUsageApiTest(unittest.TestCase):
         conn.commit()
         conn.close()
         self.client = dashboard_app.app.test_client()
+        login_viewer(self.client)
         db_path = self.db_path
 
         def fresh_db():

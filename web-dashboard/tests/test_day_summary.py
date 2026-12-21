@@ -20,6 +20,7 @@ if str(WEB_DASHBOARD_DIR) not in sys.path:
     sys.path.insert(0, str(WEB_DASHBOARD_DIR))
 
 import app as dashboard_app  # noqa: E402
+from _login_helper import login_viewer  # noqa: E402
 import photo_ai  # noqa: E402
 import photo_index as pix  # noqa: E402
 import photos  # noqa: E402
@@ -51,6 +52,8 @@ class DaySummaryApiTest(unittest.TestCase):
             return pix.connect(self.db_path), {"media": []}
 
         self.client = dashboard_app.app.test_client()
+
+        login_viewer(self.client)
         for p in (
             mock.patch.object(photos, "_db", side_effect=fresh_db),
             mock.patch.object(photo_ai, "load_ai_config", return_value={"base_url": "http://llm/v1"}),

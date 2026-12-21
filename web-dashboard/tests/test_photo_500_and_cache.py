@@ -39,6 +39,7 @@ except Exception:  # pragma: no cover
     quickjs = None
 
 import app as dashboard_app  # noqa: E402
+from _login_helper import login_viewer  # noqa: E402
 import photo_index as pix  # noqa: E402
 import photos  # noqa: E402
 
@@ -94,6 +95,7 @@ class _ApiBase(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
         self.client = dashboard_app.app.test_client()
+        login_viewer(self.client)
         old_prop = dashboard_app.app.config.get("PROPAGATE_EXCEPTIONS")
         self.addCleanup(dashboard_app.app.config.__setitem__, "PROPAGATE_EXCEPTIONS", old_prop)
         dashboard_app.app.config["PROPAGATE_EXCEPTIONS"] = False
@@ -418,6 +420,7 @@ class PhotoCacheAndSingleflightTest(_ApiBase):
 
         def worker(i):
             client = dashboard_app.app.test_client()
+            login_viewer(client)
             with client.session_transaction() as s:
                 s["authenticated"] = True
                 s["username"] = "family"

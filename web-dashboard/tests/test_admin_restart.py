@@ -23,6 +23,7 @@ if str(WEB_DASHBOARD_DIR) not in sys.path:
     sys.path.insert(0, str(WEB_DASHBOARD_DIR))
 
 import app as dashboard_app  # noqa: E402
+from _login_helper import login_viewer  # noqa: E402
 
 ADMIN_ERROR = "관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요."
 TEMPLATE = (WEB_DASHBOARD_DIR / "templates" / "dashboard.html").read_text(encoding="utf-8")
@@ -31,6 +32,7 @@ TEMPLATE = (WEB_DASHBOARD_DIR / "templates" / "dashboard.html").read_text(encodi
 class AdminRestartApiTest(unittest.TestCase):
     def setUp(self):
         self.client = dashboard_app.app.test_client()
+        login_viewer(self.client)
         self.env = mock.patch.dict(os.environ, {"DASHBOARD_LOCAL_MODE": "0"})
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -47,12 +49,11 @@ class AdminRestartApiTest(unittest.TestCase):
             sess.clear()
             sess.update(values)
 
-    def test_anonymous_gets_403_admin_required(self):
+    def test_anonymous_gets_401_login_required(self):
         self.set_session()
         resp = self.call("post", "/api/admin/restart")
-        self.assertEqual(resp.status_code, 403)
-        self.assertEqual(resp.get_json().get("code"), "admin_required")
-        self.assertEqual(resp.get_json().get("error"), ADMIN_ERROR)
+        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.get_json().get("code"), "login_required")
         self.schedule.assert_not_called()
 
     def test_local_mode_without_admin_login_gets_403_admin_required(self):

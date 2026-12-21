@@ -27,6 +27,7 @@ if str(WEB_DASHBOARD_DIR) not in sys.path:
     sys.path.insert(0, str(WEB_DASHBOARD_DIR))
 
 import app as dashboard_app  # noqa: E402
+from _login_helper import login_viewer  # noqa: E402
 import iphone_usb  # noqa: E402
 import office  # noqa: E402
 import phone_upload  # noqa: E402
@@ -173,6 +174,8 @@ class OfficeApiTest(unittest.TestCase):
             return c, {}
 
         self.client = dashboard_app.app.test_client()
+
+        login_viewer(self.client)
         patches = [
             mock.patch.object(office.photos, "_db", side_effect=fresh_db),
             mock.patch.object(office, "_storage", return_value=[]),
@@ -288,6 +291,7 @@ class PhoneUploadDispatchTest(unittest.TestCase):
         self.handoff = office.record_handoff
         self.lock_held = phone_upload._lock_held
         self.client = dashboard_app.app.test_client()
+        login_viewer(self.client)
 
     def upload(self, data, asset_id, file_name, created="2026-12-19T09:00:00+09:00"):
         headers = {
@@ -435,6 +439,7 @@ class PorterUploadActivityTest(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.client = dashboard_app.app.test_client()
+        login_viewer(self.client)
 
     def upload(self, data, asset_id, file_name, created="2026-12-19T09:00:00+09:00", device_id="device-1", sha=None):
         headers = {
@@ -743,6 +748,8 @@ class PorterLiveWorkAndProfileTest(unittest.TestCase):
             return c, {}
 
         self.client = dashboard_app.app.test_client()
+
+        login_viewer(self.client)
         patches = [
             mock.patch.object(office.photos, "_db", side_effect=fresh_db),
             mock.patch.object(office, "_storage", return_value=[]),

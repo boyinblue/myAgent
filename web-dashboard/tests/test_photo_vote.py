@@ -29,6 +29,7 @@ if str(WEB_DASHBOARD_DIR) not in sys.path:
     sys.path.insert(0, str(WEB_DASHBOARD_DIR))
 
 import app as dashboard_app  # noqa: E402
+from _login_helper import login_viewer  # noqa: E402
 import photo_index as pix  # noqa: E402
 import photos  # noqa: E402
 
@@ -52,6 +53,8 @@ class PhotoVoteTest(unittest.TestCase):
             return pix.connect(self.db_path), {"media": [], "db_path": self.db_path}
 
         self.client = dashboard_app.app.test_client()
+
+        login_viewer(self.client)
         p = mock.patch.object(photos, "_db", side_effect=fresh_db)
         p.start()
         self.addCleanup(p.stop)
@@ -308,6 +311,7 @@ class HealthPhotoDateLinkTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.tmp_name = self.tmp.name
         self.client = dashboard_app.app.test_client()
+        login_viewer(self.client)
         dashboard_app._health_cache["data"] = None
         dashboard_app._health_cache["at"] = 0.0
         self.addCleanup(lambda: dashboard_app._health_cache.update({"data": None, "at": 0.0}))

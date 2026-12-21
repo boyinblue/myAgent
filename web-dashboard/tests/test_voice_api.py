@@ -175,7 +175,7 @@ class VoiceApiTestCase(unittest.TestCase):
                         recorded_at="2026-12-21T08:00:00+09:00", title="오늘")
 
         resp = self.client.get("/api/voice/list")
-        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(resp.status_code, 401)   # 로그인 관문
 
         self.login(role="user")
         resp = self.client.get("/api/voice/list")
@@ -194,7 +194,7 @@ class VoiceApiTestCase(unittest.TestCase):
     def test_audio_streams_with_range_support(self):
         entry = self.post_audio(content=b"0123456789", filename="clip.m4a", headers=self.bearer()).get_json()["entry"]
         resp = self.client.get(f"/api/voice/{entry['id']}/audio")
-        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(resp.status_code, 401)   # 로그인 관문
 
         self.login(role="user")
         resp = self.client.get(f"/api/voice/{entry['id']}/audio")

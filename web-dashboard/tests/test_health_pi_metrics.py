@@ -32,6 +32,7 @@ for _p in (WEB_DASHBOARD_DIR, TOOLS_DIR, CHATBOT_DIR):
         sys.path.insert(0, str(_p))
 
 import app as dashboard_app  # noqa: E402
+from _login_helper import assert_login_required, login_viewer, logout  # noqa: E402
 import pi_metrics  # noqa: E402
 
 TEMPLATE = (WEB_DASHBOARD_DIR / "templates" / "dashboard.html").read_text(encoding="utf-8")
@@ -387,11 +388,13 @@ class ShortHealthLabelTest(unittest.TestCase):
 class PiMetricsApiTest(unittest.TestCase):
     def setUp(self):
         self.client = dashboard_app.app.test_client()
+        login_viewer(self.client)
 
     def test_requires_auth(self):
         with mock.patch.dict(os.environ, {"DASHBOARD_LOCAL_MODE": "0"}):
+            logout(self.client)
             resp = self.client.get("/api/health/pi-metrics")
-        self.assertEqual(resp.status_code, 403)
+        assert_login_required(self, resp)
 
     def test_local_mode_returns_payload(self):
         with mock.patch.dict(os.environ, {"DASHBOARD_LOCAL_MODE": "1"}):

@@ -31,6 +31,7 @@ if str(WEB_DASHBOARD_DIR) not in sys.path:
     sys.path.insert(0, str(WEB_DASHBOARD_DIR))
 
 import app as dashboard_app  # noqa: E402
+from _login_helper import login_viewer  # noqa: E402
 import photo_index as pix  # noqa: E402
 import photos  # noqa: E402
 
@@ -87,6 +88,8 @@ class AdminLockTest(unittest.TestCase):
             return c
 
         self.client = dashboard_app.app.test_client()
+
+        login_viewer(self.client)
         for p in (
             mock.patch.object(photos, "_db", side_effect=fresh_db),
             mock.patch.object(dashboard_app, "get_db_connection", side_effect=archive_conn),
@@ -237,7 +240,7 @@ class AdminLockTest(unittest.TestCase):
     def test_login_with_correct_password_grants_admin(self):
         self.make_admin(False)
         with mock.patch.dict(os.environ, {"DASHBOARD_ADMIN_PASSWORD": "secret-pw"}):
-            resp = self.call("post", "/api/admin/login", json={"password": "secret-pw"})
+            resp = self.call("post", "/api/admin/login", json={"username": "admin", "password": "secret-pw"})
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(resp.get_json().get("success"))
         # 로그인 직후에는 관리자 전용 쓰기가 통과해야 합니다
@@ -263,10 +266,13 @@ class AdminLockTest(unittest.TestCase):
         self.make_admin(False)
         # 로컬 모드가 아닌 상태(기기 토큰 없음)에서는 관리자 403 이 아니라 401 기기 토큰 오류
         with mock.patch.dict(os.environ, {"DASHBOARD_LOCAL_MODE": "0", "PHONE_UPLOAD_TOKEN": "0123456789abcdef-token"}):
+            with self.client.session_transaction() as sess:
+                sess.clear()   # 로그인하지 않은 기기
             resp = self.client.post("/api/voice/upload", environ_base={"REMOTE_ADDR": "203.0.113.10"})
         self.assertEqual(resp.status_code, 401)
         self.assertNotEqual((resp.get_json() or {}).get("code"), "admin_required")
-        # 삭제는 비관리자에게 403 admin_required
+        # 삭제는 (로그인한) 비관리자에게 403 admin_required
+        login_viewer(self.client)
         resp = self.call("delete", "/api/voice/1")
         self.assertEqual(resp.status_code, 403)
         self.assertEqual((resp.get_json() or {}).get("code"), "admin_required")

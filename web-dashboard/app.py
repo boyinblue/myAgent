@@ -10,12 +10,13 @@ import subprocess
 import sys
 import sqlite3
 import io
+import hmac
 import ipaddress
 import threading
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta
-from flask import Flask, render_template, request, jsonify, redirect, url_for, session
+from flask import Flask, render_template, request, jsonify, redirect, url_for, session, g
 from pathlib import Path
 from contextlib import redirect_stdout
 
@@ -414,7 +415,78 @@ def is_local_mode() -> bool:
 
 
 def is_authenticated() -> bool:
-    return is_local_mode() or bool(session.get('authenticated'))
+    """아이디·비밀번호로 로그인한 사용자이거나, 위젯 전용 범위 안의 기기 토큰 요청이면 True.
+
+    집 LAN(로컬 모드)이나 ?token= 접속 링크만으로는 더 이상 열리지 않습니다 — 반드시 로그인해야 합니다.
+    """
+    if getattr(g, 'device_widget', False):
+        return True
+    return bool(session_user())
+
+
+# ---- 로그인 관문 ----
+# 로그인하지 않은 요청은 아래 예외를 빼고 전부 막습니다 (페이지·사진·API·정적 파일 모두).
+LOGIN_REQUIRED_MESSAGE = '로그인이 필요합니다.'
+# 로그인 화면과 로그인 API
+LOGIN_PUBLIC_PATHS = frozenset({'/', '/api/auth/login', '/api/auth/logout', '/api/auth/me'})
+# 스스로 인증을 검사하는 경로: 아이폰 앱 업로드(Bearer 기기 토큰), Pi 내부 전용 요청
+SELF_AUTH_PREFIXES = ('/api/phone/',)
+SELF_AUTH_ROUTES = frozenset({('POST', '/api/voice/upload'), ('POST', '/internal/faces/auto-scan')})
+# 아이폰 위젯이 기기 토큰으로 읽을 수 있는 범위 (읽기 전용·민감/숨김 사진 제외는 photos.py 가 비관리자 기준으로 지킴)
+WIDGET_PHOTO_LIMIT = 12
+_WIDGET_IMAGE_RE = re.compile(r'^/api/photos/\d+/image$')
+
+
+def _device_token_ok() -> bool:
+    """Authorization: Bearer <PHONE_UPLOAD_TOKEN> (16자 이상, 쉼표로 여러 개) 가 맞는지."""
+    header = request.headers.get('Authorization', '')
+    if not header.startswith('Bearer '):
+        return False
+    given = header[7:].strip().encode()
+    tokens = [t.strip() for t in os.getenv('PHONE_UPLOAD_TOKEN', '').split(',') if len(t.strip()) >= 16]
+    return any(hmac.compare_digest(given, t.encode()) for t in tokens)
+
+
+def _is_widget_scope() -> bool:
+    """아이폰 위젯이 쓰는 3가지 GET 요청 모양인지 (그 밖의 질의 조건은 받지 않습니다)."""
+    if request.method != 'GET':
+        return False
+    path = request.path or ''
+    args = request.args
+    if path == '/api/office':
+        return set(args) <= {'fresh'}
+    if path == '/api/photos':
+        if not set(args) <= {'sort', 'per_page'} or args.get('sort', 'weight') != 'weight':
+            return False
+        per_page = args.get('per_page', type=int)
+        return per_page is not None and 1 <= per_page <= WIDGET_PHOTO_LIMIT
+    if _WIDGET_IMAGE_RE.match(path):
+        return set(args) <= {'size'} and args.get('size', 's') == 's'
+    return False
+
+
+def _login_required_response():
+    path = request.path or ''
+    if path.startswith('/api/') or path.startswith('/internal/'):
+        return jsonify({'error': LOGIN_REQUIRED_MESSAGE, 'code': 'login_required'}), 401
+    return redirect(url_for('index'))
+
+
+@app.before_request
+def _require_login():
+    """로그인하지 않았으면 로그인 화면·로그인 API·자체 인증 경로 말고는 아무것도 보여 주지 않습니다."""
+    g.device_widget = False
+    path = request.path or ''
+    if path in LOGIN_PUBLIC_PATHS:
+        return None
+    if path.startswith(SELF_AUTH_PREFIXES) or (request.method, path) in SELF_AUTH_ROUTES:
+        return None
+    if session_user():
+        return None
+    if _is_widget_scope() and _device_token_ok():
+        g.device_widget = True
+        return None
+    return _login_required_response()
 
 
 def _admin_last_active_at():
@@ -1462,13 +1534,12 @@ def _refresh_tistory_thumbnail(preview):
 @app.route('/')
 def index():
     """첫 페이지 — 로그인하지 않았으면 아이디·비밀번호 로그인 창(login.html)을 보여 줍니다."""
+    # 예전 텔레그램 접속 링크(?token=)는 잘못된 링크만 안내하고, 맞는 링크라도 로그인을 대신하지 않습니다.
     token = request.args.get('token')
-    if token:
+    if token and not session_user():
         ok, reason = validate_token_detail(token)
         if not ok:
             return render_auth_error(reason)
-        session['authenticated'] = True
-        session['token'] = token
 
     if not session_user():
         return render_template('login.html')

@@ -42,6 +42,7 @@ except Exception:   # pragma: no cover - 환경에 따라 없을 수 있음
     quickjs = None
 
 import app as dashboard_app  # noqa: E402
+from _login_helper import login_viewer  # noqa: E402
 import photo_index as pix  # noqa: E402
 import photos  # noqa: E402
 
@@ -531,6 +532,7 @@ class PhotoDaysApiTest(unittest.TestCase):
         self._n = 0
         self.skip_schema = False   # True 면 SCHEMA 를 다시 만들지 않은 원래 연결을 돌려줍니다 (없는 테이블 재현용)
         self.client = dashboard_app.app.test_client()
+        login_viewer(self.client)
         p = mock.patch.object(photos, "_db", side_effect=self._fresh_db)
         p.start()
         self.addCleanup(p.stop)

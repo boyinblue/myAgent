@@ -26,6 +26,7 @@ if str(WEB_DASHBOARD_DIR) not in sys.path:
     sys.path.insert(0, str(WEB_DASHBOARD_DIR))
 
 import app as dashboard_app  # noqa: E402
+from _login_helper import login_viewer  # noqa: E402
 import photo_ai  # noqa: E402
 import photo_stt  # noqa: E402
 import wol  # noqa: E402
@@ -294,6 +295,7 @@ class SettingsApiTest(unittest.TestCase):
         wol.reset_cooldown()
         self.addCleanup(wol.reset_cooldown)
         self.client = dashboard_app.app.test_client()
+        login_viewer(self.client)
 
     def make_admin(self, on=True):
         with self.client.session_transaction() as sess:

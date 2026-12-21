@@ -619,11 +619,13 @@ class SchedulingTest(_DailyMemoryBase):
 
 class ApiAuthTest(_DailyMemoryBase):
     def test_status_and_video_require_login(self):
-        resp = self.call("get", "/api/daily-memory/status", local_mode="0", remote="203.0.113.10")
-        self.assertEqual(resp.status_code, 403)
-        self.assertEqual(resp.get_json().get("error"), "Unauthorized")
-        resp = self.call("get", "/api/daily-memory/video", local_mode="0", remote="203.0.113.10")
-        self.assertEqual(resp.status_code, 403)
+        # 로그인하지 않으면 집 LAN(로컬 모드)이든 밖이든 로그인 관문에서 401
+        for local_mode, remote in (("0", "203.0.113.10"), ("1", "127.0.0.1")):
+            for path in ("/api/daily-memory/status", "/api/daily-memory/video"):
+                with self.subTest(path=path, local_mode=local_mode):
+                    resp = self.call("get", path, local_mode=local_mode, remote=remote)
+                    self.assertEqual(resp.status_code, 401)
+                    self.assertEqual(resp.get_json().get("code"), "login_required")
 
     def test_logged_in_user_can_read_status_but_cannot_generate(self):
         self.login("user")
@@ -647,7 +649,8 @@ class ApiAuthTest(_DailyMemoryBase):
         self.assertEqual(body.get("error"), ADMIN_ERROR)
 
     def test_non_admin_in_local_mode_is_still_forbidden_from_generate(self):
-        # 로컬 모드(인증은 통과)라도 관리자가 아니면 403 admin_required
+        # 로컬 모드에서 일반 사용자로 로그인했어도 관리자가 아니면 403 admin_required
+        self.login("user")
         resp = self.call("post", "/api/daily-memory/generate", local_mode="1", json={})
         self.assertEqual(resp.status_code, 403)
         self.assertEqual(resp.get_json().get("code"), "admin_required")
