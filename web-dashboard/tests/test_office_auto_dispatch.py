@@ -210,7 +210,7 @@ class AutoDispatchTickTest(AutoDispatchTestBase):
             faces_api._cluster_state["thread"].join(timeout=3)
             self.assertEqual(cl.call_count, 1)                   # 처음엔 바로 한 번
 
-            office.run_auto_dispatch_tick()                      # 30분 안의 다음 묶음은 묶기 건너뜀
+            office.run_auto_dispatch_tick()                      # 10분 안의 다음 묶음은 묶기 건너뜀
             st = self.wait_scan_finished()
             self.assertIn("나중에", st["last_message"])
             self.assertEqual(cl.call_count, 1)

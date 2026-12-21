@@ -251,6 +251,80 @@ def store_detected_faces(conn, sha256, faces, auto_match_threshold=AUTO_MATCH_TH
             "auto_removed": removed}
 
 
+def _cluster_python(rows, threshold):
+    """순수 파이썬 군집 (numpy 가 없을 때). 돌려줌: [{"members": [face_id...]}...]"""
+    clusters = []   # [{"members": [face_id...], "sum": [float...]}]
+    for row in rows:
+        vec = normalize_vec(unpack_embedding(row[2]))
+        if not vec or not any(vec):
+            continue
+        best_i, best_sim = -1, -1.0
+        for i, cluster in enumerate(clusters):
+            sim = cosine_similarity(vec, cluster["sum"])
+            if sim > best_sim:
+                best_sim, best_i = sim, i
+        if best_i >= 0 and best_sim >= threshold:
+            cluster = clusters[best_i]
+            cluster["members"].append(int(row[0]))
+            cluster["sum"] = [a + b for a, b in zip(cluster["sum"], vec)]
+        else:
+            clusters.append({"members": [int(row[0])], "sum": list(vec)})
+    return clusters
+
+
+def _cluster_numpy(rows, threshold):
+    """_cluster_python 과 같은 순서·규칙을 numpy 행렬 연산으로 (미분류 얼굴 수천 개도 몇 초).
+
+    순수 파이썬으로는 10분 넘게 걸려 대시보드 프로세스의 GIL 을 잡고 있었습니다.
+    numpy 가 없거나 임베딩 길이가 섞여 있으면 None (→ 순수 파이썬으로).
+    """
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    ids, vecs, dim = [], [], None
+    for row in rows:
+        blob = row[2]
+        if not blob:
+            continue
+        if isinstance(blob, memoryview):
+            blob = bytes(blob)
+        if len(blob) % 4:
+            continue
+        vec = np.frombuffer(blob, dtype="<f4").astype(np.float64)
+        if dim is None:
+            dim = vec.shape[0]
+        elif vec.shape[0] != dim:
+            return None
+        norm = float(np.sqrt(np.dot(vec, vec)))
+        if not norm or not math.isfinite(norm):
+            continue
+        ids.append(int(row[0]))
+        vecs.append(vec / norm)
+    if not vecs:
+        return []
+    mat = np.vstack(vecs)
+    sums = np.zeros_like(mat)            # 그룹 수는 얼굴 수를 넘지 않음
+    norms = np.zeros(len(vecs))
+    members = []
+    k = 0
+    for i in range(len(vecs)):
+        vec = mat[i]
+        if k:
+            sims = (sums[:k] @ vec) / norms[:k]
+            best = int(np.argmax(sims))          # 같은 값이면 앞쪽 그룹 (파이썬 판의 '>' 와 같음)
+            if sims[best] >= threshold:
+                sums[best] += vec
+                norms[best] = float(np.sqrt(np.dot(sums[best], sums[best])))
+                members[best].append(ids[i])
+                continue
+        sums[k] = vec
+        norms[k] = 1.0
+        members.append([ids[i]])
+        k += 1
+    return [{"members": m} for m in members]
+
+
 def cluster_unassigned_faces(conn, threshold=CLUSTER_THRESHOLD):
     """이름이 없는 얼굴(person_id IS NULL, embedding 있음)을 비슷한 끼리 묶습니다.
 
@@ -268,22 +342,9 @@ def cluster_unassigned_faces(conn, threshold=CLUSTER_THRESHOLD):
         """SELECT id, score, embedding FROM photo_faces
            WHERE person_id IS NULL AND embedding IS NOT NULL AND COALESCE(ignored, 0) = 0
            ORDER BY COALESCE(score, 0) DESC, id ASC""").fetchall()
-    clusters = []   # [{"members": [face_id...], "sum": [float...]}]
-    for row in rows:
-        vec = normalize_vec(unpack_embedding(row[2]))
-        if not vec or not any(vec):
-            continue
-        best_i, best_sim = -1, -1.0
-        for i, cluster in enumerate(clusters):
-            sim = cosine_similarity(vec, cluster["sum"])
-            if sim > best_sim:
-                best_sim, best_i = sim, i
-        if best_i >= 0 and best_sim >= threshold:
-            cluster = clusters[best_i]
-            cluster["members"].append(int(row[0]))
-            cluster["sum"] = [a + b for a, b in zip(cluster["sum"], vec)]
-        else:
-            clusters.append({"members": [int(row[0])], "sum": list(vec)})
+    clusters = _cluster_numpy(rows, threshold)
+    if clusters is None:
+        clusters = _cluster_python(rows, threshold)
     updates = []
     singleton = 0
     for idx, cluster in enumerate(clusters, 1):

@@ -65,7 +65,7 @@ AUTO_SCAN_COOLDOWN_SECONDS = 300
 AUTO_SCAN_CONTINUOUS_ENV = "DASHBOARD_FACE_AUTO_CONTINUOUS"   # 0 이면 자동 스캔 한 묶음 뒤 쿨다운만큼 쉼
 # 연속 처리 중에는 무거운 자동 묶기(순수 파이썬, 미분류 얼굴 수천 개면 10분 이상)를 묶음마다 하지 않고
 # 배경 스레드에서 이 간격마다 한 번만 합니다 (대기 사진을 다 처리하면 바로 한 번).
-AUTO_CLUSTER_INTERVAL_SECONDS = 1800
+AUTO_CLUSTER_INTERVAL_SECONDS = 600
 _cluster_lock = threading.Lock()
 _cluster_state = {"running": False, "last_at": 0.0, "thread": None}
 AUTO_SCAN_SOURCE = "pixel"
