@@ -122,8 +122,8 @@ class AuthErrorPageTest(unittest.TestCase):
 
     # ── 정상 토큰 · API 는 기존 동작 유지 ───────────────────────────
 
-    def test_valid_token_stores_session_and_still_shows_login_screen(self):
-        # 유효한 토큰은 세션에 남기지만, 아이디·비밀번호 로그인 전에는 첫 페이지가 로그인 창입니다
+    def test_valid_token_does_not_log_in_and_still_shows_login_screen(self):
+        # 유효한 토큰도 로그인을 대신하지 않습니다 — 세션에 아무것도 남기지 않고 로그인 창을 보여 줍니다
         self.write_tokens(good=self.token_entry(max_uses=2))
         resp = self.client.get('/?token=good')
         self.assertEqual(resp.status_code, 200)
@@ -133,8 +133,9 @@ class AuthErrorPageTest(unittest.TestCase):
         saved = json.loads(self.tokens_file.read_text(encoding='utf-8'))
         self.assertEqual(saved['good']['used_count'], 1)
         with self.client.session_transaction() as sess:
-            self.assertTrue(sess.get('authenticated'))
-            self.assertEqual(sess.get('token'), 'good')
+            self.assertFalse(sess.get('authenticated'))
+            self.assertIsNone(sess.get('token'))
+        self.assertEqual(self.client.get('/api/stats').status_code, 401)
 
     def test_token_allowed_until_max_uses_then_blocked(self):
         self.write_tokens(limited=self.token_entry(max_uses=2))
@@ -157,13 +158,13 @@ class AuthErrorPageTest(unittest.TestCase):
         self.assertIn('name="username"', html)
         self.assertIn('name="password"', html)
 
-    def test_api_endpoints_keep_json_403(self):
+    def test_api_endpoints_keep_json_401_login_required(self):
         for path in ('/api/stats', '/api/admin/status', '/api/health', '/api/posts'):
             with self.subTest(path=path):
                 resp = self.client.get(path)
-                self.assertEqual(resp.status_code, 403)
+                self.assertEqual(resp.status_code, 401)
                 self.assertEqual(resp.mimetype, 'application/json')
-                self.assertIn('error', resp.get_json())
+                self.assertEqual(resp.get_json()['code'], 'login_required')
 
     # ── 디자인 제약 ────────────────────────────────────────────────
 

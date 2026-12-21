@@ -42,7 +42,6 @@ import photo_index as pix  # noqa: E402
 import photos  # noqa: E402
 
 TEMPLATE = (WEB_DASHBOARD_DIR / "templates" / "dashboard.html").read_text(encoding="utf-8")
-ADMIN_ERROR = "관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요."
 
 
 class _PhotoDbCase(unittest.TestCase):
@@ -217,14 +216,14 @@ class AdminTimeoutTest(_PhotoDbCase):
             self.assertTrue(sess.get("admin_authenticated"))
             self.assertGreater(float(sess.get("admin_last_active")), old + 100)
 
-    def test_idle_admin_over_timeout_loses_admin_and_gets_admin_required(self):
+    def test_idle_admin_over_timeout_loses_session_and_gets_login_required(self):
         p = self.add_photo()
         self.make_admin(True, last_active=time.time() - (dashboard_app.ADMIN_TIMEOUT_SECONDS + 5), full_session=True)
         resp = self.call("post", f"/api/photos/{p['id']}/rotate", json={"degrees": 90})
-        self.assertEqual(resp.status_code, 403)
+        # role=admin 세션은 통째로 비워지므로 로그인 관문이 막습니다 (화면은 로그인 창으로 돌아감)
+        self.assertEqual(resp.status_code, 401)
         data = resp.get_json() or {}
-        self.assertEqual(data.get("code"), "admin_required")
-        self.assertEqual(data.get("error"), ADMIN_ERROR)
+        self.assertEqual(data.get("code"), "login_required")
         self.assertEqual(self.rotation(p["sha256"]), 0)   # 아무것도 바뀌지 않음
         with self.client.session_transaction() as sess:
             self.assertNotIn("admin_authenticated", sess)
@@ -247,13 +246,11 @@ class AdminTimeoutTest(_PhotoDbCase):
         with self.client.session_transaction() as sess:
             self.assertEqual(float(sess["admin_last_active"]), old)   # 폴링은 시간을 늘리지 않음
 
-        # 5분이 지난 뒤의 상태 확인은 만료를 알리고 세션을 풉니다
+        # 5분이 지난 뒤의 상태 확인은 세션을 풀고, 로그인 관문이 로그인 필요(401)를 알립니다
         self.make_admin(True, last_active=time.time() - (dashboard_app.ADMIN_TIMEOUT_SECONDS + 1), full_session=True)
         resp = self.call("get", "/api/admin/status")
-        self.assertEqual(resp.status_code, 200)
-        data = resp.get_json()
-        self.assertFalse(data["authenticated"])
-        self.assertEqual(data["admin_seconds_left"], 0)
+        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.get_json()["code"], "login_required")
         with self.client.session_transaction() as sess:
             self.assertNotIn("admin_authenticated", sess)
 
@@ -278,7 +275,8 @@ class AdminTimeoutTest(_PhotoDbCase):
         with mock.patch.dict(os.environ, {"DASHBOARD_LOCAL_MODE": "1", "DASHBOARD_ADMIN_PASSWORD": "secret-pw"}):
             dashboard_app._admin_login_failures.clear()
             dashboard_app._admin_login_locked_until.clear()
-            resp = self.call("post", "/api/admin/login", json={"password": "secret-pw"})
+            # 로그인한 사용자(tester)와 다른 관리자 계정이므로 아이디를 함께 보냅니다
+            resp = self.call("post", "/api/admin/login", json={"username": "admin", "password": "secret-pw"})
         self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:200])
         with self.client.session_transaction() as sess:
             self.assertTrue(sess.get("admin_authenticated"))
@@ -290,8 +288,9 @@ class AdminTimeoutTest(_PhotoDbCase):
         self.make_admin(True, last_active=time.time() - 61, full_session=True)
         with mock.patch.object(dashboard_app, "ADMIN_TIMEOUT_SECONDS", 60):
             resp = self.call("post", f"/api/photos/{p['id']}/rotate", json={"degrees": 90})
-        self.assertEqual(resp.status_code, 403)
-        self.assertEqual(resp.get_json().get("code"), "admin_required")
+        self.assertEqual(resp.status_code, 401)   # 만료된 role=admin 세션은 통째로 비워짐
+        self.assertEqual(resp.get_json().get("code"), "login_required")
+        self.assertEqual(self.rotation(p["sha256"]), 0)
 
     def test_admin_logout_clears_last_active(self):
         self.make_admin(True, last_active=time.time(), full_session=True)

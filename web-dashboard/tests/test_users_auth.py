@@ -263,8 +263,10 @@ class UsersAuthTest(unittest.TestCase):
         page = self.request("get", "/")
         self.assertEqual(page.status_code, 200)
         self.assertIn('name="username"', page.get_data(as_text=True))
-        # 로그아웃 후 데이터 API 는 다시 403
-        self.assertEqual(self.request("get", "/api/stats").status_code, 403)
+        # 로그아웃 후 데이터 API 는 로그인 관문에 막힘 (401 login_required)
+        resp = self.request("get", "/api/stats")
+        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.get_json()["code"], "login_required")
 
     def test_auth_me_without_login(self):
         resp = self.request("get", "/api/auth/me")
@@ -338,6 +340,16 @@ class UsersAuthTest(unittest.TestCase):
     # ---- 6. 관리자 계정 관리 API 권한 ----
 
     def test_admin_user_apis_require_admin_for_anonymous(self):
+        for method, path in (("get", "/api/admin/users"), ("post", "/api/admin/users"),
+                             ("patch", "/api/admin/users/1"), ("delete", "/api/admin/users/1")):
+            with self.subTest(method=method, path=path):
+                # 로그인하지 않았으면 로그인 관문에서 먼저 막힘
+                resp = self.request(method, path, json={})
+                self.assertEqual(resp.status_code, 401)
+                self.assertEqual(resp.get_json()["code"], "login_required")
+
+    def test_admin_user_apis_require_admin_for_logged_in_viewer(self):
+        self.make_user_session()
         for method, path in (("get", "/api/admin/users"), ("post", "/api/admin/users"),
                              ("patch", "/api/admin/users/1"), ("delete", "/api/admin/users/1")):
             with self.subTest(method=method, path=path):
@@ -490,30 +502,44 @@ class UsersAuthTest(unittest.TestCase):
         self.assertFalse(self.request("get", "/api/admin/status").get_json()["authenticated"])
 
     def test_admin_login_password_only_still_works_with_env_admin(self):
-        # 예전 호출자(아이디 없이 비밀번호만)는 로그인한 사용자명이 없을 때 환경변수 관리자 아이디로 로그인합니다
+        # 비밀번호만 보내는 관리자 로그인은 로그인한 사용자명(여기선 환경변수 관리자)으로 확인합니다
         with mock.patch.dict(os.environ, {"DASHBOARD_LOCAL_MODE": "1",
                                           "DASHBOARD_ADMIN_PASSWORD": "env-secret-pw-9"}):
+            # 로그인 전에는 로컬 모드여도 관리자 로그인 API 가 로그인 관문에 막힘
+            blocked = self.request("post", "/api/admin/login", json={"password": "env-secret-pw-9"})
+            self.assertEqual(blocked.status_code, 401)
+            self.assertEqual(blocked.get_json()["code"], "login_required")
+            self.assertEqual(self.login("admin", "env-secret-pw-9").status_code, 200)
             resp = self.request("post", "/api/admin/login", json={"password": "env-secret-pw-9"})
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(resp.get_json()["success"])
         self.assertEqual(resp.get_json()["user"]["username"], "admin")
 
-    # ---- 9. 헬스체크용 /api/admin/status ----
+    # ---- 9. 헬스체크(/api/auth/me) · 관리자 상태(/api/admin/status) ----
+
+    def test_auth_me_health_check_from_localhost_returns_200_json_without_login(self):
+        # 배포 워크플로가 로그인 없이 부르는 헬스체크 주소
+        with mock.patch.dict(os.environ, {"DASHBOARD_LOCAL_MODE": "1"}):
+            resp = self.request("get", "/api/auth/me")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.mimetype, "application/json")
+        self.assertFalse(resp.get_json()["authenticated"])
 
     def test_admin_status_health_check_from_localhost_returns_200_json(self):
         with mock.patch.dict(os.environ, {"DASHBOARD_LOCAL_MODE": "1"}):
+            self.assertEqual(self.request("get", "/api/admin/status").status_code, 401)   # 로그인 전
+            self.make_user_session()
             resp = self.request("get", "/api/admin/status")
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.mimetype, "application/json")
         data = resp.get_json()
         for key in ("authenticated", "configured", "username", "role"):
             self.assertIn(key, data)
-        self.assertFalse(data["authenticated"])
-        self.assertIsNone(data["username"])
-        self.assertIsNone(data["role"])
+        self.assertFalse(data["authenticated"])        # 관리자 인증은 아직 아님
         self.assertNotIn("password", json.dumps(data).lower())
 
     def test_admin_status_shows_configured_when_env_admin_set(self):
+        self.make_user_session()
         with mock.patch.dict(os.environ, {"DASHBOARD_LOCAL_MODE": "1", "DASHBOARD_ADMIN_PASSWORD": "env-secret-pw-9"}):
             resp = self.request("get", "/api/admin/status")
         self.assertEqual(resp.status_code, 200)

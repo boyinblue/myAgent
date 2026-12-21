@@ -2,6 +2,8 @@
 # -*- coding: utf-8 -*-
 """is_local_mode() 이중 검증 단위 테스트 (집 LAN 허용 · ngrok/외부 차단)
 
+로그인 관문이 생긴 뒤로 로컬 모드는 로그인을 대신하지 않으므로, 판정 함수를 요청 문맥에서 직접 확인합니다.
+
 실행: python3 -m unittest discover -s web-dashboard/tests -v
 """
 
@@ -26,22 +28,26 @@ APACHE_LAN_HEADERS = {
 
 
 class LocalModeTest(unittest.TestCase):
-    """`/api/admin/status` 는 is_authenticated() 가 True 면 200, 아니면 403 이라 로컬 모드 판정을 그대로 드러냅니다."""
+    """is_local_mode() 를 요청 문맥 안에서 직접 불러 집 LAN/외부 판정을 확인합니다."""
 
     def setUp(self):
         self.client = dashboard_app.app.test_client()
 
-    def request(self, headers=None, remote_addr='127.0.0.1', local_mode='1', path='/api/admin/status'):
+    def request(self, headers=None, remote_addr='127.0.0.1', local_mode='1', path='/api/photos'):
         with mock.patch.dict(os.environ, {'DASHBOARD_LOCAL_MODE': local_mode}):
             return self.client.get(path, headers=headers or {}, environ_base={'REMOTE_ADDR': remote_addr})
 
+    def local_mode(self, headers=None, remote_addr='127.0.0.1', local_mode='1'):
+        with mock.patch.dict(os.environ, {'DASHBOARD_LOCAL_MODE': local_mode}), \
+             dashboard_app.app.test_request_context('/', headers=headers or {},
+                                                    environ_base={'REMOTE_ADDR': remote_addr}):
+            return dashboard_app.is_local_mode()
+
     def assert_local(self, headers=None, **kwargs):
-        resp = self.request(headers=headers, **kwargs)
-        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(self.local_mode(headers=headers, **kwargs))
 
     def assert_blocked(self, headers=None, **kwargs):
-        resp = self.request(headers=headers, **kwargs)
-        self.assertEqual(resp.status_code, 403)
+        self.assertFalse(self.local_mode(headers=headers, **kwargs))
 
     # ── 기본 조건 ────────────────────────────────────────────────────
 
@@ -151,20 +157,20 @@ class LocalModeTest(unittest.TestCase):
             'X-Real-IP': '203.0.113.10',
         })
 
-    # ── /api/photos 엔드포인트 ──────────────────────────────────────
+    # ── /api/photos 엔드포인트: 로컬 모드여도 로그인 없이는 열리지 않음 ──────────
 
-    def test_api_photos_allowed_from_apache_lan(self):
+    def test_api_photos_needs_login_even_from_apache_lan(self):
         resp = self.request(headers=APACHE_LAN_HEADERS, path='/api/photos')
-        self.assertNotEqual(resp.status_code, 403)
-        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.get_json()['code'], 'login_required')
 
-    def test_api_photos_blocked_from_ngrok(self):
+    def test_api_photos_needs_login_from_ngrok(self):
         resp = self.request(headers={
             'X-Forwarded-For': '203.0.113.10',
             'X-Forwarded-Host': NGROK_HOST,
             'X-Forwarded-Proto': 'https',
         }, path='/api/photos')
-        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(resp.status_code, 401)
 
 
 if __name__ == '__main__':

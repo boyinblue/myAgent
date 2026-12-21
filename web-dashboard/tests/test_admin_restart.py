@@ -56,8 +56,17 @@ class AdminRestartApiTest(unittest.TestCase):
         self.assertEqual(resp.get_json().get("code"), "login_required")
         self.schedule.assert_not_called()
 
-    def test_local_mode_without_admin_login_gets_403_admin_required(self):
+    def test_local_mode_without_login_gets_401_login_required(self):
+        # 집 LAN(로컬 모드)이라도 로그인을 대신하지 않습니다
         self.set_session()
+        with mock.patch.dict(os.environ, {"DASHBOARD_LOCAL_MODE": "1"}):
+            resp = self.call("post", "/api/admin/restart")
+        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.get_json().get("code"), "login_required")
+        self.schedule.assert_not_called()
+
+    def test_local_mode_viewer_without_admin_login_gets_403_admin_required(self):
+        self.set_session(authenticated=True, username="viewer")
         with mock.patch.dict(os.environ, {"DASHBOARD_LOCAL_MODE": "1"}):
             resp = self.call("post", "/api/admin/restart")
         self.assertEqual(resp.status_code, 403)
