@@ -279,6 +279,8 @@
     .photo-day-date.sat { color: #bfdbfe; }
     .photo-day-count { position: absolute; top: 4px; right: 4px; background: rgba(15,23,42,0.7); color: #fff; font-size: 11px; padding: 1px 6px; border-radius: 10px; }
     .photo-day-video { position: absolute; top: 4px; left: 4px; background: rgba(15,23,42,0.7); color: #fff; font-size: 10px; padding: 1px 5px; border-radius: 10px; }
+    .photo-day-blog { position: absolute; top: 4px; left: 4px; background: rgba(79,70,229,0.88); color: #fff; font-size: 10px; padding: 1px 5px; border-radius: 10px; }
+    .photo-day-blog.with-video { left: 24px; }
     /* 좁은 화면에서도 7칸(일~토) 을 유지하고 간격·글자만 줄입니다 */
     @media (max-width: 600px) {
       .photo-days-toolbar { gap: 4px; margin-bottom: 6px; }
@@ -293,6 +295,8 @@
       .photo-day-wd { display: none; }
       .photo-day-count { top: 2px; right: 2px; font-size: 10px; padding: 0 4px; }
       .photo-day-video { top: 2px; left: 2px; }
+      .photo-day-blog { top: 2px; left: 2px; font-size: 9px; padding: 0 4px; }
+      .photo-day-blog.with-video { left: 20px; }
     }
     .photo-move { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px; margin: 0 0 8px; }
     .photo-move label { display: block; font-weight: 600; font-size: 12px; margin-bottom: 4px; }
@@ -712,6 +716,27 @@
     .day-post .thumb img { width: 100%; height: 100%; object-fit: cover; }
     .day-post a { font-weight: 600; color: #0f172a; text-decoration: none; }
     .day-post a:hover { text-decoration: underline; }
+    /* 📝 이 날의 블로그 글 (pHash 자동 매칭으로 실제 촬영일에 연결된 글) */
+    .day-linked-post { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-top: 1px solid #f1f5f9; }
+    .day-linked-post:first-child { border-top: none; }
+    .day-linked-post .day-linked-main { flex: 1; min-width: 0; }
+    .day-linked-post a { font-weight: 600; color: #0f172a; text-decoration: none; word-break: break-word; }
+    .day-linked-post a:hover { text-decoration: underline; }
+    .day-linked-meta { color: #64748b; font-size: 12px; margin-top: 2px; }
+    .day-linked-dismiss { flex: none; width: 26px; height: 26px; padding: 0; border: 1px solid #e2e8f0; border-radius: 6px; background: #fff; color: #94a3b8; font-size: 15px; line-height: 1; cursor: pointer; }
+    .day-linked-dismiss:hover { color: #b91c1c; border-color: #fecaca; background: #fef2f2; }
+    /* 🛠 사진 관리: 📝 블로그 사진-날짜 자동 매칭 (관리자 전용) */
+    .day-links-panel-body { padding: 10px 12px; font-size: 13px; color: #334155; }
+    .day-links-panel-body .day-links-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }
+    .day-links-panel-body label { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: #475569; }
+    .day-links-panel-body select, .day-links-panel-body input[type="number"] { font: inherit; font-size: 12px; padding: 4px 6px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; }
+    .day-links-panel-body input[type="number"] { width: 72px; }
+    .day-links-panel-body button { font-size: 12px; padding: 5px 11px; background: #4f46e5; color: #fff; border: 1px solid #4f46e5; border-radius: 6px; cursor: pointer; }
+    .day-links-panel-body button.secondary { background: #fff; color: #334155; border-color: #cbd5e1; }
+    .day-links-panel-body button:disabled { opacity: 0.55; cursor: default; }
+    .day-links-status { font-size: 12px; color: #475569; white-space: pre-wrap; line-height: 1.5; }
+    .day-links-status.error { color: #b91c1c; }
+    .day-links-hint { margin: 6px 0 0; font-size: 11px; color: #94a3b8; line-height: 1.5; }
     .calendar-day-extra { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 4px; font-size: 11px; }
     .calendar-day-extra span { background: #f1f5f9; color: #475569; border-radius: 999px; padding: 1px 6px; }
     .photo-folder-card .meta .parent { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #94a3b8; }
@@ -2609,6 +2634,11 @@
         <div id="dayPosts"></div>
         <div class="photo-more"><button type="button" id="dayPostMore" style="display:none;" onclick="showMoreDayPosts()">더 보기</button></div>
       </div>
+      <!-- 📝 이 날의 블로그 글: 네이버 블로그 사진과 로컬 사진의 pHash 가 일치해 실제 촬영일에 자동 연결된 글 -->
+      <div class="day-section" id="dayBlogLinksSection" style="display:none;">
+        <h3>📝 이 날의 블로그 글 <span class="count" id="dayLinkCount"></span></h3>
+        <div id="dayBlogLinks"></div>
+      </div>
       <div class="day-section">
         <h3>📷 그날의 사진 <span class="count" id="dayPhotoCount"></span>
           {% if is_admin_user %}<button type="button" class="photo-lock" onclick="togglePhotoSensitive()">🔒</button>{% endif %}</h3>
@@ -2885,6 +2915,27 @@
           </div>
           <div class="photo-auto-list" id="photoAutoLogList"></div>
           <p class="photo-auto-hint">스캔·AI 분석이 저절로 한 일만 남깁니다 (사람이 직접 한 변경은 남지 않음). 같은 내용이 <code>logs/photo_auto.log</code> 에도 한 줄씩 쌓입니다.</p>
+        </details>
+        <!-- 📝 블로그 사진-날짜 자동 매칭: 네이버 블로그 사진 ↔ 로컬 사진 pHash 로 실제 촬영일에 글을 연결 (관리자 전용) -->
+        <details class="photo-auto" id="photoDayLinksBox" ontoggle="if(this.open) loadDayLinkStatus()">
+          <summary>📝 블로그 사진-날짜 자동 매칭 <span class="photo-auto-count" id="dayLinksSummary"></span></summary>
+          <div class="day-links-panel-body">
+            <div class="day-links-row">
+              <label>최대 거리(임계값)
+                <select id="dayLinksMaxDistance" title="pHash 해밍 거리 임계값 (0~64)">
+                  <option value="4">4 — 거의 같음</option>
+                  <option value="6">6 — 비슷함</option>
+                  <option value="8" selected>8 — 기본</option>
+                  <option value="10">10 — 같은 장면</option>
+                </select>
+              </label>
+              <label><input type="checkbox" id="dayLinksForce"> 캐시 무시하고 전체 다시 계산</label>
+              <button type="button" id="dayLinksRunBtn" onclick="runDayLinkMatching()">▶ 실행</button>
+              <button type="button" class="secondary" id="dayLinksRefreshBtn" onclick="loadDayLinkStatus()">🔄 상태 새로고침</button>
+            </div>
+            <div class="day-links-status" id="dayLinksStatus" role="status">상태를 확인하려면 이 항목을 펼쳐 주세요.</div>
+            <p class="day-links-hint">글의 작성일이 아니라, 글에 올라온 사진과 <b>로컬 사진(photo_index.db)의 pHash 해밍 거리</b>가 임계값 이하인 사진을 찾아 그 사진의 실제 촬영일(YYYY-MM-DD)에 글을 연결합니다. 기본 8은 64비트 pHash 기준이며 회전·좌우반전·리사이즈 변형을 함께 비교합니다. 작을수록 엄격하고, 이 거리보다 먼 로컬 사진은 연결하지 않습니다. 민감·숨김·누락(missing) 사진은 매칭에서 제외되며, 잘못 붙은 연결은 날짜 페이지의 ✕ 로 해제(재스캔 시 부활 방지)할 수 있습니다.</p>
+          </div>
         </details>
         <div id="photoManageResults"></div>
         <div class="photo-more"><button type="button" id="photoManageMoreBtn" style="display:none;" onclick="loadMorePhotos()">더 보기</button></div>
@@ -3371,7 +3422,7 @@
   let calendarMonth = today.getMonth() + 1;
   let calendarRange = 'month';
   let weekReferenceDate = formatYmd(today);
-  let calendarExtras = { photos: {}, notes: new Set() };  // 달력 칸에 함께 보여줄 사진 수·기록 있는 날
+  let calendarExtras = { photos: {}, notes: new Set(), links: new Set() };  // 달력 칸에 함께 보여줄 사진 수·기록·연결 글 있는 날
   let crawlStatusTimer = null;
   let crawlProgressTimer = null;
   let adminLoginResolver = null;
@@ -3491,6 +3542,7 @@
       loadPhotoAutoLog();   // 📜 자동 처리 히스토리 (관리자면 지난 기록을 바로 보여 줍니다)
       loadHiddenRules();   // 🙈 폴더 키워드 자동 숨김 규칙
       loadPhotoMissing();   // 🗑 사라진 파일 (원본 없음) 현황
+      if (document.getElementById('photoDayLinksBox')) loadDayLinkStatus();   // 📝 블로그 사진-날짜 자동 매칭 상태
       placeFirstPhotoCursor(photoResultsEl().id);
     } else if (tabName === 'history') {
       window.historyTab.open();
@@ -5146,11 +5198,12 @@
   async function loadCalendarExtras(from, to) {
     const q = new URLSearchParams({ from, to });
     if (photoSensitiveOn()) q.set('show_sensitive', '1');
-    const [photos, notes] = await Promise.all([
+    const [photos, notes, links] = await Promise.all([
       fetch(`/api/photos/daily-counts?${q}`).then(readApiJson).catch(() => ({})),
       fetch(`/api/day-notes?${q}`).then(readApiJson).catch(() => ({})),
+      fetch(`/api/day-links/dates?${q}`).then(readApiJson).catch(() => ({})),
     ]);
-    calendarExtras = { photos: photos.days || {}, notes: new Set(notes.dates || []) };
+    calendarExtras = { photos: photos.days || {}, notes: new Set(notes.dates || []), links: new Set(links.dates || []) };
   }
 
   function renderMonthCalendar(year, month, daysMap) {
@@ -5204,8 +5257,9 @@
       : '';
     const photoCount = calendarExtras.photos[dateKey] || 0;
     const hasNote = calendarExtras.notes.has(dateKey);
-    const extra = photoCount || hasNote
-      ? `<div class="calendar-day-extra">${photoCount ? `<span>📷 ${photoCount}</span>` : ''}${hasNote ? '<span>📝</span>' : ''}</div>` : '';
+    const hasLink = calendarExtras.links && calendarExtras.links.has(dateKey);
+    const extra = photoCount || hasNote || hasLink
+      ? `<div class="calendar-day-extra">${photoCount ? `<span>📷 ${photoCount}</span>` : ''}${hasNote ? '<span>📝</span>' : ''}${hasLink ? '<span title="이 날 연결된 블로그 글">🔗</span>' : ''}</div>` : '';
 
     return `
       <button class="calendar-day ${selectedClass}" onclick="openDayPage('${dateKey}')" title="${dateKey} — 그날 쓴 글·기록·사진 보기">
@@ -5238,6 +5292,7 @@
     loadDaySummary();
     loadDayTags();
     loadDayPosts();
+    loadDayLinks();
     loadDayHiddenStatus();
     renderDayPhotos(true);
   }
@@ -5503,6 +5558,169 @@
       updateDayPostMore();
     } catch (e) {
       box.innerHTML = `<p style="color:#b91c1c;">글을 불러오지 못했습니다: ${escapeHtml(e.message)}</p>`;
+    }
+  }
+
+  // ---------------- 📝 이 날의 블로그 글 (pHash 자동 매칭으로 실제 촬영일에 연결된 글) ----------------
+  function dayLinkSafeUrl(url) {
+    const u = String(url || '').trim();
+    return /^https?:\/\//i.test(u) ? u : '';
+  }
+
+  function dayLinkHtml(item) {
+    const url = dayLinkSafeUrl(item.url);
+    const title = escapeHtml(item.title || url || '(제목 없음)');
+    const pdate = String(item.published_at || '').slice(0, 10);
+    const parts = [];
+    if (pdate) parts.push(`작성: ${escapeHtml(pdate)}`);
+    parts.push(`사진 ${Number(item.match_count || 0).toLocaleString()}장 일치`);
+    if (item.best_distance != null) parts.push(`거리 ${Number(item.best_distance)}`);
+    parts.push(item.source === 'manual' ? '수동 연결' : '자동 매칭');
+    const linkHtml = url
+      ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener">${title}</a>`
+      : `<span>${title}</span>`;
+    const dismiss = photoState.admin
+      ? `<button type="button" class="day-linked-dismiss" title="잘못 연결된 글 해제 (재스캔해도 다시 붙지 않음)" aria-label="연결 해제" onclick="dismissDayLink(${Number(item.post_id)})">×</button>` : '';
+    return `<div class="day-linked-post" data-post-id="${Number(item.post_id)}">
+      <div class="day-linked-main">${linkHtml}
+        <div class="day-linked-meta">${parts.join(' · ')}</div>
+      </div>${dismiss}
+    </div>`;
+  }
+
+  async function loadDayLinks() {
+    const date = dayState.date;
+    const section = document.getElementById('dayBlogLinksSection');
+    const box = document.getElementById('dayBlogLinks');
+    const count = document.getElementById('dayLinkCount');
+    if (!section || !box) return;
+    try {
+      const data = await readApiJson(await fetch(`/api/day-links/${date}`));
+      if (data.error) throw new Error(data.error);
+      if (dayState.date !== date) return;
+      const items = Array.isArray(data.items) ? data.items : [];
+      if (!items.length) {
+        section.style.display = 'none';
+        box.innerHTML = '';
+        if (count) count.textContent = '';
+        return;
+      }
+      section.style.display = '';
+      if (count) count.textContent = `${items.length.toLocaleString()}개`;
+      box.innerHTML = items.map(dayLinkHtml).join('');
+    } catch (e) {
+      if (dayState.date !== date) return;
+      section.style.display = 'none';
+      box.innerHTML = '';
+    }
+  }
+
+  async function dismissDayLink(postId) {
+    const date = dayState.date;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '')) return;
+    if (!(await ensureAdmin('연결된 글을 해제하려면 관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.'))) return;
+    if (!confirm(`${date}에 연결된 이 블로그 글을 해제할까요?\n\n해제한 연결은 다시 스캔해도 자동으로 붙지 않습니다.`)) return;
+    try {
+      const { resp, data } = await adminSend(`/api/day-links/${Number(postId)}/${date}/dismiss`, { method: 'POST' },
+        '연결된 글을 해제하려면 관리자 로그인이 필요합니다.');
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      if (dayState.date !== date) return;
+      await loadDayLinks();
+    } catch (e) {
+      alert('❌ 연결을 해제하지 못했습니다: ' + (e && e.message ? e.message : e));
+    }
+  }
+
+  // ---------------- 🛠 사진 관리: 📝 블로그 사진-날짜 자동 매칭 (관리자 전용) ----------------
+  let dayLinkPollTimer = null;
+
+  function dayLinkStatusText(s) {
+    if (!s) return '';
+    if (s.running) {
+      const total = Number(s.total || 0);
+      const done = Number(s.processed || 0);
+      const cur = s.current_title ? ` — ${s.current_title}` : '';
+      return `⏳ 실행 중: 처리 ${done.toLocaleString()}${total ? ` / ${total.toLocaleString()}` : ''}개`
+        + ` · 매칭 글 ${Number(s.matched_posts || 0).toLocaleString()}개(링크 ${Number(s.matched_links || 0).toLocaleString()}건)`
+        + ` · 오류 ${Number(s.error_count || 0).toLocaleString()}개${cur}`;
+    }
+    const parts = [];
+    if (s.started_at) parts.push(`마지막 실행 ${String(s.finished_at || s.started_at).replace('T', ' ').slice(0, 16)}`);
+    parts.push(`처리 ${Number(s.processed || 0).toLocaleString()}개`);
+    if (s.skipped) parts.push(`건너뜀 ${Number(s.skipped).toLocaleString()}개`);
+    if (s.total) parts.push(`대상 ${Number(s.total).toLocaleString()}개`);
+    parts.push(`매칭 글 ${Number(s.matched_posts || 0).toLocaleString()}개 · 링크 ${Number(s.matched_links || 0).toLocaleString()}건`);
+    parts.push(`오류 ${Number(s.error_count || 0).toLocaleString()}개`);
+    let text = parts.join(' · ');
+    if (s.message) text = `${s.message}\n${text}`;
+    const last = s.last_scan || {};
+    if (last.scanned_posts != null) {
+      text += `\n저장된 결과: 스캔한 글 ${Number(last.scanned_posts).toLocaleString()}개 · 연결 글 ${Number(last.active_links || 0).toLocaleString()}건 (${Number(last.active_days || 0).toLocaleString()}일) · 해제 ${Number(last.dismissed || 0).toLocaleString()}건`
+        + (last.last_scanned_at ? ` · ${String(last.last_scanned_at).replace('T', ' ').slice(0, 16)}` : '');
+    }
+    if (Array.isArray(s.errors) && s.errors.length) {
+      text += '\n최근 오류: ' + s.errors.slice(-3).map((e) => `${e.post_id != null ? `#${e.post_id} ` : ''}${e.title || ''} — ${e.error || ''}`.trim()).join(' / ');
+    }
+    return text;
+  }
+
+  function renderDayLinkStatus(s) {
+    const box = document.getElementById('dayLinksStatus');
+    const btn = document.getElementById('dayLinksRunBtn');
+    const summary = document.getElementById('dayLinksSummary');
+    if (!box) return;
+    const running = !!(s && s.running);
+    if (btn) { btn.disabled = running; btn.textContent = running ? '⏳ 실행 중…' : '▶ 실행'; }
+    if (summary) summary.textContent = running ? '실행 중…' : (s && s.last_scan && s.last_scan.active_links != null ? `연결 ${Number(s.last_scan.active_links).toLocaleString()}건` : '');
+    box.classList.toggle('error', !!(!running && s && s.error_count > 0));
+    box.textContent = dayLinkStatusText(s);
+  }
+
+  function scheduleDayLinkPoll(running) {
+    clearTimeout(dayLinkPollTimer);
+    dayLinkPollTimer = null;
+    if (!running) return;
+    const box = document.getElementById('photoDayLinksBox');
+    if (box && !box.open) return;
+    dayLinkPollTimer = setTimeout(loadDayLinkStatus, 1500);
+  }
+
+  async function loadDayLinkStatus() {
+    const box = document.getElementById('dayLinksStatus');
+    if (!box) return;
+    try {
+      const data = await readApiJson(await fetch('/api/day-links/status'));
+      renderDayLinkStatus(data);
+      scheduleDayLinkPoll(!!data.running);
+    } catch (e) {
+      box.classList.add('error');
+      box.textContent = `상태를 불러오지 못했습니다: ${e && e.message ? e.message : e}`;
+    }
+  }
+
+  async function runDayLinkMatching() {
+    if (!(await ensurePhotoAdmin('블로그 사진-날짜 자동 매칭을 실행하려면 관리자 로그인이 필요합니다.'))) return;
+    const distEl = document.getElementById('dayLinksMaxDistance');
+    const forceEl = document.getElementById('dayLinksForce');
+    const maxDistance = distEl ? parseInt(distEl.value, 10) : 8;
+    const force = !!(forceEl && forceEl.checked);
+    const btn = document.getElementById('dayLinksRunBtn');
+    if (btn) btn.disabled = true;
+    try {
+      const { resp, data } = await adminSend('/api/day-links/run', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ max_distance: maxDistance, force })
+      }, '블로그 사진-날짜 자동 매칭을 실행하려면 관리자 로그인이 필요합니다.');
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      renderDayLinkStatus(data.status || { running: true });
+      if (data.already_running) {
+        const box = document.getElementById('dayLinksStatus');
+        if (box) box.textContent = '⏳ 이미 실행 중입니다.\n' + box.textContent;
+      }
+      scheduleDayLinkPoll(true);
+    } catch (e) {
+      if (btn) btn.disabled = false;
+      alert('❌ 매칭을 시작하지 못했습니다: ' + (e && e.message ? e.message : e));
     }
   }
 
@@ -6212,7 +6430,7 @@
   }
 
   // ---------------- Photos 탭 ----------------
-  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], items: {}, total: 0, rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, personTag: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null, viewerFaces: null, viewerTagSources: {}, liked: {}, disliked: {}, enhance: null, enhanceMode: 'auto', showHidden: false };
+  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], items: {}, total: 0, rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, personTag: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null, viewerFaces: null, viewerTagSources: {}, liked: {}, disliked: {}, enhance: null, enhanceMode: 'auto', showHidden: false, dayLinkDates: null };
 
   // 사진은 두 화면에 그립니다. 사진 탭(#tab-photos)은 보기(전체·하루씩·폴더·태그·지도),
   // 사진 관리 페이지(#tab-photo-manage)는 정리(같은 사진·비슷한 사진·휴지통)와 민감 사진만 보기. 지금 보이는 쪽에만 그립니다
@@ -7506,6 +7724,7 @@
         if (!extra.year && photoState.dayYear) extra.year = photoState.dayYear;
         const data = await readApiJson(await fetch(`/api/photos/days?${photoParams(extra)}`));
         if (photoState.reloadPending) return;
+        if (reset) await refreshDayLinkDates(dayYear);
         if (reset) {
           photoState.dayPending = null;
           photoState.dayLastMonth = null;
@@ -7532,6 +7751,18 @@
         photoState.groups = [];
         loadMorePhotos(true);
       }
+    }
+  }
+
+  // 하루씩 보기 칸에 '📝 이 날의 블로그 글' 배지를 달기 위해 연결 글이 있는 날짜를 받아 둡니다
+  async function refreshDayLinkDates(dayYear) {
+    const from = dayYear ? `${dayYear}-01-01` : '1900-01-01';
+    const to = dayYear ? `${dayYear}-12-31` : '2100-12-31';
+    try {
+      const data = await readApiJson(await fetch(`/api/day-links/dates?${new URLSearchParams({ from, to })}`));
+      photoState.dayLinkDates = new Set(Array.isArray(data.dates) ? data.dates : []);
+    } catch (e) {
+      photoState.dayLinkDates = new Set();
     }
   }
 
@@ -7592,9 +7823,11 @@
   }
 
   function photoDayCell(d, wd) {
+    const hasBlogLink = !!(photoState.dayLinkDates && photoState.dayLinkDates.has(d.date));
     return `<div class="photo-day-cell" onclick="openDayPage('${d.date}')" title="${d.date} · ${d.count.toLocaleString()}장" data-cover-id="${Number(d.cover) || ''}">
       <img loading="lazy" src="${photoImgUrl(d.cover, 's', d.rotation)}" alt="" onerror="this.remove()">
       ${d.video ? '<span class="photo-day-video">▶</span>' : ''}
+      ${hasBlogLink ? `<span class="photo-day-blog${d.video ? ' with-video' : ''}" title="이 날 연결된 블로그 글">📝</span>` : ''}
       <span class="photo-day-date${wd === 0 ? ' sun' : wd === 6 ? ' sat' : ''}">${Number(d.date.slice(8, 10))}일<span class="photo-day-wd"> (${WEEKDAYS[wd]})</span></span>
       ${d.count > 1 ? `<span class="photo-day-count">${d.count.toLocaleString()}</span>` : ''}</div>`;
   }

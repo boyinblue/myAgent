@@ -111,7 +111,7 @@ ADMIN_TIMEOUT_SECONDS = _admin_timeout_seconds_from_env()
 # /api/admin/status · /api/health(60초) · /api/office(사무실 폴링) · 크롤 진행 폴링 · /static
 ADMIN_TIMEOUT_PASSIVE_PATHS = frozenset({
     '/api/admin/status', '/api/auth/me', '/api/health', '/api/health/pi-metrics', '/api/office',
-    '/api/crawl-status', '/api/crawl-progress', '/api/iphone-usb/status',
+    '/api/crawl-status', '/api/crawl-progress', '/api/iphone-usb/status', '/api/day-links/status',
 })
 ADMIN_TIMEOUT_PASSIVE_PREFIXES = ('/static/',)
 # 민감 사진은 관리자 로그인(is_admin)만으로 볼 수 있습니다 — 예전 2차 비밀번호는 없앴습니다.
@@ -602,6 +602,8 @@ register_voice_routes(app, is_authenticated, is_admin)
 pi_metrics.register_pi_metrics_routes(app, is_authenticated)
 from daily_memory import register_daily_memory_routes  # 🎬 매일 오전 8시 N년 전 오늘 추억 영상(ffmpeg, 임시 저장) API
 register_daily_memory_routes(app, is_authenticated, is_admin)
+from day_links import register_day_link_routes  # 📝 블로그 사진 ↔ 로컬 사진 pHash 날짜 매칭·날짜별 글 링크 API
+register_day_link_routes(app, is_authenticated, is_admin)
 
 
 def _client_ip() -> str:
