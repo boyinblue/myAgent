@@ -3,8 +3,10 @@
 #   - 아이폰은 읽기만 합니다. 아이폰 안의 파일을 지우거나 바꾸지 않습니다.
 #   - 이미 복사한 파일은 이름·크기(및 기록 파일)로 판단해 건너뛰고, 복사 중 끊긴 파일은 숨김 .part 로 받다가
 #     끝까지 받은 뒤에만 본 이름으로 바꿉니다(사진 스캔은 .part 를 보지 않음).
-#   - 사진 인덱스 DB(photo_index.db)의 photos.sha256 을 읽기 전용으로 한 번 읽어 두고, 새 파일의 SHA-256 이
+#   - 사진 인덱스 DB(photo_index.db)의 photos.sha256 · photo_files 행 전체 · phone_uploads.sha256(앱 업로드
+#     원본 해시) · photo_trash.sha256(정리함으로 옮긴 사진)을 읽기 전용으로 한 번 읽어 두고, 새 파일의 SHA-256 이
 #     이미 있으면(다른 기기 iPhone_USB·Pictures·iPhone 등) 복사본을 버리고 건너뜁니다 (DEDUPE_INDEX_DB=1 기본).
+#     이번 실행에서 복사한 해시는 메모리(KNOWN_SHA)에 더해 같은 배치 안의 같은 내용도 한 번만 복사합니다.
 #     DB·python3·sqlite3 를 쓸 수 없으면 한 번 알리고 평소처럼 복사합니다.
 #   - 설정은 환경 변수 → /etc/myagent-iphone-sync.conf(또는 --config) 순으로 읽으며 환경 변수가 우선합니다.
 #   - udev 규칙(99-myagent-iphone-sync.rules)이 케이블을 꽂을 때 myagent-iphone-sync.service 로 자동 실행합니다.
@@ -70,7 +72,7 @@ CONFIG_KEYS=(
   DEST_DIR REQUIRE_MOUNT DEST_MOUNT LAYOUT MOUNT_DIR STATE_FILE EXCLUDE_AAE
   DEVICE_WAIT_SECONDS LOCK_FILE LOG_FILE REPO_DIR RUN_INDEX INDEX_MEDIA INDEX_CMD
   DRY_RUN SOURCE_DIR DEVICES_FILE STATUS_FILE AUTO_TRIGGER AUTO_SYNC_DEFAULT
-  DEDUPE_INDEX_DB PHOTO_INDEX_DB
+  DEDUPE_INDEX_DB PHOTO_INDEX_DB PHOTO_INDEX_CONFIG
 )
 declare -A _ENV_KEEP=()
 for _key in "${CONFIG_KEYS[@]}"; do
@@ -102,6 +104,7 @@ AUTO_TRIGGER=0
 AUTO_SYNC_DEFAULT=""
 DEDUPE_INDEX_DB=1
 PHOTO_INDEX_DB=""
+PHOTO_INDEX_CONFIG=""
 
 if [ -r "$CONF_FILE" ]; then
   # shellcheck disable=SC1090
@@ -115,6 +118,21 @@ unset _key _ENV_KEEP
 
 if [ -n "$CLI_DRY_RUN" ]; then DRY_RUN=1; fi
 if [ -n "$CLI_SOURCE_DIR" ]; then SOURCE_DIR="$CLI_SOURCE_DIR"; fi
+
+# REPO_DIR 이 비어 있으면 이 스크립트의 실제 위치(심볼릭 링크는 풀어서)에서 저장소 루트를 찾습니다.
+# 설치본(/usr/local/bin/iphone-usb-sync.sh → 저장소 스크립트 심볼릭 링크)도 저장소를 바로 찾아
+# config.json 의 photo_index.db 경로로 내용 중복 확인을 할 수 있습니다.
+# --config 로 설정 파일을 직접 지정한 실행에서는 추측하지 않습니다.
+if [ -z "${REPO_DIR:-}" ] && [ -z "$CLI_CONFIG" ]; then
+  _self="${BASH_SOURCE[0]:-$0}"
+  if command -v readlink >/dev/null 2>&1; then
+    _self="$(readlink -f -- "$_self" 2>/dev/null || printf '%s' "$_self")"
+  fi
+  _dir="$(cd "$(dirname "$_self")" 2>/dev/null && pwd || true)"
+  _root="$(cd "${_dir}/../../.." 2>/dev/null && pwd || true)"
+  if [ -n "$_root" ] && [ -f "$_root/tools/photo_index.py" ]; then REPO_DIR="$_root"; fi
+  unset _self _dir _root
+fi
 
 # 대시보드가 읽는 런타임 파일의 기본 위치: <REPO_DIR>/data/ (저장소 루트의 data/ 는 .gitignore)
 if [ -z "$DEVICES_FILE" ] && [ -n "${REPO_DIR:-}" ]; then DEVICES_FILE="$REPO_DIR/data/iphone_usb_devices.json"; fi
@@ -509,10 +527,12 @@ check_dest() {
 }
 
 # ---------------------------------------------------------------- 6b. 내용 중복 확인 (photo_index.db SHA-256)
-# photo_index.db(tools/photo_index.py 가 만든 사진 인덱스)의 photos.sha256 집합을 복사 시작 때 한 번만
-# 읽기 전용(mode=ro)으로 읽어 메모리에 올립니다. 새 파일을 .part 로 받아 그 SHA-256 이 이미 집합에 있으면
+# photo_index.db(tools/photo_index.py 가 만든 사진 인덱스)의 해시 집합을 복사 시작 때 한 번만
+# 읽기 전용(mode=ro)으로 읽어 메모리(KNOWN_SHA)에 올립니다. 새 파일을 .part 로 받아 그 SHA-256 이 이미 집합에 있으면
 # (다른 기기 iPhone_USB 폴더 · Wi-Fi 업로드 Pictures/iPhone 등에 이미 있는 사진) 복사본을 버리고 건너뜁니다.
-# 이번 실행에서 복사한 파일의 해시도 집합에 더해, 한 아이폰의 두 DCIM 폴더에 같은 파일이 있어도 한 번만 복사합니다.
+# 집합에는 photos.sha256 뿐 아니라 실제 행이 남아 있는 photo_files 전체, 앱이 보낸 원본 해시(phone_uploads),
+# 정리함으로 옮긴 사진(photo_trash)의 해시도 들어갑니다.
+# 이번 실행에서 복사한 파일의 해시도 집합에 더해(seen_sha256), 한 아이폰의 두 DCIM 폴더에 같은 파일이 있어도 한 번만 복사합니다.
 # DB·python3·sqlite3 가 없거나 읽지 못하면 한 번 알리고 평소처럼 복사합니다 (백업을 막지 않음).
 DEDUPE_INIT_DONE=0
 DEDUPE_READY=0
@@ -598,11 +618,34 @@ try:
 except Exception as exc:
     print("NOPY\t\t%s" % clean(exc))
     raise SystemExit(0)
+counts = {}
+hashes = set()
 try:
     uri = Path(db_path).as_uri() + "?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=5)
     try:
-        rows = conn.execute("SELECT sha256 FROM photos WHERE sha256 IS NOT NULL").fetchall()
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if "photos" not in tables:
+            raise RuntimeError("photos 테이블이 없습니다")
+        # photos.sha256 뿐 아니라 실제로 저장된 photo_files 행 전체(사라짐 표시 포함),
+        # 앱이 보낸 업로드 원본 해시(phone_uploads — 인덱싱이 EXIF 를 고치기 전 내용일 수 있음),
+        # 정리함으로 옮긴 사진(photo_trash — 사용자가 이미 뺀 중복을 다시 가져오지 않게)까지 모두 대조합니다.
+        sources = [("photos", "SELECT sha256 FROM photos WHERE sha256 IS NOT NULL")]
+        if "photo_files" in tables:
+            sources.append(("files", "SELECT p.sha256 FROM photo_files f JOIN photos p ON p.id = f.photo_id "
+                                    "WHERE p.sha256 IS NOT NULL"))
+        if "phone_uploads" in tables:
+            sources.append(("uploads", "SELECT sha256 FROM phone_uploads WHERE sha256 IS NOT NULL"))
+        if "photo_trash" in tables:
+            sources.append(("trash", "SELECT sha256 FROM photo_trash WHERE sha256 IS NOT NULL"))
+        for label, sql in sources:
+            n = 0
+            for (sha,) in conn.execute(sql):
+                text = str(sha or "").strip().lower()
+                if len(text) == 64:
+                    hashes.add(text)
+                    n += 1
+            counts[label] = n
     finally:
         conn.close()
 except Exception as exc:
@@ -611,15 +654,14 @@ except Exception as exc:
 count = 0
 try:
     with open(hash_file, "w", encoding="utf-8") as fh:
-        for (sha,) in rows:
-            text = str(sha or "").strip().lower()
-            if len(text) == 64:
-                fh.write(text + "\n")
-                count += 1
+        for text in sorted(hashes):
+            fh.write(text + "\n")
+            count += 1
 except Exception as exc:
     print("ERROR\t%s\t%s" % (db_path, clean(exc)))
     raise SystemExit(0)
-print("OK\t%s\t%d" % (db_path, count))
+source_detail = " · ".join("%s %d" % (label, counts.get(label, 0)) for label in ("photos", "files", "uploads", "trash"))
+print("OK\t%s\t%d\t%s" % (db_path, count, source_detail))
 PY
   )"
   IFS=$'\t' read -r status db_path count detail <<< "${meta//$'\n'/ }"
@@ -636,7 +678,7 @@ PY
       DEDUPE_READY=1
       DEDUPE_DB_PATH="$db_path"
       DEDUPE_COUNT="${count:-0}"
-      log INFO "내용 중복 확인 준비: photo_index.db 해시 ${DEDUPE_COUNT}개 ($DEDUPE_DB_PATH, 읽기 전용)"
+      log INFO "내용 중복 확인 준비: photo_index.db 해시 ${DEDUPE_COUNT}개 ($DEDUPE_DB_PATH, 읽기 전용${detail:+ · $detail})"
       ;;
     MISSING)
       log WARN "photo_index.db 파일이 없어 내용 중복 확인 없이 복사합니다: ${db_path:-경로 미확인} (PHOTO_INDEX_DB 로 경로를 지정할 수 있습니다)"

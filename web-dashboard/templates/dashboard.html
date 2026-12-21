@@ -1174,8 +1174,9 @@
     .pi-chart-block { min-width: 0; }
     .pi-chart-wide { grid-column: 1 / -1; }
     .pi-chart-label { font-size: 12px; color: #64748b; margin-bottom: 4px; }
-    .pi-chart-block canvas { max-height: 190px; }
-    .pi-chart-wide canvas { max-height: 170px; }
+    /* 그래프 위를 문지르며 세로 스크롤해도 터치가 그래프(툴팁·선택)에 붙잡히지 않게 합니다 */
+    .pi-chart-block canvas { max-height: 190px; touch-action: pan-y; }
+    .pi-chart-wide canvas { max-height: 170px; touch-action: pan-y; }
     .home-side .pi-charts { gap: 10px 12px; }
     .home-side .pi-chart-block canvas { max-height: 155px; }
     .home-side .pi-chart-label { font-size: 11.5px; }
@@ -1694,6 +1695,25 @@
     .office-msg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 20px; color: #cbd5e1; font-size: 13px; text-align: center; }
     .office-tag { position: absolute; left: 0; top: 0; padding: 2px 8px; border-radius: 10px; background: rgba(15,23,42,0.78); color: #fff; font-size: 11px; line-height: 1.4; white-space: nowrap; pointer-events: none; }
     .office-tag.off { opacity: 0.5; }
+    /* 모바일(좁은 캔버스)에서는 이름 말풍선이 서로 겹치지 않게 작은 상태 점만 남깁니다 (이름·상세는 출근 현황 칩과 탭 팝업으로) */
+    .office-tag.compact { width: 9px; height: 9px; padding: 0; border-radius: 50%; font-size: 0; line-height: 0; background: #94a3b8; border: 1px solid rgba(255,255,255,0.85); box-sizing: border-box; }
+    .office-tag.compact.working { background: #22c55e; border-color: #dcfce7; animation: officeTagPulse 1.4s ease-in-out infinite; }
+    .office-tag.compact.sleeping { background: #f59e0b; border-color: #fef3c7; }
+    .office-tag.compact.off { background: #64748b; opacity: 0.55; }
+    @keyframes officeTagPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+    /* 사무실 바로 아래 컴팩트 출근 현황 바: 작업 중 N명 + 직원별 이름·상태 점 (탭하면 업무 보고 팝업) */
+    .office-attendance { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 8px; }
+    .office-att-summary { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; background: #0f172a; color: #fff; font-size: 11px; font-weight: 700; line-height: 1.35; white-space: nowrap; }
+    .office-att-summary.idle { background: #e2e8f0; color: #475569; }
+    .office-att-live { width: 6px; height: 6px; border-radius: 50%; background: #4ade80; animation: officeAttPulse 1.3s ease-in-out infinite; }
+    @keyframes officeAttPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+    .office-att-chip { display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border-radius: 999px; border: 1px solid #e2e8f0; background: #fff; color: #475569; font-size: 11px; font-weight: 600; line-height: 1.35; white-space: nowrap; cursor: pointer; }
+    .office-att-chip .office-dot { width: 7px; height: 7px; flex: none; }
+    .office-att-chip.working { border-color: #86efac; background: #f0fdf4; color: #166534; }
+    .office-att-chip.sleeping { border-color: #fcd34d; background: #fffbeb; color: #92400e; }
+    .office-att-chip.off { opacity: 0.7; }
+    .office-att-chip:focus-visible { outline: 2px solid #6366f1; outline-offset: 1px; }
+    @media (prefers-reduced-motion: reduce) { .office-att-live, .office-tag.compact.working { animation: none; } }
     .office-staff { list-style: none; margin: 10px 0 0; padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 14px; }
     .office-staff li { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto; gap: 8px; align-items: baseline; font-size: 12px; color: #475569; }
     .office-staff b { color: #1f2937; font-size: 13px; }
@@ -2221,6 +2241,9 @@
       .home-photos .photo-cap span { white-space: normal; }   /* 좁은 칸: 날짜와 시간을 두 줄로 */
       .office-stage { aspect-ratio: 4 / 3; }
       .office-tag { font-size: 10px; padding: 1px 5px; }
+      .office-tag.compact { width: 9px; height: 9px; padding: 0; font-size: 0; }
+      .office-attendance { gap: 4px; }
+      .office-att-chip { padding: 4px 8px; }
       .office-staff .st { white-space: normal; }
 
       .discover-item {
@@ -2467,6 +2490,7 @@
           <div class="discover-card">
             <div class="home-head"><h4 title="자리를 누르면 직원을 부릅니다">🏢 사무실</h4><span class="home-empty" id="officeSummary"></span></div>
             <div class="office"><div class="office-stage" id="officeStage" role="img" aria-label="서비스 직원들이 일하는 3D 사무실. 직원별 상태는 아래 목록에 있습니다."></div><div class="office-toast" id="officeToast" role="status"></div></div>
+            <div class="office-attendance" id="officeAttendance" role="group" aria-label="직원 출근 현황 (탭하면 업무 보고)"></div>
             <ul class="office-staff" id="officeStaff"></ul>
           </div>
           <div class="discover-card">
@@ -4310,6 +4334,14 @@
     requestAnimationFrame(() => requestAnimationFrame(() => { if (isSettingsTabActive()) scrollToCard(); }));
   }
 
+  // 터치 기기(모바일)에서는 그래프 이벤트를 click(탭)만 받습니다 — 스크롤 중 touchmove 로 그래프 위치가
+  // "선택"되거나 툴팁이 튀지 않게. 데스크톱에서는 마우스 호버(mousemove/mouseout)를 그대로 유지합니다.
+  function piChartTouchMode() {
+    try {
+      return !!(window.matchMedia && window.matchMedia('(hover: none), (pointer: coarse)').matches);
+    } catch (e) { return false; }
+  }
+
   // 공용 Chart.js 옵션 헬퍼 — 두 탭의 모든 Pi 미니 그래프가 같은 애니메이션 없음·툴팁·축 설정을 씁니다
   function piBaseChartOptions(opts) {
     opts = opts || {};
@@ -4343,12 +4375,17 @@
     if (opts.scales) {
       Object.keys(opts.scales).forEach((axis) => { scales[axis] = opts.scales[axis]; });
     }
+    // 모바일 터치 스크롤 간섭 제거: 터치 기기는 tap(click)만, 데스크톱은 마우스 호버 이벤트만 받습니다
+    const touchMode = piChartTouchMode();
+    const chartEvents = Array.isArray(opts.events) ? opts.events
+      : (touchMode ? ['click'] : ['mousemove', 'mouseout', 'click']);
     return {
       responsive: true,
       maintainAspectRatio: true,
       animation: false,
       animations: { colors: false, x: false, y: false },
       transitions: { resize: { animation: { duration: 0 } } },
+      events: chartEvents,
       interaction: { mode: 'index', intersect: false },
       plugins: { legend: legend, tooltip: tooltip },
       scales: scales,

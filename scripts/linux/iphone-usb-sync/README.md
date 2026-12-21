@@ -4,9 +4,11 @@
 
 - **아이폰은 읽기만 합니다.** 아이폰 안의 파일을 지우거나 바꾸지 않습니다.
 - 이미 복사한 파일은 이름·크기와 기록 파일(`.iphone-usb-sync.state`)로 판단해 건너뜁니다.
-- **내용 중복 건너뜀:** 사진 인덱스 DB(`photo_index.db`)의 `photos.sha256` 을 읽기 전용으로 한 번 읽어 두고,
+- **내용 중복 건너뜀:** 사진 인덱스 DB(`photo_index.db`)의 해시를 읽기 전용으로 한 번 읽어 두고,
   새 파일의 SHA-256 이 이미 있으면(다른 기기 `iPhone_USB/` 폴더·Wi-Fi 업로드 `iPhone/`·`Pictures/` 등) 복사본을 버리고 건너뜁니다
-  (`DEDUPE_INDEX_DB=1`, 기본). 같은 실행 안에서 두 DCIM 폴더에 같은 파일이 있어도 한 번만 복사합니다.
+  (`DEDUPE_INDEX_DB=1`, 기본). 대조하는 해시는 `photos.sha256`, 실제 행이 남아 있는 `photo_files`, 앱이 보낸 업로드 원본의
+  `phone_uploads.sha256`(인덱싱이 EXIF 를 고친 경우의 원본 해시), 정리함으로 옮긴 `photo_trash.sha256`(이미 뺀 중복을 다시 가져오지 않게)입니다.
+  같은 실행 안에서 복사한 파일의 해시도 메모리에 더해, 한 아이폰의 두 DCIM 폴더에 같은 파일이 있어도 한 번만 복사합니다.
   DB·`python3`·`sqlite3` 가 없거나 DB 를 읽지 못하면 경고를 한 번 남기고 평소처럼 복사합니다 (백업을 막지 않음).
 - 복사 중 케이블이 빠지면 숨김 `.part` 파일만 남고 본 이름으로 바뀌지 않아, 다음 실행 때 다시 받습니다. (사진 스캔은 `.part` 를 보지 않습니다.)
 - SSD 가 마운트되지 않았으면 **SD카드를 채우지 않도록 중단**합니다 (`REQUIRE_MOUNT=1`).
@@ -41,7 +43,7 @@ sudo bash scripts/linux/iphone-usb-sync/install.sh
 
 | 파일 | 위치 |
 | --- | --- |
-| 복사 스크립트 | `/usr/local/bin/iphone-usb-sync.sh` |
+| 복사 스크립트 | `/usr/local/bin/iphone-usb-sync.sh` (저장소 스크립트를 가리키는 심볼릭 링크 — `git pull` 만으로 최신이 됩니다) |
 | 설정 | `/etc/myagent-iphone-sync.conf` (이미 있으면 **덮어쓰지 않음**) |
 | udev 규칙 | `/etc/udev/rules.d/99-myagent-iphone-sync.rules` |
 | systemd 서비스 | `/etc/systemd/system/myagent-iphone-sync.service` (`User=` 는 `sudo` 를 부른 계정) |
@@ -83,8 +85,11 @@ sudo bash scripts/linux/iphone-usb-sync/install.sh
 - 상태 JSON(`iphone_usb_status.json`): `connected_devices`, `active`, `udid`, `device_name`, `alias`, `state`
   (`idle`·`waiting`·`mounting`·`copying`·`indexing`·`error`·`done`), `total`, `copied`, `skipped`, `failed`,
   `current_file`, `updated_at`, `last_error`, `last_sync_at`, `recent`(최근 20줄).
-- 기존에 설치한 라즈베리파이에서는 스크립트를 새로 설치해야 `/usr/local/bin/iphone-usb-sync.sh` 와 서비스의
-  `AUTO_TRIGGER=1` 이 반영됩니다: `sudo bash scripts/linux/iphone-usb-sync/install.sh` (기존 `/etc` 설정은 유지).
+- 기존에 설치한 라즈베리파이에서는 한 번 다시 설치해야 `/usr/local/bin/iphone-usb-sync.sh` 가 저장소 스크립트의
+  심볼릭 링크(이후 `git pull` 로 자동 갱신)가 되고 서비스의 `AUTO_TRIGGER=1` · SHA-256 중복 스킵이 반영됩니다:
+  `sudo bash scripts/linux/iphone-usb-sync/install.sh` (기존 `/etc` 설정은 유지).
+- `REPO_DIR` 설정이 비어 있어도 설치본(심볼릭 링크)이나 저장소 안 스크립트에서 실행되면 스크립트의 실제 위치로
+  저장소를 찾아 `config.json`의 `photo_index.db` 로 내용 중복 확인을 합니다 (`--config` 로 설정을 직접 지정한 실행 제외).
 
 ## 설정 (`/etc/myagent-iphone-sync.conf`)
 

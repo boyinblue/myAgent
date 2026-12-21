@@ -115,7 +115,7 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
         path.chmod(0o755)
         return str(bindir)
 
-    def make_photo_index_db(self, hashes=(), path=None):
+    def make_photo_index_db(self, hashes=(), path=None, *, photo_files=(), uploads=(), trash=()):
         path = Path(path) if path else (self.root / "photo_index.db")
         path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(path)
@@ -123,6 +123,24 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
             conn.execute("CREATE TABLE IF NOT EXISTS photos (id INTEGER PRIMARY KEY AUTOINCREMENT, "
                          "sha256 TEXT UNIQUE NOT NULL, size_bytes INTEGER)")
             conn.executemany("INSERT OR IGNORE INTO photos (sha256) VALUES (?)", [(h,) for h in hashes])
+            if photo_files or uploads or trash:
+                conn.execute("CREATE TABLE IF NOT EXISTS photo_files (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                             "photo_id INTEGER, rel_path TEXT, missing INTEGER DEFAULT 0)")
+                conn.execute("CREATE TABLE IF NOT EXISTS phone_uploads (device_id TEXT, asset_id TEXT, "
+                             "sha256 TEXT, rel_path TEXT, PRIMARY KEY (device_id, asset_id))")
+                conn.execute("CREATE TABLE IF NOT EXISTS photo_trash (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                             "sha256 TEXT, rel_path TEXT, purged_at TEXT)")
+            if photo_files:
+                for photo_id, rel in photo_files:
+                    conn.execute("INSERT INTO photo_files (photo_id, rel_path, missing) VALUES (?, ?, 0)",
+                                 (photo_id, rel))
+            if uploads:
+                for i, sha in enumerate(uploads):
+                    conn.execute("INSERT INTO phone_uploads (device_id, asset_id, sha256, rel_path) VALUES (?, ?, ?, ?)",
+                                 ("dev", f"asset-{i}", sha, None))
+            if trash:
+                conn.executemany("INSERT INTO photo_trash (sha256, rel_path, purged_at) VALUES (?, ?, ?)",
+                                 [(sha, "x.jpg", None) for sha in trash])
             conn.commit()
         finally:
             conn.close()
@@ -187,10 +205,14 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
         self.assertIn("udevadm control --reload-rules", install)
         self.assertIn("systemctl daemon-reload", install)
         self.assertIn('if [ -e "$CONF" ]', install)   # 기존 설정은 덮어쓰지 않음
+        # 복사 스크립트는 저장소 파일을 가리키는 심볼릭 링크로 설치 → git pull 만으로 udev 자동 실행도 최신이 됩니다
+        self.assertIn('ln -sfn "$REPO_SCRIPT" "$BIN"', install)
+        self.assertIn('REPO_SCRIPT="$SRC_DIR/iphone-usb-sync.sh"', install)
 
         script = SCRIPT.read_text(encoding="utf-8")
         for needle in ("set -euo pipefail", "flock -n 9", "trap cleanup EXIT", "ifuse -u", "mountpoint -q",
                        "udev", "photo_index.py", "iphone-usb-sync.state", "DEDUPE_INDEX_DB", "PHOTO_INDEX_DB",
+                       "PHOTO_INDEX_CONFIG", "phone_uploads", "photo_trash", "photo_files",
                        "mode=ro", "DEDUP:"):
             if needle == "udev":
                 continue   # udev 는 규칙 파일 쪽에서 확인
@@ -419,6 +441,61 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
         self.assertIn("photo_index.db 를 읽지 못해", result.stdout)
         self.assertIn("새 파일 3개", result.stdout)
         self.assertTrue((self.dest / "DCIM/100APPLE/IMG_0001.HEIC").is_file())
+
+    def test_dedupe_checks_photo_files_uploads_and_trash_hashes(self):
+        # photos.sha256 에 없는 해시라도 실제 photo_files 행 · 앱 업로드 원본(phone_uploads, EXIF 수정 전 내용일 수 있음) ·
+        # 정리함으로 옮긴 사진(photo_trash)에 있으면 복사하지 않습니다.
+        raw = hashlib.sha256(b"heic-photo-data").hexdigest()
+        upload_sha = hashlib.sha256(b"mov-video-" * 1000).hexdigest()
+        trash_sha = hashlib.sha256(b"jpeg-photo").hexdigest()
+        # photos 에는 EXIF 를 고친 뒤의 다른 해시 하나만 있음
+        other = "f" * 64
+        db = self.make_photo_index_db([other], photo_files=[(1, "iPhone/MyPhone/2026/12/photo.heic")],
+                                      uploads=[raw, upload_sha], trash=[trash_sha])
+        result = self.run_sync("--source", str(self.phone), PHOTO_INDEX_DB=str(db))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("내용 중복 확인 준비: photo_index.db 해시 4개", result.stdout)
+        self.assertIn("photos 1 · files 1 · uploads 2 · trash 1", result.stdout)
+        for rel in ("DCIM/100APPLE/IMG_0001.HEIC", "DCIM/100APPLE/IMG_0002.MOV", "DCIM/101APPLE/IMG_0003.JPG"):
+            self.assertIn(f"중복 건너뜀: {rel}", result.stdout)
+        self.assertIn("새 파일 0개", result.stdout)
+        copied = [p for p in self.dest.rglob("*") if p.is_file() and p.name != ".iphone-usb-sync.state"]
+        self.assertEqual(copied, [], "내용이 이미 있는 사진은 복사되면 안 됩니다")
+        state = (self.dest / ".iphone-usb-sync.state").read_text(encoding="utf-8")
+        self.assertIn(f"DEDUP:{raw}", state)
+        self.assertIn(f"DEDUP:{upload_sha}", state)
+        self.assertIn(f"DEDUP:{trash_sha}", state)
+
+    def test_dedupe_without_extra_tables_still_works(self):
+        # 예전/최소 스키마(photos 만) DB 도 그대로 읽힙니다
+        sha = hashlib.sha256(b"heic-photo-data").hexdigest()
+        db = self.make_photo_index_db([sha])
+        result = self.run_sync("--source", str(self.phone), PHOTO_INDEX_DB=str(db))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("photos 1 · files 0 · uploads 0 · trash 0", result.stdout)
+        self.assertFalse((self.dest / "DCIM/100APPLE/IMG_0001.HEIC").exists())
+
+    def test_dedupe_repo_dir_inferred_from_script_location_without_config_arg(self):
+        # /usr/local/bin/iphone-usb-sync.sh 처럼 저장소 스크립트를 가리키는 설치본에서 REPO_DIR 이 비어 있어도
+        # 스크립트의 실제 위치로 저장소를 찾아 config.json 의 photo_index.db 를 읽습니다 (--config 로 직접 지정한 실행 제외).
+        sha = hashlib.sha256(b"heic-photo-data").hexdigest()
+        repo = self.root / "installed-repo"
+        script_copy = repo / "scripts" / "linux" / "iphone-usb-sync" / "iphone-usb-sync.sh"
+        script_copy.parent.mkdir(parents=True)
+        shutil.copy(SCRIPT, script_copy)
+        script_copy.chmod(0o755)
+        (repo / "tools").mkdir(parents=True)
+        (repo / "tools" / "photo_index.py").write_text("# stub\n", encoding="utf-8")
+        self.make_photo_index_db([sha], path=repo / "archive" / "photo_index.db")
+        (repo / "config.json").write_text(json.dumps({"photo_index": {"db": "./archive/photo_index.db"}}),
+                                           encoding="utf-8")
+        env = self.env_for({"MYAGENT_IPHONE_SYNC_CONF": str(self.empty_conf), "REPO_DIR": ""})
+        result = subprocess.run([str(script_copy), "--source", str(self.phone)],
+                                capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("내용 중복 확인 준비: photo_index.db 해시 1개", result.stdout)
+        self.assertFalse((self.dest / "DCIM/100APPLE/IMG_0001.HEIC").exists())
+        self.assertIn("새 파일 2개", result.stdout)
 
     # ------------------------------------------------------------ 5. 기기 연결 실패 처리 (가짜 도구)
     def test_no_ios_device_exits_zero_with_message(self):

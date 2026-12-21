@@ -2,7 +2,7 @@
 # 아이폰 USB 자동 복사(myagent-iphone-sync)를 라즈베리파이에 설치합니다. 일반 사용자 계정에서 sudo 로 실행하세요.
 #   sudo ./install.sh
 # 설치하는 것:
-#   /usr/local/bin/iphone-usb-sync.sh
+#   /usr/local/bin/iphone-usb-sync.sh       (저장소 스크립트를 가리키는 심볼릭 링크)
 #   /etc/myagent-iphone-sync.conf                 (이미 있으면 덮어쓰지 않음)
 #   /etc/udev/rules.d/99-myagent-iphone-sync.rules
 #   /etc/systemd/system/myagent-iphone-sync.service (User= 를 실행한 사용자 계정으로 채움)
@@ -11,7 +11,8 @@
 #   SERVICE_USER=... systemd User= 로 쓸 계정 (기본: sudo 를 부른 계정)
 set -euo pipefail
 [ "$(id -u)" = 0 ] || { echo "sudo 로 실행하세요: sudo $0" >&2; exit 1; }
-cd "$(dirname "$0")"
+SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$SRC_DIR"
 
 CONF=/etc/myagent-iphone-sync.conf
 BIN=/usr/local/bin/iphone-usb-sync.sh
@@ -43,14 +44,17 @@ if [ "$NEED_APT" = 1 ]; then
   fi
 fi
 
-install -o root -g root -m 755 iphone-usb-sync.sh "$BIN"
+# 복사 스크립트는 저장소 파일을 가리키는 심볼릭 링크로 둡니다 (저장소가 git pull 로 갱신되면
+# 다시 설치하지 않아도 udev 자동 실행 스크립트가 바로 최신이 됩니다).
+REPO_SCRIPT="$SRC_DIR/iphone-usb-sync.sh"
+ln -sfn "$REPO_SCRIPT" "$BIN"
 
 # 설정 파일은 처음 한 번만 설치합니다. 이미 있으면 사용자가 고친 내용을 절대 덮어쓰지 않습니다.
 if [ -e "$CONF" ]; then
   echo "[i] 기존 설정을 유지합니다: $CONF"
 else
   # 설치 위치에서 myAgent 저장소 루트를 찾아 REPO_DIR 를 채워 둡니다 (사진 인덱스 자동 실행용)
-  REPO_DIR_FOUND="$(cd "$(dirname "$0")/../../.." && pwd)"
+  REPO_DIR_FOUND="$(cd "$SRC_DIR/../../.." && pwd)"
   if [ -f "$REPO_DIR_FOUND/tools/photo_index.py" ]; then
     tmp="$(mktemp)"
     sed "s|^REPO_DIR=.*|REPO_DIR=\"$REPO_DIR_FOUND\"|" myagent-iphone-sync.conf.example > "$tmp"

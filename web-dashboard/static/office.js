@@ -13,6 +13,7 @@
 const THREE_URL = 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.min.js';
 const POLL_MS = 5000;        // 평상시 사무실 상태 확인 주기
 const FAST_POLL_MS = 2000;   // USB 복사·Wi-Fi 수신처럼 포터가 전달 중일 때는 2초마다
+const MOBILE_STAGE_WIDTH = 480;   // 캔버스 폭이 이 이하이면(모바일) 이름 말풍선을 작은 상태 점으로 간소화
 const FRAME_MS = 1000 / 30;
 const WALK_SPEED = 2.2;
 
@@ -37,6 +38,7 @@ const SEAT_BACK = 0.85;      // 책상 중심에서 의자까지
 
 const stage = document.getElementById('officeStage');
 const staffList = document.getElementById('officeStaff');
+const attendance = document.getElementById('officeAttendance');
 const summary = document.getElementById('officeSummary');
 const toastBox = document.getElementById('officeToast');
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -96,6 +98,27 @@ function renderStaff(staff) {
   if (focused) staffList.querySelector(`[data-${focused.attr}="${CSS.escape(focused.key)}"]`)?.focus();
   const n = (state) => staff.filter((s) => s.state === state).length;
   summary.textContent = `작업 ${n('working')} · 취침 ${n('sleeping')} · 퇴근 ${n('off')}`;
+  renderAttendance(staff);
+}
+
+// 사무실 캔버스 바로 아래 컴팩트 출근 현황 바: `작업 중 N명` + 직원별 이름·상태 점.
+// 모바일에서 말풍선을 펼치지 않아도 9명 전원의 출근/대기 상태를 한눈에 보고, 칩을 누르면 업무 보고 팝업이 열립니다.
+function renderAttendance(staff) {
+  if (!attendance) return;
+  const focusedEl = document.activeElement;
+  const focusedKey = focusedEl && focusedEl.dataset && focusedEl.dataset.report && attendance.contains(focusedEl)
+    ? focusedEl.dataset.report : null;
+  const working = staff.filter((s) => s.state === 'working').length;
+  const summaryChip = `<span class="office-att-summary${working ? '' : ' idle'}" role="status" title="작업 중인 직원 ${working}명">`
+    + `${working ? '<i class="office-att-live" aria-hidden="true"></i>' : ''}작업 중 ${working}명</span>`;
+  attendance.innerHTML = summaryChip + staff.map((s) => {
+    const stateLabel = REPORT_LABELS[s.state] || s.state;
+    return `<button type="button" class="office-att-chip ${escapeHtml(s.state)}" data-report="${escapeHtml(s.key)}" `
+      + `title="${escapeHtml(s.name)} · ${escapeHtml(statusText(s))}" `
+      + `aria-label="${escapeHtml(s.name)} ${escapeHtml(stateLabel)} — 업무 보고 보기">`
+      + `<span class="office-dot ${escapeHtml(s.state)}"></span>${escapeHtml(s.name)}</button>`;
+  }).join('');
+  if (focusedKey) attendance.querySelector(`[data-report="${CSS.escape(focusedKey)}"]`)?.focus({ preventScroll: true });
 }
 
 function stageMessage(text) {
@@ -218,6 +241,12 @@ staffList.addEventListener('keydown', (ev) => {
   const info = ev.target.closest('[data-report]');
   if (info) { ev.preventDefault(); openStaffReport(info.dataset.report); }
 });
+if (attendance) {
+  attendance.addEventListener('click', (ev) => {
+    const chip = ev.target.closest('[data-report]');
+    if (chip) openStaffReport(chip.dataset.report);
+  });
+}
 
 // ---------------------------------------------------------------- 업무 보고 팝업
 // 직원(3D 책상·목록 이름)을 누르면 바로 부르지 않고, 지금 하고 있는 일을 보고하는 팝업을 띄웁니다.
@@ -1064,16 +1093,29 @@ function createScene(THREE, initialStaff, initialHandoffs = []) {
     }
 
     updateTag(width, height) {
+      const compact = width > 0 && width <= MOBILE_STAGE_WIDTH;
       const note = { arriving: ' 출근 중', leaving: ' 퇴근 중', away: ' 퇴근' }[this.place]
         ?? (this.state === 'working' ? '' : ' 💤');
-      if (this.tag.textContent !== this.name + note) this.tag.textContent = this.name + note;
-      this.tag.classList.toggle('off', this.place === 'away');
+      if (compact) {
+        // 모바일(좁은 캔버스): 이름 말풍선이 서로 겹쳐 캐릭터를 가리므로 작은 상태 점만 찍습니다
+        if (this.tag.textContent !== '') this.tag.textContent = '';
+        const cls = this.place === 'away' ? 'off' : (this.state === 'working' ? 'working' : 'sleeping');
+        const want = `office-tag compact ${cls}`;
+        if (this.tag.className !== want) this.tag.className = want;
+      } else {
+        if (this.tag.textContent !== this.name + note) this.tag.textContent = this.name + note;
+        const want = `office-tag${this.place === 'away' ? ' off' : ''}`;
+        if (this.tag.className !== want) this.tag.className = want;
+      }
+      // 생각 말풍선(사진)도 좁은 화면에서는 작게 줄여 이웃을 가리지 않게 합니다
+      if (this.bubble) this.bubble.sprite.scale.setScalar(compact ? 1.0 : 1.5);
       const at = (this.place === 'away' ? this.seat : this.body.root.position).clone();
       at.y = this.place === 'away' ? 1.15 : this.place === 'desk' && this.state !== 'working' ? 1.6 : 1.95;
       at.project(camera);
       const half = this.tag.offsetWidth / 2;
       const x = Math.min(Math.max((at.x + 1) / 2 * width, half + 2), width - half - 2);
-      this.tag.style.transform = `translate(${x}px, ${(1 - at.y) / 2 * height}px) translate(-50%, -100%)`;
+      const anchor = compact ? '-50%' : '-100%';
+      this.tag.style.transform = `translate(${x}px, ${(1 - at.y) / 2 * height}px) translate(-50%, ${anchor})`;
     }
   }
 

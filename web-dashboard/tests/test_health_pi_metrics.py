@@ -498,6 +498,22 @@ class TemplateWiringTest(unittest.TestCase):
             self.assertIn("compact: compact,", self._fn(fn_name), fn_name)
         self.assertNotIn("xTicks: 5", TEMPLATE)
 
+    def test_pi_charts_ignore_touch_scroll_and_allow_tap_only_on_touch(self):
+        # 모바일 스크롤(touchmove)이 그래프 위치를 선택하지 않게: 터치 기기는 click(탭)만, 데스크톱은 마우스 호버
+        touch = self._fn("piChartTouchMode")
+        self.assertIn("matchMedia('(hover: none), (pointer: coarse)')", touch)
+        options = self._fn("piBaseChartOptions")
+        self.assertIn("const touchMode = piChartTouchMode();", options)
+        self.assertIn("touchMode ? ['click'] : ['mousemove', 'mouseout', 'click']", options)
+        self.assertIn("events: chartEvents,", options)
+        self.assertIn("interaction: { mode: 'index', intersect: false },", options)
+        self.assertNotIn("touchstart", options)
+        self.assertIn(".pi-chart-block canvas { max-height: 190px; touch-action: pan-y; }", TEMPLATE)
+        self.assertIn(".pi-chart-wide canvas { max-height: 170px; touch-action: pan-y; }", TEMPLATE)
+        for fn_name in ("piTempChartConfig", "piNetChartConfig", "piDiskChartConfig",
+                        "piThrottleChartConfig", "piPowerChartConfig", "piThrottlePowerChartConfig"):
+            self.assertIn("piBaseChartOptions({", self._fn(fn_name), fn_name)
+
     def test_pi_load_fetches_endpoint_and_fills_badges(self):
         body = self._fn("loadPiMetrics")
         self.assertIn("fetch('/api/health/pi-metrics')", body)
