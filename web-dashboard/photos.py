@@ -545,6 +545,7 @@ def _filters(ignore_year=False, conn=None, cfg=None):
     if a.get("disliked") == "1":
         where.append(DISLIKED_SQL)
     # 조건 필터 (여러 개를 쉼표로): no_tags 태그 없음, no_caption 설명 없음 (AI 설명도 사람이 쓴 설명도 없음),
+    # no_ai AI 이미지 분석 결과(caption) 없음 (사람이 쓴 설명·오류 난 미완료 사진은 포함),
     # duplicate 같은 사진이 여러 곳에 있음, similar 비슷한 사진이 있음, no_date 촬영일 없음, sensitive 민감 사진
     for cond in (c.strip() for c in (a.get("has") or "").split(",")):
         if not cond:
@@ -554,6 +555,9 @@ def _filters(ignore_year=False, conn=None, cfg=None):
         elif cond == "no_caption":
             where.append("NOT EXISTS (SELECT 1 FROM photo_ai ai WHERE ai.sha256 = p.sha256 AND ai.caption IS NOT NULL) "
                          "AND NOT EXISTS (SELECT 1 FROM photo_flags fn WHERE fn.sha256 = p.sha256 AND TRIM(COALESCE(fn.note, '')) != '')")
+        elif cond == "no_ai":
+            # AI 이미지 분석(caption)이 없는 사진만. 오류로 caption 이 NULL 인 미완료 행·사람이 쓴 메모만 있는 사진도 포함됩니다
+            where.append("NOT EXISTS (SELECT 1 FROM photo_ai ai WHERE ai.sha256 = p.sha256 AND ai.caption IS NOT NULL)")
         elif cond == "duplicate":
             where.append("(SELECT COUNT(*) FROM photo_files fd WHERE fd.photo_id = p.id AND fd.missing = 0) > 1")
         elif cond == "similar":
