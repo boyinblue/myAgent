@@ -63,6 +63,11 @@ AUTO_SCAN_ENV = "DASHBOARD_FACE_AUTO_SCAN"
 AUTO_SCAN_COOLDOWN_ENV = "DASHBOARD_FACE_AUTO_SCAN_COOLDOWN"
 AUTO_SCAN_COOLDOWN_SECONDS = 300
 AUTO_SCAN_CONTINUOUS_ENV = "DASHBOARD_FACE_AUTO_CONTINUOUS"   # 0 이면 자동 스캔 한 묶음 뒤 쿨다운만큼 쉼
+# 연속 처리 중에는 무거운 자동 묶기(순수 파이썬, 미분류 얼굴 수천 개면 10분 이상)를 묶음마다 하지 않고
+# 배경 스레드에서 이 간격마다 한 번만 합니다 (대기 사진을 다 처리하면 바로 한 번).
+AUTO_CLUSTER_INTERVAL_SECONDS = 1800
+_cluster_lock = threading.Lock()
+_cluster_state = {"running": False, "last_at": 0.0, "thread": None}
 AUTO_SCAN_SOURCE = "pixel"
 INTERNAL_AUTO_SCAN_PATH = "/internal/faces/auto-scan"
 _PROXY_HEADERS = ("X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "Forwarded", "X-Real-IP")
@@ -128,6 +133,12 @@ def reset_auto_scan_state():
     with _AUTO_LOCK:
         _auto_scan_state.update({"last_attempt_at": 0.0, "last_started_at": 0.0,
                                  "last_reason": None, "last_message": ""})
+    with _cluster_lock:
+        thread = _cluster_state.get("thread")
+    if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+        thread.join(timeout=5)
+    with _cluster_lock:
+        _cluster_state.update({"running": False, "last_at": 0.0, "thread": None})
 
 
 def _on_scan_progress(info):
@@ -200,6 +211,35 @@ def _auto_cluster_after_scan(faces_found):
         conn.close()
 
 
+def _schedule_background_cluster(faces_found, force=False):
+    """자동 묶기를 배경 스레드로 돌립니다 (스캔은 기다리지 않고 다음 묶음으로). 상태 문구 꼬리를 돌려줍니다."""
+    now = time.time()
+    with _cluster_lock:
+        if _cluster_state["running"]:
+            return " · 그룹 묶기는 배경에서 진행 중"
+        last = float(_cluster_state.get("last_at") or 0.0)
+        if not force and last and now - last < AUTO_CLUSTER_INTERVAL_SECONDS:
+            return " · 그룹 묶기는 나중에 한꺼번에"
+        _cluster_state["running"] = True
+
+    def run():
+        try:
+            _auto_cluster_after_scan(faces_found)
+        except Exception:
+            pass
+        finally:
+            with _cluster_lock:
+                _cluster_state["running"] = False
+                _cluster_state["last_at"] = time.time()
+            _invalidate()
+
+    worker = threading.Thread(target=run, name="face-cluster", daemon=True)
+    with _cluster_lock:
+        _cluster_state["thread"] = worker
+    worker.start()
+    return " · 그룹 묶기는 배경에서 진행 중"
+
+
 def auto_scan_continuous():
     """자동 출근으로 시작한 스캔이 정상으로 끝나면 쉬지 않고 바로 다음 묶음을 이어 갈지 (기본 켬)."""
     raw = str(os.environ.get(AUTO_SCAN_CONTINUOUS_ENV, "") or "").strip().lower()
@@ -207,9 +247,7 @@ def auto_scan_continuous():
 
 
 def _continue_auto_scan():
-    """쿨다운을 풀고 사무실 자동 출근 워처에 지금 바로 한 번 더 점검하라고 알립니다."""
-    with _AUTO_LOCK:
-        _auto_scan_state["last_attempt_at"] = 0.0
+    """사무실 자동 출근 워처에 지금 바로 한 번 더 점검하라고 알립니다 (쿨다운은 워커가 이미 풀어 둠)."""
     try:
         import office   # office 는 faces 를 import 하므로 함수 안에서 가져옴
         office.request_auto_dispatch_tick()
@@ -239,13 +277,17 @@ def _scan_worker(limit, only_people, redo, auto=False):
                          faces_found=faces, matched=matched, errors=failed, stopped=True,
                          last_error=err, last_message=message)
         else:
-            cluster_res = None
-            try:
-                cluster_res = _auto_cluster_after_scan(faces)
-            except Exception:
-                cluster_res = None   # 자동 묶기 실패는 스캔 결과를 망치지 않습니다
-            clusters = int((cluster_res or {}).get("cluster_count") or 0)
-            cluster_note = f" · {clusters}개 그룹으로 묶음" if clusters > 0 else ""
+            if auto and auto_scan_continuous():
+                # 연속 처리: 묶기는 배경에서 가끔만, 대기분을 다 끝냈으면(묶음을 다 못 채움) 바로 한 번
+                cluster_note = _schedule_background_cluster(faces, force=(limit <= 0 or scanned < limit))
+            else:
+                cluster_res = None
+                try:
+                    cluster_res = _auto_cluster_after_scan(faces)
+                except Exception:
+                    cluster_res = None   # 자동 묶기 실패는 스캔 결과를 망치지 않습니다
+                clusters = int((cluster_res or {}).get("cluster_count") or 0)
+                cluster_note = f" · {clusters}개 그룹으로 묶음" if clusters > 0 else ""
             if scanned == 0 and failed == 0:
                 if only_people:
                     message = "새로 스캔할 사진이 없습니다. '인물 사진 우선'을 끄고 다시 시도해 보세요."
@@ -260,11 +302,15 @@ def _scan_worker(limit, only_people, redo, auto=False):
                 if matched:
                     message += f" (자동 일치 {matched}개)"
                 message += cluster_note
+                # 자동 출근 스캔이 (전부 실패하지 않고) 잘 끝났으면 쉬지 않고 다음 묶음으로 —
+                # '끝남' 으로 바꾸기 전에 쿨다운부터 풀어, 그 사이 점검이 쿨다운에 걸리지 않게 합니다
+                chain = bool(auto and scanned > 0 and failed < scanned and auto_scan_continuous())
+                if chain:
+                    with _AUTO_LOCK:
+                        _auto_scan_state["last_attempt_at"] = 0.0
                 _scan_update(running=False, finished_at=pix.now_iso(), done=scanned, total=total,
                              faces_found=faces, matched=matched, errors=failed, stopped=False,
                              last_error=None, last_message=message)
-                # 자동 출근 스캔이 (전부 실패하지 않고) 잘 끝났으면 쉬지 않고 다음 묶음으로
-                chain = bool(auto and scanned > 0 and failed < scanned and auto_scan_continuous())
     except Exception as exc:
         message = f"{type(exc).__name__}: {exc}"
         _scan_update(running=False, finished_at=pix.now_iso(), stopped=True,
@@ -1239,10 +1285,16 @@ def auto_trigger_face_scan(source=AUTO_SCAN_SOURCE, photo_ids=None, reason="", a
             return out
 
         scan_limit = SCAN_DEFAULT_LIMIT if limit is None else limit
+        # 시도 시각은 스캔 스레드를 띄우기 전에 남깁니다 — 스캔이 아주 빨리 끝나 연속 처리로 쿨다운을
+        # 풀어 둔 뒤에 이 기록이 덮어써 다시 쿨다운이 걸리는 일이 없게
+        _record_auto_attempt("starting", "얼굴 스캔을 시작하는 중")
         status, payload = _begin_face_scan(scan_limit, only_people is not False, False, engine=engine, auto=True)
         if status == 202:
             message = "인물 사진이 도착해 얼굴 스캔을 자동으로 시작했습니다."
-            _record_auto_attempt("started", message, started=True)
+            with _AUTO_LOCK:
+                _auto_scan_state["last_reason"] = "started"
+                _auto_scan_state["last_message"] = message
+                _auto_scan_state["last_started_at"] = time.time()
             # 3D 사무실에 Pixel → Face 전달 애니메이션을 남깁니다 (office 는 faces 를 import 하므로 함수 안에서 가져옴)
             ids = _clean_photo_ids(photo_ids)
             try:

@@ -195,6 +195,35 @@ class AutoDispatchTickTest(AutoDispatchTestBase):
             self.assertEqual(again["dispatched"], "face")                 # 쉬지 않고 다음 묶음
             self.wait_scan_finished()
 
+    def test_continuous_scan_clusters_in_background_and_throttles(self):
+        for i in range(3):
+            self.add_photo(f"{i}" * 64, person=True)
+
+        def full_batch(limit, only_people, redo, progress, log):
+            return {"scanned": limit, "faces": 2, "matched": 0, "failed": 0, "no_source": 0, "stopped": False}
+
+        with mock.patch.object(faces_api, "_auto_cluster_after_scan", return_value={"cluster_count": 1}) as cl, \
+             mock.patch.object(faces_api, "_execute_scan", side_effect=full_batch):
+            office.run_auto_dispatch_tick()
+            st = self.wait_scan_finished()
+            self.assertIn("배경", st["last_message"])           # 스캔은 묶기를 기다리지 않고 끝남
+            faces_api._cluster_state["thread"].join(timeout=3)
+            self.assertEqual(cl.call_count, 1)                   # 처음엔 바로 한 번
+
+            office.run_auto_dispatch_tick()                      # 30분 안의 다음 묶음은 묶기 건너뜀
+            st = self.wait_scan_finished()
+            self.assertIn("나중에", st["last_message"])
+            self.assertEqual(cl.call_count, 1)
+
+        # 대기분을 다 끝낸 묶음(50장을 못 채움)은 간격과 상관없이 바로 묶기
+        with mock.patch.object(faces_api, "_auto_cluster_after_scan", return_value={"cluster_count": 1}) as cl, \
+             mock.patch.object(faces_api, "_execute_scan", side_effect=self.fast_execute()):
+            res = office.run_auto_dispatch_tick()
+            self.assertTrue(res["face"]["started"], res)          # 묶음이 끝나자마자 쿨다운 없이 다음 묶음
+            self.wait_scan_finished()
+            faces_api._cluster_state["thread"].join(timeout=3)
+            self.assertEqual(cl.call_count, 1)
+
     def test_manual_or_failed_scan_does_not_chain_and_opt_out_keeps_cooldown(self):
         self.add_photo("a" * 64, person=True)
         office._tick_now_event.clear()
