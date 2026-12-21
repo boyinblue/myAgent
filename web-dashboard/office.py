@@ -41,6 +41,7 @@ import photo_index as pix
 import photo_share
 import photo_stt
 import photos
+import wol
 import iphone_usb
 
 NAP_SECONDS = 5 * 60       # 작업이 끝난 뒤 자리에서 자는 시간
@@ -895,9 +896,12 @@ SCRIBE_AUTO_COOLDOWN_ENV = "DASHBOARD_SCRIBE_AUTO_COOLDOWN"
 SCRIBE_AUTO_COOLDOWN_SECONDS = 300
 SCRIBE_REACHABLE_TIMEOUT = 1.5             # llm-dashboard PC가 잠들어 있으면 빨리 포기
 FACE_DISPATCH_LIMIT = 50                   # 자동 출근 시 한 번에 스캔할 최대 사진 수
+FACE_AUTO_WAKE_ENV = "DASHBOARD_FACE_AUTO_WAKE"
+FACE_WAKE_COOLDOWN_ENV = "DASHBOARD_FACE_WAKE_COOLDOWN"
+FACE_WAKE_COOLDOWN_SECONDS = 1800          # 얼굴 엔진 PC 를 깨우는 매직 패킷은 30분에 한 번만
 
 _auto_dispatch_tick_lock = threading.Lock()   # 틱 점검 중복 실행 방지
-_auto_dispatch_state = {"last_tick_at": 0.0, "last_scribe_started_at": 0.0}
+_auto_dispatch_state = {"last_tick_at": 0.0, "last_scribe_started_at": 0.0, "last_face_wake_at": 0.0}
 _watcher_lock = threading.Lock()
 _watcher_thread = None
 _watcher_stop_event = None
@@ -964,7 +968,44 @@ def scribe_auto_cooldown():
 def reset_auto_dispatch_state():
     """테스트용: 자동 출근 워처의 쿨다운·마지막 점검 기록을 처음으로 되돌립니다."""
     with _auto_dispatch_tick_lock:
-        _auto_dispatch_state.update({"last_tick_at": 0.0, "last_scribe_started_at": 0.0})
+        _auto_dispatch_state.update({"last_tick_at": 0.0, "last_scribe_started_at": 0.0, "last_face_wake_at": 0.0})
+
+
+def face_auto_wake_enabled():
+    """대기 인물 사진이 있는데 얼굴 엔진 PC 가 꺼져 있으면 깨울지. DASHBOARD_FACE_AUTO_WAKE=0 이면 끔."""
+    return _env_flag_enabled(FACE_AUTO_WAKE_ENV, True)
+
+
+def face_wake_cooldown():
+    return _env_float(FACE_WAKE_COOLDOWN_ENV, FACE_WAKE_COOLDOWN_SECONDS, 0.0)
+
+
+def _wake_pc_for_face():
+    """얼굴 엔진(llm-dashboard PC)에 연결되지 않을 때 Wake-on-LAN 매직 패킷을 한 번 보냅니다.
+
+    기다리지 않습니다 — PC 가 켜지면 다음 점검(쿨다운 뒤)에서 Face 가 출근합니다.
+    돌려줌: {"sent": bool, "reason": "sent"|"disabled"|"not_configured"|"cooldown"|"error", ...}
+    """
+    if not face_auto_wake_enabled():
+        return {"sent": False, "reason": "disabled"}
+    try:
+        cfg = wol.load_wol_config()
+    except Exception as exc:
+        return {"sent": False, "reason": "error", "message": f"{type(exc).__name__}: {exc}"}
+    if not wol.is_configured(cfg):
+        return {"sent": False, "reason": "not_configured"}
+    now = time.time()
+    last = float(_auto_dispatch_state.get("last_face_wake_at") or 0.0)
+    cooldown = face_wake_cooldown()
+    if last and cooldown > 0 and now - last < cooldown:
+        return {"sent": False, "reason": "cooldown", "retry_after": max(1, int(cooldown - (now - last)))}
+    try:
+        wol.wake_now(cfg=cfg)
+    except Exception as exc:
+        return {"sent": False, "reason": "error", "message": f"{type(exc).__name__}: {exc}"}
+    _auto_dispatch_state["last_face_wake_at"] = now
+    print("[*] 얼굴 스캔 대기 사진이 있어 PC(llm-dashboard)를 Wake-on-LAN 으로 깨웠습니다", flush=True)
+    return {"sent": True, "reason": "sent"}
 
 
 def _pending_person_photo_rows(conn):
@@ -1019,6 +1060,9 @@ def _auto_dispatch_face(app=None):
                message=res.get("message") or "")
     if res.get("retry_after") is not None:
         out["retry_after"] = res.get("retry_after")
+    if out["reason"] == "engine_unreachable":
+        # PC 가 꺼져 있으면 깨워 둡니다. 얼굴 스캔 쿨다운(기본 5분) 뒤 다음 점검에서 출근합니다.
+        out["wake"] = _wake_pc_for_face()
     return out
 
 

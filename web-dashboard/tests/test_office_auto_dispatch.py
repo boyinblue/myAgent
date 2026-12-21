@@ -33,6 +33,8 @@ import photo_stt  # noqa: E402
 
 ENGINE_OK = {"reachable": True, "available": True, "loaded": True, "model": "buffalo_l",
              "providers": ["CUDAExecutionProvider", "CPUExecutionProvider"]}
+WOL_CFG = {"enabled": True, "mac": "AA:BB:CC:DD:EE:FF", "broadcast": "10.0.0.255", "port": 9,
+           "wait_seconds": 45}
 STT_CFG = {"base_url": "http://127.0.0.1:8770/v1", "token": "t" * 32, "skip_sensitive": False,
            "stt_model": "whisper-large-v3-turbo", "stt_language": "ko"}
 
@@ -63,7 +65,8 @@ class AutoDispatchTestBase(unittest.TestCase):
         self.addCleanup(env.stop)
         for name in (office.AUTO_DISPATCH_ENV, office.AUTO_DISPATCH_INTERVAL_ENV, office.AUTO_DISPATCH_DELAY_ENV,
                      office.SCRIBE_AUTO_START_ENV, office.SCRIBE_AUTO_COOLDOWN_ENV,
-                     faces_api.AUTO_SCAN_ENV, faces_api.AUTO_SCAN_COOLDOWN_ENV):
+                     faces_api.AUTO_SCAN_ENV, faces_api.AUTO_SCAN_COOLDOWN_ENV,
+                     office.FACE_AUTO_WAKE_ENV, office.FACE_WAKE_COOLDOWN_ENV):
             os.environ.pop(name, None)
 
         self.stt_locked = False
@@ -85,6 +88,8 @@ class AutoDispatchTestBase(unittest.TestCase):
             mock.patch.object(photo_stt, "start_background", return_value="process"),
             mock.patch.object(pf, "remote_engine_status", return_value=dict(ENGINE_OK)),
             mock.patch.object(pf, "FACE_SCAN_STATE", Path(self.tmp.name) / "photo_faces_scanned.json"),
+            mock.patch.object(office.wol, "load_wol_config", return_value=dict(WOL_CFG)),
+            mock.patch.object(office.wol, "wake_now", return_value={"mac": WOL_CFG["mac"]}),
         ]
         for p in patches:
             p.start()
@@ -291,6 +296,41 @@ class AutoDispatchTickTest(AutoDispatchTestBase):
         self.assertEqual(res["scribe"]["count"], 1)
         reach.assert_called_once()
         stt_start.assert_not_called()
+
+    def test_face_wakes_pc_when_engine_unreachable_with_backlog(self):
+        self.add_photo("d" * 64, person=True)
+        unreachable = {"reachable": False, "available": False, "loaded": False, "error": "연결하지 못했습니다"}
+        with mock.patch.object(pf, "remote_engine_status", return_value=unreachable), \
+             mock.patch.object(office.wol, "wake_now") as wake:
+            res = office.run_auto_dispatch_tick()
+            self.assertEqual(res["face"]["reason"], "engine_unreachable")
+            self.assertEqual(res["face"]["wake"], {"sent": True, "reason": "sent"})
+            wake.assert_called_once()
+
+            # 30분 안에는 다시 보내지 않음 (얼굴 스캔 쿨다운도 풀어 둔 상태로 확인)
+            faces_api.reset_auto_scan_state()
+            res = office.run_auto_dispatch_tick()
+            self.assertEqual(res["face"]["wake"]["reason"], "cooldown")
+            wake.assert_called_once()
+
+    def test_face_wake_skipped_when_disabled_or_unconfigured_or_no_backlog(self):
+        unreachable = {"reachable": False, "available": False, "loaded": False, "error": "x"}
+        with mock.patch.object(pf, "remote_engine_status", return_value=unreachable), \
+             mock.patch.object(office.wol, "wake_now") as wake:
+            res = office.run_auto_dispatch_tick()                     # 대기 사진 없음 → 깨우지 않음
+            self.assertEqual(res["face"]["reason"], "no_work")
+            self.assertNotIn("wake", res["face"])
+
+            self.add_photo("e" * 64, person=True)
+            with mock.patch.dict(os.environ, {office.FACE_AUTO_WAKE_ENV: "0"}):
+                res = office.run_auto_dispatch_tick()
+            self.assertEqual(res["face"]["wake"]["reason"], "disabled")
+
+            faces_api.reset_auto_scan_state()
+            with mock.patch.object(office.wol, "load_wol_config", return_value=dict(WOL_CFG, mac="")):
+                res = office.run_auto_dispatch_tick()
+            self.assertEqual(res["face"]["wake"]["reason"], "not_configured")
+            wake.assert_not_called()
 
     def test_opt_out_envs_disable_dispatch(self):
         self.add_photo("a" * 64, person=True)
