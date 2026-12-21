@@ -66,6 +66,16 @@ def _fn(name):
 
 
 _REAL_SYNTH = dm.synthesize_music
+_FIXED_NOW = datetime(2026, 12, 21, 8, 0, 5, tzinfo=KST)
+
+
+def _fixed_now(now=None):
+    """테스트용 고정 현재 시각 — 실제 날짜가 바뀌어도 상태 API 가 TODAY(2026-12-21) 기준으로 보이게."""
+    if now is None:
+        return _FIXED_NOW
+    if now.tzinfo is None:
+        return now.replace(tzinfo=KST)
+    return now.astimezone(KST)
 
 
 class _DailyMemoryBase(unittest.TestCase):
@@ -94,6 +104,8 @@ class _DailyMemoryBase(unittest.TestCase):
             mock.patch.object(dm, "MUSIC_DIR", self.root / "music"),
             mock.patch.object(dm, "synthesize_music", side_effect=self._fake_synth),
             mock.patch.object(dm, "stop_watcher"),
+            # 실제 오늘 날짜(now=None)에 기대는 상태 API 도 고정 날짜(TODAY) 기준으로 검사합니다
+            mock.patch.object(dm, "_now_kst", side_effect=_fixed_now),
         ]
         for p in patchers:
             p.start()

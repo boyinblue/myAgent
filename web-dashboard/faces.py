@@ -11,7 +11,7 @@
   얼굴 전체 목록(bbox·사진 번호·촬영일·파일·검출 점수·사진 방향 크기)을 돌려줍니다.
 - 클러스터링·임베딩 계산은 tools/photo_faces.py 의 순수 파이썬 구현을 그대로 씁니다.
 - Pixel(tools/photo_ai.py)이 사람 사진 분석을 마치면 /internal/faces/auto-scan(로컬 전용)을 불러
-  Face 가 스스로 출근합니다 (auto_trigger_face_scan · 쿨다운 300초 · DASHBOARD_FACE_AUTO_SCAN=0 이면 꺼짐).
+  Face 가 스스로 출근합니다 (auto_trigger_face_scan · 쿨다운 60초 · DASHBOARD_FACE_AUTO_SCAN=0 이면 꺼짐).
 """
 
 import io
@@ -58,10 +58,11 @@ SCAN_MAX_LIMIT = 50000
 
 # Pixel(tools/photo_ai.py)이 사람 사진 분석을 마치면 Face 가 스스로 출근합니다.
 # - DASHBOARD_FACE_AUTO_SCAN=0 으로 끌 수 있고, TESTING·단위 테스트 실행 중에는 스레드를 띄우지 않습니다.
-# - 사진이 한 장씩 들어와도 GPU 를 계속 붙잡지 않도록 자동 출근 사이에 쿨다운(기본 300초)을 둡니다.
+# - 자동 출근 사이의 쿨다운(기본 60초)은 실패·건너뜀 뒤 잠깐 쉬는 용도입니다.
+#   연속 처리(기본 켬)로 한 묶음이 잘 끝나면 쿨다운을 풀고 바로 다음 묶음으로 이어 갑니다.
 AUTO_SCAN_ENV = "DASHBOARD_FACE_AUTO_SCAN"
 AUTO_SCAN_COOLDOWN_ENV = "DASHBOARD_FACE_AUTO_SCAN_COOLDOWN"
-AUTO_SCAN_COOLDOWN_SECONDS = 300
+AUTO_SCAN_COOLDOWN_SECONDS = 60
 AUTO_SCAN_CONTINUOUS_ENV = "DASHBOARD_FACE_AUTO_CONTINUOUS"   # 0 이면 자동 스캔 한 묶음 뒤 쿨다운만큼 쉼
 # 연속 처리 중에는 무거운 자동 묶기(순수 파이썬, 미분류 얼굴 수천 개면 10분 이상)를 묶음마다 하지 않고
 # 배경 스레드에서 이 간격마다 한 번만 합니다 (대기 사진을 다 처리하면 바로 한 번).
@@ -1240,7 +1241,7 @@ def auto_trigger_face_scan(source=AUTO_SCAN_SOURCE, photo_ids=None, reason="", a
     건너뛰는 경우(모두 예외 없이 결과 dict 로 돌려줍니다):
       - DASHBOARD_FACE_AUTO_SCAN=0 · TESTING · 단위 테스트 실행 중 → reason="disabled"
       - 이미 얼굴 스캔이 진행 중 → reason="already_running"
-      - 쿨다운(기본 300초) 안 → reason="cooldown" (엔진에 묻지도 않고 바로 돌려줌)
+      - 쿨다운(기본 60초) 안 → reason="cooldown" (엔진에 묻지도 않고 바로 돌려줌)
       - photo index DB 없음 → reason="no_db"
       - llm-dashboard 연결 불가 / InsightFace 없음 / 모델 로드 오류 → reason=engine_unreachable·engine_unavailable·engine_error
     돌려줌: {"started": bool, "reason": str, "message": str, ...}

@@ -578,7 +578,7 @@ class FaceAutoScanTest(OfficeFaceTestBase):
         self.assertTrue(auto["last_started_at"])
         self.assertTrue(auto["last_attempt_at"])
         self.assertGreater(auto["cooldown_remaining"], 0)
-        self.assertEqual(auto["cooldown_seconds"], 300)
+        self.assertEqual(auto["cooldown_seconds"], 60)   # 2026-12-22 가속: Face 자동 스캔 쿨다운 기본 60초
 
     def test_skips_when_already_running(self):
         self.allow_auto_scan()
@@ -798,7 +798,8 @@ class FaceAutoScanTest(OfficeFaceTestBase):
             return {"caption": "바다 풍경", "tags": ["풍경"], "has_person": False}
 
         stats = {"done": 0, "person_ids": []}
-        args = SimpleNamespace(verbose=False)
+        # 직렬 경로 확인 — 병렬(기본 동시 2)은 test_pipeline_parallel 에서 따로 시험합니다
+        args = SimpleNamespace(verbose=False, concurrency=1)
         with mock.patch.object(photo_ai.pix, "_connected_roots", return_value=[]), \
              mock.patch.object(photo_ai.pix, "_find_source",
                                side_effect=lambda conn, roots, pid: Path(f"/tmp/img{pid}.jpg")), \

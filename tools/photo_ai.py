@@ -17,10 +17,14 @@
 - AI 로 만든 이미지·동영상이면 키워드에 'AI생성' 이 붙습니다 (EXIF Software·XMP 에 ComfyUI·Stable Diffusion
   같은 도구 이름이 남아 있으면 모델이 빠뜨려도 반드시 붙입니다).
 - AI 가 민감 표시를 붙인 일은 자동 처리 기록(photo_auto_log, logs/photo_auto.log)에 남습니다.
+- 병렬 분석(analyze concurrency, 기본 2 · config.json photo_ai.concurrency · --concurrency):
+  로컬 LLM Dashboard 일 때만 기본 2 로 Pi 이미지 준비와 원격 요청을 프리페치(ThreadPoolExecutor)합니다.
+  Gemini 는 rate limit 에 민감해 항상 1(직렬)입니다. SQLite 쓰기·stats·person_ids 는 메인 스레드에서만 합니다.
+  concurrency=1 이면 예전처럼 한 장씩 직렬로 처리합니다.
 
 사용법:
     python tools/photo_ai.py models                      # LLM Dashboard 모델 목록과 상태
-    python tools/photo_ai.py analyze [--limit N] [--model M] [--type image|video] [--retry-errors] [--redo] [--rehint]
+    python tools/photo_ai.py analyze [--limit N] [--model M] [--type image|video] [--retry-errors] [--redo] [--rehint] [--concurrency 2]
     (실패한 사진은 하루 뒤 analyze 때 다시 시도합니다. --retry-errors 는 바로 다시)
     python tools/photo_ai.py one <photo_id>              # 사진 하나 분석해 결과 출력 (시험용)
     python tools/photo_ai.py stats                       # 분석 진행 상황
@@ -43,6 +47,8 @@ import sqlite3
 import subprocess
 import sys
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
@@ -77,7 +83,11 @@ DEFAULTS = {
     "use_hints": True,      # 폴더·파일 이름, 사람이 쓴 설명을 참고 정보로 함께 보냄
     "gemini_models": ["gemini-3.8-flash", "gemini-flash-lite-latest"],   # 대시보드의 '제미나이에게 물어보기'. 앞에서부터 시도
     "gemini_max_side": 1536,   # 간판·지형지물로 위치를 알아볼 수 있게 조금 크게
+    "concurrency": None,    # 동시에 분석할 사진 수 — 비우면 자동 (로컬 LLM Dashboard 2, Gemini 1)
 }
+DEFAULT_CONCURRENCY = 2     # 로컬 LLM Dashboard 일 때 기본 동시 분석 수 (1 = 예전처럼 한 장씩)
+GEMINI_CONCURRENCY = 1      # Gemini 는 rate limit 에 민감해 항상 한 장씩
+MAX_CONCURRENCY = 8         # Pi·PC 가 감당할 수 있는 상한
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 MAX_COMMENT_LEN = 1000
 GEMINI = "gemini"   # analyze_photo 의 model 에 넣으면 Gemini 에 물어봅니다
@@ -487,6 +497,13 @@ class LLMError(Exception):
         super().__init__(msg)
         self.fatal = fatal
         self.retry = retry  # 연결 끊김: PC 가 잠깐 잠들었거나 재시작 중일 수 있어 기다렸다 다시 시도
+
+
+class ImagePrepareError(LLMError):
+    """사진 파일을 읽지 못함 — 사진 탓이므로 실패로 기록하고 다음 사진으로."""
+
+    def __init__(self, msg):
+        super().__init__(msg)
 
 
 # ---------------------------------------------------------------- 설정·연결
@@ -1070,33 +1087,57 @@ def photo_ai_info(conn, sha256):
     }
 
 
-def analyze_photo(conn, cfg, photo_id, src, model, comment=None):
-    """사진 하나를 분석해 기록하고 결과 dict 를 돌려줍니다. 실패하면 기록 후 LLMError 를 다시 올립니다.
-    comment: 사용자 의견. None 이면 전에 준 의견을 다시 쓰고(--redo 로 한꺼번에 다시 분석할 때), 빈 글자면 의견 없이 분석합니다."""
+def _prepare_analyze_job(conn, cfg, photo_id, src, model, comment=None):
+    """메인 스레드 전용: 사진 한 장 분석에 필요한 DB 정보(sha256·회전·참고 정보)를 읽어 job dict 로 만듭니다."""
     row = conn.execute(f"SELECT p.sha256, {_ROTATION_SQL} AS rotation FROM photos p WHERE p.id = ?", (photo_id,)).fetchone()
-    previous = photo_ai_info(conn, row["sha256"]) or {}
+    sha = row["sha256"]
+    previous = photo_ai_info(conn, sha) or {}
     if comment is None:
         comment = previous.get("comment")
     comment = (comment or "").strip()[:MAX_COMMENT_LEN]
     want_location = model == GEMINI or bool(comment)
-    try:
-        jpeg = prepare_image(src, int(cfg["gemini_max_side" if model == GEMINI else "max_side"]), row["rotation"])
-    except Exception as exc:
-        err = f"이미지를 읽지 못했습니다: {type(exc).__name__}: {exc}"
-        save_result(conn, row["sha256"], model, error=err, photo_id=photo_id)
-        raise LLMError(err)
     hints = photo_hints(conn, photo_id, with_gps=want_location) if cfg.get("use_hints", True) else []
+    return {"photo_id": photo_id, "sha256": sha, "src": src, "rotation": int(row["rotation"] or 0),
+            "previous": previous, "comment": comment, "want_location": want_location, "hints": hints}
+
+
+def _analyze_job_remote(cfg, model, job):
+    """워커 스레드: Pi 이미지 준비(리사이즈)와 원격 LLM 요청만 합니다. SQLite·파일 기록은 건드리지 않습니다."""
+    max_side = int(cfg["gemini_max_side" if model == GEMINI else "max_side"])
     try:
-        result = analyze_bytes(cfg, model, jpeg, hints, comment, previous, want_location, ref=f"photo:{photo_id}")
-        result.update(hints=hints, comment=comment)
-    except LLMError as exc:
-        if not exc.fatal:   # 서버·설정 문제는 사진 탓이 아니니 기록하지 않음 (다음에 다시 시도)
-            save_result(conn, row["sha256"], model, error=str(exc), photo_id=photo_id)
-        raise
-    # EXIF Software·XMP 에 AI 생성 도구 이름이 남아 있으면 모델이 빠뜨려도 'AI생성' 태그를 넣습니다
-    result["tags"] = with_ai_tag(result["tags"], ai_generated_evidence(conn, photo_id), cfg["max_tags"])
-    save_result(conn, row["sha256"], result["model"], result, photo_id=photo_id)
+        jpeg = prepare_image(job["src"], max_side, job["rotation"])
+    except Exception as exc:
+        raise ImagePrepareError(f"이미지를 읽지 못했습니다: {type(exc).__name__}: {exc}")
+    result = analyze_bytes(cfg, model, jpeg, job["hints"], job["comment"], job["previous"],
+                           job["want_location"], ref=f"photo:{job['photo_id']}")
+    result.update(hints=job["hints"], comment=job["comment"])
     return result
+
+
+def _record_analyze_failure(conn, model, job, exc):
+    """메인 스레드: 분석 실패를 DB 에 기록합니다. fatal(서버·설정 문제)은 사진 탓이 아니니 남기지 않습니다."""
+    if isinstance(exc, ImagePrepareError) or not getattr(exc, "fatal", False):
+        save_result(conn, job["sha256"], model, error=str(exc), photo_id=job["photo_id"])
+
+
+def _save_analyze_success(conn, cfg, job, result):
+    """메인 스레드: AI 생성 태그를 보탬하고 분석 결과를 DB 에 저장합니다."""
+    # EXIF Software·XMP 에 AI 생성 도구 이름이 남아 있으면 모델이 빠뜨려도 'AI생성' 태그를 넣습니다
+    result["tags"] = with_ai_tag(result["tags"], ai_generated_evidence(conn, job["photo_id"]), cfg["max_tags"])
+    save_result(conn, job["sha256"], result["model"], result, photo_id=job["photo_id"])
+    return result
+
+
+def analyze_photo(conn, cfg, photo_id, src, model, comment=None):
+    """사진 하나를 분석해 기록하고 결과 dict 를 돌려줍니다. 실패하면 기록 후 LLMError 를 다시 올립니다.
+    comment: 사용자 의견. None 이면 전에 준 의견을 다시 쓰고(--redo 로 한꺼번에 다시 분석할 때), 빈 글자면 의견 없이 분석합니다."""
+    job = _prepare_analyze_job(conn, cfg, photo_id, src, model, comment)
+    try:
+        result = _analyze_job_remote(cfg, model, job)
+    except LLMError as exc:
+        _record_analyze_failure(conn, model, job, exc)
+        raise
+    return _save_analyze_success(conn, cfg, job, result)
 
 
 _ROTATION_SQL = "COALESCE((SELECT fl.rotation FROM photo_flags fl WHERE fl.sha256 = p.sha256), 0)"
@@ -1147,11 +1188,11 @@ RECONNECT_WAIT = 60      # 초
 RECONNECT_TRIES = 30     # 30분 동안 연결이 안 되면 멈춤
 
 
-def _analyze_with_reconnect(conn, cfg, photo_id, src, model):
-    """LLM Dashboard 연결이 끊기면 1분 간격으로 30분까지 기다렸다 같은 사진을 다시 분석합니다."""
+def _retry_on_disconnect(call):
+    """LLM Dashboard 연결이 끊기면 1분 간격으로 30분까지 기다렸다 같은 요청을 다시 합니다."""
     for attempt in range(RECONNECT_TRIES + 1):
         try:
-            return analyze_photo(conn, cfg, photo_id, src, model)
+            return call()
         except LLMError as exc:
             if not exc.retry or attempt == RECONNECT_TRIES:
                 raise
@@ -1159,6 +1200,11 @@ def _analyze_with_reconnect(conn, cfg, photo_id, src, model):
                 print(f"[!] {exc} — {RECONNECT_WAIT}초마다 다시 시도합니다 (최대 {RECONNECT_TRIES * RECONNECT_WAIT // 60}분)", flush=True)
             time.sleep(RECONNECT_WAIT)
     raise AssertionError("unreachable")
+
+
+def _analyze_with_reconnect(conn, cfg, photo_id, src, model):
+    """LLM Dashboard 연결이 끊기면 1분 간격으로 30분까지 기다렸다 같은 사진을 다시 분석합니다."""
+    return _retry_on_disconnect(lambda: analyze_photo(conn, cfg, photo_id, src, model))
 
 
 def start_background():
@@ -1280,9 +1326,39 @@ def cmd_analyze(conn, cfg, pcfg, args):
     handoff_person_photos_to_face(stats, finished=finished)
 
 
+def resolve_concurrency(cfg, args=None, model=None):
+    """한 번에 처리할 사진 수. 우선순위: args.concurrency(--concurrency) → cfg['concurrency'] → 자동.
+    Gemini(model == GEMINI)는 rate limit 에 민감해 항상 1(GEMINI_CONCURRENCY),
+    로컬 LLM Dashboard(base_url 있음)일 때만 기본 2(DEFAULT_CONCURRENCY)입니다. 1 이면 예전처럼 직렬."""
+    if model == GEMINI:
+        return GEMINI_CONCURRENCY
+    raw = getattr(args, "concurrency", None) if args is not None else None
+    if raw is None:
+        raw = (cfg or {}).get("concurrency")
+    if raw is None or str(raw).strip() == "":
+        base = str((cfg or {}).get("base_url") or "").strip()
+        return DEFAULT_CONCURRENCY if base else 1
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = DEFAULT_CONCURRENCY
+    return max(1, min(value, MAX_CONCURRENCY))
+
+
 def _analyze_rows(conn, cfg, pcfg, args, model, rows, stats=None):
-    """rows 를 차례로 분석합니다. 중간에 멈췄으면 False.
-    stats(dict)가 주어지면 done·person_ids(사람 사진 id)를 그 안에 쌓습니다."""
+    """rows 를 분석합니다. 중간에 멈췄으면 False.
+    stats(dict)가 주어지면 done·person_ids(사람 사진 id)를 그 안에 쌓습니다.
+    동시 분석 수(resolve_concurrency)가 1 이면 예전처럼 한 장씩(_analyze_rows_serial),
+    2 이상이면 이미지 준비·원격 요청을 병렬로 미리 해 두되(_analyze_rows_parallel)
+    SQLite 쓰기·stats·person_ids 획득은 메인 스레드에서만 합니다."""
+    concurrency = resolve_concurrency(cfg, args, model)
+    if concurrency <= 1:
+        return _analyze_rows_serial(conn, cfg, pcfg, args, model, rows, stats=stats)
+    return _analyze_rows_parallel(conn, cfg, pcfg, args, model, rows, stats=stats, concurrency=concurrency)
+
+
+def _analyze_rows_serial(conn, cfg, pcfg, args, model, rows, stats=None):
+    """예전과 같은 한 장씩 직렬 분석 (concurrency=1)."""
     print(f"[*] 모델 {model} 로 {len(rows)}장 분석 ({cfg['base_url']})", flush=True)
     roots = pix._connected_roots(pcfg)
     done = failed = no_source = streak = 0
@@ -1322,7 +1398,89 @@ def _analyze_rows(conn, cfg, pcfg, args, model, rows, stats=None):
             left = (len(rows) - n) * el / n
             print(f"[*] {n}/{len(rows)} ({el / n:.1f}초/장, 남은 시간 약 {left / 3600:.1f}시간) "
                   f"완료 {done}, 실패 {failed}, 매체 없음 {no_source}", flush=True)
-    print(f"[+] 분석 끝 ({time.time() - t0:.0f}초): 완료 {done}, 실패 {failed}, 매체 없음 {no_source}")
+    print(f"[+] 분석 끝 ({time.time() - t0:.0f}초): 완료 {done}, 실패 {failed}, 매체 없음 {no_source}", flush=True)
+    return finished
+
+
+def _analyze_rows_parallel(conn, cfg, pcfg, args, model, rows, stats=None, concurrency=DEFAULT_CONCURRENCY):
+    """이미지 준비(Pi)·원격 LLM 요청을 프리페치로 병렬 실행합니다 (기본 동시 2).
+
+    - 워커 스레드는 _prepare_analyze_job 으로 미리 읽어 둔 job 만 받아 prepare_image + analyze_bytes 하고,
+      SQLite 쓰기(_save_analyze_success·_record_analyze_failure)는 메인 스레드에서만 합니다.
+    - 결과는 제출 순서대로 메인 스레드에서 처리해 stats·person_ids 순서와 로그가 직렬과 같게 유지됩니다.
+    - fatal 오류나 연속 실패(STOP_AFTER_CONSECUTIVE_FAILURES)면 새 제출을 멈추고 아직 시작하지 않은 대기를 취소합니다.
+    """
+    print(f"[*] 모델 {model} 로 {len(rows)}장 분석 ({cfg['base_url']}, 동시 {concurrency})", flush=True)
+    roots = pix._connected_roots(pcfg)
+    done = failed = no_source = streak = 0
+    finished = True
+    t0 = time.time()
+    verbose = bool(getattr(args, "verbose", False))
+
+    def worker(job):
+        # 워커 스레드: DB 접근 없는 원격 요청만. 연결이 끊기면 기다렸다 다시 시도합니다.
+        return _retry_on_disconnect(lambda: _analyze_job_remote(cfg, model, job))
+
+    with ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="photo-ai") as pool:
+        pending = deque()   # (row, job, future)
+        next_pos = 0
+        processed = 0
+        stop = False
+        while True:
+            # 창(concurrency)만큼 미리 준비·요청을 제출해 다음 사진을 겹쳐 처리합니다
+            while not stop and len(pending) < concurrency and next_pos < len(rows):
+                r = rows[next_pos]
+                next_pos += 1
+                src = pix._find_source(conn, roots, r["id"])
+                if src is None:
+                    no_source += 1
+                    continue
+                job = _prepare_analyze_job(conn, cfg, r["id"], src, model)
+                set_current(r["id"])
+                pending.append((r, job, pool.submit(worker, job)))
+            if not pending:
+                break
+            r, job, fut = pending.popleft()
+            processed += 1
+            try:
+                result = fut.result()
+            except LLMError as exc:
+                if exc.fatal:
+                    print(f"[!] 중단: {exc}")
+                    finished = False
+                    stop = True
+                    break
+                failed += 1
+                streak += 1
+                _record_analyze_failure(conn, model, job, exc)
+                print(f"[!] {r['id']} ({job['src'].name}): {exc}", flush=True)
+                if streak >= STOP_AFTER_CONSECUTIVE_FAILURES:
+                    print(f"[!] {streak}장 연속 실패해 중단합니다. 모델·서버 상태를 확인하세요.")
+                    finished = False
+                    stop = True
+                    break
+            else:
+                _save_analyze_success(conn, cfg, job, result)
+                done += 1
+                streak = 0
+                if stats is not None:
+                    stats["done"] = int(stats.get("done") or 0) + 1
+                    if (result.get("has_person") is True or _has_person_tag(result.get("tags"))
+                            or _caption_has_person(result.get("caption"))):
+                        stats.setdefault("person_ids", []).append(r["id"])
+                if verbose:
+                    print(f"[+] {r['id']}: {result['caption']} [{', '.join(result['tags'])}]", flush=True)
+            if processed % 20 == 0:
+                el = time.time() - t0
+                left = (len(rows) - processed) * el / processed
+                print(f"[*] {processed}/{len(rows)} ({el / processed:.1f}초/장, 남은 시간 약 {left / 3600:.1f}시간) "
+                      f"완료 {done}, 실패 {failed}, 매체 없음 {no_source}", flush=True)
+        if stop:
+            # 새 작업 제출 중단: 아직 시작하지 않은 대기는 취소하고, 이미 도는 것만 마저 정리합니다
+            for _, _, f in pending:
+                f.cancel()
+            pending.clear()
+    print(f"[+] 분석 끝 ({time.time() - t0:.0f}초): 완료 {done}, 실패 {failed}, 매체 없음 {no_source}", flush=True)
     return finished
 
 
@@ -1705,6 +1863,8 @@ def main():
     p_a.add_argument("--redo", action="store_true", help="이미 분석한 사진도 모두 다시")
     p_a.add_argument("--rehint", action="store_true", help="참고 정보 없이 분석했지만 지금은 참고 정보가 있는 사진만 다시")
     p_a.add_argument("-v", "--verbose", action="store_true", help="사진마다 결과 출력")
+    p_a.add_argument("--concurrency", type=int, default=None,
+                     help=f"동시에 준비·요청할 사진 수 (기본: 로컬 LLM {DEFAULT_CONCURRENCY}, Gemini {GEMINI_CONCURRENCY}, 1 이면 한 장씩)")
     p_one = sub.add_parser("one", help="사진 하나 분석 (시험용)")
     p_one.add_argument("photo_id", type=int)
     p_one.add_argument("--model")

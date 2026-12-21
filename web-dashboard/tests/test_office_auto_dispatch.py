@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""사무실 대기 작업 자동 출근 워처(Face·Scribe) 테스트
+"""사무실 대기 작업 자동 출근 워처(Face·Scribe·Pixel) 테스트
 
-- 미스캔 인물 사진이 있으면 Face 가, 미변환 동영상이 있으면 Scribe 가 자동으로 출근합니다.
-- 한 번 점검(틱)에 최대 한 명만 새로 깨웁니다 (GPU 부담 최소화).
-- 이미 스캔·인식 중이거나 쿨다운·환경변수 옵트아웃·PC 잠듦·대기 0건이면 조용히 건너뜁니다.
+- 미스캔 인물 사진이 있으면 Face 가, 미변환 동영상이 있으면 Scribe 가, 미분석 사진이 있으면 Pixel 이 자동으로 출근합니다.
+- 한 번 점검(틱)에 최대 한 명만 새로 깨웁니다 (GPU 부담 최소화). 순서는 Face → Scribe → Pixel.
+- 이미 스캔·인식·분석 중이거나 쿨다운·환경변수 옵트아웃·PC 잠듦·대기 0건이면 조용히 건너뜁니다.
 - 워처 스레드는 TESTING / unittest / DASHBOARD_OFFICE_AUTO_DISPATCH=0 이면 띄우지 않습니다.
 
 실행: python3 -m unittest discover -s web-dashboard/tests -v
@@ -37,6 +37,9 @@ WOL_CFG = {"enabled": True, "mac": "AA:BB:CC:DD:EE:FF", "broadcast": "10.0.0.255
            "wait_seconds": 45}
 STT_CFG = {"base_url": "http://127.0.0.1:8770/v1", "token": "t" * 32, "skip_sensitive": False,
            "stt_model": "whisper-large-v3-turbo", "stt_language": "ko"}
+AI_CFG = {"base_url": "http://127.0.0.1:8770/v1", "token": "t" * 32, "skip_sensitive": True,
+          "use_hints": True, "max_tags": 12, "max_side": 1024, "gemini_max_side": 1536,
+          "timeout": 180, "concurrency": None}
 
 
 class AutoDispatchTestBase(unittest.TestCase):
@@ -65,25 +68,33 @@ class AutoDispatchTestBase(unittest.TestCase):
         self.addCleanup(env.stop)
         for name in (office.AUTO_DISPATCH_ENV, office.AUTO_DISPATCH_INTERVAL_ENV, office.AUTO_DISPATCH_DELAY_ENV,
                      office.SCRIBE_AUTO_START_ENV, office.SCRIBE_AUTO_COOLDOWN_ENV,
+                     office.PIXEL_AUTO_START_ENV, office.PIXEL_AUTO_COOLDOWN_ENV,
                      faces_api.AUTO_SCAN_ENV, faces_api.AUTO_SCAN_COOLDOWN_ENV, faces_api.AUTO_SCAN_CONTINUOUS_ENV,
                      office.FACE_AUTO_WAKE_ENV, office.FACE_WAKE_COOLDOWN_ENV):
             os.environ.pop(name, None)
 
         self.stt_locked = False
+        self.ai_locked = False
 
         def fresh_db():
             c = pix.connect(self.db_path)
             return c, {"media": [], "db_path": self.db_path}
 
         def fake_is_locked(path, fallback):
-            return bool(path == photo_stt.STT_LOCK and self.stt_locked)
+            if path == photo_stt.STT_LOCK:
+                return bool(self.stt_locked)
+            if path == photo_ai.AI_LOCK:
+                return bool(self.ai_locked)
+            return False
 
         patches = [
             mock.patch.object(office.photos, "_db", side_effect=fresh_db),
             mock.patch.object(office, "_is_locked", side_effect=fake_is_locked),
             mock.patch.object(office, "_running_under_test_runner", return_value=False),
+            mock.patch.object(office, "_medium_connected", return_value=True),
             mock.patch.object(faces_api, "_running_under_test_runner", return_value=False),
             mock.patch.object(photo_stt, "load_stt_config", return_value=dict(STT_CFG)),
+            mock.patch.object(photo_ai, "load_ai_config", return_value=dict(AI_CFG)),
             mock.patch.object(photo_ai, "llm_host_reachable", return_value=True),
             mock.patch.object(photo_stt, "start_background", return_value="process"),
             mock.patch.object(pf, "remote_engine_status", return_value=dict(ENGINE_OK)),
@@ -115,7 +126,7 @@ class AutoDispatchTestBase(unittest.TestCase):
         self.fail(f"얼굴 스캔이 {timeout}초 안에 끝나지 않았습니다: {faces_api.get_face_scan_state()}")
 
     def add_photo(self, sha, media_type="image", person=False, subtitle=None, error=None,
-                  sensitive=False, hidden=False, missing=0, duration=10):
+                  sensitive=False, hidden=False, missing=0, duration=10, analyzed=True):
         conn = pix.connect(self.db_path)
         try:
             photo_id = conn.execute(
@@ -126,6 +137,10 @@ class AutoDispatchTestBase(unittest.TestCase):
             conn.execute(
                 "INSERT INTO photo_files (photo_id, media_id, rel_path, file_name, missing) VALUES (?, 1, ?, ?, ?)",
                 (photo_id, f"dir/{sha[:8]}.bin", f"{sha[:8]}.bin", missing))
+            if analyzed:
+                # Pixel(이미지 분석) 대기로 세지 않도록 기본은 분석 완료 사진으로 둡니다
+                conn.execute("INSERT INTO photo_ai (sha256, model, caption, analyzed_at) VALUES (?, 'vision', '분석됨', ?)",
+                             (sha, pix.now_iso()))
             if person:
                 conn.execute("INSERT INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'ai')", (sha, "인물"))
             if subtitle is not None:
@@ -169,13 +184,13 @@ class AutoDispatchTickTest(AutoDispatchTestBase):
             self.assertEqual(res["scribe"]["reason"], "face_dispatched")
             trigger.assert_called_once()
             kwargs = trigger.call_args.kwargs
-            self.assertEqual(kwargs["limit"], 50)
+            self.assertEqual(kwargs["limit"], 200)
             self.assertTrue(kwargs["only_people"])
             self.assertEqual(kwargs["reason"], "backlog")
             self.assertEqual(kwargs["photo_ids"], [person_id])
             stt_start.assert_not_called()
             self.wait_scan_finished()
-        self.assertEqual(seen, {"limit": 50, "only_people": True, "redo": False})
+        self.assertEqual(seen, {"limit": 200, "only_people": True, "redo": False})
 
     def test_finished_auto_scan_chains_next_batch_without_cooldown(self):
         self.add_photo("a" * 64, person=True)
@@ -271,6 +286,8 @@ class AutoDispatchTickTest(AutoDispatchTestBase):
         self.assertEqual(res["scribe"]["reason"], "started")
         self.assertTrue(res["scribe"]["checked"])
         self.assertEqual(res["scribe"]["count"], 1)
+        self.assertEqual(res["pixel"]["reason"], "scribe_dispatched")   # 한 틱에 한 명만
+        self.assertFalse(res["pixel"]["checked"])
         stt_start.assert_called_once()
         reach.assert_called_once()
         self.assertEqual(reach.call_args.args[0], STT_CFG["base_url"])
@@ -354,6 +371,9 @@ class AutoDispatchTickTest(AutoDispatchTestBase):
         self.assertEqual(res["scribe"]["reason"], "no_work")
         self.assertTrue(res["scribe"]["checked"])
         self.assertEqual(res["scribe"]["count"], 0)
+        self.assertEqual(res["pixel"]["reason"], "no_work")
+        self.assertTrue(res["pixel"]["checked"])
+        self.assertEqual(res["pixel"]["count"], 0)
         trigger.assert_not_called()
         stt_start.assert_not_called()
         reach.assert_not_called()   # 대기 0건이면 PC 연결도 확인하지 않습니다
@@ -407,18 +427,24 @@ class AutoDispatchTickTest(AutoDispatchTestBase):
     def test_opt_out_envs_disable_dispatch(self):
         self.add_photo("a" * 64, person=True)
         self.add_photo("c" * 64, media_type="video")
-        with mock.patch.dict(os.environ, {faces_api.AUTO_SCAN_ENV: "0", office.SCRIBE_AUTO_START_ENV: "0"}), \
+        self.add_photo("b" * 64, analyzed=False)
+        with mock.patch.dict(os.environ, {faces_api.AUTO_SCAN_ENV: "0", office.SCRIBE_AUTO_START_ENV: "0",
+                                          office.PIXEL_AUTO_START_ENV: "0"}), \
              mock.patch.object(faces_api, "auto_trigger_face_scan") as trigger, \
              mock.patch.object(photo_stt, "start_background") as stt_start, \
+             mock.patch.object(photo_ai, "start_background") as ai_start, \
              mock.patch.object(photo_ai, "llm_host_reachable") as reach:
             res = office.run_auto_dispatch_tick()
         self.assertIsNone(res["dispatched"])
         self.assertEqual(res["face"]["reason"], "disabled")
         self.assertEqual(res["scribe"]["reason"], "disabled")
+        self.assertEqual(res["pixel"]["reason"], "disabled")
         self.assertFalse(res["face"]["checked"])
         self.assertFalse(res["scribe"]["checked"])
+        self.assertFalse(res["pixel"]["checked"])
         trigger.assert_not_called()
         stt_start.assert_not_called()
+        ai_start.assert_not_called()
         reach.assert_not_called()
 
     def test_skips_when_scribe_config_missing_or_broken(self):
@@ -491,15 +517,164 @@ class AutoDispatchTickTest(AutoDispatchTestBase):
         self.assertTrue(res2["scribe"]["started"])
         stt_start2.assert_called_once()
 
+    def test_pixel_triggers_when_unanalyzed_photos_exist(self):
+        self.add_photo("b" * 64, analyzed=False)
+        with mock.patch.object(photo_ai, "start_background", return_value="systemd") as ai_start, \
+             mock.patch.object(photo_ai, "llm_host_reachable", return_value=True) as reach:
+            res = office.run_auto_dispatch_tick()
+        self.assertEqual(res["dispatched"], "pixel")
+        self.assertEqual(res["face"]["reason"], "no_work")
+        self.assertEqual(res["scribe"]["reason"], "no_work")
+        self.assertTrue(res["pixel"]["checked"])
+        self.assertTrue(res["pixel"]["started"])
+        self.assertEqual(res["pixel"]["reason"], "started")
+        self.assertEqual(res["pixel"]["count"], 1)
+        self.assertEqual(res["pixel"]["via"], "systemd")
+        ai_start.assert_called_once()
+        reach.assert_called_once()
+        self.assertEqual(reach.call_args.args[0], AI_CFG["base_url"])
+
+        # Pixel 쿨다운(기본 60초) 안에는 다시 시작하지 않습니다
+        with mock.patch.object(photo_ai, "start_background") as ai_start2, \
+             mock.patch.object(photo_ai, "llm_host_reachable") as reach2:
+            again = office.run_auto_dispatch_tick()
+        self.assertIsNone(again["dispatched"])
+        self.assertEqual(again["pixel"]["reason"], "cooldown")
+        self.assertGreater(again["pixel"]["retry_after"], 0)
+        ai_start2.assert_not_called()
+        reach2.assert_not_called()
+
+    def test_pixel_respects_lock_medium_unreachable_and_config(self):
+        self.add_photo("b" * 64, analyzed=False)
+        # 이미 분석 중이면 세지도 시작하지도 않습니다
+        self.ai_locked = True
+        with mock.patch.object(photo_ai, "start_background") as ai_start:
+            res = office.run_auto_dispatch_tick()
+        self.assertEqual(res["pixel"]["reason"], "already_running")
+        self.assertIsNone(res["pixel"]["count"])
+        ai_start.assert_not_called()
+        self.ai_locked = False
+
+        # Data 디스크가 연결되지 않았으면 쉬는 중 (시작하지 않음)
+        with mock.patch.object(office, "_medium_connected", return_value=False), \
+             mock.patch.object(photo_ai, "start_background") as ai_start2:
+            res2 = office.run_auto_dispatch_tick()
+        self.assertEqual(res2["pixel"]["reason"], "no_medium")
+        ai_start2.assert_not_called()
+
+        # PC 가 잠들어 있으면 건너뜁니다
+        with mock.patch.object(photo_ai, "llm_host_reachable", return_value=False), \
+             mock.patch.object(photo_ai, "start_background") as ai_start3:
+            res3 = office.run_auto_dispatch_tick()
+        self.assertEqual(res3["pixel"]["reason"], "pc_unreachable")
+        self.assertEqual(res3["pixel"]["count"], 1)
+        ai_start3.assert_not_called()
+
+        # base_url 설정이 없으면 not_configured, 설정이 깨졌으면 config_error
+        with mock.patch.object(photo_ai, "load_ai_config", return_value={"base_url": ""}), \
+             mock.patch.object(photo_ai, "start_background") as ai_start4:
+            res4 = office.run_auto_dispatch_tick()
+        self.assertEqual(res4["pixel"]["reason"], "not_configured")
+        self.assertFalse(res4["pixel"]["checked"])
+        ai_start4.assert_not_called()
+        with mock.patch.object(photo_ai, "load_ai_config", side_effect=OSError("config broken")), \
+             mock.patch.object(photo_ai, "start_background") as ai_start5:
+            res5 = office.run_auto_dispatch_tick()
+        self.assertEqual(res5["pixel"]["reason"], "config_error")
+        self.assertIn("OSError", res5["pixel"]["message"])
+        ai_start5.assert_not_called()
+
+    def test_pixel_cooldown_can_be_tuned_and_counts_todo(self):
+        self.add_photo("b" * 64, analyzed=False)
+        self.add_photo("c" * 64, media_type="video", analyzed=False, subtitle="자막 완료")   # Scribe 대기는 아님
+        self.add_photo("d" * 64, analyzed=False, sensitive=True)   # 민감 사진은 skip_sensitive 로 제외
+        office._auto_dispatch_state["last_pixel_started_at"] = time.time()
+        with mock.patch.object(photo_ai, "start_background") as ai_start, \
+             mock.patch.object(photo_ai, "llm_host_reachable") as reach:
+            res = office.run_auto_dispatch_tick()
+        self.assertEqual(res["pixel"]["reason"], "cooldown")
+        self.assertIsNone(res["pixel"]["count"])
+        ai_start.assert_not_called()
+        reach.assert_not_called()
+
+        # DASHBOARD_PIXEL_AUTO_COOLDOWN=0 이면 쿨다운 없이 바로 시작합니다
+        with mock.patch.dict(os.environ, {office.PIXEL_AUTO_COOLDOWN_ENV: "0"}), \
+             mock.patch.object(photo_ai, "start_background", return_value="process") as ai_start2:
+            res2 = office.run_auto_dispatch_tick()
+        self.assertTrue(res2["pixel"]["started"], res2)
+        self.assertEqual(res2["pixel"]["reason"], "started")
+        self.assertEqual(res2["pixel"]["via"], "process")
+        self.assertEqual(res2["pixel"]["count"], 2)   # 영상 대표 장면도 포함, 민감 사진은 제외
+        ai_start2.assert_called_once()
+
+    def test_pixel_auto_enabled_guards(self):
+        fake_app = type("FakeApp", (), {"config": {}})()
+        testing_app = type("TestingApp", (), {"config": {"TESTING": True}})()
+        self.assertTrue(office.pixel_auto_enabled(fake_app))
+        self.assertFalse(office.pixel_auto_enabled(testing_app))
+        with mock.patch.dict(os.environ, {office.PIXEL_AUTO_START_ENV: "0"}):
+            self.assertFalse(office.pixel_auto_enabled(fake_app))
+        with mock.patch.object(office, "_running_under_test_runner", return_value=True):
+            self.assertFalse(office.pixel_auto_enabled(fake_app))
+
+    def test_pc_awake_dispatches_next_worker_on_following_tick(self):
+        # Face 가 이미 돌고 있어도 이번 점검에서 대기분이 있는 다음 직원(Pixel) 한 명을 이어서 출근시킵니다
+        self.add_photo("a" * 64, person=True)
+        self.add_photo("b" * 64, analyzed=False)
+        with faces_api._SCAN_LOCK:
+            faces_api._scan_state.update(running=True, started_at=pix.now_iso())
+        with mock.patch.object(photo_ai, "start_background", return_value="systemd") as ai_start, \
+             mock.patch.object(photo_stt, "start_background") as stt_start:
+            res = office.run_auto_dispatch_tick()
+        self.assertEqual(res["face"]["reason"], "already_running")
+        self.assertEqual(res["scribe"]["reason"], "no_work")
+        self.assertEqual(res["dispatched"], "pixel")
+        self.assertTrue(res["pixel"]["started"])
+        ai_start.assert_called_once()
+        stt_start.assert_not_called()
+
+    def test_round_robin_starts_face_scribe_pixel_in_order_without_rest(self):
+        # 세 직원 모두 대기가 있을 때 한 틱에 하나씩, 다음 틱은 그 다음 직원부터 돌아 이어서 깨웁니다
+        self.add_photo("a" * 64, person=True)
+        self.add_photo("c" * 64, media_type="video", subtitle=None)     # 자막 대기 (Scribe)
+        self.add_photo("b" * 64, analyzed=False)                         # 분석 대기 (Pixel)
+        with mock.patch.object(faces_api, "_execute_scan", side_effect=self.fast_execute()), \
+             mock.patch.object(photo_stt, "start_background", return_value="process") as stt_start, \
+             mock.patch.object(photo_ai, "start_background", return_value="systemd") as ai_start:
+            first = office.run_auto_dispatch_tick()
+            self.assertEqual(first["dispatched"], "face")
+            self.assertEqual(first["scribe"]["reason"], "face_dispatched")
+            self.assertEqual(first["pixel"]["reason"], "face_dispatched")
+            self.wait_scan_finished()
+
+            second = office.run_auto_dispatch_tick()                     # 순환: Scribe 부터
+            self.assertEqual(second["dispatched"], "scribe")
+            self.assertEqual(second["scribe"]["reason"], "started")
+            self.assertEqual(second["face"]["reason"], "scribe_dispatched")
+            self.assertEqual(second["pixel"]["reason"], "scribe_dispatched")
+            stt_start.assert_called_once()
+            ai_start.assert_not_called()
+
+            third = office.run_auto_dispatch_tick()                      # 순환: Pixel 부터
+            self.assertEqual(third["dispatched"], "pixel")
+            self.assertEqual(third["pixel"]["reason"], "started")
+            self.assertEqual(third["face"]["reason"], "pixel_dispatched")
+            self.assertEqual(third["scribe"]["reason"], "pixel_dispatched")
+            ai_start.assert_called_once()
+        self.assertEqual(office._auto_dispatch_state["last_dispatched"], "pixel")
+
     def test_tick_never_raises_when_internals_fail(self):
         with mock.patch.object(office, "_auto_dispatch_face", side_effect=RuntimeError("face boom")), \
-             mock.patch.object(office, "_auto_dispatch_scribe", side_effect=RuntimeError("scribe boom")):
+             mock.patch.object(office, "_auto_dispatch_scribe", side_effect=RuntimeError("scribe boom")), \
+             mock.patch.object(office, "_auto_dispatch_pixel", side_effect=RuntimeError("pixel boom")):
             res = office.run_auto_dispatch_tick()
         self.assertIsNone(res["dispatched"])
         self.assertEqual(res["face"]["reason"], "error")
         self.assertIn("RuntimeError", res["face"]["message"])
         self.assertEqual(res["scribe"]["reason"], "error")
         self.assertIn("RuntimeError", res["scribe"]["message"])
+        self.assertEqual(res["pixel"]["reason"], "error")
+        self.assertIn("RuntimeError", res["pixel"]["message"])
 
 
 class AutoDispatchWatcherTest(AutoDispatchTestBase):
@@ -567,27 +742,44 @@ class AutoDispatchWatcherTest(AutoDispatchTestBase):
                 office.stop_auto_dispatch_watcher()
 
     def test_interval_delay_and_cooldown_defaults_and_env(self):
-        self.assertEqual(office.auto_dispatch_interval(), 180.0)
+        # 워처 주기·쿨다운 기본값 (2026-12-22 가속: 주기 60초 · Face 쿨다운 60초 · Pixel 쿨다운 60초 · 한 묶음 200장)
+        self.assertEqual(office.auto_dispatch_interval(), 60.0)
+        self.assertEqual(office.AUTO_DISPATCH_INTERVAL_SECONDS, 60.0)
         self.assertEqual(office.auto_dispatch_initial_delay(), 20.0)
         self.assertEqual(office.scribe_auto_cooldown(), 300.0)
+        self.assertEqual(office.pixel_auto_cooldown(), 60.0)
+        self.assertEqual(office.PIXEL_AUTO_COOLDOWN_SECONDS, 60)
+        self.assertEqual(office.FACE_DISPATCH_LIMIT, 200)
+        self.assertEqual(faces_api.AUTO_SCAN_COOLDOWN_SECONDS, 60)
+        self.assertEqual(faces_api.auto_scan_cooldown(), 60.0)
         with mock.patch.dict(os.environ, {office.AUTO_DISPATCH_INTERVAL_ENV: "2.5",
                                           office.AUTO_DISPATCH_DELAY_ENV: "0",
-                                          office.SCRIBE_AUTO_COOLDOWN_ENV: "10"}):
+                                          office.SCRIBE_AUTO_COOLDOWN_ENV: "10",
+                                          office.PIXEL_AUTO_COOLDOWN_ENV: "15",
+                                          faces_api.AUTO_SCAN_COOLDOWN_ENV: "20"}):
             self.assertEqual(office.auto_dispatch_interval(), 2.5)
             self.assertEqual(office.auto_dispatch_initial_delay(), 0.0)
             self.assertEqual(office.scribe_auto_cooldown(), 10.0)
+            self.assertEqual(office.pixel_auto_cooldown(), 15.0)
+            self.assertEqual(faces_api.auto_scan_cooldown(), 20.0)
         with mock.patch.dict(os.environ, {office.AUTO_DISPATCH_INTERVAL_ENV: "bad",
                                           office.AUTO_DISPATCH_DELAY_ENV: "bad",
-                                          office.SCRIBE_AUTO_COOLDOWN_ENV: "bad"}):
-            self.assertEqual(office.auto_dispatch_interval(), 180.0)
+                                          office.SCRIBE_AUTO_COOLDOWN_ENV: "bad",
+                                          office.PIXEL_AUTO_COOLDOWN_ENV: "bad",
+                                          faces_api.AUTO_SCAN_COOLDOWN_ENV: "bad"}):
+            self.assertEqual(office.auto_dispatch_interval(), 60.0)
             self.assertEqual(office.auto_dispatch_initial_delay(), 20.0)
             self.assertEqual(office.scribe_auto_cooldown(), 300.0)
+            self.assertEqual(office.pixel_auto_cooldown(), 60.0)
+            self.assertEqual(faces_api.auto_scan_cooldown(), 60.0)
         with mock.patch.dict(os.environ, {office.AUTO_DISPATCH_INTERVAL_ENV: "0",
                                           office.AUTO_DISPATCH_DELAY_ENV: "-5",
-                                          office.SCRIBE_AUTO_COOLDOWN_ENV: "-1"}):
+                                          office.SCRIBE_AUTO_COOLDOWN_ENV: "-1",
+                                          office.PIXEL_AUTO_COOLDOWN_ENV: "-1"}):
             self.assertEqual(office.auto_dispatch_interval(), 1.0)
             self.assertEqual(office.auto_dispatch_initial_delay(), 0.0)
             self.assertEqual(office.scribe_auto_cooldown(), 0.0)
+            self.assertEqual(office.pixel_auto_cooldown(), 0.0)
 
     def test_scribe_profile_reflects_auto_backlog_pickup(self):
         hours = office.PROFILES["scribe"]["hours"]

@@ -12,9 +12,10 @@
 마지막 작업 시각은 각 서비스가 남기는 기록(잠금 파일·로그·DB)에서 읽으므로
 대시보드를 재시작하거나 아무도 보고 있지 않았어도 상태가 이어집니다.
 
-대기 작업 자동 출근 워처(register_office_routes 가 띄우는 데몬 스레드, 3분 주기):
-  아직 스캔하지 않은 인물 사진(Face)이나 음성 인식하지 않은 동영상(Scribe)이 남아 있으면
-  대시보드가 스스로 출근시킵니다. 한 번 점검에 최대 한 명만 깨워 GPU 부담을 줄이고,
+대기 작업 자동 출근 워처(register_office_routes 가 띄우는 데몬 스레드, 1분 주기):
+  아직 스캔하지 않은 인물 사진(Face)·음성 인식하지 않은 동영상(Scribe)·분석하지 않은 사진(Pixel)이
+  남아 있으면 대시보드가 스스로 출근시킵니다. 한 번 점검에 최대 한 명만 새로 깨워 GPU 부담을 줄이고,
+  PC 가 깨어 있으면 다음 점검(1분)마다 마지막으로 깨운 직원 다음 순서부터 돌아 이어서 출근시킵니다.
   DASHBOARD_OFFICE_AUTO_DISPATCH=0 이거나 단위 테스트 실행 중이면 띄우지 않습니다.
 """
 
@@ -910,27 +911,34 @@ def api_office_call():
     return jsonify({"started": started, "message": message})
 
 
-# ---------------------------------------------------------------- 대기 작업 자동 출근 워처 (Face·Scribe)
+# ---------------------------------------------------------------- 대기 작업 자동 출근 워처 (Face·Scribe·Pixel)
 
-# 대시보드가 살아 있는 동안 미스캔 인물 사진(Face)·미변환 동영상(Scribe) 대기분을 주기적으로 확인해
-# 할 일이 있으면 스스로 출근시킵니다. 한 번 점검에 최대 한 명만 깨워 GPU 부담을 줄이고,
+# 대시보드가 살아 있는 동안 미스캔 인물 사진(Face)·미변환 동영상(Scribe)·미분석 사진(Pixel) 대기분을
+# 주기적으로 확인해 할 일이 있으면 스스로 출근시킵니다. 한 번 점검에 최대 한 명만 새로 깨워 GPU 부담을
+# 줄이고, PC 가 깨어 있으면 다음 점검(1분)마다 이어서 깨웁니다.
 # start_auto_dispatch_watcher 가 띄우는 데몬 스레드 하나만 돕니다.
 AUTO_DISPATCH_ENV = "DASHBOARD_OFFICE_AUTO_DISPATCH"
 AUTO_DISPATCH_INTERVAL_ENV = "DASHBOARD_OFFICE_AUTO_DISPATCH_SECONDS"
 AUTO_DISPATCH_DELAY_ENV = "DASHBOARD_OFFICE_AUTO_DISPATCH_INITIAL_DELAY"
-AUTO_DISPATCH_INTERVAL_SECONDS = 180.0     # 3분마다 대기 작업 확인
+AUTO_DISPATCH_INTERVAL_SECONDS = 60.0      # 1분마다 대기 작업 확인
 AUTO_DISPATCH_INITIAL_DELAY_SECONDS = 20.0 # 앱 시작 직후엔 잠깐 기다렸다 첫 점검 (시작이 빠르도록)
 SCRIBE_AUTO_START_ENV = "DASHBOARD_SCRIBE_AUTO_START"
 SCRIBE_AUTO_COOLDOWN_ENV = "DASHBOARD_SCRIBE_AUTO_COOLDOWN"
 SCRIBE_AUTO_COOLDOWN_SECONDS = 300
 SCRIBE_REACHABLE_TIMEOUT = 1.5             # llm-dashboard PC가 잠들어 있으면 빨리 포기
-FACE_DISPATCH_LIMIT = 50                   # 자동 출근 시 한 번에 스캔할 최대 사진 수
+PIXEL_AUTO_START_ENV = "DASHBOARD_PIXEL_AUTO_START"
+PIXEL_AUTO_COOLDOWN_ENV = "DASHBOARD_PIXEL_AUTO_COOLDOWN"
+PIXEL_AUTO_COOLDOWN_SECONDS = 60           # 이미지 분석 자동 시작 뒤 같은 점검이 반복되지 않게
+PIXEL_REACHABLE_TIMEOUT = 1.5              # llm-dashboard PC가 잠들어 있으면 빨리 포기
+FACE_DISPATCH_LIMIT = 200                  # 자동 출근 시 한 번에 스캔할 최대 사진 수
 FACE_AUTO_WAKE_ENV = "DASHBOARD_FACE_AUTO_WAKE"
 FACE_WAKE_COOLDOWN_ENV = "DASHBOARD_FACE_WAKE_COOLDOWN"
 FACE_WAKE_COOLDOWN_SECONDS = 1800          # 얼굴 엔진 PC 를 깨우는 매직 패킷은 30분에 한 번만
 
 _auto_dispatch_tick_lock = threading.Lock()   # 틱 점검 중복 실행 방지
-_auto_dispatch_state = {"last_tick_at": 0.0, "last_scribe_started_at": 0.0, "last_face_wake_at": 0.0}
+_auto_dispatch_state = {"last_tick_at": 0.0, "last_scribe_started_at": 0.0, "last_pixel_started_at": 0.0,
+                        "last_face_wake_at": 0.0, "last_dispatched": None}
+DISPATCH_ORDER = ("face", "scribe", "pixel")   # 기본 순서 — 마지막으로 깨운 직원 다음부터 돌면서 한 명만 새로 깨움
 _watcher_lock = threading.Lock()
 _watcher_thread = None
 _watcher_stop_event = None
@@ -1000,10 +1008,28 @@ def scribe_auto_cooldown():
     return _env_float(SCRIBE_AUTO_COOLDOWN_ENV, SCRIBE_AUTO_COOLDOWN_SECONDS, 0.0)
 
 
+def pixel_auto_enabled(app=None):
+    """Pixel(이미지 분석) 대기분 자동 시작 사용 여부.
+    DASHBOARD_PIXEL_AUTO_START=0 · TESTING · 단위 테스트 실행 중이면 꺼짐."""
+    if not _env_flag_enabled(PIXEL_AUTO_START_ENV, True):
+        return False
+    if app is not None and bool(getattr(app, "config", {}).get("TESTING")):
+        return False
+    if _running_under_test_runner():
+        return False
+    return True
+
+
+def pixel_auto_cooldown():
+    return _env_float(PIXEL_AUTO_COOLDOWN_ENV, PIXEL_AUTO_COOLDOWN_SECONDS, 0.0)
+
+
 def reset_auto_dispatch_state():
     """테스트용: 자동 출근 워처의 쿨다운·마지막 점검 기록을 처음으로 되돌립니다."""
     with _auto_dispatch_tick_lock:
-        _auto_dispatch_state.update({"last_tick_at": 0.0, "last_scribe_started_at": 0.0, "last_face_wake_at": 0.0})
+        _auto_dispatch_state.update({"last_tick_at": 0.0, "last_scribe_started_at": 0.0,
+                                     "last_pixel_started_at": 0.0, "last_face_wake_at": 0.0,
+                                     "last_dispatched": None})
 
 
 def face_auto_wake_enabled():
@@ -1051,7 +1077,7 @@ def _pending_person_photo_rows(conn):
 def _auto_dispatch_face(app=None):
     """미스캔 인물 사진이 남아 있으면 Face 를 자동으로 출근시킵니다.
 
-    비활성·이미 스캔 중·쿨다운(기본 300초)·엔진 상태 확인은 faces.auto_trigger_face_scan 이 함께 봅니다.
+    비활성·이미 스캔 중·쿨다운(기본 60초)·엔진 상태 확인은 faces.auto_trigger_face_scan 이 함께 봅니다.
     """
     out = {"checked": False, "started": False, "reason": "", "count": None, "message": ""}
     if not faces.auto_scan_enabled(app):
@@ -1096,7 +1122,7 @@ def _auto_dispatch_face(app=None):
     if res.get("retry_after") is not None:
         out["retry_after"] = res.get("retry_after")
     if out["reason"] == "engine_unreachable":
-        # PC 가 꺼져 있으면 깨워 둡니다. 얼굴 스캔 쿨다운(기본 5분) 뒤 다음 점검에서 출근합니다.
+        # PC 가 꺼져 있으면 깨워 둡니다. 얼굴 스캔 쿨다운(기본 1분) 뒤 다음 점검에서 출근합니다.
         out["wake"] = _wake_pc_for_face()
     return out
 
@@ -1159,37 +1185,113 @@ def _auto_dispatch_scribe(app=None):
     return out
 
 
+def _auto_dispatch_pixel(app=None):
+    """이미지 분석(AI 사진 분석) 대기 사진이 남아 있으면 Pixel 을 자동으로 출근시킵니다.
+
+    PC(llm-dashboard)가 깨어 있고 Data 디스크가 연결돼 있으며, 지금 돌고 있지 않을 때만 시작합니다.
+    DASHBOARD_PIXEL_AUTO_START=0 이면 끄고, 쿨다운은 DASHBOARD_PIXEL_AUTO_COOLDOWN(기본 60초)입니다.
+    """
+    out = {"checked": False, "started": False, "reason": "", "count": None, "message": ""}
+    if not pixel_auto_enabled(app):
+        out["reason"] = "disabled"
+        return out
+    if _is_locked(photo_ai.AI_LOCK, lambda: pix._lock_holder(photo_ai.AI_LOCK)):
+        out["reason"] = "already_running"
+        return out
+    cooldown = pixel_auto_cooldown()
+    now = time.time()
+    last = float(_auto_dispatch_state.get("last_pixel_started_at") or 0.0)
+    if cooldown > 0 and last and now - last < cooldown:
+        remaining = max(1, int(cooldown - (now - last)) + 1)
+        out.update(reason="cooldown", retry_after=remaining)
+        return out
+    try:
+        cfg = photo_ai.load_ai_config()
+    except Exception as exc:
+        out.update(reason="config_error", message=f"{type(exc).__name__}: {exc}")
+        return out
+    if not isinstance(cfg, dict) or not str(cfg.get("base_url") or "").strip():
+        out["reason"] = "not_configured"
+        return out
+    if not _medium_connected():
+        out["reason"] = "no_medium"
+        return out
+    conn, _ = photos._db()
+    if conn is None:
+        out["reason"] = "no_db"
+        return out
+    try:
+        rows = photo_ai.todo(conn, cfg)
+        count = len(rows)
+    finally:
+        conn.close()
+    out.update(checked=True, count=count)
+    if count <= 0:
+        out["reason"] = "no_work"
+        return out
+    try:
+        reachable = bool(photo_ai.llm_host_reachable(cfg.get("base_url"), timeout=PIXEL_REACHABLE_TIMEOUT))
+    except Exception:
+        reachable = False
+    if not reachable:
+        out["reason"] = "pc_unreachable"
+        return out
+    try:
+        via = photo_ai.start_background()
+    except Exception as exc:
+        out.update(reason="error", message=f"{type(exc).__name__}: {exc}")
+        return out
+    if not via:   # 그사이 다른 경로가 먼저 시작함
+        out["reason"] = "already_running"
+        return out
+    _auto_dispatch_state["last_pixel_started_at"] = time.time()
+    out.update(started=True, reason="started", via=via,
+               message=f"사진 {count:,}장 이미지 분석 대기분을 자동으로 시작했습니다.")
+    return out
+
+
+def _dispatch_order():
+    """이번 점검에서 볼 순서 — 마지막으로 출근시긴 직원 다음 순서부터 Face → Scribe → Pixel 순환.
+    (= 한 직원의 대기분이 많아 연속 처리로 이어져도 Scribe·Pixel 이 굶지 않습니다.)"""
+    last = _auto_dispatch_state.get("last_dispatched")
+    if last not in DISPATCH_ORDER:
+        return list(DISPATCH_ORDER)
+    start = (DISPATCH_ORDER.index(last) + 1) % len(DISPATCH_ORDER)
+    return list(DISPATCH_ORDER[start:] + DISPATCH_ORDER[:start])
+
+
 def run_auto_dispatch_tick(app=None):
-    """대기 작업을 한 번 점검해, 할 일이 있으면 Face 또는 Scribe 한 명만 새로 출근시킵니다.
+    """대기 작업을 한 번 점검해, 할 일이 있으면 Face·Scribe·Pixel 중 한 명만 새로 출근시킵니다.
 
     한 틱에 최대 1명만 깨워(PC가 막 깨어났을 때 무거운 모델 두 개가 동시에 뜨지 않게) GPU 부담을 줄입니다.
-    순서는 Face → Scribe 이며, Face 가 시작되지 못했으면(할 일 없음·엔진 문제·쿨다운 등) Scribe 도 점검합니다.
-    돌려줌: {"dispatched": "face"|"scribe"|None, "face": {...}, "scribe": {...}}
+    순서는 Face → Scribe → Pixel 이고, 한 명을 깨우면 다음 틱은 그 다음 직원부터 돌아 봅니다(순환).
+    앞의 직원이 시작되지 못했으면(할 일 없음·이미 돌고 있음·엔진 문제·쿨다운 등) 다음 직원도 점검합니다.
+    워처는 1분마다 돌기 때문에 PC 가 깨어 있으면 다음 점검에서 이어서 출근시킵니다(Face 는 한 묶음이
+    끝나면 바로 다음 점검을 깨웁니다).
+    돌려줌: {"dispatched": "face"|"scribe"|"pixel"|None, "face": {...}, "scribe": {...}, "pixel": {...}}
     """
     with _auto_dispatch_tick_lock:
         result = {"dispatched": None,
                   "face": {"checked": False, "started": False, "reason": "not_checked", "count": None},
-                  "scribe": {"checked": False, "started": False, "reason": "not_checked", "count": None}}
+                  "scribe": {"checked": False, "started": False, "reason": "not_checked", "count": None},
+                  "pixel": {"checked": False, "started": False, "reason": "not_checked", "count": None}}
+        handlers = {"face": _auto_dispatch_face, "scribe": _auto_dispatch_scribe, "pixel": _auto_dispatch_pixel}
         try:
-            try:
-                face_res = _auto_dispatch_face(app)
-            except Exception as exc:   # 어떤 오류에도 워처는 죽지 않고 결과만 남깁니다
-                face_res = {"checked": False, "started": False, "reason": "error",
-                            "count": None, "message": f"{type(exc).__name__}: {exc}"}
-            result["face"] = face_res
-            if face_res.get("started"):
-                result["dispatched"] = "face"
-                result["scribe"] = {"checked": False, "started": False,
-                                    "reason": "face_dispatched", "count": None}
-                return result
-            try:
-                scribe_res = _auto_dispatch_scribe(app)
-            except Exception as exc:
-                scribe_res = {"checked": False, "started": False, "reason": "error",
-                              "count": None, "message": f"{type(exc).__name__}: {exc}"}
-            result["scribe"] = scribe_res
-            if scribe_res.get("started"):
-                result["dispatched"] = "scribe"
+            order = _dispatch_order()
+            for pos, key in enumerate(order):
+                try:
+                    res = handlers[key](app)
+                except Exception as exc:   # 어떤 오류에도 워처는 죽지 않고 결과만 남깁니다
+                    res = {"checked": False, "started": False, "reason": "error",
+                           "count": None, "message": f"{type(exc).__name__}: {exc}"}
+                result[key] = res
+                if res.get("started"):
+                    result["dispatched"] = key
+                    _auto_dispatch_state["last_dispatched"] = key
+                    for rest in order[pos + 1:]:   # 이번 틱에서 보지 않은 나머지 직원
+                        result[rest] = {"checked": False, "started": False,
+                                        "reason": f"{key}_dispatched", "count": None}
+                    return result
             return result
         finally:
             _auto_dispatch_state["last_tick_at"] = time.time()
