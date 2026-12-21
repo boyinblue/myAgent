@@ -46,6 +46,7 @@ def reset_office_state():
     office._handoff_seq = 0
     office._cache["data"] = None
     office._cache["at"] = 0.0
+    office.reset_face_progress_cache()
     office._seen_busy.clear()
     office._called.clear()
     with phone_upload._activity_lock:
@@ -163,6 +164,45 @@ class OfficeFaceTestBase(unittest.TestCase):
                 pix.mark_sensitive(conn, [sha])
             if hidden:
                 pix.mark_hidden(conn, [sha])
+            conn.commit()
+            return pid
+        finally:
+            conn.close()
+
+    def add_plain_photo(self, *, sensitive=False, hidden=False, missing=0, media_type="image", error=None):
+        """얼굴은 아직 없는 사진 하나 (photo_files 포함)."""
+        conn = self.connect()
+        try:
+            n = conn.execute("SELECT COUNT(*) FROM photos").fetchone()[0] + 1
+            sha = hashlib.sha256(f"office-plain-{n}".encode()).hexdigest()
+            pid = conn.execute(
+                "INSERT INTO photos (sha256, size_bytes, format, media_type, taken_at, first_indexed_at, error) "
+                "VALUES (?, 100, 'JPEG', ?, ?, ?, ?)",
+                (sha, media_type, f"2026-12-19T08:{n:02d}:00", pix.now_iso(), error)).lastrowid
+            conn.execute(
+                "INSERT INTO photo_files (photo_id, media_id, rel_path, file_name, missing) VALUES (?, 1, ?, ?, ?)",
+                (pid, f"2026/12/IMG_{pid}.JPG", f"IMG_{pid}.JPG", missing))
+            if sensitive:
+                pix.mark_sensitive(conn, [sha])
+            if hidden:
+                pix.mark_hidden(conn, [sha])
+            conn.commit()
+            return pid
+        finally:
+            conn.close()
+
+    def add_scanned_photo(self):
+        """원본 파일이 있고 얼굴이 이미 저장된 사진 하나."""
+        pid = self.add_plain_photo()
+        conn = self.connect()
+        try:
+            sha = conn.execute("SELECT sha256 FROM photos WHERE id = ?", (pid,)).fetchone()[0]
+            now = pix.now_iso()
+            conn.execute(
+                """INSERT INTO photo_faces (sha256, bbox_x, bbox_y, bbox_w, bbox_h, score, embedding,
+                                            person_id, cluster_id, source, created_at, updated_at)
+                   VALUES (?, 0.25, 0.25, 0.3, 0.3, 0.9, NULL, NULL, NULL, 'auto', ?, ?)""",
+                (sha, now, now))
             conn.commit()
             return pid
         finally:
@@ -836,6 +876,108 @@ class FaceAutoScanTest(OfficeFaceTestBase):
         self.assertEqual(handed, {"done": 1, "person_ids": [7], "finished": True})
 
 
+class FaceOverallProgressTest(OfficeFaceTestBase):
+    """Face 팝업 전체 진행률 — 스캔 대상/완료/남은 장수와 ETA."""
+
+    def setUp(self):
+        super().setUp()
+        office.reset_face_progress_cache()
+        self.addCleanup(office.reset_face_progress_cache)
+        self.scan_state_patch = mock.patch.object(pf, "FACE_SCAN_STATE",
+                                                  Path(self.tmp.name) / "faces_scanned.json")
+        self.scan_state_patch.start()
+        self.addCleanup(self.scan_state_patch.stop)
+
+    def face_entry(self):
+        data = self.get_office()
+        return {s["key"]: s for s in data["staff"]}["face"]
+
+    def test_no_eligible_photos_returns_zero_progress(self):
+        face = self.face_entry()
+        self.assertEqual(face["face_progress"], {
+            "scanned_total": 0, "eligible_total": 0, "remaining": 0,
+            "overall_pct": 0.0, "eta_seconds": None})
+
+    def test_partial_progress_counts_only_eligible_photos(self):
+        self.add_scanned_photo()                  # 스캔 완료 (얼굴 저장)
+        self.add_plain_photo()                    # 남은 대상
+        self.add_plain_photo(hidden=True)         # 숨김 사진도 대상
+        self.add_plain_photo(sensitive=True)      # 민감 제외
+        self.add_plain_photo(missing=1)           # 원본 없는 파일 제외
+        self.add_plain_photo(media_type="video")  # 동영상 제외
+        self.add_plain_photo(error="boom")        # 오류 사진 제외
+        prog = self.face_entry()["face_progress"]
+        self.assertEqual(prog["eligible_total"], 3)
+        self.assertEqual(prog["scanned_total"], 1)
+        self.assertEqual(prog["remaining"], 2)
+        self.assertAlmostEqual(prog["overall_pct"], 33.3, places=1)
+        self.assertIsNone(prog["eta_seconds"])
+
+    def test_zero_face_record_counts_as_scanned_and_all_done(self):
+        pid = self.add_plain_photo()
+        conn = self.connect()
+        try:
+            sha = conn.execute("SELECT sha256 FROM photos WHERE id = ?", (pid,)).fetchone()[0]
+        finally:
+            conn.close()
+        Path(pf.FACE_SCAN_STATE).write_text(json.dumps({"zero_face": {sha: pix.now_iso()}}), encoding="utf-8")
+        prog = self.face_entry()["face_progress"]
+        self.assertEqual((prog["eligible_total"], prog["scanned_total"], prog["remaining"]), (1, 1, 0))
+        self.assertEqual(prog["overall_pct"], 100.0)
+
+    def test_eta_uses_running_batch_rate_and_hides_early(self):
+        progress = {"remaining": 2000}
+        now = time.time()
+        started = datetime.fromtimestamp(now - 100).astimezone().isoformat(timespec="seconds")
+        running = {"running": True, "done": 10, "started_at": started}
+        self.assertAlmostEqual(office._face_eta_seconds(progress, running, now), 20000, delta=300)
+        # 10초 미만이면 숨김
+        early = dict(running, started_at=datetime.fromtimestamp(now - 5).astimezone().isoformat(timespec="seconds"))
+        self.assertIsNone(office._face_eta_seconds(progress, early, now))
+        # 처리량이 2장 미만이면 숨김
+        self.assertIsNone(office._face_eta_seconds(progress, dict(running, done=1), now))
+        # 비실행
+        self.assertIsNone(office._face_eta_seconds(progress, {"running": False, "done": 10, "started_at": started}, now))
+        # 남은 0장 → 0초
+        self.assertEqual(office._face_eta_seconds({"remaining": 0}, running, now), 0)
+
+    def test_api_exposes_eta_while_running(self):
+        self.add_scanned_photo()
+        self.add_plain_photo()
+        self.add_plain_photo()
+        now = time.time()
+        scan = {"running": True, "done": 5, "total": 200, "faces_found": 2, "matched": 0, "errors": 0,
+                "started_at": datetime.fromtimestamp(now - 50).astimezone().isoformat(timespec="seconds"),
+                "finished_at": None, "last_message": "스캔 중 · 5/200장 · 얼굴 2개 발견", "stopped": False}
+        with mock.patch.object(faces_api, "get_face_scan_state", return_value=scan):
+            face = self.face_entry()
+        prog = face["face_progress"]
+        self.assertEqual(prog["remaining"], 2)
+        # 5장/50초 = 0.1장/초 → 2장 남음 → 약 20초
+        self.assertAlmostEqual(prog["eta_seconds"], 20, delta=6)
+        self.assertEqual(face["face_scan"]["total"], 200)
+
+    def test_progress_cache_reuses_recent_result(self):
+        # 20초 안에는 같은 DB 결과를 다시 계산하지 않고, 무효화하면 새 값을 읽습니다
+        conn = self.connect()
+        try:
+            t0 = 1000.0
+            first = office._face_progress_base(conn, now=t0)
+            self.assertEqual(first["eligible_total"], 0)
+            self.add_plain_photo()
+            cached = office._face_progress_base(conn, now=t0 + 5)
+            self.assertEqual(cached["eligible_total"], 0)   # 캐시된 예전 값
+            office.reset_face_progress_cache()
+            fresh = office._face_progress_base(conn, now=t0 + 6)
+            self.assertEqual(fresh["eligible_total"], 1)
+            # TTL 이 지나면 다시 집계
+            self.add_plain_photo()
+            later = office._face_progress_base(conn, now=t0 + 6 + office.FACE_PROGRESS_CACHE_SECONDS + 1)
+            self.assertEqual(later["eligible_total"], 2)
+        finally:
+            conn.close()
+
+
 class FaceOfficeJsTest(unittest.TestCase):
     def setUp(self):
         self.js = (WEB_DASHBOARD_DIR / "static" / "office.js").read_text(encoding="utf-8")
@@ -872,8 +1014,24 @@ class FaceOfficeJsTest(unittest.TestCase):
     def test_face_popup_has_stats_progress_call_and_labeling_link(self):
         for token in ("faceWorkHtml", "office-face-stats", "office-face-bar", "office-face-scanline",
                       "얼굴 · 그룹 현황", "data-open-face-labeling", "👥 인물 라벨링 열기", "openFaceLabeling",
-                      "s.key === 'face'", "face_stats", "face_scan"):
+                      "s.key === 'face'", "face_stats", "face_scan", "face_progress"):
             self.assertIn(token, self.js)
+        # 전체 진행률 영역(완료/대상/남은 장수/%/ETA)과 이번 배치 구분 라벨
+        for token in ("office-face-overall", "전체 진행", "이번 배치", "faceEtaText", "전체 완료!", "예상 "):
+            self.assertIn(token, self.js)
+        # 부르기 버튼은 관리자에게만 (office.js)
+        self.assertIn("Boolean(window.dashboardAdminAuthenticated) && s.state !== 'working'", self.js)
+
+    def test_face_eta_text_formats(self):
+        import quickjs
+        m = re.search(r"function faceEtaText\(seconds\)\s*\{.*?\n\}", self.js, flags=re.S)
+        self.assertIsNotNone(m)
+        ctx = quickjs.Context()
+        ctx.eval(m.group(0) + "\nconst __eta = [faceEtaText(null), faceEtaText(undefined), faceEtaText(30),"
+                           " faceEtaText(600), faceEtaText(3*3600 + 50*60), faceEtaText(2*3600),"
+                           " faceEtaText(26*3600)];")
+        out = json.loads(ctx.eval("JSON.stringify(__eta)"))
+        self.assertEqual(out, ["", "", "곧 완료", "약 10분 남음", "약 3시간 50분 남음", "약 2시간 남음", "약 1일 2시간 남음"])
         # 대시보드 템플릿에 사진 관리 → 인물 라벨링 상자를 펼치는 함수가 있어야 합니다
         self.assertIn("function openFaceLabelingPage()", self.html)
         self.assertIn("openPhotoManagePage();", self.html)

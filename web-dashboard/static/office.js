@@ -96,7 +96,7 @@ function renderStaff(staff) {
   staffList.innerHTML = staff.map((s) => `<li title="${escapeHtml(statusText(s))}">
       <span class="office-dot ${escapeHtml(s.state)}"></span>
       <span class="office-staff-info" role="button" tabindex="0" data-report="${escapeHtml(s.key)}" title="${escapeHtml(s.name)} 업무 보고 보기"><b>${escapeHtml(s.name)}</b> ${escapeHtml(s.role)}<span class="st">${escapeHtml(statusText(s))}</span></span>
-      ${s.state === 'working' ? '' : `<button type="button" data-call="${escapeHtml(s.key)}">부르기</button>`}</li>`).join('');
+      ${(s.state === 'working' || !window.dashboardAdminAuthenticated) ? '' : `<button type="button" data-call="${escapeHtml(s.key)}">부르기</button>`}</li>`).join('');
   if (focused) staffList.querySelector(`[data-${focused.attr}="${CSS.escape(focused.key)}"]`)?.focus();
   const n = (state) => staff.filter((s) => s.state === state).length;
   summary.textContent = `작업 ${n('working')} · 취침 ${n('sleeping')} · 퇴근 ${n('off')}`;
@@ -398,6 +398,14 @@ const REPORT_STYLE = `
 .office-face-bar { position: relative; height: 8px; margin-top: 6px; border-radius: 999px; background: #fce7f3; overflow: hidden; }
 .office-face-bar i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #f472b6, #ec4899); transition: width 0.6s ease; }
 .office-face-bar.indeterminate i { width: 40%; animation: officeIndeterminate 1.4s ease-in-out infinite; }
+.office-face-overall { margin-top: 10px; padding: 10px 12px; border: 1px solid #e2e8f0; border-radius: 10px; background: #f8fafc; }
+.office-face-overall-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 6px; font-size: 12px; color: #334155; }
+.office-face-overall-title { font-weight: 700; color: #9d174d; }
+.office-face-overall-count { font-weight: 600; font-variant-numeric: tabular-nums; }
+.office-face-overall-pct { margin-left: auto; font-size: 15px; font-weight: 800; color: #9d174d; font-variant-numeric: tabular-nums; }
+.office-face-overall-sub { margin: 6px 0 0; font-size: 12px; color: #475569; line-height: 1.45; word-break: keep-all; overflow-wrap: anywhere; }
+.office-face-overall-sub .office-face-done { color: #15803d; font-weight: 700; }
+.office-face-batch-tag { display: inline-block; margin-right: 5px; padding: 1px 6px; border-radius: 999px; background: #fce7f3; color: #9d174d; font-size: 10px; font-weight: 700; line-height: 1.5; vertical-align: 1px; }
 .office-report-foot .office-face-link { flex: 1 1 100%; border-color: #f9a8d4; background: #fdf2f8; color: #9d174d; }
 .office-report-foot { margin-top: 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .office-report-hint { flex: 1 1 100%; margin: 0; font-size: 12px; color: #64748b; }
@@ -524,10 +532,29 @@ function porterWorkHtml(s) {
     </section>`;
 }
 
-// 페이스 팝업: 얼굴·그룹 현황 숫자와 지금 도는 얼굴 스캔 진행률
+// ETA(초) → '약 3시간 50분 남음' / '약 20분 남음' / '곧 완료'
+function faceEtaText(seconds) {
+  if (seconds === null || seconds === undefined) return '';
+  const sec = Number(seconds);
+  if (!Number.isFinite(sec) || sec < 0) return '';
+  if (sec < 60) return '곧 완료';
+  const minutes = Math.max(1, Math.round(sec / 60));
+  if (minutes < 60) return `약 ${minutes}분 남음`;
+  const hours = Math.floor(minutes / 60);
+  const restMin = minutes % 60;
+  if (hours >= 24) {
+    const days = Math.floor(hours / 24);
+    const restHours = hours % 24;
+    return restHours ? `약 ${days}일 ${restHours}시간 남음` : `약 ${days}일 남음`;
+  }
+  return restMin ? `약 ${hours}시간 ${restMin}분 남음` : `약 ${hours}시간 남음`;
+}
+
+// 페이스 팝업: 얼굴·그룹 현황 숫자, 전체 스캔 진행률(완료·남은 장수·ETA), 지금 도는 이번 배치 진행률
 function faceWorkHtml(s) {
   const st = s.face_stats || {};
   const scan = s.face_scan || {};
+  const prog = s.face_progress || {};
   const faces = Number(st.faces) || 0;
   const groups = Number(st.groups) || 0;
   const people = Number(st.people) || 0;
@@ -537,15 +564,40 @@ function faceWorkHtml(s) {
   const pct = total > 0 ? Math.max(0, Math.min(100, Math.round((done * 100) / total))) : null;
   const bar = running
     ? (pct !== null
-      ? `<div class="office-face-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" aria-label="얼굴 스캔 ${pct}%"><i style="width:${pct}%"></i></div>`
-      : '<div class="office-face-bar indeterminate" role="progressbar" aria-label="얼굴 스캔 진행 중"><i></i></div>')
+      ? `<div class="office-face-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" aria-label="이번 배치 얼굴 스캔 ${pct}%"><i style="width:${pct}%"></i></div>`
+      : '<div class="office-face-bar indeterminate" role="progressbar" aria-label="이번 배치 얼굴 스캔 진행 중"><i></i></div>')
     : '';
   const scanText = running
     ? (scan.last_message || `얼굴 스캔 중 · ${done}/${total}장`)
     : (scan.last_message || '');
   const scanLine = scanText
-    ? `<p class="office-face-scanline${running ? ' running' : ''}">${escapeHtml(scanText)}${running && pct !== null ? ` · ${pct}%` : ''}</p>`
+    ? `<p class="office-face-scanline${running ? ' running' : ''}">${running ? '<span class="office-face-batch-tag">이번 배치</span>' : ''}${escapeHtml(scanText)}${running && pct !== null ? ` · ${pct}%` : ''}</p>`
     : '';
+  // 전체 진행: 스캔 대상 사진 중 마친 사진 수·남은 장수·예상 남은 시간
+  const scanned = Number(prog.scanned_total) || 0;
+  const eligible = Number(prog.eligible_total) || 0;
+  const remaining = Math.max(0, Number(prog.remaining) || 0);
+  const overallPct = eligible > 0 ? Math.max(0, Math.min(100, Number(prog.overall_pct) || 0)) : 0;
+  const overallPctText = eligible > 0 ? (Number.isInteger(overallPct) ? String(overallPct) : overallPct.toFixed(1)) : '–';
+  const allDone = eligible > 0 && remaining <= 0;
+  const etaText = (!allDone && remaining > 0) ? faceEtaText(prog.eta_seconds) : '';
+  const overallBar = eligible > 0
+    ? `<div class="office-face-bar office-face-overall-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${overallPctText}" aria-label="전체 얼굴 스캔 진행률 ${overallPctText}%"><i style="width:${overallPct}%"></i></div>`
+    : '';
+  const overallSub = eligible <= 0
+    ? '<span>스캔 대상 사진이 없습니다.</span>'
+    : (allDone
+      ? '<span class="office-face-done">전체 완료!</span>'
+      : `<span>남은 ${remaining.toLocaleString()}장</span>${etaText ? ` · <span class="office-face-eta">예상 ${escapeHtml(etaText)}</span>` : ''}`);
+  const overallHtml = `<div class="office-face-overall">
+      <div class="office-face-overall-head">
+        <span class="office-face-overall-title">전체 진행</span>
+        <span class="office-face-overall-count">${scanned.toLocaleString()} / ${eligible.toLocaleString()}장</span>
+        <span class="office-face-overall-pct">${overallPctText}${eligible > 0 ? '%' : ''}</span>
+      </div>
+      ${overallBar}
+      <p class="office-face-overall-sub">${overallSub}</p>
+    </div>`;
   return `<section class="office-report-section">
       <h4 class="office-report-label">얼굴 · 그룹 현황</h4>
       <dl class="office-face-stats">
@@ -553,6 +605,7 @@ function faceWorkHtml(s) {
         <div><dt>그룹</dt><dd>${groups.toLocaleString()}개</dd></div>
         <div><dt>이름</dt><dd>${people.toLocaleString()}명</dd></div>
       </dl>
+      ${overallHtml}
       ${scanLine}${bar}
     </section>`;
 }
@@ -613,8 +666,10 @@ function renderStaffReport() {
   const leave = s.leave_in != null ? `${Math.max(1, Math.ceil(s.leave_in / 60))}분 뒤 퇴근 (일이 없으면)`
     : s.state === 'working' ? '작업이 끝나고 5분 뒤' : '퇴근함';
   const doing = s.detail || (s.state === 'working' ? '작업 중' : s.state === 'sleeping' ? '자리에서 쉬는 중' : '지금은 퇴근한 상태입니다');
-  const canCall = s.state !== 'working' && CALLABLE.includes(s.key);
-  const whyNot = s.state === 'working' ? REPORT_WHY_NOT.working : (REPORT_WHY_NOT[s.key] || '');
+  const canCall = Boolean(window.dashboardAdminAuthenticated) && s.state !== 'working' && CALLABLE.includes(s.key);
+  const whyNot = s.state === 'working' ? REPORT_WHY_NOT.working
+    : (REPORT_WHY_NOT[s.key] || (!window.dashboardAdminAuthenticated && CALLABLE.includes(s.key)
+      ? '직원을 부르는 것은 관리자만 할 수 있습니다.' : ''));
   const handoffsHtml = related.length ? `<ul class="office-report-handoffs">${related.map((h) => {
     const to = (h.to || []).map(staffName).join('·');
     const kind = h.kind === 'video' ? '🎬 동영상' : '🖼️ 사진';

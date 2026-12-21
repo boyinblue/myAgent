@@ -859,6 +859,36 @@ def pending_scan_candidates(conn, only_people=False, redo=False):
     return [r for r in rows if r[1] not in zero_face]
 
 
+def scan_scope_count(conn):
+    """얼굴 스캔 대상 사진의 전체 수 — scan_candidates 와 같은 조건(민감 제외·숨김 포함·원본 있는 이미지·오류 없음)."""
+    row = conn.execute(
+        """SELECT COUNT(*) FROM photos p
+           WHERE p.error IS NULL
+             AND COALESCE(p.media_type, 'image') = 'image'
+             AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
+             AND NOT EXISTS (SELECT 1 FROM photo_flags fls WHERE fls.sha256 = p.sha256 AND fls.sensitive = 1)"""
+    ).fetchone()
+    return int(row[0] if row else 0)
+
+
+def face_scan_progress(conn):
+    """얼굴 스캔 전체 진행률용 사진 수 (Face 팝업의 '전체 진행').
+
+    - eligible_total: 스캔 대상 사진 전체 (scan_candidates 와 같은 기준)
+    - remaining: 아직 얼굴을 살펴보지 않은 사진 수 (pending_scan_candidates 와 같은 기준 — zero_face 기록 제외)
+    - scanned_total: 스캔을 마친 사진 수 (얼굴 저장 또는 zero_face 기록)
+    - overall_pct: 0~100 진행률 (소수점 첫째 자리)
+
+    사진이 많으면 집계가 무거우므로 부르는 쪽(office)에서 짧게 캐시해 씁니다.
+    """
+    eligible_total = scan_scope_count(conn)
+    remaining = min(len(pending_scan_candidates(conn, only_people=False, redo=False)), eligible_total)
+    scanned_total = max(0, eligible_total - remaining)
+    overall_pct = round(scanned_total * 100.0 / eligible_total, 1) if eligible_total > 0 else 0.0
+    return {"scanned_total": scanned_total, "eligible_total": eligible_total,
+            "remaining": remaining, "overall_pct": overall_pct}
+
+
 def scan_concurrency(value=None):
     """얼굴 스캔 동시 처리 수. 우선순위: 인자(--concurrency) → 환경변수 PHOTO_FACES_CONCURRENCY → 기본 2.
     1 이면 예전처럼 한 장씩 직렬로, 그보다 크면 준비·원격 검출을 병렬로 미리 해 둡니다."""
