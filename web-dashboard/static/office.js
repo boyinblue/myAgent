@@ -89,8 +89,10 @@ function statusText(s) {
 }
 
 function renderStaff(staff) {
-  const focused = document.activeElement?.dataset?.call ? { attr: 'call', key: document.activeElement.dataset.call }
-    : document.activeElement?.dataset?.report ? { attr: 'report', key: document.activeElement.dataset.report } : null;   // 5초마다 다시 그려도 키보드 초점 유지
+  const activeEl = document.activeElement;
+  const inList = Boolean(activeEl && staffList.contains(activeEl));
+  const focused = activeEl?.dataset?.call && inList ? { attr: 'call', key: activeEl.dataset.call }
+    : activeEl?.dataset?.report && inList ? { attr: 'report', key: activeEl.dataset.report } : null;   // 5초마다 다시 그려도 키보드 초점 유지 (출근 현황 칩의 초점은 renderAttendance 가 따로 유지)
   staffList.innerHTML = staff.map((s) => `<li title="${escapeHtml(statusText(s))}">
       <span class="office-dot ${escapeHtml(s.state)}"></span>
       <span class="office-staff-info" role="button" tabindex="0" data-report="${escapeHtml(s.key)}" title="${escapeHtml(s.name)} 업무 보고 보기"><b>${escapeHtml(s.name)}</b> ${escapeHtml(s.role)}<span class="st">${escapeHtml(statusText(s))}</span></span>
