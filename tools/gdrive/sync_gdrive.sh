@@ -13,6 +13,10 @@ MODE="${1:-bisync}"
 shift || true
 EXTRA_ARGS=("$@")
 
+# rclone 로그 수준: 파일마다 한 줄씩 남기는 -v(INFO) 대신 오류·경고와 10분마다 한 줄 진행 요약만 남깁니다.
+# (-v 로 돌리던 때 logs/gdrive_sync.log 가 500MB 까지 커짐. 자세히 보려면 GDRIVE_RCLONE_LOG_LEVEL=INFO)
+RCLONE_LOG_ARGS=(--log-level "${GDRIVE_RCLONE_LOG_LEVEL:-NOTICE}" --stats 10m --stats-one-line --stats-log-level NOTICE)
+
 # 아이폰 사진을 받는 동안에는 자동 동기화를 다음 주기로 미룹니다 (같은 Wi-Fi를 써서 사진 전송이 10배 가까이 느려짐).
 #  - 터미널에서 직접 실행하거나 GDRIVE_SYNC_NOW=1 이면 미루지 않습니다.
 #  - 전송이 오래 이어져도 백업이 끊기지 않게, 처음 미룬 뒤 UPLOAD_DEFER_MAX_MIN 분이 지나면 한 번 실행합니다.
@@ -161,13 +165,13 @@ run_archive_backup() {
   rclone sync "${LOCAL_PATH}/archive" "${ARCHIVE_REMOTE}/archive" \
     "${ARCHIVE_EXCLUDES[@]}" \
     --backup-dir "${HISTORY_DIR}/archive" \
-    --fast-list -v
+    --fast-list "${RCLONE_LOG_ARGS[@]}"
   "$SCRIPT_DIR/prune_history.sh" || echo "[경고] _history 정리 실패"
   if [[ "$BACKUP_SECRET_ARCHIVE" == "1" && -d "${LOCAL_PATH}/archive_secret" ]]; then
     rclone sync "${LOCAL_PATH}/archive_secret" "${ARCHIVE_REMOTE}/archive_secret" \
       "${ARCHIVE_EXCLUDES[@]}" \
       --backup-dir "${HISTORY_DIR}/archive_secret" \
-      --fast-list -v
+      --fast-list "${RCLONE_LOG_ARGS[@]}"
   fi
 }
 
@@ -182,7 +186,7 @@ run_archive_backup() {
         --max-delete 10 \
         --fast-list \
         "${EXTRA_ARGS[@]}" \
-        -v || echo "[!] bisync 실패 (아카이브 백업은 계속 진행)"
+        "${RCLONE_LOG_ARGS[@]}" || echo "[!] bisync 실패 (아카이브 백업은 계속 진행)"
       run_archive_backup
       ;;
     archive-backup)
@@ -193,13 +197,13 @@ run_archive_backup() {
       # Drive에서 바뀌거나 지워질 파일은 _history로 옮겨 보관합니다.
       rclone sync "$LOCAL_PATH" "$REMOTE_PATH" "${EXCLUDES[@]}" \
         --backup-dir "gdrive:[Projects]/myAgent_history/$(date '+%Y%m%d-%H%M%S')" \
-        --fast-list "${EXTRA_ARGS[@]}" -v
+        --fast-list "${EXTRA_ARGS[@]}" "${RCLONE_LOG_ARGS[@]}"
       ;;
     copy)
-      rclone copy "$REMOTE_PATH" "$LOCAL_PATH" "${EXCLUDES[@]}" --fast-list "${EXTRA_ARGS[@]}" -v
+      rclone copy "$REMOTE_PATH" "$LOCAL_PATH" "${EXCLUDES[@]}" --fast-list "${EXTRA_ARGS[@]}" "${RCLONE_LOG_ARGS[@]}"
       ;;
     sync)
-      rclone sync "$REMOTE_PATH" "$LOCAL_PATH" "${EXCLUDES[@]}" --fast-list "${EXTRA_ARGS[@]}" -v
+      rclone sync "$REMOTE_PATH" "$LOCAL_PATH" "${EXCLUDES[@]}" --fast-list "${EXTRA_ARGS[@]}" "${RCLONE_LOG_ARGS[@]}"
       ;;
     *)
       echo "지원하지 않는 모드입니다: $MODE (bisync | archive-backup | push | copy | sync)" >&2
