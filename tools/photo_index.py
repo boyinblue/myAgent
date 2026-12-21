@@ -1902,6 +1902,19 @@ def backfill_unix_filename_dates(conn, dry_run=False, limit=0, now=None):
     return {"candidates": len(items), "updated": updated, "items": items}
 
 
+def backfill_unix_after_scan(conn):
+    """스캔이 끝난 뒤 자동으로: 촬영일이 빈 사진 중 파일 이름이 유닉스 타임스탬프인 것을 DB 에 채웁니다.
+    실패해도(잠김 등) 스캔은 성공으로 두고 경고만 남깁니다. 채운 수를 돌려줍니다 (실패 시 0)."""
+    try:
+        res = with_db_retry(conn, lambda: backfill_unix_filename_dates(conn))
+    except sqlite3.Error as exc:
+        print(f"[!] 유닉스 타임스탬프 촬영일 채우기 실패 — 다음 스캔에서 다시 시도합니다: {exc}", flush=True)
+        return 0
+    if res["updated"]:
+        print(f"[+] 파일 이름 유닉스 타임스탬프로 촬영일 {res['updated']:,}장 채움 (KST)", flush=True)
+    return res["updated"]
+
+
 def cmd_backfill_unix_dates(conn, dry_run=False, limit=0, now=None):
     """`backfill-unix-dates` — taken_at 이 비어 있는 카카오톡 등 유닉스 타임스탬프 파일 이름 사진의 촬영일을 채웁니다."""
     res = backfill_unix_filename_dates(conn, dry_run=dry_run, limit=limit, now=now)
@@ -2535,6 +2548,35 @@ def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None):
     return photo_id
 
 
+def index_file_retry(conn, cfg, m, root, media_id, path, prev=None, stats=None, *, delays=None, sleep_fn=None):
+    """index_file 을 실행하다 SQLite 잠김(database is locked/busy)이 나면 이 파일의 변경만 되돌리고
+    잠깐 쉬었다 다시 시도합니다 (DB_LOCK_RETRY_DELAYS). 다른 작업(AI 분석·얼굴·대시보드)이 쓰기 잠금을
+    busy_timeout 보다 오래 잡아도 스캔 전체가 멈추지 않게 합니다.
+    - 되돌린 시도에서 올린 stats 는 원래대로 돌립니다 (새 사진 수가 두 번 세지지 않게).
+    - 잠김이 아닌 오류나 재시도를 다 써도 잠겨 있으면 그대로 올립니다.
+    - EXIF 를 먼저 써 둔 파일은 다시 시도할 때 EXIF 촬영일을 읽어 가므로 결과가 같습니다."""
+    delays = DB_LOCK_RETRY_DELAYS if delays is None else tuple(delays)
+    sleeper = time.sleep if sleep_fn is None else sleep_fn
+    stats = stats if stats is not None else defaultdict(int)
+    for attempt in range(len(delays) + 1):
+        before = dict(stats)
+        try:
+            return index_file(conn, cfg, m, root, media_id, path, prev=prev, stats=stats)
+        except sqlite3.OperationalError as exc:
+            try:
+                if conn.in_transaction:
+                    conn.rollback()
+            except sqlite3.Error:
+                pass
+            stats.clear()
+            stats.update(before)
+            if not is_db_locked(exc) or attempt >= len(delays):
+                raise
+            print(f"[!] {Path(path).name}: DB 잠김 — {delays[attempt]}초 뒤 다시 시도 ({attempt + 1}/{len(delays)})",
+                  flush=True)
+            sleeper(delays[attempt])
+
+
 def scan_medium(conn, m, cfg, limit=0, force=False):
     ok, reason, info = check_medium(m)
     if not ok:
@@ -2574,7 +2616,7 @@ def scan_medium(conn, m, cfg, limit=0, force=False):
             break
         rel = str(path.relative_to(root))
         seen.add(rel)
-        if index_file(conn, cfg, m, root, media_id, path, prev=known.get(rel), stats=stats) is None:
+        if index_file_retry(conn, cfg, m, root, media_id, path, prev=known.get(rel), stats=stats) is None:
             continue
         if n % 200 == 0:
             conn.commit()
@@ -3923,6 +3965,7 @@ def main():
             changed = bool(scan_medium(conn, m, cfg, args.limit, force=bool(args.media))) or changed
         if changed:
             compute_similar_pairs(conn)
+        backfill_unix_after_scan(conn)  # 촬영일이 빈 카카오톡 등 유닉스 타임스탬프 이름 사진 (날짜 태그보다 먼저)
         apply_day_tags(conn)  # 날짜 태그를 새로 들어온 그날 사진에도 붙임
         cmd_thumbs(conn, cfg, quiet=True)  # 새 사진의 미리보기를 미리 만들어 둠
         for w in bulk_date_warnings(conn):
