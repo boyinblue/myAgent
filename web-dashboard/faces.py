@@ -62,6 +62,7 @@ SCAN_MAX_LIMIT = 50000
 AUTO_SCAN_ENV = "DASHBOARD_FACE_AUTO_SCAN"
 AUTO_SCAN_COOLDOWN_ENV = "DASHBOARD_FACE_AUTO_SCAN_COOLDOWN"
 AUTO_SCAN_COOLDOWN_SECONDS = 300
+AUTO_SCAN_CONTINUOUS_ENV = "DASHBOARD_FACE_AUTO_CONTINUOUS"   # 0 이면 자동 스캔 한 묶음 뒤 쿨다운만큼 쉼
 AUTO_SCAN_SOURCE = "pixel"
 INTERNAL_AUTO_SCAN_PATH = "/internal/faces/auto-scan"
 _PROXY_HEADERS = ("X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "Forwarded", "X-Real-IP")
@@ -199,7 +200,25 @@ def _auto_cluster_after_scan(faces_found):
         conn.close()
 
 
-def _scan_worker(limit, only_people, redo):
+def auto_scan_continuous():
+    """자동 출근으로 시작한 스캔이 정상으로 끝나면 쉬지 않고 바로 다음 묶음을 이어 갈지 (기본 켬)."""
+    raw = str(os.environ.get(AUTO_SCAN_CONTINUOUS_ENV, "") or "").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
+def _continue_auto_scan():
+    """쿨다운을 풀고 사무실 자동 출근 워처에 지금 바로 한 번 더 점검하라고 알립니다."""
+    with _AUTO_LOCK:
+        _auto_scan_state["last_attempt_at"] = 0.0
+    try:
+        import office   # office 는 faces 를 import 하므로 함수 안에서 가져옴
+        office.request_auto_dispatch_tick()
+    except Exception:
+        pass
+
+
+def _scan_worker(limit, only_people, redo, auto=False):
+    chain = False
     try:
         res = _execute_scan(limit=limit, only_people=only_people, redo=redo,
                             progress=_on_scan_progress, log=_scan_log)
@@ -244,12 +263,16 @@ def _scan_worker(limit, only_people, redo):
                 _scan_update(running=False, finished_at=pix.now_iso(), done=scanned, total=total,
                              faces_found=faces, matched=matched, errors=failed, stopped=False,
                              last_error=None, last_message=message)
+                # 자동 출근 스캔이 (전부 실패하지 않고) 잘 끝났으면 쉬지 않고 다음 묶음으로
+                chain = bool(auto and scanned > 0 and failed < scanned and auto_scan_continuous())
     except Exception as exc:
         message = f"{type(exc).__name__}: {exc}"
         _scan_update(running=False, finished_at=pix.now_iso(), stopped=True,
                      last_error=message, last_message=f"스캔 오류 · {message}")
     finally:
         _invalidate()
+    if chain:
+        _continue_auto_scan()
 
 
 def _scan_engine_error(engine):
@@ -981,7 +1004,7 @@ def api_face_crop(face_id):
 
 # ---------------------------------------------------------------- 묶기·이름 지정·관리
 
-def _begin_face_scan(limit=SCAN_DEFAULT_LIMIT, only_people=True, redo=False, engine=None):
+def _begin_face_scan(limit=SCAN_DEFAULT_LIMIT, only_people=True, redo=False, engine=None, auto=False):
     """얼굴 스캔을 배경 스레드로 시작하고 (HTTP 상태, 응답 본문) 을 돌려줍니다.
 
     POST /api/faces/scan 과 사무실 직원 Face 의 '부르기'(start_face_scan_from_office),
@@ -1026,11 +1049,11 @@ def _begin_face_scan(limit=SCAN_DEFAULT_LIMIT, only_people=True, redo=False, eng
         _scan_state.update(_default_scan_state())
         _scan_state.update({
             "running": True, "started_at": pix.now_iso(), "finished_at": None,
-            "limit": limit, "only_people": only_people, "redo": redo,
+            "limit": limit, "only_people": only_people, "redo": redo, "auto": bool(auto),
             "last_message": "스캔 준비 중…",
         })
         snapshot = _scan_snapshot_locked()
-    worker = threading.Thread(target=_scan_worker, args=(limit, only_people, redo),
+    worker = threading.Thread(target=_scan_worker, args=(limit, only_people, redo, bool(auto)),
                               name="face-scan", daemon=True)
     _scan_thread = worker
     worker.start()
@@ -1216,7 +1239,7 @@ def auto_trigger_face_scan(source=AUTO_SCAN_SOURCE, photo_ids=None, reason="", a
             return out
 
         scan_limit = SCAN_DEFAULT_LIMIT if limit is None else limit
-        status, payload = _begin_face_scan(scan_limit, only_people is not False, False, engine=engine)
+        status, payload = _begin_face_scan(scan_limit, only_people is not False, False, engine=engine, auto=True)
         if status == 202:
             message = "인물 사진이 도착해 얼굴 스캔을 자동으로 시작했습니다."
             _record_auto_attempt("started", message, started=True)

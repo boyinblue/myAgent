@@ -65,7 +65,7 @@ class AutoDispatchTestBase(unittest.TestCase):
         self.addCleanup(env.stop)
         for name in (office.AUTO_DISPATCH_ENV, office.AUTO_DISPATCH_INTERVAL_ENV, office.AUTO_DISPATCH_DELAY_ENV,
                      office.SCRIBE_AUTO_START_ENV, office.SCRIBE_AUTO_COOLDOWN_ENV,
-                     faces_api.AUTO_SCAN_ENV, faces_api.AUTO_SCAN_COOLDOWN_ENV,
+                     faces_api.AUTO_SCAN_ENV, faces_api.AUTO_SCAN_COOLDOWN_ENV, faces_api.AUTO_SCAN_CONTINUOUS_ENV,
                      office.FACE_AUTO_WAKE_ENV, office.FACE_WAKE_COOLDOWN_ENV):
             os.environ.pop(name, None)
 
@@ -177,6 +177,49 @@ class AutoDispatchTickTest(AutoDispatchTestBase):
             self.wait_scan_finished()
         self.assertEqual(seen, {"limit": 50, "only_people": True, "redo": False})
 
+    def test_finished_auto_scan_chains_next_batch_without_cooldown(self):
+        self.add_photo("a" * 64, person=True)
+        office._tick_now_event.clear()
+        self.addCleanup(office._tick_now_event.clear)
+        with mock.patch.object(faces_api, "_execute_scan", side_effect=self.fast_execute()):
+            res = office.run_auto_dispatch_tick()
+            self.assertEqual(res["dispatched"], "face")
+            self.wait_scan_finished()
+        deadline = time.time() + 2
+        while time.time() < deadline and not office._tick_now_event.is_set():
+            time.sleep(0.02)
+        self.assertTrue(office._tick_now_event.is_set(), "끝나면 워처를 바로 깨워야 합니다")
+        self.assertEqual(faces_api.auto_scan_status()["cooldown_remaining"], 0)
+        with mock.patch.object(faces_api, "_execute_scan", side_effect=self.fast_execute()):
+            again = office.run_auto_dispatch_tick()
+            self.assertEqual(again["dispatched"], "face")                 # 쉬지 않고 다음 묶음
+            self.wait_scan_finished()
+
+    def test_manual_or_failed_scan_does_not_chain_and_opt_out_keeps_cooldown(self):
+        self.add_photo("a" * 64, person=True)
+        office._tick_now_event.clear()
+        self.addCleanup(office._tick_now_event.clear)
+
+        def all_failed(limit, only_people, redo, progress, log):
+            return {"scanned": 1, "faces": 0, "matched": 0, "failed": 1, "no_source": 0, "stopped": False}
+
+        with mock.patch.object(faces_api, "_execute_scan", side_effect=all_failed):
+            office.run_auto_dispatch_tick()
+            self.wait_scan_finished()
+        self.assertFalse(office._tick_now_event.is_set())
+        self.assertGreater(faces_api.auto_scan_status()["cooldown_remaining"], 0)
+
+        faces_api.reset_auto_scan_state()
+        with mock.patch.dict(os.environ, {faces_api.AUTO_SCAN_CONTINUOUS_ENV: "0"}), \
+             mock.patch.object(faces_api, "_execute_scan", side_effect=self.fast_execute()):
+            office.run_auto_dispatch_tick()
+            self.wait_scan_finished()
+        self.assertFalse(office._tick_now_event.is_set())
+        self.assertGreater(faces_api.auto_scan_status()["cooldown_remaining"], 0)
+
+    def test_face_cooldown_blocks_repeat_dispatch(self):
+        self.add_photo("a" * 64, person=True)
+        faces_api._record_auto_attempt("started", "x", started=True)
         # Face 자동 출근 쿨다운(기본 300초) 안에는 다시 깨우지 않습니다
         with mock.patch.object(pf, "remote_engine_status") as engine, \
              mock.patch.object(faces_api, "auto_trigger_face_scan") as trigger_again:

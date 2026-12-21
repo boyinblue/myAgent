@@ -522,6 +522,10 @@ class FaceAutoScanTest(OfficeFaceTestBase):
 
     def test_starts_scan_when_engine_available_and_cooldown_elapsed(self):
         self.allow_auto_scan()
+        # 연속 처리(끝나면 쿨다운 해제)는 test_office_auto_dispatch 에서 따로 봅니다 — 여기선 쿨다운 동작만
+        env = mock.patch.dict(os.environ, {faces_api.AUTO_SCAN_CONTINUOUS_ENV: "0"})
+        env.start()
+        self.addCleanup(env.stop)
         gate = threading.Event()
         seen = {}
 

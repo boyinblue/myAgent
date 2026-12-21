@@ -934,6 +934,12 @@ _auto_dispatch_state = {"last_tick_at": 0.0, "last_scribe_started_at": 0.0, "las
 _watcher_lock = threading.Lock()
 _watcher_thread = None
 _watcher_stop_event = None
+_tick_now_event = threading.Event()           # 얼굴 스캔 한 묶음이 끝나면 기다리지 않고 바로 다음 점검
+
+
+def request_auto_dispatch_tick():
+    """워처가 다음 간격을 기다리지 않고 곧바로 한 번 더 점검하게 합니다 (Face 연속 처리용)."""
+    _tick_now_event.set()
 
 
 def _running_under_test_runner():
@@ -1198,7 +1204,9 @@ def _auto_dispatch_watcher_loop(stop_event, interval, initial_delay):
             run_auto_dispatch_tick()
         except Exception:
             pass   # 워처 스레드는 어떤 오류에도 죽지 않습니다
-        if stop_event.wait(interval):
+        _tick_now_event.wait(interval)     # 간격만큼 쉬되, request_auto_dispatch_tick() 이면 바로 깸
+        _tick_now_event.clear()
+        if stop_event.is_set():
             break
 
 
@@ -1231,6 +1239,7 @@ def stop_auto_dispatch_watcher(timeout=2.0):
         _watcher_stop_event = None
     if event is not None:
         event.set()
+    _tick_now_event.set()
     if thread is not None and thread is not threading.current_thread():
         thread.join(timeout)
     return thread is None or not thread.is_alive()
