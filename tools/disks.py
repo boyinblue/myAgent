@@ -1,4 +1,4 @@
-"""사진 디스크(SSD·MyPassport)의 마운트 상태, 켜기/끄기, SSD 수명.
+"""사진 디스크(Data·Backup·MyPassport)의 마운트 상태, 켜기/끄기, Disk 수명.
 
 MyPassport(HDD)는 systemd automount 로 접근할 때만 마운트되고 한동안 안 쓰면 풀린 뒤 회전을 멈춥니다
 (scripts/linux/disk-power/install.sh). 마운트된 경로를 조회만 해도 유휴 시간이 다시 시작되므로,

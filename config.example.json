@@ -143,11 +143,17 @@
     "media": [
       {
         "name": "SSD",
+        "label": "Data",
         "path": "/mnt/ssd",
         "fs_uuid": "YOUR_FS_UUID",
         "exclude": ["CnCRemastered"]
       }
-    ]
+    ],
+    "backup": {
+      "label": "Backup",
+      "path": "",
+      "fs_uuid": ""
+    }
   },
   "photo_dedupe": {
     "models": ["gemini-3.8-flash", "gemini-flash-lite-latest"]

@@ -2,7 +2,7 @@
 """Settings 탭의 📱 iPhone USB 자동 복사 API — 관리자 전용.
 
 아이폰을 USB 로 연결하면 라즈베리파이의 스크립트(scripts/linux/iphone-usb-sync/iphone-usb-sync.sh)가
-새 사진·동영상만 골라 사진 SSD 로 복사합니다. 기기마다 UDID 가 달라 이 모듈이 UDID 별로
+새 사진·동영상만 골라 Data 디스크로 복사합니다. 기기마다 UDID 가 달라 이 모듈이 UDID 별로
 별칭·저장 하위 폴더·자동 복사 여부를 관리하고, 스크립트가 남기는 진행 상태 JSON 을 대시보드·Porter 에게 보여 줍니다.
 
 - GET  /api/iphone-usb/status            진행 상태 · 연결된 기기 · 등록된 기기 · 최근 기록 · 전역 설정
@@ -762,7 +762,7 @@ def api_iphone_usb_status():
         "available": not missing and script_ok,
         "missing_tools": missing,
         "install_hint": INSTALL_HINT,
-        "help": "아이폰을 USB로 연결하면 새 사진·동영상만 골라 사진 SSD로 자동 복사합니다." if script_ok else "",
+        "help": "아이폰을 USB로 연결하면 새 사진·동영상만 골라 Data 디스크로 자동 복사합니다." if script_ok else "",
         "script": {"path": str(SCRIPT_PATH), "exists": script_ok},
         "connected_devices": [
             _device_view(d["udid"], reg["devices"].get(d["udid"], {}) if isinstance(reg["devices"].get(d["udid"]), dict) else {},

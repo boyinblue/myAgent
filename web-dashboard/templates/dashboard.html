@@ -1170,6 +1170,11 @@
     .pi-flags[hidden] { display: none; }
     .pi-flag { padding: 2px 8px; border-radius: 999px; font-size: 11px; background: #fee2e2; color: #991b1b; }
     .pi-flag.past { background: #fef3c7; color: #92400e; }
+    /* 그래프 구간 고르기 (1·3·6·12·24시간). 서버는 늘 24시간치를 주고 화면에서 잘라 그립니다 */
+    .pi-range { display: inline-flex; gap: 2px; padding: 2px; margin-top: 2px; border-radius: 8px; background: #f1f5f9; }
+    .pi-range button { padding: 3px 10px; border: 0; border-radius: 6px; background: transparent; color: #475569; font-size: 12px; font-weight: 600; box-shadow: none; cursor: pointer; }
+    .pi-range button:hover { background: #e2e8f0; }
+    .pi-range button.active { background: #fff; color: #1d4ed8; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.12); }
     .pi-charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 10px; }
     .pi-chart-block { min-width: 0; }
     .pi-chart-wide { grid-column: 1 / -1; }
@@ -1656,10 +1661,11 @@
 
     /* Dashboard 탭: 왼쪽 N년 전 오늘, 오른쪽 사무실·Random */
     .home-grid { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 16px; padding: 20px 30px 30px; align-items: start; }
-    /* Dashboard 맨 위 🎬 N년 전 오늘 영상 (매일 오전 8시 ffmpeg 자동 생성 · 임시 파일 1개만 유지) */
-    .daily-memory-card { margin: 20px 30px 0; }
+    /* Dashboard 왼쪽 열 🎬 N년 전 오늘 영상 (매일 오전 8시 ffmpeg 자동 생성 · 임시 파일 1개만 유지) */
+    /* 왼쪽 열: 📅 N년 전 오늘 카드 바로 아래에 놓아 열 너비에 맞게 작게 보입니다 */
+    .home-main { display: grid; gap: 16px; min-width: 0; }
     .daily-memory-card .daily-memory-badge { font-size: 12px; font-weight: 500; color: #64748b; margin-left: 4px; }
-    .daily-memory-player { display: block; width: 100%; max-width: 900px; aspect-ratio: 16 / 9; margin: 0 auto; border-radius: 10px; background: #000; }
+    .daily-memory-player { display: block; width: 100%; aspect-ratio: 16 / 9; margin: 0 auto; border-radius: 10px; background: #000; }
     .daily-memory-note { margin: 8px 0 0; font-size: 12px; color: #64748b; text-align: center; }
     .home-side { display: grid; gap: 16px; min-width: 0; }
     .home-grid .discover-card { padding: 14px 16px; min-width: 0; }
@@ -2225,7 +2231,6 @@
       }
 
       .home-grid { padding: 16px; }
-      .daily-memory-card { margin: 16px 16px 0; }
       .history-bar { padding: 0 16px 12px; }
       .history-graph { padding: 0 12px 20px 0; }
       .history-card { gap: 8px; padding: 6px; }
@@ -2472,19 +2477,21 @@
         <h2>대시보드</h2>
         <p>오늘의 기록과 서버 상태를 한눈에 봅니다.</p>
       </div>
-      <div class="discover-card daily-memory-card" id="dailyMemoryCard">
-        <div class="home-head">
-          <h4>🎬 N년 전 오늘 <span class="daily-memory-badge" id="dailyMemoryBadge"></span></h4>
-          <div class="btns">
-            <button type="button" id="dailyMemoryRegenBtn" onclick="regenerateDailyMemory()" hidden>🔄 다시 만들기</button>
-          </div>
-        </div>
-        <div id="dailyMemoryBody"><p class="home-empty">불러오는 중...</p></div>
-      </div>
       <div class="home-grid">
-        <div class="discover-card">
-          <div class="home-head"><h4>📅 N년 전 오늘 <span id="homeDate"></span></h4></div>
-          <div id="homeYears"><p class="home-empty">불러오는 중...</p></div>
+        <div class="home-main">
+          <div class="discover-card">
+            <div class="home-head"><h4>📅 N년 전 오늘 <span id="homeDate"></span></h4></div>
+            <div id="homeYears"><p class="home-empty">불러오는 중...</p></div>
+          </div>
+          <div class="discover-card daily-memory-card" id="dailyMemoryCard">
+            <div class="home-head">
+              <h4>🎬 N년 전 오늘 <span class="daily-memory-badge" id="dailyMemoryBadge"></span></h4>
+              <div class="btns">
+                <button type="button" id="dailyMemoryRegenBtn" onclick="regenerateDailyMemory()" hidden>🔄 다시 만들기</button>
+              </div>
+            </div>
+            <div id="dailyMemoryBody"><p class="home-empty">불러오는 중...</p></div>
+          </div>
         </div>
         <div class="home-side">
           <div class="discover-card">
@@ -2520,6 +2527,7 @@
             </div>
             <div class="pi-flags" id="homePiFlags" hidden></div>
             <div class="pi-metrics-empty" id="homePiMetricsEmpty" hidden></div>
+            <div class="pi-range" role="group" aria-label="그래프 구간"><button type="button" data-hours="1" onclick="setPiRange(1)">1시간</button><button type="button" data-hours="3" onclick="setPiRange(3)">3시간</button><button type="button" data-hours="6" onclick="setPiRange(6)">6시간</button><button type="button" data-hours="12" onclick="setPiRange(12)">12시간</button><button type="button" data-hours="24" onclick="setPiRange(24)">24시간</button></div>
             <div class="pi-charts" id="homePiCharts">
               <div class="pi-chart-block">
                 <div class="pi-chart-label">CPU 온도 (°C) · 사용률 (%)</div>
@@ -2540,7 +2548,7 @@
             </div>
             <div class="pi-power-empty" id="homePiPowerNote" hidden></div>
             <div class="pi-home-foot">
-              <span class="pi-metrics-meta" id="homePiMetricsMeta">최근 24시간 · 60초 간격</span>
+              <span class="pi-metrics-meta" id="homePiMetricsMeta">60초 간격</span>
               <button type="button" class="btn-ghost pi-more-btn" onclick="openPiMetricsDetails()">📈 자세히 (그래프) → 설정</button>
             </div>
           </div>
@@ -2805,7 +2813,7 @@
         <details class="photo-auto photo-missing" id="photoMissingBox" ontoggle="if(this.open) loadPhotoMissing()">
           <summary>🗑️ 사라진 파일 (원본 없음) <span class="photo-missing-count" id="photoMissingCount">0건</span></summary>
           <div class="photo-missing-body">
-            <p class="photo-missing-hint">SSD를 잠깐 뺀 상태라면 정리하지 마시고 다시 연결 후 스캔해 주세요. 다른 사본이 없는 항목(<b>단독 원본</b>)만 DB 사진 정보까지 함께 정리됩니다. 원본 파일은 디스크에서 지우지 않고 <b>DB 행만</b> 정리합니다.</p>
+            <p class="photo-missing-hint">Data 디스크를 잠깐 뺀 상태라면 정리하지 마시고 다시 연결 후 스캔해 주세요. 다른 사본이 없는 항목(<b>단독 원본</b>)만 DB 사진 정보까지 함께 정리됩니다. 원본 파일은 디스크에서 지우지 않고 <b>DB 행만</b> 정리합니다.</p>
             <div class="photo-missing-bar">
               <button type="button" onclick="loadPhotoMissing(true)">🔄 새로고침</button>
               <button type="button" class="photo-missing-purge" id="photoMissingPurgeAll" onclick="purgeMissingFiles()" disabled>🧹 사라진 파일 DB 정리</button>
@@ -3150,6 +3158,7 @@
         </div>
         <div class="pi-flags" id="piFlags" hidden></div>
         <div class="pi-metrics-empty" id="piMetricsEmpty" hidden></div>
+        <div class="pi-range" role="group" aria-label="그래프 구간"><button type="button" data-hours="1" onclick="setPiRange(1)">1시간</button><button type="button" data-hours="3" onclick="setPiRange(3)">3시간</button><button type="button" data-hours="6" onclick="setPiRange(6)">6시간</button><button type="button" data-hours="12" onclick="setPiRange(12)">12시간</button><button type="button" data-hours="24" onclick="setPiRange(24)">24시간</button></div>
         <div class="pi-charts" id="piCharts">
           <div class="pi-chart-block">
             <div class="pi-chart-label">CPU 온도 (°C) · 사용률 (%)</div>
@@ -3173,7 +3182,7 @@
           </div>
         </div>
         <div class="pi-power-empty" id="piPowerNote" hidden></div>
-        <div class="pi-metrics-meta" id="piMetricsMeta">최근 24시간 · 60초 간격</div>
+        <div class="pi-metrics-meta" id="piMetricsMeta">60초 간격</div>
       </div>
       <div class="health-grid" id="healthGrid">
         <div class="loading">Settings 탭을 열면 상태를 검사합니다.</div>
@@ -3250,7 +3259,7 @@
       {% if is_admin_user %}
       <div class="tab-heading" style="padding-top:8px;">
         <h3>📱 iPhone USB 자동 복사</h3>
-        <p>아이폰을 USB로 연결하면 새 사진·동영상만 골라 사진 SSD로 자동 복사합니다. 기기마다 UDID로 구분해 별칭·저장 폴더·자동 복사를 따로 정합니다.</p>
+        <p>아이폰을 USB로 연결하면 새 사진·동영상만 골라 Data 디스크로 자동 복사합니다. 기기마다 UDID로 구분해 별칭·저장 폴더·자동 복사를 따로 정합니다.</p>
       </div>
       <div class="usb-panel" id="iphoneUsbPanel">
         <div class="usb-top">
@@ -4114,6 +4123,53 @@
     home: { temp: null, net: null, disk: null, throttlePower: null },
   };
   let piMetricsRaf = null;
+  // 그래프 구간(시간). 두 카드가 함께 쓰고, 다음에 열 때도 그대로 보이게 브라우저에 기억합니다
+  const PI_RANGE_CHOICES = [1, 3, 6, 12, 24];
+  const PI_RANGE_KEY = 'piMetricsRangeHours';
+  let piRangeHours = (() => {
+    try { const v = Number(localStorage.getItem(PI_RANGE_KEY)); return PI_RANGE_CHOICES.includes(v) ? v : 24; }
+    catch (e) { return 24; }
+  })();
+
+  // 마지막 샘플 시각에서 piRangeHours 시간 전까지만 남깁니다 (시각을 못 읽는 샘플은 그대로 둡니다)
+  function piPointsInRange(points) {
+    if (piRangeHours >= 24 || !points.length) return points;
+    let last = NaN;
+    for (let i = points.length - 1; i >= 0 && isNaN(last); i--) last = new Date(points[i] && points[i].t).getTime();
+    if (isNaN(last)) return points;
+    const from = last - piRangeHours * 3600 * 1000;
+    return points.filter((p) => { const t = new Date(p && p.t).getTime(); return isNaN(t) || t >= from; });
+  }
+
+  function piMetaText() {
+    const data = piMetricsData;
+    if (!data) return `최근 ${piRangeHours}시간`;
+    const cur = data.current || {};
+    const at = cur.sampled_at ? formatDateTime(cur.sampled_at) : '—';
+    const shown = piPointsInRange(data.points || []).length;
+    return `최근 ${piRangeHours}시간 · ${Math.round(data.interval_seconds || 60)}초 간격 · ${shown.toLocaleString()}개 샘플 · 마지막 측정 ${at}`;
+  }
+
+  function renderPiRangeButtons() {
+    document.querySelectorAll('.pi-range button').forEach((b) => {
+      const on = Number(b.dataset.hours) === piRangeHours;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+    PI_METRICS_VIEW_KEYS.forEach((k) => {
+      const meta = document.getElementById(PI_METRICS_VIEWS[k].meta);
+      if (meta) meta.textContent = piMetaText();
+    });
+  }
+
+  function setPiRange(hours) {
+    if (!PI_RANGE_CHOICES.includes(hours)) return;
+    piRangeHours = hours;
+    try { localStorage.setItem(PI_RANGE_KEY, String(hours)); } catch (e) { /* 저장 못 해도 지금 화면에는 적용 */ }
+    renderPiRangeButtons();
+    drawPiMetricsChartsIfVisible();
+  }
+  renderPiRangeButtons();  // 데이터를 받기 전에도 고른 구간 버튼을 표시
   let piChartPoints = [];
 
   function isSettingsTabActive() {
@@ -4297,13 +4353,7 @@
       if (!resp.ok || data.error) throw new Error(data.error || `HTTP ${resp.status}`);
       piMetricsData = data;
       renderPiMetricsBadges(data.current || {});
-      const cur = data.current || {};
-      const at = cur.sampled_at ? formatDateTime(cur.sampled_at) : '—';
-      const metaText = `최근 24시간 · ${Math.round(data.interval_seconds || 60)}초 간격 · ${(data.sample_count || 0).toLocaleString()}개 샘플 · 마지막 측정 ${at}`;
-      PI_METRICS_VIEW_KEYS.forEach((k) => {
-        const meta = document.getElementById(PI_METRICS_VIEWS[k].meta);
-        if (meta) meta.textContent = metaText;
-      });
+      renderPiRangeButtons();
       drawPiMetricsChartsIfVisible();
     } catch (e) {
       emptyEls.forEach((emptyEl) => {
@@ -4615,7 +4665,7 @@
     if (!view || !view.canvasTemp) return;
     const data = piMetricsData;
     if (!data) return;
-    const points = data.points || [];
+    const points = piPointsInRange(data.points || []);
     const cur = data.current || {};
     const emptyEl = document.getElementById(view.empty);
     const chartsEl = document.getElementById(view.charts);
@@ -12059,7 +12109,7 @@
         `· 단독 원본 ${Number(photoMissing.orphan || 0).toLocaleString()}건은 사진의 DB 정보(태그·설명·플래그·얼굴 등)까지 함께 지워집니다\n` +
         `· 원본 파일은 디스크에서 지우지 않고 DB 행만 정리합니다 (되돌릴 수 없음)\n` +
         (photoMissing.inTrash ? `· 휴지통(.photo_trash)에 있는 파일 ${Number(photoMissing.inTrash).toLocaleString()}건 — 되돌릴 파일은 🗑 휴지통에서 먼저 되돌려 주세요\n` : '') +
-        `\nSSD를 잠깐 뺀 상태라면 취소하고 다시 연결한 뒤 스캔해 주세요.`;
+        `\nData 디스크를 잠깐 뺀 상태라면 취소하고 다시 연결한 뒤 스캔해 주세요.`;
     if (!confirm(msg)) return;
     const btn = document.getElementById('photoMissingPurgeAll');
     const status = document.getElementById('photoMissingStatus');

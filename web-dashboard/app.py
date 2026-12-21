@@ -128,7 +128,7 @@ if str(tools_dir) not in sys.path:
     sys.path.insert(0, str(tools_dir))
 
 import crawl_runner  # 로컬 크롤러 실행/상태 조회
-import disks  # 사진 디스크 상태·SSD 수명
+import disks  # 사진 디스크 상태·Disk 수명
 import pi_metrics  # Health Check 🌡️ 라즈베리파이 온도·쓰로틀 이력
 import gemini_status  # Gemini 한도 도달 기록
 import llm_health  # LLM 서버 마지막 성공·끊김 기록 (Health Check)
@@ -1630,8 +1630,8 @@ def _check_photo_dates() -> dict:
 
 
 def _check_ssd() -> dict:
-    """사진 SSD 의 수명 (SMART). 디스크 관리자가 읽어 둔 값이라 디스크에 부담을 주지 않습니다."""
-    service = {'name': 'SSD 수명'}
+    """Data 디스크의 수명 (SMART). 디스크 관리자가 읽어 둔 값이라 디스크에 부담을 주지 않습니다."""
+    service = {'name': 'Disk 수명'}
     try:
         h = disks.ssd_health(photo_index.load_config()['media'][0])
     except Exception as exc:

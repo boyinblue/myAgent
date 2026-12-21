@@ -340,7 +340,7 @@ class PhotoMissingTemplateTest(unittest.TestCase):
         start = html.index('id="photoMissingBox"')
         box_html = html[start:html.index('<!-- 🏷 폴더 키워드', start)]
         for needle in ('🗑️ 사라진 파일 (원본 없음)', 'id="photoMissingCount"',
-                       'SSD를 잠깐 뺀 상태라면 정리하지 마시고 다시 연결 후 스캔해 주세요',
+                       'Data 디스크를 잠깐 뺀 상태라면 정리하지 마시고 다시 연결 후 스캔해 주세요',
                        '다른 사본이 없는 항목(<b>단독 원본</b>)만 DB 사진 정보까지 함께 정리됩니다',
                        'loadPhotoMissing(true)', 'purgeMissingFiles()', 'id="photoMissingPurgeAll"',
                        'id="photoMissingList"', 'id="photoMissingStatus"',

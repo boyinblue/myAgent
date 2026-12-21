@@ -147,7 +147,7 @@ const gb = (n) => (n >= 1e12 ? `${(n / 1e12).toFixed(2)}TB` : `${(n / 1e9).toFix
 
 let lastStorage = [];
 let diskBusy = null;   // 켜거나 끄는 중인 디스크 이름
-const DISK_STATES = { on: '켜짐', standby: '꺼짐 · 쓰면 켜짐', off: '분리됨', absent: '꽂혀 있지 않음' };
+const DISK_STATES = { on: '켜짐', standby: '꺼짐 · 쓰면 켜짐', off: '분리됨', absent: '꽂혀 있지 않음', unset: '준비 안 됨' };
 const DISK_ACTIONS = {
   on: ['켜기', ''],
   sleep: ['끄기', ''],
@@ -155,19 +155,21 @@ const DISK_ACTIONS = {
 };
 
 function diskButtons(s) {
-  if (!window.dashboardAdminAuthenticated || s.state === 'absent') return '';
+  // Backup 디스크는 아직 표시만 합니다 (켜기/끄기·백업은 디스크를 준비한 뒤에)
+  if (!window.dashboardAdminAuthenticated || s.state === 'absent' || s.role === 'backup') return '';
   if (diskBusy === s.name) return '<span class="disk-buttons">처리하는 중...</span>';
   const actions = { on: s.auto ? ['sleep', 'detach'] : ['detach'], standby: ['on', 'detach'], off: ['on'] }[s.state] || [];
   return `<span class="disk-buttons">${actions.map((a) =>
-    `<button type="button" data-disk="${escapeHtml(s.name)}" data-action="${a}" ${diskBusy ? 'disabled' : ''}>${DISK_ACTIONS[a][0]}</button>`).join('')}</span>`;
+    `<button type="button" data-disk="${escapeHtml(s.name)}" data-label="${escapeHtml(s.label || s.name)}" data-action="${a}" ${diskBusy ? 'disabled' : ''}>${DISK_ACTIONS[a][0]}</button>`).join('')}</span>`;
 }
 
 storageList.addEventListener('click', async (event) => {
   const button = event.target.closest('button[data-disk]');
   if (!button || diskBusy) return;
   const { disk, action } = button.dataset;
+  const shown = button.dataset.label || disk;
   const [label, question] = DISK_ACTIONS[action];
-  if (question && !confirm(`${disk}: ${question}`)) return;
+  if (question && !confirm(`${shown}: ${question}`)) return;
   diskBusy = disk;
   renderStorage(lastStorage);
   try {
@@ -186,7 +188,7 @@ storageList.addEventListener('click', async (event) => {
     lastStorage = lastStorage.map((s) => (s.name === disk
       ? { ...s, state: data.state, connected: data.state === 'on' || data.state === 'standby' } : s));
   } catch (e) {
-    alert(`${disk} ${label} 실패: ${e.message}`);
+    alert(`${shown} ${label} 실패: ${e.message}`);
   } finally {
     diskBusy = null;
     renderStorage(lastStorage);
@@ -197,7 +199,10 @@ storageList.addEventListener('click', async (event) => {
 function renderStorage(storage) {
   lastStorage = storage;
   storageList.innerHTML = storage.map((s) => {
-    const name = `${escapeHtml(s.name)} <small>${DISK_STATES[s.state] || ''}</small>`;
+    const name = `${escapeHtml(s.label || s.name)} <small>${DISK_STATES[s.state] || ''}</small>`;
+    if (s.role === 'backup' && !s.configured) {
+      return `<li><div class="storage-line"><b>${name}</b><span>디스크를 준비하면 설정(config.json의 photo_index.backup.path)에 경로를 적어 주세요</span></div></li>`;
+    }
     if (!s.connected || !s.total) {
       return `<li><div class="storage-line"><b>${name}</b><span>${s.connected ? '용량은 켜지면 표시됩니다' : ''}</span></div>${diskButtons(s)}</li>`;
     }

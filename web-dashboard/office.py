@@ -168,17 +168,26 @@ def _tail_line(path, size=8192, limit=40):
 
 
 def _medium_connected():
-    """사진 매체(SSD)가 하나라도 연결돼 있는지 (15초 캐시)."""
+    """사진 매체(Data 디스크)가 하나라도 연결돼 있는지 (15초 캐시). Backup 디스크는 세지 않습니다."""
     if time.time() - _medium["at"] > 15:
-        _medium["storage"] = [_usage(m) for m in pix.load_config()["media"]]
-        _medium["ok"] = any(s["connected"] for s in _medium["storage"])
+        cfg = pix.load_config()
+        data = [_usage(m, i) for i, m in enumerate(cfg["media"])]
+        _medium["ok"] = any(s["connected"] for s in data)
+        _medium["storage"] = data + [_backup_usage(cfg.get("backup"))]
         _medium["at"] = time.time()
     return _medium["ok"]
 
 
-def _usage(m):
-    """사진 매체(SSD)의 용량. 연결되지 않았으면 SD카드의 용량을 잘못 보여주지 않도록 비워 둡니다."""
-    info = {"name": m.get("name") or "SSD", "connected": pix.check_medium(m)[0], "total": None, "used": None, "free": None}
+def disk_label(m, index):
+    """화면에 보이는 디스크 이름. 첫 사진 매체는 'Data' (설정의 label 로 바꿀 수 있음).
+    설정의 name 은 사진 DB 가 디스크를 알아보는 이름이라 바꾸지 않고 그대로 둡니다 (바꾸면 전부 다시 색인)."""
+    return (m.get("label") or "").strip() or ("Data" if index == 0 else m.get("name") or f"디스크 {index + 1}")
+
+
+def _usage(m, index=0):
+    """사진 매체(Data 디스크)의 용량. 연결되지 않았으면 SD카드의 용량을 잘못 보여주지 않도록 비워 둡니다."""
+    info = {"name": m.get("name") or "SSD", "label": disk_label(m, index), "role": "data",
+            "connected": pix.check_medium(m)[0], "total": None, "used": None, "free": None}
     info["state"], mount = disks.state(m)
     info["auto"] = mount["auto"]   # 안 쓰면 저절로 꺼지는 디스크
     if info["connected"]:
@@ -186,6 +195,26 @@ def _usage(m):
             info.update(disks.usage(m) or {})
         except OSError:
             info["connected"] = False
+    return info
+
+
+def _backup_usage(b):
+    """Backup 디스크 자리 (config.json 의 photo_index.backup: {"path", "fs_uuid"}).
+    아직 백업은 하지 않고, 경로를 정했으면 연결 상태와 용량만 보여 줍니다."""
+    b = b or {}
+    info = {"name": "Backup", "label": (b.get("label") or "").strip() or "Backup", "role": "backup",
+            "configured": bool((b.get("path") or "").strip()), "connected": False,
+            "state": "unset", "auto": False, "total": None, "used": None, "free": None}
+    if not info["configured"]:
+        return info
+    try:
+        info["state"], mount = disks.state(b)
+        info["auto"] = mount["auto"]
+        info["connected"] = info["state"] == "on"
+        if info["connected"]:
+            info.update(disks.usage(b) or {})
+    except OSError:
+        info["connected"] = False
     return info
 
 
@@ -202,7 +231,7 @@ def _disk_blockers(m, action):
     if action == "on":
         return []
     jobs = [("사진 스캔", pix.SCAN_LOCK)]
-    if not disks.mount_info(m["path"])["auto"]:   # SSD: 사진 작업이 계속 쓰는 디스크
+    if not disks.mount_info(m["path"])["auto"]:   # Data 디스크: 사진 작업이 계속 쓰는 디스크
         jobs += [("AI 사진 분석", photo_ai.AI_LOCK), ("동영상 음성 인식", photo_stt.STT_LOCK), ("동영상 변환", pix.TRANSCODE_LOCK)]
     return [name for name, path in jobs if _is_locked(path, lambda path=path: pix._lock_holder(path))]
 
@@ -231,7 +260,7 @@ def api_disk_control():
     return jsonify({"success": True, "state": disks.state(m)[0]})
 
 
-NO_MEDIUM = "사진 SSD가 연결되지 않아 쉬는 중"
+NO_MEDIUM = "Data 디스크가 연결되지 않아 쉬는 중"
 
 
 # ---------------------------------------------------------------- 직원별 상태: (작업 중?, 마지막 작업 시각, 설명)
@@ -621,7 +650,7 @@ PROFILES = {
         "color": "#be123c",
     },
     "scout": {
-        "avatar": "🔭", "role": "사진 탐색가", "dept": "사진 SSD 스캔·색인",
+        "avatar": "🔭", "role": "사진 탐색가", "dept": "Data 디스크 스캔·색인",
         "bio": "새로 들어온 파일을 제일 먼저 훑어 색인표에 올리는 탐색 담당.",
         "hours": "상시 대기 · 수동 호출", "skills": ["매체 스캔", "중복 파일 탐지", "색인 갱신"],
         "color": "#ea580c",
@@ -779,7 +808,7 @@ def _call_crawler(conn):
 
 def _call_pixel(conn):
     if not _medium_connected():
-        return False, "사진 SSD가 연결되지 않아 분석할 수 없습니다."
+        return False, "Data 디스크가 연결되지 않아 분석할 수 없습니다."
     cfg = photo_ai.load_ai_config()
     count = len(photo_ai.todo(conn, cfg))
     if not count:
@@ -791,7 +820,7 @@ def _call_pixel(conn):
 
 def _call_scout(conn):
     if not _medium_connected():
-        return False, "사진 SSD가 연결되지 않아 스캔할 수 없습니다."
+        return False, "Data 디스크가 연결되지 않아 스캔할 수 없습니다."
     photos._start_scan()
     return True, "사진 스캔을 시작했습니다."
 
@@ -801,7 +830,7 @@ def _call_reel(conn):
     if not count:
         return False, "변환할 동영상이 없습니다."
     if not _medium_connected():
-        return False, "사진 SSD가 연결되지 않아 변환할 수 없습니다."
+        return False, "Data 디스크가 연결되지 않아 변환할 수 없습니다."
     pix.start_transcode_background()
     return True, f"동영상 {count:,}개 변환을 시작했습니다."
 
