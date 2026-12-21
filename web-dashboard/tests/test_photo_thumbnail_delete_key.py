@@ -58,6 +58,7 @@ class ThumbnailDeleteKeyTemplateTest(unittest.TestCase):
             "classList.contains('active')",
             "getElementById('photoViewer')",
             "style.display !== 'none'",
+            "vocModal",
             "isContentEditable",
             "photoState.selected",
             "document.activeElement",
@@ -78,7 +79,7 @@ class ThumbnailDeleteKeyTemplateTest(unittest.TestCase):
 @unittest.skipUnless(quickjs is not None, "quickjs 없음")
 class ThumbnailDeleteKeyBehaviorTest(unittest.TestCase):
     def _ctx(self, selected=None, active=None, visible_ids=None, tab_active=True,
-             viewer_open=False, cursor=None):
+             viewer_open=False, cursor=None, modal_open=False):
         ctx = quickjs.Context()
         selected = selected or []
         ctx.eval("var photoState = { selected: new Set(), cursor: null };")
@@ -86,6 +87,7 @@ class ThumbnailDeleteKeyBehaviorTest(unittest.TestCase):
         ctx.eval(f"photoState.cursor = {cursor!r};" if cursor is not None else "photoState.cursor = null;")
         ctx.eval(f"var tabActive = {'true' if tab_active else 'false'};")
         ctx.eval(f"var viewerDisplay = {('flex' if viewer_open else 'none')!r};")
+        ctx.eval(f"var modalDisplay = {('flex' if modal_open else 'none')!r};")
         ctx.eval(
             "var els = {"
             " 'tab-photos': { classList: { contains: function (c) { return c === 'active' && tabActive; } } },"
@@ -94,7 +96,8 @@ class ThumbnailDeleteKeyBehaviorTest(unittest.TestCase):
             " 'photoShare': { style: { display: 'none' } },"
             " 'historyModal': { style: { display: 'none' } },"
             " 'crawlModal': { style: { display: 'none' } },"
-            " 'adminLoginModal': { style: { display: 'none' } }"
+            " 'adminLoginModal': { style: { display: 'none' } },"
+            " 'vocModal': { style: { display: modalDisplay } }"
             " };"
         )
         ctx.eval("var document = { getElementById: function (id) { return els[id] || null; }, activeElement: null };")
@@ -162,6 +165,8 @@ class ThumbnailDeleteKeyBehaviorTest(unittest.TestCase):
         ctx = self._ctx(selected=[], active="contenteditable")
         self.assertIsNone(ctx.eval("photoThumbnailDeleteIds()"))
         ctx = self._ctx(selected=[], active="outside-cell", visible_ids=[12])
+        self.assertIsNone(ctx.eval("photoThumbnailDeleteIds()"))
+        ctx = self._ctx(selected=[3], active="cell", modal_open=True)
         self.assertIsNone(ctx.eval("photoThumbnailDeleteIds()"))
         ctx = self._ctx(selected=[], active=None)
         self.assertIsNone(ctx.eval("photoThumbnailDeleteIds()"))

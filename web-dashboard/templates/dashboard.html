@@ -8123,6 +8123,9 @@
     if (!tab || !tab.classList.contains('active')) return null;
     const viewer = document.getElementById('photoViewer');
     if (viewer && viewer.style.display !== 'none') return null;   // 상세보기 안에서는 뷰어의 키 동작을 따릅니다
+    const modalOpen = ['facePreviewModal', 'photoShare', 'historyModal', 'crawlModal', 'adminLoginModal', 'vocModal']
+      .some((id) => { const el = document.getElementById(id); return el && el.style.display !== 'none'; });
+    if (modalOpen) return null;
     if (document.activeElement && document.activeElement.isContentEditable) return null;
     if (photoState.selected && photoState.selected.size > 0) return [...photoState.selected];
     const active = document.activeElement;
@@ -8144,7 +8147,7 @@
       }
       return;
     }
-    if (['photoShare', 'historyModal', 'crawlModal', 'adminLoginModal'].some(shown)) return;
+    if (['photoShare', 'historyModal', 'crawlModal', 'adminLoginModal', 'vocModal'].some(shown)) return;
     if (shown('photoViewer')) {
       if (ev.key === 'Escape') closePhotoViewer();
       else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
