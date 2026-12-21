@@ -3,6 +3,7 @@
 인증: 요청 헤더 `Authorization: Bearer <토큰>`. 토큰은 .env 의 PHONE_UPLOAD_TOKEN (여러 개면 쉼표로 구분).
 저장: config.json photo_index.media 중 phone_upload.medium 매체의 <phone_upload.dir>/<기기 이름>/<연>/<월>/ 아래.
       매체가 연결되어 있지 않으면(SD카드에 쓰는 사고 방지) 503 을 돌려줍니다.
+일시 중지(upload_pause)이거나 디스크를 일부러 분리해 둔 동안에는 error 없는 503 을 돌려줍니다 (_paused).
 중복 방지 (같은 사진을 두 번 저장하지 않음):
   1) 기기별 (device_id, asset_id) 기록 — 앱이 다시 설치되어도 /api/phone/known 으로 이미 보낸 것을 알 수 있습니다.
   2) 내용 SHA-256 — 이미 인덱스(photos)에 있거나 예전에 받은 내용이면 파일을 저장하지 않고 기록만 남깁니다.
@@ -29,9 +30,11 @@ import photo_ai
 import photo_index as pix
 import photo_stt
 import storage_overflow
+import upload_pause
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CHUNK = 1 << 20
+PAUSED_DRAIN = 4 << 20   # 일시 중지 응답 전에 읽어 버리는 본문 크기
 
 bp = Blueprint("phone_upload", __name__)
 _save_lock = threading.Lock()
@@ -183,6 +186,17 @@ def _header(name, default=""):
     return unquote(request.headers.get(name, default)).strip()
 
 
+def _paused(token=None):
+    """일시 중지 응답. 앱은 503 에 error 가 있으면 대기열을 비우고 멈추지만, error 가 없으면 서버가 잠시 쉬는 것으로 보고
+    간격을 늘려 가며(최대 5분) 스스로 다시 보냅니다. 그래서 error 대신 message 로 알립니다.
+    본문은 조금만 읽고 끊습니다 (큰 동영상을 버리려고 끝까지 받지 않게. 앱은 연결이 끊겨도 똑같이 다시 보냄)."""
+    _drain(token, limit=PAUSED_DRAIN)
+    resp = jsonify({"status": "paused", "message": upload_pause.MESSAGE})
+    resp.headers["Retry-After"] = "300"
+    resp.headers["Connection"] = "close"
+    return resp, 503
+
+
 def _known(conn, device_id, asset_id):
     return conn.execute("SELECT sha256, rel_path FROM phone_uploads WHERE device_id = ? AND asset_id = ?",
                         (device_id, asset_id)).fetchone()
@@ -193,6 +207,8 @@ def api_phone_ping():
     if not _authorized():
         return _deny()
     root, sub = _root()
+    if upload_pause.blocked():
+        root, sub = None, upload_pause.MESSAGE
     return jsonify({"ok": True, "storage_ready": root is not None, "storage_error": None if root else sub,
                     "server_time": pix.now_iso()})
 
@@ -236,6 +252,9 @@ def api_phone_upload():
     # 어떤 경로로 끝나든 finally 에서 in_flight 를 되돌립니다. 받는 중인 파일 이름·크기는 포터 진행 표시에 씁니다.
     upload_token = _begin_upload(_header("X-File-Name")[:120], request.content_length or 0)
     try:
+        # _begin_upload 다음에 확인해야, 디스크 분리(office)가 새 업로드를 막은 뒤 세는 in_flight 에 빠지는 것이 없습니다
+        if upload_pause.blocked():
+            return _paused(upload_token)
         conn = _db()
         try:
             prev = _known(conn, device_id, asset_id)
@@ -246,8 +265,11 @@ def api_phone_upload():
 
             root, sub = _root()
             if root is None:
+                if upload_pause.is_detached():
+                    return _paused(upload_token)
                 _drain(upload_token)
                 return jsonify({"error": f"저장 매체를 쓸 수 없습니다 — {sub}"}), 503
+            upload_pause.set_detached(False)   # 디스크가 돌아왔으므로 다음에 빠지면 고장으로 알립니다
 
             # 원래 매체 여유가 기준보다 낮으면 보조 드라이브에 임시 저장합니다.
             # 받는 도중의 .incoming 임시 파일도 고른 드라이브에 써서 원래 매체를 더 채우지 않습니다.
@@ -487,10 +509,10 @@ def _remove_stale_parts(incoming):
             pass
 
 
-def _drain(token=None):
+def _drain(token=None, limit=1 << 30):
     """본문을 읽지 않고 응답하면 일부 클라이언트가 연결 오류로 보므로 버립니다 (최대 1GB, 이후는 연결 종료에 맡김).
     이미 받은 사진(already)을 다시 보내 버릴 때도 큰 파일이면 오래 걸리므로 받는 동안 활동 시각과 받은 바이트를 갱신합니다."""
-    left = 1 << 30
+    left = limit
     drained = 0
     last_touch = time.time()
     while left > 0:

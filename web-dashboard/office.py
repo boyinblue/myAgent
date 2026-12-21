@@ -42,6 +42,7 @@ import photo_index as pix
 import photo_share
 import photo_stt
 import photos
+import upload_pause
 import wol
 import iphone_usb
 
@@ -245,7 +246,52 @@ def _disk_blockers(m, action):
     jobs = [("사진 스캔", pix.SCAN_LOCK)]
     if not disks.mount_info(m["path"])["auto"]:   # Data 디스크: 사진 작업이 계속 쓰는 디스크
         jobs += [("AI 사진 분석", photo_ai.AI_LOCK), ("동영상 음성 인식", photo_stt.STT_LOCK), ("동영상 변환", pix.TRANSCODE_LOCK)]
-    return [name for name, path in jobs if _is_locked(path, lambda path=path: pix._lock_holder(path))]
+    names = [name for name, path in jobs if _is_locked(path, lambda path=path: pix._lock_holder(path))]
+    if not disks.mount_info(m["path"])["auto"]:
+        uploads = _uploads()
+        if uploads["receiving"]:
+            names.append(f"사진 업로드 {uploads['receiving']}개")
+        if uploads["usb_running"]:
+            names.append("아이폰 USB 복사")
+    return names
+
+
+def _uploads():
+    """사진 업로드 상태: 일시 중지 여부와, 지금 받고 있는 것 (중지해도 받던 파일은 끝까지 받음)."""
+    import phone_upload   # phone_upload 가 이 모듈을 import 하므로 쓸 때 가져옵니다
+    return {**upload_pause.status(), "receiving": phone_upload.upload_activity()["in_flight"],
+            "usb_running": bool(iphone_usb._is_running())}
+
+
+@bp.route("/api/uploads/pause", methods=["POST"])
+def api_uploads_pause():
+    """사진 업로드 일시 중지·다시 받기 (관리자). body: {paused: true|false}"""
+    if not _auth["is_authenticated"]() or not _auth["is_admin"]():
+        return _admin_required()
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or not isinstance(body.get("paused"), bool):
+        return jsonify({"error": "잘못된 요청입니다"}), 400
+    upload_pause.set_paused(body["paused"])
+    _cache["at"] = 0.0
+    return jsonify({"success": True, "uploads": _uploads()})
+
+
+def _control_disk(m, action):
+    """(막는 작업 이름들). 분리할 때는 먼저 새 업로드를 막고 나서 받는 중인 것이 있는지 봅니다."""
+    if action != "detach":
+        blockers = _disk_blockers(m, action)
+        if not blockers:
+            disks.control(m, action)
+            if action == "on":
+                upload_pause.set_detached(False)
+        return blockers
+    with upload_pause.detaching():
+        blockers = _disk_blockers(m, action)
+        if not blockers:
+            disks.control(m, action)
+            if not disks.mount_info(m["path"])["auto"]:
+                upload_pause.set_detached(True)
+        return blockers
 
 
 @bp.route("/api/disks", methods=["POST"])
@@ -258,11 +304,10 @@ def api_disk_control():
     action = body.get("action")
     if m is None or action not in disks.ACTIONS:
         return jsonify({"error": "잘못된 요청입니다"}), 400
-    blockers = _disk_blockers(m, action)
-    if blockers:
-        return jsonify({"error": f"작업 중이라 끌 수 없습니다: {', '.join(blockers)}"}), 409
     try:
-        disks.control(m, action)
+        blockers = _control_disk(m, action)
+        if blockers:
+            return jsonify({"error": f"작업 중이라 끌 수 없습니다: {', '.join(blockers)}"}), 409
     except disks.DiskError as exc:
         return jsonify({"error": str(exc)}), 409
     finally:
@@ -796,7 +841,8 @@ def _collect():
     finally:
         if conn is not None:
             conn.close()
-    return {"staff": staff, "nap_seconds": NAP_SECONDS, "storage": _storage(), "handoffs": handoffs}
+    return {"staff": staff, "nap_seconds": NAP_SECONDS, "storage": _storage(), "handoffs": handoffs,
+            "uploads": _uploads()}
 
 
 @bp.route("/api/office")

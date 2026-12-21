@@ -37,6 +37,7 @@ from pathlib import Path
 from flask import Blueprint, jsonify, request
 
 import photo_index as pix
+import upload_pause
 
 bp = Blueprint("iphone_usb", __name__)
 _auth = {"is_authenticated": lambda: False, "is_admin": lambda: False}
@@ -517,6 +518,9 @@ def start_sync(udid="", dry_run=False, auto_trigger=False):
             "error": "USB 자동 복사가 꺼져 있습니다. 먼저 'USB 자동 복사 켜기'를 켜 주세요.",
         }
 
+    if upload_pause.blocked() and not dry_run:
+        return {"started": False, "code": "upload_paused", "error": upload_pause.MESSAGE + "."}
+
     missing = _missing_tools()
     if missing:
         return {
@@ -703,6 +707,10 @@ def _run_auto_sync_tick(out, force_probe=False):
     reg = _registry()
     if not reg["config"].get("enabled", True):
         out["reason"] = "disabled"
+        return
+
+    if upload_pause.blocked():   # 처리한 기기로 기록하지 않으므로, 다시 시작하면 다음 점검에서 복사합니다
+        out["reason"] = "upload_paused"
         return
 
     if _is_running():

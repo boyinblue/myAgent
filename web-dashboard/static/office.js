@@ -151,7 +151,7 @@ const DISK_STATES = { on: '켜짐', standby: '꺼짐 · 쓰면 켜짐', off: '�
 const DISK_ACTIONS = {
   on: ['켜기', ''],
   sleep: ['끄기', ''],
-  detach: ['분리', '디스크를 뽑을 수 있게 분리합니다. 다시 켜기를 누르거나 재부팅할 때까지 이 디스크의 사진 원본을 볼 수 없습니다. 분리할까요?'],
+  detach: ['분리', '디스크를 뽑을 수 있게 분리합니다. 다시 켜기를 누르거나 재부팅할 때까지 이 디스크의 사진 원본을 볼 수 없고 사진 업로드도 멈춥니다 (다시 켜면 이어서 받음). 분리할까요?'],
 };
 
 function diskButtons(s) {
@@ -163,7 +163,49 @@ function diskButtons(s) {
     `<button type="button" data-disk="${escapeHtml(s.name)}" data-label="${escapeHtml(s.label || s.name)}" data-action="${a}" ${diskBusy ? 'disabled' : ''}>${DISK_ACTIONS[a][0]}</button>`).join('')}</span>`;
 }
 
+// 디스크 목록 아래의 사진 업로드 일시 중지 줄 (버튼은 관리자에게만). 디스크를 분리하지 않아 사진은 계속 볼 수 있습니다.
+let lastUploads = null;
+let uploadsBusy = false;
+
+function uploadsRow() {
+  const u = lastUploads;
+  if (!u) return '';
+  const active = [u.receiving ? `${u.receiving}개 받는 중` : '', u.usb_running ? 'USB 복사 중' : ''].filter(Boolean).join(' · ');
+  const text = u.paused ? (active ? `${active} · 끝나면 멈춥니다` : '새 사진을 받지 않습니다') : active;
+  const button = window.dashboardAdminAuthenticated
+    ? `<span class="disk-buttons"><button type="button" data-uploads-pause="${u.paused ? '0' : '1'}" ${uploadsBusy ? 'disabled' : ''}>${u.paused ? '▶ 다시 받기' : '⏸ 업로드 일시 중지'}</button></span>` : '';
+  return `<li><div class="storage-line"><b>사진 업로드 <small>${u.paused ? '일시 중지됨' : '받는 상태'}</small></b><span>${text}</span></div>${button}</li>`;
+}
+
+async function toggleUploads(paused) {
+  if (uploadsBusy) return;
+  uploadsBusy = true;
+  renderStorage(lastStorage);
+  try {
+    const send = () => fetch('/api/uploads/pause', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ paused }),
+    });
+    let resp = await send();
+    let data = await resp.json();
+    if (resp.status === 403 && data.code === 'admin_required' && window.adminLogin) {
+      if (!(await window.adminLogin(data.error))) throw new Error('관리자 로그인이 필요합니다.');
+      resp = await send();
+      data = await resp.json();
+    }
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    lastUploads = data.uploads;
+  } catch (e) {
+    alert(`사진 업로드 ${paused ? '일시 중지' : '다시 받기'} 실패: ${e.message}`);
+  } finally {
+    uploadsBusy = false;
+    renderStorage(lastStorage);
+    poll();
+  }
+}
+
 storageList.addEventListener('click', async (event) => {
+  const pauseButton = event.target.closest('button[data-uploads-pause]');
+  if (pauseButton) { toggleUploads(pauseButton.dataset.uploadsPause === '1'); return; }
   const button = event.target.closest('button[data-disk]');
   if (!button || diskBusy) return;
   const { disk, action } = button.dataset;
@@ -212,6 +254,7 @@ function renderStorage(storage) {
       <div class="storage-line"><b>${name}</b><span><strong>${gb(s.free)}</strong> 남음 · ${gb(s.used)} / ${gb(s.total)} 사용 (${percent}%)</span></div>
       <div class="storage-bar ${level}" role="img" aria-label="${percent}% 사용"><i style="width:${percent}%"></i></div>${diskButtons(s)}</li>`;
   }).join('') || '<li class="home-empty">등록된 디스크가 없습니다.</li>';
+  storageList.insertAdjacentHTML('beforeend', uploadsRow());
 }
 
 async function callStaff(key, name, afterLogin = false) {
@@ -658,10 +701,11 @@ async function poll() {
     const fresh = Boolean(reportKey) || hasLiveTransfers();
     const resp = await fetch(`/api/office${fresh ? '?fresh=1' : ''}`, { cache: 'no-store' });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const { staff, storage, handoffs = [] } = await resp.json();
+    const { staff, storage, handoffs = [], uploads = null } = await resp.json();
     lastStaff = staff;
     lastHandoffs = handoffs;
     renderStaff(staff);
+    lastUploads = uploads;
     renderStorage(storage);
     if (reportKey) renderStaffReport();   // 업무 보고 팝업이 열려 있으면 최신 상태로 다시 그립니다
     if (!scenePromise) {

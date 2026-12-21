@@ -214,6 +214,7 @@ class AdminLockTest(unittest.TestCase):
             "/api/office/call",
             "/api/voice/<voice_id>",
             "/api/disks",
+            "/api/uploads/pause",
             "/api/trigger-crawl",
             "/api/toggle-hide",
             "/api/backup/run",
