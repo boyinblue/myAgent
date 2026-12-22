@@ -7,6 +7,7 @@ MyPassport(HDD)는 systemd automount 로 접근할 때만 마운트되고 한동
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -18,9 +19,132 @@ USAGE_REFRESH = 1800   # 켜져 있는 동안 용량을 다시 재는 간격 (�
 ACTIONS = ("on", "sleep", "detach")
 SSD_RATED_TBW = 300    # 삼성 860 EVO 500GB 의 보증 쓰기량 (TB)
 
+# 외장 Backup 디스크 설정: config.json 의 photo_index.backup 섹션 (표시 라벨·마운트 경로·파일시스템 UUID).
+# 설정값만 검증·저장하며 lsblk/mount/포맷 같은 디스크 작업은 하지 않습니다.
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+CONFIG_PATH = Path(os.environ.get("PHOTO_INDEX_CONFIG") or (PROJECT_ROOT / "config.json"))
+SECTION = "photo_index"
+BACKUP_DEFAULTS = {"label": "Backup", "path": "", "fs_uuid": ""}
+_CONFIG_BAD_RE = re.compile(r"[\x00-\x1f\x7f;|&$`<>\"'\\*?]")
+_FS_UUID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{3,63}$")
+
 
 class DiskError(RuntimeError):
     pass
+
+
+class DiskConfigError(ValueError):
+    """외장 Backup 디스크 설정 값이 잘못됐거나 config.json 을 저장하지 못했을 때 (API 400)."""
+
+
+def _config_file(path=None):
+    return Path(path) if path is not None else Path(CONFIG_PATH)
+
+
+def _read_config_file(path, missing_ok=True):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        if missing_ok:
+            return {}
+        raise DiskConfigError(f"설정 파일을 찾지 못했습니다: {path}")
+    except (OSError, ValueError) as exc:
+        raise DiskConfigError(f"설정 파일을 읽지 못했습니다: {exc}")
+    if not isinstance(data, dict):
+        raise DiskConfigError("config.json 형식이 올바르지 않습니다.")
+    return data
+
+
+def _validate_backup_label(value):
+    text = str(value if value is not None else "").strip() or BACKUP_DEFAULTS["label"]
+    if len(text) > 40 or re.search(r"[\x00-\x1f\x7f<>]", text):
+        raise DiskConfigError("디스크 이름은 40자 이하이며 제어 문자·꺾쇠를 쓸 수 없습니다.")
+    return text
+
+
+def _validate_backup_path(value):
+    text = str(value if value is not None else "").strip()
+    if not text:
+        return ""
+    if len(text) > 256 or not text.startswith("/") or text.rstrip("/") == "":
+        raise DiskConfigError("마운트 경로는 '/'로 시작하는 절대 경로여야 합니다 (예: /mnt/backup).")
+    if ".." in text.split("/") or "//" in text or _CONFIG_BAD_RE.search(text):
+        raise DiskConfigError("마운트 경로에 .. 또는 허용되지 않는 문자를 쓸 수 없습니다.")
+    return text.rstrip("/")
+
+
+def _validate_fs_uuid(value):
+    text = str(value if value is not None else "").strip()
+    if not text:
+        return ""
+    if not _FS_UUID_RE.match(text):
+        raise DiskConfigError("파일시스템 UUID는 영문·숫자·-·_ 4~64자여야 합니다.")
+    return text
+
+
+_BACKUP_VALIDATORS = {"label": _validate_backup_label, "path": _validate_backup_path, "fs_uuid": _validate_fs_uuid}
+
+
+def load_backup_config(path=None):
+    """config.json 의 photo_index.backup 섹션을 기본값과 합쳐 돌려줍니다. 깨진 값은 기본값으로 대체."""
+    try:
+        raw = _read_config_file(_config_file(path))
+    except DiskConfigError:
+        raw = {}
+    sec = raw.get(SECTION) if isinstance(raw.get(SECTION), dict) else {}
+    current = sec.get("backup") if isinstance(sec.get("backup"), dict) else {}
+    out = dict(BACKUP_DEFAULTS)
+    for key, fn in _BACKUP_VALIDATORS.items():
+        if key in current:
+            try:
+                out[key] = fn(current[key])
+            except DiskConfigError:
+                pass
+    return out
+
+
+def backup_config_view(path=None):
+    cfg = load_backup_config(path)
+    return {"config": cfg, "defaults": dict(BACKUP_DEFAULTS), "configured": bool(cfg.get("path"))}
+
+
+def save_backup_config(values, path=None):
+    """외장 Backup 디스크 설정을 검증해 config.json 의 photo_index.backup 에 원자적으로 저장합니다."""
+    if not isinstance(values, dict):
+        raise DiskConfigError("잘못된 요청입니다.")
+    unknown = sorted(set(values) - set(BACKUP_DEFAULTS))
+    if unknown:
+        raise DiskConfigError(f"알 수 없는 설정 항목입니다: {', '.join(unknown)}")
+    file_path = _config_file(path)
+    raw = _read_config_file(file_path, missing_ok=True)
+    sec = raw.get(SECTION) if isinstance(raw.get(SECTION), dict) else {}
+    current = sec.get("backup") if isinstance(sec.get("backup"), dict) else {}
+    merged = dict(BACKUP_DEFAULTS)
+    for key, fn in _BACKUP_VALIDATORS.items():   # 일부 항목만 보내도 저장돼 있던 나머지는 유지
+        if key in current:
+            try:
+                merged[key] = fn(current[key])
+            except DiskConfigError:
+                pass
+    for key, value in values.items():
+        merged[key] = _BACKUP_VALIDATORS[key](value)
+    saved = dict(sec)
+    saved["backup"] = {**current, **merged}
+    raw[SECTION] = saved
+    tmp = file_path.with_name(file_path.name + ".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(raw, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        os.replace(tmp, file_path)
+    except OSError as exc:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise DiskConfigError(f"설정을 저장하지 못했습니다: {exc}")
+    return merged
 
 
 def mount_info(path, mountinfo="/proc/self/mountinfo"):

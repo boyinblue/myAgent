@@ -1850,6 +1850,20 @@
     .backup-preview { margin: 12px 0; padding: 12px; border: 1px solid #fecaca; border-radius: 8px; background: #fef2f2; font-size: 13px; }
     .backup-preview ul { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
     .backup-preview p { margin: 10px 0; }
+    .backup-config-body { margin-top: 10px; }
+    .backup-config-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 8px; }
+    .backup-config-grid label { display: block; font-size: 12px; font-weight: 600; color: #475569; }
+    .backup-config-grid input, .backup-config-grid select { display: block; width: 100%; box-sizing: border-box; margin-top: 4px; padding: 7px 9px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; font-weight: 400; background: #fff; }
+    .backup-config-grid input:focus, .backup-config-grid select:focus { outline: none; border-color: #6366f1; box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.15); }
+    .backup-config-grid .sub { display: block; margin-top: 4px; font-weight: 400; line-height: 1.4; }
+    .backup-config-wide { grid-column: 1 / -1; }
+    .backup-config-check { display: inline-flex; align-items: center; gap: 6px; margin-top: 10px; font-size: 13px; font-weight: 600; cursor: pointer; }
+    .backup-config-check input { width: 16px; height: 16px; accent-color: #4f46e5; cursor: pointer; }
+    .backup-config-section { margin-top: 14px; padding-top: 10px; border-top: 1px dashed #cbd5e1; }
+    .backup-config-section h4 { margin: 0 0 4px; font-size: 13px; color: #334155; }
+    .backup-config-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
+    .backup-panel .ok { color: #047857; }
+    #backupConfigNote { margin-top: 8px; min-height: 16px; }
 
     /* Settings 탭: ⚡ PC 깨우기 (Wake-on-LAN) (static/wol.js) */
     .wol-panel { margin: 0 30px 24px; padding: 16px; border: 1px solid var(--border-subtle); border-radius: var(--radius-card); background: #fff; font-size: 14px; color: #1f2937; }
@@ -2435,6 +2449,8 @@
       #tab-settings .health-grid { padding: 0 12px 16px; gap: 10px; }
       #tab-settings .service-log-panel { margin: 0 12px 20px; }
       #tab-settings .backup-panel { margin: 0 12px 20px; }
+      #tab-settings .backup-config-grid { grid-template-columns: 1fr; }
+      #tab-settings .backup-config-grid input, #tab-settings .backup-config-grid select { font-size: 16px; }   /* iOS 는 16px 미만 입력칸에 포커스하면 화면을 확대합니다 */
       #tab-settings .user-admin-panel,
       #tab-settings .gemini-usage-panel { margin: 8px 12px 12px; }
       .photo-manage-head { padding: 14px 12px 0; }
@@ -3243,6 +3259,7 @@
           <div class="crawl-progress-log" id="crawlProgressLog">아직 실행 이력이 없습니다.</div>
         </div>
       </div>
+      {% if is_admin_user %}
       <div class="tab-heading" style="padding-top:8px;">
         <h3>Drive 백업</h3>
         <p>글·비공개 글·DB·글 이미지를 매일 Google Drive에 올립니다. 복원은 여기서 직접 할 때만 합니다.</p>
@@ -3253,7 +3270,58 @@
             <button type="button" id="backupRefresh" class="sub-btn" data-act="refresh">목록 새로고침</button></div></div>
         <div id="backupNote" class="sub" role="status"></div>
         <details><summary>백업에서 복원하기</summary><div id="backupRestore"></div></details>
+        <details id="backupConfigBox">
+          <summary>⚙️ 백업 드라이브 설정</summary>
+          <div class="backup-config-body">
+            <div class="backup-config-grid">
+              <label class="backup-config-wide" for="backupRemote">Google Drive 경로 (rclone remote)
+                <input type="text" id="backupRemote" placeholder="gdrive:[Projects]/myAgent_archive" autocomplete="off" autocapitalize="none" spellcheck="false">
+                <span class="sub">리모트 이름:폴더 경로 형식입니다. 공백·..·위험한 문자는 쓸 수 없습니다.</span>
+              </label>
+              <label for="backupRemoteList">현재 rclone 리모트 (읽기 전용 목록)
+                <select id="backupRemoteList"></select>
+                <span class="sub" id="backupRemoteListHint">고르면 경로의 리모트 이름만 바꿔 끼웁니다.</span>
+              </label>
+              <label for="backupKeepDays">_history 보관 일수 (1~365)
+                <input type="number" id="backupKeepDays" min="1" max="365" step="1" inputmode="numeric">
+              </label>
+              <label for="backupKeepSafety">복원 전 안전 사본 보관 개수 (1~20)
+                <input type="number" id="backupKeepSafety" min="1" max="20" step="1" inputmode="numeric">
+              </label>
+              <label for="backupShrinkLimit">급감 보호 비율 (0.1~1.0)
+                <input type="number" id="backupShrinkLimit" min="0.1" max="1" step="0.05" inputmode="decimal">
+                <span class="sub">지난 백업의 이 비율보다 크게 줄면 실수로 보고 멈춥니다 (기본 0.7).</span>
+              </label>
+              <label for="backupPhoneQuiet">아이폰 전송 종료 대기 (분, 0~120)
+                <input type="number" id="backupPhoneQuiet" min="0" max="120" step="1" inputmode="numeric">
+                <span class="sub">마지막 아이폰 사진이 들어온 지 이만큼 지나면 자동 백업을 시작합니다 (기본 5).</span>
+              </label>
+            </div>
+            <label class="backup-config-check" for="backupEnabled"><input type="checkbox" id="backupEnabled"> 매일 자동 백업 켜기 (끄면 backup --auto 만 정상 스킵합니다)</label>
+            <div class="backup-config-section">
+              <h4>💽 외장 Backup 디스크 설정</h4>
+              <div class="backup-config-grid">
+                <label for="backupDiskLabel">디스크 이름(표시 라벨)
+                  <input type="text" id="backupDiskLabel" placeholder="Backup" autocomplete="off">
+                </label>
+                <label for="backupDiskPath">마운트 경로
+                  <input type="text" id="backupDiskPath" placeholder="/mnt/backup" autocomplete="off" autocapitalize="none" spellcheck="false">
+                </label>
+                <label for="backupDiskUuid">파일시스템 UUID (선택)
+                  <input type="text" id="backupDiskUuid" placeholder="디스크 UUID" autocomplete="off" autocapitalize="none" spellcheck="false">
+                  <span class="sub">비우면 경로만으로 연결 상태를 봅니다. 설정값만 저장하며 디스크를 포맷·마운트하지 않습니다.</span>
+                </label>
+              </div>
+            </div>
+            <div class="backup-config-actions">
+              <button type="button" id="backupConfigSaveBtn">💾 설정 저장</button>
+              <button type="button" id="backupConfigReloadBtn" class="sub-btn">🔄 다시 불러오기</button>
+            </div>
+            <div id="backupConfigNote" class="sub" role="status"></div>
+          </div>
+        </details>
       </div>
+      {% endif %}
       <div class="tab-heading" style="padding-top:8px;">
         <h3>⚡ PC 깨우기 (Wake-on-LAN)</h3>
         <p>사진 분석 중 LLM PC가 잠들면 매직 패킷을 보내 깨우고, 살아나면 하던 요청을 자동으로 다시 보냅니다.</p>

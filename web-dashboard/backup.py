@@ -8,10 +8,13 @@ import threading
 
 from flask import Blueprint, jsonify, request
 
+import disks
 import drive_backup as drive
 import photo_index as pix
 
 SCRIPT = str(pix.PROJECT_ROOT / "tools" / "drive_backup.py")
+# rclone 이 없어도 설정 조회·저장은 할 수 있습니다 (리모트 목록은 있으면 보여 줍니다)
+CONFIG_PATHS = ("/api/backup/config", "/api/disks/config")
 
 bp = Blueprint("backup", __name__)
 _auth = {"is_authenticated": lambda: False, "is_admin": lambda: False}
@@ -30,6 +33,8 @@ def _require_admin():
     if not _auth["is_authenticated"]() or not _auth["is_admin"]():
         return jsonify({"error": "관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.",
                         "code": "admin_required"}), 403
+    if request.path in CONFIG_PATHS:
+        return None
     if os.name == "nt" or not shutil.which("rclone"):
         return jsonify({"error": "이 PC에는 rclone 이 없어 Drive 백업을 쓸 수 없습니다."}), 409
 
@@ -72,9 +77,55 @@ def api_backup():
         "status": drive.current_status(),
         "points": drive.points(),
         "labels": [[k, s["label"]] for k, s in drive.SETS.items()],
-        "keep_days": drive.KEEP_DAYS,
+        "keep_days": drive.current_settings()["keep_days"],
+        "auto_enabled": drive.current_settings()["enabled"],
         "undo": restored and {"at": restored["at"], "point": restored["point"], "sets": restored["sets"]},
     })
+
+
+def _backup_config_view():
+    view = drive.config_view()
+    view["remotes"] = drive.list_remotes()
+    view["rclone_available"] = bool(shutil.which("rclone"))
+    return view
+
+
+@bp.route("/api/backup/config", methods=["GET"])
+def api_backup_config_get():
+    """백업 드라이브 설정 (관리자). 지금 적용되는 값과 기본값·환경변수 우선 항목·rclone 리모트 목록."""
+    return jsonify(_backup_config_view())
+
+
+@bp.route("/api/backup/config", methods=["PUT"])
+def api_backup_config_put():
+    """백업 드라이브 설정 저장 (관리자). 검증 후 config.json 의 drive_backup 에 원자적으로 저장하고 바로 반영합니다."""
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "잘못된 요청입니다.", "code": "invalid_config"}), 400
+    try:
+        drive.save_settings(body)
+    except drive.ConfigError as exc:
+        return jsonify({"error": str(exc), "code": "invalid_config"}), 400
+    return jsonify(_backup_config_view())
+
+
+@bp.route("/api/disks/config", methods=["GET"])
+def api_disks_config_get():
+    """외장 Backup 디스크 설정 조회 (관리자). config.json 의 photo_index.backup."""
+    return jsonify(disks.backup_config_view())
+
+
+@bp.route("/api/disks/config", methods=["PUT"])
+def api_disks_config_put():
+    """외장 Backup 디스크 설정 저장 (관리자). 값 검증·저장만 하며 디스크를 건드리지 않습니다."""
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "잘못된 요청입니다.", "code": "invalid_config"}), 400
+    try:
+        disks.save_backup_config(body)
+    except disks.DiskConfigError as exc:
+        return jsonify({"error": str(exc), "code": "invalid_config"}), 400
+    return jsonify(disks.backup_config_view())
 
 
 @bp.route("/api/backup/run", methods=["POST"])

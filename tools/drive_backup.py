@@ -28,6 +28,7 @@ import argparse
 import gzip
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -41,7 +42,6 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(os.environ.get("MYAGENT_BACKUP_ROOT_DIR") or Path(__file__).resolve().parents[1])   # 환경 변수는 시험용
-REMOTE = os.environ.get("MYAGENT_BACKUP_REMOTE") or "gdrive:[Projects]/myAgent_archive"
 RUNTIME = ROOT / ".runtime"
 LOCK = RUNTIME / "drive_backup.lock"
 STATUS = RUNTIME / "drive_backup_status.json"
@@ -49,12 +49,40 @@ LAST_OK = RUNTIME / "drive_backup_last_ok"
 MANIFESTS = RUNTIME / "drive_manifests"      # Drive 의 _manifests 사본
 SAFETY = ROOT / "backups" / "restore"
 LOG = ROOT / "logs" / "drive_backup.log"
-KEEP_DAYS = 14
-KEEP_SAFETY = 3                              # 복원 전 데이터를 몇 번치까지 보관할지
-SHRINK_LIMIT = 0.7                           # 지난 백업의 이 비율보다 줄었으면 실수로 보고 올리지 않음
-PHONE_QUIET_MIN = 5                          # 마지막 아이폰 사진이 들어온 지 이만큼 지나야 전송이 끝난 것으로 봄
 PHONE_WAIT_HOURS = 6                         # 전송이 계속 이어져도 이만큼 기다린 뒤에는 백업
 STAMP_RE = re.compile(r"\d{8}-\d{6}")
+
+# 백업 설정: config.json 의 drive_backup 섹션, 환경변수가 있으면 그 값이 우선합니다.
+# (Settings 탭 ⚙️ 백업 드라이브 설정에서 같은 값을 읽고 저장합니다. config.json 은 .gitignore 대상)
+CONFIG_PATH = Path(os.environ.get("MYAGENT_BACKUP_CONFIG") or (ROOT / "config.json"))
+SECTION = "drive_backup"
+DEFAULTS = {
+    "remote": "gdrive:[Projects]/myAgent_archive",   # rclone 리모트 + Drive 폴더 경로
+    "keep_days": 14,                                  # _history 보관 일수
+    "keep_safety": 3,                                 # 복원 전 안전 사본 보관 개수
+    "shrink_limit": 0.7,                              # 지난 백업의 이 비율보다 줄으면 실수로 보고 멈춤
+    "phone_quiet_min": 5,                             # 마지막 아이폰 사진이 들어온 지 이만큼 지나야 전송 종료로 봄
+    "enabled": True,                                  # 자동 백업(backup --auto) 활성화
+}
+ENV_NAMES = {
+    "remote": "MYAGENT_BACKUP_REMOTE",
+    "keep_days": "MYAGENT_BACKUP_KEEP_DAYS",
+    "keep_safety": "MYAGENT_BACKUP_KEEP_SAFETY",
+    "shrink_limit": "MYAGENT_BACKUP_SHRINK_LIMIT",
+    "phone_quiet_min": "MYAGENT_BACKUP_PHONE_QUIET_MIN",
+    "enabled": "MYAGENT_BACKUP_ENABLED",
+}
+LIMITS = {"keep_days": (1, 365), "keep_safety": (1, 20), "shrink_limit": (0.1, 1.0), "phone_quiet_min": (0, 120)}
+LABELS = {"remote": "Google Drive 경로(remote)", "keep_days": "_history 보관 일수",
+          "keep_safety": "복원 전 안전 사본 보관 개수", "shrink_limit": "급감 보호 비율",
+          "phone_quiet_min": "아이폰 전송 종료 대기(분)", "enabled": "자동 백업"}
+# 지금 적용 중인 값 (apply_settings 가 config.json·환경변수에서 다시 채웁니다)
+REMOTE = DEFAULTS["remote"]
+KEEP_DAYS = DEFAULTS["keep_days"]
+KEEP_SAFETY = DEFAULTS["keep_safety"]
+SHRINK_LIMIT = DEFAULTS["shrink_limit"]
+PHONE_QUIET_MIN = DEFAULTS["phone_quiet_min"]
+AUTO_ENABLED = DEFAULTS["enabled"]
 
 CRAWLER = ("크롤링", "crawler.lock")
 SETS = {
@@ -78,6 +106,220 @@ SKIP_RE = re.compile(r"(\.db([-.].*)?|^\.DS_Store)$")
 
 class BackupError(Exception):
     pass
+
+
+class ConfigError(ValueError):
+    """백업 설정 값이 잘못됐거나 config.json 을 저장하지 못했을 때 (API 400)."""
+
+
+# ---------------------------------------------------------------- 설정 (config.json · 환경변수)
+
+_REMOTE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]*:.+$")
+_REMOTE_BAD_RE = re.compile(r"[\s;|&$`<>\"'\\*?(){}\x00-\x1f\x7f]")
+
+
+def _validate_remote(value):
+    error = ("Google Drive 경로(remote)는 'gdrive:[Projects]/myAgent_archive' 형식이어야 하며 "
+             "공백·..·위험한 문자는 쓸 수 없습니다.")
+    if not isinstance(value, str):
+        raise ConfigError(error)
+    text = value.strip()
+    if not text or len(text) > 512 or ".." in text or _REMOTE_BAD_RE.search(text) or not _REMOTE_RE.match(text):
+        raise ConfigError(error)
+    return text
+
+
+def _validate_int(key, value):
+    lo, hi = LIMITS[key]
+    error = f"{LABELS[key]}은(는) {lo}~{hi} 사이의 정수여야 합니다."
+    if isinstance(value, bool) or value is None:
+        raise ConfigError(error)
+    if isinstance(value, str):
+        text = value.strip()
+        if not re.fullmatch(r"[+-]?\d+", text):
+            raise ConfigError(error)
+        value = int(text)
+    elif isinstance(value, float):
+        if not value.is_integer():
+            raise ConfigError(error)
+        value = int(value)
+    elif not isinstance(value, int):
+        raise ConfigError(error)
+    if not lo <= value <= hi:
+        raise ConfigError(error)
+    return value
+
+
+def _validate_float(key, value):
+    lo, hi = LIMITS[key]
+    error = f"{LABELS[key]}은(는) {lo}~{hi} 사이의 숫자여야 합니다."
+    if isinstance(value, bool) or value is None:
+        raise ConfigError(error)
+    try:
+        if isinstance(value, str):
+            value = float(value.strip())
+        elif isinstance(value, (int, float)):
+            value = float(value)
+        else:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise ConfigError(error)
+    if math.isnan(value) or math.isinf(value) or not lo <= value <= hi:
+        raise ConfigError(error)
+    return round(value, 4)
+
+
+def _validate_bool(key, value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in {"1", "true", "yes", "on", "y"}:
+            return True
+        if low in {"0", "false", "no", "off", "n"}:
+            return False
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    raise ConfigError(f"{LABELS[key]}은(는) true 또는 false 여야 합니다.")
+
+
+def validate_field(key, value):
+    if key == "remote":
+        return _validate_remote(value)
+    if key in ("keep_days", "keep_safety", "phone_quiet_min"):
+        return _validate_int(key, value)
+    if key == "shrink_limit":
+        return _validate_float(key, value)
+    if key == "enabled":
+        return _validate_bool(key, value)
+    raise ConfigError(f"알 수 없는 설정 항목입니다: {key}")
+
+
+def _config_file(path=None):
+    return Path(path) if path is not None else Path(CONFIG_PATH)
+
+
+def _read_config_file(path, missing_ok=True):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        if missing_ok:
+            return {}
+        raise ConfigError(f"설정 파일을 찾지 못했습니다: {path}")
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"설정 파일을 읽지 못했습니다: {exc}")
+    if not isinstance(data, dict):
+        raise ConfigError("config.json 형식이 올바르지 않습니다.")
+    return data
+
+
+def stored_settings(path=None):
+    """config.json 의 drive_backup 섹션(기본값과 합침). 깨진 값은 기본값으로 대체합니다."""
+    try:
+        raw = _read_config_file(_config_file(path))
+    except ConfigError:
+        raw = {}
+    sec = raw.get(SECTION) if isinstance(raw.get(SECTION), dict) else {}
+    out = dict(DEFAULTS)
+    for key in DEFAULTS:
+        if key in sec:
+            try:
+                out[key] = validate_field(key, sec[key])
+            except ConfigError:
+                pass
+    return out
+
+
+def effective_settings(path=None):
+    """(지금 적용되는 설정, 환경변수로 덮어쓴 항목 {항목: 환경변수 이름}). 환경변수가 config.json 보다 우선."""
+    out = stored_settings(path)
+    overrides = {}
+    for key, env_name in ENV_NAMES.items():
+        raw = os.environ.get(env_name)
+        if raw is None or raw == "":
+            continue
+        try:
+            out[key] = validate_field(key, raw)
+            overrides[key] = env_name
+        except ConfigError:
+            pass
+    return out, overrides
+
+
+def current_settings(path=None):
+    return effective_settings(path)[0]
+
+
+def apply_settings(path=None):
+    """config.json·환경변수에서 읽은 값을 모듈 전역에 반영하고 지금 설정을 돌려줍니다."""
+    global REMOTE, KEEP_DAYS, KEEP_SAFETY, SHRINK_LIMIT, PHONE_QUIET_MIN, AUTO_ENABLED
+    cfg = current_settings(path)
+    REMOTE = cfg["remote"]
+    KEEP_DAYS = cfg["keep_days"]
+    KEEP_SAFETY = cfg["keep_safety"]
+    SHRINK_LIMIT = cfg["shrink_limit"]
+    PHONE_QUIET_MIN = cfg["phone_quiet_min"]
+    AUTO_ENABLED = cfg["enabled"]
+    return cfg
+
+
+def config_view(path=None):
+    """화면용: 지금 적용되는 설정·기본값·환경변수 우선 항목."""
+    effective, overrides = effective_settings(path)
+    return {"config": effective, "defaults": dict(DEFAULTS), "env_overrides": overrides}
+
+
+def save_settings(values, path=None):
+    """drive_backup 설정을 검증해 config.json 에 원자적으로 저장(다른 섹션 유지)하고 바로 반영합니다."""
+    if not isinstance(values, dict):
+        raise ConfigError("잘못된 요청입니다.")
+    unknown = sorted(set(values) - set(DEFAULTS))
+    if unknown:
+        raise ConfigError(f"알 수 없는 설정 항목입니다: {', '.join(unknown)}")
+    file_path = _config_file(path)
+    raw = _read_config_file(file_path, missing_ok=True)
+    current = raw.get(SECTION) if isinstance(raw.get(SECTION), dict) else {}
+    merged = dict(DEFAULTS)
+    for key in DEFAULTS:   # 일부 항목만 보내도 저장돼 있던 나머지 값은 그대로 유지
+        if key in current:
+            try:
+                merged[key] = validate_field(key, current[key])
+            except ConfigError:
+                pass
+    for key, value in values.items():
+        merged[key] = validate_field(key, value)
+    raw[SECTION] = merged
+    tmp = file_path.with_name(file_path.name + ".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(raw, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        os.replace(tmp, file_path)
+    except OSError as exc:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise ConfigError(f"설정을 저장하지 못했습니다: {exc}")
+    apply_settings(file_path)
+    return merged
+
+
+def list_remotes():
+    """rclone listremotes 로 지금 설정된 리모트 이름 목록(읽기 전용). rclone 이 없거나 실패하면 빈 목록."""
+    if os.name == "nt" or not shutil.which("rclone"):
+        return []
+    try:
+        r = subprocess.run(["rclone", "listremotes"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if r.returncode:
+        return []
+    return [line.strip().rstrip(":").strip() for line in (r.stdout or "").splitlines() if line.strip()]
+
+
+apply_settings()   # 시작할 때 config.json · 환경변수에서 값을 읽어 둡니다
 
 
 # ---------------------------------------------------------------- 공통
@@ -399,6 +641,10 @@ def wait_for_phone(until):
 
 
 def cmd_backup(force=False, auto=False):
+    settings = apply_settings()
+    if auto and not settings["enabled"]:
+        say("자동 백업이 꺼져 있어 건너뜁니다.")
+        return
     with job("backup"):
         phone_until = time.time() + PHONE_WAIT_HOURS * 3600
         if auto:
@@ -581,6 +827,7 @@ def download(manifest, wanted, stage):
 
 
 def cmd_restore(stamp, keys):
+    apply_settings()
     with job("restore"):
         refresh_points()
         manifest = load_manifest(stamp)

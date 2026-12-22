@@ -56,8 +56,8 @@ myAgent/
 | `launch_hidden.py` | 콘솔 창 없이 웹 서버를 백그라운드에서 실행하는 런처 |
 | `office.py` | Dashboard 탭 사무실 API (`/api/office`). 서비스별 작업 중·취침·퇴근 상태 |
 | `static/office.js` | 3D 사무실 화면 (three.js CDN 사용) |
-| `backup.py` | Settings 탭 Drive 백업·복원 API (`/api/backup`). 실제 작업은 `tools/drive_backup.py` |
-| `static/backup.js` | Settings 탭 Drive 백업·복원 화면 |
+| `backup.py` | Settings 탭 Drive 백업·복원 API (`/api/backup`, ⚙️ 백업 드라이브 설정 `/api/backup/config`·`/api/disks/config`, 관리자 전용). 실제 작업은 `tools/drive_backup.py` |
+| `static/backup.js` | Settings 탭 Drive 백업·복원 및 ⚙️ 백업 드라이브 설정 화면 |
 | `history.py` | History 탭 API (`/api/history`). 가족 연표의 인물·시점 |
 | `static/history.js` | History 탭 화면 (연표 그래프, 시점 등록 창) |
 | `iphone_usb.py` | Settings 탭 📱 iPhone USB 자동 복사 API (`/api/iphone-usb/*`, 관리자 전용). UDID 별 별칭·하위 폴더·자동 복사 설정, 진행 상태, 수동 복사 |
@@ -106,6 +106,12 @@ SSD 용량 막대는 90%부터 노란색, 95%부터 빨간색입니다. Health C
 
 복원은 Settings 탭의 "백업에서 복원하기"나 `python tools/drive_backup.py restore`로 직접 할 때만 합니다. 최근 14일의 시점을 고를 수 있고,
 복원 전 데이터는 `backups/restore/`에 보관되어 되돌릴 수 있습니다. 크롤링·사진 분석처럼 그 데이터를 쓰는 작업이 있으면 복원하지 않습니다.
+
+Settings 탭 **⚙️ 백업 드라이브 설정**(관리자 전용, `GET/PUT /api/backup/config`·`/api/disks/config`)에서 `config.json`의
+`drive_backup` 섹션(없으면 기본값)을 웹으로 바꿀 수 있습니다 — Google Drive rclone 경로(`remote`), `_history` 보관 일수(`keep_days`),
+복원 전 안전 사본 개수(`keep_safety`), 급감 보호 비율(`shrink_limit`), 아이폰 전송 종료 대기(`phone_quiet_min`),
+자동 백업 켜기(`enabled`, 끄면 `backup --auto`만 정상 스킵). 같은 패널에서 외장 `Backup` 디스크의 라벨·마운트 경로·UUID
+(`photo_index.backup`)도 저장만 합니다(포맷·마운트 등 디스크 작업 없음). `MYAGENT_BACKUP_*` 환경변수가 있으면 그 값이 우선합니다.
 
 ## History 탭 (가족 연표)
 
