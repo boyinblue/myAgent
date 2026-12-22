@@ -326,18 +326,21 @@ class PhotoMissingApiTest(unittest.TestCase):
 class PhotoMissingTemplateTest(unittest.TestCase):
     """dashboard.html 배선 확인 (사진 관리 페이지 · 관리자 전용 블록 안)."""
 
-    def test_box_and_note_inside_admin_photo_manage_section(self):
+    def test_box_and_note_inside_admin_settings_photo_manage_group(self):
+        # 설정 탭 🛠 사진 관리 카드 그룹(#settingsPhotoManageGroup, 관리자 전용) 안으로 옮겨졌습니다
         html = TEMPLATE
-        manage = html.index('id="tab-photo-manage"')
+        group = html.index('id="settingsPhotoManageGroup"')
         box = html.index('id="photoMissingBox"')
         self.assertEqual(html.count('id="photoMissingBox"'), 1)
-        self.assertLess(manage, box)
-        open_if = html.rfind('{% if is_admin_user %}', 0, manage)
+        self.assertLess(group, box)
+        self.assertLess(html.index('id="tab-settings"'), group)
+        self.assertIn('id="settingsCardPhotoMissing"', html)
+        open_if = html.rfind('{% if is_admin_user %}', 0, group)
         close_if = html.index('{% endif %}', open_if)
-        self.assertLess(open_if, manage)
+        self.assertLess(open_if, group)
         self.assertLess(box, close_if, "사라진 파일 카드가 관리자 블록 밖에 있습니다")
         note = html.index('id="photoManageMissingNote"')
-        self.assertLess(manage, note)
+        self.assertLess(group, note)
         self.assertLess(note, close_if, "원본 없음 알림줄이 관리자 블록 밖에 있습니다")
         start = html.index('id="photoMissingBox"')
         box_html = html[start:html.index('<!-- 🏷 폴더 키워드', start)]

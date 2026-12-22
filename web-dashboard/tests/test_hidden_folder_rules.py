@@ -704,17 +704,20 @@ class HiddenFolderRulesApiTest(unittest.TestCase):
 
 
 class HiddenFolderRulesTemplateTest(unittest.TestCase):
-    """dashboard.html 배선 및 JS 구문 확인 (관리자 전용 사진 관리 화면 안)."""
+    """dashboard.html 배선 및 JS 구문 확인 (설정 탭 관리자 전용 🛠 사진 관리 카드 안)."""
 
-    def test_card_is_inside_admin_photo_manage_section(self):
+    def test_card_is_inside_admin_settings_photo_manage_group(self):
+        # 설정 탭 🛠 사진 관리 카드 그룹(#settingsPhotoManageGroup, 관리자 전용) 안으로 옮겨졌습니다
         html = TEMPLATE
-        manage = html.index('id="tab-photo-manage"')
+        group = html.index('id="settingsPhotoManageGroup"')
         box = html.index('id="photoHiddenRulesBox"')
         self.assertEqual(html.count('id="photoHiddenRulesBox"'), 1)
-        self.assertLess(manage, box)
-        open_if = html.rfind('{% if is_admin_user %}', 0, manage)
+        self.assertLess(group, box)
+        self.assertLess(html.index('id="tab-settings"'), group)
+        self.assertIn('id="settingsCardPhotoHiddenRules"', html)
+        open_if = html.rfind('{% if is_admin_user %}', 0, group)
         close_if = html.index('{% endif %}', open_if)
-        self.assertLess(open_if, manage)
+        self.assertLess(open_if, group)
         self.assertLess(box, close_if, "폴더 키워드 카드가 관리자 블록 밖에 있습니다")
         start = html.index('id="photoHiddenRulesBox"')
         box_html = html[start:html.index('<!-- 🛡️ 민감 사진 검토', start)]

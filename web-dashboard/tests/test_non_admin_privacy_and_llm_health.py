@@ -189,7 +189,10 @@ class NonAdminPrivacyTemplateTest(unittest.TestCase):
                        'markSelectedHidden(true)', 'togglePhotoSensitive()',
                        '<option value="sensitive">', '<option value="hidden">',
                        'id="photoHiddenRulesBox"', 'id="photoSensitiveReviewBox"',
-                       'id="tab-photo-manage"', 'id="photoManageSensitiveBtn"'):
+                       'id="settingsPhotoManageGroup"', 'id="photoManageSensitiveBtn"',
+                       'id="settingsCardPhotoCleanup"', 'id="settingsCardPhotoMissing"',
+                       'id="settingsCardPhotoFaces"', 'id="settingsCardPlugins"',
+                       'id="settingsFaceLocalBadge"', 'plugin-item'):
             self.assertNotIn(needle, body, f"비관리자 화면에 {needle} 가 남아 있습니다")
         self.assertNotIn("민감", body)
         self.assertNotIn("숨김 사진", body)
@@ -207,10 +210,17 @@ class NonAdminPrivacyTemplateTest(unittest.TestCase):
                        'markSelectedHidden(true)', 'togglePhotoSensitive()',
                        '<option value="sensitive">', '<option value="hidden">',
                        'id="photoHiddenRulesBox"', 'id="photoSensitiveReviewBox"',
-                       'id="tab-photo-manage"', 'id="photoAdminLoginBtn"', 'id="hiddenPostsToggleBtn"',
+                       'id="settingsPhotoManageGroup"', 'id="photoAdminLoginBtn"', 'id="hiddenPostsToggleBtn"',
                        'id="hideCandidatesBtn"', 'id="hideCandidatesPanel"', '🔐 관리자 전용',
                        'id="adminLoginModal"'):
             self.assertIn(needle, body, f"관리자 화면에 {needle} 가 없습니다")
+        # 설정 탭 안의 🛠 사진 관리 카드 그룹은 템플릿의 관리자 전용 블록 안에 있습니다
+        group = TEMPLATE.index('id="settingsPhotoManageGroup"')
+        open_if = TEMPLATE.rfind("{% if is_admin_user %}", 0, group)
+        close_if = TEMPLATE.index("{% endif %}", open_if)
+        self.assertLess(open_if, group)
+        self.assertLess(group, close_if)
+        self.assertLess(body.index('id="tab-settings"'), body.index('id="settingsPhotoManageGroup"'))
 
     def test_day_hidden_controls_and_fetch_are_admin_gated(self):
         m = re.search(r"async function loadDayHiddenStatus\(\)\s*\{.*?\n  \}", TEMPLATE, flags=re.S)

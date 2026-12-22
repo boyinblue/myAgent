@@ -12,7 +12,7 @@
 - /api/faces/*: 비관리자·role 'user' 는 403 admin_required, 관리자는 정상 동작.
 - POST /api/faces/scan: 얼굴 스캔이 끝나면 이름 없는 얼굴을 자동으로 묶고 그룹 수를 last_message 에 남긴다.
 - GET /api/faces/crop/<id>: 얼굴 bbox 둘레를 잘라 160×160 JPEG (Cache-Control: no-store).
-- 템플릿: #photoFacesBox 가 관리자 전용 #tab-photo-manage 안에 배선됨.
+- 템플릿: #photoFacesBox 가 설정 탭의 관리자 전용 🛠 사진 관리 카드 그룹(#settingsPhotoManageGroup) 안에 배선됨.
 
 실행: python3 -m unittest discover -s web-dashboard/tests -v
 """
@@ -1414,14 +1414,16 @@ class PhotoFacesApiTest(unittest.TestCase):
         if quickjs is not None:
             ctx = quickjs.Context()
             ctx.eval("function __faceScanSyntaxCheck() {\n" + js + "\n}")
-        # #photoFacesBox 는 관리자 전용 #tab-photo-manage 를 감싼 {% if is_admin_user %} ~ {% endif %} 안에 있어야 함
-        manage = html.index('id="tab-photo-manage"')
+        # #photoFacesBox 는 설정 탭의 관리자 전용 🛠 사진 관리 카드 그룹(#settingsPhotoManageGroup)을 감싼 {% if is_admin_user %} ~ {% endif %} 안에 있어야 함
+        group = html.index('id="settingsPhotoManageGroup"')
         box = html.index('id="photoFacesBox"')
         self.assertEqual(html.count('id="photoFacesBox"'), 1)
-        self.assertLess(manage, box)
-        open_if = html.rfind('{% if is_admin_user %}', 0, manage)
+        self.assertLess(group, box)
+        self.assertLess(html.index('id="tab-settings"'), group)
+        self.assertIn('id="settingsCardPhotoFaces"', html)
+        open_if = html.rfind('{% if is_admin_user %}', 0, group)
         close_if = html.index('{% endif %}', open_if)
-        self.assertLess(open_if, manage)
+        self.assertLess(open_if, group)
         self.assertLess(box, close_if, "#photoFacesBox 가 관리자 블록 밖에 있습니다")
         # 같은 관리자 블록 안: 민감 사진 검토(#photoSensitiveReviewBox) 와 나란히
         self.assertIn('id="photoSensitiveReviewBox"', html[open_if:close_if])

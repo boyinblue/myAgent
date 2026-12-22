@@ -450,12 +450,42 @@
     .photo-hidden-view + #photoAdminLoginBtn { margin-left: 0 !important; }
     .photo-hidden-view + #photoManageAdminBtn { margin-left: 0 !important; }
     .photo-lock + #photoManageAdminBtn { margin-left: 0 !important; }
-    /* 사진 관리 페이지(같은 사진·비슷한 사진 정리, 휴지통, 스캔): 사진 탭의 🛠 사진 관리 버튼으로 엽니다 */
-    #tab-photo-manage { background: #f8fafc; padding-bottom: 30px; }
-    .photo-manage-head { padding: 20px 30px 0; margin-bottom: 10px; }
-    .photo-manage-head h2 { margin: 0 8px; font-size: 22px; }
-    .photo-manage-open { background: #0f172a; color: #fff; }
-    .photo-manage-open:hover { background: #1e293b; }
+    /* ⚙️ 설정에서 관리 →: 사진 탭의 작은 바로가기 링크 (설정 탭 🛠 사진 관리 카드 그룹으로 이동) */
+    .photo-manage-open { background: #eef2ff; color: #3730a3; border: 1px solid #c7d2fe; }
+    .photo-manage-open:hover { background: #e0e7ff; }
+    /* Settings 탭 🛠 사진 관리 그룹: 카드로 옮겨온 기존 사진 관리 패널 정리 */
+    .settings-photo-manage-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 0 0 12px; }
+    .settings-photo-manage-bar > span { color: #64748b; font-size: 12.5px; }
+    .settings-photo-manage-bar .photo-lock { margin-left: auto; }
+    .settings-photo-manage-bar #photoManageAdminBtn { margin-left: 0 !important; }
+    .photo-scan-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    #tab-settings .settings-card-body > .photo-auto { margin: 0; border: 0; border-radius: 0; background: transparent; }
+    #tab-settings .settings-card-body > .photo-auto > summary { padding: 0; font-size: 13.5px; }
+    #tab-settings .settings-card-body > .photo-auto > summary:hover { background: transparent; }
+    #tab-settings .settings-card-body > .photo-auto[open] > summary { padding-bottom: 10px; border-bottom: 1px solid #eef2f7; border-radius: 0; }
+    #tab-settings .settings-card-body > .photo-auto > .photo-missing-body,
+    #tab-settings .settings-card-body > .photo-auto > .photo-review-block,
+    #tab-settings .settings-card-body > .photo-auto > .photo-faces-block,
+    #tab-settings .settings-card-body > .photo-auto > .day-links-panel-body { padding: 12px 0 0; border-top: 0; }
+    #tab-settings .settings-card-body > .photo-auto > .photo-review-block + .photo-review-block,
+    #tab-settings .settings-card-body > .photo-auto > .photo-faces-block + .photo-faces-block { margin-top: 12px; padding-top: 12px; border-top: 1px solid #eef2f7; }
+    #tab-settings .settings-card-body > .photo-hidden-rules { margin: 0; }
+    #tab-settings .settings-card-body > .photo-missing-note { margin: 0 0 12px; }
+    #tab-settings .settings-card-body > .photo-modes { margin-bottom: 12px; }
+    /* Settings 탭: 🧩 플러그인 · 엔진 설치 허브 카드 */
+    .plugin-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+    .plugin-item { border: 1px solid #e2e8f0; border-radius: 10px; padding: 10px 12px; background: #f8fafc; }
+    .plugin-item.plugin-item-soon { background: #fff; border-style: dashed; }
+    .plugin-item-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; width: 100%; }
+    .plugin-item-icon { flex: none; width: 26px; height: 26px; border-radius: 8px; background: #eef2ff; border: 1px solid #e0e7ff; display: inline-flex; align-items: center; justify-content: center; font-size: 14px; line-height: 1; }
+    .plugin-item-title { flex: 1 1 200px; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+    .plugin-item-title b { font-size: 13px; color: #0f172a; font-weight: 700; }
+    .plugin-item-sub { font-size: 11.5px; color: #64748b; line-height: 1.4; }
+    .plugin-item-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; white-space: nowrap; }
+    .plugin-item-badge.soon { background: #f1f5f9; color: #64748b; }
+    .plugin-item-note { margin: 6px 0 0; font-size: 11.5px; color: #94a3b8; line-height: 1.4; }
+    .plugin-item.plugin-item-soon .plugin-item-icon { background: #f1f5f9; border-color: #e2e8f0; }
+    .plugin-list-hint { margin: 10px 0 0; font-size: 11px; color: #94a3b8; }
     /* 헬스체크에서 사진 관리(📅 파일명 날짜 채우기)로 왔을 때 그 버튼을 잠깐 빛나게 */
     @keyframes photo-flash { 0%, 100% { box-shadow: 0 0 0 0 rgba(99,102,241,0); } 30%, 70% { box-shadow: 0 0 0 4px rgba(99,102,241,0.5); } }
     .photo-flash { animation: photo-flash 0.9s ease-out 2; }
@@ -2583,8 +2613,6 @@
       #tab-settings .health-grid { gap: 10px; }
       #tab-settings .backup-config-grid { grid-template-columns: 1fr; }
       #tab-settings .backup-config-grid input, #tab-settings .backup-config-grid select { font-size: 16px; }   /* iOS 는 16px 미만 입력칸에 포커스하면 화면을 확대합니다 */
-      .photo-manage-head { padding: 14px 12px 0; }
-      #tab-photo-manage .photo-panel { padding: 10px 12px 24px; }
       .hide-candidates-panel { margin: 0 10px 12px; padding: 10px 12px; }
     }
 
@@ -2854,7 +2882,7 @@
             <button type="button" class="photo-mode" data-mode="tags" onclick="setPhotoMode('tags')">🏷 태그</button>
             <button type="button" class="photo-mode" data-mode="map" onclick="setPhotoMode('map')">🗺 지도</button>
             {% if is_admin_user %}
-            <button type="button" class="photo-manage-open" id="photoManageOpenBtn" onclick="openPhotoManagePage()" title="같은 사진 정리 · 비슷한 사진 정리 · 휴지통 · 스캔">🛠 사진 관리</button>
+            <button type="button" class="photo-manage-open" id="photoManageOpenBtn" onclick="openPhotoManagePage()" title="사진 스캔·정리·인물 라벨링 등 사진 관리는 설정 탭에서 합니다">⚙️ 설정에서 관리 →</button>
             {% endif %}
           </div>
           {% if is_admin_user %}
@@ -2922,224 +2950,6 @@
         <div class="photo-more"><button type="button" id="photoMoreBtn" style="display:none;" onclick="loadMorePhotos()">더 보기</button></div>
       </div>
     </section>
-
-    {% if is_admin_user %}
-    <!-- 사진 관리 페이지: 사진 탭의 🛠 사진 관리 버튼으로 엽니다. 같은 사진 정리·비슷한 사진 정리·휴지통·스캔 (관리자 전용) -->
-    <section class="tab-panel" id="tab-photo-manage">
-      <div class="day-header photo-manage-head">
-        <button type="button" onclick="backToPhotos()">← 사진으로</button>
-        <h2>🛠 사진 관리</h2>
-        <button type="button" id="photoScanBtn" onclick="photoScanClick()" title="외장하드를 다시 읽어 새로 생기거나 지워진 사진을 반영 (매일 04:30 자동 · 관리자)">🔄 스캔</button>
-        <span id="photoScanStatus" class="photo-scan-status" hidden></span>
-        <button type="button" id="photoExifFillBtn" onclick="photoExifFillClick()" title="파일 이름이 YYYY-MM-DD-HH-MM-SS 인데 촬영일(EXIF)이 없는 사진의 원본 파일에 그 시각을 써 넣습니다 (픽셀은 그대로 · 관리자)">📅 파일명 날짜 채우기</button>
-        <span id="photoExifFillStatus" class="photo-scan-status" hidden></span>
-        <button type="button" id="photoManageSensitiveBtn" class="photo-lock" onclick="togglePhotoSensitive()">🔒</button>
-        <button type="button" id="photoManageAdminBtn" onclick="photoAdminLogin()">관리자</button>
-      </div>
-      <div class="photo-panel" style="padding-top:0;">
-        <div class="photo-modes">
-          <button type="button" class="photo-mode" data-mode="duplicates" onclick="setPhotoMode('duplicates')">👯 같은 사진 정리</button>
-          <button type="button" class="photo-mode" data-mode="similar" onclick="setPhotoMode('similar')">🪞 비슷한 사진 정리</button>
-          <button type="button" class="photo-mode" data-mode="trash" id="photoManageTrashBtn" style="display:none;" onclick="setPhotoMode('trash')">🗑 휴지통</button>
-          <button type="button" class="photo-mode" data-mode="sensitive" id="photoManageSensitiveModeBtn" onclick="openSensitiveManageMode()" title="민감 사진만 모아 봅니다 (관리자)">🔒 민감 사진</button>
-        </div>
-        <!-- 🗑 원본 없음 알림줄: missing = 1 인 파일이 있을 때만 사진 관리 상단에 보입니다 (관리자) -->
-        <div class="photo-missing-note" id="photoManageMissingNote" style="display:none;">
-          <span>🗑 원본 없음 <b id="photoManageMissingCount">0</b>건</span>
-          <span>— 스캔에서 보이지 않아 <code>missing</code> 표시된 사진이 있습니다.</span>
-          <button type="button" onclick="openPhotoMissingBox()">목록 보기</button>
-          <button type="button" onclick="showDisconnectedPhotos()" title="사진 탭에서 로컬에 없는 파일(Disconnected)이 있는 사진을 썸네일로 봅니다">🔌 사진으로 보기</button>
-        </div>
-        <div class="photo-filters" id="photoSimilarFilters" style="display:none;">
-          <label>비슷한 정도
-            <select id="photoDistance" onchange="reloadPhotos()">
-              <option value="4">거의 같음 (≤4)</option><option value="6" selected>비슷함 (≤6)</option><option value="10">같은 장면 (≤10)</option>
-            </select>
-          </label>
-        </div>
-        <!-- 🔄 사진 DB 정리 진행률 바 (관리자 전용 · 관리자 블록 안 · 배치 정리 중 DB 잠금 대기/진행률/경과 시간) -->
-        <div class="photo-db-progress" id="photoDbProgress" role="status" aria-live="polite" hidden>
-          <div class="photo-db-progress-head">
-            <b id="photoDbProgressTitle">사진 DB 정리</b>
-            <span class="photo-db-progress-elapsed" id="photoDbProgressElapsed">0초 경과</span>
-          </div>
-          <div class="photo-db-progress-track"><div class="photo-db-progress-fill" id="photoDbProgressFill"></div></div>
-          <div class="photo-db-progress-text" id="photoDbProgressText">DB 잠금 대기 중…</div>
-        </div>
-        <!-- 🗑 사라진 파일 (원본 없음): 스캔에서 보이지 않아 missing = 1 로 남은 파일과 단독 원본(다른 사본 없음) 현황 · DB 정리 (관리자) -->
-        <details class="photo-auto photo-missing" id="photoMissingBox" ontoggle="if(this.open) loadPhotoMissing()">
-          <summary>🗑️ 사라진 파일 (원본 없음) <span class="photo-missing-count" id="photoMissingCount">0건</span></summary>
-          <div class="photo-missing-body">
-            <p class="photo-missing-hint">Data 디스크를 잠깐 뺀 상태라면 정리하지 마시고 다시 연결 후 스캔해 주세요. 다른 사본이 없는 항목(<b>단독 원본</b>)만 DB 사진 정보까지 함께 정리됩니다. 원본 파일은 디스크에서 지우지 않고 <b>DB 행만</b> 정리합니다.</p>
-            <div class="photo-missing-bar">
-              <button type="button" onclick="loadPhotoMissing(true)">🔄 새로고침</button>
-              <button type="button" class="photo-missing-purge" id="photoMissingPurgeAll" onclick="purgeMissingFiles()" disabled>🧹 사라진 파일 DB 정리</button>
-              <span class="photo-auto-status" id="photoMissingStatus"></span>
-            </div>
-            <div class="photo-missing-list" id="photoMissingList"></div>
-            <p class="photo-auto-hint">정리 전에 목록에서 <b>단독 원본</b>(남은 사본 없음)과 <b>다른 사본 있음</b>, <b>휴지통에 있음</b>(🗑 휴지통에서 되돌리기 가능)을 확인하세요. 정리는 되돌릴 수 없습니다.</p>
-          </div>
-        </details>
-        <!-- 🏷 폴더 키워드 · 태그 노출 규칙: 사진의 폴더 경로(파일 이름 제외)에 키워드가 있으면 사용자 태그를 붙이고 규칙별 동작(우선순위 낮춤·숨김·태그만)을 적용 (관리자 전용 · 로컬 DB 전용) -->
-        <div class="photo-hidden-rules" id="photoHiddenRulesBox">
-          <div class="photo-hidden-rules-head">
-            <b>🏷 폴더 키워드 · 태그 노출 규칙</b>
-            <span class="photo-auto-count" id="photoHiddenRulesCount"></span>
-          </div>
-          <p class="photo-hidden-rules-hint">사진이 들어 있는 <b>폴더 이름</b>(파일 이름 제외)에 키워드가 있으면, 그 키워드를 사용자 태그로 붙이고 키워드마다 고른 동작을 적용합니다. <b>우선순위 낮춤</b>은 숨기지 않고 랜덤·추천·하루씩 보기 대표 사진에서 뒤로 밀며, <b>숨김</b>은 목록에서 숨기고, <b>태그만</b>은 태그만 붙입니다. 민감 사진(🔒)과는 별개입니다.</p>
-          <div class="photo-hidden-rules-bar">
-            <input type="text" id="photoHiddenRulesInput" placeholder="키워드1, 키워드2 (쉼표로 여러 개)" onkeydown="if(event.key==='Enter'){event.preventDefault(); addHiddenRules(true);}">
-            <input type="text" id="photoHiddenRulesTag" placeholder="붙일 태그 (선택 · 비우면 키워드 그대로)">
-            <select id="photoHiddenRulesAction" title="이 키워드가 폴더 이름에 일치할 때 할 일" aria-label="규칙 동작">
-              <option value="low_priority" selected>⬇ 우선순위 낮춤 (태그 + 뒤로 밀기)</option>
-              <option value="hide">🙈 숨김 (태그 + 숨김 처리)</option>
-              <option value="tag_only">🏷 태그만 등록</option>
-            </select>
-            <button type="button" class="btn-primary photo-hidden-rules-primary" onclick="addHiddenRules(true)" title="규칙을 저장하고 지금 인덱싱된 사진 전체에 바로 적용">추가하고 바로 적용</button>
-          </div>
-          <div class="photo-hidden-rules-bar">
-            <button type="button" onclick="applyHiddenRules(true)" title="DB 는 바꾸지 않고 일치하는 사진 수만 미리 보기">🔎 미리보기</button>
-            <button type="button" onclick="applyHiddenRules(false)" title="저장된 모든 규칙을 지금 인덱싱된 사진 전체에 다시 적용">🔄 전체 다시 적용</button>
-            <span class="photo-auto-status" id="photoHiddenRulesStatus"></span>
-          </div>
-          <div class="photo-hidden-rules-list" id="photoHiddenRulesList"></div>
-          <p class="photo-auto-hint">규칙은 이 Pi 의 로컬 DB 에만 저장되며 GitHub 에는 올라가지 않습니다. 앞으로 새 사진을 스캔할 때도 자동으로 적용됩니다. 규칙을 지워도 이미 붙은 태그·숨김·우선순위 낮춤은 그대로 남고, 규칙의 동작을 바꾸면 그 규칙이 자동으로 했던 예전 동작(숨김·우선순위 낮춤)만 되돌린 뒤 새 동작을 적용합니다.</p>
-        </div>
-        <!-- 🛡️ 민감 사진 검토: 예전에 자동으로 풀린 사진 복구 · 비인물 민감 사진의 해제 추천 → 관리자 승인 (관리자) -->
-        <details class="photo-auto photo-review" id="photoSensitiveReviewBox" ontoggle="if(this.open) loadSensitiveReview()">
-          <summary>🛡️ 민감 사진 검토 <span class="photo-auto-count" id="photoSensitiveReviewCount"></span></summary>
-          <div class="photo-review-block">
-            <div class="photo-review-head">
-              <b>🔄 자동 해제된 민감 사진 복구</b>
-              <span class="photo-review-meta" id="photoRestoreMeta"></span>
-              <button type="button" onclick="loadAutoUnmarked()">🔄 불러오기</button>
-            </div>
-            <p class="photo-review-hint">예전에 AI 분석이 사람이 안 찍혔다고 해서 자동으로 풀었던 민감 사진입니다. 다시 잠글 사진을 골라 복구하거나, 더 볼 필요 없으면 <b>검토 완료 (목록에서 빼기)</b>로 목록에서 뺍니다.</p>
-            <div class="photo-review-bar">
-              <button type="button" title="현재 페이지의 사진만 선택합니다" onclick="selectAllSensitiveReview('restore', true)">이 페이지 전체 선택</button>
-              <button type="button" title="현재 페이지의 선택을 해제합니다" onclick="selectAllSensitiveReview('restore', false)">이 페이지 전체 해제</button>
-              <button type="button" id="photoRestoreApply" class="photo-review-primary" onclick="applyRestoreSensitive()" disabled>선택한 사진 다시 잠그기</button>
-              <button type="button" id="photoRestoreDismiss" onclick="applyAutoUnmarkedDismiss()" disabled>검토 완료 (목록에서 빼기)</button>
-            </div>
-            <div class="photo-review-list" id="photoRestoreList"></div>
-            <div class="photo-review-pager" id="photoRestorePager"></div>
-          </div>
-          <div class="photo-review-block">
-            <div class="photo-review-head">
-              <b>🛡️ 민감 해제 추천 <span class="photo-review-sub">(관리자 승인 필요)</span></b>
-              <span class="photo-review-meta" id="photoUnmarkCandidatesMeta"></span>
-              <button type="button" onclick="loadUnmarkCandidates(true)">🔄 불러오기</button>
-            </div>
-            <p class="photo-review-hint">민감으로 잠겨 있지만 AI 분석에서 사람·나체가 아니라고 나온 사진입니다. <b>고른 사진만</b> 잠금을 풉니다. '유지'를 고르면 잠긴 그대로 두고 추천에서 뺍니다.</p>
-            <div class="photo-review-bar">
-              <button type="button" onclick="selectAllSensitiveReview('cand', true)">전체 선택</button>
-              <button type="button" onclick="selectAllSensitiveReview('cand', false)">전체 해제</button>
-              <button type="button" id="photoUnmarkApprove" class="photo-review-primary" onclick="applyUnmarkApprove()" disabled>선택 해제 승인</button>
-              <button type="button" id="photoUnmarkDismiss" onclick="applyUnmarkDismiss()" disabled>유지 (추천 제외)</button>
-              <button type="button" id="photoUnmarkMoreBtn" style="display:none;" onclick="loadUnmarkCandidates(false)">더 보기</button>
-            </div>
-            <div class="photo-review-list" id="photoUnmarkCandidatesList"></div>
-          </div>
-        </details>
-        <!-- 👥 인물 라벨링: 사진 속 얼굴을 묶어 이름을 붙이면 사진에 인물 태그(source='face')가 붙습니다 (관리자 전용) -->
-        <details class="photo-auto photo-review" id="photoFacesBox" ontoggle="if(this.open) loadFacesPanel()">
-          <summary>👥 인물 라벨링 <span class="photo-auto-count" id="photoFacesCount"></span></summary>
-          <div class="photo-faces-block">
-            <div class="photo-faces-status">
-              <span class="photo-faces-status-text" id="photoFacesStatus">불러오는 중…</span>
-              <span class="photo-faces-engine" id="photoFacesEngine" hidden></span>
-            </div>
-            <div class="photo-faces-local" id="photoFacesLocalEngine">
-              <div class="photo-faces-local-head">
-                <span class="photo-faces-local-title">로컬 CPU 폴백 (Pi · buffalo_l)</span>
-                <span class="photo-faces-local-badge" id="photoFacesLocalBadge">확인 중…</span>
-                <button type="button" id="photoFacesLocalInstallBtn" onclick="installFaceLocalEngine()" style="display:none;" title="PC(llm-dashboard)가 꺼져 있을 때 라즈베리파이 CPU로 얼굴을 검출할 수 있게 onnxruntime·insightface를 설치합니다">📦 Pi 로컬 엔진 설치</button>
-              </div>
-              <p class="photo-faces-local-note" id="photoFacesLocalNote"></p>
-              <pre class="photo-faces-local-log" id="photoFacesLocalLog" hidden></pre>
-            </div>
-            <div class="photo-faces-toolbar">
-              <button type="button" id="photoFacesScanBtn" onclick="runFaceScan()" title="아직 얼굴을 스캔하지 않은 사진에서 얼굴을 찾아 저장합니다">🔍 얼굴 스캔 (50장)</button>
-              <select id="photoFacesScanLimit" onchange="updateFaceScanBtnLabel()" title="한 번에 스캔할 사진 수">
-                <option value="50" selected>50장</option>
-                <option value="200">200장</option>
-                <option value="0">전체</option>
-              </select>
-              <label title="AI 분석·태그에서 사람이 있을 만한 사진만 먼저 스캔"><input type="checkbox" id="photoFacesScanOnlyPeople" checked> 인물 사진 우선</label>
-              <button type="button" id="photoFacesClusterBtn" onclick="runFaceCluster()" title="이름 없는 얼굴들을 비슷한 끼리 다시 묶습니다">🔄 자동 묶기</button>
-            </div>
-            <div class="photo-faces-scanline" id="photoFacesScanLine">
-              <span class="photo-faces-scanline-text" id="photoFacesScanText"></span>
-              <div class="photo-faces-scan-bar" id="photoFacesScanBar" hidden><div class="photo-faces-scan-fill" id="photoFacesScanFill"></div></div>
-            </div>
-            <p class="photo-faces-hint">🔍 얼굴 스캔을 누르면 서버가 아직 얼굴을 보지 않은 사진에서 얼굴을 찾아 저장합니다. 이름 없는 얼굴은 비슷한 끼리 묶어 두고, 여기서 이름을 한 번 붙이면 같은 사람 얼굴에 자동으로 이어집니다.</p>
-            <div class="photo-faces-head">
-              <b>미분류 얼굴 그룹</b>
-              <span class="photo-faces-meta" id="photoFaceClustersMeta"></span>
-              <button type="button" onclick="loadFaceClusters()">🔄 새로고침</button>
-            </div>
-            <div class="photo-faces-grid" id="photoFaceClusters"></div>
-          </div>
-          <div class="photo-faces-block">
-            <div class="photo-faces-head">
-              <b>등록된 사람</b>
-              <span class="photo-faces-meta" id="photoFacePeopleMeta"></span>
-              <button type="button" onclick="loadFacePeople()">🔄 새로고침</button>
-            </div>
-            <div class="photo-faces-people" id="photoFacePeople"></div>
-          </div>
-        </details>
-        <!-- 📜 자동 처리 히스토리: 스캔·AI 분석이 저절로 한 일(EXIF 채우기·민감 지정/해제·누락 삭제)의 기록. 관리자만 -->
-        <details class="photo-auto" id="photoAutoLogBox" ontoggle="if(this.open) loadPhotoAutoLog()">
-          <summary>📜 자동 처리 히스토리 <span class="photo-auto-count" id="photoAutoLogCount"></span></summary>
-          <div class="photo-auto-bar">
-            <select id="photoAutoLogAction" onchange="loadPhotoAutoLog(true)" title="처리 종류로 거르기">
-              <option value="">모든 처리</option>
-              <option value="exif_fill">📅 EXIF 날짜</option>
-              <option value="auto_unmark_sensitive">🔓 민감 해제</option>
-              <option value="restore_sensitive">🔒 자동 해제 복구</option>
-              <option value="manual_approve_unmark_sensitive">🔓 승인 민감 해제</option>
-              <option value="sensitive_to_hidden">🙈 민감→숨김 일괄 전환</option>
-              <option value="auto_hide_folder_rule">🙈 폴더 규칙 숨김</option>
-              <option value="auto_low_priority_folder_rule">⬇ 폴더 규칙 우선순위 낮춤</option>
-              <option value="auto_tag_folder_rule">🏷 폴더 규칙 태그만</option>
-              <option value="auto_mark_sensitive">🔒 AI 민감 지정</option>
-              <option value="old_mark_sensitive">🔒 오래된 사진 지정</option>
-              <option value="missing_delete">🗑 누락 삭제</option>
-            </select>
-            <input type="search" id="photoAutoLogQuery" placeholder="경로·내용 검색" oninput="renderPhotoAutoLog()">
-            <button type="button" onclick="loadPhotoAutoLog(true)">🔄 새로고침</button>
-            <span class="photo-auto-status" id="photoAutoLogStatus"></span>
-          </div>
-          <div class="photo-auto-list" id="photoAutoLogList"></div>
-          <p class="photo-auto-hint">스캔·AI 분석이 저절로 한 일만 남깁니다 (사람이 직접 한 변경은 남지 않음). 같은 내용이 <code>logs/photo_auto.log</code> 에도 한 줄씩 쌓입니다.</p>
-        </details>
-        <!-- 📝 블로그 사진-날짜 자동 매칭: 네이버 블로그 사진 ↔ 로컬 사진 pHash 로 실제 촬영일에 글을 연결 (관리자 전용) -->
-        <details class="photo-auto" id="photoDayLinksBox" ontoggle="if(this.open) loadDayLinkStatus()">
-          <summary>📝 블로그 사진-날짜 자동 매칭 <span class="photo-auto-count" id="dayLinksSummary"></span></summary>
-          <div class="day-links-panel-body">
-            <div class="day-links-row">
-              <label>최대 거리(임계값)
-                <select id="dayLinksMaxDistance" title="pHash 해밍 거리 임계값 (0~64)">
-                  <option value="4">4 — 거의 같음</option>
-                  <option value="6">6 — 비슷함</option>
-                  <option value="8" selected>8 — 기본</option>
-                  <option value="10">10 — 같은 장면</option>
-                </select>
-              </label>
-              <label><input type="checkbox" id="dayLinksForce"> 캐시 무시하고 전체 다시 계산</label>
-              <button type="button" id="dayLinksRunBtn" onclick="runDayLinkMatching()">▶ 실행</button>
-              <button type="button" class="secondary" id="dayLinksRefreshBtn" onclick="loadDayLinkStatus()">🔄 상태 새로고침</button>
-            </div>
-            <div class="day-links-status" id="dayLinksStatus" role="status">상태를 확인하려면 이 항목을 펼쳐 주세요.</div>
-            <p class="day-links-hint">글의 작성일이 아니라, 글에 올라온 사진과 <b>로컬 사진(photo_index.db)의 pHash 해밍 거리</b>가 임계값 이하인 사진을 찾아 그 사진의 실제 촬영일(YYYY-MM-DD)에 글을 연결합니다. 기본 8은 64비트 pHash 기준이며 회전·좌우반전·리사이즈 변형을 함께 비교합니다. 작을수록 엄격하고, 이 거리보다 먼 로컬 사진은 연결하지 않습니다. 민감·숨김·누락(missing) 사진은 매칭에서 제외되며, 잘못 붙은 연결은 날짜 페이지의 ✕ 로 해제(재스캔 시 부활 방지)할 수 있습니다.</p>
-          </div>
-        </details>
-        <div id="photoManageResults"></div>
-        <div class="photo-more"><button type="button" id="photoManageMoreBtn" style="display:none;" onclick="loadMorePhotos()">더 보기</button></div>
-      </div>
-    </section>
-    {% endif %}
 
     <div id="photoSelBar" class="photo-sel-bar">
       <b id="photoSelCount">0장 선택</b>
@@ -3643,27 +3453,69 @@
               </div>
             </article>
 
-            <!-- 👥 얼굴 인식 로컬 엔진 (Pi · buffalo_l) -->
-            <article class="settings-card" id="settingsCardFaceLocal">
+            <!-- 🧩 플러그인 · 엔진 설치: 웹에서 최초 설치·상태 확인을 통합 관리하는 허브 카드 (관리자 전용) -->
+            <article class="settings-card settings-card-wide" id="settingsCardPlugins">
               <header class="settings-card-head">
-                <span class="settings-card-icon" aria-hidden="true">🧠</span>
+                <span class="settings-card-icon" aria-hidden="true">🧩</span>
                 <div class="settings-card-title">
-                  <h3>👥 얼굴 인식 로컬 엔진 (Pi · buffalo_l)</h3>
-                  <p>PC(llm-dashboard)가 꺼져 있을 때 라즈베리파이 CPU로 얼굴을 검출하는 폴백 엔진의 설치 상태입니다.</p>
+                  <h3>🧩 플러그인 · 엔진 설치</h3>
+                  <p>라즈베리파이에서 쓰는 모델·엔진·도구의 설치 상태를 확인하고, 웹에서 바로 설치합니다. 앞으로 추가되는 항목도 이 카드에 붙입니다.</p>
                 </div>
               </header>
               <div class="settings-card-body">
-                <div class="settings-face-local" id="settingsFaceLocalCard">
-                  <div class="settings-face-local-head">
-                    <span class="settings-face-local-badge" id="settingsFaceLocalBadge">확인 중…</span>
-                    <button type="button" id="settingsFaceLocalInstallBtn" class="settings-face-local-install" onclick="installFaceLocalEngine()" style="display:none;" title="PC(llm-dashboard)가 꺼져 있을 때 라즈베리파이 CPU로 얼굴을 검출할 수 있게 onnxruntime·insightface를 설치합니다">📦 Pi 로컬 엔진 설치</button>
-                  </div>
-                  <p class="settings-face-local-note" id="settingsFaceLocalNote">설치 상태를 확인하는 중입니다.</p>
-                  <pre class="settings-face-local-log" id="settingsFaceLocalLog" hidden></pre>
-                  <div class="settings-face-local-foot">
-                    <button type="button" class="health-link" onclick="switchTab('photo-manage')" title="사진 → 사진 관리 → 인물 라벨링 화면으로 이동합니다">🛠 사진 관리 인물 라벨링으로 이동 →</button>
-                  </div>
-                </div>
+                <ul class="plugin-list" id="pluginInstallList">
+                  <li class="plugin-item" id="pluginItemFaceLocal">
+                    <div class="settings-face-local" id="settingsFaceLocalCard">
+                      <div class="plugin-item-head">
+                        <div class="plugin-item-title">
+                          <b>👤 얼굴 인식 로컬 엔진 (Pi · buffalo_l)</b>
+                          <span class="plugin-item-sub">PC(llm-dashboard)가 꺼져 있을 때 라즈베리파이 CPU로 얼굴을 검출하는 폴백 엔진입니다.</span>
+                        </div>
+                        <span class="settings-face-local-badge" id="settingsFaceLocalBadge">확인 중…</span>
+                        <button type="button" id="settingsFaceLocalInstallBtn" class="settings-face-local-install" onclick="installFaceLocalEngine()" style="display:none;" title="PC(llm-dashboard)가 꺼져 있을 때 라즈베리파이 CPU로 얼굴을 검출할 수 있게 onnxruntime·insightface를 설치합니다">📦 설치</button>
+                      </div>
+                      <p class="settings-face-local-note" id="settingsFaceLocalNote">설치 상태를 확인하는 중입니다.</p>
+                      <pre class="settings-face-local-log" id="settingsFaceLocalLog" hidden></pre>
+                      <div class="settings-face-local-foot">
+                        <button type="button" class="health-link" onclick="openFaceLabelingPage()" title="설정 → 🛠 사진 관리 → 👥 인물 라벨링 카드로 이동합니다">👥 인물 라벨링 카드로 이동 →</button>
+                      </div>
+                    </div>
+                  </li>
+                  <li class="plugin-item plugin-item-soon" id="pluginItemFfmpeg" aria-disabled="true">
+                    <div class="plugin-item-head">
+                      <span class="plugin-item-icon" aria-hidden="true">🎬</span>
+                      <div class="plugin-item-title">
+                        <b>ffmpeg · 동영상 변환</b>
+                        <span class="plugin-item-sub">동영상 H.264 변환과 N년 전 오늘 추억 영상 만들기에 씁니다.</span>
+                      </div>
+                      <span class="plugin-item-badge soon">준비 중</span>
+                    </div>
+                    <p class="plugin-item-note">설치 관리 준비 중 — 설치 API가 추가되면 여기서 바로 설치할 수 있습니다.</p>
+                  </li>
+                  <li class="plugin-item plugin-item-soon" id="pluginItemRclone" aria-disabled="true">
+                    <div class="plugin-item-head">
+                      <span class="plugin-item-icon" aria-hidden="true">☁️</span>
+                      <div class="plugin-item-title">
+                        <b>rclone · Google Drive 연동</b>
+                        <span class="plugin-item-sub">Google Drive 백업·동기화에 쓰는 rclone 리모트 도구입니다.</span>
+                      </div>
+                      <span class="plugin-item-badge soon">준비 중</span>
+                    </div>
+                    <p class="plugin-item-note">설치 관리 준비 중 — 설치 API가 추가되면 여기서 바로 설치할 수 있습니다.</p>
+                  </li>
+                  <li class="plugin-item plugin-item-soon" id="pluginItemWhisper" aria-disabled="true">
+                    <div class="plugin-item-head">
+                      <span class="plugin-item-icon" aria-hidden="true">🎙</span>
+                      <div class="plugin-item-title">
+                        <b>whisper · 음성 전사</b>
+                        <span class="plugin-item-sub">음성 메모·동영상 소리를 글로 옮기는 음성 인식 엔진입니다.</span>
+                      </div>
+                      <span class="plugin-item-badge soon">준비 중</span>
+                    </div>
+                    <p class="plugin-item-note">설치 관리 준비 중 — 설치 API가 추가되면 여기서 바로 설치할 수 있습니다.</p>
+                  </li>
+                </ul>
+                <p class="plugin-list-hint">설치 API가 아직 없는 항목은 자리만 잡아 둔 읽기 전용 상태입니다.</p>
               </div>
             </article>
 
@@ -3781,6 +3633,330 @@
                     <ul id="usbRecent"><li class="sub">최근 기록이 없습니다.</li></ul>
                   </details>
                 </div>
+              </div>
+            </article>
+
+          </div>
+        </section>
+
+        <!-- 🛠 사진 관리: 예전 '사진 → 🛠 사진 관리' 페이지의 관리·설정 도구를 설정 탭 카드로 옮겼습니다 (관리자 전용) -->
+        <section class="settings-group" id="settingsPhotoManageGroup" aria-labelledby="settingsGroupPhotoAdminTitle">
+          <h3 class="settings-group-title" id="settingsGroupPhotoAdminTitle">🛠 사진 관리</h3>
+          <div class="settings-photo-manage-bar">
+            <span>사진 스캔·정리, 인물 라벨링, 폴더 규칙을 한곳에서 관리합니다.</span>
+            <button type="button" class="health-link" onclick="switchTab('photos')" title="사진 보기 화면으로 돌아갑니다">📷 사진 보기로 →</button>
+            <button type="button" id="photoManageSensitiveBtn" class="photo-lock" onclick="togglePhotoSensitive()">🔒</button>
+            <button type="button" id="photoManageAdminBtn" onclick="photoAdminLogin()">관리자</button>
+          </div>
+          <div class="settings-grid">
+
+            <!-- 🔄 사진 스캔 · 📅 파일명 날짜 채우기 (예전 사진 관리 헤더에서 이동) -->
+            <article class="settings-card" id="settingsCardPhotoScan">
+              <header class="settings-card-head">
+                <span class="settings-card-icon" aria-hidden="true">🔄</span>
+                <div class="settings-card-title">
+                  <h3>사진 스캔 · 날짜 보정</h3>
+                  <p>외장하드를 다시 읽어 새 사진·지워진 사진을 반영하고, 파일 이름의 시각으로 EXIF 촬영일을 채웁니다.</p>
+                </div>
+              </header>
+              <div class="settings-card-body">
+                <div class="photo-scan-actions">
+                <button type="button" id="photoScanBtn" onclick="photoScanClick()" title="외장하드를 다시 읽어 새로 생기거나 지워진 사진을 반영 (매일 04:30 자동 · 관리자)">🔄 스캔</button>
+                <span id="photoScanStatus" class="photo-scan-status" hidden></span>
+                <button type="button" id="photoExifFillBtn" onclick="photoExifFillClick()" title="파일 이름이 YYYY-MM-DD-HH-MM-SS 인데 촬영일(EXIF)이 없는 사진의 원본 파일에 그 시각을 써 넣습니다 (픽셀은 그대로 · 관리자)">📅 파일명 날짜 채우기</button>
+                <span id="photoExifFillStatus" class="photo-scan-status" hidden></span>
+                </div>
+              </div>
+            </article>
+
+            <!-- 👯 같은 사진 · 비슷한 사진 정리 · 🗑 휴지통 · 🔒 민감 사진 모아 보기 (관리자 전용) -->
+            <article class="settings-card settings-card-wide" id="settingsCardPhotoCleanup">
+              <header class="settings-card-head">
+                <span class="settings-card-icon" aria-hidden="true">👯</span>
+                <div class="settings-card-title">
+                  <h3>같은 사진 · 비슷한 사진 · 휴지통 정리</h3>
+                  <p>내용이 같은 사진(SHA-256)과 비슷한 사진, 휴지통, 민감 사진을 모아 보고 정리합니다. ● 표시한 파일을 남기고 나머지를 휴지통으로 옮깁니다.</p>
+                </div>
+              </header>
+              <div class="settings-card-body">
+                <div class="photo-modes">
+                  <button type="button" class="photo-mode" data-mode="duplicates" onclick="setPhotoMode('duplicates')">👯 같은 사진 정리</button>
+                  <button type="button" class="photo-mode" data-mode="similar" onclick="setPhotoMode('similar')">🪞 비슷한 사진 정리</button>
+                  <button type="button" class="photo-mode" data-mode="trash" id="photoManageTrashBtn" style="display:none;" onclick="setPhotoMode('trash')">🗑 휴지통</button>
+                  <button type="button" class="photo-mode" data-mode="sensitive" id="photoManageSensitiveModeBtn" onclick="openSensitiveManageMode()" title="민감 사진만 모아 봅니다 (관리자)">🔒 민감 사진</button>
+                </div>
+                <div class="photo-filters" id="photoSimilarFilters" style="display:none;">
+                  <label>비슷한 정도
+                    <select id="photoDistance" onchange="reloadPhotos()">
+                      <option value="4">거의 같음 (≤4)</option><option value="6" selected>비슷함 (≤6)</option><option value="10">같은 장면 (≤10)</option>
+                    </select>
+                  </label>
+                </div>
+                <!-- 🔄 사진 DB 정리 진행률 바 (관리자 전용 · 관리자 블록 안 · 배치 정리 중 DB 잠금 대기/진행률/경과 시간) -->
+                <div class="photo-db-progress" id="photoDbProgress" role="status" aria-live="polite" hidden>
+                  <div class="photo-db-progress-head">
+                    <b id="photoDbProgressTitle">사진 DB 정리</b>
+                    <span class="photo-db-progress-elapsed" id="photoDbProgressElapsed">0초 경과</span>
+                  </div>
+                  <div class="photo-db-progress-track"><div class="photo-db-progress-fill" id="photoDbProgressFill"></div></div>
+                  <div class="photo-db-progress-text" id="photoDbProgressText">DB 잠금 대기 중…</div>
+                </div>
+                <div id="photoManageResults"></div>
+                <div class="photo-more"><button type="button" id="photoManageMoreBtn" style="display:none;" onclick="loadMorePhotos()">더 보기</button></div>
+              </div>
+            </article>
+
+            <!-- 🗑 사라진 파일 (원본 없음 · missing = 1) 현황 · DB 정리 (관리자) -->
+            <article class="settings-card" id="settingsCardPhotoMissing">
+              <header class="settings-card-head">
+                <span class="settings-card-icon" aria-hidden="true">🗑️</span>
+                <div class="settings-card-title">
+                  <h3>원본 없는 사진 DB 정리</h3>
+                  <p>스캔에서 보이지 않아 missing 표시된 파일을 확인하고, 원본 파일은 건드리지 않고 DB 행만 정리합니다.</p>
+                </div>
+              </header>
+              <div class="settings-card-body">
+                <!-- 🗑 원본 없음 알림줄: missing = 1 인 파일이 있을 때만 사진 관리 상단에 보입니다 (관리자) -->
+                <div class="photo-missing-note" id="photoManageMissingNote" style="display:none;">
+                  <span>🗑 원본 없음 <b id="photoManageMissingCount">0</b>건</span>
+                  <span>— 스캔에서 보이지 않아 <code>missing</code> 표시된 사진이 있습니다.</span>
+                  <button type="button" onclick="openPhotoMissingBox()">목록 보기</button>
+                  <button type="button" onclick="showDisconnectedPhotos()" title="사진 탭에서 로컬에 없는 파일(Disconnected)이 있는 사진을 썸네일로 봅니다">🔌 사진으로 보기</button>
+                </div>
+                <!-- 🗑 사라진 파일 (원본 없음): 스캔에서 보이지 않아 missing = 1 로 남은 파일과 단독 원본(다른 사본 없음) 현황 · DB 정리 (관리자) -->
+                <details class="photo-auto photo-missing" id="photoMissingBox" ontoggle="if(this.open) loadPhotoMissing()">
+                  <summary>🗑️ 사라진 파일 (원본 없음) <span class="photo-missing-count" id="photoMissingCount">0건</span></summary>
+                  <div class="photo-missing-body">
+                    <p class="photo-missing-hint">Data 디스크를 잠깐 뺀 상태라면 정리하지 마시고 다시 연결 후 스캔해 주세요. 다른 사본이 없는 항목(<b>단독 원본</b>)만 DB 사진 정보까지 함께 정리됩니다. 원본 파일은 디스크에서 지우지 않고 <b>DB 행만</b> 정리합니다.</p>
+                    <div class="photo-missing-bar">
+                      <button type="button" onclick="loadPhotoMissing(true)">🔄 새로고침</button>
+                      <button type="button" class="photo-missing-purge" id="photoMissingPurgeAll" onclick="purgeMissingFiles()" disabled>🧹 사라진 파일 DB 정리</button>
+                      <span class="photo-auto-status" id="photoMissingStatus"></span>
+                    </div>
+                    <div class="photo-missing-list" id="photoMissingList"></div>
+                    <p class="photo-auto-hint">정리 전에 목록에서 <b>단독 원본</b>(남은 사본 없음)과 <b>다른 사본 있음</b>, <b>휴지통에 있음</b>(🗑 휴지통에서 되돌리기 가능)을 확인하세요. 정리는 되돌릴 수 없습니다.</p>
+                  </div>
+                </details>
+              </div>
+            </article>
+
+            <!-- 🏷 폴더 키워드 · 태그 노출 규칙 카드 -->
+            <article class="settings-card" id="settingsCardPhotoHiddenRules">
+              <header class="settings-card-head">
+                <span class="settings-card-icon" aria-hidden="true">🏷</span>
+                <div class="settings-card-title">
+                  <h3>폴더 키워드 · 태그 노출 규칙</h3>
+                  <p>폴더 이름에 키워드가 있으면 태그를 붙이고, 우선순위 낮춤·숨김·태그만 중 할 일을 정합니다.</p>
+                </div>
+              </header>
+              <div class="settings-card-body">
+                <!-- 🏷 폴더 키워드 · 태그 노출 규칙: 사진의 폴더 경로(파일 이름 제외)에 키워드가 있으면 사용자 태그를 붙이고 규칙별 동작(우선순위 낮춤·숨김·태그만)을 적용 (관리자 전용 · 로컬 DB 전용) -->
+                <div class="photo-hidden-rules" id="photoHiddenRulesBox">
+                  <div class="photo-hidden-rules-head">
+                    <b>🏷 폴더 키워드 · 태그 노출 규칙</b>
+                    <span class="photo-auto-count" id="photoHiddenRulesCount"></span>
+                  </div>
+                  <p class="photo-hidden-rules-hint">사진이 들어 있는 <b>폴더 이름</b>(파일 이름 제외)에 키워드가 있으면, 그 키워드를 사용자 태그로 붙이고 키워드마다 고른 동작을 적용합니다. <b>우선순위 낮춤</b>은 숨기지 않고 랜덤·추천·하루씩 보기 대표 사진에서 뒤로 밀며, <b>숨김</b>은 목록에서 숨기고, <b>태그만</b>은 태그만 붙입니다. 민감 사진(🔒)과는 별개입니다.</p>
+                  <div class="photo-hidden-rules-bar">
+                    <input type="text" id="photoHiddenRulesInput" placeholder="키워드1, 키워드2 (쉼표로 여러 개)" onkeydown="if(event.key==='Enter'){event.preventDefault(); addHiddenRules(true);}">
+                    <input type="text" id="photoHiddenRulesTag" placeholder="붙일 태그 (선택 · 비우면 키워드 그대로)">
+                    <select id="photoHiddenRulesAction" title="이 키워드가 폴더 이름에 일치할 때 할 일" aria-label="규칙 동작">
+                      <option value="low_priority" selected>⬇ 우선순위 낮춤 (태그 + 뒤로 밀기)</option>
+                      <option value="hide">🙈 숨김 (태그 + 숨김 처리)</option>
+                      <option value="tag_only">🏷 태그만 등록</option>
+                    </select>
+                    <button type="button" class="btn-primary photo-hidden-rules-primary" onclick="addHiddenRules(true)" title="규칙을 저장하고 지금 인덱싱된 사진 전체에 바로 적용">추가하고 바로 적용</button>
+                  </div>
+                  <div class="photo-hidden-rules-bar">
+                    <button type="button" onclick="applyHiddenRules(true)" title="DB 는 바꾸지 않고 일치하는 사진 수만 미리 보기">🔎 미리보기</button>
+                    <button type="button" onclick="applyHiddenRules(false)" title="저장된 모든 규칙을 지금 인덱싱된 사진 전체에 다시 적용">🔄 전체 다시 적용</button>
+                    <span class="photo-auto-status" id="photoHiddenRulesStatus"></span>
+                  </div>
+                  <div class="photo-hidden-rules-list" id="photoHiddenRulesList"></div>
+                  <p class="photo-auto-hint">규칙은 이 Pi 의 로컬 DB 에만 저장되며 GitHub 에는 올라가지 않습니다. 앞으로 새 사진을 스캔할 때도 자동으로 적용됩니다. 규칙을 지워도 이미 붙은 태그·숨김·우선순위 낮춤은 그대로 남고, 규칙의 동작을 바꾸면 그 규칙이 자동으로 했던 예전 동작(숨김·우선순위 낮춤)만 되돌린 뒤 새 동작을 적용합니다.</p>
+                </div>
+              </div>
+            </article>
+
+            <!-- 🛡️ 민감 사진 검토 · 복구 카드 -->
+            <article class="settings-card settings-card-wide" id="settingsCardPhotoSensitiveReview">
+              <header class="settings-card-head">
+                <span class="settings-card-icon" aria-hidden="true">🛡️</span>
+                <div class="settings-card-title">
+                  <h3>민감 사진 검토 · 복구</h3>
+                  <p>자동으로 풀린 민감 사진을 다시 잠그고, 사람·나체가 아닌 민감 사진의 해제 추천을 관리자 승인으로 처리합니다.</p>
+                </div>
+              </header>
+              <div class="settings-card-body">
+                <!-- 🛡️ 민감 사진 검토: 예전에 자동으로 풀린 사진 복구 · 비인물 민감 사진의 해제 추천 → 관리자 승인 (관리자) -->
+                <details class="photo-auto photo-review" id="photoSensitiveReviewBox" ontoggle="if(this.open) loadSensitiveReview()">
+                  <summary>🛡️ 민감 사진 검토 <span class="photo-auto-count" id="photoSensitiveReviewCount"></span></summary>
+                  <div class="photo-review-block">
+                    <div class="photo-review-head">
+                      <b>🔄 자동 해제된 민감 사진 복구</b>
+                      <span class="photo-review-meta" id="photoRestoreMeta"></span>
+                      <button type="button" onclick="loadAutoUnmarked()">🔄 불러오기</button>
+                    </div>
+                    <p class="photo-review-hint">예전에 AI 분석이 사람이 안 찍혔다고 해서 자동으로 풀었던 민감 사진입니다. 다시 잠글 사진을 골라 복구하거나, 더 볼 필요 없으면 <b>검토 완료 (목록에서 빼기)</b>로 목록에서 뺍니다.</p>
+                    <div class="photo-review-bar">
+                      <button type="button" title="현재 페이지의 사진만 선택합니다" onclick="selectAllSensitiveReview('restore', true)">이 페이지 전체 선택</button>
+                      <button type="button" title="현재 페이지의 선택을 해제합니다" onclick="selectAllSensitiveReview('restore', false)">이 페이지 전체 해제</button>
+                      <button type="button" id="photoRestoreApply" class="photo-review-primary" onclick="applyRestoreSensitive()" disabled>선택한 사진 다시 잠그기</button>
+                      <button type="button" id="photoRestoreDismiss" onclick="applyAutoUnmarkedDismiss()" disabled>검토 완료 (목록에서 빼기)</button>
+                    </div>
+                    <div class="photo-review-list" id="photoRestoreList"></div>
+                    <div class="photo-review-pager" id="photoRestorePager"></div>
+                  </div>
+                  <div class="photo-review-block">
+                    <div class="photo-review-head">
+                      <b>🛡️ 민감 해제 추천 <span class="photo-review-sub">(관리자 승인 필요)</span></b>
+                      <span class="photo-review-meta" id="photoUnmarkCandidatesMeta"></span>
+                      <button type="button" onclick="loadUnmarkCandidates(true)">🔄 불러오기</button>
+                    </div>
+                    <p class="photo-review-hint">민감으로 잠겨 있지만 AI 분석에서 사람·나체가 아니라고 나온 사진입니다. <b>고른 사진만</b> 잠금을 풉니다. '유지'를 고르면 잠긴 그대로 두고 추천에서 뺍니다.</p>
+                    <div class="photo-review-bar">
+                      <button type="button" onclick="selectAllSensitiveReview('cand', true)">전체 선택</button>
+                      <button type="button" onclick="selectAllSensitiveReview('cand', false)">전체 해제</button>
+                      <button type="button" id="photoUnmarkApprove" class="photo-review-primary" onclick="applyUnmarkApprove()" disabled>선택 해제 승인</button>
+                      <button type="button" id="photoUnmarkDismiss" onclick="applyUnmarkDismiss()" disabled>유지 (추천 제외)</button>
+                      <button type="button" id="photoUnmarkMoreBtn" style="display:none;" onclick="loadUnmarkCandidates(false)">더 보기</button>
+                    </div>
+                    <div class="photo-review-list" id="photoUnmarkCandidatesList"></div>
+                  </div>
+                </details>
+              </div>
+            </article>
+
+            <!-- 👥 인물 라벨링 카드 -->
+            <article class="settings-card settings-card-wide" id="settingsCardPhotoFaces">
+              <header class="settings-card-head">
+                <span class="settings-card-icon" aria-hidden="true">👥</span>
+                <div class="settings-card-title">
+                  <h3>👥 인물 라벨링</h3>
+                  <p>사진 속 얼굴을 비슷한끼리 묶고, 이름을 붙이면 같은 사람의 사진에 인물 태그가 자동으로 이어집니다.</p>
+                </div>
+              </header>
+              <div class="settings-card-body">
+                <!-- 👥 인물 라벨링: 사진 속 얼굴을 묶어 이름을 붙이면 사진에 인물 태그(source='face')가 붙습니다 (관리자 전용) -->
+                <details class="photo-auto photo-review" id="photoFacesBox" ontoggle="if(this.open) loadFacesPanel()">
+                  <summary>👥 인물 라벨링 <span class="photo-auto-count" id="photoFacesCount"></span></summary>
+                  <div class="photo-faces-block">
+                    <div class="photo-faces-status">
+                      <span class="photo-faces-status-text" id="photoFacesStatus">불러오는 중…</span>
+                      <span class="photo-faces-engine" id="photoFacesEngine" hidden></span>
+                    </div>
+                    <div class="photo-faces-local" id="photoFacesLocalEngine">
+                      <div class="photo-faces-local-head">
+                        <span class="photo-faces-local-title">로컬 CPU 폴백 (Pi · buffalo_l)</span>
+                        <span class="photo-faces-local-badge" id="photoFacesLocalBadge">확인 중…</span>
+                        <button type="button" id="photoFacesLocalInstallBtn" onclick="installFaceLocalEngine()" style="display:none;" title="PC(llm-dashboard)가 꺼져 있을 때 라즈베리파이 CPU로 얼굴을 검출할 수 있게 onnxruntime·insightface를 설치합니다">📦 Pi 로컬 엔진 설치</button>
+                      </div>
+                      <p class="photo-faces-local-note" id="photoFacesLocalNote"></p>
+                      <pre class="photo-faces-local-log" id="photoFacesLocalLog" hidden></pre>
+                    </div>
+                    <div class="photo-faces-toolbar">
+                      <button type="button" id="photoFacesScanBtn" onclick="runFaceScan()" title="아직 얼굴을 스캔하지 않은 사진에서 얼굴을 찾아 저장합니다">🔍 얼굴 스캔 (50장)</button>
+                      <select id="photoFacesScanLimit" onchange="updateFaceScanBtnLabel()" title="한 번에 스캔할 사진 수">
+                        <option value="50" selected>50장</option>
+                        <option value="200">200장</option>
+                        <option value="0">전체</option>
+                      </select>
+                      <label title="AI 분석·태그에서 사람이 있을 만한 사진만 먼저 스캔"><input type="checkbox" id="photoFacesScanOnlyPeople" checked> 인물 사진 우선</label>
+                      <button type="button" id="photoFacesClusterBtn" onclick="runFaceCluster()" title="이름 없는 얼굴들을 비슷한 끼리 다시 묶습니다">🔄 자동 묶기</button>
+                    </div>
+                    <div class="photo-faces-scanline" id="photoFacesScanLine">
+                      <span class="photo-faces-scanline-text" id="photoFacesScanText"></span>
+                      <div class="photo-faces-scan-bar" id="photoFacesScanBar" hidden><div class="photo-faces-scan-fill" id="photoFacesScanFill"></div></div>
+                    </div>
+                    <p class="photo-faces-hint">🔍 얼굴 스캔을 누르면 서버가 아직 얼굴을 보지 않은 사진에서 얼굴을 찾아 저장합니다. 이름 없는 얼굴은 비슷한 끼리 묶어 두고, 여기서 이름을 한 번 붙이면 같은 사람 얼굴에 자동으로 이어집니다.</p>
+                    <div class="photo-faces-head">
+                      <b>미분류 얼굴 그룹</b>
+                      <span class="photo-faces-meta" id="photoFaceClustersMeta"></span>
+                      <button type="button" onclick="loadFaceClusters()">🔄 새로고침</button>
+                    </div>
+                    <div class="photo-faces-grid" id="photoFaceClusters"></div>
+                  </div>
+                  <div class="photo-faces-block">
+                    <div class="photo-faces-head">
+                      <b>등록된 사람</b>
+                      <span class="photo-faces-meta" id="photoFacePeopleMeta"></span>
+                      <button type="button" onclick="loadFacePeople()">🔄 새로고침</button>
+                    </div>
+                    <div class="photo-faces-people" id="photoFacePeople"></div>
+                  </div>
+                </details>
+              </div>
+            </article>
+
+            <!-- 📜 자동 처리 히스토리 카드 -->
+            <article class="settings-card" id="settingsCardPhotoAutoLog">
+              <header class="settings-card-head">
+                <span class="settings-card-icon" aria-hidden="true">📜</span>
+                <div class="settings-card-title">
+                  <h3>📜 자동 처리 히스토리</h3>
+                  <p>스캔·AI 분석이 저절로 한 일(EXIF 채우기·민감 지정/해제·누락 삭제)의 기록을 봅니다.</p>
+                </div>
+              </header>
+              <div class="settings-card-body">
+                <!-- 📜 자동 처리 히스토리: 스캔·AI 분석이 저절로 한 일(EXIF 채우기·민감 지정/해제·누락 삭제)의 기록. 관리자만 -->
+                <details class="photo-auto" id="photoAutoLogBox" ontoggle="if(this.open) loadPhotoAutoLog()">
+                  <summary>📜 자동 처리 히스토리 <span class="photo-auto-count" id="photoAutoLogCount"></span></summary>
+                  <div class="photo-auto-bar">
+                    <select id="photoAutoLogAction" onchange="loadPhotoAutoLog(true)" title="처리 종류로 거르기">
+                      <option value="">모든 처리</option>
+                      <option value="exif_fill">📅 EXIF 날짜</option>
+                      <option value="auto_unmark_sensitive">🔓 민감 해제</option>
+                      <option value="restore_sensitive">🔒 자동 해제 복구</option>
+                      <option value="manual_approve_unmark_sensitive">🔓 승인 민감 해제</option>
+                      <option value="sensitive_to_hidden">🙈 민감→숨김 일괄 전환</option>
+                      <option value="auto_hide_folder_rule">🙈 폴더 규칙 숨김</option>
+                      <option value="auto_low_priority_folder_rule">⬇ 폴더 규칙 우선순위 낮춤</option>
+                      <option value="auto_tag_folder_rule">🏷 폴더 규칙 태그만</option>
+                      <option value="auto_mark_sensitive">🔒 AI 민감 지정</option>
+                      <option value="old_mark_sensitive">🔒 오래된 사진 지정</option>
+                      <option value="missing_delete">🗑 누락 삭제</option>
+                    </select>
+                    <input type="search" id="photoAutoLogQuery" placeholder="경로·내용 검색" oninput="renderPhotoAutoLog()">
+                    <button type="button" onclick="loadPhotoAutoLog(true)">🔄 새로고침</button>
+                    <span class="photo-auto-status" id="photoAutoLogStatus"></span>
+                  </div>
+                  <div class="photo-auto-list" id="photoAutoLogList"></div>
+                  <p class="photo-auto-hint">스캔·AI 분석이 저절로 한 일만 남깁니다 (사람이 직접 한 변경은 남지 않음). 같은 내용이 <code>logs/photo_auto.log</code> 에도 한 줄씩 쌓입니다.</p>
+                </details>
+              </div>
+            </article>
+
+            <!-- 📝 블로그 사진-날짜 자동 매칭 카드 -->
+            <article class="settings-card" id="settingsCardPhotoDayLinks">
+              <header class="settings-card-head">
+                <span class="settings-card-icon" aria-hidden="true">📝</span>
+                <div class="settings-card-title">
+                  <h3>📝 블로그 사진-날짜 자동 매칭</h3>
+                  <p>블로그 글에 올라온 사진과 로컬 사진의 pHash를 비교해 실제 촬영일에 글을 연결합니다.</p>
+                </div>
+              </header>
+              <div class="settings-card-body">
+                <!-- 📝 블로그 사진-날짜 자동 매칭: 네이버 블로그 사진 ↔ 로컬 사진 pHash 로 실제 촬영일에 글을 연결 (관리자 전용) -->
+                <details class="photo-auto" id="photoDayLinksBox" ontoggle="if(this.open) loadDayLinkStatus()">
+                  <summary>📝 블로그 사진-날짜 자동 매칭 <span class="photo-auto-count" id="dayLinksSummary"></span></summary>
+                  <div class="day-links-panel-body">
+                    <div class="day-links-row">
+                      <label>최대 거리(임계값)
+                        <select id="dayLinksMaxDistance" title="pHash 해밍 거리 임계값 (0~64)">
+                          <option value="4">4 — 거의 같음</option>
+                          <option value="6">6 — 비슷함</option>
+                          <option value="8" selected>8 — 기본</option>
+                          <option value="10">10 — 같은 장면</option>
+                        </select>
+                      </label>
+                      <label><input type="checkbox" id="dayLinksForce"> 캐시 무시하고 전체 다시 계산</label>
+                      <button type="button" id="dayLinksRunBtn" onclick="runDayLinkMatching()">▶ 실행</button>
+                      <button type="button" class="secondary" id="dayLinksRefreshBtn" onclick="loadDayLinkStatus()">🔄 상태 새로고침</button>
+                    </div>
+                    <div class="day-links-status" id="dayLinksStatus" role="status">상태를 확인하려면 이 항목을 펼쳐 주세요.</div>
+                    <p class="day-links-hint">글의 작성일이 아니라, 글에 올라온 사진과 <b>로컬 사진(photo_index.db)의 pHash 해밍 거리</b>가 임계값 이하인 사진을 찾아 그 사진의 실제 촬영일(YYYY-MM-DD)에 글을 연결합니다. 기본 8은 64비트 pHash 기준이며 회전·좌우반전·리사이즈 변형을 함께 비교합니다. 작을수록 엄격하고, 이 거리보다 먼 로컬 사진은 연결하지 않습니다. 민감·숨김·누락(missing) 사진은 매칭에서 제외되며, 잘못 붙은 연결은 날짜 페이지의 ✕ 로 해제(재스캔 시 부활 방지)할 수 있습니다.</p>
+                  </div>
+                </details>
               </div>
             </article>
 
@@ -3927,24 +4103,26 @@
     const day = location.hash.match(/^#day=(\d{4}-\d{2}-\d{2})$/);
     if (day) return openDayPage(day[1], false);
     const name = location.hash.slice(1);
-    // 사진 관리 페이지(#photo-manage)는 관리자에게만 있는 하위 화면이라, 화면이 있을 때만 주소로 열 수 있습니다
+    // 예전 '#photo-manage' 주소는 설정 탭의 🛠 사진 관리 카드 그룹으로 이어 줍니다
+    const wantPhotoManage = name === 'photo-manage';
     const known = [...document.querySelectorAll('.primary-tab')].map((b) => b.dataset.tab);
-    if (document.getElementById('tab-photo-manage')) known.push('photo-manage');
-    const tab = known.includes(name) ? name : 'dashboard';
+    const tab = known.includes(name) ? name : (wantPhotoManage ? 'settings' : 'dashboard');
     // 새로고침 직후에는 이미 로그인한 관리자인지 먼저 확인해 비밀번호를 다시 묻지 않습니다
     if (tab === 'settings' && !window.dashboardAdminAuthenticated) await refreshPhotoAdmin();
     switchTab(tab, false);
+    if (wantPhotoManage) scrollToPhotoManageGroup();
+  }
+
+  // 설정 탭의 🛠 사진 관리 카드 그룹(관리자 전용)으로 스크롤합니다
+  function scrollToPhotoManageGroup(delay = 60) {
+    const go = () => {
+      const group = document.getElementById('settingsPhotoManageGroup');
+      if (group) group.scrollIntoView({ block: 'start' });
+    };
+    if (delay) setTimeout(go, delay); else go();
   }
 
   function switchTab(tabName, push = true) {
-    // 🛠 사진 관리 화면은 관리자 전용입니다 (일반 사용자에게는 HTML 에 아예 없음)
-    if (tabName === 'photo-manage' && !document.getElementById('tab-photo-manage')) {
-      syncTabUrl(true);
-      if (!window.dashboardAdminAuthenticated && typeof adminLogin === 'function') {
-        adminLogin('🛠 사진 관리는 관리자만 볼 수 있습니다. 관리자 계정으로 로그인하면 이 화면을 다시 보여 드립니다.').then((ok) => { if (ok) location.reload(); });
-      }
-      return;
-    }
     if (tabName === 'settings' && !window.dashboardAdminAuthenticated) {
       // 페이지를 막 연 직후에는 첫 관리자 상태 확인이 아직 끝나지 않았을 수 있습니다.
       // 이때 바로 비밀번호 창을 띄우지 않고 상태 확인이 끝난 뒤에 다시 판단합니다.
@@ -3963,15 +4141,15 @@
     document.querySelectorAll('.tab-panel').forEach((panel) => {
       panel.classList.toggle('active', panel.id === `tab-${tabName}`);
     });
-    // 날짜 페이지·사진 관리 페이지는 메뉴에서 들어간 하위 화면이라, 그 메뉴(Contents·Photos)를 켜 둡니다
-    const primaryFor = { day: 'contents', 'photo-manage': 'photos' }[tabName];
+    // 날짜 페이지는 메뉴에서 들어간 하위 화면이라, 그 메뉴(Contents)를 켜 둡니다
+    const primaryFor = { day: 'contents' }[tabName];
     if (primaryFor) document.querySelector(`.primary-tab[data-tab="${primaryFor}"]`)?.classList.add('active');
     if (push) syncTabUrl();
 
     if (window.office) window.office.setActive(tabName === 'dashboard');
     // 사진·설정 화면의 버튼은 관리자 상태에 따라 달라집니다. 다른 기기에서 로그아웃했거나 서버가 다시 시작됐을 수 있으니
     // 이 화면에 들어올 때 실제 상태를 다시 확인합니다 (30초에 한 번까지만 나갑니다)
-    if (['photos', 'photo-manage', 'settings'].includes(tabName)) syncPhotoAdminIfStale();
+    if (['photos', 'settings'].includes(tabName)) syncPhotoAdminIfStale();
     if (tabName === 'dashboard') {
       initHome();
       loadHomeHealth();
@@ -3987,18 +4165,6 @@
       // 그사이 관리자에서 내려왔으면, 남아 있던 목록의 관리자 버튼을 지우려고 다시 그립니다
       if (photoState.adminStaleRender) { photoState.adminStaleRender = false; reloadPhotos(); }
       placeFirstPhotoCursor(photoResultsEl().id);   // 이미 불러 둔 목록으로 돌아온 경우
-    } else if (tabName === 'photo-manage') {
-      photoState.adminStaleRender = false;   // 아래 setPhotoMode 가 항상 새로 그립니다
-      // 민감 사진 보기는 관리자이면서 🔒 보기를 켰을 때만 열립니다 (아니면 같은 사진 정리로)
-      const manageMode = PHOTO_MANAGE_MODES.includes(photoState.manageMode) && (photoState.manageMode !== 'sensitive' || photoSensitiveOn())
-        ? photoState.manageMode : 'duplicates';
-      setPhotoMode(manageMode);
-      initPhotos();
-      loadPhotoAutoLog();   // 📜 자동 처리 히스토리 (관리자면 지난 기록을 바로 보여 줍니다)
-      loadHiddenRules();   // 🙈 폴더 키워드 자동 숨김 규칙
-      loadPhotoMissing();   // 🗑 사라진 파일 (원본 없음) 현황
-      if (document.getElementById('photoDayLinksBox')) loadDayLinkStatus();   // 📝 블로그 사진-날짜 자동 매칭 상태
-      placeFirstPhotoCursor(photoResultsEl().id);
     } else if (tabName === 'history') {
       window.historyTab.open();
     } else if (tabName === 'statistics') {
@@ -4016,6 +4182,20 @@
       if (window.storageOverflowPanel) window.storageOverflowPanel.open();
       if (document.getElementById('settingsFaceLocalBadge')) loadFaceLocalStatus();
       if (document.getElementById('userAdminPanel')) loadUsers();
+      // 🛠 사진 관리 카드(관리자 전용): 예전 사진 관리 페이지에 들어갈 때 불러오던 관리 데이터를 설정 탭 진입 시 불러옵니다
+      if (document.getElementById('settingsPhotoManageGroup')) {
+        photoState.adminStaleRender = false;   // 아래 setPhotoMode 가 항상 새로 그립니다
+        // 민감 사진 보기는 관리자이면서 🔒 보기를 켰을 때만 열립니다 (아니면 같은 사진 정리로)
+        const manageMode = PHOTO_MANAGE_MODES.includes(photoState.manageMode) && (photoState.manageMode !== 'sensitive' || photoSensitiveOn())
+          ? photoState.manageMode : 'duplicates';
+        setPhotoMode(manageMode);
+        initPhotos();
+        loadPhotoAutoLog();   // 📜 자동 처리 히스토리 (관리자면 지난 기록을 바로 보여 줍니다)
+        loadHiddenRules();   // 🙈 폴더 키워드 자동 숨김 규칙
+        loadPhotoMissing();   // 🗑 사라진 파일 (원본 없음) 현황
+        if (document.getElementById('photoDayLinksBox')) loadDayLinkStatus();   // 📝 블로그 사진-날짜 자동 매칭 상태
+        placeFirstPhotoCursor(photoResultsEl().id);
+      }
     }
   }
 
@@ -6959,11 +7139,12 @@
   // ---------------- Photos 탭 ----------------
   const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], items: {}, total: 0, rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, personTag: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null, viewerFaces: null, viewerTagSources: {}, liked: {}, disliked: {}, enhance: null, enhanceMode: 'auto', showHidden: false, dayLinkDates: null };
 
-  // 사진은 두 화면에 그립니다. 사진 탭(#tab-photos)은 보기(전체·하루씩·폴더·태그·지도),
-  // 사진 관리 페이지(#tab-photo-manage)는 정리(같은 사진·비슷한 사진·휴지통)와 민감 사진만 보기. 지금 보이는 쪽에만 그립니다
+  // 사진은 두 곳에 그립니다. 사진 탭(#tab-photos)은 보기(전체·하루씩·폴더·태그·지도),
+  // 설정 탭의 🛠 사진 관리 카드(#settingsPhotoManageGroup)는 정리(같은 사진·비슷한 사진·휴지통)와 민감 사진만 보기. 지금 보이는 쪽에만 그립니다
   const PHOTO_MANAGE_MODES = ['duplicates', 'similar', 'trash', 'sensitive'];
-  // 사진 관리 화면은 관리자에게만 HTML 이 있습니다 (일반 사용자는 null → false)
-  function onPhotoManagePage() { const el = document.getElementById('tab-photo-manage'); return !!el && el.classList.contains('active'); }
+  // 🛠 사진 관리 카드는 설정 탭(#tab-settings) 안에 있고, 관리자에게만 HTML 이 있습니다 (일반 사용자는 null → false)
+  function onPhotoSettingsTab() { const el = document.getElementById('tab-settings'); return !!el && el.classList.contains('active'); }
+  function onPhotoManagePage() { return onPhotoSettingsTab() && PHOTO_MANAGE_MODES.includes(photoState.mode); }
   function photoResultsEl() { return document.getElementById(onPhotoManagePage() ? 'photoManageResults' : 'photoResults'); }
   function photoMoreBtnEl() { return document.getElementById(onPhotoManagePage() ? 'photoManageMoreBtn' : 'photoMoreBtn'); }
   // 사진 탭으로 돌아갈 때 보던 보기 방식 (정리 모드였으면 그 전에 보던 보기로)
@@ -6971,14 +7152,15 @@
     const m = photoState.prevBrowseMode;
     return !m || PHOTO_MANAGE_MODES.includes(m) ? 'all' : m;
   }
+  // 사진 탭의 '⚙️ 설정에서 관리 →' · 헬스체크 링크: 설정 탭의 🛠 사진 관리 카드 그룹을 열고 그 위치로 스크롤합니다
   function openPhotoManagePage(mode = null) {
-    if (!document.getElementById('tab-photo-manage')) { switchTab('photo-manage'); return; }   // 관리자 전용 안내
+    if (!document.getElementById('settingsPhotoManageGroup')) return;   // 관리자 전용 (일반 사용자 화면에는 사진 관리 카드가 없습니다)
     if (PHOTO_MANAGE_MODES.includes(mode)) photoState.manageMode = mode;
     else photoState.manageMode = photoState.manageMode || 'duplicates';
-    switchTab('photo-manage');
-    window.scrollTo(0, 0);
+    switchTab('settings');
+    scrollToPhotoManageGroup(60);
   }
-  // 사무실 Face 팝업의 '👥 인물 라벨링 열기': 사진 관리 페이지를 열고 인물 라벨링 상자를 펼쳐 보여 줍니다
+  // 사무실 Face 팝업의 '👥 인물 라벨링 열기': 설정 탭의 사진 관리 카드에서 인물 라벨링 상자를 펼쳐 보여 줍니다
   function openFaceLabelingPage() {
     openPhotoManagePage();
     const box = document.getElementById('photoFacesBox');
@@ -6994,10 +7176,9 @@
   }
   function backToPhotos() { switchTab('photos'); }
 
-  // 헬스체크 '사진 날짜 주의' 링크: 🛠 사진 관리로 옮겨 📅 파일명 날짜 채우기 버튼을 보여 줍니다 (카드 안에서 직접 처리하지 않음)
+  // 헬스체크 '사진 날짜 주의' 링크: 설정 탭의 🛠 사진 관리 카드로 옮겨 📅 파일명 날짜 채우기 버튼을 보여 줍니다 (카드 안에서 직접 처리하지 않음)
   function openPhotoDateManage() {
     openPhotoManagePage();
-    window.scrollTo(0, 0);
     const btn = document.getElementById('photoExifFillBtn');
     if (!btn) return;
     setTimeout(() => {
@@ -7236,9 +7417,9 @@
     renderPhotoLock();
     // 날짜 페이지를 보고 있으면 🙈 숨김 안내줄도 관리자 여부에 맞게 다시 그립니다
     if (dayState.date && document.getElementById('tab-day').classList.contains('active')) loadDayHiddenStatus();
-    // 사진 관리 페이지를 보는 중에 관리자 확인이 끝났으면 📜 자동 처리 히스토리도 이어서 읽습니다
-    // (처음 들어갈 때는 관리자 여부를 확인하기 전에 히스토리 요청이 나갈 수 있어, 여기서 한 번 더 맞춥니다)
-    if (photoState.admin && onPhotoManagePage()) { loadPhotoAutoLog(); loadHiddenRules(); loadPhotoMissing(); }
+    // 🛠 사진 관리 카드를 보는 중에 관리자 확인이 끝났으면 📜 자동 처리 히스토리 등도 이어서 읽습니다
+    // (처음 들어갈 때는 관리자 여부를 확인하기 전에 요청이 나갈 수 있어, 여기서 한 번 더 맞춥니다)
+    if (photoState.admin && onPhotoManagePage()) { loadPhotoAutoLog(); loadHiddenRules(); loadPhotoMissing(); if (document.getElementById('photoDayLinksBox')) loadDayLinkStatus(); }
     // 로그인해 둔 채로 서버가 다시 시작됐거나 세션이 끝나면, 관리자 전용 화면이 그대로 남지 않게 정리합니다
     if (wasAdmin && !photoState.admin && !skipViews) onPhotoAdminLost();
   }
@@ -7246,8 +7427,6 @@
   // 관리자에서 내려왔을 때의 화면 정리: 숨김 글·휴지통·상세보기·서비스 로그처럼 관리자만 보던 것을 닫고,
   // 남아 있는 사진 목록은 관리자 버튼을 지우도록 다시 그립니다
   function onPhotoAdminLost() {
-    // 사진 관리(관리자 전용 하위 화면)를 보고 있었다면 일반 사진 탭으로 돌아갑니다
-    if (onPhotoManagePage()) switchTab('photos');
     photoState.showSensitive = false;
     photoState.showHidden = false;
     photoState.sensitiveUntil = 0;
@@ -8963,7 +9142,7 @@
       const scoped = cell?.closest('[data-scope-date]');
       if (scoped) { params.set('from', scoped.dataset.scopeDate); params.set('to', scoped.dataset.scopeDate); }
       if (photoSensitiveOn()) params.set('show_sensitive', '1');
-    } else if (on('photo-manage')) {
+    } else if (on('settings') && PHOTO_MANAGE_MODES.includes(photoState.mode)) {
       if (photoState.mode === 'sensitive') params.set('sensitive_only', '1');
       if (photoSensitiveOn()) params.set('show_sensitive', '1');
     }
@@ -11333,10 +11512,10 @@
     return '미설치';
   }
 
-  // 같은 상태를 '사진 관리 → 인물 라벨링'(#photoFacesLocalEngine)과 '설정 탭'(#settingsFaceLocalCard) 두 곳에 함께 그립니다
+  // 같은 상태를 설정 탭 '🛠 사진 관리 → 인물 라벨링'(#photoFacesLocalEngine)과 '🧩 플러그인 · 엔진 설치'(#settingsFaceLocalCard) 두 곳에 함께 그립니다
   const FACE_LOCAL_TARGETS = [
-    { badge: 'photoFacesLocalBadge', btn: 'photoFacesLocalInstallBtn', note: 'photoFacesLocalNote', log: 'photoFacesLocalLog', badgeClass: 'photo-faces-local-badge' },
-    { badge: 'settingsFaceLocalBadge', btn: 'settingsFaceLocalInstallBtn', note: 'settingsFaceLocalNote', log: 'settingsFaceLocalLog', badgeClass: 'settings-face-local-badge' },
+    { badge: 'photoFacesLocalBadge', btn: 'photoFacesLocalInstallBtn', note: 'photoFacesLocalNote', log: 'photoFacesLocalLog', badgeClass: 'photo-faces-local-badge', btnLabel: '📦 Pi 로컬 엔진 설치' },
+    { badge: 'settingsFaceLocalBadge', btn: 'settingsFaceLocalInstallBtn', note: 'settingsFaceLocalNote', log: 'settingsFaceLocalLog', badgeClass: 'settings-face-local-badge', btnLabel: '📦 설치' },
   ];
 
   function renderFaceLocalStatus() {
@@ -11351,6 +11530,7 @@
         note: document.getElementById(ids.note),
         logEl: document.getElementById(ids.log),
         badgeClass: ids.badgeClass,
+        btnLabel: ids.btnLabel,
       });
     });
     if (!targets.length) return;
@@ -11366,13 +11546,13 @@
     const installing = st.status === 'installing';
     const tone = installing ? 'installing' : (st.installed ? (st.enabled === false ? 'warn' : 'ok') : (st.status === 'failed' ? 'failed' : 'off'));
     const lines = (st.log_tail || []).slice(-40);
-    targets.forEach(({ badge, btn, note, logEl, badgeClass }) => {
+    targets.forEach(({ badge, btn, note, logEl, badgeClass, btnLabel }) => {
       badge.textContent = faceLocalBadgeText(st);
       badge.className = badgeClass + ' ' + tone;
       if (btn) {
         btn.style.display = st.installed ? 'none' : '';
         btn.disabled = installing;
-        btn.textContent = installing ? '설치 중…' : '📦 Pi 로컬 엔진 설치';
+        btn.textContent = installing ? '설치 중…' : (btnLabel || '📦 Pi 로컬 엔진 설치');
       }
       if (note) {
         if (installing) note.textContent = '라즈베리파이에서 onnxruntime·insightface를 설치하고 있습니다. ARM64 빌드라 몇 분 걸릴 수 있어요.';

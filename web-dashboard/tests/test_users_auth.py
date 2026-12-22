@@ -283,6 +283,8 @@ class UsersAuthTest(unittest.TestCase):
         html = resp.get_data(as_text=True)
         self.assertNotIn('id="photoManageOpenBtn"', html)
         self.assertNotIn('id="tab-photo-manage"', html)
+        self.assertNotIn('id="settingsPhotoManageGroup"', html)
+        self.assertNotIn('id="settingsCardPlugins"', html)
         self.assertNotIn('id="userAdminPanel"', html)
         self.assertNotIn('id="userCreateForm"', html)
         self.assertNotIn('id="newUserPassword"', html)
@@ -340,7 +342,8 @@ class UsersAuthTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         html = resp.get_data(as_text=True)
         self.assertIn('id="photoManageOpenBtn"', html)
-        self.assertIn('id="tab-photo-manage"', html)
+        self.assertIn('id="settingsPhotoManageGroup"', html)
+        self.assertIn('id="settingsCardPlugins"', html)
         self.assertIn('id="userAdminPanel"', html)
         self.assertIn("👥 사용자 계정 관리", html)
         self.assertIn("로그아웃", html)
@@ -356,7 +359,7 @@ class UsersAuthTest(unittest.TestCase):
         btn_idx = template.index('id="photoManageOpenBtn"')
         self.assertGreater(template.rfind("{% if is_admin_user %}", 0, btn_idx),
                            template.rfind("{% endif %}", 0, btn_idx))
-        panel_idx = template.index('id="tab-photo-manage"')
+        panel_idx = template.index('id="settingsPhotoManageGroup"')
         self.assertGreater(template.rfind("{% if is_admin_user %}", 0, panel_idx),
                            template.rfind("{% endif %}", 0, panel_idx))
         self.assertNotIn("localStorage.setItem('password'", template)

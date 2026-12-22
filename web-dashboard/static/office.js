@@ -717,10 +717,10 @@ function closeStaffReport() {
   if (reportEl) reportEl.hidden = true;
 }
 
-// 페이스 팝업의 '👥 인물 라벨링 열기': 사진 관리 페이지의 인물 라벨링 상자를 펼쳐 보여 줍니다
+// 페이스 팝업의 '👥 인물 라벨링 열기': 설정 탭 사진 관리 카드의 인물 라벨링 상자를 펼쳐 보여 줍니다
 function openFaceLabeling() {
   if (typeof window.openFaceLabelingPage === 'function') { window.openFaceLabelingPage(); return; }
-  if (typeof window.switchTab === 'function') window.switchTab('photo-manage');
+  if (typeof window.switchTab === 'function') window.switchTab('settings');
 }
 
 function renderStaffReport() {
