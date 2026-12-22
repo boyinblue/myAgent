@@ -308,7 +308,7 @@ CREATE TABLE IF NOT EXISTS photo_similar_pairs (
 CREATE TABLE IF NOT EXISTS photo_trash (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     batch TEXT NOT NULL,                -- 한 번에 정리한 묶음 (예: 20261214-010203-similar)
-    reason TEXT NOT NULL,               -- similar | duplicate | manual(대시보드에서 직접 삭제)
+    reason TEXT NOT NULL,               -- similar | duplicate | gif(연속 사진 GIF 변환) | manual(대시보드에서 직접 삭제)
     sha256 TEXT NOT NULL,
     photo_id INTEGER,
     media_id INTEGER NOT NULL,

@@ -28,6 +28,7 @@ from urllib.parse import urlparse
 from flask import Blueprint, Response, has_request_context, jsonify, request, send_file
 
 import photo_ai
+import photo_burst
 import photo_share
 import photo_stt
 import photo_dedupe
@@ -1490,6 +1491,151 @@ def api_photo_similar():
             photos.sort(key=lambda it: it["id"] != best)  # 추천 사진을 맨 앞에
             out.append({"count": len(g), "best_id": best, "photos": photos})
         return jsonify({"total": len(groups), "page": page, "groups": out, "max_distance": max_distance})
+    finally:
+        conn.close()
+
+
+_burst_lock = threading.Lock()   # GIF 는 한 번에 하나만 만듭니다 (라즈베리파이 메모리·CPU 보호)
+
+
+def _burst_limits(source):
+    """연속 촬영 기준 (max_distance, max_gap). source: 쿼리스트링이나 JSON 본문. 숫자가 아니면 ValueError·TypeError."""
+    distance = int(source.get("max_distance", SIMILAR_FILTER_DISTANCE))
+    gap = int(source.get("max_gap", photo_burst.DEFAULT_MAX_GAP))
+    return (min(pix.SIMILAR_MAX_DISTANCE, max(0, distance)), min(photo_burst.MAX_GAP_LIMIT, max(1, gap)))
+
+
+@bp.route("/api/photos/bursts")
+def api_photo_bursts():
+    """연속으로 찍은 비슷한 사진 묶음 (관리자). 사진은 촬영 순서대로, best_id 는 추천 대표 사진."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    try:
+        max_distance, max_gap = _burst_limits(request.args)
+    except (TypeError, ValueError):
+        return jsonify({"error": "max_distance, max_gap 은 숫자여야 합니다"}), 400
+    page = max(1, request.args.get("page", 1, type=int))
+    per_page = max(1, min(50, request.args.get("per_page", 15, type=int)))
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"groups": [], "total": 0, "page": page})
+    try:
+        allowed = {r[0] for r in conn.execute(f"SELECT p.id FROM photos p WHERE {_visibility_clause()}")}
+        groups = photo_burst.burst_groups(conn, max_distance, max_gap, allowed)
+        out = []
+        for g in groups[(page - 1) * per_page: page * per_page]:
+            ids = g["ids"][:photo_burst.GIF_MAX_FRAMES]
+            marks = ",".join("?" * len(ids))
+            liked = {r[0] for r in conn.execute(
+                f"SELECT p.id FROM photos p WHERE p.id IN ({marks}) AND {LIKED_SQL}", ids)}
+            quality = conn.execute(
+                f"SELECT id, sharpness, clipped_ratio, width, height FROM photos WHERE id IN ({marks})", ids).fetchall()
+            # 좋아요한 사진이 있으면 그 안에서 고릅니다
+            pool = [q for q in quality if q["id"] in liked] or quality
+            best = pool[0]["id"] if len(pool) == 1 else pix.best_in_group(pool)
+            rows = conn.execute(f"{SUMMARY_SELECT} WHERE p.id IN ({marks})", ids).fetchall()
+            photos = _photo_summaries(conn, rows, True, cfg=cfg)
+            photos.sort(key=lambda it: ids.index(it["id"]))
+            out.append({"count": len(g["ids"]), "copies": g["copies"], "seconds": g["seconds"], "loose": g["loose"],
+                        "best_id": best if best is not None else ids[0], "photos": photos})
+        return jsonify({"total": len(groups), "page": page, "groups": out,
+                        "max_distance": max_distance, "max_gap": max_gap})
+    except sqlite3.OperationalError as exc:
+        return _db_busy_response(exc)
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/bursts/gif", methods=["POST"])
+def api_photo_burst_gif():
+    """연속 사진을 촬영 순서대로 GIF 로 만들어 대표 사진과 같은 폴더에 저장합니다 (관리자).
+    body: {ids, keep_id, max_distance?, max_gap?, size?, delay_ms?, cleanup?}
+    cleanup=true 면 GIF 저장·등록이 끝난 뒤에만 대표 사진을 뺀 나머지 원본을 정리함으로 옮깁니다 (되돌릴 수 있음)."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = _json_object()
+    try:
+        keep_id = int(body.get("keep_id"))
+        wanted = {int(i) for i in body.get("ids") or []}
+        max_distance, max_gap = _burst_limits(body)
+        size, delay_ms = int(body.get("size", 800)), int(body.get("delay_ms", 300))
+    except (TypeError, ValueError):
+        return jsonify({"error": "ids, keep_id 가 필요합니다"}), 400
+    if len(wanted) < 2 or keep_id not in wanted:
+        return jsonify({"error": "대표 사진을 포함해 두 장 이상 골라야 합니다"}), 400
+    if len(wanted) > photo_burst.GIF_MAX_FRAMES:
+        return jsonify({"error": f"GIF 는 한 번에 {photo_burst.GIF_MAX_FRAMES}장까지 만들 수 있습니다"}), 400
+    if size not in photo_burst.GIF_SIZES or delay_ms not in photo_burst.GIF_DELAYS:
+        return jsonify({"error": "지원하지 않는 GIF 크기나 속도입니다"}), 400
+    if not _burst_lock.acquire(blocking=False):
+        return jsonify({"error": "다른 GIF 를 만드는 중입니다. 잠시 뒤 다시 시도해 주세요"}), 409
+    conn = None
+    try:
+        conn, cfg = _db()
+        if conn is None:
+            return jsonify({"error": "photo index DB가 없습니다"}), 404
+        # 화면이 보낸 목록을 그대로 믿지 않고 지금 DB 기준으로 연속 촬영인지 다시 확인합니다
+        group = next((g["ids"] for g in photo_burst.burst_groups(conn, max_distance, max_gap) if keep_id in g["ids"]), [])
+        if not wanted <= set(group):
+            return jsonify({"error": "연속으로 찍은 묶음이 아닌 사진이 있습니다. 목록을 새로고침해 주세요"}), 400
+        ids = [i for i in group if i in wanted]
+        sources = {i: _source_path(conn, cfg, i) for i in ids}
+        lost = [i for i in ids if sources[i] is None]
+        if lost:
+            return jsonify({"error": f"원본이 연결된 매체에 없는 사진이 {len(lost)}장 있어 만들지 않았습니다"}), 409
+        try:
+            gif = photo_burst.create_burst_gif(conn, cfg, ids, keep_id, sources, size, delay_ms)
+        except photo_burst.BurstError as exc:
+            return jsonify({"error": str(exc)}), 409
+        except sqlite3.OperationalError as exc:
+            return _db_busy_response(exc)
+        except (OSError, ValueError) as exc:
+            return jsonify({"error": f"GIF 를 만들지 못했습니다 (원본은 그대로입니다): {exc}"}), 500
+        result = {"success": True, "gif_id": gif["photo_id"], "path": gif["path"], "existing": gif["existing"],
+                  "frames": len(ids), "batch": None, "moved": 0, "skipped": []}
+        if body.get("cleanup") is True:
+            remove = [i for i in ids if i != keep_id]
+            marks = ",".join("?" * len(remove))
+            file_ids = [r[0] for r in conn.execute(
+                f"SELECT id FROM photo_files WHERE missing = 0 AND photo_id IN ({marks})", remove)]
+            keep_path = conn.execute("SELECT rel_path FROM photo_files WHERE photo_id = ? AND missing = 0 LIMIT 1",
+                                     (keep_id,)).fetchone()
+            batch = pix.new_batch("gif")
+            res = pix.trash_files(conn, cfg, file_ids, "gif", batch,
+                                  {i: (keep_id, keep_path[0] if keep_path else None) for i in remove})
+            result.update(batch=batch, moved=res["moved"],
+                          skipped=[{"path": p, "reason": r} for p, r in res["skipped"]])
+        _invalidate_caches()
+        return jsonify(result)
+    finally:
+        if conn is not None:
+            conn.close()
+        _burst_lock.release()
+
+
+@bp.route("/api/photos/<int:photo_id>/animation")
+def api_photo_animation(photo_id):
+    """움직이는 GIF 원본 (미리보기 JPEG 는 첫 장면만 보여 주므로 크게 보기에서 씁니다)."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"error": "not found"}), 404
+    try:
+        row = _get_visible_photo(conn, photo_id)
+        if row is None or row["format"] != "GIF":
+            return jsonify({"error": "not found"}), 404
+        src = _source_path(conn, cfg, photo_id)
+        if src is None:
+            return jsonify({"error": "원본이 있는 매체가 연결되어 있지 않습니다"}), 404
+        try:
+            resp = send_file(src, mimetype="image/gif", conditional=True)
+        except OSError:
+            return jsonify({"error": "GIF 파일을 읽지 못했습니다"}), 404
+        resp.headers["Cache-Control"] = "no-store" if (row["sensitive"] or row["hidden"]) else "private, max-age=3600"
+        return resp
     finally:
         conn.close()
 

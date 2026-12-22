@@ -297,6 +297,13 @@
     .photo-cell.keep .photo-keep-btn { background: #16a34a; color: #fff; }
     .photo-cleanup-btn { margin-left: 8px; font-size: 12px; padding: 3px 10px; border-radius: 6px; border: 1px solid #dc2626; background: #fff; color: #b91c1c; cursor: pointer; }
     .photo-cleanup-btn:hover { background: #fef2f2; }
+    .photo-burst-group .photo-keep-btn { display: block; }
+    .photo-burst-group .photo-badge { display: none; }
+    .photo-cell .photo-burst-skip { position: absolute; top: 6px; right: 4px; z-index: 2; font-size: 11px; padding: 2px 6px; border-radius: 10px; border: none; background: rgba(255,255,255,0.9); color: #b91c1c; cursor: pointer; }
+    .photo-burst-group h4 button:disabled { opacity: 0.5; cursor: wait; }
+    .photo-burst-only { display: contents; }
+    .photo-burst-only[hidden] { display: none; }
+    .photo-burst-result { max-width: min(100%, 480px); border-radius: 8px; display: block; }
     .photo-cleanup-note { font-size: 12px; color: #475569; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 8px 10px; margin-bottom: 10px; }
     .photo-dup-files { list-style: none; margin-left: 0 !important; }
     .photo-dup-ai { font-size: 12px; color: #4338ca; background: #eef2ff; border-radius: 6px; padding: 4px 8px; margin-top: 6px; }
@@ -4279,6 +4286,7 @@
                 <div class="photo-modes">
                   <button type="button" class="photo-mode" data-mode="duplicates" onclick="setPhotoMode('duplicates')">👯 같은 사진 정리</button>
                   <button type="button" class="photo-mode" data-mode="similar" onclick="setPhotoMode('similar')">🪞 비슷한 사진 정리</button>
+                  <button type="button" class="photo-mode" data-mode="burst" onclick="setPhotoMode('burst')" title="이어서 찍은 비슷한 사진을 움직이는 GIF 한 개로 만듭니다">🎞 연속 사진 → GIF</button>
                   <button type="button" class="photo-mode" data-mode="trash" id="photoManageTrashBtn" style="display:none;" onclick="setPhotoMode('trash')">🗑 휴지통</button>
                   <button type="button" class="photo-mode" data-mode="sensitive" id="photoManageSensitiveModeBtn" onclick="openSensitiveManageMode()" title="민감 사진만 모아 봅니다 (관리자)">🔒 민감 사진</button>
                 </div>
@@ -4288,6 +4296,23 @@
                       <option value="4">거의 같음 (≤4)</option><option value="6" selected>비슷함 (≤6)</option><option value="10">같은 장면 (≤10)</option>
                     </select>
                   </label>
+                  <span class="photo-burst-only" id="photoBurstFilters" hidden>
+                    <label>촬영 간격
+                      <select id="photoBurstGap" onchange="reloadPhotos()">
+                        <option value="10">10초 이내</option><option value="30" selected>30초 이내</option><option value="120">2분 이내</option>
+                      </select>
+                    </label>
+                    <label>GIF 크기
+                      <select id="photoBurstSize">
+                        <option value="480">작게 (480px)</option><option value="800" selected>보통 (800px)</option><option value="1200">크게 (1200px)</option>
+                      </select>
+                    </label>
+                    <label>재생 속도
+                      <select id="photoBurstDelay">
+                        <option value="150">빠르게</option><option value="300" selected>보통</option><option value="600">느리게</option>
+                      </select>
+                    </label>
+                  </span>
                 </div>
                 <!-- 🔄 사진 DB 정리 진행률 바 (관리자 전용 · 관리자 블록 안 · 배치 정리 중 DB 잠금 대기/진행률/경과 시간) -->
                 <div class="photo-db-progress" id="photoDbProgress" role="status" aria-live="polite" hidden>
@@ -8224,7 +8249,7 @@
 
   // 사진은 두 곳에 그립니다. 사진 탭(#tab-photos)은 보기(전체·하루씩·폴더·태그·지도),
   // 설정 탭의 🛠 사진 관리 카드(#settingsPhotoManageGroup)는 정리(같은 사진·비슷한 사진·휴지통)와 민감 사진만 보기. 지금 보이는 쪽에만 그립니다
-  const PHOTO_MANAGE_MODES = ['duplicates', 'similar', 'trash', 'sensitive'];
+  const PHOTO_MANAGE_MODES = ['duplicates', 'similar', 'burst', 'trash', 'sensitive'];
   // 🛠 사진 관리 카드는 설정 탭(#tab-settings) 안에 있고, 관리자에게만 HTML 이 있습니다 (일반 사용자는 null → false)
   function onPhotoSettingsTab() { const el = document.getElementById('tab-settings'); return !!el && el.classList.contains('active'); }
   function onPhotoManagePage() { return onPhotoSettingsTab() && PHOTO_MANAGE_MODES.includes(photoState.mode); }
@@ -8312,7 +8337,8 @@
       if (document.getElementById('photoLiked').checked) p.set('liked', '1');
       if (document.getElementById('photoDisliked').checked) p.set('disliked', '1');
     }
-    if (photoState.mode === 'similar' && val('photoDistance')) p.set('max_distance', val('photoDistance'));
+    if (['similar', 'burst'].includes(photoState.mode) && val('photoDistance')) p.set('max_distance', val('photoDistance'));
+    if (photoState.mode === 'burst' && val('photoBurstGap')) p.set('max_gap', val('photoBurstGap'));
     if (photoSensitiveOn()) p.set('show_sensitive', '1');
     // 🙈 숨김 보기(관리자): show_hidden=1 을 붙여 숨김 사진도 함께 조회합니다 (서버도 관리자만 허용)
     if (photoState.admin && photoState.showHidden) p.set('show_hidden', '1');
@@ -8979,7 +9005,9 @@
     }
     document.querySelectorAll('.photo-mode').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
     const similarFilters = document.getElementById('photoSimilarFilters');   // 관리자 전용 필터(일반 사용자 화면에는 없음)
-    if (similarFilters) similarFilters.style.display = mode === 'similar' ? 'flex' : 'none';
+    if (similarFilters) similarFilters.style.display = ['similar', 'burst'].includes(mode) ? 'flex' : 'none';
+    const burstFilters = document.getElementById('photoBurstFilters');
+    if (burstFilters) burstFilters.hidden = mode !== 'burst';
     syncPhotoFiltersUI();
     if (mode === 'folders') photoState.folders = null;
     if (mode === 'tags') photoState.tags = null;
@@ -9537,6 +9565,20 @@
         if (reset) results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">비슷한 사진 묶음 ${data.total.toLocaleString()}개 — 큰 묶음부터</p>`;
         html = data.groups.map(similarGroupHtml).join('');
         results.insertAdjacentHTML('beforeend', html);
+        hasMore = photoState.page * 15 < data.total;
+      } else if (photoState.mode === 'burst') {
+        url = `/api/photos/bursts?${photoParams({ page: photoState.page, per_page: 15 })}`;
+        const data = await readApiJson(await fetch(url));
+        if (photoState.reloadPending) return;
+        if (!data.groups) {
+          if (reset) results.innerHTML = `<p style="color:#b91c1c;">${escapeHtml(data.error || '연속 사진을 불러오지 못했습니다')}</p>`;
+          return;
+        }
+        data.groups.forEach((g) => g.photos.forEach((p) => { photoState.items[p.id] = p; photoState.rot[p.id] = p.rotation || 0; }));
+        if (reset) results.innerHTML = `<p style="color:#64748b;font-size:13px;margin-bottom:8px;">연속으로 찍은 사진 묶음 ${data.total.toLocaleString()}개 — 최근 것부터</p>
+          <p class="photo-cleanup-note">📌 대표 사진 한 장은 그대로 두고, 묶음 전체를 촬영 순서대로 GIF 로 만듭니다. 어울리지 않는 사진은 ✕ 제외를 누르세요. 가로·세로가 섞여 있으면 모두 대표 사진 방향에 맞춥니다.
+          촬영 간격이 짧을수록(10초, 3초 이내) 덜 비슷해도 묶고, 촬영 시각이 없거나 간격이 먼 사진은 묶지 않습니다. 비슷한 정도를 '거의 같음'으로 두면 거의 같은 사진만 묶습니다.</p>`;
+        results.insertAdjacentHTML('beforeend', data.groups.map(burstGroupHtml).join(''));
         hasMore = photoState.page * 15 < data.total;
       } else if (photoState.mode === 'sensitive') {
         // 민감 사진만 모아 보기: 관리자만 서버가 내줍니다 (비관리자는 403 admin_required)
@@ -11253,6 +11295,7 @@
     photoState.viewerNotes = { id: d.id, note: d.note || '', user_tags: d.user_tags || [], links: d.links || [] };
     photoState.viewerTakenAt = d.taken_at || '';
     showViewerVideo(d);
+    showViewerAnimation(d);
     info.innerHTML = actions + photoMissingNoticeHtml(d) + photoTitleRowHtml(d) + photoEnhanceHtml(d) + photoNotesHtml(photoState.viewerNotes) + photoFacesBoxHtml(d) + photoAiHtml(d) + photoSubtitleHtml(d) + `<dl>
       ${takenAtRowHtml(d.id)}${d.media_type === 'video' ? row('길이', formatDuration(d.duration)) + row('코덱', d.video_codec) : ''}${row('크기', d.width && `${d.width} × ${d.height}`)}${row('파일 크기', d.size_bytes && `${(d.size_bytes / 1e6).toFixed(2)}MB`)}
       ${row('형식', d.format)}${cameraRow}${row('렌즈', d.lens_model)}
@@ -11622,6 +11665,24 @@
   }
 
   // 작은 미리보기(대개 이미 받아 둔 것)를 바로 보여주고, 큰 이미지를 받으면 바꿔 끼웁니다
+  function photoAnimationUrl(id) {
+    return `/api/photos/${id}/animation${photoSensitiveOn() ? '?show_sensitive=1' : ''}`;
+  }
+
+  // 움직이는 GIF 는 미리보기(JPEG) 대신 원본을 보여 줍니다. 돌려 보는 중이면 미리보기를 그대로 둡니다
+  function showViewerAnimation(d) {
+    if (d.format !== 'GIF' || !d.is_animated || d.rotation || enhanceIsShowing(d.id)) return;
+    const img = document.getElementById('photoViewerImg');
+    const token = img.dataset.token = `gif:${d.id}:${Date.now()}`;
+    const gif = new Image();
+    gif.onload = () => {
+      if (img.dataset.token !== token) return;
+      viewerZoom.hiRes = true;   // 확대해도 멈춘 큰 이미지로 바뀌지 않게
+      img.src = gif.src;
+    };
+    gif.src = photoAnimationUrl(d.id);
+  }
+
   function showViewerImage(id, rotation) {
     const img = document.getElementById('photoViewerImg');
     resetViewerZoom();
@@ -11915,7 +11976,7 @@
     const gone = (on && !photoSensitiveOn()) || (photoState.mode === 'sensitive' && !on);
     if (gone) {
       closePhotoOverlays();
-      if (photoState.mode === 'duplicates' || photoState.mode === 'similar') reloadPhotos();   // 묶음 장수·정리 버튼이 어긋나지 않게 다시 그립니다
+      if (['duplicates', 'similar', 'burst'].includes(photoState.mode)) reloadPhotos();   // 묶음 장수·정리 버튼이 어긋나지 않게 다시 그립니다
       else {
         cells.forEach((c) => c.remove());
         forgetRemovedPhotoSelection(id);   // 사라진 사진이 선택에 남아 하단 선택 메뉴 막대가 떠 있지 않게
@@ -11989,7 +12050,7 @@
       cells.forEach((c) => c.remove());
       forgetRemovedPhotoSelection(id);
       if (!onDay && (photoState.mode === 'all' || photoState.mode === 'sensitive')) bumpPhotoTotal(-1);
-      if (photoState.mode === 'duplicates' || photoState.mode === 'similar') { if (!onDay) reloadPhotos(); }
+      if (['duplicates', 'similar', 'burst'].includes(photoState.mode)) { if (!onDay) reloadPhotos(); }
       if (document.getElementById('photoViewer').style.display !== 'none') closePhotoViewer();
       if (onDay) { loadDayHiddenStatus(); renderDayPhotos(true); }
       return;
@@ -12105,6 +12166,82 @@
   function setSimilarKeep(gi, id) {
     photoState.groups[gi].keep = id;
     markSimilarKeep(gi);
+  }
+
+  // ---- 🎞 연속 사진 → GIF (관리자)
+  function burstGroupHtml(g) {
+    const gi = photoState.groups.length;
+    photoState.groups.push({ ids: g.photos.map((p) => p.id), keep: g.best_id, count: g.count, loose: g.loose, skip: new Set() });
+    const buttons = (p) => `<button type="button" class="photo-burst-skip" onclick="event.stopPropagation(); toggleBurstSkip(${gi}, ${p.id})">✕ 제외</button>
+      <button type="button" class="photo-keep-btn" onclick="event.stopPropagation(); setBurstKeep(${gi}, ${p.id})">📌 대표</button>`;
+    const notes = [`${g.count}장`, g.seconds ? `${g.seconds}초 동안` : '1초 이내'];
+    if (g.count > g.photos.length) notes.push(`앞 ${g.photos.length}장 표시`);
+    if (g.loose) notes.push('⚠ 덜 비슷한 사진 포함');
+    if (g.copies) notes.push(`같은 컷 사본 ${g.copies}장은 제외`);
+    setTimeout(() => markBurst(gi), 0);
+    return `<div class="photo-group photo-burst-group" id="photoGroup${gi}"><h4>${notes.join(' · ')}
+      <button type="button" class="photo-cleanup-btn" onclick="makeBurstGif(${gi}, true)">🎞 GIF 로 만들고 대표만 남기기</button>
+      <button type="button" class="photo-cleanup-btn" style="border-color:#94a3b8;color:#334155;" onclick="makeBurstGif(${gi}, false)">GIF 만 만들기</button></h4>
+      <div class="photo-grid">${g.photos.map((p) => photoCell(p, g.best_id, buttons(p))).join('')}</div></div>`;
+  }
+
+  function markBurst(gi) {
+    const g = photoState.groups[gi];
+    const el = document.getElementById(`photoGroup${gi}`);
+    if (!g || !el) return;
+    el.querySelectorAll('.photo-cell').forEach((c) => {
+      const id = Number(c.dataset.id);
+      const skipped = g.skip.has(id);
+      c.classList.toggle('keep', id === g.keep);
+      c.classList.toggle('drop', skipped);
+      const btn = c.querySelector('.photo-burst-skip');
+      if (btn) { btn.textContent = skipped ? '↩ 넣기' : '✕ 제외'; btn.hidden = id === g.keep; }
+    });
+  }
+
+  function setBurstKeep(gi, id) {
+    photoState.groups[gi].keep = id;
+    photoState.groups[gi].skip.delete(id);
+    markBurst(gi);
+  }
+
+  function toggleBurstSkip(gi, id) {
+    const g = photoState.groups[gi];
+    if (id === g.keep) return;
+    if (!g.skip.delete(id)) g.skip.add(id);
+    markBurst(gi);
+  }
+
+  async function makeBurstGif(gi, cleanup) {
+    const g = photoState.groups[gi];
+    const el = document.getElementById(`photoGroup${gi}`);
+    const ids = g.ids.filter((id) => !g.skip.has(id));
+    if (ids.length < 2) { alert('GIF 를 만들려면 두 장 이상 있어야 합니다.'); return; }
+    if (cleanup && !confirm(`${ids.length}장을 촬영 순서대로 GIF 로 만들고, 📌 대표 사진 1장을 뺀 원본 ${ids.length - 1}장을 정리함으로 옮길까요?${g.loose ? '\n⚠ 덜 비슷한 사진도 섞여 있으니 따로 남길 사진이 없는지 확인하세요.' : ''}\n정리함에서 되돌릴 수 있습니다.`)) return;
+    const val = (id) => Number(document.getElementById(id).value);
+    const buttons = [...el.querySelectorAll('button')];
+    const main = el.querySelector(`h4 button:nth-of-type(${cleanup ? 1 : 2})`);
+    const label = main.textContent;
+    buttons.forEach((b) => { b.disabled = true; });
+    main.textContent = '⏳ GIF 만드는 중…';
+    try {
+      const data = await postJson('/api/photos/bursts/gif', { ids, keep_id: g.keep, cleanup,
+        max_distance: val('photoDistance'), max_gap: val('photoBurstGap'), size: val('photoBurstSize'), delay_ms: val('photoBurstDelay') });
+      const done = cleanup ? ` · 원본 ${data.moved}개 파일을 정리함으로 옮겼습니다` : '';
+      const skipped = (data.skipped || []).map((s) => `<br>건너뜀: ${escapeHtml(s.path)} — ${escapeHtml(s.reason)}`).join('');
+      const result = `<p class="photo-cleanup-note">✅ ${data.existing ? '이미 만들어 둔 GIF 입니다' : `${data.frames}장으로 GIF 를 만들었습니다`}: ${escapeHtml(data.path)}${done}${skipped}</p>
+        <img class="photo-burst-result" src="${photoAnimationUrl(data.gif_id)}" alt="만든 GIF">`;
+      if (cleanup) el.innerHTML = result;
+      else {
+        el.querySelectorAll('.photo-burst-done').forEach((n) => n.remove());
+        el.insertAdjacentHTML('beforeend', `<div class="photo-burst-done" style="margin-top:10px;">${result}</div>`);
+      }
+    } catch (e) {
+      alert('❌ ' + (e && e.message ? e.message : e));
+    } finally {
+      buttons.forEach((b) => { b.disabled = false; });
+      main.textContent = label;
+    }
   }
 
   function photoDirOf(rel) { return rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : ''; }
@@ -12329,7 +12466,7 @@
   async function renderPhotoTrash(results) {
     const data = await readApiJson(await fetch('/api/photos/trash'));
     if (data.error) { results.innerHTML = `<p style="color:#b91c1c;">${escapeHtml(data.error)}</p>`; return; }
-    const reason = { similar: '비슷한 사진', duplicate: '같은 사진', manual: '직접 삭제' };
+    const reason = { similar: '비슷한 사진', duplicate: '같은 사진', gif: '연속 사진 GIF', manual: '직접 삭제' };
     const rows = (data.batches || []).map((b) => `<tr>
         <td>${escapeHtml(b.moved_at.replace('T', ' ').slice(0, 19))}</td><td>${reason[b.reason] || escapeHtml(b.reason)}</td>
         <td style="text-align:right;">${b.count}개</td><td style="text-align:right;">${((b.bytes || 0) / 1e6).toFixed(1)}MB</td>
