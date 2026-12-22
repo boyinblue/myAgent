@@ -1135,6 +1135,98 @@
     #tab-settings .settings-card-body > .gemini-usage-panel > summary { font-size: 13.5px; }
     #tab-settings .settings-card-body > .gemini-usage-panel[open] > summary { margin-bottom: 4px; }
 
+    /* Settings 탭: 동일 크기 아이콘 타일 그리드 홈 + 선택한 설정 하나만 여는 상세 뷰 */
+    #tab-settings .settings-home[hidden],
+    #tab-settings .settings-detail[hidden] { display: none; }
+    #tab-settings.settings-detail-open > .tab-heading { display: none; }
+    #tab-settings .settings-tile-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+      gap: 14px;
+    }
+    #tab-settings .settings-tile {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      width: 100%;
+      aspect-ratio: 1 / 1;
+      min-width: 0;
+      margin: 0;
+      padding: 10px 8px;
+      box-sizing: border-box;
+      overflow: hidden;
+      border: 1px solid var(--border-subtle);
+      border-radius: 16px;
+      background: #fff;
+      color: #0f172a;
+      font: inherit;
+      text-align: center;
+      cursor: pointer;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 12px 26px -22px rgba(15, 23, 42, 0.30);
+      transition: transform 0.12s ease, border-color 0.12s ease, background 0.12s ease;
+    }
+    #tab-settings .settings-tile:hover { border-color: #c7d2fe; background: #f8faff; transform: translateY(-1px); }
+    #tab-settings .settings-tile:active { transform: none; }
+    #tab-settings .settings-tile:focus-visible { outline: 3px solid #a5b4fc; outline-offset: 2px; }
+    #tab-settings .settings-tile-icon {
+      flex: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 44px;
+      height: 44px;
+      border-radius: 13px;
+      background: #eef2ff;
+      border: 1px solid #e0e7ff;
+      font-size: 24px;
+      line-height: 1;
+    }
+    #tab-settings .settings-tile-label {
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      width: 100%;
+      min-width: 0;
+      font-size: 12.5px;
+      font-weight: 700;
+      line-height: 1.35;
+      color: #1f2937;
+      word-break: keep-all;
+      overflow-wrap: anywhere;
+    }
+    #tab-settings .settings-detail-head {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 18px 30px 4px;
+    }
+    #tab-settings .settings-detail-back {
+      flex: none;
+      padding: 7px 13px;
+      border: 1px solid #c7d2fe;
+      border-radius: 999px;
+      background: #eef2ff;
+      color: #3730a3;
+      font: inherit;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    #tab-settings .settings-detail-back:hover { background: #e0e7ff; }
+    #tab-settings .settings-detail-back:focus-visible { outline: 3px solid #a5b4fc; outline-offset: 2px; }
+    #tab-settings .settings-detail-title { margin: 0; min-width: 0; font-size: 18px; font-weight: 800; color: #0f172a; line-height: 1.35; }
+    #tab-settings .settings-detail .settings-groups { padding-top: 14px; }
+    #tab-settings .settings-detail .settings-grid { grid-template-columns: minmax(0, 1fr); gap: 0; }
+    #tab-settings .settings-detail .settings-card { display: none; }
+    #tab-settings .settings-detail .settings-card.is-settings-active { display: flex; }
+    #tab-settings .settings-detail .settings-card-wide { grid-column: auto; }
+    #tab-settings .settings-detail .settings-group { display: none; }
+    #tab-settings .settings-detail .settings-group.is-settings-active { display: block; }
+    #tab-settings .settings-detail .settings-group.is-settings-active > .settings-group-title { display: none; }
+
     /* Settings 탭: 👥 얼굴 인식 로컬 엔진 (Pi · buffalo_l) 카드 */
     .settings-face-local { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
     .settings-face-local-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; width: 100%; }
@@ -2580,6 +2672,12 @@
       #tab-settings .settings-groups { padding: 0 12px 24px; }
       #tab-settings .settings-group + .settings-group { margin-top: 20px; }
       #tab-settings .settings-group-title { margin: 0 0 10px; font-size: 15px; }
+      #tab-settings .settings-tile-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+      #tab-settings .settings-tile { gap: 5px; padding: 8px 5px; border-radius: 13px; }
+      #tab-settings .settings-tile-icon { width: 36px; height: 36px; border-radius: 11px; font-size: 20px; }
+      #tab-settings .settings-tile-label { font-size: 11px; line-height: 1.25; }
+      #tab-settings .settings-detail-head { padding: 12px 12px 2px; gap: 8px; }
+      #tab-settings .settings-detail-title { font-size: 16px; }
       #tab-settings .settings-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }
       #tab-settings .settings-card-wide { grid-column: auto; }
       #tab-settings .settings-card-head { padding: 12px 14px 10px; gap: 8px; }
@@ -2709,7 +2807,7 @@
           <div class="discover-card">
             <div class="home-head"><h4>🩺 서비스 상태 <span class="home-empty" id="homeHealthSummary"></span></h4>
               <div class="btns"><button type="button" id="homeHealthRefresh" onclick="loadHomeHealth(true)" style="display:none;">다시 검사</button>
-                <button type="button" onclick="switchTab('settings')">자세히</button></div></div>
+                <button type="button" onclick="openSettingsDetail('settingsCardHealth')">자세히</button></div></div>
             <ul class="home-health" id="homeHealth"><li class="home-empty">검사하는 중...</li></ul>
           </div>
           <div class="discover-card pi-metrics-card" id="homePiMetricsCard">
@@ -3106,11 +3204,134 @@
     </section>
 
     <section class="tab-panel" id="tab-settings">
-      <div class="tab-heading">
+      <div class="tab-heading" id="settingsHomeHeading">
         <h2>설정</h2>
         <p>서버 상태, 자동화 수집, 계정 및 운영 설정을 관리합니다.</p>
       </div>
-      <div class="settings-groups">
+
+      <!-- 설정 홈: 동일한 정사각형 아이콘 타일 그리드 (타일을 누르면 아래 상세 뷰가 열립니다) -->
+      <div class="settings-home" id="settingsHome">
+        <div class="settings-groups">
+          <section class="settings-group" aria-labelledby="settingsHomeOpsTitle">
+            <h3 class="settings-group-title" id="settingsHomeOpsTitle">🩺 상태 · 운영</h3>
+            <div class="settings-tile-grid">
+              <button type="button" class="settings-tile" data-settings-target="settingsCardServer" onclick="openSettingsDetail('settingsCardServer')">
+                <span class="settings-tile-icon" aria-hidden="true">🧾</span>
+                <span class="settings-tile-label">서버 버전 · 재시작</span>
+              </button>
+              <button type="button" class="settings-tile" data-settings-target="settingsCardHealth" onclick="openSettingsDetail('settingsCardHealth')">
+                <span class="settings-tile-icon" aria-hidden="true">🩺</span>
+                <span class="settings-tile-label">서비스 상태</span>
+              </button>
+              <button type="button" class="settings-tile" data-settings-target="settingsCardPiMetrics" onclick="openSettingsDetail('settingsCardPiMetrics')">
+                <span class="settings-tile-icon" aria-hidden="true">🌡️</span>
+                <span class="settings-tile-label">라즈베리파이 온도 · 쓰로틀</span>
+              </button>
+              <button type="button" class="settings-tile" data-settings-target="settingsCardCrawl" onclick="openSettingsDetail('settingsCardCrawl')">
+                <span class="settings-tile-icon" aria-hidden="true">🔄</span>
+                <span class="settings-tile-label">자동화 수집 · 크롤링</span>
+              </button>
+              <button type="button" class="settings-tile" data-settings-target="settingsCardWol" onclick="openSettingsDetail('settingsCardWol')">
+                <span class="settings-tile-icon" aria-hidden="true">⚡</span>
+                <span class="settings-tile-label">PC 깨우기</span>
+              </button>
+            </div>
+          </section>
+          <section class="settings-group" aria-labelledby="settingsHomeVocTitle">
+            <h3 class="settings-group-title" id="settingsHomeVocTitle">💬 개선 요청 (VOC)</h3>
+            <div class="settings-tile-grid">
+              <button type="button" class="settings-tile" data-settings-target="settingsCardVoc" onclick="openSettingsDetail('settingsCardVoc')">
+                <span class="settings-tile-icon" aria-hidden="true">💬</span>
+                <span class="settings-tile-label">VOC / 개선 요청</span>
+              </button>
+            </div>
+          </section>
+          {% if is_admin_user %}
+          <section class="settings-group" aria-labelledby="settingsHomeAdminTitle">
+            <h3 class="settings-group-title" id="settingsHomeAdminTitle">🔐 관리자 전용</h3>
+            <div class="settings-tile-grid">
+              <button type="button" class="settings-tile" data-settings-target="settingsCardBackup" onclick="openSettingsDetail('settingsCardBackup')">
+                <span class="settings-tile-icon" aria-hidden="true">☁️</span>
+                <span class="settings-tile-label">Drive 백업</span>
+              </button>
+              <button type="button" class="settings-tile" data-settings-target="settingsCardExtAlert" onclick="openSettingsDetail('settingsCardExtAlert')">
+                <span class="settings-tile-icon" aria-hidden="true">🌐</span>
+                <span class="settings-tile-label">외부 접속 알림</span>
+              </button>
+              <button type="button" class="settings-tile" data-settings-target="settingsCardPlugins" onclick="openSettingsDetail('settingsCardPlugins')">
+                <span class="settings-tile-icon" aria-hidden="true">🧩</span>
+                <span class="settings-tile-label">플러그인 · 엔진 설치</span>
+              </button>
+              <button type="button" class="settings-tile" data-settings-target="settingsCardConfigFile" onclick="openSettingsDetail('settingsCardConfigFile')">
+                <span class="settings-tile-icon" aria-hidden="true">🛠️</span>
+                <span class="settings-tile-label">config.json 편집</span>
+              </button>
+              <button type="button" class="settings-tile" data-settings-target="settingsCardUserAdmin" onclick="openSettingsDetail('settingsCardUserAdmin')">
+                <span class="settings-tile-icon" aria-hidden="true">👥</span>
+                <span class="settings-tile-label">사용자 계정 관리</span>
+              </button>
+              <button type="button" class="settings-tile" data-settings-target="settingsCardGemini" onclick="openSettingsDetail('settingsCardGemini')">
+                <span class="settings-tile-icon" aria-hidden="true">📊</span>
+                <span class="settings-tile-label">Gemini 사용 히스토리</span>
+              </button>
+              <button type="button" class="settings-tile" data-settings-target="settingsCardOverflow" onclick="openSettingsDetail('settingsCardOverflow')">
+                <span class="settings-tile-icon" aria-hidden="true">💾</span>
+                <span class="settings-tile-label">저장공간 부족 임시 저장</span>
+              </button>
+              <button type="button" class="settings-tile" data-settings-target="settingsCardUsb" onclick="openSettingsDetail('settingsCardUsb')">
+                <span class="settings-tile-icon" aria-hidden="true">📱</span>
+                <span class="settings-tile-label">iPhone USB 자동 복사</span>
+              </button>
+            </div>
+          </section>
+          <section class="settings-group" aria-labelledby="settingsHomePhotoTitle">
+            <h3 class="settings-group-title" id="settingsHomePhotoTitle">🛠 사진 관리</h3>
+            <div class="settings-tile-grid">
+              <button type="button" class="settings-tile" data-settings-target="settingsCardPhotoScan" onclick="openSettingsDetail('settingsCardPhotoScan')">
+                <span class="settings-tile-icon" aria-hidden="true">🔄</span>
+                <span class="settings-tile-label">사진 스캔 · 날짜 보정</span>
+              </button>
+              <button type="button" class="settings-tile" data-settings-target="settingsCardPhotoCleanup" onclick="openSettingsDetail('settingsCardPhotoCleanup')">
+                <span class="settings-tile-icon" aria-hidden="true">👯</span>
+                <span class="settings-tile-label">같은·비슷한 사진 정리</span>
+              </button>
+              <button type="button" class="settings-tile" data-settings-target="settingsCardPhotoMissing" onclick="openSettingsDetail('settingsCardPhotoMissing')">
+                <span class="settings-tile-icon" aria-hidden="true">🗑️</span>
+                <span class="settings-tile-label">원본 없는 사진 DB 정리</span>
+              </button>
+              <button type="button" class="settings-tile" data-settings-target="settingsCardPhotoHiddenRules" onclick="openSettingsDetail('settingsCardPhotoHiddenRules')">
+                <span class="settings-tile-icon" aria-hidden="true">🏷</span>
+                <span class="settings-tile-label">폴더 키워드 · 태그 규칙</span>
+              </button>
+              <button type="button" class="settings-tile" data-settings-target="settingsCardPhotoSensitiveReview" onclick="openSettingsDetail('settingsCardPhotoSensitiveReview')">
+                <span class="settings-tile-icon" aria-hidden="true">🛡️</span>
+                <span class="settings-tile-label">민감 사진 검토 · 복구</span>
+              </button>
+              <button type="button" class="settings-tile" data-settings-target="settingsCardPhotoFaces" onclick="openSettingsDetail('settingsCardPhotoFaces')">
+                <span class="settings-tile-icon" aria-hidden="true">👥</span>
+                <span class="settings-tile-label">인물 라벨링</span>
+              </button>
+              <button type="button" class="settings-tile" data-settings-target="settingsCardPhotoAutoLog" onclick="openSettingsDetail('settingsCardPhotoAutoLog')">
+                <span class="settings-tile-icon" aria-hidden="true">📜</span>
+                <span class="settings-tile-label">자동 처리 히스토리</span>
+              </button>
+              <button type="button" class="settings-tile" data-settings-target="settingsCardPhotoDayLinks" onclick="openSettingsDetail('settingsCardPhotoDayLinks')">
+                <span class="settings-tile-icon" aria-hidden="true">📝</span>
+                <span class="settings-tile-label">블로그 사진-날짜 매칭</span>
+              </button>
+            </div>
+          </section>
+          {% endif %}
+        </div>
+      </div>
+
+      <!-- 설정 상세 뷰: 고른 타일의 카드 하나만 전체 폭으로 보이고, 나머지는 숨깁니다 -->
+      <div class="settings-detail" id="settingsDetail" hidden>
+        <div class="settings-detail-head">
+          <button type="button" class="settings-detail-back" id="settingsDetailBackBtn" onclick="closeSettingsDetail()" aria-label="설정 아이콘 목록으로 돌아가기">← 설정</button>
+          <h2 class="settings-detail-title" id="settingsDetailTitle">설정</h2>
+        </div>
+        <div class="settings-groups" id="settingsDetailGroups">
 
         <!-- 🩺 상태 · 운영 -->
         <section class="settings-group" aria-labelledby="settingsGroupOpsTitle">
@@ -4007,6 +4228,7 @@
         {% endif %}
 
       </div>
+      </div>
     </section>
 
     <!-- 크롤링 모달 -->
@@ -4155,13 +4377,86 @@
     if (wantPhotoManage) scrollToPhotoManageGroup();
   }
 
-  // 설정 탭의 🛠 사진 관리 카드 그룹(관리자 전용)으로 스크롤합니다
+  // ---------------- Settings 탭: 동일 크기 아이콘 타일 그리드 ↔ 상세 뷰 ----------------
+  // 홈(#settingsHome)의 타일을 누르면 그 타일이 가리키는 설정 카드 하나만 상세 뷰(#settingsDetail)에
+  // 전체 폭으로 열고, ← 설정 이나 설정 탭을 다시 누르면 아이콘 그리드 홈으로 돌아갑니다.
+  let settingsDetailScrollTimer = null;
+
+  function settingsDetailCard(cardId) {
+    const detail = document.getElementById('settingsDetail');
+    if (!detail || !cardId) return null;
+    return detail.querySelector(`.settings-card[id="${cardId}"]`);
+  }
+
+  function closeSettingsDetail(options = {}) {
+    if (settingsDetailScrollTimer) { clearTimeout(settingsDetailScrollTimer); settingsDetailScrollTimer = null; }
+    const tab = document.getElementById('tab-settings');
+    const home = document.getElementById('settingsHome');
+    const detail = document.getElementById('settingsDetail');
+    if (tab) tab.classList.remove('settings-detail-open');
+    if (home) home.hidden = false;
+    if (detail) detail.hidden = true;
+    document.querySelectorAll('#tab-settings .settings-card.is-settings-active').forEach((el) => el.classList.remove('is-settings-active'));
+    document.querySelectorAll('#tab-settings .settings-group.is-settings-active').forEach((el) => el.classList.remove('is-settings-active'));
+    const title = document.getElementById('settingsDetailTitle');
+    if (title) title.textContent = '설정';
+    if (!options.keepScroll) window.scrollTo(0, 0);
+  }
+
+  function openSettingsDetail(cardId, options = {}) {
+    const card = settingsDetailCard(cardId);
+    if (!card) return false;   // 관리자 전용 카드는 일반 사용자 화면에 HTML 이 없습니다
+    const tab = document.getElementById('tab-settings');
+    if (!tab) return false;
+    if (!tab.classList.contains('active')) {
+      switchTab('settings');
+      if (!tab.classList.contains('active')) {
+        // 관리자 상태 확인·로그인 뒤 설정 탭이 실제로 열리면 그때 이 카드를 엽니다
+        let tries = 0;
+        const retry = () => {
+          if (tab.classList.contains('active')) { openSettingsDetail(cardId, options); return; }
+          if (++tries < 50) setTimeout(retry, 120);
+        };
+        setTimeout(retry, 120);
+        return true;
+      }
+    }
+    if (settingsDetailScrollTimer) { clearTimeout(settingsDetailScrollTimer); settingsDetailScrollTimer = null; }
+    const home = document.getElementById('settingsHome');
+    const detail = document.getElementById('settingsDetail');
+    document.querySelectorAll('#tab-settings .settings-card.is-settings-active').forEach((el) => el.classList.remove('is-settings-active'));
+    document.querySelectorAll('#tab-settings .settings-group.is-settings-active').forEach((el) => el.classList.remove('is-settings-active'));
+    card.classList.add('is-settings-active');
+    const group = card.closest('.settings-group');
+    if (group) group.classList.add('is-settings-active');
+    if (home) home.hidden = true;
+    if (detail) detail.hidden = false;
+    tab.classList.add('settings-detail-open');
+    const heading = card.querySelector('.settings-card-title h3');
+    const title = document.getElementById('settingsDetailTitle');
+    if (title) title.textContent = (heading ? heading.textContent : '설정').trim();
+    // 상세 뷰를 열 때 안쪽 접이식 패널은 펼쳐 두어 바로 조작할 수 있게 합니다 (ontoggle 패널도 바로 로드)
+    card.querySelectorAll('details').forEach((box) => { if (!box.open) box.open = true; });
+    if (!options.keepScroll) window.scrollTo(0, 0);
+    // 숨겨져 있던 동안 그렸던 그래프는 보이게 된 다음 프레임에 다시 그립니다
+    if (cardId === 'settingsCardPiMetrics') {
+      requestAnimationFrame(() => { if (piMetricsData) drawPiMetricsChartsIfVisible(); else loadPiMetrics(); });
+    }
+    return true;
+  }
+
+  // 설정 탭의 🛠 사진 관리 카드 그룹(관리자 전용)에서 정리 카드 상세를 열고 그 위치로 스크롤합니다
   function scrollToPhotoManageGroup(delay = 60) {
     const go = () => {
+      settingsDetailScrollTimer = null;
       const group = document.getElementById('settingsPhotoManageGroup');
-      if (group) group.scrollIntoView({ block: 'start' });
+      if (!group) return;
+      openSettingsDetail('settingsCardPhotoCleanup', { keepScroll: true });
+      const card = document.getElementById('settingsCardPhotoCleanup') || group;
+      card.scrollIntoView({ block: 'start' });
     };
-    if (delay) setTimeout(go, delay); else go();
+    if (settingsDetailScrollTimer) { clearTimeout(settingsDetailScrollTimer); settingsDetailScrollTimer = null; }
+    if (delay) settingsDetailScrollTimer = setTimeout(go, delay); else go();
   }
 
   function switchTab(tabName, push = true) {
@@ -4175,6 +4470,8 @@
       adminLogin().then((ok) => { if (ok) switchTab('settings', push); else syncTabUrl(true); });
       return;
     }
+    // 설정 탭을 새로 누르면 항상 아이콘 그리드 홈으로 돌아갑니다
+    if (tabName === 'settings') closeSettingsDetail();
     // 클릭만으로도 사진이 선택되므로, 다른 탭으로 가면 선택과 아래쪽 작업 막대를 치웁니다
     if (!document.getElementById(`tab-${tabName}`)?.classList.contains('active')) clearPhotoSelection();
     document.querySelectorAll('.primary-tab').forEach((button) => {
@@ -5179,9 +5476,10 @@
     });
   }
 
-  // Dashboard 탭 🌡️ 카드의 '자세히 (그래프) → 설정' 링크: 설정 탭을 열고 라즈베리파이 그래프 카드로 스크롤합니다
+  // Dashboard 탭 🌡️ 카드의 '자세히 (그래프) → 설정' 링크: 설정 탭에서 라즈베리파이 그래프 카드 상세를 열고 스크롤합니다
   function openPiMetricsDetails() {
     const scrollToCard = () => {
+      openSettingsDetail('settingsCardPiMetrics', { keepScroll: true });
       const card = document.getElementById('piMetricsCard');
       if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
     };
@@ -7324,6 +7622,7 @@
   // 사무실 Face 팝업의 '👥 인물 라벨링 열기': 설정 탭의 사진 관리 카드에서 인물 라벨링 상자를 펼쳐 보여 줍니다
   function openFaceLabelingPage() {
     openPhotoManagePage();
+    openSettingsDetail('settingsCardPhotoFaces');
     const box = document.getElementById('photoFacesBox');
     if (!box) return;
     if (!box.open) box.open = true;   // ontoggle 로 loadFacesPanel 이 불립니다
@@ -7340,6 +7639,7 @@
   // 헬스체크 '사진 날짜 주의' 링크: 설정 탭의 🛠 사진 관리 카드로 옮겨 📅 파일명 날짜 채우기 버튼을 보여 줍니다 (카드 안에서 직접 처리하지 않음)
   function openPhotoDateManage() {
     openPhotoManagePage();
+    openSettingsDetail('settingsCardPhotoScan');
     const btn = document.getElementById('photoExifFillBtn');
     if (!btn) return;
     setTimeout(() => {
