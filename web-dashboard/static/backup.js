@@ -269,6 +269,14 @@
     return `${Math.ceil(n / 1e3)}KB`;
   };
 
+  // 드라이브 이름 옆의 매체 종류 배지 (SD · NVMe · SSD · HDD). 서버가 알려 주지 않으면 표시하지 않습니다.
+  const diskMediaBadge = (kind, label) => {
+    if (!kind) return '';
+    const cls = String(kind).toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    const title = label || kind;
+    return `<span class="disk-media-badge ${cls}" title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}">${escapeHtml(kind)}</span>`;
+  };
+
   async function loadBrowse(path) {
     if (browse.busy) return;
     browse.busy = true;
@@ -304,8 +312,9 @@
           if (entry.fs_uuid) meta.push(`UUID ${entry.fs_uuid}`);
         }
         const sub = meta.length ? meta.join(' · ') : (entry.is_dir ? '폴더' : '파일');
+        const badge = diskMediaBadge(entry.media_type, entry.media_label);
         const openBtn = entry.is_dir ? `<button type="button" class="sub-btn" data-browse-open="${i}">열기 ▸</button>` : '';
-        return `<li><button type="button" class="disk-browse-main" data-browse-select="${i}" title="이 경로를 입력칸에 채웁니다">${icon} ${escapeHtml(entry.name)}<span class="sub">${escapeHtml(sub)}</span></button>${openBtn}</li>`;
+        return `<li><button type="button" class="disk-browse-main" data-browse-select="${i}" title="이 경로를 입력칸에 채웁니다">${icon} ${escapeHtml(entry.name)}${badge ? ` ${badge}` : ''}<span class="sub">${escapeHtml(sub)}</span></button>${openBtn}</li>`;
       }).join('');
     }
     browseNote(data.parent ? '이름을 누르면 입력칸에 채우고, “열기”로 한 단계 들어갑니다.' : '/mnt 시작입니다. 이름을 누르면 입력칸에 채워집니다.');
@@ -319,6 +328,7 @@
     $('backupDiskUuid').value = entry.fs_uuid || '';
     const parts = [`선택: ${entry.path}`];
     if (entry.label) parts.push(`라벨 ${entry.label}`);
+    if (entry.media_label) parts.push(`매체 ${entry.media_label}`);
     if (entry.fs_uuid) parts.push(`UUID ${entry.fs_uuid}`);
     if (!entry.mounted) parts.push('아직 마운트되지 않은 경로입니다');
     browseNote(parts.join(' · ') + ' — 💾 설정 저장을 눌러 반영하세요.');

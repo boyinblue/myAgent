@@ -228,10 +228,13 @@ def disk_label(m, index):
 def _usage(m, index=0):
     """사진 매체(Data 디스크)의 용량. 연결되지 않았으면 SD카드의 용량을 잘못 보여주지 않도록 비워 둡니다."""
     info = {"name": m.get("name") or "SSD", "label": disk_label(m, index), "role": "data",
-            "connected": pix.check_medium(m)[0], "total": None, "used": None, "free": None}
+            "connected": pix.check_medium(m)[0], "total": None, "used": None, "free": None,
+            "media_type": None, "media_label": None}
     info["state"], mount = disks.state(m)
     info["auto"] = mount["auto"]   # 안 쓰면 저절로 꺼지는 디스크
     info["usb"] = disks.usb_link(m)
+    if info["state"] != "absent":
+        info.update(disks.media_info(disks.device_for(m, mount)))
     if info["connected"]:
         try:
             info.update(disks.usage(m) or {})
@@ -246,7 +249,8 @@ def _backup_usage(b, name="Backup"):
     b = {**(b or {}), "name": name}   # name: 저절로 꺼지는 디스크의 용량을 저장해 두는 이름 (disks.usage)
     info = {"name": name, "label": (b.get("label") or "").strip() or name, "role": "backup",
             "configured": bool((b.get("path") or "").strip()), "connected": False,
-            "state": "unset", "auto": False, "total": None, "used": None, "free": None}
+            "state": "unset", "auto": False, "total": None, "used": None, "free": None,
+            "media_type": None, "media_label": None}
     if not info["configured"]:
         return info
     try:
@@ -254,6 +258,8 @@ def _backup_usage(b, name="Backup"):
         info["auto"] = mount["auto"]
         info["usb"] = disks.usb_link(b)
         info["connected"] = info["state"] in ("on", "standby")
+        if info["state"] != "absent":
+            info.update(disks.media_info(disks.device_for(b, mount)))
         if info["connected"]:
             info.update(disks.usage(b) or {})
     except OSError:

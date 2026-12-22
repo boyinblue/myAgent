@@ -158,6 +158,14 @@ const DISK_ACTIONS = {
   detach: ['분리', '디스크를 뽑을 수 있게 분리합니다. 다시 켜기를 누르거나 재부팅할 때까지 이 디스크의 사진 원본을 볼 수 없고 사진 업로드도 멈춥니다 (다시 켜면 이어서 받음). 분리할까요?'],
 };
 
+// 디스크 이름 옆에 붙는 매체 종류 배지 (SD · NVMe · SSD · HDD). 서버가 알려 주지 않으면 표시하지 않습니다.
+function diskMediaBadge(kind, label) {
+  if (!kind) return '';
+  const cls = String(kind).toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  const title = label || kind;
+  return `<span class="disk-media-badge ${cls}" title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}">${escapeHtml(kind)}</span>`;
+}
+
 function diskButtons(s) {
   // Backup 디스크는 아직 표시만 합니다 (켜기/끄기·백업은 디스크를 준비한 뒤에)
   if (!window.dashboardAdminAuthenticated || s.state === 'absent' || s.role === 'backup') return '';
@@ -248,7 +256,8 @@ function renderStorage(storage) {
   storageList.innerHTML = storage.map((s) => {
     const usb = s.usb ? ` · USB ${s.usb.version}` : '';
     const usbTitle = s.usb ? ` title="현재 연결 속도 ${s.usb.mbps >= 1000 ? `${s.usb.mbps / 1000}Gbps` : `${s.usb.mbps}Mbps`}"` : '';
-    const name = `${escapeHtml(s.label || s.name)} <small${usbTitle}>${DISK_STATES[s.state] || ''}${escapeHtml(usb)}</small>`;
+    const badge = diskMediaBadge(s.media_type, s.media_label);
+    const name = `${escapeHtml(s.label || s.name)} ${badge ? `${badge} ` : ''}<small${usbTitle}>${DISK_STATES[s.state] || ''}${escapeHtml(usb)}</small>`;
     if (s.role === 'backup' && !s.configured) {
       return `<li><div class="storage-line"><b>${name}</b><span>디스크를 준비하면 설정(config.json의 photo_index.backup.path)에 경로를 적어 주세요</span></div></li>`;
     }

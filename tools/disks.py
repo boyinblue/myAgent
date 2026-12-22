@@ -209,6 +209,88 @@ def usb_link(m, by_uuid="/dev/disk/by-uuid", sys_block="/sys/class/block"):
     return None
 
 
+# ---------------------------------------------------------------- 디스크 종류 (SD / NVMe / SSD / HDD)
+# /sys 와 /dev 만 읽어 판별합니다 (읽기 전용, 디스크를 깨우지 않음).
+MEDIA_LABELS = {"SD": "SD 카드", "NVMe": "NVMe SSD", "SSD": "SSD", "HDD": "HDD"}
+SYS_BLOCK = "/sys/block"
+_SPECIAL_BLOCK_RE = re.compile(r"^(?:loop|ram|zram|sr|fd|dm-|md|nbd|drbd)")
+
+
+def _block_disk_name(device):
+    """블록 디바이스 경로·이름에서 부모 디스크 이름을 구합니다.
+    '/dev/mmcblk0p2' → 'mmcblk0', '/dev/nvme0n1p1' → 'nvme0n1', '/dev/sda1' → 'sda'.
+    루프백·가상·알 수 없는 이름은 None (추측하지 않음)."""
+    raw = str(device or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("/"):
+        try:
+            raw = os.path.basename(os.path.realpath(raw))
+        except (OSError, ValueError):
+            return None
+    else:
+        raw = raw.rstrip("/").rsplit("/", 1)[-1]
+    if not raw or _SPECIAL_BLOCK_RE.match(raw):
+        return None
+    m = re.match(r"^(mmcblk\d+)(?:p\d+)?$", raw)
+    if m:
+        return m.group(1)
+    m = re.match(r"^(nvme\d+n\d+)(?:p\d+)?$", raw)
+    if m:
+        return m.group(1)
+    m = re.match(r"^((?:sd|hd|vd|xvd)[a-z]+?)\d*$", raw)
+    if m:
+        return m.group(1)
+    return None
+
+
+def media_type(device, sys_block=None):
+    """디스크 매체 종류: 'SD' | 'NVMe' | 'SSD' | 'HDD' | None.
+    mmcblk*→SD, nvme*→NVMe, 그 밖의 sd/hd/vd/xvd 는 /sys/block/<disk>/queue/rotational (0=SSD, 1=HDD).
+    확인할 수 없으면 None — 추측하지 않습니다."""
+    disk = _block_disk_name(device)
+    if not disk:
+        return None
+    if disk.startswith("mmcblk"):
+        return "SD"
+    if disk.startswith("nvme"):
+        return "NVMe"
+    base = Path(sys_block) if sys_block is not None else Path(SYS_BLOCK)
+    try:
+        rotational = (base / disk / "queue" / "rotational").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return {"0": "SSD", "1": "HDD"}.get(rotational)
+
+
+def media_info(device, sys_block=None):
+    """{"media_type", "media_label"} — 알 수 없으면 둘 다 None."""
+    kind = media_type(device, sys_block)
+    return {"media_type": kind, "media_label": MEDIA_LABELS.get(kind) if kind else None}
+
+
+def device_for(m, mount=None, by_uuid="/dev/disk/by-uuid"):
+    """설정 항목(m)과 상태 mount_info 로 디스크 디바이스 경로를 찾습니다 (/dev/sda1 등). 없으면 None.
+    마운트된 경로는 건드리지 않고 mountinfo 의 source 와 /dev/disk/by-uuid 링크만 봅니다."""
+    source = str((mount or {}).get("source") or "").strip()
+    if source.startswith("/dev/"):
+        try:
+            real = os.path.realpath(source)
+        except (OSError, ValueError):
+            real = source
+        if real.startswith("/dev/"):
+            return real
+    uuid = (m.get("fs_uuid") or "").strip()
+    if uuid:
+        link = Path(by_uuid, uuid)
+        try:
+            if link.exists():
+                return os.path.realpath(str(link))
+        except OSError:
+            pass
+    return None
+
+
 def wake(m):
     """꺼져 있는 디스크를 켭니다 (automount). 켜졌으면 True. HDD 가 다시 도는 데 몇 초 걸립니다."""
     try:
@@ -431,11 +513,13 @@ def _browse_meta(path, mounts, lsblk, dev_uuid=None, dev_label=None):
                 break
     mounted = bool(m.get("fstype") or (ls and mp in lsblk))
     info = {"mounted": mounted, "fs_uuid": None, "label": None,
-            "size_bytes": None, "free_bytes": None, "fstype": None}
+            "size_bytes": None, "free_bytes": None, "fstype": None,
+            "media_type": None, "media_label": None}
     if not mounted:
         return info
     fstype = m.get("fstype") or ls.get("fstype")
     info["fstype"] = fstype or None
+    info.update(media_info(ls.get("device") or source))
     uuid, label = ls.get("uuid"), ls.get("label")
     real_source = _real_device(source)
     if real_source:
@@ -460,7 +544,7 @@ def browse_dir(path="", root=None, mountinfo=None, lsblk=None):
 
     - `..` 구성요소나 심볼릭 링크로 root 밖을 가리키는 경로는 거절/제외합니다.
     - 반환: {root, path, parent, entries: [...], current: {...}}
-    - 각 항목: {name, path, is_dir, mounted, fs_uuid, label, size_bytes, free_bytes, fstype}
+    - 각 항목: {name, path, is_dir, mounted, fs_uuid, label, size_bytes, free_bytes, fstype, media_type, media_label}
     """
     root_path = Path(root) if root is not None else browse_root()
     try:
