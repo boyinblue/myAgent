@@ -33,6 +33,7 @@ from flask import Blueprint, jsonify, request
 
 import backup
 import crawl_runner
+import disk_backup
 import disks
 import drive_backup
 import faces
@@ -261,7 +262,8 @@ def _disk_blockers(m, action):
         return []
     jobs = [("사진 스캔", pix.SCAN_LOCK)]
     if not disks.mount_info(m["path"])["auto"]:   # Data 디스크: 사진 작업이 계속 쓰는 디스크
-        jobs += [("AI 사진 분석", photo_ai.AI_LOCK), ("동영상 음성 인식", photo_stt.STT_LOCK), ("동영상 변환", pix.TRANSCODE_LOCK)]
+        jobs += [("AI 사진 분석", photo_ai.AI_LOCK), ("동영상 음성 인식", photo_stt.STT_LOCK), ("동영상 변환", pix.TRANSCODE_LOCK),
+                 ("SD카드 백업", disk_backup.LOCK)]
     names = [name for name, path in jobs if _is_locked(path, lambda path=path: pix._lock_holder(path))]
     if not disks.mount_info(m["path"])["auto"]:
         uploads = _uploads()
@@ -397,7 +399,23 @@ def _cloud(conn):
     detail = info.get("step") or "" if busy else ""
     if detail and info.get("percent") is not None:
         detail += f" {info['percent']}%"
-    return busy, _mtime(drive_backup.STATUS), detail
+    if busy and detail:
+        detail = f"Drive: {detail}"
+    if _is_locked(disk_backup.LOCK, lambda: False):
+        busy, detail = True, " · ".join(filter(None, ("사진 디스크를 SD카드로 복사하는 중", detail)))
+    return busy, max(_mtime(drive_backup.STATUS), _mtime(disk_backup.STATUS)), detail
+
+
+def _disk_backup_view():
+    """클라우드 팝업 카드: SD카드 백업의 마지막 결과. 기록만 running 이고 잠금이 없으면 도중에 꺼진 것입니다."""
+    info = disk_backup.read_status()
+    view = {k: info.get(k) for k in ("state", "finished_at", "last_ok", "copied", "deleted", "free", "message")}
+    if _is_locked(disk_backup.LOCK, lambda: False):
+        view["state"] = "running"
+    elif view["state"] == "running":
+        view.update(state="failed", message="백업이 도중에 끊겼습니다")
+    view["configured"] = bool(disks.load_backup_config()["path"])
+    return view
 
 
 PORTER_RECENT_MAX = 5        # 포터 작업 목록에 보여 줄 최근 완료 전달 개수
@@ -800,7 +818,7 @@ STAFF = [
     ("scribe", "Scribe", "음성 자막", _scribe),
     ("scout", "Scout", "사진 스캔", _scout),
     ("reel", "Reel", "동영상 변환", _reel),
-    ("cloud", "Cloud", "Drive 백업", _cloud),
+    ("cloud", "Cloud", "Drive·SD카드 백업", _cloud),
     ("echo", "Echo", "텔레그램 응대", _echo),
     ("face", "Face", "인물 라벨링", _face),
 ]
@@ -844,9 +862,9 @@ PROFILES = {
         "color": "#7c3aed",
     },
     "cloud": {
-        "avatar": "☁️", "role": "백업 파수꾼", "dept": "Google Drive 백업",
-        "bio": "사진과 기록을 구름 위에 한 벌 더 남겨 두는 보험 담당.",
-        "hours": "상시 대기 · 수동 호출", "skills": ["드라이브 동기화", "증분 백업", "상태 기록"],
+        "avatar": "☁️", "role": "백업 파수꾼", "dept": "Google Drive·SD카드 백업",
+        "bio": "기록은 구름 위에, 사진은 SD카드에 한 벌 더 남겨 두는 보험 담당.",
+        "hours": "매일 05:30 SD카드 · 12:30 Drive", "skills": ["드라이브 동기화", "SD카드 복사", "삭제분 30일 보관"],
         "color": "#0891b2",
     },
     "echo": {
@@ -983,6 +1001,8 @@ def _collect():
                     entry["face_engine"] = {"engine": None, "label": "", "local_fallback_available": False}
             if key == "reel":     # 릴: 동영상 H.264 변환 전체 진행률 (팝업 카드)
                 entry["reel_progress"] = _reel_progress_base(conn)
+            if key == "cloud":    # 클라우드: SD카드 백업 결과 (팝업 카드)
+                entry["disk_backup"] = _disk_backup_view()
             staff.append(entry)
         handoffs = _handoffs_view(conn)
     finally:
@@ -1041,8 +1061,9 @@ def _call_reel(conn):
 
 
 def _call_cloud(conn):
-    backup.start_backup()
-    return True, "Drive 백업을 시작했습니다."
+    if backup.start_all():
+        return True, "SD카드 백업을 시작했습니다. 끝나면 Drive 백업을 이어서 합니다."
+    return True, "SD카드가 연결되지 않아 Drive 백업만 시작했습니다."
 
 
 def _call_porter(conn):

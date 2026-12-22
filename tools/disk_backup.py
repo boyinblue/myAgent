@@ -14,6 +14,7 @@
 """
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -27,6 +28,8 @@ import disks  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCK = ROOT / ".runtime" / "disk_backup.lock"
+STATUS = ROOT / ".runtime" / "disk_backup_status.json"   # 사무실의 Cloud 가 보여 주는 마지막 결과
+LOG = ROOT / "logs" / "disk_backup.log"
 DELETED_DIR = ".backup_deleted"
 KEEP_DAYS = 30
 MAX_DELETE = 2000              # 한 번에 이보다 많이 지워지면 실수로 보고 멈춤
@@ -36,11 +39,36 @@ EXCLUDES = ["/lost+found/", f"/{DELETED_DIR}/", "/iPhone/.incoming/"]   # .incom
 
 
 class BackupError(Exception):
-    pass
+    """detail: 파일 이름이 들어갈 수 있어 로그와 텔레그램에만 적고 화면에는 보내지 않는 내용"""
+
+    def __init__(self, message, detail=""):
+        super().__init__(message)
+        self.detail = detail
 
 
 def say(text):
     print(f"{datetime.now():%Y-%m-%d %H:%M:%S} {text}", flush=True)
+
+
+def read_status():
+    try:
+        data = json.loads(STATUS.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_status(**fields):
+    """결과를 남깁니다. 실패해도 마지막으로 성공한 시각(last_ok)은 이어 적습니다."""
+    data = {"last_ok": read_status().get("last_ok"), **fields}
+    STATUS.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATUS.with_name(f"{STATUS.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, STATUS)
+
+
+def now_text():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
 def load_disks():
@@ -79,7 +107,7 @@ def rsync(src, dst, excludes, *extra):
     r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", env={**os.environ, "LC_ALL": "C.UTF-8"})
     if r.returncode not in (0, 24):   # 24: 복사하는 사이 원본에서 사라진 파일이 있음 (다음 백업에서 반영)
         lines = r.stderr.strip().splitlines()
-        raise BackupError(f"rsync 실패 (코드 {r.returncode}): " + " / ".join(lines[:3]))
+        raise BackupError(f"rsync 실패 (코드 {r.returncode})", " / ".join(lines[:3]))
     lines = r.stdout.splitlines()
     size = re.search(r"^Total transferred file size: ([\d,]+)", r.stdout, re.M)
     if not size:
@@ -125,6 +153,22 @@ def backup(src, dst, dry_run=False, force=False, now=None):
     return done
 
 
+def run(force=False):
+    """백업하고 결과를 STATUS 에 남깁니다."""
+    started = now_text()
+    write_status(state="running", started_at=started)
+    try:
+        src, dst = load_disks()
+        done = backup(src, dst, force=force)
+        finished = now_text()
+        write_status(state="done", started_at=started, finished_at=finished, last_ok=finished, bytes=done["bytes"],
+                     copied=len(done["copied"]), deleted=len(done["deleted"]), free=shutil.disk_usage(dst).free)
+    except BaseException as exc:
+        message = str(exc) if isinstance(exc, BackupError) else type(exc).__name__
+        write_status(state="failed", started_at=started, finished_at=now_text(), message=message)
+        raise
+
+
 def notify_failure(message):
     try:
         import html
@@ -150,11 +194,15 @@ def main():
             except BlockingIOError:
                 say("[i] 이미 백업 중이라 건너뜁니다")
                 return 0
-            backup(*load_disks(), dry_run=args.dry_run, force=args.force)
+            if args.dry_run:
+                backup(*load_disks(), dry_run=True)
+            else:
+                run(args.force)
     except (BackupError, disks.DiskConfigError, OSError) as exc:
-        say(f"[!] {exc}")
+        message = ": ".join(filter(None, (str(exc), getattr(exc, "detail", ""))))
+        say(f"[!] {message}")
         if args.auto:
-            notify_failure(str(exc))
+            notify_failure(message)
         return 1
     return 0
 

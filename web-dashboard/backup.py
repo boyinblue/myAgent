@@ -2,17 +2,20 @@
 """Settings 탭의 Drive 백업·복원 API (관리자). 실제 일은 tools/drive_backup.py 가 백그라운드로 합니다."""
 
 import os
+import shlex
 import shutil
 import sys
 import threading
 
 from flask import Blueprint, jsonify, request
 
+import disk_backup
 import disks
 import drive_backup as drive
 import photo_index as pix
 
 SCRIPT = str(pix.PROJECT_ROOT / "tools" / "drive_backup.py")
+DISK_SCRIPT = str(pix.PROJECT_ROOT / "tools" / "disk_backup.py")
 # rclone 이 없어도 설정 조회·저장은 할 수 있습니다 (리모트 목록은 있으면 보여 줍니다)
 CONFIG_PATHS = ("/api/backup/config", "/api/disks/config")
 # rclone 없이도 쓸 수 있는 읽기 전용 경로 (설정·로컬 드라이브 탐색)
@@ -49,6 +52,19 @@ def _backup_error(exc):
 def start_backup():
     """사람이 시킨 백업은 아이폰 사진 전송을 기다리지 않고 바로 시작합니다 (매일 자동 백업은 --auto)."""
     _run("backup")
+
+
+def start_all():
+    """Cloud 를 부르면: 사진 디스크를 SD카드로 복사한 뒤 Drive 백업. SD카드가 없으면 Drive 만. 반환: SD카드도 하는지"""
+    target = disks.load_backup_config()
+    if not target["path"] or disks.state(target)[0] != "on":
+        start_backup()
+        return False
+    python, disk, log, drive_script = map(shlex.quote, (sys.executable, DISK_SCRIPT, str(disk_backup.LOG), SCRIPT))
+    # SD카드 복사가 실패해도 Drive 백업은 합니다
+    pix.run_background("myagent-drive-job", drive.LOG, [
+        "/bin/sh", "-c", f"{python} -u {disk} >> {log} 2>&1; exec {python} -u {drive_script} backup"])
+    return True
 
 
 def _run(*args):

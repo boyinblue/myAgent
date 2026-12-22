@@ -675,6 +675,29 @@ function reelWorkHtml(s) {
     </section>`;
 }
 
+// 클라우드 팝업: 사진 디스크 → SD카드 백업의 마지막 결과
+function cloudWorkHtml(s) {
+  const b = s.disk_backup || {};
+  const rows = [];
+  let line = '';
+  if (!b.configured) line = 'Backup 디스크가 설정되지 않았습니다.';
+  else if (!b.state) line = '아직 백업한 기록이 없습니다.';
+  else {
+    const result = { running: '복사 중', done: '✅ 성공', failed: '⚠️ 실패' }[b.state] || b.state;
+    rows.push(['결과', result], ['마지막 성공', whenText(b.last_ok) || '기록 없음']);
+    if (b.state === 'done') {
+      rows.push(['복사', `${(Number(b.copied) || 0).toLocaleString()}개`], ['삭제 반영', `${(Number(b.deleted) || 0).toLocaleString()}개`]);
+      if (Number(b.free) > 0) rows.push(['남은 공간', sizeText(b.free)]);
+    }
+    if (b.state === 'failed') line = b.message || '';
+  }
+  return `<section class="office-report-section">
+      <h4 class="office-report-label">SD카드 백업</h4>
+      ${rows.length ? `<dl class="office-report-meta">${rows.map(([k, v]) => `<div><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`).join('')}</dl>` : ''}
+      ${line ? `<p class="office-report-empty">${escapeHtml(line)}</p>` : ''}
+    </section>`;
+}
+
 function openStaffReport(key) {
   const staff = lastStaff.find((s) => s.key === key);
   if (!staff) { toast('직원 정보를 아직 불러오지 못했습니다.'); return; }
@@ -766,6 +789,7 @@ function renderStaffReport() {
   const workSection = (s.key === 'porter' || Array.isArray(s.transfers) || Array.isArray(s.recent)) ? porterWorkHtml(s) : '';
   const faceSection = (s.key === 'face' || s.face_stats) ? faceWorkHtml(s) : '';
   const reelSection = (s.key === 'reel' || s.reel_progress) ? reelWorkHtml(s) : '';
+  const cloudSection = s.disk_backup ? cloudWorkHtml(s) : '';
   const faceLink = (s.key === 'face' && window.dashboardAdminAuthenticated)
     ? '<button type="button" class="office-face-link" data-open-face-labeling>👥 인물 라벨링 열기</button>' : '';
   const html = `<div class="office-report" role="dialog" aria-modal="true" aria-labelledby="officeReportTitle">
@@ -783,6 +807,7 @@ function renderStaffReport() {
     ${workSection}
     ${faceSection}
     ${reelSection}
+    ${cloudSection}
     <section class="office-report-section">
       <h4 class="office-report-label">최근 전달 내역</h4>
       ${handoffsHtml}

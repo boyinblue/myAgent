@@ -78,7 +78,7 @@ myAgent/
 | Pixel | 이미지 분석 | `.runtime/photo_ai.lock` |
 | Scout | 사진 스캔 | `.runtime/photo_scan.lock` |
 | Reel | 동영상 변환 | `.runtime/video_transcode.lock`, 재생용 변환 |
-| Cloud | Drive 백업 | `.runtime/drive_backup.lock` |
+| Cloud | Drive·SD카드 백업 | `.runtime/drive_backup.lock`, `.runtime/disk_backup.lock` |
 | Porter | 아이폰 사진 접수 | 최근 1분 안에 받은 사진 |
 | Echo | 텔레그램 응대 | 최근 20초 안의 챗봇 응답 |
 | Scribe | 동영상 음성 자막 | `.runtime/photo_stt.lock` |
@@ -104,6 +104,7 @@ SSD 용량 막대는 90%부터 노란색, 95%부터 빨간색입니다. Health C
 (`myagent-disk-backup.timer`, 로그 `logs/disk_backup.log`). 두 디스크의 UUID가 설정과 맞게 마운트되어 있을 때만 실행합니다.
 Data에서 지우거나 바꾼 파일은 Backup 디스크의 `.backup_deleted/<시각>/`에 30일 보관합니다. 한 번에 2,000개 넘게 지워지거나
 공간이 모자라면 멈추고 텔레그램으로 알립니다. 확인만 하려면 `--dry-run`, 많은 삭제가 맞다면 `--force`를 붙여 실행하세요.
+사무실의 Cloud가 담당합니다. 팝업에서 마지막 결과를 보여 주고, 부르면 SD카드 백업 뒤에 Drive 백업을 이어서 합니다.
 
 ## Drive 백업과 복원
 
