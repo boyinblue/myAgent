@@ -110,13 +110,15 @@ Data에서 지우거나 바꾼 파일은 Backup 디스크의 `.backup_deleted/<�
 
 ## Drive 백업과 복원
 
-`tools/drive_backup.py`가 글·비공개 글·DB·글 이미지를 매일 12:30에 Google Drive `[Projects]/myAgent_archive`로 올립니다
+`tools/drive_backup.py`가 글·비공개 글·DB·글 이미지·`config.json`을 매일 12:30에 Google Drive `[Projects]/myAgent_archive`로 올립니다
 (`myagent-drive-backup.timer`, rclone의 `gdrive` 리모트 사용). 소스 코드는 GitHub가 맡으므로 올리지 않습니다.
-`.env`와 `credentials/`는 어디에도 백업되지 않으니 따로 보관하세요. 실패하면 텔레그램으로 알립니다.
+`.env`와 `credentials/`는 어디에도 백업되지 않으니 따로 보관하세요. `config.json`은 Drive에 그대로 올라가므로 비밀번호·토큰은
+적지 말고 `.env`에 두세요. 실패하면 텔레그램으로 알립니다.
 아이폰 사진을 받는 동안에는 전송이 느려지지 않게 기다렸다가 올립니다 (최대 6시간).
 
 복원은 Settings 탭의 "백업에서 복원하기"나 `python tools/drive_backup.py restore`로 직접 할 때만 합니다. 최근 14일의 시점을 고를 수 있고,
-복원 전 데이터는 `backups/restore/`에 보관되어 되돌릴 수 있습니다. 크롤링·사진 분석처럼 그 데이터를 쓰는 작업이 있으면 복원하지 않습니다.
+복원 전 데이터는 `backups/restore/`에 보관되어 되돌릴 수 있습니다. `config.json`은 복원 화면에 없으니 필요할 때 Drive의
+`config/config.json`(이전 버전은 `_history/<시각>/config/`)을 직접 받아 쓰세요. 크롤링·사진 분석처럼 그 데이터를 쓰는 작업이 있으면 복원하지 않습니다.
 
 Settings 탭 **⚙️ 백업 드라이브 설정**(관리자 전용, `GET/PUT /api/backup/config`·`/api/disks/config`)에서 `config.json`의
 `drive_backup` 섹션(없으면 기본값)을 웹으로 바꿀 수 있습니다 — Google Drive rclone 경로(`remote`), `_history` 보관 일수(`keep_days`),

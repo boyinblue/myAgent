@@ -8,9 +8,11 @@
   secret    비공개 글 (archive_secret) + 그 DB
   photos    사진 DB (photo_index.db: 설명·키워드·자막·가족 연표)
   images    글 이미지 (archive/assets)
+  (설정)    config.json. 백업만 하고 복원 대상에는 없습니다. 필요하면 config/ 에서 직접 받습니다
 
 Drive 폴더 ([Projects]/myAgent_archive)
   archive/ archive_secret/ db/    가장 최근 백업. DB 는 안전한 사본을 만들어 gzip 으로 올립니다
+  config/config.json              가장 최근 설정
   _history/<시각>/                그 시각의 백업에서 바뀌거나 지워진 파일의 이전 버전
   _manifests/<시각>.json.gz       그 시각 백업이 끝난 뒤의 파일 목록과 md5 = 복원 시점
 
@@ -614,6 +616,20 @@ def sync_files(key, stamp):
            "--fast-list", "--transfers", "8", progress=True)
 
 
+def upload_config(work, stamp):
+    """config.json 을 올립니다. 비었거나 깨진 파일이 지난 백업을 밀어내지 않도록 먼저 확인합니다."""
+    try:
+        raw = CONFIG_PATH.read_bytes()
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError) as exc:
+        raise BackupError(f"config.json 을 읽지 못해 올리지 않았습니다: {exc}")
+    if not isinstance(data, dict) or not data:
+        raise BackupError("config.json 이 비었거나 형식이 달라 올리지 않았습니다.")
+    (work / "config.json").write_bytes(raw)
+    rclone("copy", work, f"{REMOTE}/config", "--include", "/config.json", "--checksum",
+           "--backup-dir", f"{REMOTE}/_history/{stamp}/config")
+
+
 def phone_upload_dir():
     """아이폰 사진이 저장되는 폴더 (web-dashboard/phone_upload.py 와 같은 규칙). 없으면 None."""
     cfg = read_json(ROOT / "config.json") or {}
@@ -684,6 +700,12 @@ def cmd_backup(force=False, auto=False):
                 except (BackupError, sqlite3.Error, OSError) as exc:
                     errors[key] = str(exc)
                     say(f"[!] {label}: {exc}")
+            try:
+                step("설정 올리는 중")
+                upload_config(work, stamp)
+            except (BackupError, OSError) as exc:
+                errors["config"] = str(exc)
+                say(f"[!] 설정: {exc}")
         finally:
             crawler.close()
             shutil.rmtree(work, ignore_errors=True)
@@ -707,7 +729,7 @@ def cmd_backup(force=False, auto=False):
         save_manifest(stamp, counts, present | set(done), errors)
 
         if errors:
-            raise BackupError("일부를 백업하지 못했습니다. " + " / ".join(f"{SETS[k]['label']}: {e}" for k, e in errors.items()))
+            raise BackupError("일부를 백업하지 못했습니다. " + " / ".join(f"{SETS[k]['label'] if k in SETS else '설정'}: {e}" for k, e in errors.items()))
         LAST_OK.write_text(datetime.now().isoformat(timespec="seconds"))
         move_old_dbs(stamp)
         prune()

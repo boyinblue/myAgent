@@ -64,7 +64,7 @@
 ## Config Policy
 
 - 비보안 실행 설정은 `config.json`에 둡니다.
-- 보안 정보는 `.env`에만 둡니다.
+- 비밀번호·토큰·키는 `.env`와 `credentials/`에만 둡니다. 위치와 재발급 방법은 [인증 정보 목록](docs/CREDENTIALS.md)을 봅니다.
 - `.env`는 자동 수정하지 않고, 변경 템플릿은 `.env.example`로 관리합니다.
 
 ## Autopilot Notes

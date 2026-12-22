@@ -206,7 +206,7 @@ python tools/archive_search_index.py --secret --query "자전거 사고"
 
 ### 백업
 - `tools/archive_backup.sh`: 매일 03:00 스냅샷(`~/backups/myAgent/`, 14일 보관, 하드링크로 용량 절약)
-- `tools/drive_backup.py`: 매일 12:30에 글·비공개 글·DB·글 이미지를 Drive `[Projects]/myAgent_archive`로 한 방향 백업
+- `tools/drive_backup.py`: 매일 12:30에 글·비공개 글·DB·글 이미지·`config.json`을 Drive `[Projects]/myAgent_archive`로 한 방향 백업
   (바뀌거나 지워진 파일은 `_history/`에 14일 보관). 복원은 대시보드 Settings 탭에서 합니다.
 
 ## Anniversary 기능 🎂
