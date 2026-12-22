@@ -581,6 +581,29 @@
     .photo-auto-detail { flex: 1; min-width: 0; color: #64748b; word-break: break-word; }
     .photo-auto-empty { padding: 12px; color: #64748b; }
     .photo-auto-hint { margin: 0; padding: 8px 12px; border-top: 1px solid #f1f5f9; color: #94a3b8; font-size: 11px; }
+    /* 📅 사진 속 텍스트 날짜 후보 찾기 (사진 관리 페이지 · 관리자) */
+    .photo-date-candidates { margin-bottom: 0; }
+    .photo-date-cand-body { padding: 10px 12px 12px; }
+    .photo-date-cand-hint { margin: 0 0 8px; font-size: 12px; color: #64748b; line-height: 1.5; }
+    .photo-date-cand-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; }
+    .photo-date-cand-bar select, .photo-date-cand-bar button { font: inherit; font-size: 12px; padding: 4px 8px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; color: #334155; }
+    .photo-date-cand-bar button { cursor: pointer; }
+    .photo-date-cand-bar button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .photo-date-cand-bar label { font-size: 12px; color: #475569; display: inline-flex; align-items: center; gap: 4px; }
+    .photo-date-cand-list { display: flex; flex-direction: column; gap: 4px; max-height: 420px; overflow-y: auto; }
+    .photo-date-cand-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 5px 8px; border: 1px solid #e2e8f0; border-radius: 8px; background: #fff; font-size: 12px; }
+    .photo-date-cand-row:hover { background: #f8fafc; }
+    .photo-date-cand-thumb { width: 38px; height: 38px; object-fit: cover; border-radius: 6px; border: 1px solid #e2e8f0; flex: none; background: #f1f5f9; }
+    .photo-date-cand-name { flex: 1 1 150px; min-width: 0; word-break: break-all; color: #0f172a; }
+    .photo-date-cand-date { font: inherit; font-size: 12px; padding: 2px 4px; border: 1px solid #cbd5e1; border-radius: 5px; color: #0f172a; }
+    .photo-date-cand-badge { flex: none; border-radius: 999px; padding: 1px 8px; font-size: 11px; font-weight: 600; white-space: nowrap; background: #f1f5f9; color: #475569; }
+    .photo-date-cand-badge.text_in_image { background: #e0e7ff; color: #3730a3; }
+    .photo-date-cand-badge.caption { background: #dcfce7; color: #166534; }
+    .photo-date-cand-badge.filename { background: #fef3c7; color: #92400e; }
+    .photo-date-cand-badge.folder { background: #ede9fe; color: #5b21b6; }
+    .photo-date-cand-conf { flex: none; font-size: 11px; border-radius: 999px; padding: 1px 7px; background: #f1f5f9; color: #64748b; }
+    .photo-date-cand-conf.high { background: #dbeafe; color: #1d4ed8; font-weight: 600; }
+    .photo-date-cand-snippet { flex: 1 1 100%; color: #64748b; font-size: 11.5px; word-break: break-word; }
     /* 🏷 폴더 키워드 · 태그 노출 규칙 (사진 관리 페이지 · 관리자 · 로컬 DB 전용) */
     .photo-hidden-rules { border: 1px solid #fde68a; border-radius: var(--radius-card); background: #fffbeb; margin-bottom: 12px; padding: 10px 12px; }
     .photo-hidden-rules-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 4px; }
@@ -4274,6 +4297,27 @@
                 <button type="button" id="photoExifFillBtn" onclick="photoExifFillClick()" title="파일 이름이 YYYY-MM-DD-HH-MM-SS 인데 촬영일(EXIF)이 없는 사진의 원본 파일에 그 시각을 써 넣습니다 (픽셀은 그대로 · 관리자)">📅 파일명 날짜 채우기</button>
                 <span id="photoExifFillStatus" class="photo-scan-status" hidden></span>
                 </div>
+                <!-- 📅 사진 속 텍스트 날짜 후보 찾기: 촬영일 없는 사진의 사진 속 글자·AI 설명·파일명·폴더명에서 날짜 후보를 찾아 체크한 것만 반영 (관리자 전용) -->
+                <details class="photo-auto photo-date-candidates" id="photoDateCandidatesBox" ontoggle="if(this.open) loadPhotoDateCandidates()">
+                  <summary>📅 사진 속 텍스트 날짜 후보 찾기 <span class="photo-auto-count" id="photoDateCandCount"></span></summary>
+                  <div class="photo-date-cand-body">
+                    <p class="photo-date-cand-hint">촬영일이 없는 사진의 <b>사진 속 글자 · AI 설명 · 파일명 · 폴더명</b>에서 날짜 후보를 찾아 보여 줍니다. 체크한 사진만 촬영일로 반영하며, 이미 EXIF 촬영일이 있는 사진은 대상에서 뺍니다.</p>
+                    <div class="photo-date-cand-bar">
+                      <select id="photoDateCandSource" title="날짜를 찾을 출처로 거르기">
+                        <option value="all">전체 출처</option>
+                        <option value="text_in_image">사진 속 글자</option>
+                        <option value="caption">AI 설명</option>
+                        <option value="filename">파일명</option>
+                        <option value="folder">폴더명</option>
+                      </select>
+                      <button type="button" id="photoDateCandLoadBtn" onclick="photoDateCandLoadClick()">후보 불러오기</button>
+                      <label class="photo-date-cand-all"><input type="checkbox" id="photoDateCandCheckAll" onchange="togglePhotoDateCandidatesAll(this.checked)"> 전체 선택</label>
+                      <button type="button" id="photoDateCandApplyBtn" onclick="applyPhotoDateCandidates()" disabled>선택한 날짜 반영</button>
+                      <span class="photo-auto-status" id="photoDateCandStatus"></span>
+                    </div>
+                    <div class="photo-date-cand-list" id="photoDateCandList"></div>
+                  </div>
+                </details>
               </div>
             </article>
 
@@ -12634,6 +12678,124 @@
       btn.textContent = '📅 파일명 날짜 채우기';
       btn.title = '파일 이름이 YYYY-MM-DD-HH-MM-SS 인데 촬영일(EXIF)이 없는 사진의 원본 파일에 그 시각을 써 넣습니다 (픽셀은 그대로 · 관리자)';
       status.hidden = true;
+    }
+  }
+
+  // ---------------- 📅 사진 속 텍스트 날짜 후보 찾기 (사진 관리 페이지 · 관리자) ----------------
+  // 촬영일이 없는 사진의 이미 저장된 AI 글자·설명·파일명·폴더명에서 날짜 후보를 찾아 미리 보여 주고,
+  // 체크한 사진만 photos.taken_at 에 반영합니다. (EXIF 촬영일이 있는 사진은 서버가 대상에서 뺍니다.)
+  let photoDateCandidates = { items: [], loading: false, loaded: false };
+
+  async function photoDateCandLoadClick() {
+    const ok = await ensurePhotoAdmin('사진 속 텍스트 날짜 후보는 관리자만 찾아볼 수 있습니다.');
+    if (!ok) return;
+    loadPhotoDateCandidates(true);
+  }
+
+  async function loadPhotoDateCandidates(force = false) {
+    const list = document.getElementById('photoDateCandList');
+    const status = document.getElementById('photoDateCandStatus');
+    const countEl = document.getElementById('photoDateCandCount');
+    if (!list) return;
+    if (!photoState.admin) {
+      list.innerHTML = '<p class="photo-auto-empty">관리자로 로그인하면 볼 수 있습니다.</p>';
+      if (countEl) countEl.textContent = '';
+      if (status) status.textContent = '';
+      return;
+    }
+    if (photoDateCandidates.loading) return;
+    photoDateCandidates.loading = true;
+    if (status) status.textContent = '찾는 중…';
+    try {
+      const srcSel = document.getElementById('photoDateCandSource');
+      const p = new URLSearchParams({ limit: '200', source: (srcSel && srcSel.value) || 'all' });
+      const resp = await fetch(`/api/photos/date-candidates?${p}`, { cache: 'no-store' });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      photoDateCandidates = { items: data.candidates || [], loading: false, loaded: true };
+      const counts = data.counts || {};
+      if (countEl) {
+        countEl.textContent = data.all_total
+          ? `후보 ${data.all_total}장 (촬영일 없는 사진 ${data.scanned || 0}장 중) · 글자 ${counts.text_in_image || 0} · 설명 ${counts.caption || 0} · 파일명 ${counts.filename || 0} · 폴더 ${counts.folder || 0}`
+          : `후보 없음 (촬영일 없는 사진 ${data.scanned || 0}장 확인)`;
+      }
+      if (status) status.textContent = data.total > (data.candidates || []).length ? `${data.candidates.length}장 표시 (최대 ${data.limit}장)` : '';
+      renderPhotoDateCandidates();
+    } catch (error) {
+      photoDateCandidates.loading = false;
+      if (status) status.textContent = '';
+      list.innerHTML = `<p class="photo-auto-empty">${escapeHtml('불러오지 못했습니다: ' + (error && error.message ? error.message : error))}</p>`;
+    }
+  }
+
+  function renderPhotoDateCandidates() {
+    const list = document.getElementById('photoDateCandList');
+    if (!list) return;
+    const items = photoDateCandidates.items || [];
+    if (!items.length) {
+      list.innerHTML = '<p class="photo-auto-empty">날짜 후보가 있는 사진이 없습니다.</p>';
+      updatePhotoDateCandApplyBtn();
+      return;
+    }
+    list.innerHTML = items.map((c) => `
+      <label class="photo-date-cand-row">
+        <input type="checkbox" class="photo-date-cand-check" data-photo-id="${c.photo_id}" data-source="${escapeHtml(c.source || '')}" onchange="updatePhotoDateCandApplyBtn()">
+        <img class="photo-date-cand-thumb" src="${escapeHtml(c.thumb_url || '')}" loading="lazy" alt="">
+        <span class="photo-date-cand-name" title="${escapeHtml(c.rel_path || '')}">${escapeHtml(c.file_name || '')}</span>
+        <input type="date" class="photo-date-cand-date" value="${escapeHtml(c.candidate_date || '')}" min="2000-01-01">
+        <span class="photo-date-cand-badge ${escapeHtml(c.source || '')}">${escapeHtml(c.source_label || '')}</span>
+        <span class="photo-date-cand-conf ${c.confidence === '높음' ? 'high' : ''}">${escapeHtml(c.confidence || '보통')}</span>
+        <span class="photo-date-cand-snippet" title="${escapeHtml(c.snippet || '')}">${escapeHtml(c.snippet || '')}</span>
+      </label>`).join('');
+    updatePhotoDateCandApplyBtn();
+  }
+
+  function togglePhotoDateCandidatesAll(checked) {
+    document.querySelectorAll('#photoDateCandList .photo-date-cand-check').forEach((el) => { el.checked = !!checked; });
+    updatePhotoDateCandApplyBtn();
+  }
+
+  function updatePhotoDateCandApplyBtn() {
+    const btn = document.getElementById('photoDateCandApplyBtn');
+    const checkAll = document.getElementById('photoDateCandCheckAll');
+    if (!btn) return;
+    const checks = Array.from(document.querySelectorAll('#photoDateCandList .photo-date-cand-check'));
+    const n = checks.filter((el) => el.checked).length;
+    btn.disabled = n === 0;
+    btn.textContent = n ? `선택한 날짜 반영 (${n}장)` : '선택한 날짜 반영';
+    if (checkAll) {
+      checkAll.checked = checks.length > 0 && n === checks.length;
+      checkAll.indeterminate = n > 0 && n < checks.length;
+    }
+  }
+
+  async function applyPhotoDateCandidates() {
+    const status = document.getElementById('photoDateCandStatus');
+    const checks = Array.from(document.querySelectorAll('#photoDateCandList .photo-date-cand-check')).filter((el) => el.checked);
+    if (!checks.length) return;
+    const ok = await ensurePhotoAdmin('날짜 후보 반영은 관리자만 할 수 있습니다.');
+    if (!ok) return;
+    const items = [];
+    for (const el of checks) {
+      const row = el.closest('.photo-date-cand-row');
+      const dateEl = row ? row.querySelector('.photo-date-cand-date') : null;
+      const date = dateEl ? String(dateEl.value || '').trim() : '';
+      const photoId = Number(el.dataset.photoId);
+      if (!date || !photoId) { alert('날짜가 비어 있는 사진이 있습니다. 날짜를 입력해 주세요.'); return; }
+      items.push({ photo_id: photoId, date, source: el.dataset.source || '' });
+    }
+    if (!confirm(`선택한 ${items.length}장의 사진에 추천 날짜를 촬영일로 반영할까요?\n\n사진 원본 파일은 그대로이고 사진 DB의 촬영일만 바뀝니다.\n이미 촬영일이 있는 사진은 건너뜁니다.`)) return;
+    if (status) status.textContent = '반영 중…';
+    try {
+      const resp = await fetch('/api/photos/date-candidates/apply', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ items }) });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      if (status) status.textContent = `✅ ${data.applied_count}장 반영` + (data.skipped_count ? ` · ${data.skipped_count}장 건너뜀` : '');
+      if (photoState.initialized) { reloadPhotos(); loadPhotoFacets(); }
+      loadPhotoDateCandidates(true);
+    } catch (error) {
+      if (status) status.textContent = '';
+      alert('❌ ' + (error && error.message ? error.message : error));
     }
   }
 

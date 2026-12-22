@@ -1235,6 +1235,162 @@ def yymmdd_filename_date(name, now=None):
     return day.isoformat()
 
 
+# ---------------------------------------------------------------- 촬영일 후보 추출 (AI 텍스트·파일명·폴더명)
+# EXIF 촬영일(taken_at)이 없는 사진의 이미 저장된 글(photo_ai.text_in_image · photo_ai.caption)과
+# 파일 이름·폴더 이름에서 날짜 후보만 뽑습니다. 원본 파일·EXIF 는 건드리지 않고, 새 모델도 부르지 않습니다.
+# 허용 범위: 2000-01-01 ~ 오늘(KST). 미래 날짜·달력에 없는 날짜·주민번호/전화번호 안의 숫자는 제외합니다.
+DATE_CANDIDATE_SOURCE_LABELS = {
+    "text_in_image": "사진 속 글자",
+    "caption": "AI 설명",
+    "filename": "파일명",
+    "folder": "폴더명",
+}
+DATE_CANDIDATE_SOURCE_PRIORITY = ("text_in_image", "caption", "filename", "folder")
+DATE_CANDIDATE_MIN = datetime(2000, 1, 1).date()
+DATE_CANDIDATE_TZ = timezone(timedelta(hours=9))
+_CONFIDENCE_HIGH = "높음"
+_CONFIDENCE_MEDIUM = "보통"
+
+_FULL_DATE_SEP_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})([-./])(\d{1,2})\2(\d{1,2})(?!\d)")
+_FULL_DATE_KO_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일")
+_COMPACT_DATE_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})(\d{2})(\d{2})(?!\d)")
+_SHORT_DATE_APOSTROPHE_RE = re.compile(
+    r"['’‘]\s?(\d{2})\s*([-./])\s*(\d{2})\s*\2\s*(\d{2})(?!\d)")
+_SHORT_DATE_APOSTROPHE_SPACE_RE = re.compile(r"['’‘]\s?(\d{2})\s+(\d{2})\s+(\d{2})(?!\d)")
+# 2자리 연도 — 명확한 구분자(- . /)가 있는 형식만. 전화번호·번호 나열 안의 숫자 조각은 양옆을 막아 걸러냅니다.
+_SHORT_DATE_RE = re.compile(r"(?<!\d)(?<!\d[-./])(\d{2})([-./])(\d{2})\2(\d{2})(?!\d)(?![-./]\d)")
+_RESIDENT_NUMBER_RE = re.compile(r"(?<!\d)\d{6}\s?[-.]?\s?\d{7}(?!\d)")
+_PHONE_NUMBER_RE = re.compile(r"(?<!\d)0\d{1,2}[-.\s]\d{3,4}[-.\s]\d{4}(?!\d)")
+
+
+def date_candidate_today(now=None):
+    """촬영일 후보로 허용하는 마지막 날짜 (오늘, KST)."""
+    if now is None:
+        return datetime.now(DATE_CANDIDATE_TZ).date()
+    if isinstance(now, datetime):
+        if now.tzinfo is not None:
+            now = now.astimezone(DATE_CANDIDATE_TZ)
+        return now.date()
+    return now
+
+
+def _valid_date_candidate(year, month, day, now=None):
+    """2000-01-01 ~ 오늘 범위의 달력 날짜면 date 를, 아니면 None."""
+    try:
+        value = datetime(int(year), int(month), int(day)).date()
+    except (TypeError, ValueError):
+        return None
+    if value < DATE_CANDIDATE_MIN or value > date_candidate_today(now):
+        return None
+    return value
+
+
+def _date_candidate_snippet(text, start, end, radius=30):
+    raw = str(text or "")[max(0, start - radius):min(len(str(text or "")), end + radius)]
+    flat = re.sub(r"\s+", " ", raw).strip()
+    if len(flat) > 100:
+        flat = flat[:99].rstrip() + "…"
+    prefix = "…" if start > radius else ""
+    suffix = "…" if end + radius < len(str(text or "")) else ""
+    return prefix + flat + suffix
+
+
+def extract_date_candidates_from_text(text, *, now=None, allow_compact=False):
+    """글 속에서 촬영일 후보 날짜(YYYY-MM-DD)를 모두 찾습니다.
+
+    - YYYY-MM-DD · YYYY.MM.DD · YYYY/MM/DD · YYYY년 M월 D일 (높음)
+    - 'YY MM DD · 'YY.MM.DD · YY-MM-DD 처럼 구분자가 명확한 2자리 연도 (보통) — 2000+YY
+    - allow_compact=True 이면 파일명·폴더명의 YYYYMMDD 도 (높음)
+    - 2000-01-01 ~ 오늘 범위 밖(미래·옛날)이거나 달력에 없는 날짜는 버립니다.
+    - 주민번호·전화번호 안에 우연히 들어간 숫자는 버립니다.
+    반환: [{candidate_date, confidence, kind, matched, snippet, start, end}, ...] (글에 나온 순서)
+    """
+    text = str(text or "")
+    if not text.strip():
+        return []
+    excluded = [m.span() for m in _RESIDENT_NUMBER_RE.finditer(text)]
+    excluded += [m.span() for m in _PHONE_NUMBER_RE.finditer(text)]
+
+    found = []
+
+    def add(m, year, month, day, kind, confidence):
+        start, end = m.span()
+        if any(start < eb and end > ea for ea, eb in excluded):
+            return
+        value = _valid_date_candidate(year, month, day, now)
+        if value is None:
+            return
+        found.append({
+            "candidate_date": value.isoformat(), "confidence": confidence, "kind": kind,
+            "matched": m.group(0).strip(), "snippet": _date_candidate_snippet(text, start, end),
+            "start": start, "end": end,
+        })
+
+    for m in _FULL_DATE_SEP_RE.finditer(text):
+        add(m, m.group(1), m.group(3), m.group(4), "full", _CONFIDENCE_HIGH)
+    for m in _FULL_DATE_KO_RE.finditer(text):
+        add(m, m.group(1), m.group(2), m.group(3), "full", _CONFIDENCE_HIGH)
+    if allow_compact:
+        for m in _COMPACT_DATE_RE.finditer(text):
+            add(m, m.group(1), m.group(2), m.group(3), "compact", _CONFIDENCE_HIGH)
+    for m in _SHORT_DATE_APOSTROPHE_RE.finditer(text):
+        add(m, 2000 + int(m.group(1)), m.group(3), m.group(4), "short", _CONFIDENCE_MEDIUM)
+    for m in _SHORT_DATE_APOSTROPHE_SPACE_RE.finditer(text):
+        add(m, 2000 + int(m.group(1)), m.group(2), m.group(3), "short", _CONFIDENCE_MEDIUM)
+    for m in _SHORT_DATE_RE.finditer(text):
+        add(m, 2000 + int(m.group(1)), m.group(3), m.group(4), "short", _CONFIDENCE_MEDIUM)
+
+    # 겹치는 매치(예: 2023-06-15 안의 23-06-15)는 더 긴 것을 남기고, 같은 날짜가 여러 번 나오면 처음 것만 남깁니다
+    found.sort(key=lambda c: (c["start"], -(c["end"] - c["start"])))
+    kept, seen_dates = [], set()
+    for cand in found:
+        if any(cand["start"] < k["end"] and cand["end"] > k["start"] for k in kept):
+            continue
+        if cand["candidate_date"] in seen_dates:
+            continue
+        seen_dates.add(cand["candidate_date"])
+        kept.append(cand)
+    return kept
+
+
+def pick_date_candidate(source_texts, now=None):
+    """출처별 글에서 사진 한 장의 대표 날짜 후보 하나를 고릅니다.
+
+    source_texts: {"text_in_image": str|list, "caption": ..., "filename": ..., "folder": ...}
+    우선순위: text_in_image(사진 속 글자) → caption(AI 설명) → filename(파일명) → folder(폴더명).
+    한 출처 안에서는 신뢰도 높음 → 앞에 나온 것을 고르고, caption 은 설명 기반이라 보통으로 낮춥니다.
+    돌려줌: {candidate_date, source, source_label, confidence, kind, matched, snippet} 또는 None.
+    """
+    if not isinstance(source_texts, dict):
+        return None
+    for source in DATE_CANDIDATE_SOURCE_PRIORITY:
+        texts = source_texts.get(source)
+        if texts is None:
+            continue
+        if isinstance(texts, str):
+            texts = [texts]
+        matched = []
+        for idx, text in enumerate(texts):
+            if not text:
+                continue
+            cands = extract_date_candidates_from_text(
+                text, now=now, allow_compact=source in ("filename", "folder"))
+            for cand in cands:
+                item = dict(cand)
+                if source == "caption":
+                    item["confidence"] = _CONFIDENCE_MEDIUM
+                matched.append((0 if item["confidence"] == _CONFIDENCE_HIGH else 1, idx, item["start"], item))
+        if not matched:
+            continue
+        matched.sort(key=lambda t: (t[0], t[1], t[2]))
+        best = matched[0][3]
+        best.pop("start", None)
+        best.pop("end", None)
+        best.update(source=source, source_label=DATE_CANDIDATE_SOURCE_LABELS[source])
+        return best
+    return None
+
+
 def filename_datetime_with_source(name, now=None):
     """파일 이름의 날짜·시각과 그 출처(date_source).
     우선순위: 이름의 날짜+시각(_NAME_DATETIME) → 'filename', 유닉스 타임스탬프 → 'filename_unix',

@@ -3608,6 +3608,265 @@ def api_photo_taken_at(photo_id):
         conn.close()
 
 
+# ---------------------------------------------------------------- 촬영일 후보 (AI 텍스트·파일명 → 미리보기·일괄 반영)
+# EXIF 촬영일(taken_at)이 없는 이미지 사진의 이미 저장된 글(photo_ai.text_in_image · caption)·파일명·폴더명에서
+# 날짜 후보를 찾아 관리자에게 보여 주고, 관리자가 체크한 사진만 taken_at 에 반영합니다 (관리자 전용).
+# 이미 촬영일이 있는 사진은 대상에 넣지 않고, 반영할 때도 WHERE ... (taken_at IS NULL OR TRIM = '') 로 한 번 더 막습니다.
+DATE_CANDIDATE_SOURCES = ("text_in_image", "caption", "filename", "folder")
+DATE_CANDIDATE_SOURCE_LABELS = pix.DATE_CANDIDATE_SOURCE_LABELS
+DATE_CANDIDATE_SOURCE_ALIASES = {
+    "": "all", "all": "all",
+    "text": "text_in_image", "text_in_image": "text_in_image", "photo_text": "text_in_image", "글자": "text_in_image",
+    "caption": "caption", "description": "caption", "설명": "caption",
+    "filename": "filename", "file": "filename", "파일명": "filename",
+    "folder": "folder", "폴더": "folder", "폴더명": "folder",
+}
+DATE_CANDIDATE_LIMIT_DEFAULT = 200
+DATE_CANDIDATE_LIMIT_MAX = 1000
+DATE_CANDIDATE_APPLY_MAX = 2000
+DATE_CANDIDATE_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+DATE_CANDIDATE_HISTORY_PREFIX = "AI 텍스트/파일명 날짜 후보 반영"
+
+
+def _date_candidate_source(raw):
+    """source 쿼리값을 all|text_in_image|caption|filename|folder 로 정리합니다. 모르는 값이면 None."""
+    value = str(raw if raw is not None else "all").strip().lower()
+    return DATE_CANDIDATE_SOURCE_ALIASES.get(value)
+
+
+def _date_candidate_grouped_rows(conn, photo_ids=None):
+    """촬영일이 없는 이미지 사진(살아 있는 파일이 있는 것만)을 photo_id 별로 묶어 돌려줍니다."""
+    sql = """SELECT p.id AS photo_id, p.sha256, p.taken_at,
+                    f.rel_path, f.file_name, m.name AS media,
+                    ai.text_in_image, ai.caption
+             FROM photos p
+             JOIN photo_files f ON f.photo_id = p.id AND COALESCE(f.missing, 0) = 0
+             LEFT JOIN media m ON m.id = f.media_id
+             LEFT JOIN photo_ai ai ON ai.sha256 = p.sha256
+             WHERE COALESCE(p.media_type, 'image') = 'image'
+               AND (p.taken_at IS NULL OR TRIM(p.taken_at) = '')"""
+    params = []
+    if photo_ids:
+        ids = [int(i) for i in photo_ids]
+        sql += f" AND p.id IN ({','.join('?' * len(ids))})"
+        params.extend(ids)
+    sql += " ORDER BY p.id, f.id"
+    grouped, order = {}, []
+    for r in conn.execute(sql, params).fetchall():
+        pid = r["photo_id"]
+        if pid not in grouped:
+            grouped[pid] = {"first": r, "files": []}
+            order.append(pid)
+        grouped[pid]["files"].append(r)
+    return grouped, order
+
+
+def _date_candidate_source_texts(group):
+    """한 사진의 파일 행 묶음에서 출처별 글(사진 속 글자·AI 설명·파일명·폴더명)을 모읍니다."""
+    first = group["first"]
+    file_names, folders = [], []
+    for fr in group["files"]:
+        rel = str(fr["rel_path"] or "")
+        name = fr["file_name"] or (rel.rsplit("/", 1)[-1] if rel else "")
+        if name:
+            file_names.append(name)
+        folder = rel.rsplit("/", 1)[0] if "/" in rel else ""
+        if folder:
+            folders.append(folder)
+    return {
+        "text_in_image": first["text_in_image"],
+        "caption": first["caption"],
+        "filename": file_names,
+        "folder": folders,
+    }
+
+
+def _date_candidate_from_group(group, now=None):
+    first = group["first"]
+    cand = pix.pick_date_candidate(_date_candidate_source_texts(group), now=now)
+    if not cand:
+        return None
+    pid = first["photo_id"]
+    rel_path = first["rel_path"]
+    source = cand["source"]
+    return {
+        "photo_id": pid,
+        "sha256": first["sha256"],
+        "file_name": first["file_name"] or (str(rel_path or "").rsplit("/", 1)[-1]),
+        "rel_path": rel_path,
+        "media": first["media"],
+        "candidate_date": cand["candidate_date"],
+        "source": source,
+        "source_label": DATE_CANDIDATE_SOURCE_LABELS.get(source, source),
+        "confidence": cand["confidence"],
+        "snippet": cand["snippet"],
+        "matched": cand.get("matched"),
+        "taken_at": first["taken_at"],
+        "thumb_url": f"/api/photos/{pid}/image?size=s&show_sensitive=1&show_hidden=1",
+    }
+
+
+def _collect_date_candidates(conn, now=None):
+    """촬영일 없는 사진 전체에서 날짜 후보를 뽑습니다. 돌려줌: (후보 목록, 살펴본 사진 수)."""
+    grouped, order = _date_candidate_grouped_rows(conn)
+    out = []
+    for pid in order:
+        item = _date_candidate_from_group(grouped[pid], now=now)
+        if item:
+            out.append(item)
+    return out, len(order)
+
+
+def _parse_date_candidate_value(raw):
+    """반영할 날짜(YYYY-MM-DD)를 검증합니다. 2000-01-01 ~ 오늘만 허용, 미래·잘못된 날짜는 ValueError."""
+    text = str(raw if raw is not None else "").strip()
+    m = DATE_CANDIDATE_DATE_RE.match(text)
+    if not m:
+        raise ValueError("날짜는 YYYY-MM-DD 형식으로 보내 주세요")
+    try:
+        value = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date()
+    except ValueError:
+        raise ValueError(f"달력에 없는 날짜입니다: {text}") from None
+    if value < pix.DATE_CANDIDATE_MIN:
+        raise ValueError(f"2000-01-01 이전 날짜는 반영할 수 없습니다: {text}")
+    if value > pix.date_candidate_today():
+        raise ValueError(f"미래 날짜는 반영할 수 없습니다: {text}")
+    return value.isoformat()
+
+
+@bp.route("/api/photos/date-candidates")
+def api_photo_date_candidates():
+    """촬영일이 없는 사진의 AI 텍스트·파일명 기반 날짜 후보 목록 (관리자 전용).
+    쿼리: limit(기본 200, 최대 1000) · source(all|text_in_image|caption|filename|folder)."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    source = _date_candidate_source(request.args.get("source"))
+    if source is None:
+        return jsonify({"error": "source 는 all · text_in_image · caption · filename · folder 중 하나입니다"}), 400
+    try:
+        limit = int(request.args.get("limit", DATE_CANDIDATE_LIMIT_DEFAULT))
+    except (TypeError, ValueError):
+        limit = DATE_CANDIDATE_LIMIT_DEFAULT
+    limit = max(1, min(DATE_CANDIDATE_LIMIT_MAX, limit))
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"candidates": [], "count": 0, "total": 0, "all_total": 0, "scanned": 0,
+                        "limit": limit, "source": source, "counts": {s: 0 for s in DATE_CANDIDATE_SOURCES}})
+    try:
+        all_candidates, scanned = _collect_date_candidates(conn)
+    finally:
+        conn.close()
+    counts = {s: 0 for s in DATE_CANDIDATE_SOURCES}
+    for c in all_candidates:
+        counts[c["source"]] = counts.get(c["source"], 0) + 1
+    filtered = all_candidates if source == "all" else [c for c in all_candidates if c["source"] == source]
+    filtered.sort(key=lambda c: (0 if c["confidence"] == "높음" else 1,
+                                  DATE_CANDIDATE_SOURCES.index(c["source"]) if c["source"] in DATE_CANDIDATE_SOURCES else 99,
+                                  c["photo_id"]))
+    items = filtered[:limit]
+    return jsonify({"candidates": items, "count": len(items), "total": len(filtered),
+                    "all_total": len(all_candidates), "scanned": scanned, "limit": limit,
+                    "source": source, "counts": counts})
+
+
+@bp.route("/api/photos/date-candidates/apply", methods=["POST"])
+def api_photo_date_candidates_apply():
+    """체크한 날짜 후보만 photos.taken_at 에 반영 (관리자 전용).
+    body: {items: [{photo_id, date, source?}]} 또는 [{photo_id, date, source?}] 목록.
+    - 이미 촬영일이 있는 사진·이미지가 아닌 사진·살아 있는 파일이 없는 사진은 건너뜁니다 (덮어쓰지 않음).
+    - 반영한 사진마다 photo_history 에 date_changed 이벤트를 남깁니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    raw = request.get_json(silent=True)
+    if isinstance(raw, dict):
+        raw_items = raw.get("items") if "items" in raw else raw.get("candidates")
+    elif isinstance(raw, list):
+        raw_items = raw
+    else:
+        raw_items = None
+    if not isinstance(raw_items, list) or not raw_items:
+        return jsonify({"error": "반영할 [{photo_id, date}] 목록을 보내 주세요"}), 400
+    if len(raw_items) > DATE_CANDIDATE_APPLY_MAX:
+        return jsonify({"error": f"한 번에 최대 {DATE_CANDIDATE_APPLY_MAX}장까지 반영할 수 있습니다"}), 400
+    parsed, seen = [], set()
+    for item in raw_items:
+        if not isinstance(item, dict):
+            return jsonify({"error": "각 항목은 {photo_id, date} 형식이어야 합니다"}), 400
+        raw_id = item.get("photo_id", item.get("id"))
+        if isinstance(raw_id, bool) or not isinstance(raw_id, (int, str)):
+            return jsonify({"error": "photo_id 가 필요합니다"}), 400
+        try:
+            photo_id = int(raw_id)
+        except (TypeError, ValueError):
+            return jsonify({"error": "photo_id 는 숫자여야 합니다"}), 400
+        raw_date = item.get("date", item.get("candidate_date", item.get("taken_at")))
+        try:
+            date_value = _parse_date_candidate_value(raw_date)
+        except ValueError as exc:
+            return jsonify({"error": str(exc), "photo_id": photo_id}), 400
+        source = str(item.get("source") or "").strip()
+        if source not in DATE_CANDIDATE_SOURCES:
+            source = None
+        if photo_id in seen:
+            continue
+        seen.add(photo_id)
+        parsed.append({"photo_id": photo_id, "date": date_value, "source": source})
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        def write_candidates():
+            applied, skipped = [], []
+            for it in parsed:
+                pid = it["photo_id"]
+                row = conn.execute(
+                    "SELECT id, sha256, taken_at, COALESCE(media_type, 'image') AS media_type "
+                    "FROM photos WHERE id = ?", (pid,)).fetchone()
+                if row is None:
+                    skipped.append({"photo_id": pid, "reason": "not_found"})
+                    continue
+                if row["taken_at"] is not None and str(row["taken_at"]).strip() != "":
+                    skipped.append({"photo_id": pid, "reason": "already_has_taken_at",
+                                    "taken_at": row["taken_at"]})
+                    continue
+                if row["media_type"] != "image":
+                    skipped.append({"photo_id": pid, "reason": "not_image"})
+                    continue
+                live = conn.execute(
+                    "SELECT 1 FROM photo_files f WHERE f.photo_id = ? AND COALESCE(f.missing, 0) = 0 LIMIT 1",
+                    (pid,)).fetchone()
+                if live is None:
+                    skipped.append({"photo_id": pid, "reason": "no_live_file"})
+                    continue
+                source = it["source"]
+                if not source:
+                    grouped, _ = _date_candidate_grouped_rows(conn, photo_ids=[pid])
+                    inferred = _date_candidate_from_group(grouped[pid]) if pid in grouped else None
+                    source = inferred["source"] if inferred else "후보"
+                cur = conn.execute(
+                    "UPDATE photos SET taken_at = ? WHERE id = ? "
+                    "AND (taken_at IS NULL OR TRIM(taken_at) = '') "
+                    "AND COALESCE(media_type, 'image') = 'image'", (it["date"], pid))
+                if not cur.rowcount:
+                    skipped.append({"photo_id": pid, "reason": "not_eligible"})
+                    continue
+                detail = f"{DATE_CANDIDATE_HISTORY_PREFIX} ({source}: {it['date']})"
+                pix.record_photo_history(conn, pid, "date_changed", actor="관리자", detail=detail)
+                applied.append({"photo_id": pid, "taken_at": it["date"], "source": source,
+                                "detail": detail})
+            conn.commit()
+            return applied, skipped
+
+        applied, skipped = with_db_retry(conn, write_candidates, immediate=True)
+        _invalidate_caches()
+        return jsonify({"success": True, "applied": applied, "applied_count": len(applied),
+                        "skipped": skipped, "skipped_count": len(skipped)})
+    finally:
+        conn.close()
+
+
 def _visible_live_ids(conn):
     return {r[0] for r in conn.execute(
         f"""SELECT p.id FROM photos p WHERE {_visibility_clause()}
