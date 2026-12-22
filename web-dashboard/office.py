@@ -187,6 +187,15 @@ def _tail_line(path, size=8192, limit=40):
     return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
 
 
+def invalidate_disk_cache():
+    """디스크 구성이 바뀌었을 때(Backup 디스크 설정 저장·디스크 제어) 디스크 줄 캐시를 즉시 비웁니다.
+
+    backup.py 가 설정 저장 직후 호출합니다 (office 가 backup 을 import 하므로 backup 에서는 늦게 import).
+    """
+    _medium["at"] = 0.0
+    _cache["at"] = 0.0
+
+
 def _medium_connected():
     """사진 매체(Data 디스크)가 하나라도 연결돼 있는지 (15초 캐시). Backup 디스크는 세지 않습니다."""
     if time.time() - _medium["at"] > 15:
@@ -318,8 +327,7 @@ def api_disk_control():
     except disks.DiskError as exc:
         return jsonify({"error": str(exc)}), 409
     finally:
-        _medium["at"] = 0.0
-        _cache["at"] = 0.0
+        invalidate_disk_cache()
         photos.forget_mounts()
     return jsonify({"success": True, "state": disks.state(m)[0]})
 

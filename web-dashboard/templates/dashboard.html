@@ -1007,9 +1007,11 @@
     .tab-heading-title-only { padding-bottom: 0; }
     .tab-heading-title-only h2 { margin-bottom: 0; }
 
-    /* Settings 탭 그룹 제목 (🩺 상태·운영 / 🔄 수집·자동화 / 🔐 관리자 전용) */
-    .settings-group-title {
-      margin: 26px 30px 10px;
+    /* ===== Settings 탭: 카드형 그리드 개편 (desktop 2열 · mobile 1열) ===== */
+    #tab-settings .settings-groups { padding: 4px 30px 34px; }
+    #tab-settings .settings-group + .settings-group { margin-top: 28px; }
+    #tab-settings .settings-group-title {
+      margin: 0 0 14px;
       padding: 0 0 8px;
       border-bottom: 2px solid #e2e8f0;
       font-size: 16px;
@@ -1017,10 +1019,90 @@
       color: #1f2937;
       letter-spacing: -0.01em;
     }
-    #tab-settings > .settings-group-title:first-of-type { margin-top: 12px; }
-    #tab-settings .settings-subheading { padding: 4px 30px 2px; }
-    #tab-settings .settings-subheading h3 { font-size: 15px; color: #334155; }
-    #tab-settings .settings-subheading p { margin-top: 2px; }
+    #tab-settings .settings-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+      align-items: start;
+    }
+    #tab-settings .settings-card {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      background: #fff;
+      border: 1px solid var(--border-subtle);
+      border-radius: 14px;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 12px 26px -20px rgba(15, 23, 42, 0.30);
+    }
+    #tab-settings .settings-card-wide { grid-column: 1 / -1; }
+    #tab-settings .settings-card-head {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 16px 18px 12px;
+      border-bottom: 1px solid #eef2f7;
+    }
+    #tab-settings .settings-card-icon {
+      flex: none;
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 18px;
+      line-height: 1;
+      background: #eef2ff;
+      border: 1px solid #e0e7ff;
+    }
+    #tab-settings .settings-card-title { min-width: 0; }
+    #tab-settings .settings-card-title h3 { margin: 0; font-size: 15px; font-weight: 800; color: #0f172a; line-height: 1.35; }
+    #tab-settings .settings-card-title p { margin: 3px 0 0; font-size: 12.5px; color: #64748b; line-height: 1.45; }
+    #tab-settings .settings-card-body { padding: 16px 18px 18px; min-width: 0; }
+    #tab-settings .settings-card-body > :first-child { margin-top: 0; }
+    #tab-settings .settings-card-body > :last-child { margin-bottom: 0; }
+    /* 카드 안으로 들어간 기존 패널: 바깥 여백·테두리·배경은 카드가 맡고 안쪽 내용만 남깁니다 */
+    #tab-settings .settings-card-body > .git-info,
+    #tab-settings .settings-card-body > .pi-metrics-card,
+    #tab-settings .settings-card-body > .health-grid,
+    #tab-settings .settings-card-body > .backup-panel,
+    #tab-settings .settings-card-body > .wol-panel,
+    #tab-settings .settings-card-body > .usb-panel,
+    #tab-settings .settings-card-body > .overflow-panel,
+    #tab-settings .settings-card-body > .voc-panel,
+    #tab-settings .settings-card-body > .user-admin-panel,
+    #tab-settings .settings-card-body > .gemini-usage-panel,
+    #tab-settings .settings-card-body > .controls {
+      margin: 0;
+      padding: 0;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+      box-shadow: none;
+    }
+    #tab-settings .settings-card-body > .git-info { gap: 8px; }
+    #tab-settings .settings-card-body > .controls { border-bottom: 0; }
+    #tab-settings .settings-card-body > .health-toolbar { padding: 0 0 12px; }
+    #tab-settings .settings-card-body > .health-grid { gap: 12px; }
+    #tab-settings .settings-card-body > .service-log-panel { margin: 12px 0 0; }
+    #tab-settings .settings-card-body > .gemini-usage-panel > summary { font-size: 13.5px; }
+    #tab-settings .settings-card-body > .gemini-usage-panel[open] > summary { margin-bottom: 4px; }
+
+    /* Settings 탭: 👥 얼굴 인식 로컬 엔진 (Pi · buffalo_l) 카드 */
+    .settings-face-local { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+    .settings-face-local-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; width: 100%; }
+    .settings-face-local-badge { display: inline-flex; align-items: center; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; background: #f1f5f9; color: #475569; white-space: nowrap; }
+    .settings-face-local-badge.ok { background: #dcfce7; color: #166534; }
+    .settings-face-local-badge.installing { background: #e0f2fe; color: #075985; }
+    .settings-face-local-badge.warn { background: #fef3c7; color: #92400e; }
+    .settings-face-local-badge.failed { background: #fee2e2; color: #991b1b; }
+    .settings-face-local-install { padding: 7px 12px; border-radius: 8px; border: 1px solid #c7d2fe; background: #eef2ff; color: #3730a3; font-size: 12.5px; font-weight: 700; cursor: pointer; }
+    .settings-face-local-install:hover { background: #e0e7ff; }
+    .settings-face-local-install:disabled { opacity: 0.55; cursor: not-allowed; }
+    .settings-face-local-note { margin: 0; font-size: 12.5px; line-height: 1.5; color: #64748b; }
+    .settings-face-local-log { width: 100%; box-sizing: border-box; margin: 0; padding: 8px 10px; max-height: 180px; overflow: auto; background: #0f172a; color: #e2e8f0; font-size: 11px; line-height: 1.45; border-radius: 8px; white-space: pre-wrap; word-break: break-all; }
+    .settings-face-local-log[hidden] { display: none; }
+    .settings-face-local-foot { margin-top: 2px; }
 
     /* Dashboard 탭 🌡️ Pi 카드 아래: 메타 + 그래프는 설정에서 보기 링크 */
     .pi-home-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
@@ -2447,16 +2529,27 @@
       #photoMainPanel .photo-mobile-bar #photoPickBtn.active { background: #4f46e5; color: #fff; border-color: #4f46e5; }
 
       /* Settings 탭 상단: 마지막 검사 한 줄 + 버튼 두 개를 한 줄에 나란히 슬림하게 */
-      #tab-settings .health-toolbar { flex-direction: column; align-items: stretch; gap: 8px; padding: 8px 12px 6px; }
+      /* Settings 탭 카드형 그리드: 모바일 1열 */
+      #tab-settings .settings-groups { padding: 0 12px 24px; }
+      #tab-settings .settings-group + .settings-group { margin-top: 20px; }
+      #tab-settings .settings-group-title { margin: 0 0 10px; font-size: 15px; }
+      #tab-settings .settings-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+      #tab-settings .settings-card-wide { grid-column: auto; }
+      #tab-settings .settings-card-head { padding: 12px 14px 10px; gap: 8px; }
+      #tab-settings .settings-card-icon { width: 30px; height: 30px; font-size: 16px; border-radius: 9px; }
+      #tab-settings .settings-card-title h3 { font-size: 14px; }
+      #tab-settings .settings-card-title p { font-size: 12px; }
+      #tab-settings .settings-card-body { padding: 12px 14px 14px; }
+      #tab-settings .health-toolbar { flex-direction: column; align-items: stretch; gap: 8px; padding: 0 0 8px; }
       #tab-settings .health-toolbar > span { font-size: 12px; line-height: 1.3; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       #tab-settings .health-toolbar .health-toolbar-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
       #tab-settings .health-toolbar .health-toolbar-actions button { width: 100%; min-width: 0; padding: 8px 6px; font-size: 13px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-radius: 8px; }
       /* Settings 탭 🌡️ 라즈베리파이 온도 · 쓰로틀: 좁은 화면에서는 두 그래프를 위아래로 */
-      #tab-settings .pi-metrics-card { margin: 0 12px 14px; padding: 12px; }
+      #tab-settings .pi-metrics-card { margin: 0; padding: 0; }
       #tab-settings .pi-charts { grid-template-columns: minmax(0, 1fr); gap: 10px; }
       .pi-chart-block canvas { max-height: 170px; }
       /* Settings 탭 ⚡ PC 깨우기: 좁은 화면에서 여백·고급 설정·버튼을 1/2열로 정리 */
-      #tab-settings .wol-panel { margin: 0 12px 20px; padding: 12px; }
+      #tab-settings .wol-panel { margin: 0; padding: 0; }
       #tab-settings .wol-panel .wol-state { margin-left: 0; flex-basis: 100%; white-space: normal; }
       #tab-settings .wol-field input { max-width: none; font-size: 16px; }   /* iOS 는 16px 미만 입력칸에 포커스하면 화면을 확대합니다 */
       #tab-settings .wol-advanced-grid { grid-template-columns: 1fr 1fr; gap: 8px; }
@@ -2464,7 +2557,7 @@
       #tab-settings .wol-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
       #tab-settings .wol-actions button { width: 100%; min-width: 0; padding: 9px 6px; font-size: 13px; white-space: nowrap; }
       /* Settings 탭 📱 iPhone USB 자동 복사: 좁은 화면에서 한 줄씩 */
-      #tab-settings .usb-panel { margin: 0 12px 20px; padding: 12px; }
+      #tab-settings .usb-panel { margin: 0; padding: 0; }
       #tab-settings .usb-top .usb-sync { margin-left: 0; width: 100%; }
       #tab-settings .usb-device-grid { grid-template-columns: 1fr; }
       #tab-settings .usb-device-grid input[type="text"] { font-size: 16px; }   /* iOS 는 16px 미만 입력칸에 포커스하면 화면을 확대합니다 */
@@ -2472,7 +2565,7 @@
       #tab-settings .usb-device-actions button { width: 100%; min-width: 0; padding: 8px 4px; font-size: 12px; white-space: nowrap; }
       #tab-settings .usb-udid { margin-left: 0; }
       /* Settings 탭 💾 저장공간 부족 임시 저장: 좁은 화면에서 한 줄씩 */
-      #tab-settings .overflow-panel { margin: 0 12px 20px; padding: 12px; }
+      #tab-settings .overflow-panel { margin: 0; padding: 0; }
       #tab-settings .overflow-field input { max-width: none; font-size: 16px; }   /* iOS 는 16px 미만 입력칸에 포커스하면 화면을 확대합니다 */
       #tab-settings .overflow-min-field input { max-width: 140px; }
       #tab-settings .overflow-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
@@ -2487,16 +2580,9 @@
       .calendar-panel { padding: 12px 10px 14px; }
       .stats { padding: 14px 12px; gap: 10px; }
       .chart-container { padding: 14px 12px 20px; }
-      #tab-settings .settings-group-title { margin: 20px 12px 8px; }
-      #tab-settings .settings-subheading { padding: 2px 12px 0; }
-      #tab-settings .git-info { padding: 2px 12px 6px; }
-      #tab-settings .health-grid { padding: 0 12px 16px; gap: 10px; }
-      #tab-settings .service-log-panel { margin: 0 12px 20px; }
-      #tab-settings .backup-panel { margin: 0 12px 20px; }
+      #tab-settings .health-grid { gap: 10px; }
       #tab-settings .backup-config-grid { grid-template-columns: 1fr; }
       #tab-settings .backup-config-grid input, #tab-settings .backup-config-grid select { font-size: 16px; }   /* iOS 는 16px 미만 입력칸에 포커스하면 화면을 확대합니다 */
-      #tab-settings .user-admin-panel,
-      #tab-settings .gemini-usage-panel { margin: 8px 12px 12px; }
       .photo-manage-head { padding: 14px 12px 0; }
       #tab-photo-manage .photo-panel { padding: 10px 12px 24px; }
       .hide-candidates-panel { margin: 0 10px 12px; padding: 10px 12px; }
@@ -3197,355 +3283,512 @@
         <h2>설정</h2>
         <p>서버 상태, 자동화 수집, 계정 및 운영 설정을 관리합니다.</p>
       </div>
-      <h3 class="settings-group-title">🩺 상태 · 운영</h3>
-      <div class="git-info" id="gitInfo" data-server-git="{{ (server_git or {}) | tojson | forceescape }}">
-        <span class="git-label">서버 버전</span>
-        <code class="git-hash" id="gitHash">…</code>
-        <span class="git-branch" id="gitBranch" hidden></span>
-        <span class="git-meta" id="gitMeta">커밋 정보를 읽는 중...</span>
-        <span class="git-warn" id="gitWarn" hidden></span>
-        {% if is_admin_user %}
-        <button type="button" class="git-warn-restart" id="gitWarnRestartBtn" onclick="restartDashboardServer(this)" hidden title="새 커밋으로 대시보드 서버를 재시작합니다 (관리자)">🔄 서버 재시작</button>
-        <button type="button" class="restart-server-btn" id="restartServerBtn" onclick="restartDashboardServer(this)" title="대시보드 서버(myagent-dashboard)를 재시작합니다 (관리자)">🔄 서버 재시작</button>
-        <span class="restart-server-status" id="restartServerStatus" role="status"></span>
-        {% endif %}
-      </div>
-      <div class="tab-heading settings-subheading">
-        <h3>서비스 상태</h3>
-        <p>서버와 연결된 서비스의 상태를 점검하고, 라즈베리파이 온도·쓰로틀·전압·전력 그래프를 봅니다.</p>
-      </div>
-      <div class="health-toolbar">
-        <span id="healthCheckedAt">아직 검사하지 않았습니다.</span>
-        <div class="health-toolbar-actions">
-          <button type="button" onclick="loadHealth()">상태 점검</button>
-          <button type="button" onclick="openServiceLog('google_drive', 'Google Drive')" class="btn-secondary">📄 상태 / Drive 로그</button>
-        </div>
-      </div>
-      <div class="pi-metrics-card" id="piMetricsCard">
-        <div class="pi-metrics-head">
-          <h3>🌡️ 라즈베리파이 온도 · 쓰로틀</h3>
-          <div class="pi-metrics-badges">
-            <span class="pi-badge" id="piTempBadge">측정 중...</span>
-            <span class="pi-badge" id="piThrottleBadge">측정 중...</span>
-            <span class="pi-badge" id="piCpuBadge">CPU —</span>
-            <span class="pi-badge" id="piIowaitBadge">I/O 대기 —</span>
-            <span class="pi-badge" id="piMemBadge">메모리 —</span>
-            <span class="pi-badge" id="piNetBadge">네트 —</span>
-            <span class="pi-badge" id="piDiskBadge">디스크 —</span>
-            <span class="pi-badge" id="piVoltBadge">전압 —</span>
-            <span class="pi-badge" id="piPowerBadge">전력 —</span>
-          </div>
-        </div>
-        <div class="pi-flags" id="piFlags" hidden></div>
-        <div class="pi-metrics-empty" id="piMetricsEmpty" hidden></div>
-        <div class="pi-range" role="group" aria-label="그래프 구간"><button type="button" data-hours="1" onclick="setPiRange(1)">1시간</button><button type="button" data-hours="3" onclick="setPiRange(3)">3시간</button><button type="button" data-hours="6" onclick="setPiRange(6)">6시간</button><button type="button" data-hours="12" onclick="setPiRange(12)">12시간</button><button type="button" data-hours="24" onclick="setPiRange(24)">24시간</button></div>
-        <div class="pi-charts" id="piCharts">
-          <div class="pi-chart-block">
-            <div class="pi-chart-label">CPU 온도 (°C) · 사용률 (%)</div>
-            <canvas id="piTempChart"></canvas>
-          </div>
-          <div class="pi-chart-block">
-            <div class="pi-chart-label">네트워크 대역폭 (RX / TX KB/s)</div>
-            <canvas id="piNetChart"></canvas>
-          </div>
-          <div class="pi-chart-block">
-            <div class="pi-chart-label">디스크 I/O (Read / Write MB/s)</div>
-            <canvas id="piDiskChart"></canvas>
-          </div>
-          <div class="pi-chart-block">
-            <div class="pi-chart-label">쓰로틀 여부 (0 정상 · 1 제한/저전압)</div>
-            <canvas id="piThrottleChart"></canvas>
-          </div>
-          <div class="pi-chart-block pi-chart-wide" id="piPowerBlock">
-            <div class="pi-chart-label">전력 · 입력 전압 (W · V)</div>
-            <canvas id="piPowerChart"></canvas>
-          </div>
-        </div>
-        <div class="pi-power-empty" id="piPowerNote" hidden></div>
-        <div class="pi-metrics-meta" id="piMetricsMeta">60초 간격</div>
-      </div>
-      <div class="health-grid" id="healthGrid">
-        <div class="loading">Settings 탭을 열면 상태를 검사합니다.</div>
-      </div>
-      <div class="service-log-panel" id="serviceLogPanel" style="display:none;">
-        <div class="service-log-header">
-          <span id="serviceLogTitle">서비스 로그</span>
-          <div class="service-log-controls">
-            <button type="button" onclick="changeServiceLogLines(80)">80줄</button>
-            <button type="button" onclick="changeServiceLogLines(120)">120줄</button>
-            <button type="button" onclick="changeServiceLogLines(250)">250줄</button>
-            <button type="button" onclick="refreshServiceLog()" class="btn-primary">새로고침</button>
-            <button type="button" onclick="closeServiceLog()" class="btn-secondary">닫기</button>
-          </div>
-        </div>
-        <pre class="service-log-body" id="serviceLogBody">로그를 불러오는 중...</pre>
-      </div>
-      <h3 class="settings-group-title">🔄 수집 · 자동화</h3>
-      <div class="tab-heading" style="padding-top:8px;">
-        <h3>크롤링</h3>
-        <p>콘텐츠 수집을 실행하고 진행 로그를 확인합니다.</p>
-      </div>
-      <div class="controls">
-        <div id="crawlStatusBanner" class="status-banner">
-          <span id="crawlStatusText">크롤링 상태를 확인하는 중...</span>
-        </div>
-        <button id="crawlActionBtn" onclick="showCrawlModal()">🔄 크롤링 실행</button>
-        <div id="crawlProgressPanel" class="crawl-progress-panel">
-          <div class="crawl-progress-title">
-            <span id="crawlProgressTitle">크롤링 진행 상황</span>
-            <button type="button" class="crawl-progress-toggle" id="crawlProgressToggle" onclick="toggleCrawlProgress()">접기</button>
-          </div>
-          <div class="crawl-progress-log" id="crawlProgressLog">아직 실행 이력이 없습니다.</div>
-        </div>
-      </div>
-      {% if is_admin_user %}
-      <div class="tab-heading" style="padding-top:8px;">
-        <h3>Drive 백업</h3>
-        <p>글·비공개 글·DB·글 이미지를 매일 Google Drive에 올립니다. 복원은 여기서 직접 할 때만 합니다.</p>
-      </div>
-      <div class="backup-panel" id="backupPanel">
-        <div class="backup-top"><div id="backupStatus">불러오는 중...</div>
-          <div><button type="button" id="backupRun" data-act="run">☁️ 지금 백업</button>
-            <button type="button" id="backupRefresh" class="sub-btn" data-act="refresh">목록 새로고침</button></div></div>
-        <div id="backupNote" class="sub" role="status"></div>
-        <details><summary>백업에서 복원하기</summary><div id="backupRestore"></div></details>
-        <details id="backupConfigBox">
-          <summary>⚙️ 백업 드라이브 설정</summary>
-          <div class="backup-config-body">
-            <div class="backup-config-grid">
-              <label class="backup-config-wide" for="backupRemote">Google Drive 경로 (rclone remote)
-                <input type="text" id="backupRemote" placeholder="gdrive:[Projects]/myAgent_archive" autocomplete="off" autocapitalize="none" spellcheck="false">
-                <span class="sub">리모트 이름:폴더 경로 형식입니다. 공백·..·위험한 문자는 쓸 수 없습니다.</span>
-              </label>
-              <label for="backupRemoteList">현재 rclone 리모트 (읽기 전용 목록)
-                <select id="backupRemoteList"></select>
-                <span class="sub" id="backupRemoteListHint">고르면 경로의 리모트 이름만 바꿔 끼웁니다.</span>
-              </label>
-              <label for="backupKeepDays">_history 보관 일수 (1~365)
-                <input type="number" id="backupKeepDays" min="1" max="365" step="1" inputmode="numeric">
-              </label>
-              <label for="backupKeepSafety">복원 전 안전 사본 보관 개수 (1~20)
-                <input type="number" id="backupKeepSafety" min="1" max="20" step="1" inputmode="numeric">
-              </label>
-              <label for="backupShrinkLimit">급감 보호 비율 (0.1~1.0)
-                <input type="number" id="backupShrinkLimit" min="0.1" max="1" step="0.05" inputmode="decimal">
-                <span class="sub">지난 백업의 이 비율보다 크게 줄면 실수로 보고 멈춥니다 (기본 0.7).</span>
-              </label>
-              <label for="backupPhoneQuiet">아이폰 전송 종료 대기 (분, 0~120)
-                <input type="number" id="backupPhoneQuiet" min="0" max="120" step="1" inputmode="numeric">
-                <span class="sub">마지막 아이폰 사진이 들어온 지 이만큼 지나면 자동 백업을 시작합니다 (기본 5).</span>
-              </label>
-            </div>
-            <label class="backup-config-check" for="backupEnabled"><input type="checkbox" id="backupEnabled"> 매일 자동 백업 켜기 (끄면 backup --auto 만 정상 스킵합니다)</label>
-            <div class="backup-config-section">
-              <h4>💽 외장 Backup 디스크 설정</h4>
-              <div class="backup-config-grid">
-                <label for="backupDiskLabel">디스크 이름(표시 라벨)
-                  <input type="text" id="backupDiskLabel" placeholder="Backup" autocomplete="off">
-                </label>
-                <label for="backupDiskPath">마운트 경로
-                  <input type="text" id="backupDiskPath" placeholder="/mnt/backup" autocomplete="off" autocapitalize="none" spellcheck="false">
-                </label>
-                <label for="backupDiskUuid">파일시스템 UUID (선택)
-                  <input type="text" id="backupDiskUuid" placeholder="디스크 UUID" autocomplete="off" autocapitalize="none" spellcheck="false">
-                  <span class="sub">비우면 경로만으로 연결 상태를 봅니다. 설정값만 저장하며 디스크를 포맷·마운트하지 않습니다.</span>
-                </label>
-              </div>
-              <div class="backup-config-actions">
-                <button type="button" id="backupDiskBrowseBtn" class="sub-btn">📁 /mnt 탐색</button>
-                <span class="sub">/mnt 아래 폴더·마운트된 드라이브를 읽기 전용으로 둘러보고 고릅니다. (마운트·포맷·삭제 없음)</span>
-              </div>
-              <div class="disk-browse" id="backupDiskBrowse" hidden>
-                <div class="disk-browse-bar">
-                  <button type="button" id="backupDiskBrowseUp" class="sub-btn">⬆ 상위</button>
-                  <code id="backupDiskBrowsePath">/mnt</code>
-                  <button type="button" id="backupDiskBrowseRefresh" class="sub-btn">🔄 새로고침</button>
+      <div class="settings-groups">
+
+        <!-- 🩺 상태 · 운영 -->
+        <section class="settings-group" aria-labelledby="settingsGroupOpsTitle">
+          <h3 class="settings-group-title" id="settingsGroupOpsTitle">🩺 상태 · 운영</h3>
+          <div class="settings-grid">
+
+            <!-- 서버 버전 · 재시작 -->
+            <article class="settings-card" id="settingsCardServer">
+              <header class="settings-card-head">
+                <span class="settings-card-icon" aria-hidden="true">🧾</span>
+                <div class="settings-card-title">
+                  <h3>서버 버전 · 재시작</h3>
+                  <p>지금 대시보드에 배포된 커밋을 확인하고, 새 커밋이 있으면 서버를 다시 시작합니다.</p>
                 </div>
-                <div id="backupDiskBrowseNote" class="sub" role="status"></div>
-                <ul id="backupDiskBrowseList" class="disk-browse-list"></ul>
+              </header>
+              <div class="settings-card-body">
+                <div class="git-info" id="gitInfo" data-server-git="{{ (server_git or {}) | tojson | forceescape }}">
+                  <span class="git-label">서버 버전</span>
+                  <code class="git-hash" id="gitHash">…</code>
+                  <span class="git-branch" id="gitBranch" hidden></span>
+                  <span class="git-meta" id="gitMeta">커밋 정보를 읽는 중...</span>
+                  <span class="git-warn" id="gitWarn" hidden></span>
+                  {% if is_admin_user %}
+                  <button type="button" class="git-warn-restart" id="gitWarnRestartBtn" onclick="restartDashboardServer(this)" hidden title="새 커밋으로 대시보드 서버를 재시작합니다 (관리자)">🔄 서버 재시작</button>
+                  <button type="button" class="restart-server-btn" id="restartServerBtn" onclick="restartDashboardServer(this)" title="대시보드 서버(myagent-dashboard)를 재시작합니다 (관리자)">🔄 서버 재시작</button>
+                  <span class="restart-server-status" id="restartServerStatus" role="status"></span>
+                  {% endif %}
+                </div>
               </div>
-            </div>
-            <div class="backup-config-actions">
-              <button type="button" id="backupConfigSaveBtn">💾 설정 저장</button>
-              <button type="button" id="backupConfigReloadBtn" class="sub-btn">🔄 다시 불러오기</button>
-            </div>
-            <div id="backupConfigNote" class="sub" role="status"></div>
-          </div>
-        </details>
-      </div>
-      <div class="tab-heading" style="padding-top:8px;">
-        <h3>🌐 외부 접속 알림</h3>
-        <p>외부(공인 IP)에서 들어온 접속 시도를 모아 두었다가 1분마다 텔레그램으로 요약 1통만 보냅니다.</p>
-      </div>
-      <div class="backup-panel ext-alert-panel" id="externalAlertPanel">
-        <label class="backup-config-check" for="extAlertEnabled"><input type="checkbox" id="extAlertEnabled"> 외부 접속 알림 켜기</label>
-        <div class="backup-config-grid">
-          <label for="extAlertInterval">알림 주기 (초, 10~3600)
-            <input type="number" id="extAlertInterval" min="10" max="3600" step="1" inputmode="numeric">
-          </label>
-          <label for="extAlertMode">알림 모드
-            <select id="extAlertMode">
-              <option value="unauth_only">미인증·차단만 (권장)</option>
-              <option value="all_external">모든 외부 요청</option>
-            </select>
-            <span class="sub">미인증·차단만: 로그인하지 않았거나 401·403·404로 막힌 외부 요청만 알립니다.</span>
-          </label>
-        </div>
-        <div class="backup-config-actions">
-          <button type="button" id="extAlertSaveBtn">💾 저장</button>
-          <button type="button" id="extAlertReloadBtn" class="sub-btn">🔄 다시 불러오기</button>
-        </div>
-        <div id="extAlertNote" class="sub" role="status"></div>
-      </div>
-      {% endif %}
-      <div class="tab-heading" style="padding-top:8px;">
-        <h3>⚡ PC 깨우기 (Wake-on-LAN)</h3>
-        <p>사진 분석 중 LLM PC가 잠들면 매직 패킷을 보내 깨우고, 살아나면 하던 요청을 자동으로 다시 보냅니다.</p>
-      </div>
-      <div class="wol-panel" id="wolPanel">
-        <div class="wol-top">
-          <label class="wol-toggle" for="wolEnabled"><input type="checkbox" id="wolEnabled"> 자동 깨우기 켜기</label>
-          <span id="wolState" class="wol-state">불러오는 중...</span>
-        </div>
-        <label class="wol-field" for="wolMac">PC MAC 주소
-          <input type="text" id="wolMac" placeholder="AA:BB:CC:DD:EE:FF" autocomplete="off" autocapitalize="characters" spellcheck="false">
-          <span class="sub">예: AA:BB:CC:DD:EE:FF · AA-BB-CC-DD-EE-FF · aabb.ccdd.eeff · aabbccddeeff (비우고 저장하면 해제)</span>
-        </label>
-        <details class="wol-advanced">
-          <summary>고급 설정</summary>
-          <div class="wol-advanced-grid">
-            <label for="wolBroadcast">브로드캐스트<input type="text" id="wolBroadcast" placeholder="255.255.255.255" autocomplete="off" spellcheck="false"></label>
-            <label for="wolPort">포트<input type="number" id="wolPort" min="1" max="65535" placeholder="9" inputmode="numeric"></label>
-            <label for="wolWait">대기 시간(초)<input type="number" id="wolWait" min="0" max="600" placeholder="45" inputmode="numeric"></label>
-          </div>
-        </details>
-        <div class="wol-actions">
-          <button type="button" id="wolSaveBtn" class="wol-save">💾 저장</button>
-          <button type="button" id="wolWakeBtn" class="wol-wake">⚡ 지금 깨우기</button>
-        </div>
-        <div id="wolNote" class="sub" role="status"></div>
-      </div>
-      {% if is_admin_user %}
-      <div class="tab-heading" style="padding-top:8px;">
-        <h3>📱 iPhone USB 자동 복사</h3>
-        <p>아이폰을 USB로 연결하면 새 사진·동영상만 골라 Data 디스크로 자동 복사합니다. 기기마다 UDID로 구분해 별칭·저장 폴더·자동 복사를 따로 정합니다.</p>
-      </div>
-      <div class="usb-panel" id="iphoneUsbPanel">
-        <div class="usb-top">
-          <span id="usbBadge" class="usb-badge">확인 중...</span>
-          <label class="usb-toggle" for="usbEnabled"><input type="checkbox" id="usbEnabled"> USB 자동 복사 켜기</label>
-          <label class="usb-toggle" for="usbAutoDefault"><input type="checkbox" id="usbAutoDefault"> 새 기기 자동 복사</label>
-          <button type="button" id="usbSyncAllBtn" class="usb-sync" disabled>🔄 지금 전체 복사</button>
-        </div>
-        <div id="usbInstallHint" class="usb-hint" style="display:none;"></div>
-        <div id="usbStatusLine" class="sub" role="status"></div>
-        <div id="usbDevices" class="usb-devices"><p class="sub">불러오는 중...</p></div>
-        <div id="usbNote" class="sub" role="status"></div>
-        <details class="usb-recent">
-          <summary>최근 기록</summary>
-          <ul id="usbRecent"><li class="sub">최근 기록이 없습니다.</li></ul>
-        </details>
-      </div>
-      <div class="tab-heading" style="padding-top:8px;">
-        <h3>💾 저장공간 부족 임시 저장 (오버플로)</h3>
-        <p>사진 매체의 여유 공간이 기준 아래로 떨어지면 보조 드라이브에 먼저 저장하고, 공간이 생기면 원래 매체로 자동으로 옮깁니다.</p>
-      </div>
-      <div class="overflow-panel" id="storageOverflowPanel">
-        <div class="overflow-top">
-          <span id="overflowBadge" class="overflow-badge">확인 중...</span>
-          <label class="overflow-toggle" for="overflowEnabled"><input type="checkbox" id="overflowEnabled"> 임시 저장 켜기</label>
-          <label class="overflow-toggle" for="overflowAutoMigrate"><input type="checkbox" id="overflowAutoMigrate"> 공간이 생기면 자동으로 옮기기</label>
-        </div>
-        <label class="overflow-field" for="overflowDir">임시 저장 경로 (보조 드라이브)
-          <input type="text" id="overflowDir" placeholder="/mnt/backup/myagent-staging" autocomplete="off" autocapitalize="none" spellcheck="false">
-          <span class="sub">보조 드라이브의 빈 폴더 경로를 적어 주세요. 비우고 저장하면 해제됩니다.</span>
-        </label>
-        <label class="overflow-field overflow-min-field" for="overflowMinFree">최소 여유 공간 (GB)
-          <input type="number" id="overflowMinFree" min="0" max="100000" step="0.5" value="5" inputmode="decimal">
-          <span class="sub">원래 매체의 여유가 이 값 아래로 떨어지면 임시 저장합니다 (기본 5GB).</span>
-        </label>
-        <div class="overflow-actions">
-          <button type="button" id="overflowSaveBtn" class="overflow-save">💾 저장</button>
-          <button type="button" id="overflowMigrateBtn" class="overflow-migrate">지금 옮기기</button>
-          <button type="button" id="overflowRefreshBtn" class="sub-btn">🔄 새로고침</button>
-        </div>
-        <div id="overflowStatusLine" class="overflow-status" role="status">불러오는 중...</div>
-        <div id="overflowNote" class="sub" role="status"></div>
-        <details class="overflow-recent">
-          <summary>임시 저장·이동 기록</summary>
-          <ul id="overflowItems"><li class="sub">기록이 없습니다.</li></ul>
-        </details>
-      </div>
-      {% endif %}
+            </article>
 
-      <h3 class="settings-group-title">💬 개선 요청 (VOC)</h3>
-      <div class="tab-heading" style="padding-top:8px;">
-        <h3>💬 VOC / 개선 요청</h3>
-        <p>버그나 개선 아이디어를 남기면 GitHub 저장소에 Issue로 자동 등록됩니다.</p>
-      </div>
-      <div class="voc-panel" id="vocPanel">
-        <div class="voc-top">
-          <span id="vocStatusLine" class="voc-status" role="status">불러오는 중...</span>
-          <button type="button" id="vocNewBtn" class="voc-new-btn" onclick="openVocModal()">✏️ 새 VOC 작성</button>
-          <button type="button" id="vocRefreshBtn" class="voc-refresh-btn" onclick="loadVocList()">🔄 새로고침</button>
-        </div>
-        <div id="vocList" class="voc-list"><p class="sub">불러오는 중...</p></div>
+            <!-- 서비스 상태 (Health Check) -->
+            <article class="settings-card" id="settingsCardHealth">
+              <header class="settings-card-head">
+                <span class="settings-card-icon" aria-hidden="true">🩺</span>
+                <div class="settings-card-title">
+                  <h3>서비스 상태</h3>
+                  <p>서버와 연결된 서비스의 상태를 점검하고, 서비스 로그를 확인합니다.</p>
+                </div>
+              </header>
+              <div class="settings-card-body">
+                <div class="health-toolbar">
+                  <span id="healthCheckedAt">아직 검사하지 않았습니다.</span>
+                  <div class="health-toolbar-actions">
+                    <button type="button" onclick="loadHealth()">상태 점검</button>
+                    <button type="button" onclick="openServiceLog('google_drive', 'Google Drive')" class="btn-secondary">📄 상태 / Drive 로그</button>
+                  </div>
+                </div>
+                <div class="health-grid" id="healthGrid">
+                  <div class="loading">Settings 탭을 열면 상태를 검사합니다.</div>
+                </div>
+                <div class="service-log-panel" id="serviceLogPanel" style="display:none;">
+                  <div class="service-log-header">
+                    <span id="serviceLogTitle">서비스 로그</span>
+                    <div class="service-log-controls">
+                      <button type="button" onclick="changeServiceLogLines(80)">80줄</button>
+                      <button type="button" onclick="changeServiceLogLines(120)">120줄</button>
+                      <button type="button" onclick="changeServiceLogLines(250)">250줄</button>
+                      <button type="button" onclick="refreshServiceLog()" class="btn-primary">새로고침</button>
+                      <button type="button" onclick="closeServiceLog()" class="btn-secondary">닫기</button>
+                    </div>
+                  </div>
+                  <pre class="service-log-body" id="serviceLogBody">로그를 불러오는 중...</pre>
+                </div>
+              </div>
+            </article>
+
+            <!-- 라즈베리파이 모니터링 (2칸 전체) -->
+            <article class="settings-card settings-card-wide" id="settingsCardPiMetrics">
+              <header class="settings-card-head">
+                <span class="settings-card-icon" aria-hidden="true">🌡️</span>
+                <div class="settings-card-title">
+                  <h3>🌡️ 라즈베리파이 온도 · 쓰로틀</h3>
+                  <p>라즈베리파이의 온도·쓰로틀·CPU·메모리·네트워크·디스크 I/O·입력 전압·전력을 60초 간격 그래프로 봅니다.</p>
+                </div>
+              </header>
+              <div class="settings-card-body">
+                <div class="pi-metrics-card" id="piMetricsCard">
+                  <div class="pi-metrics-head">
+                    <h3>실시간 상태</h3>
+                    <div class="pi-metrics-badges">
+                      <span class="pi-badge" id="piTempBadge">측정 중...</span>
+                      <span class="pi-badge" id="piThrottleBadge">측정 중...</span>
+                      <span class="pi-badge" id="piCpuBadge">CPU —</span>
+                      <span class="pi-badge" id="piIowaitBadge">I/O 대기 —</span>
+                      <span class="pi-badge" id="piMemBadge">메모리 —</span>
+                      <span class="pi-badge" id="piNetBadge">네트 —</span>
+                      <span class="pi-badge" id="piDiskBadge">디스크 —</span>
+                      <span class="pi-badge" id="piVoltBadge">전압 —</span>
+                      <span class="pi-badge" id="piPowerBadge">전력 —</span>
+                    </div>
+                  </div>
+                  <div class="pi-flags" id="piFlags" hidden></div>
+                  <div class="pi-metrics-empty" id="piMetricsEmpty" hidden></div>
+                  <div class="pi-range" role="group" aria-label="그래프 구간"><button type="button" data-hours="1" onclick="setPiRange(1)">1시간</button><button type="button" data-hours="3" onclick="setPiRange(3)">3시간</button><button type="button" data-hours="6" onclick="setPiRange(6)">6시간</button><button type="button" data-hours="12" onclick="setPiRange(12)">12시간</button><button type="button" data-hours="24" onclick="setPiRange(24)">24시간</button></div>
+                  <div class="pi-charts" id="piCharts">
+                    <div class="pi-chart-block">
+                      <div class="pi-chart-label">CPU 온도 (°C) · 사용률 (%)</div>
+                      <canvas id="piTempChart"></canvas>
+                    </div>
+                    <div class="pi-chart-block">
+                      <div class="pi-chart-label">네트워크 대역폭 (RX / TX KB/s)</div>
+                      <canvas id="piNetChart"></canvas>
+                    </div>
+                    <div class="pi-chart-block">
+                      <div class="pi-chart-label">디스크 I/O (Read / Write MB/s)</div>
+                      <canvas id="piDiskChart"></canvas>
+                    </div>
+                    <div class="pi-chart-block">
+                      <div class="pi-chart-label">쓰로틀 여부 (0 정상 · 1 제한/저전압)</div>
+                      <canvas id="piThrottleChart"></canvas>
+                    </div>
+                    <div class="pi-chart-block pi-chart-wide" id="piPowerBlock">
+                      <div class="pi-chart-label">전력 · 입력 전압 (W · V)</div>
+                      <canvas id="piPowerChart"></canvas>
+                    </div>
+                  </div>
+                  <div class="pi-power-empty" id="piPowerNote" hidden></div>
+                  <div class="pi-metrics-meta" id="piMetricsMeta">60초 간격</div>
+                </div>
+              </div>
+            </article>
+
+            <!-- 자동화 수집 · 크롤링 -->
+            <article class="settings-card" id="settingsCardCrawl">
+              <header class="settings-card-head">
+                <span class="settings-card-icon" aria-hidden="true">🔄</span>
+                <div class="settings-card-title">
+                  <h3>자동화 수집 · 크롤링</h3>
+                  <p>콘텐츠 수집을 실행하고 진행 로그를 확인합니다.</p>
+                </div>
+              </header>
+              <div class="settings-card-body">
+                <div class="controls">
+                  <div id="crawlStatusBanner" class="status-banner">
+                    <span id="crawlStatusText">크롤링 상태를 확인하는 중...</span>
+                  </div>
+                  <button id="crawlActionBtn" onclick="showCrawlModal()">🔄 크롤링 실행</button>
+                  <div id="crawlProgressPanel" class="crawl-progress-panel">
+                    <div class="crawl-progress-title">
+                      <span id="crawlProgressTitle">크롤링 진행 상황</span>
+                      <button type="button" class="crawl-progress-toggle" id="crawlProgressToggle" onclick="toggleCrawlProgress()">접기</button>
+                    </div>
+                    <div class="crawl-progress-log" id="crawlProgressLog">아직 실행 이력이 없습니다.</div>
+                  </div>
+                </div>
+              </div>
+            </article>
+
+            <!-- ⚡ PC 깨우기 (Wake-on-LAN) -->
+            <article class="settings-card" id="settingsCardWol">
+              <header class="settings-card-head">
+                <span class="settings-card-icon" aria-hidden="true">⚡</span>
+                <div class="settings-card-title">
+                  <h3>⚡ PC 깨우기 (Wake-on-LAN)</h3>
+                  <p>사진 분석 중 LLM PC가 잠들면 매직 패킷을 보내 깨우고, 살아나면 하던 요청을 자동으로 다시 보냅니다.</p>
+                </div>
+              </header>
+              <div class="settings-card-body">
+                <div class="wol-panel" id="wolPanel">
+                  <div class="wol-top">
+                    <label class="wol-toggle" for="wolEnabled"><input type="checkbox" id="wolEnabled"> 자동 깨우기 켜기</label>
+                    <span id="wolState" class="wol-state">불러오는 중...</span>
+                  </div>
+                  <label class="wol-field" for="wolMac">PC MAC 주소
+                    <input type="text" id="wolMac" placeholder="AA:BB:CC:DD:EE:FF" autocomplete="off" autocapitalize="characters" spellcheck="false">
+                    <span class="sub">예: AA:BB:CC:DD:EE:FF · AA-BB-CC-DD-EE-FF · aabb.ccdd.eeff · aabbccddeeff (비우고 저장하면 해제)</span>
+                  </label>
+                  <details class="wol-advanced">
+                    <summary>고급 설정</summary>
+                    <div class="wol-advanced-grid">
+                      <label for="wolBroadcast">브로드캐스트<input type="text" id="wolBroadcast" placeholder="255.255.255.255" autocomplete="off" spellcheck="false"></label>
+                      <label for="wolPort">포트<input type="number" id="wolPort" min="1" max="65535" placeholder="9" inputmode="numeric"></label>
+                      <label for="wolWait">대기 시간(초)<input type="number" id="wolWait" min="0" max="600" placeholder="45" inputmode="numeric"></label>
+                    </div>
+                  </details>
+                  <div class="wol-actions">
+                    <button type="button" id="wolSaveBtn" class="wol-save">💾 저장</button>
+                    <button type="button" id="wolWakeBtn" class="wol-wake">⚡ 지금 깨우기</button>
+                  </div>
+                  <div id="wolNote" class="sub" role="status"></div>
+                </div>
+              </div>
+            </article>
+
+          </div>
+        </section>
+
+        <!-- 💬 개선 요청 (VOC) -->
+        <section class="settings-group" aria-labelledby="settingsGroupVocTitle">
+          <h3 class="settings-group-title" id="settingsGroupVocTitle">💬 개선 요청 (VOC)</h3>
+          <div class="settings-grid">
+            <article class="settings-card settings-card-wide" id="settingsCardVoc">
+              <header class="settings-card-head">
+                <span class="settings-card-icon" aria-hidden="true">💬</span>
+                <div class="settings-card-title">
+                  <h3>💬 VOC / 개선 요청</h3>
+                  <p>버그나 개선 아이디어를 남기면 GitHub 저장소에 Issue로 자동 등록됩니다.</p>
+                </div>
+              </header>
+              <div class="settings-card-body">
+                <div class="voc-panel" id="vocPanel">
+                  <div class="voc-top">
+                    <span id="vocStatusLine" class="voc-status" role="status">불러오는 중...</span>
+                    <button type="button" id="vocNewBtn" class="voc-new-btn" onclick="openVocModal()">✏️ 새 VOC 작성</button>
+                    <button type="button" id="vocRefreshBtn" class="voc-refresh-btn" onclick="loadVocList()">🔄 새로고침</button>
+                  </div>
+                  <div id="vocList" class="voc-list"><p class="sub">불러오는 중...</p></div>
+                  {% if is_admin_user %}
+                  <div class="voc-config" id="vocConfigBox">
+                    <h4>⚙️ GitHub 이슈 연동 설정 <span class="voc-admin-only">관리자 전용</span></h4>
+                    <div class="voc-config-grid">
+                      <label for="vocRepoInput">대상 저장소 (owner/repo)
+                        <input type="text" id="vocRepoInput" placeholder="boyinblue/myAgent" autocomplete="off" autocapitalize="none" spellcheck="false">
+                      </label>
+                      <label class="voc-toggle" for="vocEnabledInput"><input type="checkbox" id="vocEnabledInput"> VOC 등록 시 GitHub 이슈 자동 생성</label>
+                      <label for="vocTokenInput">GitHub 토큰 (선택 — 비우면 기존 토큰 유지)
+                        <input type="password" id="vocTokenInput" placeholder="새 토큰을 입력할 때만 채우세요" autocomplete="new-password" spellcheck="false">
+                      </label>
+                    </div>
+                    <div class="voc-config-status">
+                      <span id="vocTokenBadge" class="voc-badge">확인 중...</span>
+                      <span id="vocGhBadge" class="voc-badge">확인 중...</span>
+                      <label class="voc-clear-token" for="vocClearToken"><input type="checkbox" id="vocClearToken"> 저장된 토큰 삭제</label>
+                    </div>
+                    <div class="voc-config-actions">
+                      <button type="button" id="vocConfigSaveBtn" class="voc-save-btn">💾 설정 저장</button>
+                    </div>
+                    <div id="vocConfigNote" class="sub" role="status"></div>
+                  </div>
+                  {% endif %}
+                </div>
+              </div>
+            </article>
+          </div>
+        </section>
+
         {% if is_admin_user %}
-        <div class="voc-config" id="vocConfigBox">
-          <h4>⚙️ GitHub 이슈 연동 설정 <span class="voc-admin-only">관리자 전용</span></h4>
-          <div class="voc-config-grid">
-            <label for="vocRepoInput">대상 저장소 (owner/repo)
-              <input type="text" id="vocRepoInput" placeholder="boyinblue/myAgent" autocomplete="off" autocapitalize="none" spellcheck="false">
-            </label>
-            <label class="voc-toggle" for="vocEnabledInput"><input type="checkbox" id="vocEnabledInput"> VOC 등록 시 GitHub 이슈 자동 생성</label>
-            <label for="vocTokenInput">GitHub 토큰 (선택 — 비우면 기존 토큰 유지)
-              <input type="password" id="vocTokenInput" placeholder="새 토큰을 입력할 때만 채우세요" autocomplete="new-password" spellcheck="false">
-            </label>
+        <!-- 🔐 관리자 전용 -->
+        <section class="settings-group" aria-labelledby="settingsGroupAdminTitle">
+          <h3 class="settings-group-title" id="settingsGroupAdminTitle">🔐 관리자 전용</h3>
+          <div class="settings-grid">
+
+            <!-- Drive 백업 · 복원 & ⚙️ 백업 드라이브 설정 -->
+            <article class="settings-card settings-card-wide" id="settingsCardBackup">
+              <header class="settings-card-head">
+                <span class="settings-card-icon" aria-hidden="true">☁️</span>
+                <div class="settings-card-title">
+                  <h3>Drive 백업</h3>
+                  <p>글·비공개 글·DB·글 이미지를 매일 Google Drive에 올립니다. 복원은 여기서 직접 할 때만 합니다.</p>
+                </div>
+              </header>
+              <div class="settings-card-body">
+                <div class="backup-panel" id="backupPanel">
+                  <div class="backup-top"><div id="backupStatus">불러오는 중...</div>
+                    <div><button type="button" id="backupRun" data-act="run">☁️ 지금 백업</button>
+                      <button type="button" id="backupRefresh" class="sub-btn" data-act="refresh">목록 새로고침</button></div></div>
+                  <div id="backupNote" class="sub" role="status"></div>
+                  <details><summary>백업에서 복원하기</summary><div id="backupRestore"></div></details>
+                  <details id="backupConfigBox">
+                    <summary>⚙️ 백업 드라이브 설정</summary>
+                    <div class="backup-config-body">
+                      <div class="backup-config-grid">
+                        <label class="backup-config-wide" for="backupRemote">Google Drive 경로 (rclone remote)
+                          <input type="text" id="backupRemote" placeholder="gdrive:[Projects]/myAgent_archive" autocomplete="off" autocapitalize="none" spellcheck="false">
+                          <span class="sub">리모트 이름:폴더 경로 형식입니다. 공백·..·위험한 문자는 쓸 수 없습니다.</span>
+                        </label>
+                        <label for="backupRemoteList">현재 rclone 리모트 (읽기 전용 목록)
+                          <select id="backupRemoteList"></select>
+                          <span class="sub" id="backupRemoteListHint">고르면 경로의 리모트 이름만 바꿔 끼웁니다.</span>
+                        </label>
+                        <label for="backupKeepDays">_history 보관 일수 (1~365)
+                          <input type="number" id="backupKeepDays" min="1" max="365" step="1" inputmode="numeric">
+                        </label>
+                        <label for="backupKeepSafety">복원 전 안전 사본 보관 개수 (1~20)
+                          <input type="number" id="backupKeepSafety" min="1" max="20" step="1" inputmode="numeric">
+                        </label>
+                        <label for="backupShrinkLimit">급감 보호 비율 (0.1~1.0)
+                          <input type="number" id="backupShrinkLimit" min="0.1" max="1" step="0.05" inputmode="decimal">
+                          <span class="sub">지난 백업의 이 비율보다 크게 줄면 실수로 보고 멈춥니다 (기본 0.7).</span>
+                        </label>
+                        <label for="backupPhoneQuiet">아이폰 전송 종료 대기 (분, 0~120)
+                          <input type="number" id="backupPhoneQuiet" min="0" max="120" step="1" inputmode="numeric">
+                          <span class="sub">마지막 아이폰 사진이 들어온 지 이만큼 지나면 자동 백업을 시작합니다 (기본 5).</span>
+                        </label>
+                      </div>
+                      <label class="backup-config-check" for="backupEnabled"><input type="checkbox" id="backupEnabled"> 매일 자동 백업 켜기 (끄면 backup --auto 만 정상 스킵합니다)</label>
+                      <div class="backup-config-section">
+                        <h4>💽 외장 Backup 디스크 설정</h4>
+                        <div class="backup-config-grid">
+                          <label for="backupDiskLabel">디스크 이름(표시 라벨)
+                            <input type="text" id="backupDiskLabel" placeholder="Backup" autocomplete="off">
+                          </label>
+                          <label for="backupDiskPath">마운트 경로
+                            <input type="text" id="backupDiskPath" placeholder="/mnt/backup" autocomplete="off" autocapitalize="none" spellcheck="false">
+                          </label>
+                          <label for="backupDiskUuid">파일시스템 UUID (선택)
+                            <input type="text" id="backupDiskUuid" placeholder="디스크 UUID" autocomplete="off" autocapitalize="none" spellcheck="false">
+                            <span class="sub">비우면 경로만으로 연결 상태를 봅니다. 설정값만 저장하며 디스크를 포맷·마운트하지 않습니다.</span>
+                          </label>
+                        </div>
+                        <div class="backup-config-actions">
+                          <button type="button" id="backupDiskBrowseBtn" class="sub-btn">📁 /mnt 탐색</button>
+                          <span class="sub">/mnt 아래 폴더·마운트된 드라이브를 읽기 전용으로 둘러보고 고릅니다. (마운트·포맷·삭제 없음)</span>
+                        </div>
+                        <div class="disk-browse" id="backupDiskBrowse" hidden>
+                          <div class="disk-browse-bar">
+                            <button type="button" id="backupDiskBrowseUp" class="sub-btn">⬆ 상위</button>
+                            <code id="backupDiskBrowsePath">/mnt</code>
+                            <button type="button" id="backupDiskBrowseRefresh" class="sub-btn">🔄 새로고침</button>
+                          </div>
+                          <div id="backupDiskBrowseNote" class="sub" role="status"></div>
+                          <ul id="backupDiskBrowseList" class="disk-browse-list"></ul>
+                        </div>
+                      </div>
+                      <div class="backup-config-actions">
+                        <button type="button" id="backupConfigSaveBtn">💾 설정 저장</button>
+                        <button type="button" id="backupConfigReloadBtn" class="sub-btn">🔄 다시 불러오기</button>
+                      </div>
+                      <div id="backupConfigNote" class="sub" role="status"></div>
+                    </div>
+                  </details>
+                </div>
+              </div>
+            </article>
+
+            <!-- 🌐 외부 접속 알림 -->
+            <article class="settings-card" id="settingsCardExtAlert">
+              <header class="settings-card-head">
+                <span class="settings-card-icon" aria-hidden="true">🌐</span>
+                <div class="settings-card-title">
+                  <h3>🌐 외부 접속 알림</h3>
+                  <p>외부(공인 IP)에서 들어온 접속 시도를 모아 두었다가 1분마다 텔레그램으로 요약 1통만 보냅니다.</p>
+                </div>
+              </header>
+              <div class="settings-card-body">
+                <div class="backup-panel ext-alert-panel" id="externalAlertPanel">
+                  <label class="backup-config-check" for="extAlertEnabled"><input type="checkbox" id="extAlertEnabled"> 외부 접속 알림 켜기</label>
+                  <div class="backup-config-grid">
+                    <label for="extAlertInterval">알림 주기 (초, 10~3600)
+                      <input type="number" id="extAlertInterval" min="10" max="3600" step="1" inputmode="numeric">
+                    </label>
+                    <label for="extAlertMode">알림 모드
+                      <select id="extAlertMode">
+                        <option value="unauth_only">미인증·차단만 (권장)</option>
+                        <option value="all_external">모든 외부 요청</option>
+                      </select>
+                      <span class="sub">미인증·차단만: 로그인하지 않았거나 401·403·404로 막힌 외부 요청만 알립니다.</span>
+                    </label>
+                  </div>
+                  <div class="backup-config-actions">
+                    <button type="button" id="extAlertSaveBtn">💾 저장</button>
+                    <button type="button" id="extAlertReloadBtn" class="sub-btn">🔄 다시 불러오기</button>
+                  </div>
+                  <div id="extAlertNote" class="sub" role="status"></div>
+                </div>
+              </div>
+            </article>
+
+            <!-- 👥 얼굴 인식 로컬 엔진 (Pi · buffalo_l) -->
+            <article class="settings-card" id="settingsCardFaceLocal">
+              <header class="settings-card-head">
+                <span class="settings-card-icon" aria-hidden="true">🧠</span>
+                <div class="settings-card-title">
+                  <h3>👥 얼굴 인식 로컬 엔진 (Pi · buffalo_l)</h3>
+                  <p>PC(llm-dashboard)가 꺼져 있을 때 라즈베리파이 CPU로 얼굴을 검출하는 폴백 엔진의 설치 상태입니다.</p>
+                </div>
+              </header>
+              <div class="settings-card-body">
+                <div class="settings-face-local" id="settingsFaceLocalCard">
+                  <div class="settings-face-local-head">
+                    <span class="settings-face-local-badge" id="settingsFaceLocalBadge">확인 중…</span>
+                    <button type="button" id="settingsFaceLocalInstallBtn" class="settings-face-local-install" onclick="installFaceLocalEngine()" style="display:none;" title="PC(llm-dashboard)가 꺼져 있을 때 라즈베리파이 CPU로 얼굴을 검출할 수 있게 onnxruntime·insightface를 설치합니다">📦 Pi 로컬 엔진 설치</button>
+                  </div>
+                  <p class="settings-face-local-note" id="settingsFaceLocalNote">설치 상태를 확인하는 중입니다.</p>
+                  <pre class="settings-face-local-log" id="settingsFaceLocalLog" hidden></pre>
+                  <div class="settings-face-local-foot">
+                    <button type="button" class="health-link" onclick="switchTab('photo-manage')" title="사진 → 사진 관리 → 인물 라벨링 화면으로 이동합니다">🛠 사진 관리 인물 라벨링으로 이동 →</button>
+                  </div>
+                </div>
+              </div>
+            </article>
+
+            <!-- 👥 사용자 계정 관리 -->
+            <article class="settings-card settings-card-wide" id="settingsCardUserAdmin">
+              <header class="settings-card-head">
+                <span class="settings-card-icon" aria-hidden="true">👥</span>
+                <div class="settings-card-title">
+                  <h3>👥 사용자 계정 관리</h3>
+                  <p>대시보드에 로그인할 수 있는 계정을 만들고 관리합니다. 비밀번호는 단방향 해시로만 저장되며 화면·저장소에 남지 않습니다.</p>
+                </div>
+              </header>
+              <div class="settings-card-body">
+                <div class="user-admin-panel" id="userAdminPanel">
+                  <form id="userCreateForm" class="user-create-form" autocomplete="off" novalidate>
+                    <input type="text" id="newUserUsername" name="new_username" placeholder="아이디 (2~32자, 영문·숫자·._-)" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="32" required>
+                    <input type="text" id="newUserDisplayName" name="new_display_name" placeholder="표시 이름 (선택)" autocomplete="off" maxlength="64">
+                    <input type="password" id="newUserPassword" name="new_password" placeholder="비밀번호 (6자 이상)" autocomplete="new-password" minlength="6" required>
+                    <select id="newUserRole" name="new_role" title="역할" aria-label="역할">
+                      <option value="user">일반</option>
+                      <option value="admin">관리자</option>
+                    </select>
+                    <button type="submit" id="newUserSubmit">➕ 계정 추가</button>
+                  </form>
+                  <div id="userAdminNote" class="user-admin-note" role="status"></div>
+                  <div id="userAdminList" class="user-admin-list"><p class="user-admin-empty">불러오는 중...</p></div>
+                </div>
+              </div>
+            </article>
+
+            <!-- 📊 Gemini API 사용 히스토리 -->
+            <article class="settings-card" id="settingsCardGemini">
+              <header class="settings-card-head">
+                <span class="settings-card-icon" aria-hidden="true">📊</span>
+                <div class="settings-card-title">
+                  <h3>📊 Gemini API 사용 히스토리</h3>
+                  <p>최근 30일 동안의 Gemini API 호출 수·토큰·상태를 기능별로 살펴봅니다.</p>
+                </div>
+              </header>
+              <div class="settings-card-body">
+                <details class="gemini-usage-panel" id="geminiUsageBox" ontoggle="onGeminiUsageToggle(this)">
+                  <summary>최근 30일 사용 기록 펼치기</summary>
+                  <div class="gemini-usage-toolbar">
+                    <span id="geminiUsageSummary" class="sub">펼치면 최근 30일 사용 기록을 불러옵니다.</span>
+                    <button type="button" class="sub-btn" id="geminiUsageRefreshBtn" onclick="loadGeminiUsage()">🔄 새로고침</button>
+                  </div>
+                  <div id="geminiUsageByFeature" class="gemini-usage-pills"></div>
+                  <div id="geminiUsageTableWrap" class="gemini-usage-table-wrap"></div>
+                </details>
+              </div>
+            </article>
+
+            <!-- 💾 저장공간 부족 임시 저장 (오버플로) -->
+            <article class="settings-card" id="settingsCardOverflow">
+              <header class="settings-card-head">
+                <span class="settings-card-icon" aria-hidden="true">💾</span>
+                <div class="settings-card-title">
+                  <h3>💾 저장공간 부족 임시 저장 (오버플로)</h3>
+                  <p>사진 매체의 여유 공간이 기준 아래로 떨어지면 보조 드라이브에 먼저 저장하고, 공간이 생기면 원래 매체로 자동으로 옮깁니다.</p>
+                </div>
+              </header>
+              <div class="settings-card-body">
+                <div class="overflow-panel" id="storageOverflowPanel">
+                  <div class="overflow-top">
+                    <span id="overflowBadge" class="overflow-badge">확인 중...</span>
+                    <label class="overflow-toggle" for="overflowEnabled"><input type="checkbox" id="overflowEnabled"> 임시 저장 켜기</label>
+                    <label class="overflow-toggle" for="overflowAutoMigrate"><input type="checkbox" id="overflowAutoMigrate"> 공간이 생기면 자동으로 옮기기</label>
+                  </div>
+                  <label class="overflow-field" for="overflowDir">임시 저장 경로 (보조 드라이브)
+                    <input type="text" id="overflowDir" placeholder="/mnt/backup/myagent-staging" autocomplete="off" autocapitalize="none" spellcheck="false">
+                    <span class="sub">보조 드라이브의 빈 폴더 경로를 적어 주세요. 비우고 저장하면 해제됩니다.</span>
+                  </label>
+                  <label class="overflow-field overflow-min-field" for="overflowMinFree">최소 여유 공간 (GB)
+                    <input type="number" id="overflowMinFree" min="0" max="100000" step="0.5" value="5" inputmode="decimal">
+                    <span class="sub">원래 매체의 여유가 이 값 아래로 떨어지면 임시 저장합니다 (기본 5GB).</span>
+                  </label>
+                  <div class="overflow-actions">
+                    <button type="button" id="overflowSaveBtn" class="overflow-save">💾 저장</button>
+                    <button type="button" id="overflowMigrateBtn" class="overflow-migrate">지금 옮기기</button>
+                    <button type="button" id="overflowRefreshBtn" class="sub-btn">🔄 새로고침</button>
+                  </div>
+                  <div id="overflowStatusLine" class="overflow-status" role="status">불러오는 중...</div>
+                  <div id="overflowNote" class="sub" role="status"></div>
+                  <details class="overflow-recent">
+                    <summary>임시 저장·이동 기록</summary>
+                    <ul id="overflowItems"><li class="sub">기록이 없습니다.</li></ul>
+                  </details>
+                </div>
+              </div>
+            </article>
+
+            <!-- 📱 iPhone USB 자동 복사 (2칸 전체) -->
+            <article class="settings-card settings-card-wide" id="settingsCardUsb">
+              <header class="settings-card-head">
+                <span class="settings-card-icon" aria-hidden="true">📱</span>
+                <div class="settings-card-title">
+                  <h3>📱 iPhone USB 자동 복사</h3>
+                  <p>아이폰을 USB로 연결하면 새 사진·동영상만 골라 Data 디스크로 자동 복사합니다. 기기마다 UDID로 구분해 별칭·저장 폴더·자동 복사를 따로 정합니다.</p>
+                </div>
+              </header>
+              <div class="settings-card-body">
+                <div class="usb-panel" id="iphoneUsbPanel">
+                  <div class="usb-top">
+                    <span id="usbBadge" class="usb-badge">확인 중...</span>
+                    <label class="usb-toggle" for="usbEnabled"><input type="checkbox" id="usbEnabled"> USB 자동 복사 켜기</label>
+                    <label class="usb-toggle" for="usbAutoDefault"><input type="checkbox" id="usbAutoDefault"> 새 기기 자동 복사</label>
+                    <button type="button" id="usbSyncAllBtn" class="usb-sync" disabled>🔄 지금 전체 복사</button>
+                  </div>
+                  <div id="usbInstallHint" class="usb-hint" style="display:none;"></div>
+                  <div id="usbStatusLine" class="sub" role="status"></div>
+                  <div id="usbDevices" class="usb-devices"><p class="sub">불러오는 중...</p></div>
+                  <div id="usbNote" class="sub" role="status"></div>
+                  <details class="usb-recent">
+                    <summary>최근 기록</summary>
+                    <ul id="usbRecent"><li class="sub">최근 기록이 없습니다.</li></ul>
+                  </details>
+                </div>
+              </div>
+            </article>
+
           </div>
-          <div class="voc-config-status">
-            <span id="vocTokenBadge" class="voc-badge">확인 중...</span>
-            <span id="vocGhBadge" class="voc-badge">확인 중...</span>
-            <label class="voc-clear-token" for="vocClearToken"><input type="checkbox" id="vocClearToken"> 저장된 토큰 삭제</label>
-          </div>
-          <div class="voc-config-actions">
-            <button type="button" id="vocConfigSaveBtn" class="voc-save-btn">💾 설정 저장</button>
-          </div>
-          <div id="vocConfigNote" class="sub" role="status"></div>
-        </div>
+        </section>
         {% endif %}
-      </div>
 
-      {% if is_admin_user %}
-      <h3 class="settings-group-title">🔐 관리자 전용</h3>
-      <div class="tab-heading" style="padding-top:8px;">
-        <h3>👥 사용자 계정 관리</h3>
-        <p>대시보드에 로그인할 수 있는 계정을 만들고 관리합니다. 비밀번호는 단방향 해시로만 저장되며 화면·저장소에 남지 않습니다.</p>
       </div>
-      <div class="user-admin-panel" id="userAdminPanel">
-        <form id="userCreateForm" class="user-create-form" autocomplete="off" novalidate>
-          <input type="text" id="newUserUsername" name="new_username" placeholder="아이디 (2~32자, 영문·숫자·._-)" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="32" required>
-          <input type="text" id="newUserDisplayName" name="new_display_name" placeholder="표시 이름 (선택)" autocomplete="off" maxlength="64">
-          <input type="password" id="newUserPassword" name="new_password" placeholder="비밀번호 (6자 이상)" autocomplete="new-password" minlength="6" required>
-          <select id="newUserRole" name="new_role" title="역할" aria-label="역할">
-            <option value="user">일반</option>
-            <option value="admin">관리자</option>
-          </select>
-          <button type="submit" id="newUserSubmit">➕ 계정 추가</button>
-        </form>
-        <div id="userAdminNote" class="user-admin-note" role="status"></div>
-        <div id="userAdminList" class="user-admin-list"><p class="user-admin-empty">불러오는 중...</p></div>
-      </div>
-      <details class="gemini-usage-panel" id="geminiUsageBox" ontoggle="onGeminiUsageToggle(this)">
-        <summary>📊 Gemini API 사용 히스토리</summary>
-        <div class="gemini-usage-toolbar">
-          <span id="geminiUsageSummary" class="sub">펼치면 최근 30일 사용 기록을 불러옵니다.</span>
-          <button type="button" class="sub-btn" id="geminiUsageRefreshBtn" onclick="loadGeminiUsage()">🔄 새로고침</button>
-        </div>
-        <div id="geminiUsageByFeature" class="gemini-usage-pills"></div>
-        <div id="geminiUsageTableWrap" class="gemini-usage-table-wrap"></div>
-      </details>
-      {% endif %}
-
     </section>
 
     <!-- 크롤링 모달 -->
@@ -3771,6 +4014,7 @@
       if (window.vocPanel) window.vocPanel.open();
       if (window.iphoneUsbPanel) window.iphoneUsbPanel.open();
       if (window.storageOverflowPanel) window.storageOverflowPanel.open();
+      if (document.getElementById('settingsFaceLocalBadge')) loadFaceLocalStatus();
       if (document.getElementById('userAdminPanel')) loadUsers();
     }
   }
@@ -11089,45 +11333,64 @@
     return '미설치';
   }
 
+  // 같은 상태를 '사진 관리 → 인물 라벨링'(#photoFacesLocalEngine)과 '설정 탭'(#settingsFaceLocalCard) 두 곳에 함께 그립니다
+  const FACE_LOCAL_TARGETS = [
+    { badge: 'photoFacesLocalBadge', btn: 'photoFacesLocalInstallBtn', note: 'photoFacesLocalNote', log: 'photoFacesLocalLog', badgeClass: 'photo-faces-local-badge' },
+    { badge: 'settingsFaceLocalBadge', btn: 'settingsFaceLocalInstallBtn', note: 'settingsFaceLocalNote', log: 'settingsFaceLocalLog', badgeClass: 'settings-face-local-badge' },
+  ];
+
   function renderFaceLocalStatus() {
     const st = faceLocalState.status;
-    const badge = document.getElementById('photoFacesLocalBadge');
-    const btn = document.getElementById('photoFacesLocalInstallBtn');
-    const note = document.getElementById('photoFacesLocalNote');
-    const logEl = document.getElementById('photoFacesLocalLog');
-    if (!badge) return;
+    const targets = [];
+    FACE_LOCAL_TARGETS.forEach((ids) => {
+      const badge = document.getElementById(ids.badge);
+      if (!badge) return;
+      targets.push({
+        badge: badge,
+        btn: document.getElementById(ids.btn),
+        note: document.getElementById(ids.note),
+        logEl: document.getElementById(ids.log),
+        badgeClass: ids.badgeClass,
+      });
+    });
+    if (!targets.length) return;
     if (!st) {
-      badge.textContent = '확인 중…';
-      if (btn) btn.style.display = 'none';
-      if (note) note.textContent = '';
-      if (logEl) logEl.hidden = true;
+      targets.forEach(({ badge, btn, note, logEl }) => {
+        badge.textContent = '확인 중…';
+        if (btn) btn.style.display = 'none';
+        if (note) note.textContent = '';
+        if (logEl) logEl.hidden = true;
+      });
       return;
     }
     const installing = st.status === 'installing';
-    badge.textContent = faceLocalBadgeText(st);
-    badge.className = 'photo-faces-local-badge ' + (installing ? 'installing' : (st.installed ? (st.enabled === false ? 'warn' : 'ok') : (st.status === 'failed' ? 'failed' : 'off')));
-    if (btn) {
-      btn.style.display = st.installed ? 'none' : '';
-      btn.disabled = installing;
-      btn.textContent = installing ? '설치 중…' : '📦 Pi 로컬 엔진 설치';
-    }
-    if (note) {
-      if (installing) note.textContent = '라즈베리파이에서 onnxruntime·insightface를 설치하고 있습니다. ARM64 빌드라 몇 분 걸릴 수 있어요.';
-      else if (st.installed) note.textContent = st.model_cached ? 'PC가 꺼져 있으면 Pi CPU로 얼굴 인식을 이어서 합니다.' : '첫 얼굴 스캔 때 buffalo_l 모델(약 300MB)을 내려받아 캐시합니다.';
-      else if (st.status === 'failed') note.textContent = '설치에 실패했습니다. 아래 로그를 확인하고 다시 시도해 주세요.';
-      else note.textContent = 'PC가 꺼져 있을 때도 얼굴 인식을 이어서 하려면 설치가 필요합니다. (약 300~500MB · ARM64 빌드로 몇 분 소요)';
-    }
+    const tone = installing ? 'installing' : (st.installed ? (st.enabled === false ? 'warn' : 'ok') : (st.status === 'failed' ? 'failed' : 'off'));
     const lines = (st.log_tail || []).slice(-40);
-    if (logEl) {
-      if (installing || (st.status === 'failed' && lines.length)) {
-        logEl.hidden = false;
-        logEl.textContent = lines.join('\n');
-        logEl.scrollTop = logEl.scrollHeight;
-      } else {
-        logEl.hidden = true;
-        logEl.textContent = '';
+    targets.forEach(({ badge, btn, note, logEl, badgeClass }) => {
+      badge.textContent = faceLocalBadgeText(st);
+      badge.className = badgeClass + ' ' + tone;
+      if (btn) {
+        btn.style.display = st.installed ? 'none' : '';
+        btn.disabled = installing;
+        btn.textContent = installing ? '설치 중…' : '📦 Pi 로컬 엔진 설치';
       }
-    }
+      if (note) {
+        if (installing) note.textContent = '라즈베리파이에서 onnxruntime·insightface를 설치하고 있습니다. ARM64 빌드라 몇 분 걸릴 수 있어요.';
+        else if (st.installed) note.textContent = st.model_cached ? 'PC가 꺼져 있으면 Pi CPU로 얼굴 인식을 이어서 합니다.' : '첫 얼굴 스캔 때 buffalo_l 모델(약 300MB)을 내려받아 캐시합니다.';
+        else if (st.status === 'failed') note.textContent = '설치에 실패했습니다. 아래 로그를 확인하고 다시 시도해 주세요.';
+        else note.textContent = 'PC가 꺼져 있을 때도 얼굴 인식을 이어서 하려면 설치가 필요합니다. (약 300~500MB · ARM64 빌드로 몇 분 소요)';
+      }
+      if (logEl) {
+        if (installing || (st.status === 'failed' && lines.length)) {
+          logEl.hidden = false;
+          logEl.textContent = lines.join('\n');
+          logEl.scrollTop = logEl.scrollHeight;
+        } else {
+          logEl.hidden = true;
+          logEl.textContent = '';
+        }
+      }
+    });
     if (installing) scheduleFaceLocalPoll(3000);
   }
 
@@ -11161,8 +11424,8 @@
     if (cur.status === 'installing') return;
     const ok = confirm('라즈베리파이에 얼굴 검출 로컬 엔진(onnxruntime · insightface)을 설치합니다.\n\n· 내려받기 약 300~500MB\n· ARM64에서 빌드하므로 몇 분 걸릴 수 있습니다\n· 설치 중에는 Pi의 다른 작업(동영상 변환 등)이 느려질 수 있습니다\n\n계속할까요?');
     if (!ok) return;
-    const btn = document.getElementById('photoFacesLocalInstallBtn');
-    if (btn) btn.disabled = true;
+    const btns = FACE_LOCAL_TARGETS.map((ids) => document.getElementById(ids.btn)).filter(Boolean);
+    btns.forEach((b) => { b.disabled = true; });
     try {
       const { resp, data } = await adminSend('/api/faces/local-engine/install', { method: 'POST' }, '로컬 엔진을 설치하려면 관리자 로그인이 필요합니다.');
       if (!resp.ok) throw new Error(data.error || resp.status);
@@ -11170,10 +11433,10 @@
       if (data.status === 'installed' && faceLocalState.status) faceLocalState.status.installed = true;
       renderFaceLocalStatus();
       if (data.status === 'installing') scheduleFaceLocalPoll(3000);
-      loadFaceStatus();
+      if (document.getElementById('photoFacesStatus')) loadFaceStatus();
     } catch (e) {
       alert('❌ ' + e.message);
-      if (btn) btn.disabled = false;
+      btns.forEach((b) => { b.disabled = false; });
     }
   }
 

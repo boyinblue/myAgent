@@ -55,6 +55,28 @@ def _run(*args):
     pix.run_background("myagent-drive-job", drive.LOG, [sys.executable, "-u", SCRIPT, *args])
 
 
+def _invalidate_office_disk_cache():
+    """Backup 디스크 설정이 바뀌면 대시보드 사무실의 디스크 줄 캐시를 바로 비웁니다.
+
+    office.py 가 이 모듈(backup)을 import 하므로 순환 import 를 피해 호출 시점에 늦게 import 합니다.
+    """
+    mod = sys.modules.get("office")
+    if mod is None:
+        try:
+            import office as mod
+        except Exception:
+            return
+    fn = getattr(mod, "invalidate_disk_cache", None)
+    if callable(fn):
+        fn()
+        return
+    try:
+        mod._medium["at"] = 0.0
+        mod._cache["at"] = 0.0
+    except Exception:
+        pass
+
+
 def _idle():
     if drive.current_status()["state"] == "running":
         raise drive.BackupError("이미 백업이나 복원이 진행 중입니다.")
@@ -127,6 +149,7 @@ def api_disks_config_put():
         disks.save_backup_config(body)
     except disks.DiskConfigError as exc:
         return jsonify({"error": str(exc), "code": "invalid_config"}), 400
+    _invalidate_office_disk_cache()
     return jsonify(disks.backup_config_view())
 
 

@@ -18,6 +18,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -31,6 +32,7 @@ import app as dashboard_app  # noqa: E402
 from _login_helper import login_viewer  # noqa: E402
 import disks  # noqa: E402
 import drive_backup as drive  # noqa: E402
+import office  # noqa: E402
 
 ADMIN_ERROR = "관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요."
 CONFIG_LABELS = {"remote": "Google Drive 경로", "keep_days": "보관 일수", "keep_safety": "안전 사본",
@@ -411,6 +413,61 @@ class DiskBackupConfigApiTest(BackupConfigTestBase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.get_json()["config"], {"label": "Backup", "path": "", "fs_uuid": ""})
         self.assertFalse(resp.get_json()["configured"])
+
+
+class DiskBackupConfigCacheInvalidationTest(BackupConfigTestBase):
+    """PUT /api/disks/config 성공 직후 대시보드 사무실의 디스크 줄 캐시(_medium·_cache)를 비워
+    저장 즉시 다음 /api/office 응답에 새 Backup 설정이 반영되는지 확인합니다."""
+
+    def setUp(self):
+        super().setUp()
+        self._saved_medium = dict(office._medium)
+        self._saved_cache = dict(office._cache)
+        self.addCleanup(self._restore_office_cache)
+
+    def _restore_office_cache(self):
+        office._medium.clear()
+        office._medium.update(self._saved_medium)
+        office._cache.clear()
+        office._cache.update(self._saved_cache)
+
+    def test_put_disks_config_clears_office_disk_cache_immediately(self):
+        self.make_admin(True)
+        office._medium.update({"at": time.time(), "ok": True,
+                               "storage": [{"role": "backup", "label": "옛 이름"}]})
+        office._cache.update({"at": time.time(), "data": {"stale": True, "storage": [{"role": "backup", "label": "옛 이름"}]}})
+        payload = {"label": "Backup HDD", "path": "/mnt/backup", "fs_uuid": ""}
+
+        resp = self.call("put", "/api/disks/config", json=payload)
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:200])
+        self.assertEqual(office._medium["at"], 0.0)
+        self.assertEqual(office._cache["at"], 0.0)
+
+        # 다음 /api/office 는 캐시를 건너뛰고 _collect 로 새 상태를 다시 모읍니다
+        fresh = {"staff": [], "storage": [{"role": "backup", "label": "Backup HDD"}], "handoffs": [], "uploads": {}}
+        with mock.patch.object(office, "_collect", return_value=fresh) as collect:
+            office_resp = self.call("get", "/api/office")
+        self.assertEqual(office_resp.status_code, 200)
+        collect.assert_called_once()
+        self.assertEqual(office_resp.get_json()["storage"][0]["label"], "Backup HDD")
+
+    def test_invalid_put_does_not_clear_office_disk_cache(self):
+        self.make_admin(True)
+        at = time.time()
+        office._medium.update({"at": at, "ok": True, "storage": []})
+        office._cache.update({"at": at, "data": {"keep": True}})
+        resp = self.call("put", "/api/disks/config", json={"path": "relative/path"})
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(office._medium["at"], at)
+        self.assertEqual(office._cache["at"], at)
+        self.assertEqual(office._cache["data"], {"keep": True})
+
+    def test_office_invalidate_helper_exists(self):
+        office._medium["at"] = 12.5
+        office._cache["at"] = 34.5
+        office.invalidate_disk_cache()
+        self.assertEqual(office._medium["at"], 0.0)
+        self.assertEqual(office._cache["at"], 0.0)
 
 
 class BackupConfigTemplateTest(unittest.TestCase):
