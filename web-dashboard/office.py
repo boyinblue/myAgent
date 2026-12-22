@@ -212,6 +212,9 @@ def _medium_connected():
         data = [_usage(m, i) for i, m in enumerate(cfg["media"])]
         _medium["ok"] = any(s["connected"] for s in data)
         _medium["storage"] = data + [_backup_usage(cfg.get("backup"))]
+        second = disks.load_backup2_config()
+        if second["path"]:   # 2차 백업 디스크는 설정했을 때만 보여 줍니다
+            _medium["storage"].append(_backup_usage(second, "MyPassport"))
         _medium["at"] = time.time()
     return _medium["ok"]
 
@@ -228,6 +231,7 @@ def _usage(m, index=0):
             "connected": pix.check_medium(m)[0], "total": None, "used": None, "free": None}
     info["state"], mount = disks.state(m)
     info["auto"] = mount["auto"]   # 안 쓰면 저절로 꺼지는 디스크
+    info["usb"] = disks.usb_link(m)
     if info["connected"]:
         try:
             info.update(disks.usage(m) or {})
@@ -236,11 +240,11 @@ def _usage(m, index=0):
     return info
 
 
-def _backup_usage(b):
+def _backup_usage(b, name="Backup"):
     """Backup 디스크 자리 (config.json 의 photo_index.backup: {"path", "fs_uuid"}).
     여기서는 연결 상태와 용량만 보여 줍니다. 실제 복사는 tools/disk_backup.py 가 매일 합니다."""
-    b = b or {}
-    info = {"name": "Backup", "label": (b.get("label") or "").strip() or "Backup", "role": "backup",
+    b = {**(b or {}), "name": name}   # name: 저절로 꺼지는 디스크의 용량을 저장해 두는 이름 (disks.usage)
+    info = {"name": name, "label": (b.get("label") or "").strip() or name, "role": "backup",
             "configured": bool((b.get("path") or "").strip()), "connected": False,
             "state": "unset", "auto": False, "total": None, "used": None, "free": None}
     if not info["configured"]:
@@ -248,7 +252,8 @@ def _backup_usage(b):
     try:
         info["state"], mount = disks.state(b)
         info["auto"] = mount["auto"]
-        info["connected"] = info["state"] == "on"
+        info["usb"] = disks.usb_link(b)
+        info["connected"] = info["state"] in ("on", "standby")
         if info["connected"]:
             info.update(disks.usage(b) or {})
     except OSError:
@@ -410,19 +415,30 @@ def _cloud(conn):
     if busy and detail:
         detail = f"Drive: {detail}"
     if _is_locked(disk_backup.LOCK, lambda: False):
-        busy, detail = True, " · ".join(filter(None, ("사진 디스크를 SD카드로 복사하는 중", detail)))
+        info = disk_backup.read_status()
+        second = info.get("state") == "done" and (info.get("second") or {}).get("state") == "running"
+        copying = "Backup 디스크를 2차 백업하는 중" if second else "사진 디스크를 SD카드로 복사하는 중"
+        busy, detail = True, " · ".join(filter(None, (copying, detail)))
     return busy, max(_mtime(drive_backup.STATUS), _mtime(disk_backup.STATUS)), detail
 
 
 def _disk_backup_view():
     """클라우드 팝업 카드: SD카드 백업의 마지막 결과. 기록만 running 이고 잠금이 없으면 도중에 꺼진 것입니다."""
     info = disk_backup.read_status()
-    view = {k: info.get(k) for k in ("state", "finished_at", "last_ok", "copied", "deleted", "free", "message")}
-    if _is_locked(disk_backup.LOCK, lambda: False):
+    keys = ("state", "finished_at", "last_ok", "copied", "deleted", "free", "message")
+    locked = _is_locked(disk_backup.LOCK, lambda: False)
+    view = {k: info.get(k) for k in keys}
+    second = {k: (info.get("second") or {}).get(k) for k in keys}
+    on_second = locked and view["state"] == "done" and second["state"] == "running"   # 1차는 이미 끝남
+    if locked and not on_second:
         view["state"] = "running"
-    elif view["state"] == "running":
-        view.update(state="failed", message="백업이 도중에 끊겼습니다")
+    for v, active in ((view, locked), (second, on_second)):
+        if not active and v["state"] == "running":
+            v.update(state="failed", message="백업이 도중에 끊겼습니다")
     view["configured"] = bool(disks.load_backup_config()["path"])
+    target = disks.load_backup2_config()
+    if target["path"]:
+        view["second"] = {**second, "configured": True, "label": target["label"]}
     return view
 
 

@@ -61,12 +61,13 @@ unmount() {
 
 # 공유 맨 위에는 디스크가 아니라 디스크 안 각 폴더로 가는 링크를 둡니다. 윈도우가 용량을 물어볼 때는 디스크에 닿지 않고,
 # 폴더를 열면 켜집니다. (마운트 지점 자체로 가는 링크는 꺼져 있을 때 열면 켜지지 않고 빈 폴더로 보임)
+# 2차 백업 폴더(myAgent_backup)는 PC 에서 실수로 지우지 않도록 링크를 만들지 않습니다.
 sync_links() {
   local share=/srv/mypassport-share item name link
   [ "$HDD" = 1 ] && [ -d "$share" ] && mounted || return 0
   for item in "$MP"/*; do
     name=${item##*/}
-    case "$name" in '*'|'$RECYCLE.BIN'|'System Volume Information') continue ;; esac
+    case "$name" in '*'|'$RECYCLE.BIN'|'System Volume Information'|myAgent_backup) continue ;; esac
     [ "$(readlink "$share/$name" 2>/dev/null)" = "$item" ] || ln -sfn -- "$item" "$share/$name"
   done
   for link in "$share"/*; do

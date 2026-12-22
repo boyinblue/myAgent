@@ -153,6 +153,11 @@
       "label": "Backup",
       "path": "",
       "fs_uuid": ""
+    },
+    "backup2": {
+      "label": "MyPassport",
+      "path": "",
+      "fs_uuid": ""
     }
   },
   "drive_backup": {

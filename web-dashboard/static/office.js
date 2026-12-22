@@ -246,7 +246,9 @@ storageList.addEventListener('click', async (event) => {
 function renderStorage(storage) {
   lastStorage = storage;
   storageList.innerHTML = storage.map((s) => {
-    const name = `${escapeHtml(s.label || s.name)} <small>${DISK_STATES[s.state] || ''}</small>`;
+    const usb = s.usb ? ` · USB ${s.usb.version}` : '';
+    const usbTitle = s.usb ? ` title="현재 연결 속도 ${s.usb.mbps >= 1000 ? `${s.usb.mbps / 1000}Gbps` : `${s.usb.mbps}Mbps`}"` : '';
+    const name = `${escapeHtml(s.label || s.name)} <small${usbTitle}>${DISK_STATES[s.state] || ''}${escapeHtml(usb)}</small>`;
     if (s.role === 'backup' && !s.configured) {
       return `<li><div class="storage-line"><b>${name}</b><span>디스크를 준비하면 설정(config.json의 photo_index.backup.path)에 경로를 적어 주세요</span></div></li>`;
     }
@@ -707,6 +709,10 @@ function reelWorkHtml(s) {
 // 클라우드 팝업: 사진 디스크 → SD카드 백업의 마지막 결과
 function cloudWorkHtml(s) {
   const b = s.disk_backup || {};
+  return diskBackupHtml('SD카드 백업', b) + (b.second ? diskBackupHtml(`2차 백업 (${b.second.label})`, b.second) : '');
+}
+
+function diskBackupHtml(title, b) {
   const rows = [];
   let line = '';
   if (!b.configured) line = 'Backup 디스크가 설정되지 않았습니다.';
@@ -721,7 +727,7 @@ function cloudWorkHtml(s) {
     if (b.state === 'failed') line = b.message || '';
   }
   return `<section class="office-report-section">
-      <h4 class="office-report-label">SD카드 백업</h4>
+      <h4 class="office-report-label">${escapeHtml(title)}</h4>
       ${rows.length ? `<dl class="office-report-meta">${rows.map(([k, v]) => `<div><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`).join('')}</dl>` : ''}
       ${line ? `<p class="office-report-empty">${escapeHtml(line)}</p>` : ''}
     </section>`;

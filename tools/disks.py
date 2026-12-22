@@ -25,6 +25,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = Path(os.environ.get("PHOTO_INDEX_CONFIG") or (PROJECT_ROOT / "config.json"))
 SECTION = "photo_index"
 BACKUP_DEFAULTS = {"label": "Backup", "path": "", "fs_uuid": ""}
+# 2차 백업(백업의 백업) 디스크: photo_index.backup2. path 가 비어 있으면 쓰지 않습니다.
+BACKUP2_DEFAULTS = {"label": "MyPassport", "path": "", "fs_uuid": ""}
 _CONFIG_BAD_RE = re.compile(r"[\x00-\x1f\x7f;|&$`<>\"'\\*?]")
 _FS_UUID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{3,63}$")
 
@@ -86,22 +88,27 @@ def _validate_fs_uuid(value):
 _BACKUP_VALIDATORS = {"label": _validate_backup_label, "path": _validate_backup_path, "fs_uuid": _validate_fs_uuid}
 
 
-def load_backup_config(path=None):
-    """config.json 의 photo_index.backup 섹션을 기본값과 합쳐 돌려줍니다. 깨진 값은 기본값으로 대체."""
+def load_backup_config(path=None, key="backup", defaults=None):
+    """config.json 의 photo_index.<key> 섹션을 기본값과 합쳐 돌려줍니다. 깨진 값은 기본값으로 대체."""
     try:
         raw = _read_config_file(_config_file(path))
     except DiskConfigError:
         raw = {}
     sec = raw.get(SECTION) if isinstance(raw.get(SECTION), dict) else {}
-    current = sec.get("backup") if isinstance(sec.get("backup"), dict) else {}
-    out = dict(BACKUP_DEFAULTS)
-    for key, fn in _BACKUP_VALIDATORS.items():
-        if key in current:
+    current = sec.get(key) if isinstance(sec.get(key), dict) else {}
+    out = dict(BACKUP_DEFAULTS if defaults is None else defaults)
+    for field, fn in _BACKUP_VALIDATORS.items():
+        if field in current:
             try:
-                out[key] = fn(current[key])
+                out[field] = fn(current[field])
             except DiskConfigError:
                 pass
     return out
+
+
+def load_backup2_config(path=None):
+    """2차 백업 디스크 설정 (photo_index.backup2)."""
+    return load_backup_config(path, "backup2", BACKUP2_DEFAULTS)
 
 
 def backup_config_view(path=None):
@@ -179,6 +186,27 @@ def state(m):
     if uuid and device is None:
         return "absent", info
     return ("standby" if info["auto"] else "off"), info
+
+
+def usb_link(m, by_uuid="/dev/disk/by-uuid", sys_block="/sys/class/block"):
+    """USB 로 연결된 디스크의 현재 연결 {"version": "3.0", "mbps": 5000}. USB 가 아니거나 꽂혀 있지 않으면 None.
+    디스크 성능이 아니라 실제로 맺어진 속도라, USB 3.0 디스크도 2.0 허브에 꽂으면 2.0 으로 나옵니다.
+    /sys 만 읽으므로 꺼진 디스크를 켜지 않습니다."""
+    uuid = (m.get("fs_uuid") or "").strip()
+    link = Path(by_uuid, uuid)
+    if not uuid or not link.exists():
+        return None
+    node = Path(sys_block, os.path.basename(os.path.realpath(link))).resolve()
+    for folder in node.parents:
+        # USB 장치 폴더에만 speed 와 busnum 이 함께 있습니다
+        if (folder / "speed").is_file() and (folder / "busnum").is_file():
+            try:
+                mbps = int(float((folder / "speed").read_text().strip()))
+            except (OSError, ValueError):
+                return None
+            version = "3.0" if mbps == 5000 else "3.1+" if mbps > 5000 else "2.0" if mbps == 480 else "1.x"
+            return {"version": version, "mbps": mbps}
+    return None
 
 
 def wake(m):

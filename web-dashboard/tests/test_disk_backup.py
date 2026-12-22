@@ -21,6 +21,9 @@ class DiskBackupTest(unittest.TestCase):
         self.src.mkdir()
         self.dst.mkdir()
         (self.src / "사진 1.jpg").write_text("a")
+        p = mock.patch.object(db.disks, "load_backup2_config", return_value=dict(db.disks.BACKUP2_DEFAULTS))
+        p.start()
+        self.addCleanup(p.stop)
 
     def test_copy_then_keep_deleted(self):
         db.backup(self.src, self.dst)
@@ -87,6 +90,76 @@ class DiskBackupTest(unittest.TestCase):
             self.assertEqual((failed["state"], failed["last_ok"]), ("failed", ok["last_ok"]))
             self.assertNotIn("비밀", str(failed))
 
+    def _second(self, state="on", dst_uuid="cccc-3"):
+        """1차 대상(dst)을 원본으로, 새 폴더를 2차 디스크로 쓰게 합니다."""
+        disk = self.dst.parent / "second"
+        disk.mkdir(exist_ok=True)
+        states = {str(self.dst): "on", str(disk): state}
+        first = {"path": str(self.dst), "fs_uuid": "bbbb-2"}
+        second = {"label": "MyPassport", "path": str(disk), "fs_uuid": dst_uuid}
+        for p in (mock.patch.object(db, "STATUS", self.dst.parent / "status.json"),
+                  mock.patch.object(db, "load_disks", return_value=(self.src, self.dst)),
+                  mock.patch.object(db.disks, "load_backup_config", return_value=first),
+                  mock.patch.object(db.disks, "load_backup2_config", return_value=second),
+                  mock.patch.object(db.disks, "state", side_effect=lambda m: (states[m["path"]], {}))):
+            p.start()
+            self.addCleanup(p.stop)
+        return disk
+
+    def test_second_backup_only_touches_its_folder(self):
+        disk = self._second()
+        (disk / "Documents").mkdir()
+        (disk / "내 파일.txt").write_text("그대로")
+        (self.dst / db.DELETED_DIR / "20260101-000000").mkdir(parents=True)
+        db.run()
+        self.assertEqual((disk / db.SECOND_DIR / "사진 1.jpg").read_text(), "a")
+        self.assertTrue((disk / "Documents").is_dir())
+        self.assertEqual((disk / "내 파일.txt").read_text(), "그대로")
+        self.assertFalse((disk / db.SECOND_DIR / db.DELETED_DIR).exists())
+        status = db.read_status()
+        self.assertEqual((status["state"], status["second"]["state"]), ("done", "done"))
+
+    def test_second_failure_keeps_first_result(self):
+        disk = self._second(state="absent")
+        with self.assertRaisesRegex(db.BackupError, "2차 백업"):
+            db.run()
+        status = db.read_status()
+        self.assertEqual((status["state"], status["second"]["state"]), ("done", "failed"))
+        self.assertEqual(list(disk.iterdir()), [])
+
+    def test_second_skipped_when_first_fails(self):
+        disk = self._second()
+        with mock.patch.object(db, "load_disks", side_effect=db.BackupError("없음")), self.assertRaises(db.BackupError):
+            db.run()
+        self.assertEqual(list(disk.iterdir()), [])
+
+    def test_second_same_disk_stops(self):
+        self._second(dst_uuid="bbbb-2")
+        with self.assertRaises(db.BackupError):
+            db.load_second()
+
+    def test_usb_link_reads_negotiated_speed(self):
+        root = self.dst.parent
+        for name, speed, version in (("sda1", "5000", "3.0"), ("sdc1", "480", "2.0")):
+            port = root / f"port-{name}"
+            (port / "block" / name).mkdir(parents=True)
+            (port / "speed").write_text(speed + "\n")
+            (port / "busnum").write_text("4\n")
+            for folder in ("uuid", "sys", "dev"):
+                (root / folder).mkdir(exist_ok=True)
+            (root / "dev" / name).touch()
+            (root / "uuid" / f"id-{name}").symlink_to(root / "dev" / name)
+            (root / "sys" / name).symlink_to(port / "block" / name)
+            got = db.disks.usb_link({"fs_uuid": f"id-{name}"}, root / "uuid", root / "sys")
+            self.assertEqual(got, {"version": version, "mbps": int(speed)})
+        self.assertIsNone(db.disks.usb_link({"fs_uuid": "none"}, root / "uuid", root / "sys"))
+
+    def test_second_not_configured(self):
+        self._second()
+        with mock.patch.object(db.disks, "load_backup2_config", return_value=dict(db.disks.BACKUP2_DEFAULTS)):
+            db.run()
+        self.assertNotIn("second", db.read_status())
+
 
 class CloudTest(unittest.TestCase):
     """사무실의 Cloud 가 SD카드 백업을 보여 주고 시작하는지 (작업은 띄우지 않음)"""
@@ -99,11 +172,35 @@ class CloudTest(unittest.TestCase):
         cls.backup, cls.office = backup, office
 
     def test_busy_while_copying(self):
-        with mock.patch.object(self.office, "_is_locked", side_effect=lambda path, _: path == db.LOCK):
+        # 1차를 다시 하는 중: 지난번에 끊긴 2차의 running 기록은 진행 중으로 보지 않습니다
+        status = {"state": "running", "second": {"state": "running"}}
+        target = {"label": "MyPassport", "path": "/mnt/c", "fs_uuid": "cccc-3"}
+        with mock.patch.object(self.office, "_is_locked", side_effect=lambda path, _: path == db.LOCK), \
+             mock.patch.object(db, "read_status", return_value=status), \
+             mock.patch.object(self.office.disks, "load_backup2_config", return_value=target):
             busy, _, detail = self.office._cloud(None)
             self.assertTrue(busy)
             self.assertIn("SD카드", detail)
-            self.assertEqual(self.office._disk_backup_view()["state"], "running")
+            view = self.office._disk_backup_view()
+            self.assertEqual((view["state"], view["second"]["state"]), ("running", "failed"))
+
+    def test_second_running_shows_first_done(self):
+        status = {"state": "done", "second": {"state": "running"}}
+        target = {"label": "MyPassport", "path": "/mnt/c", "fs_uuid": "cccc-3"}
+        for locked, expected in ((True, "running"), (False, "failed")):
+            with mock.patch.object(self.office, "_is_locked", return_value=locked), \
+                 mock.patch.object(db, "read_status", return_value=status), \
+                 mock.patch.object(self.office.disks, "load_backup2_config", return_value=target):
+                view = self.office._disk_backup_view()
+            self.assertEqual((view["state"], view["second"]["state"]), ("done", expected))
+
+    def test_standby_backup_disk_shows_cached_usage(self):
+        size = {"total": 100, "used": 40, "free": 60}
+        with mock.patch.object(self.office.disks, "state", return_value=("standby", {"auto": True})), \
+             mock.patch.object(self.office.disks, "usage", return_value=size) as usage:
+            info = self.office._backup_usage({"path": "/mnt/c", "fs_uuid": "cccc-3"}, "MyPassport")
+        self.assertEqual((info["connected"], info["free"], info["role"]), (True, 60, "backup"))
+        self.assertEqual(usage.call_args.args[0]["name"], "MyPassport")
 
     def test_interrupted_backup_is_failed(self):
         with mock.patch.object(self.office, "_is_locked", return_value=False), \

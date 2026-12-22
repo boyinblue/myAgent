@@ -7,6 +7,9 @@
 원본에서 지우거나 바꾼 파일은 바로 없애지 않고 Backup 디스크의 .backup_deleted/<시각>/ 에 30일 보관합니다.
 한 번에 너무 많이 지워지거나 공간이 모자라면 아무것도 바꾸지 않고 멈춥니다.
 
+photo_index.backup2 (MyPassport)가 있으면 위 백업이 성공한 뒤 Backup 디스크를 그 디스크의 myAgent_backup/ 폴더로
+한 번 더 복사합니다 (백업의 백업). 그 폴더 밖의 파일은 건드리지 않습니다.
+
 사용법:
     python tools/disk_backup.py --dry-run   # 무엇이 바뀌는지만 확인
     python tools/disk_backup.py             # 지금 백업
@@ -31,6 +34,7 @@ LOCK = ROOT / ".runtime" / "disk_backup.lock"
 STATUS = ROOT / ".runtime" / "disk_backup_status.json"   # 사무실의 Cloud 가 보여 주는 마지막 결과
 LOG = ROOT / "logs" / "disk_backup.log"
 DELETED_DIR = ".backup_deleted"
+SECOND_DIR = "myAgent_backup"   # 2차 백업 디스크에서 이 폴더만 씁니다
 KEEP_DAYS = 30
 MAX_DELETE = 2000              # 한 번에 이보다 많이 지워지면 실수로 보고 멈춤
 RESERVE = 1024 ** 3            # 복사 뒤에도 남겨 둘 공간
@@ -60,11 +64,19 @@ def read_status():
 
 def write_status(**fields):
     """결과를 남깁니다. 실패해도 마지막으로 성공한 시각(last_ok)은 이어 적습니다."""
-    data = {"last_ok": read_status().get("last_ok"), **fields}
+    old = read_status()
+    data = {"last_ok": old.get("last_ok"), **({"second": old["second"]} if "second" in old else {}), **fields}
     STATUS.parent.mkdir(parents=True, exist_ok=True)
     tmp = STATUS.with_name(f"{STATUS.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, STATUS)
+
+
+def write_second(**fields):
+    """2차 백업 결과를 STATUS 의 second 에 남깁니다. 1차 결과는 그대로 둡니다."""
+    data = read_status()
+    old = data.get("second") if isinstance(data.get("second"), dict) else {}
+    write_status(**{**data, "second": {"last_ok": old.get("last_ok"), **fields}})
 
 
 def now_text():
@@ -85,6 +97,23 @@ def load_disks():
     if src["fs_uuid"] == dst["fs_uuid"]:
         raise BackupError("Data 와 Backup 이 같은 디스크입니다")
     return Path(src["path"]), Path(dst["path"])
+
+
+def load_second():
+    """2차 백업의 (원본, 대상 폴더). 설정하지 않았으면 None. 꺼져 있는 디스크는 켭니다."""
+    src, dst = disks.load_backup_config(), disks.load_backup2_config()
+    if not dst["path"]:
+        return None
+    if not src["fs_uuid"] or not dst["fs_uuid"]:
+        raise BackupError("2차 백업에는 Backup 과 backup2 의 fs_uuid 가 모두 필요합니다")
+    if src["fs_uuid"] == dst["fs_uuid"]:
+        raise BackupError("Backup 과 2차 백업이 같은 디스크입니다")
+    if disks.state(src)[0] != "on":
+        raise BackupError(f"Backup 디스크({src['path']})가 연결되어 있지 않습니다")
+    state = disks.state(dst)[0]
+    if state != "on" and not (state == "standby" and disks.wake(dst)):
+        raise BackupError(f"2차 백업 디스크 {dst['label']}({dst['path']})가 연결되어 있지 않습니다")
+    return Path(src["path"]), Path(dst["path"], SECOND_DIR)
 
 
 def unreadable_dirs(src):
@@ -144,7 +173,7 @@ def backup(src, dst, dry_run=False, force=False, now=None):
         raise BackupError(f"지워질 항목이 {len(plan['deleted']):,}개로 너무 많아 멈췄습니다. "
                           "맞다면 tools/disk_backup.py --force 로 실행하세요")
     if shutil.disk_usage(dst).free < plan["bytes"] + RESERVE:
-        raise BackupError(f"Backup 디스크 공간이 모자랍니다 (필요 {plan['bytes'] / 1e9:.1f}GB + 여유 1GB)")
+        raise BackupError(f"백업 디스크({dst}) 공간이 모자랍니다 (필요 {plan['bytes'] / 1e9:.1f}GB + 여유 1GB)")
 
     done = rsync(src, dst, excludes, "--backup", f"--backup-dir={dst / DELETED_DIR / now.strftime(STAMP_FORMAT)}")
     prune(dst, now)
@@ -154,7 +183,7 @@ def backup(src, dst, dry_run=False, force=False, now=None):
 
 
 def run(force=False):
-    """백업하고 결과를 STATUS 에 남깁니다."""
+    """백업하고 결과를 STATUS 에 남깁니다. 성공하면 2차 백업도 합니다."""
     started = now_text()
     write_status(state="running", started_at=started)
     try:
@@ -166,6 +195,28 @@ def run(force=False):
     except BaseException as exc:
         message = str(exc) if isinstance(exc, BackupError) else type(exc).__name__
         write_status(state="failed", started_at=started, finished_at=now_text(), message=message)
+        raise
+    run_second(force)
+
+
+def run_second(force=False):
+    """Backup 디스크 → 2차 백업 디스크. 설정하지 않았으면 아무것도 하지 않습니다."""
+    if not disks.load_backup2_config()["path"]:
+        return
+    started = now_text()
+    write_second(state="running", started_at=started)
+    try:
+        src, dst = load_second()
+        dst.mkdir(exist_ok=True)
+        done = backup(src, dst, force=force)
+        finished = now_text()
+        write_second(state="done", started_at=started, finished_at=finished, last_ok=finished, bytes=done["bytes"],
+                     copied=len(done["copied"]), deleted=len(done["deleted"]), free=shutil.disk_usage(dst).free)
+    except BaseException as exc:
+        message = str(exc) if isinstance(exc, BackupError) else type(exc).__name__
+        write_second(state="failed", started_at=started, finished_at=now_text(), message=message)
+        if isinstance(exc, BackupError):
+            raise BackupError(f"2차 백업: {exc}", exc.detail) from exc
         raise
 
 
@@ -204,6 +255,9 @@ def main():
                 return 0
             if args.dry_run:
                 backup(*load_disks(), dry_run=True)
+                second = load_second()
+                if second:
+                    backup(*second, dry_run=True)
             else:
                 run(args.force)
     except (BackupError, disks.DiskConfigError, OSError) as exc:
