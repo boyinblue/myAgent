@@ -736,6 +736,10 @@
     .photo-faces-assign input { flex: 1; min-width: 0; font: inherit; font-size: 12px; padding: 4px 6px; border: 1px solid #cbd5e1; border-radius: 6px; }
     .photo-faces-assign button { flex: none; font-size: 12px; padding: 4px 8px; background: #d97706; color: #fff; border: none; border-radius: 6px; font-weight: 600; cursor: pointer; }
     .photo-faces-assign button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .photo-faces-nolabel { font-size: 11px; padding: 3px 8px; background: #fff; color: #64748b; border: 1px solid #cbd5e1; border-radius: 6px; cursor: pointer; }
+    .photo-faces-nolabel:disabled { opacity: 0.5; cursor: not-allowed; }
+    .photo-faces-aside { margin-top: 8px; font-size: 12px; color: #475569; }
+    .photo-faces-aside summary { cursor: pointer; padding: 4px 0; }
     .photo-faces-people { display: flex; flex-wrap: wrap; gap: 8px; }
     .photo-faces-person { display: flex; align-items: center; gap: 6px; border: 1px solid #e2e8f0; border-radius: 10px; background: #fff; padding: 5px 8px; min-width: 0; max-width: 100%; }
     .photo-faces-person .photo-faces-thumb { width: 36px; height: 36px; border-radius: 50%; }
@@ -3401,7 +3405,7 @@
           <span class="face-group-status" id="faceGroupStatus" role="status" aria-live="polite"></span>
           <button type="button" class="face-group-close" onclick="closeFaceGroupFull()" aria-label="닫기" title="닫기 (Esc)">✕</button>
         </div>
-        <div class="face-group-grid" id="faceGroupGrid"></div>
+        <div class="face-group-grid" id="faceGroupGrid" onscroll="maybeLoadMoreFaceGroup()"></div>
         <div class="face-group-foot">
           <button type="button" id="faceGroupMoreBtn" onclick="loadMoreFaceGroup()" style="display:none;">더 보기</button>
           <span class="face-group-meta" id="faceGroupMeta"></span>
@@ -4505,6 +4509,14 @@
                       <button type="button" onclick="loadFacePeople()">🔄 새로고침</button>
                     </div>
                     <div class="photo-faces-people" id="photoFacePeople"></div>
+                    <details class="photo-faces-aside" id="photoFaceHiddenBox" hidden>
+                      <summary>🙈 숨긴 사람 <span id="photoFaceHiddenCount"></span></summary>
+                      <div class="photo-faces-people" id="photoFaceHidden"></div>
+                    </details>
+                    <details class="photo-faces-aside" id="photoFaceNoLabelBox" hidden>
+                      <summary>🚷 라벨링 안 하는 사람 <span id="photoFaceNoLabelCount"></span></summary>
+                      <div class="photo-faces-people" id="photoFaceNoLabel"></div>
+                    </details>
                   </div>
                 </details>
               </div>
@@ -13390,6 +13402,7 @@
         <input type="text" maxlength="40" placeholder="이름 입력" onkeydown="if(event.key==='Enter') assignFaceCluster(${cid})">
         <button type="button" onclick="assignFaceCluster(${cid})">이름 지정</button>
       </div>
+      <button type="button" class="photo-faces-nolabel" onclick="excludeFaceCluster(this, ${cid})" title="이름을 붙이지 않고 목록에서 뺍니다. 새 사진에 같은 얼굴이 나와도 계속 제외합니다">🚷 라벨링 안 함</button>
     </div>`;
   }
 
@@ -13464,6 +13477,8 @@
       <span class="photo-faces-person-count">${count.toLocaleString()}장</span>
       <button type="button" class="mini" data-person="${pid}" onclick="openFaceGroupFull('person', ${pid})" title="이 사람의 모든 얼굴·사진 보기">전체 보기 (${count.toLocaleString()}장)</button>
       <button type="button" class="mini" data-person="${pid}" data-name="${name}" onclick="renameFacePerson(this)">이름 변경</button>
+      <button type="button" class="mini" onclick="setFacePersonHidden(this, ${pid}, true)" title="이 사람과 이 사람이 나온 사진을 숨깁니다 (되돌릴 수 있음)">🙈 숨기기</button>
+      <button type="button" class="mini" onclick="setFacePersonNoLabel(this, ${pid}, true)" title="인물 태그를 떼고 앞으로도 붙이지 않습니다. 사진은 그대로 보입니다">🚷 라벨링 안 함</button>
       <button type="button" class="mini danger" data-person="${pid}" data-name="${name}" onclick="deleteFacePerson(this)">삭제</button>
     </div>`;
   }
@@ -13477,6 +13492,8 @@
       const data = await readApiJson(resp);
       if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
       faceState.people = data.people || [];
+      faceState.hiddenPeople = data.hidden || [];
+      faceState.noLabelPeople = data.no_label || [];
       faceState.peopleLoaded = true;
       renderFacePeople();
     } catch (e) {
@@ -13489,12 +13506,67 @@
     const meta = document.getElementById('photoFacePeopleMeta');
     if (!el) return;
     const list = faceState.people || [];
+    renderFaceAside('photoFaceHidden', faceState.hiddenPeople || [], 'setFacePersonHidden', '👁 숨김 해제');
+    renderFaceAside('photoFaceNoLabel', faceState.noLabelPeople || [], 'setFacePersonNoLabel', '↩ 되돌리기');
     if (meta) meta.textContent = list.length ? `${list.length}명` : '';
     if (!list.length) {
       el.innerHTML = '<p class="photo-faces-empty">아직 등록된 사람이 없습니다. 위 미분류 얼굴 그룹에 이름을 붙여 보세요.</p>';
       return;
     }
     el.innerHTML = list.map(facePersonCardHtml).join('');
+  }
+
+  // 숨긴 사람 · 라벨링 안 하는 사람: 접어 두고 되돌리기 버튼만 냅니다
+  function renderFaceAside(id, list, action, label) {
+    const box = document.getElementById(`${id}Box`);
+    if (!box) return;
+    box.hidden = !list.length;
+    document.getElementById(`${id}Count`).textContent = `${list.length}명`;
+    document.getElementById(id).innerHTML = list.map((p) => {
+      const pid = Number(p.id);
+      return `<div class="photo-faces-person" data-person="${pid}">${faceThumbsHtml(p.sample_face_ids, 1, 'person', pid)}
+        <b>${escapeHtml(p.name || '')}</b><span class="photo-faces-person-count">${Number(p.count || 0).toLocaleString()}장</span>
+        <button type="button" class="mini" onclick="${action}(this, ${pid}, false)">${label}</button></div>`;
+    }).join('');
+  }
+
+  async function sendFaceChange(btn, url, method, body, why) {
+    btn.disabled = true;
+    try {
+      const { resp, data } = await adminSend(url, {
+        method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      }, why);
+      if (!resp.ok) throw new Error(data.error || resp.status);
+      await Promise.all([loadFaceStatus(), loadFaceClusters(), loadFacePeople()]);
+      loadPhotoFacets();
+      if (photoState.initialized) reloadPhotos();
+    } catch (e) {
+      alert('❌ ' + e.message);
+      btn.disabled = false;
+    }
+  }
+
+  function facePersonInfo(pid) {
+    return [...(faceState.people || []), ...(faceState.hiddenPeople || []), ...(faceState.noLabelPeople || [])]
+      .find((p) => Number(p.id) === pid) || { name: '', count: 0 };
+  }
+
+  function setFacePersonHidden(btn, pid, hidden) {
+    const p = facePersonInfo(pid);
+    const n = Number(p.count || 0).toLocaleString();
+    if (hidden && !confirm(`'${p.name}' 님과 이 사람이 나온 사진 ${n}장을 숨길까요?\n\n다른 사람과 함께 찍은 사진도 같이 숨겨지고, 앞으로 이 사람으로 인식되는 새 사진도 숨겨집니다.\n'🙈 숨긴 사람'에서 되돌릴 수 있습니다.`)) return;
+    if (!hidden && !confirm(`'${p.name}' 님의 숨김을 해제할까요?\n이 사람 때문에 숨겨진 사진이 다시 보입니다. 직접 숨긴 사진은 그대로 둡니다.`)) return;
+    sendFaceChange(btn, `/api/faces/people/${pid}`, 'PATCH', { hidden }, '사람을 숨기려면 관리자 로그인이 필요합니다.');
+  }
+
+  function setFacePersonNoLabel(btn, pid, noLabel) {
+    const p = facePersonInfo(pid);
+    if (noLabel && !confirm(`'${p.name}' 님을 라벨링하지 않을까요?\n\n사진에서 이름 태그를 떼고 앞으로도 붙이지 않습니다. 사진은 그대로 보입니다.\n'🚷 라벨링 안 하는 사람'에서 되돌릴 수 있습니다.`)) return;
+    sendFaceChange(btn, `/api/faces/people/${pid}`, 'PATCH', { no_label: noLabel }, '라벨링 설정을 바꾸려면 관리자 로그인이 필요합니다.');
+  }
+
+  function excludeFaceCluster(btn, cid) {
+    sendFaceChange(btn, `/api/faces/clusters/${cid}/no-label`, 'POST', {}, '라벨링에서 빼려면 관리자 로그인이 필요합니다.');
   }
 
   function openFacePersonPhotos(name) {
@@ -13935,9 +14007,18 @@
     const more = document.getElementById('faceGroupMoreBtn');
     if (title) title.textContent = faceGroup.label || (faceGroup.kind === 'person' ? '등록 인물 전체 보기' : '미분류 그룹 전체 보기');
     if (grid) {
-      grid.innerHTML = faceGroup.faces.length
-        ? faceGroup.faces.map(faceGroupItemHtml).join('')
-        : (faceGroup.loading ? '<p class="photo-faces-empty">불러오는 중…</p>' : '<p class="photo-faces-empty">이 그룹에 남은 얼굴이 없습니다.</p>');
+      if (!faceGroup.faces.length) {
+        grid.innerHTML = faceGroup.loading ? '<p class="photo-faces-empty">불러오는 중…</p>' : '<p class="photo-faces-empty">이 그룹에 남은 얼굴이 없습니다.</p>';
+      } else {
+        // 수천 장을 이어 불러와도 느려지지 않게, 이미 그린 칸은 두고 빠진 것만 지우고 새것만 붙입니다
+        const want = new Set(faceGroup.faces.map((f) => Number(f.face_id)));
+        const drawn = new Set();
+        [...grid.children].forEach((el) => {
+          const fid = Number(el.dataset.face);
+          if (want.has(fid)) drawn.add(fid); else el.remove();
+        });
+        grid.insertAdjacentHTML('beforeend', faceGroup.faces.filter((f) => !drawn.has(Number(f.face_id))).map(faceGroupItemHtml).join(''));
+      }
     }
     if (meta) {
       const pics = faceGroup.photoCount ? ` · 사진 ${faceGroup.photoCount.toLocaleString()}장` : '';
@@ -13960,6 +14041,7 @@
       faceGroup.label = data.label || faceGroup.label;
       faceGroup.total = Number(data.total || 0);
       faceGroup.photoCount = Number(data.photo_count || 0);
+      const before = faceGroup.faces.length;
       const seen = new Set(faceGroup.faces.map((f) => Number(f.face_id)));
       (Array.isArray(data.faces) ? data.faces : []).forEach((f) => {
         const fid = Number(f.face_id);
@@ -13967,6 +14049,7 @@
       });
       faceGroup.loading = false;
       renderFaceGroupModal();
+      if (faceGroup.faces.length > before) maybeLoadMoreFaceGroup();   // 큰 화면이라 아직 스크롤이 안 생겼으면 이어서
     } catch (e) {
       faceGroup.loading = false;
       if (token !== faceGroup.token) return;
@@ -14010,6 +14093,12 @@
   function loadMoreFaceGroup() {
     if (faceGroup.loading || faceGroup.faces.length >= faceGroup.total) return;
     loadFaceGroupPage(faceGroup.faces.length);
+  }
+
+  // 무한 스크롤: 목록 끝이 가까워지면 다음 얼굴을 저절로 불러옵니다. '더 보기'는 실패했을 때 다시 시도하는 용도
+  function maybeLoadMoreFaceGroup() {
+    const grid = document.getElementById('faceGroupGrid');
+    if (grid && grid.clientHeight && grid.scrollHeight - grid.scrollTop - grid.clientHeight < PHOTO_MORE_MARGIN) loadMoreFaceGroup();
   }
 
   function reloadFaceGroupIfOpen() {

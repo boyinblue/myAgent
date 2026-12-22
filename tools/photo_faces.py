@@ -51,6 +51,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -66,6 +67,7 @@ EMBEDDING_BYTES = EMBEDDING_DIM * 4
 FACE_MIN_SCORE = 0.5          # llm-dashboard 얼굴 검출 기본 최소 점수
 AUTO_MATCH_THRESHOLD = 0.50   # 이미 이름 붙인 사람과 이 이상 닮으면 자동으로 같은 사람
 CLUSTER_THRESHOLD = 0.45      # 이름 없는 얼굴끼리 이 이상 닮으면 같은 그룹
+NO_LABEL_PREFIX = "라벨링 안 함 #"   # 이름 없이 제외한 얼굴 그룹의 표시용 사람 이름
 IGNORED_FACE_IOU = 0.5        # 다시 검출된 얼굴이 무시한 얼굴과 이만큼 겹치면 다시 저장하지 않음 (재스캔 부활 방지)
 FACE_MAX_SIDE = 1280          # 검출에 보낼 사진의 긴 변(px) — 충분히 크고 전송이 가볍게
 FACE_RESCAN_TIMEOUT = 45      # 대시보드 '인물 다시 분석' 단일 사진 요청 제한(초) — 모델 첫 로드도 1분 안에 응답
@@ -817,17 +819,48 @@ def _refresh_face_tags(conn, sha256):
     names = [r[0] for r in conn.execute(
         """SELECT DISTINCT pe.name FROM photo_faces pf
            JOIN people pe ON pe.id = pf.person_id
-           WHERE pf.sha256 = ? AND COALESCE(pf.ignored, 0) = 0""", (sha256,))]
+           WHERE pf.sha256 = ? AND COALESCE(pf.ignored, 0) = 0 AND pe.hidden = 0 AND pe.no_label = 0""", (sha256,))]
     conn.execute("DELETE FROM photo_tags WHERE sha256 = ? AND source = 'face'", (sha256,))
     if names:
         conn.executemany("INSERT OR IGNORE INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'face')",
                          [(sha256, n) for n in names])
+    _sync_person_hidden(conn, sha256)
+
+
+def _sync_person_hidden(conn, sha256):
+    """이 사진에 숨긴 사람이 있으면 숨기고, 더는 없으면 이 기능이 숨긴 사진만 되돌립니다.
+    기록이 이미 있는 사진은 다시 숨기지 않아, 관리자가 사진 하나만 직접 숨김 해제한 결정이 유지됩니다."""
+    want = {r[0] for r in conn.execute(
+        """SELECT DISTINCT pe.id FROM photo_faces pf JOIN people pe ON pe.id = pf.person_id
+           WHERE pf.sha256 = ? AND COALESCE(pf.ignored, 0) = 0 AND pe.hidden = 1""", (sha256,))}
+    have = {r[0]: r[1] for r in conn.execute(
+        "SELECT person_id, applied FROM photo_person_hidden WHERE sha256 = ?", (sha256,))}
+    if want == set(have):
+        return
+    if have:
+        applied = next(iter(have.values()))
+    else:
+        row = conn.execute("SELECT hidden FROM photo_flags WHERE sha256 = ?", (sha256,)).fetchone()
+        applied = 0 if row and row[0] else 1
+        if applied:
+            pix.mark_hidden(conn, [sha256])
+            pix.record_photo_history_by_sha(conn, sha256, "hidden_changed", actor="자동",
+                                            detail="숨긴 사람이 나온 사진이라 숨김")
+    conn.executemany("INSERT INTO photo_person_hidden (sha256, person_id, applied) VALUES (?, ?, ?)",
+                     [(sha256, pid, applied) for pid in want - set(have)])
+    conn.executemany("DELETE FROM photo_person_hidden WHERE sha256 = ? AND person_id = ?",
+                     [(sha256, pid) for pid in set(have) - want])
+    if not want and applied and pix.unmark_hidden(conn, [sha256]):
+        pix.record_photo_history_by_sha(conn, sha256, "hidden_changed", actor="자동",
+                                        detail="사람 숨김이 풀려 숨김 해제")
 
 
 def _get_or_create_person(conn, name):
     clean = _clean_name(name)
-    row = conn.execute("SELECT id FROM people WHERE name = ?", (clean,)).fetchone()
+    row = conn.execute("SELECT id, no_label FROM people WHERE name = ?", (clean,)).fetchone()
     if row is not None:
+        if row[1]:
+            raise ValueError(f"'{clean}' 은(는) 라벨링 안 함으로 둔 사람입니다. 먼저 되돌려 주세요")
         return int(row[0]), False
     now = pix.now_iso()
     cur = conn.execute("INSERT INTO people (name, note, created_at, updated_at) VALUES (?, '', ?, ?)",
@@ -1052,9 +1085,8 @@ def assign_cluster_to_person(conn, cluster_id, name, tag_photos=True):
         "UPDATE photo_faces SET person_id = ?, cluster_id = NULL, cluster_excluded = 0, source = 'manual', "
         "updated_at = ? WHERE cluster_id = ? AND COALESCE(ignored, 0) = 0", (pid, now, cid))
     shas = sorted({r[1] for r in rows})
-    if tag_photos:
-        for sha in shas:
-            _refresh_face_tags(conn, sha)
+    for sha in shas:
+        _refresh_face_tags(conn, sha) if tag_photos else _sync_person_hidden(conn, sha)
     # 🕒 이 사진의 기록 — 인물 이름 지정
     for sha in shas:
         pix.record_photo_history_by_sha(conn, sha, "face_labeled", actor="관리자",
@@ -1091,14 +1123,90 @@ def assign_faces_to_person(conn, face_ids, name, tag_photos=True):
         "updated_at = ? WHERE id = ?",
         [(pid, now, int(r[0])) for r in rows])
     shas = sorted({r[1] for r in rows})
-    if tag_photos:
-        for sha in shas:
-            _refresh_face_tags(conn, sha)
+    for sha in shas:
+        _refresh_face_tags(conn, sha) if tag_photos else _sync_person_hidden(conn, sha)
     for sha in shas:
         pix.record_photo_history_by_sha(conn, sha, "face_labeled", actor="관리자",
                                         detail=f"'{clean}' 이름 지정")
     conn.commit()
     return {"person_id": pid, "name": clean, "created": created, "updated": len(rows), "photo_count": len(shas)}
+
+
+def _person_row(conn, person_id):
+    try:
+        pid = int(person_id)
+    except (TypeError, ValueError):
+        raise ValueError("person_id 가 올바르지 않습니다")
+    row = conn.execute("SELECT id, name, hidden, no_label FROM people WHERE id = ?", (pid,)).fetchone()
+    if row is None:
+        raise LookupError("그런 사람이 없습니다")
+    return row
+
+
+def _person_shas(conn, pid):
+    # 파일 내용이 바뀌어 얼굴 기록이 끊긴 사진도 숨김 기록으로 함께 찾습니다
+    return [r[0] for r in conn.execute(
+        """SELECT sha256 FROM photo_faces WHERE person_id = ?
+           UNION SELECT sha256 FROM photo_person_hidden WHERE person_id = ?""", (pid, pid))]
+
+
+def set_person_hidden(conn, person_id, hidden):
+    """사람을 숨기거나 숨김을 풉니다. 이름·얼굴 연결은 그대로 두고, 그 사람이 나온 사진(함께 찍은 사진 포함)도 같이 숨깁니다."""
+    pid, name, was, no_label = _person_row(conn, person_id)
+    if hidden and no_label:
+        raise ValueError("라벨링 안 함으로 둔 사람은 숨길 수 없습니다. 먼저 되돌려 주세요")
+    shas = _person_shas(conn, pid)
+    conn.execute("UPDATE people SET hidden = ?, updated_at = ? WHERE id = ?", (int(bool(hidden)), pix.now_iso(), pid))
+    for sha in shas:
+        _refresh_face_tags(conn, sha)
+    conn.commit()
+    return {"person_id": pid, "name": name, "hidden": bool(hidden), "photo_count": len(shas)}
+
+
+def exclude_cluster_from_labeling(conn, cluster_id):
+    """얼굴 그룹을 '라벨링 안 함'으로 둡니다. 이름 대신 표시용 사람을 만들어 이어 두므로,
+    앞으로 스캔한 사진에 같은 얼굴이 나와도 미분류로 다시 나타나지 않습니다."""
+    try:
+        cid = int(cluster_id)
+    except (TypeError, ValueError):
+        raise ValueError("cluster_id 가 올바르지 않습니다")
+    rows = conn.execute("SELECT id, sha256 FROM photo_faces WHERE cluster_id = ? AND person_id IS NULL "
+                        "AND COALESCE(ignored, 0) = 0", (cid,)).fetchall()
+    if not rows:
+        raise LookupError("해당 얼굴 그룹이 없습니다")
+    now = pix.now_iso()
+    pid = int(conn.execute("INSERT INTO people (name, note, no_label, created_at, updated_at) VALUES (?, '', 1, ?, ?)",
+                           (f"{NO_LABEL_PREFIX}{uuid.uuid4().hex}", now, now)).lastrowid)
+    conn.execute("UPDATE people SET name = ? WHERE id = ?", (f"{NO_LABEL_PREFIX}{pid}", pid))
+    conn.executemany("UPDATE photo_faces SET person_id = ?, cluster_id = NULL, source = 'manual', updated_at = ? WHERE id = ?",
+                     [(pid, now, r[0]) for r in rows])
+    shas = sorted({r[1] for r in rows})
+    for sha in shas:
+        _refresh_face_tags(conn, sha)
+        pix.record_photo_history_by_sha(conn, sha, "face_excluded", actor="관리자", detail="라벨링 안 함")
+    conn.commit()
+    return {"person_id": pid, "no_label": True, "updated": len(rows), "photo_count": len(shas)}
+
+
+def set_person_no_label(conn, person_id, no_label):
+    """등록된 사람을 라벨링 안 함으로 바꾸거나 되돌립니다. 이름 없이 제외했던 그룹은 되돌리면 미분류 그룹이 됩니다."""
+    pid, name, hidden, _was = _person_row(conn, person_id)
+    if no_label and hidden:
+        raise ValueError("숨긴 사람입니다. 먼저 숨김을 해제해 주세요")
+    shas = _person_shas(conn, pid)
+    now = pix.now_iso()
+    cluster_id = None
+    if not no_label and name == f"{NO_LABEL_PREFIX}{pid}":
+        cluster_id = int(conn.execute("SELECT COALESCE(MAX(cluster_id), 0) + 1 FROM photo_faces").fetchone()[0])
+        conn.execute("UPDATE photo_faces SET person_id = NULL, cluster_id = ?, source = 'auto', updated_at = ? "
+                     "WHERE person_id = ?", (cluster_id, now, pid))
+        conn.execute("DELETE FROM people WHERE id = ?", (pid,))
+    else:
+        conn.execute("UPDATE people SET no_label = ?, updated_at = ? WHERE id = ?", (int(bool(no_label)), now, pid))
+    for sha in shas:
+        _refresh_face_tags(conn, sha)
+    conn.commit()
+    return {"person_id": pid, "no_label": bool(no_label), "cluster_id": cluster_id, "photo_count": len(shas)}
 
 
 def rename_person(conn, person_id, new_name):
@@ -1131,9 +1239,11 @@ def delete_person(conn, person_id):
         pid = int(person_id)
     except (TypeError, ValueError):
         raise ValueError("person_id 가 올바르지 않습니다")
-    row = conn.execute("SELECT name FROM people WHERE id = ?", (pid,)).fetchone()
+    row = conn.execute("SELECT name, hidden FROM people WHERE id = ?", (pid,)).fetchone()
     if row is None:
         raise LookupError("그런 사람이 없습니다")
+    if row[1]:   # 지우면 숨겨 둔 사진이 모두 다시 보이게 됩니다
+        raise ValueError("숨긴 사람입니다. 먼저 숨김을 해제한 뒤 삭제해 주세요")
     old = row[0]
     shas = [r[0] for r in conn.execute("SELECT DISTINCT sha256 FROM photo_faces WHERE person_id = ?", (pid,))]
     cur = conn.execute(
@@ -1159,6 +1269,8 @@ def merge_people(conn, from_id, to_id):
     dst = conn.execute("SELECT id, name, note FROM people WHERE id = ?", (dst_id,)).fetchone()
     if src is None or dst is None:
         raise LookupError("합칠 사람을 찾을 수 없습니다")
+    if _person_row(conn, src_id)[2] and not _person_row(conn, dst_id)[2]:
+        raise ValueError("숨긴 사람을 숨기지 않은 사람과 합치면 사진이 다시 보입니다. 먼저 숨김을 해제해 주세요")
     shas = [r[0] for r in conn.execute("SELECT DISTINCT sha256 FROM photo_faces WHERE person_id = ?", (src_id,))]
     cur = conn.execute("UPDATE photo_faces SET person_id = ?, updated_at = ? WHERE person_id = ?",
                        (dst_id, pix.now_iso(), src_id))
@@ -1185,7 +1297,7 @@ def face_stats(conn):
     clusters = conn.execute(
         f"SELECT COUNT(DISTINCT cluster_id) FROM photo_faces "
         f"WHERE {vis} AND person_id IS NULL AND cluster_id IS NOT NULL").fetchone()[0]
-    people = conn.execute("SELECT COUNT(*) FROM people").fetchone()[0]
+    people = conn.execute("SELECT COUNT(*) FROM people WHERE hidden = 0 AND no_label = 0").fetchone()[0]
     return {"face_count": int(face_count), "labeled_count": int(labeled),
             "unassigned_count": int(unassigned), "people_count": int(people),
             "cluster_count": int(clusters)}

@@ -600,7 +600,7 @@ def _face_select_sql(where_sql):
                       p.orientation AS orientation, {pix.PHOTO_DAY_SQL} AS day,
                       COALESCE(fl.rotation, 0) AS rotation,
                       COALESCE(fl.sensitive, 0) AS sensitive, COALESCE(fl.hidden, 0) AS hidden,
-                      pe.name AS person_name
+                      CASE WHEN pe.no_label = 1 THEN '라벨링 안 함' ELSE pe.name END AS person_name
                FROM photo_faces pf
                LEFT JOIN photos p ON p.id = (SELECT id FROM photos WHERE sha256 = pf.sha256 ORDER BY id LIMIT 1)
                LEFT JOIN photo_flags fl ON fl.sha256 = pf.sha256
@@ -818,7 +818,8 @@ def api_faces_clusters():
 
 @bp.route("/api/faces/people")
 def api_faces_people():
-    """이름 붙인 사람들을 사진 수 많은 순으로. 사람마다 미리보기 얼굴(최대 4개)과 태그 이름."""
+    """이름 붙인 사람들을 사진 수 많은 순으로. 사람마다 미리보기 얼굴(최대 4개)과 태그 이름.
+    숨긴 사람은 hidden, 라벨링 안 함으로 둔 사람은 no_label 목록으로 따로 돌려줍니다."""
     denied = _require_admin()
     if denied:
         return denied
@@ -827,16 +828,16 @@ def api_faces_people():
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
         rows = conn.execute(
-            """SELECT pe.id, pe.name, pe.note, pe.created_at, pe.updated_at,
+            """SELECT pe.id, pe.name, pe.note, pe.hidden, pe.no_label, pe.created_at, pe.updated_at,
                       COUNT(pf.id) AS face_count, COUNT(DISTINCT pf.sha256) AS photo_count
                FROM people pe LEFT JOIN photo_faces pf ON pf.person_id = pe.id AND COALESCE(pf.ignored, 0) = 0
                GROUP BY pe.id
                ORDER BY photo_count DESC, face_count DESC, pe.name ASC""").fetchall()
-        people = []
+        people, hidden, no_label = [], [], []
         for row in rows:
             pid = int(row["id"])
             ids = _samples(conn, "person_id = ?", (pid,))
-            people.append({
+            (no_label if row["no_label"] else hidden if row["hidden"] else people).append({
                 "id": pid,
                 "person_id": pid,
                 "name": row["name"],
@@ -849,7 +850,7 @@ def api_faces_people():
             })
     finally:
         conn.close()
-    return jsonify({"people": people, "count": len(people)})
+    return jsonify({"people": people, "count": len(people), "hidden": hidden, "no_label": no_label})
 
 
 @bp.route("/api/faces/group")
@@ -1067,7 +1068,8 @@ def api_faces_rescan():
         payload["tags"] = [t["tag"] for t in tag_rows]
         payload["person_tags"] = [r[0] for r in conn.execute(
             """SELECT DISTINCT pe.name FROM photo_faces pf JOIN people pe ON pe.id = pf.person_id
-               WHERE pf.sha256 = ? AND COALESCE(pf.ignored, 0) = 0 ORDER BY pe.name""", (prow["sha256"],))]
+               WHERE pf.sha256 = ? AND COALESCE(pf.ignored, 0) = 0 AND pe.hidden = 0 AND pe.no_label = 0
+               ORDER BY pe.name""", (prow["sha256"],))]
         payload["rescan"] = stats
         payload["message"] = (f"인물 다시 분석 완료 · 얼굴 {stats['faces']}개" +
                               (f" (자동 일치 {stats['matched']}개)" if stats.get("matched") else "") +
@@ -1610,25 +1612,53 @@ def api_faces_assign():
     return jsonify({"ok": True, "success": True, **res})
 
 
+@bp.route("/api/faces/clusters/<int:cluster_id>/no-label", methods=["POST"])
+def api_faces_cluster_no_label(cluster_id):
+    """얼굴 그룹을 라벨링 안 함으로 둡니다 (새 사진의 같은 얼굴도 계속 제외)."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    conn, _ = _db_busy()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        res = _retry_locked(conn, lambda: pf.exclude_cluster_from_labeling(conn, cluster_id))
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except sqlite3.OperationalError as exc:
+        return _db_busy_response(exc)
+    finally:
+        conn.close()
+    _invalidate()
+    return jsonify({"ok": True, "success": True, **res})
+
+
 @bp.route("/api/faces/people/<int:person_id>", methods=["PATCH"])
 def api_faces_person_update(person_id):
-    """사람 이름 바꾸기({name}) 또는 다른 사람으로 합치기({merge_into_id})."""
+    """사람 이름 바꾸기({name}) · 다른 사람으로 합치기({merge_into_id}) · 숨김({hidden}) · 라벨링 안 함({no_label})."""
     denied = _require_admin()
     if denied:
         return denied
     body = request.get_json(silent=True) or {}
     if not isinstance(body, dict):
         return jsonify({"error": "잘못된 요청입니다"}), 400
+    for key in ("hidden", "no_label"):
+        if key in body and not isinstance(body[key], bool):
+            return jsonify({"error": f"{key} 는 true 또는 false 여야 합니다"}), 400
     conn, _ = _db_busy()
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
-        if body.get("merge_into_id") is not None:
+        if "hidden" in body:
+            res = _retry_locked(conn, lambda: pf.set_person_hidden(conn, person_id, body["hidden"]))
+        elif "no_label" in body:
+            res = _retry_locked(conn, lambda: pf.set_person_no_label(conn, person_id, body["no_label"]))
+        elif body.get("merge_into_id") is not None:
             res = _retry_locked(conn, lambda: pf.merge_people(conn, person_id, body.get("merge_into_id")))
         elif "name" in body:
             res = _retry_locked(conn, lambda: pf.rename_person(conn, person_id, body.get("name")))
         else:
-            return jsonify({"error": "name 또는 merge_into_id 가 필요합니다"}), 400
+            return jsonify({"error": "name, merge_into_id, hidden, no_label 중 하나가 필요합니다"}), 400
     except LookupError as exc:
         return jsonify({"error": str(exc)}), 404
     except ValueError as exc:

@@ -173,7 +173,7 @@ def _handle_os_error(exc):
 SCHEMA_REQUIRED_TABLES = ("media", "photos", "photo_files", "photo_flags", "photo_similar_pairs", "photo_trash",
                           "photo_ai", "photo_tags", "photo_links", "day_tags", "day_summaries", "photo_auto_log",
                           "hidden_folder_rules", "sensitive_review_dismissed", "auto_unmarked_dismissed",
-                          "people", "photo_faces", "gemini_usage_log", "photo_history")
+                          "people", "photo_faces", "gemini_usage_log", "photo_history", "photo_person_hidden")
 SCHEMA_REQUIRED_COLUMNS = {
     "photos": ("phash_variants", "sharpness", "clipped_ratio", "brightness", "media_type", "duration",
                "video_codec", "subtitle", "subtitle_model", "subtitle_error", "subtitle_at"),
@@ -181,6 +181,7 @@ SCHEMA_REQUIRED_COLUMNS = {
     "photo_ai": ("hints", "comment", "location"),
     "hidden_folder_rules": ("action",),
     "photo_faces": ("ignored", "source", "updated_at", "cluster_excluded"),
+    "people": ("hidden", "no_label"),
 }
 
 
@@ -553,7 +554,7 @@ def _filters(ignore_year=False, conn=None, cfg=None, ignore_month=False):
         where.append("(p.sha256 IN (SELECT sha256 FROM photo_tags WHERE tag = ?)"
                      " OR p.sha256 IN (SELECT sha256 FROM photo_tags WHERE LOWER(tag) = ?)"
                      " OR p.sha256 IN (SELECT pf2.sha256 FROM photo_faces pf2 JOIN people pe ON pe.id = pf2.person_id"
-                     " WHERE LOWER(pe.name) = ? AND COALESCE(pf2.ignored, 0) = 0))")
+                     " WHERE LOWER(pe.name) = ? AND COALESCE(pf2.ignored, 0) = 0 AND pe.no_label = 0))")
         params += [tag_l, tag_l, tag_l]
     # 날짜 범위 (YYYY-MM-DD). 촬영일이 없으면 파일 이름·수정일로 짐작한 날짜로 찾습니다.
     for key, op in (("from", ">="), ("to", "<=")):

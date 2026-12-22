@@ -150,7 +150,7 @@ class PhotoFacesCoreTest(unittest.TestCase):
             self.assertIn("people", tables)
             self.assertIn("photo_faces", tables)
             people_cols = {r[1] for r in conn.execute("PRAGMA table_info(people)")}
-            self.assertEqual(people_cols, {"id", "name", "note", "created_at", "updated_at"})
+            self.assertEqual(people_cols, {"id", "name", "note", "hidden", "no_label", "created_at", "updated_at"})
             face_cols = {r[1] for r in conn.execute("PRAGMA table_info(photo_faces)")}
             for col in ("id", "sha256", "bbox_x", "bbox_y", "bbox_w", "bbox_h", "score", "embedding",
                         "person_id", "cluster_id", "source", "created_at", "updated_at"):

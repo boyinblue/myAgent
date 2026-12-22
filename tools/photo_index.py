@@ -420,8 +420,18 @@ CREATE TABLE IF NOT EXISTS people (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
     note TEXT DEFAULT '',
+    hidden INTEGER NOT NULL DEFAULT 0,    -- 1이면 사람 목록·인물 태그에서 빼고, 그 사람이 나온 사진도 숨김
+    no_label INTEGER NOT NULL DEFAULT 0,  -- 1이면 라벨링 안 함: 얼굴은 계속 알아보되 이름·태그를 붙이지 않음
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+
+-- 숨긴 사람(people.hidden = 1) 때문에 숨김 대상이 된 사진. 사람 숨김을 풀 때 이 기록으로 되돌립니다.
+CREATE TABLE IF NOT EXISTS photo_person_hidden (
+    sha256 TEXT NOT NULL,
+    person_id INTEGER NOT NULL,
+    applied INTEGER NOT NULL DEFAULT 1,   -- 1이면 이 기능이 숨긴 사진, 0이면 원래 숨겨져 있던 사진 (풀어도 숨김 유지)
+    PRIMARY KEY (sha256, person_id)
 );
 
 CREATE TABLE IF NOT EXISTS photo_faces (
@@ -696,8 +706,13 @@ def migrate(conn):
     # 예전 SCHEMA 로 만들어진 DB 를 만나도 여기서 한 번 더 확인합니다 (기존 DB 도 손대지 않고 그대로 쓰게).
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     if not {'photo_auto_log', 'day_summaries', 'sensitive_review_dismissed', 'auto_unmarked_dismissed',
-            'people', 'photo_faces', 'gemini_usage_log', 'hidden_folder_rules', 'photo_history'} <= tables:
+            'people', 'photo_faces', 'gemini_usage_log', 'hidden_folder_rules', 'photo_history',
+            'photo_person_hidden'} <= tables:
         conn.executescript(SCHEMA)
+    people_cols = {r[1] for r in conn.execute("PRAGMA table_info(people)")}
+    for col in ("hidden", "no_label"):
+        if people_cols and col not in people_cols:
+            conn.execute(f"ALTER TABLE people ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
     # 예전 hidden_folder_rules 테이블에는 동작(action) 컬럼이 없으므로 기본값 'hide' 로 추가합니다.
     rule_cols = {r[1] for r in conn.execute("PRAGMA table_info(hidden_folder_rules)")}
     if rule_cols and "action" not in rule_cols:
@@ -820,7 +835,7 @@ def _init_schema(conn):
 SCHEMA_REQUIRED_TABLES = ("media", "photos", "photo_files", "photo_flags", "photo_similar_pairs", "photo_trash",
                           "photo_ai", "photo_tags", "photo_links", "day_tags", "day_summaries", "photo_auto_log",
                           "hidden_folder_rules", "sensitive_review_dismissed", "auto_unmarked_dismissed",
-                          "people", "photo_faces", "gemini_usage_log", "photo_history")
+                          "people", "photo_faces", "gemini_usage_log", "photo_history", "photo_person_hidden")
 
 
 def connect(db_path):
@@ -1791,8 +1806,10 @@ def _move_content_rows(conn, old_sha, new_sha, copy_only=False):
            SELECT ?, url, title, created_at FROM photo_links o WHERE o.sha256 = ?
              AND NOT EXISTS (SELECT 1 FROM photo_links n WHERE n.sha256 = ? AND n.url = o.url) ORDER BY o.id""",
         (new_sha, old_sha, new_sha))
+    conn.execute("""INSERT OR IGNORE INTO photo_person_hidden (sha256, person_id, applied)
+                    SELECT ?, person_id, applied FROM photo_person_hidden WHERE sha256 = ?""", (new_sha, old_sha))
     if not copy_only:
-        for table in ("photo_ai", "photo_flags", "photo_tags", "photo_links"):
+        for table in ("photo_ai", "photo_flags", "photo_tags", "photo_links", "photo_person_hidden"):
             conn.execute(f"DELETE FROM {table} WHERE sha256 = ?", (old_sha,))
 
 
@@ -2552,7 +2569,7 @@ def _purge_orphan_photos(conn, photo_ids, *, include_faces=True):
         if conn.execute("SELECT 1 FROM photo_trash WHERE sha256 = ? AND restored_at IS NULL AND purged_at IS NULL LIMIT 1",
                         (sha,)).fetchone():
             continue
-        for table in ("photo_ai", "photo_flags", "photo_tags", "photo_links"):
+        for table in ("photo_ai", "photo_flags", "photo_tags", "photo_links", "photo_person_hidden"):
             extras += conn.execute(f"DELETE FROM {table} WHERE sha256 = ?", (sha,)).rowcount
         if has_faces:
             extras += conn.execute("DELETE FROM photo_faces WHERE sha256 = ?", (sha,)).rowcount
