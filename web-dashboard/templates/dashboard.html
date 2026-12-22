@@ -808,6 +808,13 @@
     .day-section { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; }
     .day-section h3 { margin: 0 0 10px; font-size: 16px; display: flex; align-items: center; gap: 8px; }
     .day-section h3 .count { color: #64748b; font-size: 13px; font-weight: normal; }
+    /* 그날의 사진 헤더: 날짜별 전체 선택/해제 버튼 + 자물쇠 */
+    .day-photo-head-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; flex: none; }
+    .day-photo-head-actions .photo-lock { margin-left: 0; }
+    .day-photo-select-all { font-size: 12px; font-weight: 600; padding: 3px 9px; border: 1px solid #cbd5e1; border-radius: 999px; background: #fff; color: #334155; cursor: pointer; white-space: nowrap; }
+    .day-photo-select-all:hover { background: #f1f5f9; }
+    .day-photo-select-all[aria-pressed="true"] { background: #2563eb; border-color: #2563eb; color: #fff; }
+    .day-photo-select-all:disabled { opacity: 0.45; cursor: default; }
     /* 날짜 페이지: '그날의 기록' 옆에 '그날의 요약(AI)' — 넓으면 나란히, 좁으면 아래로 */
     .day-notes-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; align-items: stretch; margin-bottom: 14px; }
     .day-notes-grid .day-section { margin-bottom: 0; height: 100%; box-sizing: border-box; }
@@ -2601,9 +2608,36 @@
       #tab-photos .photo-stat .sub { font-size: 10px; margin-top: 2px; }
       #tab-photos .photo-stats .photo-stat:nth-child(3):not(.wide) { grid-column: 1 / -1; }
       #tab-photos .photo-years { height: 34px; }
-      #tab-photos .photo-panel { padding: 8px 8px 24px; }
-      .photo-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+      /* 스마트폰 사진 그리드: iOS 사진 앱처럼 경계 없는 풀블리드(edge-to-edge) 3열
+         — 셀 테두리·둥근 모서리·그림자를 없애고 간격을 1px 로 줄입니다.
+         사진 탭은 패널 좌우 여백도 없애 그리드가 화면 끝(컨테이너 끝)까지 붙고,
+         툴바·필터·안내문만 좌우 8px 여백을 따로 줍니다. */
+      #tab-photos .photo-panel { padding: 8px 0 24px; }
+      #tab-photos .photo-panel > .photo-modes,
+      #tab-photos .photo-panel > .photo-mobile-bar,
+      #tab-photos .photo-panel > .photo-filters,
+      #tab-photos .photo-panel > #photoResults > p,
+      #tab-photos .photo-panel > .photo-more,
+      #tab-photos .photo-panel #photoManageResults > p { margin-left: 8px; margin-right: 8px; }
+      .photo-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1px; }
+      .photo-grid.home-photos { gap: 4px; }
+      .photo-cell { border: none; border-radius: 0; box-shadow: none; }
+      .home-photos .photo-cell { border-radius: 6px; }   /* 대시보드 'N년 전 오늘' 카드는 기존 모서리 유지 */
       #tab-photos #photoResults .photo-result-count { display: none; }   /* 장수는 위 액션 바에 이미 보입니다 */
+      /* 선택된 사진은 테두리 없는 그리드에서도 선명하게: 안쪽 파란 링 + 반투명 오버레이 + 살짝 축소 + ✓ 배지 */
+      .photo-cell.selected { outline: none; box-shadow: inset 0 0 0 3px #2563eb; }
+      .photo-cell.selected::after { content: ''; position: absolute; inset: 0; background: rgba(37, 99, 235, 0.18); pointer-events: none; z-index: 1; border-radius: inherit; }
+      .photo-cell.selected img { transform: scale(0.9); border-radius: 0; transition: transform 0.1s; opacity: 0.86; }
+      /* 날짜 페이지 '그날의 사진' 섹션도 좌우 여백을 걷어 풀블리드로 (제목·태그·버튼만 안쪽 여백) */
+      .photo-day-section { margin-left: -10px; margin-right: -10px; padding-left: 0; padding-right: 0; border-left: 0; border-right: 0; border-radius: 0; }
+      .photo-day-section > h3 { padding: 0 12px; flex-wrap: wrap; }
+      .photo-day-section .photo-grid { padding: 0; }
+      .photo-day-section > .day-tags,
+      .photo-day-section > .day-hidden-bar,
+      .photo-day-section > .photo-more,
+      .photo-day-section > .day-note-empty { margin-left: 12px; margin-right: 12px; }
+      /* 모바일 '선택' 모드 버튼: 켜면 '취소'로 바꿔 보여줍니다 (JS가 문구·aria-pressed 갱신) */
+      #photoMainPanel .photo-mobile-bar #photoPickBtn { min-width: 44px; }
 
       /* 사진 모드 버튼: 컴팩트하게 가로 스크롤 한 줄 (같은 줄 오른쪽에 자물쇠·관리자) */
       #photoMainPanel .photo-modes { flex-wrap: nowrap; gap: 6px; align-items: center; margin-bottom: 8px; }
@@ -2691,9 +2725,9 @@
       .home-photos .photo-cell img { border-radius: 6px; }
       .home-photos .photo-cap-short { display: block; position: absolute; left: 1px; right: 1px; top: 100%; margin-top: 2px;
         font-size: 10px; line-height: 1.2; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
-      /* Photos 탭 모바일: '☑ 선택' 버튼으로 고르기 모드 (동그라미가 보이고 눌러서 선택) */
+      /* Photos 탭 모바일: '선택' 버튼으로 고르기 모드 (동그라미가 보이고 탭·드래그로 선택/해제, 켜지면 '취소') */
       #photoMainPanel .photo-mobile-bar { gap: 4px; }
-      #photoMainPanel .photo-mobile-bar #photoPickBtn { padding: 5px 7px; font-size: 12px; }
+      #photoMainPanel .photo-mobile-bar #photoPickBtn { padding: 5px 9px; font-size: 12px; font-weight: 600; }
       #photoMainPanel .photo-mobile-bar #photoPickBtn.active { background: #4f46e5; color: #fff; border-color: #4f46e5; }
 
       /* Settings 탭 상단: 마지막 검사 한 줄 + 버튼 두 개를 한 줄에 나란히 슬림하게 */
@@ -2763,8 +2797,9 @@
     /* 아주 좁은 화면(≤360px): 사진 탭 액션 바의 '☑ 선택'은 아이콘만 보이게 해서 장수 표시까지 한 줄에 유지 */
     @media (max-width: 360px) {
       #photoMainPanel .photo-mobile-bar .photo-mobile-icon-btn { padding: 5px 6px; }
-      #photoMainPanel .photo-mobile-bar #photoPickBtn { width: 30px; padding: 5px 0; font-size: 0; text-align: center; }
+      #photoMainPanel .photo-mobile-bar #photoPickBtn { width: 30px; min-width: 30px; padding: 5px 0; font-size: 0; text-align: center; }
       #photoMainPanel .photo-mobile-bar #photoPickBtn::before { content: '☑'; font-size: 14px; }
+      #photoMainPanel .photo-mobile-bar #photoPickBtn.active::before { content: '✕'; }
     }
 
     canvas {
@@ -3000,9 +3035,12 @@
         <h3>📝 이 날의 블로그 글 <span class="count" id="dayLinkCount"></span></h3>
         <div id="dayBlogLinks"></div>
       </div>
-      <div class="day-section">
+      <div class="day-section photo-day-section" id="dayPhotoSection">
         <h3>📷 그날의 사진 <span class="count" id="dayPhotoCount"></span>
-          {% if is_admin_user %}<button type="button" class="photo-lock" onclick="togglePhotoSensitive()">🔒</button>{% endif %}</h3>
+          <span class="day-photo-head-actions">
+            <button type="button" class="day-photo-select-all" id="dayPhotoSelectAllBtn" onclick="toggleDayPhotosSelection()" title="이 날 사진 전체 선택/해제" aria-pressed="false">전체</button>
+            {% if is_admin_user %}<button type="button" class="photo-lock" onclick="togglePhotoSensitive()">🔒</button>{% endif %}
+          </span></h3>
         <div class="day-tags" id="dayTags"></div>
         {% if is_admin_user %}<div class="day-hidden-bar" id="dayHiddenBar" style="display:none;"></div>{% endif %}
         <div class="photo-grid" id="dayPhotos"></div>
@@ -3042,7 +3080,7 @@
           <button type="button" class="photo-filter-toggle" id="photoFilterToggleBtn" onclick="togglePhotoFilters()" aria-controls="photoFilters" aria-expanded="false">🔍 필터<span id="photoFilterCount"></span></button>
           <button type="button" class="photo-mobile-icon-btn" onclick="reshufflePhotos()" title="다른 순서로 섞기" aria-label="다른 순서로 섞기">🔀</button>
           <button type="button" class="photo-mobile-icon-btn" onclick="focusPhotoQuery()" title="검색" aria-label="검색">🔎</button>
-          <button type="button" class="photo-mobile-icon-btn" id="photoPickBtn" onclick="togglePhotoPickMode()" title="여러 장 고르기" aria-label="여러 장 고르기" aria-pressed="false">☑ 선택</button>
+          <button type="button" class="photo-mobile-icon-btn" id="photoPickBtn" onclick="togglePhotoPickMode()" title="여러 장 선택 모드" aria-label="여러 장 선택 모드" aria-pressed="false">선택</button>
           <span class="photo-mobile-count" id="photoMobileCount" aria-live="polite"></span>
         </div>
         <div class="photo-filters" id="photoFilters">
@@ -6763,7 +6801,7 @@
     if (pdate) parts.push(`작성: ${escapeHtml(pdate)}`);
     parts.push(`사진 ${Number(item.match_count || 0).toLocaleString()}장 일치`);
     if (item.best_distance != null) parts.push(`거리 ${Number(item.best_distance)}`);
-    parts.push(item.source === 'manual' ? '수동 연결' : '자동 매칭');
+    parts.push(isManual ? '수동 연결' : '자동 매칭');
     const linkHtml = url
       ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener">${title}</a>`
       : `<span>${title}</span>`;
@@ -6944,6 +6982,7 @@
       more.style.display = data.page * data.per_page < data.total ? '' : 'none';
       dayState.photoPage += 1;
       if (reset) placeFirstPhotoCursor('dayPhotos');
+      updateDayPhotoSelectAllBtn();
       if (isMoreBtnNear(more)) setTimeout(() => renderDayPhotos(false), 0);
     } catch (e) {
       if (dayState.photoLoading !== token) return;
@@ -9103,6 +9142,12 @@
   // 마우스: 클릭 = 그 사진만 선택(커서), 고른 사진을 다시 클릭 = 해제, Ctrl+클릭 = 추가/해제, Shift+클릭 = 범위, 더블클릭·Enter = 크게 보기.
   // 터치: 키보드가 없으므로 한 번 누르면 바로 크게 보고, 동그라미로 고르기 시작한 뒤에는 누를 때마다 선택/해제
   function onPhotoClick(id, el, ev) {
+    // 선택 모드에서 드래그(스와이프) 선택을 마친 직후 발생하는 click 은 무시합니다
+    if (photoState.dragClickSuppress) {
+      const now = (window.performance && performance.now) ? performance.now() : Date.now();
+      if (now < photoState.dragClickSuppress) { photoState.dragClickSuppress = 0; return; }
+      photoState.dragClickSuppress = 0;
+    }
     const touch = ev.pointerType ? ev.pointerType === 'touch' : matchMedia('(hover: none)').matches;
     photoState.lastClickTouch = touch;
     if (ev.shiftKey || ev.ctrlKey || ev.metaKey || (touch && (photoState.selected.size || document.body.classList.contains('photo-pick')))) togglePhotoSelected(id, el, ev);
@@ -9187,11 +9232,19 @@
     if (document.body.classList.contains('photo-pick')) setPhotoPickMode(false);
   }
 
-  // 모바일: 썸네일 위 선택 동그라미를 기본으로 숨기므로 '☑ 선택' 버튼으로 고르기 모드를 켠 뒤 동그라미를 눌러 고릅니다
+  // 모바일: 썸네일 위 선택 동그라미를 기본으로 숨기므로 '선택' 버튼으로 고르기 모드를 켠 뒤
+  // 탭(선택/해제)이나 드래그(손가락이 지나간 사진 연속 선택/해제)로 고릅니다. 켜져 있으면 버튼 문구는 '취소'
   function setPhotoPickMode(on) {
-    document.body.classList.toggle('photo-pick', !!on);
+    const active = !!on;
+    document.body.classList.toggle('photo-pick', active);
     const btn = document.getElementById('photoPickBtn');
-    if (btn) { btn.classList.toggle('active', !!on); btn.setAttribute('aria-pressed', on ? 'true' : 'false'); }
+    if (btn) {
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      btn.textContent = active ? '취소' : '선택';
+      btn.title = active ? '선택 모드 끄기' : '여러 장 선택 모드';
+      btn.setAttribute('aria-label', active ? '선택 모드 끄기' : '여러 장 선택 모드');
+    }
   }
 
   function togglePhotoPickMode() {
@@ -9199,6 +9252,88 @@
     if (on) setPhotoPickMode(true);
     else clearPhotoSelection();   // 끄면 골라 둔 것도 해제
   }
+
+  // ---- 모바일 선택 모드 드래그(스와이프) 선택 ----
+  // 선택 모드(photo-pick)에서 손가락을 가로로 끌면 지나간 사진을 첫 칸 상태의 반대로 연속 선택/해제합니다.
+  // 일반 탐색 모드에서는 아무것도 가로채지 않아 기존 스크롤·탭·길게 누르기가 그대로 동작합니다.
+  const photoDragState = { cell: null, select: true, visited: null, startX: 0, startY: 0, decided: false, dragging: false };
+
+  function photoCellAtPoint(x, y) {
+    const el = document.elementFromPoint(x, y);
+    const cell = el && el.closest ? el.closest('.photo-cell[data-id]') : null;
+    if (!cell || !cell.closest('.tab-panel.active')) return null;
+    return cell;
+  }
+
+  function applyPhotoDragCell(cell) {
+    const id = Number(cell && cell.dataset && cell.dataset.id);
+    if (!id || !photoDragState.visited || photoDragState.visited.has(id)) return;
+    photoDragState.visited.add(id);
+    if (photoDragState.select) photoState.selected.add(id); else photoState.selected.delete(id);
+    cell.classList.toggle('selected', photoDragState.select);
+  }
+
+  function beginPhotoDragSelect(cell) {
+    const firstId = Number(cell.dataset.id);
+    // 첫 칸이 이미 선택돼 있으면 그리는 대로 연속 해제, 아니면 연속 선택
+    photoDragState.select = !photoState.selected.has(firstId);
+    photoDragState.visited = new Set();
+    photoDragState.dragging = true;
+    setPhotoAnchor(cell);
+    setPhotoCursor(cell);
+    applyPhotoDragCell(cell);
+    updatePhotoSelBar();
+  }
+
+  function onPhotoSelectTouchStart(ev) {
+    // 새 손가락이 닿으면 지난 드래그가 남긴 click 무시 표시는 해제합니다 (이번 탭은 정상 동작)
+    photoState.dragClickSuppress = 0;
+    if (!document.body.classList.contains('photo-pick') || ev.touches.length !== 1) return;
+    const t = ev.touches[0];
+    const cell = photoCellAtPoint(t.clientX, t.clientY);
+    if (!cell) return;
+    photoDragState.cell = cell;
+    photoDragState.startX = t.clientX;
+    photoDragState.startY = t.clientY;
+    photoDragState.decided = false;
+    photoDragState.dragging = false;
+    photoDragState.visited = null;
+  }
+
+  function onPhotoSelectTouchMove(ev) {
+    if (!document.body.classList.contains('photo-pick') || !photoDragState.cell || ev.touches.length !== 1) return;
+    const t = ev.touches[0];
+    const dx = t.clientX - photoDragState.startX;
+    const dy = t.clientY - photoDragState.startY;
+    if (!photoDragState.decided) {
+      if (Math.abs(dx) < 6 && Math.abs(dy) < 6) return;
+      photoDragState.decided = true;
+      if (Math.abs(dy) >= Math.abs(dx)) {   // 세로로 먼저 움직이면 스크롤에 맡깁니다
+        photoDragState.cell = null;
+        return;
+      }
+      beginPhotoDragSelect(photoDragState.cell);
+    }
+    if (!photoDragState.dragging) return;
+    ev.preventDefault();   // 가로 드래그 중에는 화면이 스크롤되지 않게
+    applyPhotoDragCell(photoCellAtPoint(t.clientX, t.clientY));
+    updatePhotoSelBar();
+  }
+
+  function onPhotoSelectTouchEnd() {
+    if (photoDragState.dragging) {
+      photoDragState.dragging = false;
+      photoState.dragClickSuppress = ((window.performance && performance.now) ? performance.now() : Date.now()) + 400;
+      renderPhotoSelection();   // 마지막으로 전체 칸·선택 막대·날짜 전체 버튼 상태를 한 번에 맞춥니다
+    }
+    photoDragState.cell = null;
+    photoDragState.decided = false;
+    photoDragState.visited = null;
+  }
+  document.addEventListener('touchstart', onPhotoSelectTouchStart, { passive: true });
+  document.addEventListener('touchmove', onPhotoSelectTouchMove, { passive: false });
+  document.addEventListener('touchend', onPhotoSelectTouchEnd, { passive: true });
+  document.addEventListener('touchcancel', onPhotoSelectTouchEnd, { passive: true });
 
   // 방향키로 갈 칸. 위·아래는 화면에서 가장 가까운 줄의 가장 가까운 칸 (묶음마다 칸 배치가 달라도 되게 실제 위치로 계산)
   function photoCellToward(cur, key) {
@@ -9449,6 +9584,30 @@
     document.getElementById('photoSelCount').textContent = `${n.toLocaleString()}장 선택`;
     const selAdmin = document.getElementById('photoSelAdmin');
     if (selAdmin) selAdmin.style.display = photoState.admin ? 'contents' : 'none';
+    updateDayPhotoSelectAllBtn();
+  }
+
+  // 날짜 페이지 '그날의 사진' 헤더의 전체/해제 버튼: 그날 칸이 모두 선택됐으면 '해제', 아니면 '전체'
+  function updateDayPhotoSelectAllBtn() {
+    const btn = document.getElementById('dayPhotoSelectAllBtn');
+    if (!btn) return;
+    const cells = [...document.querySelectorAll('#dayPhotos .photo-cell[data-id]')];
+    const all = cells.length > 0 && cells.every((c) => photoState.selected.has(Number(c.dataset.id)));
+    btn.textContent = all ? '해제' : '전체';
+    btn.setAttribute('aria-pressed', all ? 'true' : 'false');
+    btn.disabled = cells.length === 0;
+  }
+
+  // 날짜 그룹(그날의 사진) 전체 선택/해제 — 한 번 누르면 그날 사진을 모두 고르고, 다시 누르면 모두 풉니다
+  function toggleDayPhotosSelection() {
+    const cells = [...document.querySelectorAll('#dayPhotos .photo-cell[data-id]')];
+    if (!cells.length) return;
+    const all = cells.every((c) => photoState.selected.has(Number(c.dataset.id)));
+    cells.forEach((c) => {
+      const id = Number(c.dataset.id);
+      if (all) photoState.selected.delete(id); else photoState.selected.add(id);
+    });
+    renderPhotoSelection();
   }
 
   function visiblePhotoCells() {
