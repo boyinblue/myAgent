@@ -12,9 +12,12 @@
 """
 
 import io
+import os
 import re
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -173,6 +176,59 @@ class OfficeReelProgressTest(unittest.TestCase):
             "[*] [1/88] 변환 중: clip.mp4 (0:42)",
         )
         self.assertTrue(pix._last_progress_line(self.log).startswith("[*] [1/88] 변환 중: clip.mp4"))
+
+
+class TranscodeStderrTest(unittest.TestCase):
+    """손상된 동영상처럼 ffmpeg 오류 출력이 파이프 크기(64KB)를 넘어도 멈추지 않아야 합니다."""
+
+    FAKE_FFMPEG = """#!{python}
+import sys
+sys.stderr.buffer.write(b"Invalid NAL unit size \\xff\\n" * 20000)
+sys.stderr.write("last error\\n")
+sys.stderr.flush()
+print("out_time_us=1000000", flush=True)
+if {code} == 0:
+    open(sys.argv[-1], "wb").write(b"mp4")
+sys.exit({code})
+"""
+
+    def transcode(self, code):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        ffmpeg = root / "ffmpeg"
+        ffmpeg.write_text(self.FAKE_FFMPEG.format(python=sys.executable, code=code), encoding="utf-8")
+        ffmpeg.chmod(0o755)
+        dest = root / "cache" / "out.mp4"
+        seen, result = [], {}
+
+        def work():
+            try:
+                pix.transcode_compat(root / "in.mov", dest, 2.0, seen.append)
+            except Exception as exc:
+                result["error"] = exc
+
+        with mock.patch.dict(os.environ, {"PATH": f"{root}{os.pathsep}{os.environ['PATH']}"}), \
+                mock.patch.object(pix, "prune_compat_cache"):
+            thread = threading.Thread(target=work, daemon=True)
+            thread.start()
+            thread.join(20)
+            if thread.is_alive():
+                subprocess.run(["pkill", "-f", str(ffmpeg)], check=False)
+                self.fail("ffmpeg 오류 출력이 많을 때 변환이 멈췄습니다")
+        return dest, seen, result.get("error")
+
+    def test_large_stderr_does_not_block(self):
+        dest, seen, error = self.transcode(0)
+        self.assertIsNone(error)
+        self.assertEqual(dest.read_bytes(), b"mp4")
+        self.assertEqual(seen, [0.5, 1.0])
+
+    def test_failure_reports_last_error_and_leaves_no_temp(self):
+        dest, _, error = self.transcode(1)
+        self.assertIsInstance(error, RuntimeError)
+        self.assertTrue(str(error).endswith("last error"))
+        self.assertEqual(list(dest.parent.iterdir()), [])
 
 
 if __name__ == "__main__":

@@ -58,6 +58,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 import zlib
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
@@ -3650,7 +3651,12 @@ def transcode_compat(src, dest, duration=None, progress=None):
     cmd = ["nice", "-n", "10", "ffmpeg", "-v", "error", "-nostats", "-progress", "pipe:1", "-y", "-i", str(src),
            "-map", "0:v:0", "-map", "0:a:0?", "-vf", scale, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
            "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-movflags", "+faststart", str(tmp)]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+    # 손상된 동영상은 오류 메시지가 파이프 크기(64KB)를 넘게 나옵니다. 변환이 끝난 뒤에 읽으면 ffmpeg 가 쓰다가 막혀
+    # 영원히 끝나지 않으므로, 나오는 대로 따로 읽고 마지막 몇 줄만 남깁니다.
+    errors = deque(maxlen=20)
+    reader = threading.Thread(target=lambda: errors.extend(proc.stderr), daemon=True)
+    reader.start()
     try:
         for line in proc.stdout:
             if progress and duration and line.startswith("out_time_us="):
@@ -3658,13 +3664,15 @@ def transcode_compat(src, dest, duration=None, progress=None):
                     progress(min(0.99, int(line.split("=", 1)[1]) / 1e6 / duration))
                 except ValueError:
                     pass
-        err = proc.stderr.read()
-        if proc.wait() != 0 or not tmp.exists():
-            raise RuntimeError((err or "ffmpeg 실패").strip()[-300:])
+        code = proc.wait()
+        reader.join(timeout=5)
+        if code != 0 or not tmp.exists():
+            raise RuntimeError("".join(errors).strip()[-300:] or "ffmpeg 실패")
         os.replace(tmp, dest)
     finally:
         if proc.poll() is None:
             proc.kill()
+            proc.wait()
         tmp.unlink(missing_ok=True)
     if progress:
         progress(1.0)
