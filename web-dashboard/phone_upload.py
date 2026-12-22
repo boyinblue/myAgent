@@ -1,7 +1,8 @@
 """아이폰 앱(myAgent Photos)이 사진을 올리는 API.
 
 인증: 요청 헤더 `Authorization: Bearer <토큰>`. 토큰은 .env 의 PHONE_UPLOAD_TOKEN (여러 개면 쉼표로 구분).
-저장: config.json photo_index.media 중 phone_upload.medium 매체의 <phone_upload.dir>/<기기 이름>/<연>/<월>/ 아래.
+저장: config.json photo_index.media 중 phone_upload.medium 매체의 <phone_upload.dir>/<YY>년도/<YYYYMM>/ 아래
+      (기본 Pictures → Pictures/26년도/202612/ — USB 자동 복사와 같은 사진 폴더 규칙).
       매체가 연결되어 있지 않으면(SD카드에 쓰는 사고 방지) 503 을 돌려줍니다.
 일시 중지(upload_pause)이거나 디스크를 일부러 분리해 둔 동안에는 error 없는 503 을 돌려줍니다 (_paused).
 중복 방지 (같은 사진을 두 번 저장하지 않음):
@@ -129,7 +130,7 @@ def _settings():
     with open(pix.CONFIG_PATH, encoding="utf-8") as f:
         raw = json.load(f)
     s = dict(raw.get("phone_upload") or {})
-    s.setdefault("dir", "iPhone")
+    s.setdefault("dir", "Pictures")
     media = raw.get("photo_index", {}).get("media", [])
     s["medium"] = next((m for m in media if m.get("name") == s.get("medium")), media[0] if media else None)
     return s
@@ -174,7 +175,15 @@ def _root():
     ok, reason, _ = pix.check_medium(m)
     if not ok:
         return None, f"{m.get('name')}: {reason}"
-    return Path(m["path"]).resolve(), s["dir"].strip("/") or "iPhone"
+    return Path(m["path"]).resolve(), s["dir"].strip("/") or "Pictures"
+
+
+def pictures_folder(when, root_dir="Pictures"):
+    """사진 저장 폴더(매체 루트 기준 상대 경로): <root_dir>/<YY>년도/<YYYYMM>.
+    USB 자동 복사(iphone-usb-sync.sh)와 같은 규칙입니다. 예: 2026-12-16 20:06 → Pictures/26년도/202612."""
+    when = when or datetime.now()
+    base = (root_dir or "").strip("/") or "Pictures"
+    return f"{base}/{when.year % 100:02d}년도/{when:%Y%m}"
 
 
 def _clean(name, fallback):
@@ -317,9 +326,9 @@ def api_phone_upload():
                                               (digest,)).fetchone()
                     rel = None
                     if not dup:
-                        device = _clean(_header("X-Device-Name"), "iPhone")
+                        # 저장 위치는 기기 이름과 상관없이 <dir>/<YY>년도/<YYYYMM>/ (촬영 시각 X-Created-At 기준)
                         when = created or datetime.now()
-                        folder = target_root / sub / device / f"{when:%Y}" / f"{when:%m}"
+                        folder = target_root / pictures_folder(when, sub)
                         folder.mkdir(parents=True, exist_ok=True)
                         dest = _unique(folder / file_name)
                         os.replace(tmp, dest)

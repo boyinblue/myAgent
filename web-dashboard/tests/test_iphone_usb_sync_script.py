@@ -22,7 +22,13 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
+
+try:
+    from PIL import Image
+except Exception:   # pragma: no cover - PIL 이 없는 환경
+    Image = None
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PKG_DIR = REPO_ROOT / "scripts" / "linux" / "iphone-usb-sync"
@@ -39,7 +45,7 @@ CONFIG_ENV_KEYS = [
     "DEST_DIR", "REQUIRE_MOUNT", "DEST_MOUNT", "LAYOUT", "MOUNT_DIR", "STATE_FILE", "EXCLUDE_AAE",
     "DEVICE_WAIT_SECONDS", "LOCK_FILE", "LOG_FILE", "REPO_DIR", "RUN_INDEX", "INDEX_MEDIA", "INDEX_CMD",
     "DRY_RUN", "SOURCE_DIR", "MYAGENT_IPHONE_SYNC_CONF", "DEVICES_FILE", "STATUS_FILE",
-    "DEDUPE_INDEX_DB", "PHOTO_INDEX_DB", "PHOTO_INDEX_CONFIG",
+    "DEDUPE_INDEX_DB", "PHOTO_INDEX_DB", "PHOTO_INDEX_CONFIG", "COPY_ATTEMPTS",
 ]
 
 
@@ -59,12 +65,28 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
         (self.dcim / "100APPLE" / "IMG_0001.AAE").write_bytes(b"aae-sidecar")
         (self.dcim / "100APPLE" / "._IMG_0001.HEIC").write_bytes(b"appledouble")
         (self.dcim / ".DS_Store").write_bytes(b"junk")
+        # 저장 폴더(YY년도/YYYYMM)는 촬영일(EXIF 우선·없으면 mtime)로 정해지므로 수정일을 고정합니다.
+        self.stamp_dec = datetime(2026, 12, 5, 10, 0, 0).timestamp()    # 26년도/202612
+        self.stamp_jan = datetime(2025, 1, 20, 9, 0, 0).timestamp()     # 25년도/202501
+        self.stamp_mar = datetime(2026, 3, 2, 9, 0, 0).timestamp()      # 26년도/202603
+        os.utime(self.dcim / "100APPLE" / "IMG_0001.HEIC", (self.stamp_dec, self.stamp_dec))
+        os.utime(self.dcim / "100APPLE" / "IMG_0002.MOV", (self.stamp_jan, self.stamp_jan))
+        os.utime(self.dcim / "101APPLE" / "IMG_0003.JPG", (self.stamp_mar, self.stamp_mar))
+        self.folder_dec = self.folder_of(self.stamp_dec)
+        self.folder_jan = self.folder_of(self.stamp_jan)
+        self.folder_mar = self.folder_of(self.stamp_mar)
+        self.folder_2025_03 = self.folder_of(datetime(2025, 3, 15, 10, 11, 12).timestamp())
 
-        self.dest = self.root / "ssd" / "iPhone_USB"
+        self.dest = self.root / "ssd" / "Pictures"
         self.empty_conf = self.root / "empty.conf"
         self.empty_conf.write_text("", encoding="utf-8")
         self.lock = self.root / "sync.lock"
         self.log = self.root / "sync.log"
+
+    @staticmethod
+    def folder_of(ts):
+        dt = datetime.fromtimestamp(ts)
+        return f"{dt.year % 100:02d}년도/{dt:%Y%m}"
 
     # ------------------------------------------------------------ 실행 도우미
     def env_for(self, overrides=None, path_prefix=None):
@@ -77,7 +99,7 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
             "RUN_INDEX": "0",
             "DRY_RUN": "0",
             "EXCLUDE_AAE": "1",
-            "LAYOUT": "dcim",
+            "LAYOUT": "pictures",
             "DEVICE_WAIT_SECONDS": "0",
             "LOCK_FILE": str(self.lock),
             "LOG_FILE": str(self.log),
@@ -92,6 +114,7 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
             "DEDUPE_INDEX_DB": "1",
             "PHOTO_INDEX_DB": "",
             "PHOTO_INDEX_CONFIG": "",
+            "COPY_ATTEMPTS": "3",
             "PATH": f"{path_prefix}:{env.get('PATH', '/usr/bin:/bin')}" if path_prefix else env.get("PATH", "/usr/bin:/bin"),
         })
         if overrides:
@@ -191,7 +214,7 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
         conf = CONF_EXAMPLE.read_text(encoding="utf-8")
         for key in ("DEST_DIR", "REQUIRE_MOUNT", "DEST_MOUNT", "LAYOUT", "MOUNT_DIR", "STATE_FILE",
                     "EXCLUDE_AAE", "DEVICE_WAIT_SECONDS", "LOCK_FILE", "REPO_DIR", "RUN_INDEX",
-                    "INDEX_MEDIA", "INDEX_CMD", "DRY_RUN", "DEDUPE_INDEX_DB", "PHOTO_INDEX_DB"):
+                    "INDEX_MEDIA", "INDEX_CMD", "DRY_RUN", "DEDUPE_INDEX_DB", "PHOTO_INDEX_DB", "COPY_ATTEMPTS"):
             self.assertRegex(conf, rf"(?m)^{key}=", f"설정 예시에 {key} 없음")
         self.assertIn("DEDUPE_INDEX_DB", README.read_text(encoding="utf-8"))
         self.assertIn("PHOTO_INDEX_DB", README.read_text(encoding="utf-8"))
@@ -210,10 +233,10 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
         self.assertIn('REPO_SCRIPT="$SRC_DIR/iphone-usb-sync.sh"', install)
 
         script = SCRIPT.read_text(encoding="utf-8")
-        for needle in ("set -euo pipefail", "flock -n 9", "trap cleanup EXIT", "ifuse -u", "mountpoint -q",
+        for needle in ("set -euo pipefail", "flock -n 9", "trap cleanup EXIT", "ifuse -u", "-s \"$mnt\"", "mountpoint -q",
                        "udev", "photo_index.py", "iphone-usb-sync.state", "DEDUPE_INDEX_DB", "PHOTO_INDEX_DB",
                        "PHOTO_INDEX_CONFIG", "phone_uploads", "photo_trash", "photo_files",
-                       "mode=ro", "DEDUP:"):
+                       "mode=ro", "DEDUP:", "chunk256_duplicate", "photo_folder_for"):
             if needle == "udev":
                 continue   # udev 는 규칙 파일 쪽에서 확인
             self.assertIn(needle, script)
@@ -223,33 +246,38 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
         result = self.run_sync("--source", str(self.phone), "--dry-run")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout.count("[dry-run] 복사 예정:"), 3)
+        self.assertIn(f"[dry-run] 복사 예정: DCIM/100APPLE/IMG_0001.HEIC → {self.folder_dec}/IMG_0001.HEIC (15 bytes)", result.stdout)
+        self.assertIn(f"[dry-run] 복사 예정: DCIM/100APPLE/IMG_0002.MOV → {self.folder_jan}/IMG_0002.MOV (10000 bytes)", result.stdout)
+        self.assertIn(f"[dry-run] 복사 예정: DCIM/101APPLE/IMG_0003.JPG → {self.folder_mar}/IMG_0003.JPG (10 bytes)", result.stdout)
         self.assertIn("새 파일 3개", result.stdout)
         self.assertIn("제외 3개", result.stdout)   # .AAE, ._IMG_0001.HEIC, .DS_Store
         self.assertFalse(self.dest.exists(), "dry-run 이 대상 폴더를 만들면 안 됩니다")
 
-    def test_copy_preserves_structure_skips_aae_and_leaves_source_untouched(self):
+    def test_copy_into_pictures_dated_folders_skips_aae_and_leaves_source_untouched(self):
         before_source = self.snapshot_tree(self.phone)
         result = self.run_sync("--source", str(self.phone))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("새 파일 3개", result.stdout)
 
-        self.assertTrue((self.dest / "DCIM/100APPLE/IMG_0001.HEIC").is_file())
-        self.assertTrue((self.dest / "DCIM/100APPLE/IMG_0002.MOV").is_file())
-        self.assertTrue((self.dest / "DCIM/101APPLE/IMG_0003.JPG").is_file())
-        self.assertEqual((self.dest / "DCIM/100APPLE/IMG_0001.HEIC").read_bytes(), b"heic-photo-data")
-        self.assertFalse((self.dest / "DCIM/100APPLE/IMG_0001.AAE").exists())
-        self.assertFalse((self.dest / "DCIM/100APPLE/._IMG_0001.HEIC").exists())
+        # Pictures/{YY}년도/{YYYYMM}/ 에 촬영일(여기서는 수정일) 기준으로 저장됩니다
+        self.assertEqual((self.dest / self.folder_dec / "IMG_0001.HEIC").read_bytes(), b"heic-photo-data")
+        self.assertEqual((self.dest / self.folder_jan / "IMG_0002.MOV").read_bytes(), b"mov-video-" * 1000)
+        self.assertEqual((self.dest / self.folder_mar / "IMG_0003.JPG").read_bytes(), b"jpeg-photo")
+        self.assertFalse((self.dest / "DCIM").exists(), "DCIM 구조가 아니라 Pictures/{YY}년도/{YYYYMM}/ 에 저장해야 합니다")
+        self.assertFalse((self.dest / self.folder_dec / "IMG_0001.AAE").exists())
+        self.assertFalse((self.dest / self.folder_dec / "._IMG_0001.HEIC").exists())
         self.assertEqual(list(self.dest.rglob("*.part")), [])
+        self.assertEqual(list((self.dest / ".incoming").glob("*")), [], ".incoming 폴더에 .part 가 남으면 안 됩니다")
 
         state = (self.dest / ".iphone-usb-sync.state").read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(state), 3)
-        self.assertTrue(any(line.startswith("100APPLE/IMG_0001.HEIC\t15\tDCIM/100APPLE/IMG_0001.HEIC\t") for line in state))
+        self.assertTrue(any(line.startswith(f"100APPLE/IMG_0001.HEIC\t15\t{self.folder_dec}/IMG_0001.HEIC\t") for line in state))
         self.assertEqual(self.snapshot_tree(self.phone), before_source, "아이폰(원본) 파일이 바뀌면 안 됩니다")
 
     def test_second_run_skips_and_only_new_files_are_copied(self):
         first = self.run_sync("--source", str(self.phone))
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-        dest_file = self.dest / "DCIM/100APPLE/IMG_0001.HEIC"
+        dest_file = self.dest / self.folder_dec / "IMG_0001.HEIC"
         mtime_before = dest_file.stat().st_mtime_ns
 
         second = self.run_sync("--source", str(self.phone))
@@ -258,14 +286,16 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
         self.assertIn("이미 있음 3개", second.stdout)
         self.assertEqual(dest_file.stat().st_mtime_ns, mtime_before, "건너뛴 파일을 다시 쓰면 안 됩니다")
 
-        (self.dcim / "100APPLE" / "IMG_0004.HEIC").write_bytes(b"new-photo")
+        new_file = self.dcim / "100APPLE" / "IMG_0004.HEIC"
+        new_file.write_bytes(b"new-photo")
+        os.utime(new_file, (self.stamp_dec, self.stamp_dec))
         third = self.run_sync("--source", str(self.phone))
         self.assertEqual(third.returncode, 0, third.stdout + third.stderr)
         self.assertIn("새 파일 1개", third.stdout)
         self.assertIn("이미 있음 3개", third.stdout)
-        self.assertEqual((self.dest / "DCIM/100APPLE/IMG_0004.HEIC").read_bytes(), b"new-photo")
+        self.assertEqual((self.dest / self.folder_dec / "IMG_0004.HEIC").read_bytes(), b"new-photo")
 
-        # 기록 파일이 없어도 대상 크기로 건너뜀
+        # 기록 파일이 없어도 대상 크기·내용으로 건너뜀
         (self.dest / ".iphone-usb-sync.state").unlink()
         fourth = self.run_sync("--source", str(self.phone))
         self.assertEqual(fourth.returncode, 0, fourth.stdout + fourth.stderr)
@@ -274,26 +304,91 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
 
     def test_same_name_different_size_does_not_overwrite_existing_backup(self):
         self.assertEqual(self.run_sync("--source", str(self.phone)).returncode, 0)
-        original = self.dest / "DCIM/100APPLE/IMG_0001.HEIC"
+        original = self.dest / self.folder_dec / "IMG_0001.HEIC"
         self.assertEqual(original.read_bytes(), b"heic-photo-data")
 
-        (self.dcim / "100APPLE" / "IMG_0001.HEIC").write_bytes(b"heic-photo-data-edited-longer")
+        src = self.dcim / "100APPLE" / "IMG_0001.HEIC"
+        src.write_bytes(b"heic-photo-data-edited-longer")
+        os.utime(src, (self.stamp_dec, self.stamp_dec))
         result = self.run_sync("--source", str(self.phone))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("새 파일 1개", result.stdout)
         self.assertEqual(original.read_bytes(), b"heic-photo-data", "기존 백업을 덮어쓰면 안 됩니다")
-        alt = self.dest / "DCIM/100APPLE/IMG_0001.1.HEIC"
+        alt = self.dest / self.folder_dec / "IMG_0001_2.HEIC"
         self.assertEqual(alt.read_bytes(), b"heic-photo-data-edited-longer")
 
         again = self.run_sync("--source", str(self.phone))
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertIn("새 파일 0개", again.stdout)
 
+    def test_same_name_same_bytes_already_there_is_skipped(self):
+        existing = self.dest / self.folder_dec / "IMG_0009.JPG"
+        existing.parent.mkdir(parents=True)
+        existing.write_bytes(b"same-bytes")
+        src = self.dcim / "100APPLE" / "IMG_0009.JPG"
+        src.write_bytes(b"same-bytes")
+        os.utime(src, (self.stamp_dec, self.stamp_dec))
+        result = self.run_sync("--source", str(self.phone))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("같은 이름·같은 내용이 이미 있어 건너뜀: DCIM/100APPLE/IMG_0009.JPG", result.stdout)
+        self.assertIn("새 파일 3개", result.stdout)
+        self.assertIn("이미 있음 1개", result.stdout)
+        self.assertEqual(existing.read_bytes(), b"same-bytes")
+        self.assertFalse((self.dest / self.folder_dec / "IMG_0009_2.JPG").exists())
+
     def test_flat_layout(self):
         result = self.run_sync("--source", str(self.phone), LAYOUT="flat")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.dest / "IMG_0001.HEIC").read_bytes(), b"heic-photo-data")
         self.assertTrue((self.dest / "IMG_0003.JPG").is_file())
+
+    def test_exif_datetimeoriginal_is_preferred_over_mtime(self):
+        if Image is None:
+            self.skipTest("PIL 이 없습니다")
+        img = Image.new("RGB", (16, 16), (10, 20, 30))
+        exif = Image.Exif()
+        exif.get_ifd(0x8769)[36867] = "2025:03:15 10:11:12"   # DateTimeOriginal (Exif IFD)
+        path = self.dcim / "101APPLE" / "EXIF.JPG"
+        img.save(path, "JPEG", exif=exif.tobytes())
+        os.utime(path, (self.stamp_dec, self.stamp_dec))   # mtime 은 2026-12 이지만 EXIF 는 2025-03
+        result = self.run_sync("--source", str(self.phone))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((self.dest / self.folder_2025_03 / "EXIF.JPG").is_file(), result.stdout)
+        self.assertFalse((self.dest / self.folder_dec / "EXIF.JPG").exists())
+
+    def test_copy_with_duplicate_256k_chunk_is_discarded_and_not_saved(self):
+        # ifuse 읽기 밀림 손상 서명: 같은 내용의 비-0 256 KiB 블록이 두 번 나오는 복사본
+        block0 = bytes(range(256)) * 1024                    # 262,144 B
+        block1 = bytes(reversed(range(256))) * 1024
+        block2 = (bytes(range(1, 256)) + b"\x00") * 1024
+        bad = self.dcim / "100APPLE" / "CORRUPT.MOV"
+        bad.write_bytes(block0 + block1 + block0)             # 0번 블록 == 2번 블록
+        os.utime(bad, (self.stamp_dec, self.stamp_dec))
+        good = self.dcim / "100APPLE" / "GOOD.MOV"
+        good.write_bytes(block0 + block1 + block2)
+        os.utime(good, (self.stamp_dec, self.stamp_dec))
+
+        result = self.run_sync("--source", str(self.phone), COPY_ATTEMPTS="2")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("256 KiB 중복 블록(손상 의심): DCIM/100APPLE/CORRUPT.MOV", result.stdout)
+        self.assertEqual(result.stdout.count("DCIM/100APPLE/CORRUPT.MOV — 복사본 폐기하고 다시 받습니다"), 2)
+        self.assertEqual(result.stdout.count("DCIM/100APPLE/CORRUPT.MOV — 복사본 폐기하고 다시 받습니다 (1/2)"), 1)
+        self.assertIn("손상된 복사본이 계속 생겨 건너뜁니다: DCIM/100APPLE/CORRUPT.MOV", result.stdout)
+        self.assertFalse((self.dest / self.folder_dec / "CORRUPT.MOV").exists(), "손상된 복사본은 정상 이름으로 저장되면 안 됩니다")
+        self.assertTrue((self.dest / self.folder_dec / "GOOD.MOV").is_file())
+        self.assertEqual(list(self.dest.rglob("*.part")), [])
+        self.assertIn("실패 1개", result.stdout)
+
+    def test_zero_chunks_are_not_treated_as_duplicate(self):
+        block0 = bytes(range(256)) * 1024
+        zero = b"\x00" * (256 * 1024)
+        zero_file = self.dcim / "100APPLE" / "ZERO.MOV"
+        zero_file.write_bytes(block0 + zero + zero + b"tail")
+        os.utime(zero_file, (self.stamp_dec, self.stamp_dec))
+        result = self.run_sync("--source", str(self.phone))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((self.dest / self.folder_dec / "ZERO.MOV").is_file())
+        self.assertNotIn("256 KiB 중복 블록", result.stdout)
 
     # ------------------------------------------------------------ 3. 안전장치
     def test_require_mount_blocks_unmounted_explicit_dest_mount(self):
@@ -325,15 +420,18 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
 
     @unittest.skipIf(os.geteuid() == 0, "root 는 읽기 전용 폴더에도 쓸 수 있어 시험 불가")
     def test_failed_copy_leaves_no_part_file_and_returns_error(self):
-        blocked = self.dest / "DCIM" / "100APPLE"
-        blocked.mkdir(parents=True)
+        # 26년도 폴더에 쓸 수 없게 막으면 2026년에 저장할 두 파일(12월·3월)이 실패해야 합니다
+        self.dest.mkdir(parents=True)
+        blocked = self.dest / "26년도"
+        blocked.mkdir()
         blocked.chmod(0o500)
         self.addCleanup(lambda: blocked.chmod(0o700))
         result = self.run_sync("--source", str(self.phone))
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("복사 실패", result.stdout)
-        self.assertIn("실패 2개", result.stdout)   # 100APPLE 의 두 파일이 쓰기 막힘
+        self.assertIn("폴더를 만들지 못했습니다", result.stdout)
+        self.assertIn("실패 2개", result.stdout)   # 2026년에 저장할 두 파일이 26년도 폴더 쓰기 막힘
         self.assertEqual([p for p in self.dest.rglob("*") if "part" in p.name], [])
+        self.assertTrue((self.dest / self.folder_jan / "IMG_0002.MOV").is_file())   # 2025년 파일은 저장
 
     # ------------------------------------------------------------ 4. photo_index.db SHA-256 중복 스킵
     def test_dedupe_index_db_skips_photo_already_indexed(self):
@@ -347,9 +445,9 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
         self.assertIn("중복 건너뜀: DCIM/100APPLE/IMG_0001.HEIC", result.stdout)
         self.assertIn("새 파일 2개", result.stdout)
         self.assertIn("이미 있음 1개 (내용 중복 1개)", result.stdout)
-        self.assertFalse((self.dest / "DCIM/100APPLE/IMG_0001.HEIC").exists(), "이미 있는 사진은 복사하면 안 됩니다")
-        self.assertTrue((self.dest / "DCIM/100APPLE/IMG_0002.MOV").is_file())
-        self.assertTrue((self.dest / "DCIM/101APPLE/IMG_0003.JPG").is_file())
+        self.assertFalse((self.dest / self.folder_dec / "IMG_0001.HEIC").exists(), "이미 있는 사진은 복사하면 안 됩니다")
+        self.assertTrue((self.dest / self.folder_jan / "IMG_0002.MOV").is_file())
+        self.assertTrue((self.dest / self.folder_mar / "IMG_0003.JPG").is_file())
         self.assertEqual(list(self.dest.rglob("*.part")), [], ".part 가 남으면 안 됩니다")
 
         state = (self.dest / ".iphone-usb-sync.state").read_text(encoding="utf-8").splitlines()
@@ -366,21 +464,25 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertIn("새 파일 0개", again.stdout)
         self.assertIn("이미 있음 3개 (내용 중복 1개)", again.stdout)
-        self.assertFalse((self.dest / "DCIM/100APPLE/IMG_0001.HEIC").exists())
+        self.assertFalse((self.dest / self.folder_dec / "IMG_0001.HEIC").exists())
         st = json.loads(status.read_text(encoding="utf-8"))
         self.assertEqual((st["copied"], st["skipped"], st["skipped_dup"]), (0, 3, 1))
 
     def test_dedupe_same_file_in_two_dcim_folders_copied_once(self):
         db = self.make_photo_index_db([])
-        (self.dcim / "100APPLE" / "DUP_A.JPG").write_bytes(b"same-photo-bytes")
-        (self.dcim / "101APPLE" / "DUP_B.JPG").write_bytes(b"same-photo-bytes")
+        dup_a = self.dcim / "100APPLE" / "DUP_A.JPG"
+        dup_b = self.dcim / "101APPLE" / "DUP_B.JPG"
+        dup_a.write_bytes(b"same-photo-bytes")
+        dup_b.write_bytes(b"same-photo-bytes")
+        os.utime(dup_a, (self.stamp_dec, self.stamp_dec))
+        os.utime(dup_b, (self.stamp_dec, self.stamp_dec))
         result = self.run_sync("--source", str(self.phone), PHOTO_INDEX_DB=str(db))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("중복 건너뜀: DCIM/101APPLE/DUP_B.JPG", result.stdout)
         self.assertIn("새 파일 4개", result.stdout)   # 기존 3개 + DUP_A
         self.assertIn("이미 있음 1개 (내용 중복 1개)", result.stdout)
-        self.assertTrue((self.dest / "DCIM/100APPLE/DUP_A.JPG").is_file())
-        self.assertFalse((self.dest / "DCIM/101APPLE/DUP_B.JPG").exists(), "같은 실행 안의 같은 내용은 한 번만 복사")
+        self.assertTrue((self.dest / self.folder_dec / "DUP_A.JPG").is_file())
+        self.assertFalse((self.dest / self.folder_dec / "DUP_B.JPG").exists(), "같은 실행 안의 같은 내용은 한 번만 복사")
         self.assertEqual(list(self.dest.rglob("*.part")), [])
 
     def test_dedupe_missing_db_logs_once_and_copies_normally(self):
@@ -390,7 +492,7 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
         self.assertEqual(result.stdout.count("photo_index.db 파일이 없어"), 1)
         self.assertIn("새 파일 3개", result.stdout)
         self.assertNotIn(" (내용 중복 ", result.stdout)
-        self.assertTrue((self.dest / "DCIM/100APPLE/IMG_0001.HEIC").is_file())
+        self.assertTrue((self.dest / self.folder_dec / "IMG_0001.HEIC").is_file())
         self.assertFalse(missing.exists(), "없는 DB 를 새로 만들면 안 됩니다")
 
     def test_dedupe_disabled_by_config_copies_duplicate(self):
@@ -400,7 +502,7 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("DEDUPE_INDEX_DB=0", result.stdout)
         self.assertIn("새 파일 3개", result.stdout)
-        self.assertTrue((self.dest / "DCIM/100APPLE/IMG_0001.HEIC").is_file())
+        self.assertTrue((self.dest / self.folder_dec / "IMG_0001.HEIC").is_file())
 
     def test_dedupe_auto_resolves_db_from_repo_config_and_local_file(self):
         sha = hashlib.sha256(b"heic-photo-data").hexdigest()
@@ -413,7 +515,7 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
         self.assertIn("내용 중복 확인 준비: photo_index.db 해시 1개", result.stdout)
         self.assertIn("읽기 전용", result.stdout)
         self.assertIn("새 파일 2개", result.stdout)
-        self.assertFalse((self.dest / "DCIM/100APPLE/IMG_0001.HEIC").exists())
+        self.assertFalse((self.dest / self.folder_dec / "IMG_0001.HEIC").exists())
 
         # config.json 이 없으면 REPO_DIR/photo_index.db → REPO_DIR/archive/photo_index.db 순으로 찾음
         shutil.rmtree(self.dest)
@@ -423,7 +525,7 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
         self.assertEqual(result2.returncode, 0, result2.stdout + result2.stderr)
         self.assertIn("내용 중복 확인 준비: photo_index.db 해시 1개", result2.stdout)
         self.assertIn("새 파일 2개", result2.stdout)
-        self.assertFalse((self.dest / "DCIM/100APPLE/IMG_0001.HEIC").exists())
+        self.assertFalse((self.dest / self.folder_dec / "IMG_0001.HEIC").exists())
 
         shutil.rmtree(self.dest)
         repo3 = self.root / "repo3"
@@ -440,7 +542,7 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("photo_index.db 를 읽지 못해", result.stdout)
         self.assertIn("새 파일 3개", result.stdout)
-        self.assertTrue((self.dest / "DCIM/100APPLE/IMG_0001.HEIC").is_file())
+        self.assertTrue((self.dest / self.folder_dec / "IMG_0001.HEIC").is_file())
 
     def test_dedupe_checks_photo_files_uploads_and_trash_hashes(self):
         # photos.sha256 에 없는 해시라도 실제 photo_files 행 · 앱 업로드 원본(phone_uploads, EXIF 수정 전 내용일 수 있음) ·
@@ -473,7 +575,7 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
         result = self.run_sync("--source", str(self.phone), PHOTO_INDEX_DB=str(db))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("photos 1 · files 0 · uploads 0 · trash 0", result.stdout)
-        self.assertFalse((self.dest / "DCIM/100APPLE/IMG_0001.HEIC").exists())
+        self.assertFalse((self.dest / self.folder_dec / "IMG_0001.HEIC").exists())
 
     def test_dedupe_repo_dir_inferred_from_script_location_without_config_arg(self):
         # /usr/local/bin/iphone-usb-sync.sh 처럼 저장소 스크립트를 가리키는 설치본에서 REPO_DIR 이 비어 있어도
@@ -494,7 +596,7 @@ class IphoneUsbSyncScriptTest(unittest.TestCase):
                                 capture_output=True, text=True, env=env, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("내용 중복 확인 준비: photo_index.db 해시 1개", result.stdout)
-        self.assertFalse((self.dest / "DCIM/100APPLE/IMG_0001.HEIC").exists())
+        self.assertFalse((self.dest / self.folder_dec / "IMG_0001.HEIC").exists())
         self.assertIn("새 파일 2개", result.stdout)
 
     # ------------------------------------------------------------ 5. 기기 연결 실패 처리 (가짜 도구)

@@ -1,10 +1,12 @@
 # myAgent 아이폰 USB 자동 복사 설정 (/etc/myagent-iphone-sync.conf)
 # install.sh 가 처음 설치할 때 이 파일을 /etc/myagent-iphone-sync.conf 로 복사합니다 (이미 있으면 그대로 둠).
 # 같은 이름의 환경 변수를 주면 이 파일보다 우선합니다.
-#   예: sudo DEST_DIR=/mnt/ssd/iPhone_USB iphone-usb-sync.sh --dry-run
+#   예: sudo DEST_DIR=/mnt/ssd/Pictures iphone-usb-sync.sh --dry-run
 
-# 사진·동영상을 복사할 곳. 보통 SSD 안 폴더. 이 아래에 DCIM/<100APPLE...> 구조로 저장됩니다.
-DEST_DIR="/mnt/ssd/iPhone_USB"
+# 사진·동영상을 복사할 곳(사진 폴더의 뿌리). 이 아래 <YY>년도/<YYYYMM>/ 에 저장됩니다.
+# 예: 2026년 12월에 찍은 사진 → /mnt/ssd/Pictures/26년도/202612/IMG_0001.HEIC
+#     (촬영일은 EXIF DateTimeOriginal 우선, 없으면 파일 수정일)
+DEST_DIR="/mnt/ssd/Pictures"
 
 # SSD 가 마운트되지 않았을 때 SD카드를 채우지 않도록 중단합니다 (1=확인, 0=끔)
 REQUIRE_MOUNT=1
@@ -13,13 +15,14 @@ REQUIRE_MOUNT=1
 # 비워 두면 DEST_DIR 이 "/" 가 아닌 실제 마운트(SSD 등) 위에 있는지 자동으로 확인합니다.
 DEST_MOUNT=""
 
-# 저장 구조: dcim = DCIM 아래 하위 폴더(100APPLE 등) 그대로, flat = DEST_DIR 바로 아래에 파일만
-LAYOUT="dcim"
+# 저장 구조: pictures = DEST_DIR/<YY년도>/<YYYYMM>/<파일명> (기본) · flat = DEST_DIR 바로 아래에 파일만
+LAYOUT="pictures"
 
 # ifuse 마운트 지점. 비워 두면 /tmp 아래 임시 폴더를 만들어 쓰고 끝나면 지웁니다.
 MOUNT_DIR=""
 
-# 이미 복사한 파일 기록. 비워 두면 DEST_DIR/.iphone-usb-sync.state
+# 이미 복사한 파일 기록. 비워 두면 --source 시험은 DEST_DIR/.iphone-usb-sync.state,
+# 기기 모드는 DEST_DIR/.iphone-usb-sync.<하위 폴더>.state
 STATE_FILE=""
 
 # .AAE(사진 보정 정보) 파일도 복사할지 (1=건너뜀, 0=복사)
@@ -44,12 +47,15 @@ INDEX_MEDIA=""
 # 위 대신 직접 실행할 명령 (선택). 예: cd /path/to/myAgent && .venv/bin/python tools/photo_index.py scan
 INDEX_CMD=""
 
-# 사진 인덱스 DB(photo_index.db)의 photos.sha256 을 보고, 이미 있는 사진(다른 기기 iPhone_USB 폴더·Wi-Fi 업로드
-# Pictures/iPhone 등)과 내용이 같으면 복사하지 않고 건너뜁니다 (1=중복 건너뜀, 0=끔)
+# 사진 인덱스 DB(photo_index.db)의 photos.sha256 을 보고, 이미 있는 사진(Pictures/·Wi-Fi 업로드 등)과
+# 내용이 같으면 복사하지 않고 건너뜁니다 (1=중복 건너뜀, 0=끔)
 DEDUPE_INDEX_DB=1
 # photo_index.db 경로 (선택). 비워 두면 REPO_DIR/config.json 의 photo_index.db → REPO_DIR/photo_index.db →
 # REPO_DIR/archive/photo_index.db 순으로 찾습니다. DB·python3·sqlite3 가 없으면 경고만 남기고 그대로 복사합니다.
 PHOTO_INDEX_DB=""
+
+# 복사본 검증: 복사 직후 256 KiB 블록이 겹쳐 쓰이는 ifuse 읽기 손상을 찾으면 .part 를 버리고 이 횟수만큼 다시 받습니다
+COPY_ATTEMPTS=3
 
 # 1 이면 복사하지 않고 무엇을 복사할지만 보여 줍니다 (--dry-run 과 같음)
 DRY_RUN=0

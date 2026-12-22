@@ -270,7 +270,7 @@ class PhoneUploadDispatchTest(unittest.TestCase):
                 "db": str(self.db_path),
                 "media": [{"name": "TestMedia", "path": str(self.media), "allow_root_filesystem": True}],
             },
-            "phone_upload": {"dir": "iPhone", "medium": "TestMedia"},
+            "phone_upload": {"dir": "Pictures", "medium": "TestMedia"},
             "photo_ai": {"base_url": "http://127.0.0.1:9/v1", "model": "", "skip_sensitive": False},
             "photo_stt": {"model": "whisper-large-v3-turbo", "language": "ko"},
         }), encoding="utf-8")
@@ -316,7 +316,7 @@ class PhoneUploadDispatchTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         body = resp.get_json()
         self.assertEqual(body["status"], "saved")
-        self.assertTrue(body["path"].startswith("iPhone/iPhone/2026/12/"))
+        self.assertTrue(body["path"].startswith("Pictures/26년도/202612/"))
 
         conn = self.db()
         try:
@@ -422,7 +422,7 @@ class PorterUploadActivityTest(unittest.TestCase):
                 "db": str(self.db_path),
                 "media": [{"name": "TestMedia", "path": str(self.media), "allow_root_filesystem": True}],
             },
-            "phone_upload": {"dir": "iPhone", "medium": "TestMedia"},
+            "phone_upload": {"dir": "Pictures", "medium": "TestMedia"},
             "photo_ai": {"base_url": "http://127.0.0.1:9/v1", "model": "", "skip_sensitive": False},
             "photo_stt": {"model": "whisper-large-v3-turbo", "language": "ko"},
         }), encoding="utf-8")

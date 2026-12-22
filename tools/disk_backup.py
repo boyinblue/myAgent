@@ -39,7 +39,7 @@ KEEP_DAYS = 30
 MAX_DELETE = 2000              # 한 번에 이보다 많이 지워지면 실수로 보고 멈춤
 RESERVE = 1024 ** 3            # 복사 뒤에도 남겨 둘 공간
 STAMP_FORMAT = "%Y%m%d-%H%M%S"
-EXCLUDES = ["/lost+found/", f"/{DELETED_DIR}/", "/iPhone/.incoming/"]   # .incoming: 받는 중인 조각
+EXCLUDES = ["/lost+found/", f"/{DELETED_DIR}/", "/Pictures/.incoming/", "/iPhone/.incoming/"]   # .incoming: 받는 중인 조각
 
 
 class BackupError(Exception):

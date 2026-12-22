@@ -3,15 +3,20 @@
 #   - 아이폰은 읽기만 합니다. 아이폰 안의 파일을 지우거나 바꾸지 않습니다.
 #   - 이미 복사한 파일은 이름·크기(및 기록 파일)로 판단해 건너뛰고, 복사 중 끊긴 파일은 숨김 .part 로 받다가
 #     끝까지 받은 뒤에만 본 이름으로 바꿉니다(사진 스캔은 .part 를 보지 않음).
+#   - 저장 위치는 <DEST_DIR>/<YY년도>/<YYYYMM>/<파일명> (촬영일 EXIF 우선·없으면 mtime, 예: Pictures/26년도/202612/).
+#     Wi-Fi 업로드(아이폰 앱)와 같은 사진 폴더 규칙이고, 같은 이름이 이미 있으면 덮어쓰지 않습니다
+#     (내용이 같으면 건너뜀, 다르면 _2 … 를 붙임).
+#   - ifuse 는 -s(단일 스레드 FUSE)로 마운트하고, 복사한 .part 는 256 KiB 블록 중복(비-0)을 검사해
+#     손상이 보이면 버리고 COPY_ATTEMPTS 번까지 다시 받습니다 (정상 파일만 본 이름으로 rename).
 #   - 사진 인덱스 DB(photo_index.db)의 photos.sha256 · photo_files 행 전체 · phone_uploads.sha256(앱 업로드
 #     원본 해시) · photo_trash.sha256(정리함으로 옮긴 사진)을 읽기 전용으로 한 번 읽어 두고, 새 파일의 SHA-256 이
-#     이미 있으면(다른 기기 iPhone_USB·Pictures·iPhone 등) 복사본을 버리고 건너뜁니다 (DEDUPE_INDEX_DB=1 기본).
+#     이미 있으면(Pictures 등에 이미 있는 사진) 복사본을 버리고 건너뜁니다 (DEDUPE_INDEX_DB=1 기본).
 #     이번 실행에서 복사한 해시는 메모리(KNOWN_SHA)에 더해 같은 배치 안의 같은 내용도 한 번만 복사합니다.
 #     DB·python3·sqlite3 를 쓸 수 없으면 한 번 알리고 평소처럼 복사합니다.
 #   - 설정은 환경 변수 → /etc/myagent-iphone-sync.conf(또는 --config) 순으로 읽으며 환경 변수가 우선합니다.
 #   - udev 규칙(99-myagent-iphone-sync.rules)이 케이블을 꽂을 때 myagent-iphone-sync.service 로 자동 실행합니다.
-#   - 기기마다 UDID 로 구분해 <DEST_DIR>/<하위 폴더>/ 에 따로 저장하고, 대시보드가 관리하는
-#     기기 등록부(DEVICES_FILE)의 별칭·하위 폴더·자동 복사 설정을 따릅니다.
+#   - 기기마다 UDID 로 구분해 대시보드가 관리하는 기기 등록부(DEVICES_FILE)의 별칭·하위 폴더·자동 복사 설정을 따르고,
+#     이미 복사한 기록만 기기별 파일(<DEST_DIR>/.iphone-usb-sync.<하위 폴더>.state)로 둡니다.
 #     진행 상황은 STATUS_FILE 에 JSON 으로 원자적(임시 파일 → rename)으로 기록해 대시보드·Porter 가 읽습니다.
 #
 # 사용법: iphone-usb-sync.sh [--dry-run] [--source DIR] [--udid UDID] [--config FILE] [--help]
@@ -72,7 +77,7 @@ CONFIG_KEYS=(
   DEST_DIR REQUIRE_MOUNT DEST_MOUNT LAYOUT MOUNT_DIR STATE_FILE EXCLUDE_AAE
   DEVICE_WAIT_SECONDS LOCK_FILE LOG_FILE REPO_DIR RUN_INDEX INDEX_MEDIA INDEX_CMD
   DRY_RUN SOURCE_DIR DEVICES_FILE STATUS_FILE AUTO_TRIGGER AUTO_SYNC_DEFAULT
-  DEDUPE_INDEX_DB PHOTO_INDEX_DB PHOTO_INDEX_CONFIG
+  DEDUPE_INDEX_DB PHOTO_INDEX_DB PHOTO_INDEX_CONFIG COPY_ATTEMPTS
 )
 declare -A _ENV_KEEP=()
 for _key in "${CONFIG_KEYS[@]}"; do
@@ -82,10 +87,11 @@ done
 unset _key
 
 # 기본값 (기계마다 다른 값은 넣지 않습니다 — /etc/myagent-iphone-sync.conf 에서 채웁니다)
-DEST_DIR="/mnt/ssd/iPhone_USB"
+# DEST_DIR 은 사진 폴더(Pictures)의 뿌리입니다. 그 아래 <YY>년도/<YYYYMM>/ 에 저장합니다.
+DEST_DIR="/mnt/ssd/Pictures"
 REQUIRE_MOUNT=1
 DEST_MOUNT=""
-LAYOUT="dcim"
+LAYOUT="pictures"
 MOUNT_DIR=""
 STATE_FILE=""
 EXCLUDE_AAE=1
@@ -105,6 +111,7 @@ AUTO_SYNC_DEFAULT=""
 DEDUPE_INDEX_DB=1
 PHOTO_INDEX_DB=""
 PHOTO_INDEX_CONFIG=""
+COPY_ATTEMPTS=3
 
 if [ -r "$CONF_FILE" ]; then
   # shellcheck disable=SC1090
@@ -156,14 +163,19 @@ if [ -n "${AUTO_SYNC_DEFAULT:-}" ]; then
   if [ -z "$_val" ]; then echo "AUTO_SYNC_DEFAULT 값이 올바르지 않습니다: $AUTO_SYNC_DEFAULT (0 또는 1)" >&2; exit 2; fi
   AUTO_SYNC_DEFAULT="$_val"
 fi
+case "${COPY_ATTEMPTS:-}" in
+  ''|*[!0-9]*|0)
+    echo "COPY_ATTEMPTS 는 1 이상의 정수여야 합니다: ${COPY_ATTEMPTS:-}" >&2; exit 2 ;;
+esac
 unset _key _val
 
 case "${DEVICE_WAIT_SECONDS:-}" in
   ''|*[!0-9]*) echo "DEVICE_WAIT_SECONDS 는 0 이상의 정수여야 합니다: ${DEVICE_WAIT_SECONDS:-}" >&2; exit 2 ;;
 esac
 case "${LAYOUT:-}" in
-  dcim|flat) ;;
-  *) echo "LAYOUT 은 dcim 또는 flat 이어야 합니다: ${LAYOUT:-}" >&2; exit 2 ;;
+  pictures|flat) ;;
+  dcim) LAYOUT="pictures" ;;   # 예전 이름 (DCIM 구조로 저장하던 설정) → 이제 사진 폴더로 저장
+  *) echo "LAYOUT 은 pictures 또는 flat 이어야 합니다: ${LAYOUT:-}" >&2; exit 2 ;;
 esac
 # ---- (설정 검증 끝)
 
@@ -529,7 +541,7 @@ check_dest() {
 # ---------------------------------------------------------------- 6b. 내용 중복 확인 (photo_index.db SHA-256)
 # photo_index.db(tools/photo_index.py 가 만든 사진 인덱스)의 해시 집합을 복사 시작 때 한 번만
 # 읽기 전용(mode=ro)으로 읽어 메모리(KNOWN_SHA)에 올립니다. 새 파일을 .part 로 받아 그 SHA-256 이 이미 집합에 있으면
-# (다른 기기 iPhone_USB 폴더 · Wi-Fi 업로드 Pictures/iPhone 등에 이미 있는 사진) 복사본을 버리고 건너뜁니다.
+# (Wi-Fi 업로드 Pictures/ 등에 이미 있는 사진) 복사본을 버리고 건너뜁니다.
 # 집합에는 photos.sha256 뿐 아니라 실제 행이 남아 있는 photo_files 전체, 앱이 보낸 원본 해시(phone_uploads),
 # 정리함으로 옮긴 사진(photo_trash)의 해시도 들어갑니다.
 # 이번 실행에서 복사한 파일의 해시도 집합에 더해(seen_sha256), 한 아이폰의 두 DCIM 폴더에 같은 파일이 있어도 한 번만 복사합니다.
@@ -721,6 +733,135 @@ dedupe_suffix() {
   if [ "${DEDUPE_READY:-0}" = "1" ]; then printf ' (내용 중복 %s개)' "${1:-0}"; fi
 }
 
+# ---------------------------------------------------------------- 6c. 저장 폴더(촬영일) · 256 KiB 중복 블록 검사
+photo_folder_for() {
+  # 파일의 촬영일 폴더(예: 26년도/202604)를 stdout 으로. EXIF DateTimeOriginal 우선, 없으면 파일 수정일(로컬 시각).
+  local path="$1" py="${2:-}" out=""
+  [ -n "$py" ] || py="$(command -v python3 2>/dev/null || true)"
+  if [ -n "$py" ]; then
+    out="$("$py" - "$path" <<'PY' 2>/dev/null || true
+import datetime, os, sys
+path = sys.argv[1]
+dt = None
+try:
+    from PIL import Image
+    try:
+        import pillow_heif
+        pillow_heif.register_heif_opener()
+    except Exception:
+        pass
+    with Image.open(path) as im:
+        exif = im.getexif()
+        vals = {}
+        try:
+            for k, v in exif.items():
+                vals[k] = v
+        except Exception:
+            pass
+        try:
+            for k, v in exif.get_ifd(0x8769).items():
+                vals.setdefault(k, v)
+        except Exception:
+            pass
+        raw = None
+        for tag in (36867, 36868, 306):   # DateTimeOriginal · DateTimeDigitized · DateTime
+            v = vals.get(tag)
+            if isinstance(v, bytes):
+                v = v.decode("utf-8", "ignore")
+            if v:
+                raw = str(v).strip()
+                break
+        if raw and not raw.startswith("0000"):
+            dt = datetime.datetime.strptime(raw[:19], "%Y:%m:%d %H:%M:%S")
+except Exception:
+    dt = None
+if dt is None:
+    dt = datetime.datetime.fromtimestamp(os.stat(path).st_mtime)
+print("%02d년도/%04d%02d" % (dt.year % 100, dt.year, dt.month))
+PY
+)"
+  fi
+  case "$out" in
+    [0-9][0-9]년도/[0-9][0-9][0-9][0-9][0-9][0-9]) printf '%s' "$out"; return 0 ;;
+  esac
+  # python3·PIL 을 못 썼으면 파일 수정일로라도 폴더를 정합니다.
+  out="$(date -r "$path" '+%y년도/%Y%m' 2>/dev/null || true)"
+  case "$out" in
+    [0-9][0-9]년도/[0-9][0-9][0-9][0-9][0-9][0-9]) printf '%s' "$out"; return 0 ;;
+  esac
+  printf '%s' "$(date '+%y년도/%Y%m')"
+}
+
+chunk256_duplicate() {
+  # 파일을 256 KiB(262,144 B) 블록으로 나눠, 내용이 같은 비-0 블록이 두 번 이상 나오면 1 을 돌려줍니다.
+  # ifuse 가 읽기 요청을 경합할 때 뒤 블록 내용이 앞 블록 자리에 겹쳐 쓰이는 손상의 서명입니다(README 참고).
+  # 정상 0 · 검사 도구(python3) 없음 2. 중복이 있으면 "앞=뒤;..." 를 stdout 에 씁니다.
+  local path="$1" py="${2:-}"
+  [ -n "$py" ] || py="$(command -v python3 2>/dev/null || true)"
+  [ -n "$py" ] || return 2
+  "$py" - "$path" <<'PY'
+import hashlib, sys
+CHUNK = 256 * 1024
+seen = {}
+dups = []
+with open(sys.argv[1], "rb") as fh:
+    i = 0
+    while True:
+        chunk = fh.read(CHUNK)
+        if not chunk:
+            break
+        if any(chunk):                      # all-zero 블록은 정상(빈 영역)이라 건너뜁니다
+            digest = hashlib.sha256(chunk).digest()
+            if digest in seen:
+                dups.append("%d=%d" % (seen[digest], i))
+                if len(dups) >= 5:
+                    break
+            else:
+                seen[digest] = i
+        i += 1
+if dups:
+    print(";".join(dups))
+    sys.exit(1)
+sys.exit(0)
+PY
+}
+
+copy_verified() {
+  # 원본 하나를 .part 로 받아 크기와 256 KiB 중복 블록을 검사합니다. 손상이면 .part 를 버리고 다시 받습니다.
+  # 성공: 0 (검증된 복사본이 tmp 에 남음) · 실패: 1 (tmp 없음)
+  local src="$1" tmp="$2" rel="$3" size="$4" py="${5:-}"
+  local attempt=0 tsize dup_info dup_rc
+  while [ "$attempt" -lt "$COPY_ATTEMPTS" ]; do
+    attempt=$((attempt + 1))
+    rm -f -- "$tmp" 2>/dev/null || true
+    if ! cp -p -- "$src" "$tmp" 2>/dev/null; then
+      log WARN "복사 실패: DCIM/$rel (아이폰 연결 확인)"
+      rm -f -- "$tmp" 2>/dev/null || true
+      return 1
+    fi
+    tsize="$(stat -c '%s' -- "$tmp" 2>/dev/null || true)"
+    if [ "$tsize" != "$size" ]; then
+      log WARN "복사된 크기가 원본과 다릅니다: DCIM/$rel ($tsize != $size) — 다시 받습니다 ($attempt/$COPY_ATTEMPTS)"
+      rm -f -- "$tmp" 2>/dev/null || true
+      continue
+    fi
+    dup_info=""; dup_rc=0
+    dup_info="$(chunk256_duplicate "$tmp" "$py")" || dup_rc=$?
+    if [ "$dup_rc" -eq 1 ]; then
+      log WARN "256 KiB 중복 블록(손상 의심): DCIM/$rel — 복사본 폐기하고 다시 받습니다 ($attempt/$COPY_ATTEMPTS) [$dup_info]"
+      rm -f -- "$tmp" 2>/dev/null || true
+      continue
+    fi
+    if [ "$dup_rc" -ne 0 ]; then
+      log WARN "python3 가 없어 256 KiB 중복 블록 검사 없이 복사합니다: DCIM/$rel"
+    fi
+    return 0
+  done
+  log WARN "손상된 복사본이 계속 생겨 건너뜁니다: DCIM/$rel ($COPY_ATTEMPTS번 시도, 정상 파일만 저장)"
+  rm -f -- "$tmp" 2>/dev/null || true
+  return 1
+}
+
 # ---------------------------------------------------------------- 7. 복사 (마운트된 아이폰 루트 하나에서 DCIM 을 읽어 새 파일만 복사)
 RESULT_NEW=0
 RESULT_SKIPPED=0
@@ -758,8 +899,8 @@ sync_from_root() {
   fi
 
   local new=0 skipped=0 excluded=0 failed=0 bytes=0 fail_streak=0 deduped=0
-  local src rel base size rel_dir dest_dir dest dest_rel candidate dsize ext stem n
-  local skip_existing state_prev copied_at tmp tsize sha dir_created
+  local src rel base size dest_dir dest dest_rel dsize ext stem n in_dir tmp
+  local skip_existing state_prev copied_at sha
   local dedupe_py=""
   if [ "$DEDUPE_READY" = "1" ]; then dedupe_py="$(dedupe_python)"; fi
   local -a eligible=()
@@ -810,17 +951,6 @@ sync_from_root() {
         continue
       fi
 
-      # 저장 위치 (대상 루트는 TARGET_DIR — --source 면 DEST_DIR, 기기 모드면 DEST_DIR/<하위 폴더>)
-      if [ "$LAYOUT" = "flat" ]; then
-        dest_dir="$TARGET_DIR"
-        dest="$TARGET_DIR/$base"
-      else
-        rel_dir=""
-        case "$rel" in */*) rel_dir="${rel%/*}" ;; esac
-        if [ -n "$rel_dir" ]; then dest_dir="$TARGET_DIR/DCIM/$rel_dir"; else dest_dir="$TARGET_DIR/DCIM"; fi
-        dest="$dest_dir/$base"
-      fi
-
       # 1) 기록 파일에 같은 원본·크기로 적혀 있고 그 대상이 그대로 있으면 바로 건너뜀
       if [ -n "${STATE_SIZE["$rel"]:-}" ] && [ "${STATE_SIZE["$rel"]}" = "$size" ]; then
         state_prev="${STATE_DEST["$rel"]:-}"
@@ -844,39 +974,17 @@ sync_from_root() {
         esac
       fi
 
-      # 2) 대상 자리에 같은 크기의 파일이 이미 있으면 건너뜀.
-      #    이름은 같은데 크기가 다르면 기존 백업을 덮지 않고 IMG_0001.1.HEIC 처럼 새 이름으로 저장.
-      candidate="$dest"
-      skip_existing=0
-      n=1
-      while [ -e "$candidate" ] || [ -L "$candidate" ]; do
-        dsize="$(stat -c '%s' -- "$candidate" 2>/dev/null || true)"
-        if [ "$dsize" = "$size" ]; then
-          skip_existing=1
-          break
-        fi
-        ext="${base##*.}"; stem="${base%.*}"
-        if [ "$ext" = "$base" ]; then candidate="$dest_dir/${stem}.${n}"; else candidate="$dest_dir/${stem}.${n}.${ext}"; fi
-        n=$((n + 1))
-        if [ "$n" -gt 99 ]; then
-          log WARN "같은 이름 파일이 너무 많아 건너뜁니다: DCIM/$rel"
-          failed=$((failed + 1)); candidate=""
-          break
-        fi
-      done
-      if [ "$skip_existing" = "1" ]; then
-        skipped=$((skipped + 1))
-        touch_status_progress 0
-        continue
-      fi
-      if [ -z "$candidate" ]; then
-        fail_streak=$((fail_streak + 1))
-        continue
-      fi
-      dest="$candidate"
-      dest_rel="${dest#"$TARGET_DIR"/}"
+      current_label="DCIM/$rel"
+      touch_status_progress 1
 
+      # 미리보기: 저장 위치는 TARGET_DIR/<YY>년도/<YYYYMM>/<파일명> (촬영일 EXIF 우선·없으면 mtime)
       if [ "$DRY_RUN" = "1" ]; then
+        if [ "$LAYOUT" = "flat" ]; then
+          dest_dir="$TARGET_DIR"; dest="$TARGET_DIR/$base"
+        else
+          dest_dir="$TARGET_DIR/$(photo_folder_for "$src" "$dedupe_py")"; dest="$dest_dir/$base"
+        fi
+        dest_rel="${dest#"$TARGET_DIR"/}"
         log INFO "[dry-run] 복사 예정: DCIM/$rel → $dest_rel ($size bytes)"
         new=$((new + 1)); bytes=$((bytes + size))
         current_label="DCIM/$rel"
@@ -884,54 +992,38 @@ sync_from_root() {
         continue
       fi
 
-      dir_created=0
-      if [ ! -d "$dest_dir" ]; then dir_created=1; fi
-      if ! mkdir -p -- "$dest_dir"; then
-        log WARN "폴더를 만들지 못했습니다: $dest_dir"
+      # 숨김 .incoming 폴더의 .part 로 끝까지 받은 뒤에만 본 이름으로 옮깁니다 (사진 스캔은 점으로 시작하는 폴더·.part 를 무시)
+      in_dir="$TARGET_DIR/.incoming"
+      if ! mkdir -p -- "$in_dir"; then
+        log WARN "임시 폴더를 만들지 못했습니다: $in_dir"
         failed=$((failed + 1)); fail_streak=$((fail_streak + 1))
         touch_status_progress 1
         if [ "$fail_streak" -ge 3 ]; then log ERROR "연속 실패로 중단합니다"; break; fi
         continue
       fi
-
-      # 숨김 .part 로 끝까지 받은 뒤에만 본 이름으로 rename (사진 스캔은 .part 확장자를 무시)
-      current_label="DCIM/$rel"
-      touch_status_progress 1
-      tmp="$dest_dir/.${dest##*/}.part"
+      tmp="$in_dir/.${base}.part"
       CURRENT_TMP="$tmp"
-      rm -f -- "$tmp" 2>/dev/null || true
-      if ! cp -p -- "$src" "$tmp" 2>/dev/null; then
-        log WARN "복사 실패: DCIM/$rel (아이폰 연결 확인)"
-        rm -f -- "$tmp" 2>/dev/null || true
+
+      # 복사 → 크기 확인 → 256 KiB 중복 블록 검사. 손상이면 .part 를 버리고 다시 받습니다 (정상 파일만 rename).
+      if ! copy_verified "$src" "$tmp" "$rel" "$size" "$dedupe_py"; then
         CURRENT_TMP=""
         failed=$((failed + 1)); fail_streak=$((fail_streak + 1))
         touch_status_progress 1
         if [ "$fail_streak" -ge 3 ]; then
-          log ERROR "연속 실패로 중단합니다 (아이폰 연결이 끊긴 것 같습니다)"
+          log ERROR "연속 실패로 중단합니다 (아이폰 연결이 끊긴 것 같거나 읽은 내용이 계속 손상됩니다)"
           break
         fi
         continue
       fi
-      tsize="$(stat -c '%s' -- "$tmp" 2>/dev/null || true)"
-      if [ "$tsize" != "$size" ]; then
-        log WARN "복사된 크기가 원본과 다릅니다: DCIM/$rel ($tsize != $size)"
-        rm -f -- "$tmp" 2>/dev/null || true
-        CURRENT_TMP=""
-        failed=$((failed + 1)); fail_streak=$((fail_streak + 1))
-        touch_status_progress 1
-        if [ "$fail_streak" -ge 3 ]; then log ERROR "연속 실패로 중단합니다"; break; fi
-        continue
-      fi
 
-      # 2b) 내용 중복 확인: 받아 둔 .part 의 SHA-256 이 photo_index.db(또는 이번 실행에서 이미 복사한 파일)에
-      #     있으면 복사본을 버리고 건너뜁니다. USB 를 한 번만 읽도록 받은 뒤 SSD 에서 해시를 계산합니다.
+      # 2) 내용 중복 확인: 받아 둔 .part 의 SHA-256 이 photo_index.db(또는 이번 실행에서 이미 복사한 파일)에
+      #    있으면 복사본을 버리고 건너뜁니다.
       sha=""
       if [ "$DEDUPE_READY" = "1" ]; then
         sha="$(file_sha256 "$tmp" "$dedupe_py")"
         if [ -n "$sha" ] && [ -n "${KNOWN_SHA[$sha]:-}" ]; then
           rm -f -- "$tmp" 2>/dev/null || true
           CURRENT_TMP=""
-          if [ "$dir_created" = "1" ]; then rmdir -- "$dest_dir" 2>/dev/null || true; dir_created=0; fi
           deduped=$((deduped + 1)); skipped=$((skipped + 1)); fail_streak=0
           copied_at="$(date '+%Y-%m-%dT%H:%M:%S%z')"
           if ! printf '%s\t%s\t%s\t%s\n' "$rel" "$size" "DEDUP:$sha" "$copied_at" >> "$state" 2>/dev/null; then
@@ -947,6 +1039,73 @@ sync_from_root() {
         if [ -z "$sha" ]; then
           log WARN "SHA-256 을 계산하지 못해 중복 확인 없이 복사합니다: DCIM/$rel"
         fi
+      fi
+
+      # 3) 저장 위치: pictures = TARGET_DIR/<YY년도>/<YYYYMM>/<파일명> (촬영일 EXIF 우선·없으면 mtime)
+      if [ "$LAYOUT" = "flat" ]; then
+        dest_dir="$TARGET_DIR"
+      else
+        dest_dir="$TARGET_DIR/$(photo_folder_for "$tmp" "$dedupe_py")"
+      fi
+      dest="$dest_dir/$base"
+
+      # 4) 같은 이름 충돌: 덮어쓰지 않습니다 — 내용(sha256)이 같으면 중복으로 건너뛰고, 다르면 _2, _3 … 을 붙입니다.
+      n=1
+      skip_existing=0
+      while [ -e "$dest" ] || [ -L "$dest" ]; do
+        dsize="$(stat -c '%s' -- "$dest" 2>/dev/null || true)"
+        if [ "$dsize" = "$size" ]; then
+          if [ -z "$sha" ]; then sha="$(file_sha256 "$tmp" "$dedupe_py")"; fi
+          dsha="$(file_sha256 "$dest" "$dedupe_py")"
+          if [ -n "$sha" ] && [ "$sha" = "$dsha" ]; then
+            skip_existing=1
+            break
+          fi
+        fi
+        ext="${base##*.}"; stem="${base%.*}"
+        n=$((n + 1))
+        if [ "$ext" = "$base" ]; then dest="$dest_dir/${stem}_$n"; else dest="$dest_dir/${stem}_$n.${ext}"; fi
+        if [ "$n" -gt 999 ]; then
+          log WARN "같은 이름 파일이 너무 많아 건너뜁니다: DCIM/$rel"
+          failed=$((failed + 1)); fail_streak=$((fail_streak + 1))
+          dest=""
+          break
+        fi
+      done
+      if [ "$skip_existing" = "1" ]; then
+        # 같은 이름·같은 내용의 파일이 이미 있습니다 (다른 기기·다른 DCIM 폴더에서 온 같은 사진 등).
+        rm -f -- "$tmp" 2>/dev/null || true
+        CURRENT_TMP=""
+        fail_streak=0
+        skipped=$((skipped + 1))
+        dest_rel="${dest#"$TARGET_DIR"/}"
+        copied_at="$(date '+%Y-%m-%dT%H:%M:%S%z')"
+        if ! printf '%s\t%s\t%s\t%s\n' "$rel" "$size" "$dest_rel" "$copied_at" >> "$state" 2>/dev/null; then
+          log WARN "기록 파일에 쓰지 못했습니다: $state"
+        fi
+        STATE_SIZE["$rel"]="$size"
+        STATE_DEST["$rel"]="$dest_rel"
+        log INFO "같은 이름·같은 내용이 이미 있어 건너뜀: DCIM/$rel → $dest_rel"
+        current_label=""
+        touch_status_progress 1
+        continue
+      fi
+      if [ -z "$dest" ]; then
+        CURRENT_TMP=""
+        touch_status_progress 1
+        if [ "$fail_streak" -ge 3 ]; then log ERROR "연속 실패로 중단합니다"; break; fi
+        continue
+      fi
+      dest_rel="${dest#"$TARGET_DIR"/}"
+
+      if ! mkdir -p -- "$dest_dir"; then
+        log WARN "폴더를 만들지 못했습니다: $dest_dir"
+        rm -f -- "$tmp" 2>/dev/null || true
+        CURRENT_TMP=""
+        failed=$((failed + 1)); fail_streak=$((fail_streak + 1))
+        touch_status_progress 1
+        if [ "$fail_streak" -ge 3 ]; then log ERROR "연속 실패로 중단합니다"; break; fi
+        continue
       fi
       if ! mv -f -- "$tmp" "$dest"; then
         log WARN "파일 이름을 바꾸지 못했습니다: $dest"
@@ -1081,7 +1240,9 @@ mount_iphone() {
   fi
   MOUNTED_DIR="$mnt"
 
-  if ! err="$(ifuse -u "$udid" "$mnt" 2>&1 9>&-)"; then
+  # -s (단일 스레드 FUSE): ifuse_read 의 seek+read 경합(libimobiledevice/ifuse#107 — 뒤 블록 내용이
+  # 앞 블록 자리에 돌아오는 256 KiB 블록 밀림 손상)을 막습니다. 그래도 문제가 있으면 복사본은 256 KiB 중복 검사로 다시 걸러냅니다.
+  if ! err="$(ifuse -u "$udid" -s "$mnt" 2>&1 9>&-)"; then
     log ERROR "ifuse 로 아이폰을 마운트하지 못했습니다: $(printf '%s' "$err" | tr '\n' ' ' | cut -c 1-300)"
     log ERROR "  아이폰 잠금을 해제했는지, '이 컴퓨터 신뢰'를 눌렀는지 확인해 주세요."
     unmount_dir "$mnt"
@@ -1183,7 +1344,7 @@ main() {
       if [ "$auto_default" = "1" ]; then
         subfolder="$(registry_py upsert "$udid" device_name="$device_name" last_seen="$now_iso")"
         registered=1; auto_sync=1
-        log INFO "새 기기를 등록했습니다: $udid ($device_name) → $DEST_DIR/${subfolder:-} "
+        log INFO "새 기기를 등록했습니다: $udid ($device_name) → $DEST_DIR (기록 ${subfolder:-}) "
       else
         log INFO "등록되지 않은 기기이고 새 기기 자동 복사가 꺼져 있어 건너뜁니다: $udid ($device_name)"
         continue
@@ -1201,7 +1362,7 @@ main() {
     status_update udid="$udid" device_name="$device_name" alias="$alias" subfolder="$subfolder" \
       state="mounting" current_file="" total=0 copied=0 skipped=0 skipped_dup=0 failed=0 dry_run="$DRY_RUN" \
       log="아이폰 연결 준비: ${alias:-$device_name}" log_level=INFO
-    log INFO "아이폰 마운트 준비: ${alias:-$device_name} ($udid → $DEST_DIR/$subfolder)"
+    log INFO "아이폰 마운트 준비: ${alias:-$device_name} ($udid → $DEST_DIR)"
 
     if ! validate_device "$udid"; then
       dev_err="아이폰($udid)을(를) 사용할 수 없습니다 — 잠금을 해제하고 '이 컴퓨터 신뢰'를 눌러 주세요."
@@ -1222,8 +1383,13 @@ main() {
     fi
     mnt="$MOUNTED_DIR"
 
-    TARGET_DIR="$DEST_DIR/$subfolder"
-    TARGET_STATE="$TARGET_DIR/.iphone-usb-sync.state"
+    # 사진은 기기와 상관없이 DEST_DIR/<YY년도>/<YYYYMM>/ 에 저장하고, 이미 복사한 기록만 기기별 파일로 둡니다.
+    TARGET_DIR="$DEST_DIR"
+    if [ -n "$subfolder" ]; then
+      TARGET_STATE="${STATE_FILE:-$DEST_DIR/.iphone-usb-sync.${subfolder}.state}"
+    else
+      TARGET_STATE="${STATE_FILE:-$DEST_DIR/.iphone-usb-sync.state}"
+    fi
     if [ "$DRY_RUN" != "1" ]; then mkdir -p -- "$TARGET_DIR" 2>/dev/null || true; fi
     brc=0
     sync_from_root "$mnt" || brc=$?

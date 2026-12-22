@@ -3,9 +3,16 @@
 아이폰을 USB 케이블로 라즈베리파이에 꽂으면 **새 사진·동영상만 골라 SSD(myAgent 사진 매체)로 자동 복사**하고, 필요하면 `photo_index.py scan` 까지 이어서 실행합니다.
 
 - **아이폰은 읽기만 합니다.** 아이폰 안의 파일을 지우거나 바꾸지 않습니다.
-- 이미 복사한 파일은 이름·크기와 기록 파일(`.iphone-usb-sync.state`)로 판단해 건너뜁니다.
+- 이미 복사한 파일은 이름·크기와 기록 파일(`.iphone-usb-sync.state` — 기기 모드는 `.iphone-usb-sync.<하위 폴더>.state`)로 판단해 건너뜁니다.
+- **저장 위치:** `DEST_DIR/<YY년도>/<YYYYMM>/<파일명>`. 기본 `DEST_DIR=/mnt/ssd/Pictures` 라서 예를 들어 2026년 12월 사진은
+  `/mnt/ssd/Pictures/26년도/202612/IMG_0001.HEIC` 에 저장됩니다. 촬영일은 EXIF `DateTimeOriginal` 우선, 없으면 파일 수정일(mtime) 기준입니다.
+  Wi-Fi 업로드(아이폰 앱)와 같은 사진 폴더 규칙이라 USB·Wi-Fi 어느 쪽으로 들어와도 같은 곳에 모입니다.
+- **손상 방지:** `ifuse -u <UDID> -s <마운트>` (단일 스레드 FUSE, libimobiledevice/ifuse#107 대응)로 마운트하고,
+  복사한 `.part` 를 256 KiB 블록으로 나눠 내용이 같은 비-0 블록이 두 번 이상 나오면(읽기 밀림 서명) `.part` 를 버리고
+  `COPY_ATTEMPTS`(기본 3)번까지 다시 받습니다. 정상 파일만 본 이름으로 옮깁니다.
+- **이름 충돌:** 같은 폴더에 같은 이름이 이미 있으면 덮어쓰지 않습니다 — 내용(sha256)이 같으면 건너뛰고, 다르면 `IMG_0001_2.HEIC` 처럼 `_2`, `_3` … 을 붙입니다.
 - **내용 중복 건너뜀:** 사진 인덱스 DB(`photo_index.db`)의 해시를 읽기 전용으로 한 번 읽어 두고,
-  새 파일의 SHA-256 이 이미 있으면(다른 기기 `iPhone_USB/` 폴더·Wi-Fi 업로드 `iPhone/`·`Pictures/` 등) 복사본을 버리고 건너뜁니다
+  새 파일의 SHA-256 이 이미 있으면(`Pictures/`·Wi-Fi 업로드 등) 복사본을 버리고 건너뜁니다
   (`DEDUPE_INDEX_DB=1`, 기본). 대조하는 해시는 `photos.sha256`, 실제 행이 남아 있는 `photo_files`, 앱이 보낸 업로드 원본의
   `phone_uploads.sha256`(인덱싱이 EXIF 를 고친 경우의 원본 해시), 정리함으로 옮긴 `photo_trash.sha256`(이미 뺀 중복을 다시 가져오지 않게)입니다.
   같은 실행 안에서 복사한 파일의 해시도 메모리에 더해, 한 아이폰의 두 DCIM 폴더에 같은 파일이 있어도 한 번만 복사합니다.
@@ -18,7 +25,7 @@
 
 1. 아이폰을 꽂으면 udev 규칙(`ATTR{idVendor}=="05ac"`)이 `myagent-iphone-sync.service` 를 시작합니다.
 2. `usbmuxd` 에 아이폰이 나타나고 신뢰(`idevicepair validate`)가 확인될 때까지 잠깐(기본 30초) 기다립니다.
-3. `ifuse` 로 임시 폴더에 마운트 → `DCIM/` 아래 새 파일만 `DEST_DIR` 로 복사 → 마운트 해제·임시 폴더 정리(`trap EXIT`, 실패해도 항상).
+3. `ifuse -s` 로 임시 폴더에 마운트 → `DCIM/` 아래 새 파일만 `.incoming` 의 `.part` 로 받아 검증 → `DEST_DIR/<YY년도>/<YYYYMM>/` 로 이동 → 마운트 해제·임시 폴더 정리(`trap EXIT`, 실패해도 항상).
 4. 새 파일이 있으면 `REPO_DIR/tools/photo_index.py scan` 을 실행합니다 (실패해도 복사는 성공으로 처리).
 
 ## 준비물과 설치
@@ -63,15 +70,19 @@ sudo bash scripts/linux/iphone-usb-sync/install.sh
 
 ## 여러 기기(UDID) · 대시보드 제어
 
-아이폰마다 고유한 `UDID` 가 있어, 남편·와이프 아이폰을 각각 다른 하위 폴더에 저장합니다.
+아이폰마다 고유한 `UDID` 가 있어 대시보드에서 기기별로 별칭·자동 복사 여부를 관리합니다.
+사진은 기기와 상관없이 `Pictures/<YY년도>/<YYYYMM>/` 에 모으고, 이미 복사한 기록만 기기별 상태 파일로 둡니다.
 
 ```
-/mnt/ssd/iPhone_USB/
-├── iphone_a/         ← UDID 00008110… 의 하위 폴더 (대시보드에서 별칭·폴더 이름 변경 가능)
-│   ├── DCIM/100APPLE/IMG_0001.HEIC
-│   └── .iphone-usb-sync.state
-└── iphone_b/         ← UDID 00008030… (자동 복사 꺼 두면 udev 자동 실행에서 건너뜀)
+/mnt/ssd/Pictures/
+├── 26년도/202612/IMG_0001.HEIC     ← 여러 기기에서 온 사진이 촬영일별로 모임
+├── 25년도/202510/IMG_0002.MOV
+├── .iphone-usb-sync.00008110.state  ← UDID 00008110… 기기의 복사 기록 (하위 폴더 이름 = 대시보드에서 바꿀 수 있음)
+└── .iphone-usb-sync.00008030.state  ← UDID 00008030… (자동 복사 꺼 두면 udev 자동 실행에서 건너뜀)
 ```
+
+- 다른 기기가 같은 이름·같은 내용의 사진을 보내면 기존 사진을 덮어쓰지 않고 건너뜁니다. 이름이 같아도 내용이 다르면 `_2` 를 붙여 저장합니다.
+- **기기별 복사 기록**의 파일 이름에 쓰는 하위 폴더(subfolder)는 사진 경로가 아니라 이 상태 파일 이름에만 쓰입니다.
 
 - 기기 등록부·진행 상태는 `REPO_DIR/data/` 아래 `iphone_usb_devices.json` · `iphone_usb_status.json` 에 원자적으로 기록됩니다
   (`.gitignore` 됨). `DEVICES_FILE` · `STATUS_FILE` 로 위치를 바꿀 수 있습니다.
@@ -80,7 +91,7 @@ sudo bash scripts/linux/iphone-usb-sync/install.sh
   진행 중이면 Porter 가 `USB 복사 중 (내 iPhone) · 12/80장` 처럼 실시간으로 보여 줍니다.
 - `AUTO_TRIGGER=1` (systemd 서비스에 설정) 인 udev 자동 실행에서는 `auto_sync: false` 인 기기를 건너뜁니다.
   대시보드의 수동 복사(`--udid`, `AUTO_TRIGGER=0`)는 꺼 두어도 실행됩니다.
-- 새 기기는 `auto_sync_default` 가 켜져 있으면 자동 등록되어 `DEST_DIR/<UDID 앞 8자리>/` 에 저장되고,
+- 새 기기는 `auto_sync_default` 가 켜져 있으면 자동 등록되고(하위 폴더 이름 기본값 = UDID 앞 8자리),
   꺼져 있으면 건너뜁니다. 등록은 수동 `iphone-usb-sync.sh --udid <UDID>` 로도 할 수 있습니다.
 - 상태 JSON(`iphone_usb_status.json`): `connected_devices`, `active`, `udid`, `device_name`, `alias`, `state`
   (`idle`·`waiting`·`mounting`·`copying`·`indexing`·`error`·`done`), `total`, `copied`, `skipped`, `failed`,
@@ -97,12 +108,12 @@ sudo bash scripts/linux/iphone-usb-sync/install.sh
 
 | 항목 | 기본값 | 설명 |
 | --- | --- | --- |
-| `DEST_DIR` | `/mnt/ssd/iPhone_USB` | 복사할 곳. 아래에 `DCIM/<100APPLE...>` 구조로 저장 |
+| `DEST_DIR` | `/mnt/ssd/Pictures` | 사진 폴더의 뿌리. 아래 `<YY년도>/<YYYYMM>/` 에 저장 |
 | `REQUIRE_MOUNT` | `1` | SSD 미마운트 시 중단 |
 | `DEST_MOUNT` | `""` | 확인할 마운트 지점(예: `/mnt/ssd`). 비우면 `DEST_DIR` 이 `/` 가 아닌 마운트 위인지 자동 확인 |
-| `LAYOUT` | `dcim` | `dcim`=하위 폴더 그대로, `flat`=파일만 바로 아래 |
+| `LAYOUT` | `pictures` | `pictures`=`DEST_DIR/<YY년도>/<YYYYMM>/`, `flat`=`DEST_DIR` 바로 아래 파일만 (`dcim` 은 예전 이름으로 pictures 와 같음) |
 | `MOUNT_DIR` | `""` | 비우면 `/tmp` 임시 폴더 사용·자동 정리 |
-| `STATE_FILE` | `""` | 비우면 `DEST_DIR/.iphone-usb-sync.state` |
+| `STATE_FILE` | `""` | 비우면 `--source` 는 `DEST_DIR/.iphone-usb-sync.state`, 기기 모드는 `DEST_DIR/.iphone-usb-sync.<하위 폴더>.state` |
 | `EXCLUDE_AAE` | `1` | `.AAE` 보정 파일 건너뜀 (`0` 이면 복사) |
 | `DEVICE_WAIT_SECONDS` | `30` | 아이폰·신뢰 확인 대기 시간 |
 | `REPO_DIR` | 설치 시 자동 | myAgent 저장소 경로 (사진 인덱스 실행용) |
@@ -111,6 +122,7 @@ sudo bash scripts/linux/iphone-usb-sync/install.sh
 | `INDEX_CMD` | `""` | scan 대신 직접 실행할 명령 (선택) |
 | `DEDUPE_INDEX_DB` | `1` | `photo_index.db` 의 SHA-256 으로 이미 있는 사진(다른 기기·Wi-Fi 업로드 등)은 복사하지 않고 건너뜀 (`0` 이면 끔) |
 | `PHOTO_INDEX_DB` | `""` | `photo_index.db` 경로 (선택). 비우면 `REPO_DIR/config.json` 의 `photo_index.db` → `REPO_DIR/photo_index.db` → `REPO_DIR/archive/photo_index.db` 순으로 찾음 |
+| `COPY_ATTEMPTS` | `3` | 복사 직후 256 KiB 중복 블록(손상)을 찾으면 `.part` 를 버리고 다시 받는 최대 횟수 |
 | `DRY_RUN` | `0` | `1` 이면 복사 없이 목록만 |
 | `AUTO_TRIGGER` | `0` | `1` 이면 udev 자동 실행 — `auto_sync: false` 기기는 건너뜀 (서비스에 설정됨) |
 | `AUTO_SYNC_DEFAULT` | `""` | 새 기기 자동 복사 기본값. 비우면 대시보드 설정(`config.auto_sync_default`) |
@@ -120,7 +132,7 @@ sudo bash scripts/linux/iphone-usb-sync/install.sh
 설정을 바꾼 뒤 서비스 재시작은 필요 없습니다(꽂을 때마다 새로 읽음). 환경 변수는 설정 파일보다 우선합니다:
 
 ```bash
-sudo DEST_DIR=/mnt/ssd/iPhone_USB RUN_INDEX=0 /usr/local/bin/iphone-usb-sync.sh --dry-run
+sudo DEST_DIR=/mnt/ssd/Pictures RUN_INDEX=0 /usr/local/bin/iphone-usb-sync.sh --dry-run
 ```
 
 ## 수동 시험
@@ -149,11 +161,11 @@ systemctl status myagent-iphone-sync.service
 성공 로그 예:
 
 ```
-[INFO] 시작 (DEST_DIR=/mnt/ssd/iPhone_USB, LAYOUT=dcim, DRY_RUN=0)
-[INFO] 대상 마운트 확인: /mnt/ssd/iPhone_USB → /mnt/ssd
+[INFO] 시작 (DEST_DIR=/mnt/ssd/Pictures, LAYOUT=pictures, DRY_RUN=0)
+[INFO] 대상 마운트 확인: /mnt/ssd/Pictures → /mnt/ssd
 [INFO] 아이폰 감지: <UDID>
 [INFO] 아이폰 마운트 완료: /tmp/myagent-iphone.XXXXXX
-[INFO] 복사: DCIM/100APPLE/IMG_0001.HEIC → DCIM/100APPLE/IMG_0001.HEIC (2345678 bytes)
+[INFO] 복사: DCIM/100APPLE/IMG_0001.HEIC → 26년도/202612/IMG_0001.HEIC (2345678 bytes)
 [INFO] 복사 결과: 새 파일 1개 (2345678 bytes), 이미 있음 12개, 제외 13개, 실패 0개
 [INFO] 사진 인덱스 실행: ... tools/photo_index.py scan
 ```
@@ -162,14 +174,14 @@ systemctl status myagent-iphone-sync.service
 
 ```
 /mnt/ssd/
-├── iPhone/          ← Wi-Fi·ngrok 업로드(아이폰 앱)가 <기기>/<연>/<월>/ 에 저장
-└── iPhone_USB/      ← 이 스크립트가 기기(UDID) 별 하위 폴더에 DCIM 구조 그대로 저장
-    ├── iphone_a/    ← UDID 별 폴더 (별칭 또는 UDID 앞 8자리)
-    │   ├── DCIM/100APPLE/IMG_0001.HEIC
-    │   ├── DCIM/100APPLE/IMG_0002.MOV
-    │   └── .iphone-usb-sync.state
-    └── iphone_b/
-        └── …
+└── Pictures/                        ← Wi-Fi 업로드(아이폰 앱)와 USB 자동 복사가 함께 쓰는 사진 폴더
+    ├── 26년도/
+    │   └── 202612/
+    │       ├── IMG_0001.HEIC
+    │       └── IMG_0002.MOV
+    ├── 25년도/202510/…
+    ├── .incoming/                   ← 받는 중인 .part 임시 파일 (스캔 제외, 하루 지난 조각은 정리)
+    └── .iphone-usb-sync.<하위 폴더>.state   ← 기기별 복사 기록
 ```
 
 - `photo_index.py` 는 `/mnt/ssd` 전체를 스캔하므로 복사 후 새 사진이 대시보드에 나타납니다.
@@ -184,6 +196,7 @@ systemctl status myagent-iphone-sync.service
 | `아이폰을 사용할 수 없습니다 — 잠금을 해제…` | 잠금 해제 후 "이 컴퓨터 신뢰". 처음이면 `idevicepair pair`. `idevicepair validate` 로 상태 확인 |
 | `usbmuxd 에 보이는 iOS 기기가 없습니다` | 다른 Apple 기기(이어폰·키보드)일 수 있음. `systemctl status usbmuxd`, `idevice_id -l` 확인, USB 재연결 |
 | `ifuse 로 마운트하지 못했습니다` | 잠금 해제 상태인지 확인. `sudo apt-get install -y ifuse libimobiledevice-utils usbmuxd` |
+| `256 KiB 중복 블록(손상 의심) … 복사본 폐기하고 다시 받습니다` | ifuse 읽기 손상(#107) 서명이 걸린 복사본을 버리고 다시 받는 중. 계속 실패하면 `COPY_ATTEMPTS` 를 늘리거나 기기를 다시 연결 |
 | `대상 디스크가 마운트되어 있지 않습니다` | SSD 마운트(`lsblk`, `mountpoint /mnt/ssd`) 확인 후 다시 꽂기. 마운트 지점이 다르면 `DEST_MOUNT`·`DEST_DIR` 수정 |
 | 자동 실행이 안 됨 | `udevadm control --reload-rules`, `udevadm monitor` 로 이벤트 확인, `journalctl -u myagent-iphone-sync` 확인 |
 | `REPO_DIR 에 tools/photo_index.py 가 없어…` | `/etc/myagent-iphone-sync.conf` 의 `REPO_DIR` 을 저장소 경로로 맞추기 |
@@ -197,7 +210,7 @@ sudo rm -f /etc/udev/rules.d/99-myagent-iphone-sync.rules \
            /usr/local/bin/iphone-usb-sync.sh
 sudo udevadm control --reload-rules
 sudo systemctl daemon-reload
-# 설정·기록도 지우려면: sudo rm -f /etc/myagent-iphone-sync.conf /mnt/ssd/iPhone_USB/.iphone-usb-sync.state
+# 설정·기록도 지우려면: sudo rm -f /etc/myagent-iphone-sync.conf /mnt/ssd/Pictures/.iphone-usb-sync.*.state
 ```
 
 복사해 둔 사진은 지워지지 않습니다.

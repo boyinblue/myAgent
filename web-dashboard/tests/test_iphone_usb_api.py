@@ -868,6 +868,7 @@ class ScriptDeviceModeTest(unittest.TestCase):
         "DEVICE_WAIT_SECONDS", "LOCK_FILE", "LOG_FILE", "REPO_DIR", "RUN_INDEX", "INDEX_MEDIA", "INDEX_CMD",
         "DRY_RUN", "SOURCE_DIR", "MYAGENT_IPHONE_SYNC_CONF", "DEVICES_FILE", "STATUS_FILE",
         "AUTO_TRIGGER", "AUTO_SYNC_DEFAULT", "DEDUPE_INDEX_DB", "PHOTO_INDEX_DB", "PHOTO_INDEX_CONFIG",
+        "COPY_ATTEMPTS",
     ]
 
     def setUp(self):
@@ -884,8 +885,18 @@ class ScriptDeviceModeTest(unittest.TestCase):
         (self.dcim / "100APPLE" / "IMG_0001.AAE").write_bytes(b"aae-sidecar")
         (self.dcim / "100APPLE" / "._IMG_0001.HEIC").write_bytes(b"appledouble")
         (self.dcim / ".DS_Store").write_bytes(b"junk")
+        # 저장 폴더(YY년도/YYYYMM)는 촬영일(EXIF 우선·없으면 mtime)로 정해지므로 수정일을 고정합니다.
+        self.stamp_dec = datetime(2026, 12, 5, 10, 0, 0).timestamp()    # 26년도/202612
+        self.stamp_jan = datetime(2025, 1, 20, 9, 0, 0).timestamp()     # 25년도/202501
+        self.stamp_mar = datetime(2026, 3, 2, 9, 0, 0).timestamp()      # 26년도/202603
+        os.utime(self.dcim / "100APPLE" / "IMG_0001.HEIC", (self.stamp_dec, self.stamp_dec))
+        os.utime(self.dcim / "100APPLE" / "IMG_0002.MOV", (self.stamp_jan, self.stamp_jan))
+        os.utime(self.dcim / "101APPLE" / "IMG_0003.JPG", (self.stamp_mar, self.stamp_mar))
+        self.folder_dec = self.folder_of(self.stamp_dec)
+        self.folder_jan = self.folder_of(self.stamp_jan)
+        self.folder_mar = self.folder_of(self.stamp_mar)
 
-        self.dest = self.root / "ssd" / "iPhone_USB"
+        self.dest = self.root / "ssd" / "Pictures"
         self.data = self.root / "data"
         self.devices_file = self.data / "iphone_usb_devices.json"
         self.status_file = self.data / "iphone_usb_status.json"
@@ -904,7 +915,16 @@ class ScriptDeviceModeTest(unittest.TestCase):
                          '  *) echo "iPhone" ;;\n'
                          'esac')
         self._write_stub("idevicepair", "exit 0")
-        self._write_stub("ifuse", 'shift 2\ncp -a "$FAKE_PHONE_DIR/." "$1/"\nexit 0')
+        # ifuse 는 단일 스레드(-s)로 마운트해야 합니다 (libimobiledevice/ifuse#107 손상 방지)
+        self._write_stub("ifuse",
+                         'case " $* " in *" -s "*) ;; *) echo "ifuse 에 -s 옵션이 없습니다" >&2; exit 9 ;; esac\n'
+                         'mnt=""; for a in "$@"; do mnt="$a"; done\n'
+                         'cp -a "$FAKE_PHONE_DIR/." "$mnt/"\nexit 0')
+
+    @staticmethod
+    def folder_of(ts):
+        dt = datetime.fromtimestamp(ts)
+        return f"{dt.year % 100:02d}년도/{dt:%Y%m}"
 
     def _write_stub(self, name, body):
         path = self.stub / name
@@ -921,7 +941,7 @@ class ScriptDeviceModeTest(unittest.TestCase):
             "RUN_INDEX": "0",
             "DRY_RUN": "0",
             "EXCLUDE_AAE": "1",
-            "LAYOUT": "dcim",
+            "LAYOUT": "pictures",
             "DEVICE_WAIT_SECONDS": "0",
             "LOCK_FILE": str(self.lock),
             "LOG_FILE": str(self.log),
@@ -966,30 +986,36 @@ class ScriptDeviceModeTest(unittest.TestCase):
                 "last_failed": 0, "last_error": None}
 
     # ---- 기본 다중 기기
-    def test_two_devices_get_separate_subfolders_and_status_json(self):
+    def test_two_devices_write_shared_pictures_folders_with_per_device_state(self):
         result = self.run_sync()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-        for short in ("00008110", "00008030"):
-            with self.subTest(device=short):
-                self.assertEqual((self.dest / short / "DCIM/100APPLE/IMG_0001.HEIC").read_bytes(), b"heic-photo-data")
-                self.assertTrue((self.dest / short / "DCIM/100APPLE/IMG_0002.MOV").is_file())
-                self.assertTrue((self.dest / short / "DCIM/101APPLE/IMG_0003.JPG").is_file())
-                self.assertFalse((self.dest / short / "DCIM/100APPLE/IMG_0001.AAE").exists())
-                state = (self.dest / short / ".iphone-usb-sync.state").read_text(encoding="utf-8").splitlines()
-                self.assertEqual(len(state), 3)
-        # 두 기기가 같은 파일 이름이어도 서로 덮지 않고 각자 폴더에 저장됩니다
-        self.assertFalse((self.dest / "DCIM").exists(), "기기 폴더 없이 DEST_DIR 바로 아래에 쓰면 안 됩니다")
+        # 사진은 기기와 상관없이 Pictures/<YY년도>/<YYYYMM>/ 에 저장됩니다 (기기별 DCIM 하위 폴더 없음)
+        self.assertEqual((self.dest / self.folder_dec / "IMG_0001.HEIC").read_bytes(), b"heic-photo-data")
+        self.assertTrue((self.dest / self.folder_jan / "IMG_0002.MOV").is_file())
+        self.assertTrue((self.dest / self.folder_mar / "IMG_0003.JPG").is_file())
+        self.assertFalse((self.dest / self.folder_dec / "IMG_0001.AAE").exists())
+        self.assertFalse((self.dest / "DCIM").exists(), "기기별 DCIM 구조가 아니라 Pictures 폴더에 저장합니다")
+        self.assertFalse((self.dest / "00008110").exists())
+        # 이미 복사한 기록(.iphone-usb-sync.<하위 폴더>.state)은 기기마다 따로 둡니다
+        first_state = (self.dest / ".iphone-usb-sync.00008110.state").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(first_state), 3)
+        self.assertTrue(any(line.startswith(f"100APPLE/IMG_0001.HEIC\t15\t{self.folder_dec}/IMG_0001.HEIC\t") for line in first_state))
+        # 두 번째 기기도 같은 파일을 보내면 이름·내용이 같은 기존 사진으로 보고 건너뜁니다 (덮어쓰지 않음)
+        second_state = (self.dest / ".iphone-usb-sync.00008030.state").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(second_state), 3)
+        self.assertIn("같은 이름·같은 내용이 이미 있어 건너뜀", result.stdout)
 
         devices = self.read_devices()
         self.assertEqual(set(devices["devices"]), {UDID_A, UDID_B})
-        for udid, short, name in ((UDID_A, "00008110", "세진의 iPhone"), (UDID_B, "00008030", "와이프의 iPhone")):
+        # 먼저 처리된 기기 A 가 3개를 저장하고, 기기 B 는 같은 사진이라 건너뜀
+        for udid, short, name, copied in ((UDID_A, "00008110", "세진의 iPhone", 3), (UDID_B, "00008030", "와이프의 iPhone", 0)):
             entry = devices["devices"][udid]
             self.assertEqual(entry["subfolder"], short)
             self.assertEqual(entry["device_name"], name)
             self.assertTrue(entry["auto_sync"])
-            self.assertEqual(entry["last_copied"], 3)
-            self.assertEqual(entry["last_skipped"], 0)
+            self.assertEqual(entry["last_copied"], copied)
+            self.assertEqual(entry["last_skipped"], 0 if copied else 3)
             self.assertIsNone(entry["last_error"])
             self.assertTrue(entry["last_seen"])
             self.assertTrue(entry["last_sync_at"])
@@ -1002,8 +1028,8 @@ class ScriptDeviceModeTest(unittest.TestCase):
         self.assertIs(st["active"], False)
         self.assertEqual(st["state"], "done")
         self.assertEqual(st["total"], 3)
-        self.assertEqual(st["copied"], 3)
-        self.assertEqual(st["skipped"], 0)
+        self.assertEqual(st["copied"], 0)
+        self.assertEqual(st["skipped"], 3)
         self.assertEqual(st["failed"], 0)
         self.assertIs(st["dry_run"], False)
         self.assertEqual(len(st["connected_devices"]), 2)
@@ -1021,8 +1047,8 @@ class ScriptDeviceModeTest(unittest.TestCase):
         })
         result = self.run_sync(AUTO_TRIGGER="1")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertTrue((self.dest / "sejin/DCIM/100APPLE/IMG_0001.HEIC").is_file())
-        self.assertFalse((self.dest / "wife").exists(), "자동 복사가 꺼진 기기는 자동 실행에서 건너뛰어야 합니다")
+        self.assertTrue((self.dest / self.folder_dec / "IMG_0001.HEIC").is_file())
+        self.assertFalse((self.dest / ".iphone-usb-sync.wife.state").exists(), "자동 복사가 꺼진 기기는 자동 실행에서 건너뛰어야 합니다")
         self.assertIn("자동 복사가 꺼져 있어 건너뜁니다", result.stdout)
         self.assertIn("와이프 iPhone", result.stdout)
 
@@ -1036,7 +1062,8 @@ class ScriptDeviceModeTest(unittest.TestCase):
         # AUTO_TRIGGER 가 아니면(대시보드에서 '지금 복사') auto_sync 가 꺼져 있어도 복사합니다
         result = self.run_sync(AUTO_TRIGGER="0")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertTrue((self.dest / "wife/DCIM/100APPLE/IMG_0001.HEIC").is_file())
+        self.assertTrue((self.dest / ".iphone-usb-sync.wife.state").is_file())
+        self.assertTrue((self.dest / self.folder_dec / "IMG_0001.HEIC").is_file())
         st = self.read_status()
         self.assertEqual(st["alias"], "와이프 iPhone")
         self.assertEqual(st["subfolder"], "wife")
@@ -1048,8 +1075,8 @@ class ScriptDeviceModeTest(unittest.TestCase):
         })
         result = self.run_sync("--udid", UDID_A)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertTrue((self.dest / "sejin/DCIM/100APPLE/IMG_0001.HEIC").is_file())
-        self.assertFalse((self.dest / "wife").exists())
+        self.assertTrue((self.dest / self.folder_dec / "IMG_0001.HEIC").is_file())
+        self.assertFalse((self.dest / ".iphone-usb-sync.wife.state").exists())
         devices = self.read_devices()
         self.assertIsNotNone(devices["devices"][UDID_A]["last_sync_at"])
         self.assertIsNone(devices["devices"][UDID_B]["last_sync_at"])
@@ -1061,10 +1088,12 @@ class ScriptDeviceModeTest(unittest.TestCase):
         self.assertEqual(st["copied"], 3)
 
         # --udid=UDID 형식도 받음
-        (self.dcim / "100APPLE" / "IMG_0004.HEIC").write_bytes(b"new-photo")
+        new_file = self.dcim / "100APPLE" / "IMG_0004.HEIC"
+        new_file.write_bytes(b"new-photo")
+        os.utime(new_file, (self.stamp_dec, self.stamp_dec))
         result = self.run_sync(f"--udid={UDID_A}")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual((self.dest / "sejin/DCIM/100APPLE/IMG_0004.HEIC").read_bytes(), b"new-photo")
+        self.assertEqual((self.dest / self.folder_dec / "IMG_0004.HEIC").read_bytes(), b"new-photo")
         self.assertEqual(self.read_status()["copied"], 1)
         self.assertEqual(self.read_status()["skipped"], 3)
 
@@ -1082,7 +1111,6 @@ class ScriptDeviceModeTest(unittest.TestCase):
         result = self.run_sync()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(self.dest.exists() and any(p.is_file() for p in self.dest.rglob("*")))
-        self.assertFalse((self.dest / "sejin").exists())
         self.assertIn("꺼져 있어 건너뜁니다", result.stdout)
 
     def test_dry_run_reports_plan_without_copying(self):
@@ -1097,10 +1125,10 @@ class ScriptDeviceModeTest(unittest.TestCase):
         self.assertEqual(st["copied"], 3)    # 복사 예정 개수
         self.assertIs(st["active"], False)
 
-    def test_source_mode_keeps_legacy_layout_and_writes_status(self):
+    def test_source_mode_writes_pictures_layout_and_status(self):
         result = self.run_sync("--source", str(self.phone))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertTrue((self.dest / "DCIM/100APPLE/IMG_0001.HEIC").is_file())
+        self.assertTrue((self.dest / self.folder_dec / "IMG_0001.HEIC").is_file())
         self.assertTrue((self.dest / ".iphone-usb-sync.state").is_file())
         self.assertFalse(self.devices_file.exists(), "--source 시험은 기기 등록부를 만들지 않습니다")
         st = self.read_status()

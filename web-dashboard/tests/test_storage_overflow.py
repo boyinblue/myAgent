@@ -439,7 +439,7 @@ class PhoneUploadOverflowTest(unittest.TestCase):
                 "db": str(self.db_path),
                 "media": [{"name": "TestMedia", "path": str(self.media), "allow_root_filesystem": True}],
             },
-            "phone_upload": {"dir": "iPhone", "medium": "TestMedia"},
+            "phone_upload": {"dir": "Pictures", "medium": "TestMedia"},
             "photo_ai": {"base_url": "http://127.0.0.1:9/v1", "model": "", "skip_sensitive": False},
             "photo_stt": {"model": "whisper-large-v3-turbo", "language": "ko"},
         }), encoding="utf-8")
@@ -502,7 +502,7 @@ class PhoneUploadOverflowTest(unittest.TestCase):
         self.assertEqual(body["status"], "saved")
         self.assertFalse(body.get("staged"))
         rel = body["path"]
-        self.assertTrue(rel.startswith("iPhone/iPhone/2026/12/"))
+        self.assertTrue(rel.startswith("Pictures/26년도/202612/"))
         self.assertTrue((self.media / rel).is_file())
         self.assertFalse((self.overflow / rel).exists())
         self.ai_start.assert_called_once()
@@ -527,7 +527,7 @@ class PhoneUploadOverflowTest(unittest.TestCase):
         self.assertEqual(body["status"], "saved")
         self.assertTrue(body.get("staged"))
         rel = body["path"]
-        self.assertTrue(rel.startswith("iPhone/iPhone/2026/12/"))
+        self.assertTrue(rel.startswith("Pictures/26년도/202612/"))
 
         # 보조 드라이브에 저장되고, 원래 매체에는 아직 없습니다
         staged_path = self.overflow / rel
