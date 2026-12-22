@@ -1865,6 +1865,22 @@
     .backup-panel .ok { color: #047857; }
     #backupConfigNote { margin-top: 8px; min-height: 16px; }
 
+    /* Settings 탭: 📁 /mnt 드라이브 탐색 (읽기 전용, static/backup.js) */
+    .disk-browse { margin-top: 10px; padding: 10px; border: 1px solid #cbd5e1; border-radius: 8px; background: #f8fafc; }
+    .disk-browse[hidden] { display: none; }
+    .disk-browse-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .disk-browse-bar code { flex: 1; min-width: 120px; padding: 4px 8px; border-radius: 6px; background: #e2e8f0; font-size: 12px; word-break: break-all; }
+    .disk-browse-list { list-style: none; margin: 8px 0 0; padding: 0; max-height: 280px; overflow-y: auto; border-top: 1px solid #e2e8f0; }
+    .disk-browse-list li { display: flex; align-items: center; gap: 6px; padding: 4px 0; border-bottom: 1px solid #e2e8f0; }
+    .disk-browse-list li:last-child { border-bottom: none; }
+    .disk-browse-list button { padding: 6px 10px; font-size: 12px; }
+    .disk-browse-main { flex: 1; min-width: 0; text-align: left; background: transparent; color: #1f2937; border: 1px solid transparent; border-radius: 6px; cursor: pointer; }
+    .disk-browse-main:hover { background: #eef2ff; border-color: #c7d2fe; }
+    .disk-browse-main .sub { display: block; color: #64748b; font-size: 11px; word-break: break-all; }
+    .disk-browse-empty { padding: 8px 2px; color: #64748b; font-size: 12px; }
+    .ext-alert-panel .backup-config-grid { align-items: end; }
+    #extAlertNote { margin-top: 8px; min-height: 16px; }
+
     /* Settings 탭: ⚡ PC 깨우기 (Wake-on-LAN) (static/wol.js) */
     .wol-panel { margin: 0 30px 24px; padding: 16px; border: 1px solid var(--border-subtle); border-radius: var(--radius-card); background: #fff; font-size: 14px; color: #1f2937; }
     .wol-panel .sub { color: #64748b; font-size: 12px; }
@@ -3312,6 +3328,19 @@
                   <span class="sub">비우면 경로만으로 연결 상태를 봅니다. 설정값만 저장하며 디스크를 포맷·마운트하지 않습니다.</span>
                 </label>
               </div>
+              <div class="backup-config-actions">
+                <button type="button" id="backupDiskBrowseBtn" class="sub-btn">📁 /mnt 탐색</button>
+                <span class="sub">/mnt 아래 폴더·마운트된 드라이브를 읽기 전용으로 둘러보고 고릅니다. (마운트·포맷·삭제 없음)</span>
+              </div>
+              <div class="disk-browse" id="backupDiskBrowse" hidden>
+                <div class="disk-browse-bar">
+                  <button type="button" id="backupDiskBrowseUp" class="sub-btn">⬆ 상위</button>
+                  <code id="backupDiskBrowsePath">/mnt</code>
+                  <button type="button" id="backupDiskBrowseRefresh" class="sub-btn">🔄 새로고침</button>
+                </div>
+                <div id="backupDiskBrowseNote" class="sub" role="status"></div>
+                <ul id="backupDiskBrowseList" class="disk-browse-list"></ul>
+              </div>
             </div>
             <div class="backup-config-actions">
               <button type="button" id="backupConfigSaveBtn">💾 설정 저장</button>
@@ -3320,6 +3349,30 @@
             <div id="backupConfigNote" class="sub" role="status"></div>
           </div>
         </details>
+      </div>
+      <div class="tab-heading" style="padding-top:8px;">
+        <h3>🌐 외부 접속 알림</h3>
+        <p>외부(공인 IP)에서 들어온 접속 시도를 모아 두었다가 1분마다 텔레그램으로 요약 1통만 보냅니다.</p>
+      </div>
+      <div class="backup-panel ext-alert-panel" id="externalAlertPanel">
+        <label class="backup-config-check" for="extAlertEnabled"><input type="checkbox" id="extAlertEnabled"> 외부 접속 알림 켜기</label>
+        <div class="backup-config-grid">
+          <label for="extAlertInterval">알림 주기 (초, 10~3600)
+            <input type="number" id="extAlertInterval" min="10" max="3600" step="1" inputmode="numeric">
+          </label>
+          <label for="extAlertMode">알림 모드
+            <select id="extAlertMode">
+              <option value="unauth_only">미인증·차단만 (권장)</option>
+              <option value="all_external">모든 외부 요청</option>
+            </select>
+            <span class="sub">미인증·차단만: 로그인하지 않았거나 401·403·404로 막힌 외부 요청만 알립니다.</span>
+          </label>
+        </div>
+        <div class="backup-config-actions">
+          <button type="button" id="extAlertSaveBtn">💾 저장</button>
+          <button type="button" id="extAlertReloadBtn" class="sub-btn">🔄 다시 불러오기</button>
+        </div>
+        <div id="extAlertNote" class="sub" role="status"></div>
       </div>
       {% endif %}
       <div class="tab-heading" style="padding-top:8px;">

@@ -6,7 +6,7 @@
   const $ = (id) => document.getElementById(id);
   const panel = $('backupPanel');
   if (!panel) {   // 비관리자 화면: 관리자 전용 백업 UI 가 렌더되지 않았습니다
-    window.backupPanel = { open: () => {}, openConfig: () => {} };
+    window.backupPanel = { open: () => {}, openConfig: () => {}, openExternalAlert: () => {} };
     return;
   }
 
@@ -250,6 +250,158 @@
     if (ev.currentTarget.open && !state.configLoaded) loadConfig();
   });
 
+  // ---------------------------------------------------------------- 📁 /mnt 드라이브 탐색 (읽기 전용)
+
+  const browse = { data: null, busy: false };
+
+  const browseNote = (text, bad = false) => {
+    const el = $('backupDiskBrowseNote');
+    if (!el) return;
+    el.textContent = text;
+    el.classList.toggle('bad', bad);
+  };
+
+  const formatBytes = (n) => {
+    if (n == null) return '';
+    if (n >= 1e12) return `${(n / 1e12).toFixed(1)}TB`;
+    if (n >= 1e9) return `${(n / 1e9).toFixed(1)}GB`;
+    if (n >= 1e6) return `${(n / 1e6).toFixed(0)}MB`;
+    return `${Math.ceil(n / 1e3)}KB`;
+  };
+
+  async function loadBrowse(path) {
+    if (browse.busy) return;
+    browse.busy = true;
+    browseNote('불러오는 중...');
+    try {
+      const query = path ? `?path=${encodeURIComponent(path)}` : '';
+      browse.data = await sendJson('GET', `/api/disks/browse${query}`);
+      renderBrowse();
+    } catch (e) {
+      browseNote('❌ ' + e.message, true);
+    } finally {
+      browse.busy = false;
+    }
+  }
+
+  function renderBrowse() {
+    const data = browse.data;
+    if (!data) return;
+    $('backupDiskBrowsePath').textContent = data.path;
+    $('backupDiskBrowseUp').disabled = !data.parent;
+    const list = $('backupDiskBrowseList');
+    if (!data.entries.length) {
+      list.innerHTML = '<li class="disk-browse-empty">하위 폴더가 없습니다.</li>';
+    } else {
+      list.innerHTML = data.entries.map((entry, i) => {
+        const icon = entry.mounted ? '💽' : (entry.is_dir ? '📁' : '📄');
+        const meta = [];
+        if (entry.mounted) {
+          if (entry.label) meta.push(`라벨 ${entry.label}`);
+          if (entry.fstype) meta.push(entry.fstype);
+          if (entry.size_bytes != null) meta.push(`크기 ${formatBytes(entry.size_bytes)}`);
+          if (entry.free_bytes != null) meta.push(`여유 ${formatBytes(entry.free_bytes)}`);
+          if (entry.fs_uuid) meta.push(`UUID ${entry.fs_uuid}`);
+        }
+        const sub = meta.length ? meta.join(' · ') : (entry.is_dir ? '폴더' : '파일');
+        const openBtn = entry.is_dir ? `<button type="button" class="sub-btn" data-browse-open="${i}">열기 ▸</button>` : '';
+        return `<li><button type="button" class="disk-browse-main" data-browse-select="${i}" title="이 경로를 입력칸에 채웁니다">${icon} ${escapeHtml(entry.name)}<span class="sub">${escapeHtml(sub)}</span></button>${openBtn}</li>`;
+      }).join('');
+    }
+    browseNote(data.parent ? '이름을 누르면 입력칸에 채우고, “열기”로 한 단계 들어갑니다.' : '/mnt 시작입니다. 이름을 누르면 입력칸에 채워집니다.');
+  }
+
+  function selectBrowseEntry(index) {
+    const entry = browse.data && browse.data.entries[Number(index)];
+    if (!entry) return;
+    $('backupDiskPath').value = entry.path;
+    $('backupDiskLabel').value = entry.label || entry.name || '';
+    $('backupDiskUuid').value = entry.fs_uuid || '';
+    const parts = [`선택: ${entry.path}`];
+    if (entry.label) parts.push(`라벨 ${entry.label}`);
+    if (entry.fs_uuid) parts.push(`UUID ${entry.fs_uuid}`);
+    if (!entry.mounted) parts.push('아직 마운트되지 않은 경로입니다');
+    browseNote(parts.join(' · ') + ' — 💾 설정 저장을 눌러 반영하세요.');
+  }
+
+  $('backupDiskBrowseBtn')?.addEventListener('click', () => {
+    const box = $('backupDiskBrowse');
+    if (!box) return;
+    box.hidden = !box.hidden;
+    if (!box.hidden) loadBrowse(browse.data?.path || '');
+  });
+  $('backupDiskBrowseUp')?.addEventListener('click', () => { if (browse.data?.parent) loadBrowse(browse.data.parent); });
+  $('backupDiskBrowseRefresh')?.addEventListener('click', () => { if (browse.data?.path) loadBrowse(browse.data.path); });
+  $('backupDiskBrowseList')?.addEventListener('click', (ev) => {
+    const sel = ev.target.closest('[data-browse-select]');
+    if (sel) { selectBrowseEntry(sel.dataset.browseSelect); return; }
+    const open = ev.target.closest('[data-browse-open]');
+    if (open) {
+      const entry = browse.data?.entries[Number(open.dataset.browseOpen)];
+      if (entry && entry.is_dir) loadBrowse(entry.path);
+    }
+  });
+
+  // ---------------------------------------------------------------- 🌐 외부 접속 알림 설정
+
+  const extNote = (text, kind = '') => {
+    const el = $('extAlertNote');
+    if (!el) return;
+    el.textContent = text;
+    el.classList.toggle('bad', kind === 'bad');
+    el.classList.toggle('ok', kind === 'ok');
+  };
+
+  function renderExternalAlert(data) {
+    const cfg = (data && data.config) || {};
+    $('extAlertEnabled').checked = Boolean(cfg.enabled);
+    $('extAlertInterval').value = cfg.interval_seconds ?? '';
+    $('extAlertMode').value = cfg.mode || 'unauth_only';
+    const bits = [];
+    if (data && data.telegram_configured) bits.push('텔레그램 알림 발송이 설정되어 있습니다.');
+    else bits.push('⚠ 텔레그램 토큰(TELEGRAM_BOT_TOKEN·TELEGRAM_CHAT_ID)이 없어 기록만 하고 발송하지 않습니다.');
+    if (data && data.pending != null) bits.push(`대기 중 ${Number(data.pending)}건`);
+    extNote(bits.join(' · '));
+  }
+
+  async function loadExternalAlert() {
+    if (!$('externalAlertPanel')) return;
+    extNote('불러오는 중...');
+    try {
+      const data = await sendJson('GET', '/api/external-alert/config');
+      state.ext = data;
+      renderExternalAlert(data);
+    } catch (e) {
+      extNote('❌ ' + e.message, 'bad');
+    }
+  }
+
+  async function saveExternalAlert() {
+    const io = $('extAlertInterval');
+    const interval = Number((io && io.value || '').trim());
+    if (!Number.isFinite(interval) || interval < 10 || interval > 3600) {
+      extNote('알림 주기는 10~3600초 사이 숫자로 적어 주세요.', 'bad');
+      return;
+    }
+    const payload = {
+      enabled: $('extAlertEnabled').checked,
+      interval_seconds: interval,
+      mode: $('extAlertMode').value,
+    };
+    extNote('저장하는 중...');
+    try {
+      const data = await sendJson('PUT', '/api/external-alert/config', payload);
+      state.ext = data;
+      renderExternalAlert(data);
+      extNote('💾 저장했습니다. 바로 적용됩니다.' + (data.telegram_configured ? '' : ' (텔레그램 토큰·Chat ID 가 없어 아직 발송되지 않습니다.)'), 'ok');
+    } catch (e) {
+      extNote('❌ ' + e.message, 'bad');
+    }
+  }
+
+  $('extAlertSaveBtn')?.addEventListener('click', saveExternalAlert);
+  $('extAlertReloadBtn')?.addEventListener('click', loadExternalAlert);
+
   panel.addEventListener('click', (ev) => {
     const b = ev.target.closest('[data-act]');
     if (!b) return;
@@ -267,5 +419,6 @@
   });
   document.addEventListener('visibilitychange', () => { if (visible() && state.data) load(); });
 
-  window.backupPanel = { open: () => load(), openConfig: () => { if (!state.configLoaded) loadConfig(); } };
+  window.backupPanel = { open: () => { load(); loadExternalAlert(); }, openConfig: () => { if (!state.configLoaded) loadConfig(); },
+                         openExternalAlert: loadExternalAlert };
 })();

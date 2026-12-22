@@ -56,8 +56,9 @@ myAgent/
 | `launch_hidden.py` | 콘솔 창 없이 웹 서버를 백그라운드에서 실행하는 런처 |
 | `office.py` | Dashboard 탭 사무실 API (`/api/office`). 서비스별 작업 중·취침·퇴근 상태 |
 | `static/office.js` | 3D 사무실 화면 (three.js CDN 사용) |
-| `backup.py` | Settings 탭 Drive 백업·복원 API (`/api/backup`, ⚙️ 백업 드라이브 설정 `/api/backup/config`·`/api/disks/config`, 관리자 전용). 실제 작업은 `tools/drive_backup.py` |
+| `backup.py` | Settings 탭 Drive 백업·복원 API (`/api/backup`, ⚙️ 백업 드라이브 설정 `/api/backup/config`·`/api/disks/config`·📁 `/api/disks/browse`, 관리자 전용). 실제 작업은 `tools/drive_backup.py` |
 | `static/backup.js` | Settings 탭 Drive 백업·복원 및 ⚙️ 백업 드라이브 설정 화면 |
+| `external_access.py` | 🌐 외부 접속 시도 감지 → 1분 주기 텔레그램 요약 알림, 관리자 설정 API (`/api/external-alert/config`) |
 | `history.py` | History 탭 API (`/api/history`). 가족 연표의 인물·시점 |
 | `static/history.js` | History 탭 화면 (연표 그래프, 시점 등록 창) |
 | `iphone_usb.py` | Settings 탭 📱 iPhone USB 자동 복사 API (`/api/iphone-usb/*`, 관리자 전용). UDID 별 별칭·하위 폴더·자동 복사 설정, 진행 상태, 수동 복사 |
@@ -112,6 +113,21 @@ Settings 탭 **⚙️ 백업 드라이브 설정**(관리자 전용, `GET/PUT /a
 복원 전 안전 사본 개수(`keep_safety`), 급감 보호 비율(`shrink_limit`), 아이폰 전송 종료 대기(`phone_quiet_min`),
 자동 백업 켜기(`enabled`, 끄면 `backup --auto`만 정상 스킵). 같은 패널에서 외장 `Backup` 디스크의 라벨·마운트 경로·UUID
 (`photo_index.backup`)도 저장만 합니다(포맷·마운트 등 디스크 작업 없음). `MYAGENT_BACKUP_*` 환경변수가 있으면 그 값이 우선합니다.
+
+외장 Backup 디스크 설정의 **📁 /mnt 탐색** 버튼은 `GET /api/disks/browse?path=...`(관리자 전용)로 `/mnt` 아래 폴더와 마운트된
+드라이브를 **읽기 전용**으로 둘러봅니다(마운트·언마운트·포맷·삭제 없음). 각 항목은 이름·경로·마운트 여부·파일시스템 유형,
+가능하면 라벨·UUID·크기·여유 공간을 돌려주고, 항목을 누르면 마운트 경로·라벨·UUID 입력칸에 채워집니다.
+`..`·심볼릭 링크로 `/mnt` 밖을 가리키는 경로는 거절·제외합니다. 시험용 기본 루트는 `MYAGENT_DISK_BROWSE_ROOT`.
+
+## 🌐 외부 접속 알림
+
+외부(공인 IP)에서 들어온 접속 시도를 모아 두었다가 1분(`interval_seconds`, 기본 60초)마다 텔레그램으로 요약 1통만 보냅니다.
+내부 기준은 루프백·사설망(`127/8`·`10/8`·`172.16/12`·`192.168/16`)·`::1`·`fc00::/7`·`fe80::/10` 이고,
+`trust_tailscale: true` 면 `100.64.0.0/10` 도 내부로 봅니다. `/static/*`·`/favicon.ico`·`/api/health` 는 제외합니다.
+`mode` 기본 `unauth_only` 는 미인증 요청·`/api/auth/login` 시도·401/403 차단만 알리고, `all_external` 은 모든 외부 요청을 알립니다.
+설정은 `config.json` 의 `external_access_alert` 섹션(또는 Settings 탭 관리자 설정 `GET/PUT /api/external-alert/config`),
+발송에는 환경변수 `TELEGRAM_BOT_TOKEN`·`TELEGRAM_CHAT_ID` 를 씁니다(없으면 기록만 하고 조용히 스킵).
+1분 주기 데몬 스레드는 `start.py` 가 서버를 시작할 때 켜집니다.
 
 ## History 탭 (가족 연표)
 

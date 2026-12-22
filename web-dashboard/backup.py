@@ -15,6 +15,8 @@ import photo_index as pix
 SCRIPT = str(pix.PROJECT_ROOT / "tools" / "drive_backup.py")
 # rclone 이 없어도 설정 조회·저장은 할 수 있습니다 (리모트 목록은 있으면 보여 줍니다)
 CONFIG_PATHS = ("/api/backup/config", "/api/disks/config")
+# rclone 없이도 쓸 수 있는 읽기 전용 경로 (설정·로컬 드라이브 탐색)
+NO_RCLONE_PATHS = frozenset(CONFIG_PATHS) | {"/api/disks/browse"}
 
 bp = Blueprint("backup", __name__)
 _auth = {"is_authenticated": lambda: False, "is_admin": lambda: False}
@@ -33,7 +35,7 @@ def _require_admin():
     if not _auth["is_authenticated"]() or not _auth["is_admin"]():
         return jsonify({"error": "관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.",
                         "code": "admin_required"}), 403
-    if request.path in CONFIG_PATHS:
+    if request.path in NO_RCLONE_PATHS:
         return None
     if os.name == "nt" or not shutil.which("rclone"):
         return jsonify({"error": "이 PC에는 rclone 이 없어 Drive 백업을 쓸 수 없습니다."}), 409
@@ -126,6 +128,16 @@ def api_disks_config_put():
     except disks.DiskConfigError as exc:
         return jsonify({"error": str(exc), "code": "invalid_config"}), 400
     return jsonify(disks.backup_config_view())
+
+
+@bp.route("/api/disks/browse", methods=["GET"])
+def api_disks_browse():
+    """`/mnt` 아래 디렉터리·마운트된 드라이브를 읽기 전용으로 둘러봅니다 (관리자).
+    변경 작업(마운트·포맷·삭제)은 하지 않으며, `..`·심볼릭 링크로 /mnt 밖을 가리키는 경로는 거절합니다."""
+    try:
+        return jsonify(disks.browse_dir(request.args.get("path", "")))
+    except disks.DiskBrowseError as exc:
+        return jsonify({"error": str(exc), "code": exc.code}), exc.status
 
 
 @bp.route("/api/backup/run", methods=["POST"])

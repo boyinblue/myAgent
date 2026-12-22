@@ -254,3 +254,241 @@ def parse_smart(attributes, failing=False):
             # 재할당 섹터, 쓰기 실패, 삭제 실패, 불량 블록, 복구 못 한 오류
             "errors": sum(raw(i) or 0 for i in (5, 181, 182, 183, 187) if i in a),
             "failing": bool(failing)}
+
+
+# ---------------------------------------------------------------- /mnt 드라이브 탐색 (읽기 전용)
+# Settings 탭의 외장 Backup 디스크 설정에서 /mnt 아래 폴더·마운트된 드라이브를 둘러보기만 합니다.
+# 마운트·언마운트·포맷·삭제 같은 변경 작업은 이 코드에 없습니다.
+
+DISK_BROWSE_ROOT_ENV = "MYAGENT_DISK_BROWSE_ROOT"
+DEFAULT_BROWSE_ROOT = "/mnt"
+MOUNTINFO_PATH = "/proc/self/mountinfo"
+LSBLK_TIMEOUT_SECONDS = 5
+
+
+class DiskBrowseError(ValueError):
+    """드라이브 탐색 요청이 잘못됐거나 허용 범위(/mnt) 밖일 때 (API 4xx)."""
+
+    def __init__(self, message, status=400, code="invalid_path"):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+def browse_root():
+    """탐색 기본 루트. 기본은 /mnt 이고 MYAGENT_DISK_BROWSE_ROOT 로 바꿀 수 있습니다 (시험용)."""
+    raw = (os.environ.get(DISK_BROWSE_ROOT_ENV) or "").strip()
+    return Path(raw) if raw else Path(DEFAULT_BROWSE_ROOT)
+
+
+def _unescape_mount(value):
+    return (value.replace("\\040", " ").replace("\\011", "\t")
+            .replace("\\012", "\n").replace("\\134", "\\"))
+
+
+def read_mount_table(mountinfo=None):
+    """{마운트 경로: {"fstype", "source", "auto"}} — /proc/self/mountinfo 를 읽기만 합니다."""
+    table = {}
+    try:
+        text = Path(mountinfo or MOUNTINFO_PATH).read_text(encoding="utf-8")
+    except OSError:
+        return table
+    for line in text.splitlines():
+        left, sep, right = line.partition(" - ")
+        if not sep:
+            continue
+        fields, fs = left.split(), right.split()
+        if len(fields) < 5 or len(fs) < 2:
+            continue
+        mp = _unescape_mount(fields[4]).rstrip("/") or "/"
+        fstype, source = fs[0], fs[1]
+        cur = table.get(mp)
+        if fstype == "autofs":   # automount 대기 중인 자리 — 실제 마운트는 아님
+            table[mp] = {"fstype": (cur or {}).get("fstype"), "source": (cur or {}).get("source"),
+                         "auto": True}
+        else:
+            table[mp] = {"fstype": fstype, "source": source, "auto": bool(cur and cur.get("auto"))}
+    return table
+
+
+def _int_or_none(value):
+    try:
+        if value is None or value == "":
+            return None
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _walk_lsblk(nodes, out):
+    if not isinstance(nodes, list):
+        return
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        name = str(node.get("name") or "").strip()
+        info = {
+            "label": (str(node.get("label") or "").strip() or None),
+            "uuid": (str(node.get("uuid") or "").strip() or None),
+            "fstype": (str(node.get("fstype") or "").strip() or None),
+            "size": _int_or_none(node.get("size")),
+            "device": (f"/dev/{name}" if name else None),
+        }
+        mountpoints = node.get("mountpoints")
+        candidates = list(mountpoints) if isinstance(mountpoints, list) else []
+        if isinstance(node.get("mountpoint"), str):
+            candidates.append(node["mountpoint"])
+        for mp in candidates:
+            if isinstance(mp, str) and mp:
+                out[mp.rstrip("/") or "/"] = dict(info)
+        _walk_lsblk(node.get("children"), out)
+
+
+def lsblk_table():
+    """{마운트 경로: {"label", "uuid", "fstype", "size", "device"}} — lsblk -J -b 결과 (실패하면 {})."""
+    try:
+        result = subprocess.run(
+            ["lsblk", "-J", "-b", "-o", "NAME,LABEL,UUID,FSTYPE,SIZE,MOUNTPOINT"],
+            capture_output=True, text=True, timeout=LSBLK_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if result.returncode:
+        return {}
+    try:
+        data = json.loads(result.stdout or "{}")
+    except ValueError:
+        return {}
+    out = {}
+    if isinstance(data, dict):
+        _walk_lsblk(data.get("blockdevices"), out)
+    return out
+
+
+def _dev_link_map(kind):
+    """{realpath(/dev/...): 이름} — /dev/disk/by-uuid · by-label (읽을 수 없으면 {})."""
+    out = {}
+    try:
+        for item in (Path("/dev/disk") / kind).iterdir():
+            try:
+                out[os.path.realpath(str(item))] = item.name
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return out
+
+
+def _real_device(source):
+    if not source:
+        return None
+    try:
+        return os.path.realpath(source)
+    except (OSError, ValueError):
+        return None
+
+
+def _browse_meta(path, mounts, lsblk, dev_uuid=None, dev_label=None):
+    """한 경로의 읽기 전용 메타데이터. 마운트되지 않은 폴더면 mounted=False, 나머지는 None."""
+    mp = str(path).rstrip("/") or "/"
+    m = mounts.get(mp) or {}
+    ls = lsblk.get(mp) or {}
+    source = m.get("source")
+    if not ls and source:
+        real_source = _real_device(source)
+        for info in lsblk.values():
+            dev = info.get("device")
+            if dev and (dev == source or (real_source and _real_device(dev) == real_source)):
+                ls = info
+                break
+    mounted = bool(m.get("fstype") or (ls and mp in lsblk))
+    info = {"mounted": mounted, "fs_uuid": None, "label": None,
+            "size_bytes": None, "free_bytes": None, "fstype": None}
+    if not mounted:
+        return info
+    fstype = m.get("fstype") or ls.get("fstype")
+    info["fstype"] = fstype or None
+    uuid, label = ls.get("uuid"), ls.get("label")
+    real_source = _real_device(source)
+    if real_source:
+        uuid = uuid or (dev_uuid or {}).get(real_source)
+        label = label or (dev_label or {}).get(real_source)
+    info["fs_uuid"] = uuid or None
+    info["label"] = label or None
+    size = ls.get("size")
+    try:
+        st = os.statvfs(mp)
+        total = int(st.f_blocks * st.f_frsize)
+        free = int(st.f_bavail * st.f_frsize)
+        info["size_bytes"] = int(size) if size else (total or None)
+        info["free_bytes"] = free
+    except OSError:
+        info["size_bytes"] = int(size) if size else None
+    return info
+
+
+def browse_dir(path="", root=None, mountinfo=None, lsblk=None):
+    """`root`(기본 /mnt) 안의 한 디렉터리를 읽기 전용으로 둘러봅니다.
+
+    - `..` 구성요소나 심볼릭 링크로 root 밖을 가리키는 경로는 거절/제외합니다.
+    - 반환: {root, path, parent, entries: [...], current: {...}}
+    - 각 항목: {name, path, is_dir, mounted, fs_uuid, label, size_bytes, free_bytes, fstype}
+    """
+    root_path = Path(root) if root is not None else browse_root()
+    try:
+        root_resolved = root_path.resolve(strict=False)
+    except OSError:
+        root_resolved = root_path
+    raw = "" if path is None else str(path).strip()
+    if "\x00" in raw:
+        raise DiskBrowseError("경로가 올바르지 않습니다.", 400, "invalid_path")
+    if raw and any(part == ".." for part in raw.replace("\\", "/").split("/")):
+        raise DiskBrowseError("탐색 범위 밖으로 나가는 경로(..)는 볼 수 없습니다.", 400, "invalid_path")
+    if not raw or raw == "/":
+        target = root_resolved
+    else:
+        cleaned = raw.rstrip("/")
+        candidate = Path(cleaned) if cleaned.startswith("/") else (root_resolved / cleaned)
+        try:
+            target = candidate.resolve(strict=False)
+        except OSError:
+            raise DiskBrowseError("경로를 확인하지 못했습니다.", 400, "invalid_path")
+    if target != root_resolved and root_resolved not in target.parents:
+        raise DiskBrowseError("이 디렉터리 밖의 경로는 탐색할 수 없습니다.", 403, "outside_root")
+    try:
+        if not target.exists() or not target.is_dir():
+            raise DiskBrowseError("디렉터리를 찾을 수 없습니다.", 404, "not_found")
+    except OSError:
+        raise DiskBrowseError("디렉터리를 찾을 수 없습니다.", 404, "not_found")
+
+    mounts = read_mount_table(mountinfo or MOUNTINFO_PATH)
+    lsblk_map = lsblk_table() if lsblk is None else lsblk
+    dev_uuid, dev_label = _dev_link_map("by-uuid"), _dev_link_map("by-label")
+
+    entries = []
+    try:
+        with os.scandir(target) as scan:
+            for item in scan:
+                try:
+                    child = Path(item.path)
+                    is_symlink = item.is_symlink()
+                    resolved = child.resolve(strict=False) if is_symlink else child
+                    # /mnt 밖을 가리키는 심볼릭 링크는 목록에도 올리지 않습니다
+                    if resolved != root_resolved and root_resolved not in resolved.parents:
+                        continue
+                    is_dir = resolved.is_dir()
+                    if is_symlink and not resolved.exists():
+                        continue
+                except OSError:
+                    continue
+                meta = _browse_meta(resolved if is_symlink else child, mounts, lsblk_map, dev_uuid, dev_label)
+                entries.append({"name": item.name, "path": str(child), "is_dir": is_dir, **meta})
+    except OSError as exc:
+        raise DiskBrowseError(f"디렉터리를 읽지 못했습니다: {exc.strerror or exc}", 403, "not_readable")
+
+    entries.sort(key=lambda e: (not e["is_dir"], e["name"].lower()))
+    parent = str(target.parent) if target != root_resolved else None
+    current = {"name": target.name or str(target), "path": str(target), "is_dir": True,
+               **_browse_meta(target, mounts, lsblk_map, dev_uuid, dev_label)}
+    return {"root": str(root_resolved), "path": str(target), "parent": parent,
+            "entries": entries, "current": current}

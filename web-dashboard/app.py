@@ -130,6 +130,7 @@ if str(tools_dir) not in sys.path:
 
 import crawl_runner  # 로컬 크롤러 실행/상태 조회
 import disks  # 사진 디스크 상태·Disk 수명
+import external_access  # 🌐 외부 접속 시도 감지 → 텔레그램 요약 알림
 import pi_metrics  # Health Check 🌡️ 라즈베리파이 온도·쓰로틀 이력
 import gemini_status  # Gemini 한도 도달 기록
 import llm_health  # LLM 서버 마지막 성공·끊김 기록 (Health Check)
@@ -676,6 +677,17 @@ from daily_memory import register_daily_memory_routes  # 🎬 매일 오전 8시
 register_daily_memory_routes(app, is_authenticated, is_admin)
 from day_links import register_day_link_routes  # 📝 블로그 사진 ↔ 로컬 사진 pHash 날짜 매칭·날짜별 글 링크 API
 register_day_link_routes(app, is_authenticated, is_admin)
+from external_access import register_external_access  # 🌐 외부 접속 알림 기록·관리자 설정 API
+register_external_access(app, is_authenticated, is_admin)
+
+
+def start_external_access_flusher():
+    """외부 접속 알림 1분 주기 데몬 스레드를 시작합니다 (start.py·__main__ 이 호출)."""
+    try:
+        return external_access.start_flusher()
+    except Exception as exc:
+        print(f"[!] 외부 접속 알림 스레드 시작 실패: {exc}")
+        return None
 
 
 def _client_ip() -> str:
@@ -2547,4 +2559,5 @@ if __name__ == '__main__':
 
     print(f"[*] startup auto-crawl check: {auto_trigger_crawl_if_due()}")
 
+    start_external_access_flusher()
     app.run(host='127.0.0.1', port=5000, debug=True)

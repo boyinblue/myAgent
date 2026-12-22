@@ -50,6 +50,9 @@ if __name__ == '__main__':
     import app as dashboard_app
     from ngrok_manager import generate_access_token
 
+    # 🌐 외부 접속 시도 → 1분 주기 텔레그램 요약 알림 데몬 스레드
+    dashboard_app.start_external_access_flusher()
+
     dashboard_port = int(os.getenv('DASHBOARD_LOCAL_PORT', '5000'))
     # 라즈베리파이에서는 Apache(https)를 거쳐서만 접속합니다. Apache 가 없는 Windows 는 LAN 에 직접 엽니다 (토큰 필요)
     dashboard_host = os.getenv('DASHBOARD_LOCAL_HOST', '').strip() or ('0.0.0.0' if os.name == 'nt' else '127.0.0.1')
