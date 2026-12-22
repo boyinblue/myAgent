@@ -229,7 +229,7 @@ def _usage(m, index=0):
 
 def _backup_usage(b):
     """Backup 디스크 자리 (config.json 의 photo_index.backup: {"path", "fs_uuid"}).
-    아직 백업은 하지 않고, 경로를 정했으면 연결 상태와 용량만 보여 줍니다."""
+    여기서는 연결 상태와 용량만 보여 줍니다. 실제 복사는 tools/disk_backup.py 가 매일 합니다."""
     b = b or {}
     info = {"name": "Backup", "label": (b.get("label") or "").strip() or "Backup", "role": "backup",
             "configured": bool((b.get("path") or "").strip()), "connected": False,

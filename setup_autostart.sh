@@ -252,6 +252,37 @@ WantedBy=timers.target
 EOF
 
 # ─────────────────────────────────────────────
+# 8. 사진 디스크(Data) → Backup 디스크 복사 (매일 05:30, 사진 스캔 뒤)
+#    config.json 의 photo_index.backup 에 path·fs_uuid 를 적어야 동작합니다.
+# ─────────────────────────────────────────────
+echo "[*] 사진 디스크 백업 타이머 등록 중..."
+cat << EOF > "$SYSTEMD_USER_DIR/myagent-disk-backup.service"
+[Unit]
+Description=myAgent Photo Disk Backup (Data to Backup disk)
+
+[Service]
+Type=oneshot
+WorkingDirectory=$PROJECT_ROOT
+ExecStart=$PYTHON_BIN -u tools/disk_backup.py --auto
+Nice=10
+IOSchedulingClass=idle
+StandardOutput=append:$PROJECT_ROOT/logs/disk_backup.log
+StandardError=append:$PROJECT_ROOT/logs/disk_backup.log
+EOF
+
+cat << EOF > "$SYSTEMD_USER_DIR/myagent-disk-backup.timer"
+[Unit]
+Description=Back up myAgent photo disk daily at 05:30
+
+[Timer]
+OnCalendar=*-*-* 05:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+# ─────────────────────────────────────────────
 # systemd 데몬 리로드 및 서비스 활성화
 # ─────────────────────────────────────────────
 systemctl --user daemon-reload
@@ -264,6 +295,11 @@ systemctl --user enable --now myagent-digest.timer
 systemctl --user enable --now myagent-backup.timer
 systemctl --user enable --now myagent-photoscan.timer
 systemctl --user enable --now myagent-drive-backup.timer
+if "$PYTHON_BIN" -c 'import sys; sys.path.insert(0, "'"$PROJECT_ROOT"'/tools"); import disks; sys.exit(not disks.load_backup_config()["path"])'; then
+    systemctl --user enable --now myagent-disk-backup.timer
+else
+    echo "[i] Backup 디스크가 설정되지 않아 사진 디스크 백업은 켜지 않았습니다 (config.json 의 photo_index.backup)"
+fi
 
 echo ""
 # 로그인하지 않아도 부팅 시 서비스가 켜지도록 (실패해도 나머지 설정은 유지)

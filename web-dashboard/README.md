@@ -98,6 +98,13 @@ SSD 용량 막대는 90%부터 노란색, 95%부터 빨간색입니다. Health C
 - **Disk 수명** (Data 디스크): 디스크 관리자(UDisks)가 읽어 둔 SMART 값입니다. 남은 수명 지표가 10% 이하이거나 누적 쓰기가 보증량의 90%를 넘거나 오류가 있으면 "주의"입니다.
 - **사진 날짜**: 최근 7일 동안 들어온 촬영일 없는 사진이 연도를 알 수 없는 폴더에 있고 수정일이 같은 1분 안에 20장 이상 몰려 있으면 "주의"입니다. 복사한 날이 사진 날짜로 쓰인 것이니, `22년도/2211`이나 `2022/11`처럼 연·월이 있는 폴더로 옮기면 그 날짜에서 빠집니다.
 
+## 사진 디스크 백업
+
+`tools/disk_backup.py`가 Data 디스크를 Backup 디스크(`config.json`의 `photo_index.backup`)로 매일 05:30에 복사합니다
+(`myagent-disk-backup.timer`, 로그 `logs/disk_backup.log`). 두 디스크의 UUID가 설정과 맞게 마운트되어 있을 때만 실행합니다.
+Data에서 지우거나 바꾼 파일은 Backup 디스크의 `.backup_deleted/<시각>/`에 30일 보관합니다. 한 번에 2,000개 넘게 지워지거나
+공간이 모자라면 멈추고 텔레그램으로 알립니다. 확인만 하려면 `--dry-run`, 많은 삭제가 맞다면 `--force`를 붙여 실행하세요.
+
 ## Drive 백업과 복원
 
 `tools/drive_backup.py`가 글·비공개 글·DB·글 이미지를 매일 12:30에 Google Drive `[Projects]/myAgent_archive`로 올립니다
