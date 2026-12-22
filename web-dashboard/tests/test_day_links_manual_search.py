@@ -442,5 +442,76 @@ class ManualSearchTemplateTest(unittest.TestCase):
         self.assertIn("<span>위험</span>", html_bad)
 
 
+class ManualAddClosesSearchQuickjsTest(unittest.TestCase):
+    """addManualDayLink: 추가 성공 시 검색 패널을 닫고 검색어·결과를 비우며, 실패 시에는 그대로 둡니다."""
+
+    HARNESS = r"""
+const __els = {
+  dayLinkSearchPanel: { style: { display: '' } },
+  dayLinkAddToggle: { attrs: {}, setAttribute(k, v) { this.attrs[k] = String(v); }, textContent: '닫기' },
+  dayLinkQuery: { value: '제주' },
+  dayLinkSearchResults: { innerHTML: '<p class="day-note-empty">검색 결과 1건</p>' }
+};
+const document = {
+  getElementById(id) { return __els[id] || null; },
+  querySelectorAll() { return []; }
+};
+var dayState = { date: '2026-12-20' };
+var __loadCount = 0;
+var __alerts = [];
+var __linkResult = { ok: true, status: 200 };
+var __linkData = { success: true, item: { post_id: 7 } };
+function alert(msg) { __alerts.push(String(msg)); }
+async function ensureAdmin() { return true; }
+async function adminSend() { return { resp: __linkResult, data: __linkData }; }
+async function loadDayLinks() { __loadCount += 1; }
+var __done = false;
+var __error = null;
+function __flush() { __done = false; __error = null; __loadCount = 0; __alerts = []; }
+"""
+
+    def setUp(self):
+        if quickjs is None:
+            self.skipTest("quickjs 없음")
+        self.ctx = quickjs.Context()
+        src = "\n".join([
+            self.HARNESS,
+            "let dayLinkSearchSeq = 0;",
+            _fn("resetDayLinkSearch"),
+            _fn("setDayLinkSearchRowLinked"),
+            _fn("addManualDayLink"),
+        ])
+        self.ctx.eval(src)
+
+    def _run(self, script):
+        self.ctx.eval("__flush(); " + script + ".then(function(){ __done = true; }, function(e){ __error = String(e); });")
+        for _ in range(100):
+            if not self.ctx.execute_pending_job():
+                break
+        self.assertIsNone(self.ctx.eval("__error"))
+        self.assertTrue(self.ctx.eval("__done"))
+
+    def test_success_closes_panel_and_clears_query_and_results(self):
+        self._run("addManualDayLink(7, { disabled: false, textContent: '+ 추가', isConnected: true })")
+        self.assertEqual(self.ctx.eval("__els.dayLinkSearchPanel.style.display"), "none")
+        self.assertEqual(self.ctx.eval("__els.dayLinkAddToggle.attrs['aria-expanded']"), "false")
+        self.assertEqual(self.ctx.eval("__els.dayLinkAddToggle.textContent"), "+ 글 링크 추가")
+        self.assertEqual(self.ctx.eval("__els.dayLinkQuery.value"), "")
+        self.assertEqual(self.ctx.eval("__els.dayLinkSearchResults.innerHTML"), "")
+        self.assertEqual(self.ctx.eval("__loadCount"), 1)
+        self.assertEqual(self.ctx.eval("__alerts.length"), 0)
+
+    def test_failure_keeps_panel_open_and_query(self):
+        self.ctx.eval("__linkResult = { ok: false, status: 404 }; __linkData = { error: '글을 찾을 수 없습니다' };")
+        btn = "{ disabled: false, textContent: '추가 중…', isConnected: true }"
+        self._run(f"addManualDayLink(7, {btn})")
+        self.assertEqual(self.ctx.eval("__els.dayLinkSearchPanel.style.display"), "")
+        self.assertEqual(self.ctx.eval("__els.dayLinkQuery.value"), "제주")
+        self.assertIn("검색 결과 1건", self.ctx.eval("__els.dayLinkSearchResults.innerHTML"))
+        self.assertEqual(self.ctx.eval("__loadCount"), 0)
+        self.assertEqual(self.ctx.eval("__alerts.length"), 1)
+        self.assertIn("글을 찾을 수 없습니다", self.ctx.eval("__alerts[0]"))
+
+
 if __name__ == "__main__":
     unittest.main()

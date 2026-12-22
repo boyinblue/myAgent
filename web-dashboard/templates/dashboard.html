@@ -7338,6 +7338,7 @@
       if (dayState.date !== date) return;
       setDayLinkSearchRowLinked(postId, true);   // 검색 결과에서 바로 '연결됨'으로
       await loadDayLinks();                       // 그날의 링크 목록 + 달력·하루씩 배지 갱신
+      resetDayLinkSearch();                       // 추가되면 검색창을 닫고 검색어·결과 비우기
     } catch (e) {
       if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = '+ 추가'; }
       alert('❌ 글을 연결하지 못했습니다: ' + (e && e.message ? e.message : e));
