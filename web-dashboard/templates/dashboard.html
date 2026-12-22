@@ -867,6 +867,9 @@
     .day-summary-busy { color: #4f46e5; margin: 0 0 8px; }
     .day-note-text { white-space: pre-wrap; line-height: 1.6; word-break: break-word; margin: 0 0 8px; }
     .day-note-empty { color: #64748b; margin: 0 0 8px; }
+    .diary-draft-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; background: #fefce8; border: 1px solid #fde68a; color: #854d0e; border-radius: 8px; padding: 6px 10px; margin-bottom: 8px; font-size: 13px; }
+    .diary-draft-banner button { padding: 3px 10px; border: 1px solid #eab308; background: #fff; border-radius: 6px; cursor: pointer; font-size: 12px; }
+    .day-note-draft-status { color: #64748b; font-size: 12px; }
     /* 날짜 페이지 '그날의 사진' 빈 상태: 날짜와 안내 문구를 담은 컴팩트 카드 */
     .day-photo-empty { grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; padding: 12px 14px; border: 1px dashed #cbd5e1; border-radius: 10px; background: #f8fafc; text-align: left; }
     .day-photo-empty-icon { flex: none; width: 34px; height: 34px; border-radius: 50%; background: #e2e8f0; display: inline-flex; align-items: center; justify-content: center; font-size: 17px; line-height: 1; }
@@ -4621,6 +4624,8 @@
     // (응답 본문은 readApiJson 이 읽으므로 상태 코드만 봅니다 — 로그인 API 의 비밀번호 틀림 401 은 빼고)
     const url = response.url || '';
     if (response.status === 401 && !url.includes('/api/auth/') && !url.includes('/api/admin/login')) {
+      // 화면을 밀어내기 전에 일기 편집 중이던 글이 있으면 먼저 임시저장해 둡니다 (날아가지 않게)
+      try { persistOpenDiaryDraft(); } catch (e) { /* 무시 */ }
       location.href = '/';
       return;
     }
@@ -6757,7 +6762,15 @@
     const box = document.getElementById('dayNote');
     box.innerHTML = '<p class="day-note-empty">불러오는 중...</p>';
     try {
-      const data = await readApiJson(await fetch(`/api/day-notes/${date}`));
+      const resp = await fetch(`/api/day-notes/${date}`);
+      const data = await readApiJson(resp, { authResync: false });
+      if (resp.status === 401) {
+        if (dayState.date !== date) return;
+        // 로그인이 만료됐어도 바로 화면을 밀어내지 않고 안내만 띄웁니다 (쓰던 초안은 localStorage 에 남아 있음)
+        box.innerHTML = `<p style="color:#b45309;">🔒 로그인이 만료되어 기록을 불러오지 못했어요. 다시 로그인하면 이어서 볼 수 있어요.</p>
+          <button type="button" onclick="location.href='/'">다시 로그인</button>`;
+        return;
+      }
       if (data.error) throw new Error(data.error);
       if (dayState.date !== date) return;
       dayState.note = data.note || '';
@@ -6768,42 +6781,138 @@
     }
   }
 
+  // ---- 📝 일기(그날의 기록) 임시저장 — localStorage 키 diary_draft:<date> ----
+  // 관리자 무활동 타임아웃·서버 재시작으로 로그인 화면에 튕겨도 쓰던 글이 날아가지 않게 입력할 때마다 자동 백업하고,
+  // 다시 들어왔을 때 서버 내용과 다른 초안이 있으면 복원·버리기 배너를 보여 줍니다.
+  const DIARY_DRAFT_PREFIX = 'diary_draft:';
+  const DIARY_DRAFT_USER = {{ (current_user.username if current_user else '') | tojson }};
+  const DIARY_DRAFT_DEBOUNCE_MS = 400;
+  let diaryDraftTimer = null;
+
+  function diaryDraftKey(date) { return `${DIARY_DRAFT_PREFIX}${date}`; }
+
+  function readDiaryDraft(date) {
+    try {
+      const raw = localStorage.getItem(diaryDraftKey(date));
+      if (!raw) return null;
+      const draft = JSON.parse(raw);
+      if (!draft || typeof draft.note !== 'string') return null;
+      // 다른 계정이 같은 브라우저에 남긴 초안은 섞이지 않게 무시합니다
+      if (draft.username && DIARY_DRAFT_USER && draft.username !== DIARY_DRAFT_USER) return null;
+      return draft;
+    } catch (e) { return null; }
+  }
+
+  function writeDiaryDraft(date, note) {
+    try {
+      const text = String(note == null ? '' : note);
+      if (!text.trim() || text.trim() === String(dayState.note || '').trim()) {
+        localStorage.removeItem(diaryDraftKey(date));   // 서버 내용과 같거나 비었으면 초안을 지웁니다
+        return null;
+      }
+      const draft = { note: text, username: DIARY_DRAFT_USER, saved_at: new Date().toISOString() };
+      localStorage.setItem(diaryDraftKey(date), JSON.stringify(draft));
+      return draft;
+    } catch (e) { return null; }   // 저장 공간 부족·사생활 모드 등에서는 조용히 넘어갑니다
+  }
+
+  function clearDiaryDraft(date) {
+    try { localStorage.removeItem(diaryDraftKey(date)); } catch (e) { /* 무시 */ }
+  }
+
+  // 편집 중인 글을 지금 바로 임시저장합니다 (로그인 만료로 화면이 넘어가기 직전에도 불립니다)
+  function persistOpenDiaryDraft() {
+    const input = document.getElementById('dayNoteInput');
+    if (input && dayState.date) writeDiaryDraft(dayState.date, input.value);
+  }
+
+  function diaryDraftBannerHtml(draft, date) {
+    const when = draft && draft.saved_at ? String(draft.saved_at).replace('T', ' ').slice(0, 16) : '';
+    return `<div class="diary-draft-banner" id="diaryDraftBanner" role="status">
+      <span>📝 임시저장된 초안이 있어요${when ? ` (${escapeHtml(when)} 저장)` : ''}.</span>
+      <button type="button" onclick="restoreDiaryDraft('${date}')">복원</button>
+      <button type="button" onclick="discardDiaryDraft('${date}')">버리기</button>
+    </div>`;
+  }
+
+  async function restoreDiaryDraft(date) {
+    const draft = readDiaryDraft(date);
+    if (!draft) { renderDayNote(); return; }
+    await editDayNote(draft.note);
+  }
+
+  function discardDiaryDraft(date) {
+    clearDiaryDraft(date);
+    renderDayNote();
+  }
+
   function renderDayNote() {
-    document.getElementById('dayNote').innerHTML = (dayState.note
+    const date = dayState.date;
+    const draft = readDiaryDraft(date);
+    const draftNote = draft ? String(draft.note || '').trim() : '';
+    const showDraft = !!draftNote && draftNote !== String(dayState.note || '').trim();
+    document.getElementById('dayNote').innerHTML = (showDraft ? diaryDraftBannerHtml(draft, date) : '') + (dayState.note
       ? `<p class="day-note-text">${escapeHtml(dayState.note)}</p>`
       : '<p class="day-note-empty">아직 이 날의 기록이 없습니다.</p>') +
       `<button type="button" onclick="editDayNote()">✏️ ${dayState.note ? '고치기' : '기록 쓰기'}</button>` +
       (dayState.noteUpdated ? ` <span style="color:#94a3b8;font-size:12px;">${escapeHtml(dayState.noteUpdated.replace('T', ' ').slice(0, 16))} 저장</span>` : '');
   }
 
-  async function editDayNote() {
+  async function editDayNote(prefill = null) {
     if (!(await ensureAdmin('그날의 기록을 쓰려면 관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.'))) return;   // 로그인 전이면 관리자 로그인 창부터 띄웁니다 (로그인하면 그대로 편집을 엽니다)
+    const date = dayState.date;
+    const current = typeof prefill === 'string' ? prefill : (dayState.note || '');
     document.getElementById('dayNote').innerHTML = `<div class="day-note-edit">
-      <textarea id="dayNoteInput" maxlength="20000" placeholder="이 날 있었던 일, 생각, 메모">${escapeHtml(dayState.note)}</textarea>
-      <div style="display:flex;gap:6px;margin-top:6px;">
+      <textarea id="dayNoteInput" maxlength="20000" placeholder="이 날 있었던 일, 생각, 메모">${escapeHtml(current)}</textarea>
+      <div style="display:flex;gap:6px;margin-top:6px;align-items:center;flex-wrap:wrap;">
         <button type="button" id="dayNoteSave" onclick="saveDayNote()">💾 저장</button>
         <button type="button" onclick="renderDayNote()">취소</button>
+        <span id="dayNoteDraftStatus" class="day-note-draft-status" role="status" aria-live="polite"></span>
       </div></div>`;
-    document.getElementById('dayNoteInput').focus();
+    const input = document.getElementById('dayNoteInput');
+    input.addEventListener('input', () => {
+      const status = document.getElementById('dayNoteDraftStatus');
+      if (status) status.textContent = '입력 중…';
+      clearTimeout(diaryDraftTimer);
+      diaryDraftTimer = setTimeout(() => {
+        const draft = writeDiaryDraft(date, input.value);
+        const el = document.getElementById('dayNoteDraftStatus');
+        if (el) el.textContent = draft ? `📝 임시저장됨 ${new Date().toTimeString().slice(0, 5)}` : '';
+      }, DIARY_DRAFT_DEBOUNCE_MS);
+    });
+    input.focus();
   }
 
   async function saveDayNote() {
     const date = dayState.date;
+    const input = document.getElementById('dayNoteInput');
     const btn = document.getElementById('dayNoteSave');
+    const note = input ? input.value : '';
     btn.disabled = true;
     try {
       const { resp, data } = await adminSend(`/api/day-notes/${date}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ note: document.getElementById('dayNoteInput').value }) });
+        body: JSON.stringify({ note }) });
+      if (resp.status === 401) {
+        // 로그인이 만료되어 저장하지 못했어요 — 화면을 밀어내지 않고 쓰던 글을 먼저 임시저장해 둔 뒤 안내합니다
+        writeDiaryDraft(date, note);
+        const status = document.getElementById('dayNoteDraftStatus');
+        if (status) status.textContent = '⚠️ 로그인이 만료되어 서버에 저장하지 못했어요. 쓰신 내용은 이 기기에 임시 저장해 두었어요. 다시 로그인한 뒤 복원해 이어서 쓰세요.';
+        if (btn) btn.disabled = false;
+        return;
+      }
       if (!resp.ok) throw new Error(data.error || resp.status);
+      clearDiaryDraft(date);
       if (dayState.date !== date) return;
       dayState.note = data.note || '';
       dayState.noteUpdated = data.updated_at;
       renderDayNote();
     } catch (e) {
+      writeDiaryDraft(date, note);   // 실패해도 쓰던 글은 이 기기에 임시 저장
       alert('❌ 저장하지 못했습니다: ' + e.message);
-      btn.disabled = false;
+      if (btn) btn.disabled = false;
     }
   }
+  window.addEventListener('beforeunload', persistOpenDiaryDraft);
 
   // ---- 그날의 요약(AI): 그날 사진들(민감 사진 제외)의 AI 설명·태그·시각·위치를 모아 만든 하루 요약 ----
   // 저장된 요약 읽기는 로그인한 사람 모두, 생성·갱신은 관리자(ensurePhotoAdmin → 로그인 창) 입니다

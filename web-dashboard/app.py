@@ -81,6 +81,10 @@ app.secret_key = load_flask_secret_key()
 # 세션 쿠키는 httpOnly·SameSite 로만 보내고 비밀번호는 절대 쿠키·저장소에 넣지 않습니다.
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+# 로그인 유지: 브라우저를 닫아도 세션이 바로 사라지지 않게 영속 쿠키(30일)로 보냅니다.
+# (관리자 권한은 예전처럼 ADMIN_TIMEOUT_SECONDS 무활동 타임아웃으로 따로 풀립니다 — 보안 정책 그대로)
+SESSION_LIFETIME_DAYS = 30
+app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(days=SESSION_LIFETIME_DAYS)
 _thumbnail_refresh_cache = {}
 _admin_login_failures: dict[str, list[float]] = {}
 _admin_login_locked_until: dict[str, float] = {}
@@ -900,6 +904,8 @@ def _apply_login_session(user):
     session.clear()
     if token:
         session['token'] = token
+    # 브라우저를 닫거나 서비스가 재시작돼도(같은 SECRET_KEY) 로그인이 유지되도록 영속 세션으로
+    session.permanent = True
     session['authenticated'] = True
     session['user_id'] = user.get('id')
     session['username'] = user['username']
