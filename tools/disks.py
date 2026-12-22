@@ -246,7 +246,9 @@ def _block_disk_name(device):
 
 def media_type(device, sys_block=None):
     """디스크 매체 종류: 'SD' | 'NVMe' | 'SSD' | 'HDD' | None.
-    mmcblk*→SD, nvme*→NVMe, 그 밖의 sd/hd/vd/xvd 는 /sys/block/<disk>/queue/rotational (0=SSD, 1=HDD).
+    mmcblk*→SD, nvme*→NVMe, sd/hd/vd/xvd 는 /sys/block/<disk>/removable 이 1 이면 USB 카드리더기(SD 카드),
+    아니면 /sys/block/<disk>/queue/rotational (0=SSD, 1=HDD).
+    USB 외장 HDD(MyPassport 등)는 removable=0 이라 rotational 값대로 HDD 가 됩니다.
     확인할 수 없으면 None — 추측하지 않습니다."""
     disk = _block_disk_name(device)
     if not disk:
@@ -256,6 +258,12 @@ def media_type(device, sys_block=None):
     if disk.startswith("nvme"):
         return "NVMe"
     base = Path(sys_block) if sys_block is not None else Path(SYS_BLOCK)
+    try:
+        removable = (base / disk / "removable").read_text(encoding="utf-8").strip()
+    except OSError:
+        removable = ""
+    if removable == "1":   # USB microSD 카드리더기는 sd* + ROTA=1 로 잡히므로 removable 을 먼저 봅니다
+        return "SD"
     try:
         rotational = (base / disk / "queue" / "rotational").read_text(encoding="utf-8").strip()
     except OSError:

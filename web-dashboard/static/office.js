@@ -219,6 +219,14 @@ async function toggleUploads(paused) {
 storageList.addEventListener('click', async (event) => {
   const pauseButton = event.target.closest('button[data-uploads-pause]');
   if (pauseButton) { toggleUploads(pauseButton.dataset.uploadsPause === '1'); return; }
+  const trigger = event.target.closest('.disk-activity-trigger');
+  if (trigger) {
+    event.preventDefault();
+    const triggerPath = trigger.dataset.diskPath;
+    if (diskPop.pinned && diskPop.path === triggerPath) closeDiskPop(true);
+    else openDiskPop(triggerPath, trigger.dataset.diskLabel, true, trigger);
+    return;
+  }
   const button = event.target.closest('button[data-disk]');
   if (!button || diskBusy) return;
   const { disk, action } = button.dataset;
@@ -258,19 +266,77 @@ function renderStorage(storage) {
     const usbTitle = s.usb ? ` title="현재 연결 속도 ${s.usb.mbps >= 1000 ? `${s.usb.mbps / 1000}Gbps` : `${s.usb.mbps}Mbps`}"` : '';
     const badge = diskMediaBadge(s.media_type, s.media_label);
     const name = `${escapeHtml(s.label || s.name)} ${badge ? `${badge} ` : ''}<small${usbTitle}>${DISK_STATES[s.state] || ''}${escapeHtml(usb)}</small>`;
+    const attrs = diskLineAttrs(s);
     if (s.role === 'backup' && !s.configured) {
-      return `<li><div class="storage-line"><b>${name}</b><span>디스크를 준비하면 설정(config.json의 photo_index.backup.path)에 경로를 적어 주세요</span></div></li>`;
+      return `<li><div${attrs}><b>${name}</b><span>디스크를 준비하면 설정(config.json의 photo_index.backup.path)에 경로를 적어 주세요</span></div></li>`;
     }
     if (!s.connected || !s.total) {
-      return `<li><div class="storage-line"><b>${name}</b><span>${s.connected ? '용량은 켜지면 표시됩니다' : ''}</span></div>${diskButtons(s)}</li>`;
+      return `<li><div${attrs}><b>${name}</b><span>${s.connected ? '용량은 켜지면 표시됩니다' : ''}</span></div>${diskButtons(s)}</li>`;
     }
     const percent = Math.round((s.used / s.total) * 100);
     const level = percent >= 95 ? 'full' : percent >= 90 ? 'high' : '';
     return `<li>
-      <div class="storage-line"><b>${name}</b><span><strong>${gb(s.free)}</strong> 남음 · ${gb(s.used)} / ${gb(s.total)} 사용 (${percent}%)</span></div>
+      <div${attrs}><b>${name}</b><span><strong>${gb(s.free)}</strong> 남음 · ${gb(s.used)} / ${gb(s.total)} 사용 (${percent}%)</span></div>
       <div class="storage-bar ${level}" role="img" aria-label="${percent}% 사용"><i style="width:${percent}%"></i></div>${diskButtons(s)}</li>`;
   }).join('') || '<li class="home-empty">등록된 디스크가 없습니다.</li>';
   storageList.insertAdjacentHTML('beforeend', uploadsRow());
+  if (typeof window !== 'undefined' && typeof window.onOfficeStorageRendered === 'function') window.onOfficeStorageRendered();
+}
+
+// 디스크 줄에 붙는 속성: 클릭·호버·포커스로 지금 하는 작업 팝오버를 엽니다 (관리자 전용 영역). path 가 없으면 일반 줄.
+function diskLineAttrs(s) {
+  if (!s || !s.path) return ' class="storage-line"';
+  const label = s.label || s.name || s.path;
+  return ` class="storage-line disk-activity-trigger" data-disk-path="${escapeHtml(s.path)}"`
+    + ` data-disk-label="${escapeHtml(label)}" data-disk-name="${escapeHtml(s.name || '')}"`
+    + ` tabindex="0" role="button" aria-haspopup="dialog" aria-expanded="false"`
+    + ` aria-label="${escapeHtml(label)} 지금 하는 작업 보기"`
+    + ` title="클릭하거나 마우스를 올리면 지금 하는 작업을 봅니다"`;
+}
+
+function formatDiskBps(bytes) {
+  if (bytes === null || bytes === undefined || bytes === '') return '—';
+  const n = Number(bytes);
+  if (!isFinite(n) || n < 0) return '—';
+  if (n >= 1024 * 1024 * 1024) return `${(n / 1024 / 1024 / 1024).toFixed(1)} GB/s`;
+  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB/s`;
+  if (n >= 1024) return `${(n / 1024).toFixed(0)} KB/s`;
+  return `${Math.round(n)} B/s`;
+}
+
+// GET /api/disks/activity 응답을 팝오버 내용(HTML)으로 그립니다.
+function diskActivityHtml(a) {
+  const label = a.label || a.name || '';
+  const status = a.status || 'idle';
+  const statusLabel = a.status_label || (status === 'busy' ? '읽기·쓰기 중' : status === 'sleep' ? '절전' : '유휴');
+  const badge = diskMediaBadge(a.media_type, a.media_label);
+  const sleep = Boolean(a.sleeping) || status === 'sleep';
+  const jobs = Array.isArray(a.jobs) ? a.jobs : [];
+  const procs = Array.isArray(a.processes) ? a.processes : [];
+  const jobHtml = jobs.length
+    ? `<ul class="disk-act-list">${jobs.map((j) => `<li><b>${escapeHtml(j.label || j.key || '작업')}</b>${j.detail ? `<span>${escapeHtml(j.detail)}</span>` : ''}</li>`).join('')}</ul>`
+    : '<p class="disk-act-none">진행 중인 작업 없음</p>';
+  const procHtml = procs.length
+    ? `<ul class="disk-act-procs">${procs.map((p) => `<li><b>${escapeHtml(p.role || p.name || '프로세스')}</b>`
+      + `<span class="disk-act-proc-meta">${escapeHtml(p.name || '')}${p.pid ? ` · PID ${escapeHtml(p.pid)}` : ''} · 파일 ${escapeHtml(p.open_files ?? 0)}개</span>`
+      + `${Array.isArray(p.examples) && p.examples.length ? `<code>${escapeHtml(p.examples.join(', '))}</code>` : ''}</li>`).join('')}</ul>`
+    : '<p class="disk-act-none">디스크를 열어 둔 프로세스 없음</p>';
+  const rate = sleep ? '' : (`<div class="disk-act-rate"><span>↓ ${formatDiskBps(a.read_bps)}</span>`
+    + `<span>↑ ${formatDiskBps(a.write_bps)}</span><span>진행 중 I/O ${escapeHtml(a.in_flight ?? 0)}</span></div>`);
+  const msg = sleep
+    ? `<p class="disk-act-msg">${escapeHtml(a.message || '절전 / 미연결 — 깨우지 않음')}</p>`
+    : (a.message ? `<p class="disk-act-msg">${escapeHtml(a.message)}</p>` : '');
+  const sampled = a.sampled_at ? String(a.sampled_at).slice(11, 19) : '';
+  return `
+    <div class="disk-act-head">
+      <b>${escapeHtml(label)}</b>${badge ? ` ${badge}` : ''}
+      <span class="disk-act-status ${escapeHtml(status)}">${escapeHtml(statusLabel)}</span>
+      <button type="button" class="disk-act-close" data-disk-activity-close="1" aria-label="닫기" title="닫기 (Esc)">✕</button>
+    </div>
+    ${rate}${msg}
+    ${sleep ? '' : `<section class="disk-act-section"><h5>지금 하는 작업</h5>${jobHtml}</section>
+    <section class="disk-act-section"><h5>디스크를 열어 둔 프로세스</h5>${procHtml}</section>`}
+    <div class="disk-act-foot"><button type="button" data-disk-activity-refresh="1">🔄 새로고침</button>${sampled ? `<span>${escapeHtml(sampled)} 기준</span>` : ''}</div>`;
 }
 
 async function callStaff(key, name, afterLogin = false) {
@@ -337,6 +403,222 @@ if (attendance) {
     if (chip) openStaffReport(chip.dataset.report);
   });
 }
+
+// ---------------------------------------------------------------- 디스크 지금 하는 작업 팝오버
+// 디스크 줄(.storage-line)에 호버·포커스하면 미리보기, 클릭하면 고정 열림(다시 클릭·바깥 클릭·Esc 로 닫음).
+// 모바일(390px)에서는 탭하면 열리고 화면 안에 맞춰 그립니다. 열려 있는 동안 3초마다 실시간으로 갱신합니다.
+const DISK_ACTIVITY_POLL_MS = 3000;
+const diskPop = { path: null, label: '', pinned: false, data: null, loading: false, error: '', seq: 0 };
+let diskPopEl = null;
+let diskPopHideTimer = null;
+let diskPopPollTimer = null;
+let diskPopAnchor = null;
+
+function ensureDiskPop() {
+  if (diskPopEl) return diskPopEl;
+  diskPopEl = document.createElement('div');
+  diskPopEl.className = 'disk-activity-pop';
+  diskPopEl.setAttribute('role', 'dialog');
+  diskPopEl.setAttribute('aria-label', '디스크 지금 하는 작업');
+  diskPopEl.hidden = true;
+  diskPopEl.addEventListener('mouseenter', () => { clearTimeout(diskPopHideTimer); });
+  diskPopEl.addEventListener('mouseleave', () => { if (!diskPop.pinned) scheduleDiskPopHide(180); });
+  diskPopEl.addEventListener('click', (ev) => {
+    if (ev.target.closest('[data-disk-activity-refresh]')) { ev.stopPropagation(); loadDiskActivity(diskPop.path, false); return; }
+    if (ev.target.closest('[data-disk-activity-close]')) { closeDiskPop(true); }
+  });
+  document.body.appendChild(diskPopEl);
+  return diskPopEl;
+}
+
+function diskTriggerFor(path) {
+  if (!path || typeof CSS === 'undefined' || !CSS.escape) return null;
+  try {
+    return storageList.querySelector(`.disk-activity-trigger[data-disk-path="${CSS.escape(path)}"]`);
+  } catch (e) {
+    return null;
+  }
+}
+
+function updateDiskPopAria() {
+  storageList.querySelectorAll('.disk-activity-trigger').forEach((el) => {
+    const open = Boolean(diskPopEl && !diskPopEl.hidden && diskPop.path === el.dataset.diskPath);
+    el.setAttribute('aria-expanded', String(open));
+  });
+}
+
+// 앵커(디스크 줄) 아래에 띄우고 화면 밖으로 넘치면 위로 올리거나 화면 안으로 맞춥니다.
+function positionDiskPop() {
+  const el = ensureDiskPop();
+  const anchor = diskTriggerFor(diskPop.path) || diskPopAnchor;
+  if (!anchor) return;
+  const vw = window.innerWidth || document.documentElement.clientWidth || 390;
+  const vh = window.innerHeight || document.documentElement.clientHeight || 640;
+  const margin = 8;
+  const width = vw <= 480 ? Math.max(240, vw - margin * 2) : Math.min(360, Math.max(260, vw - margin * 2));
+  const rect = anchor.getBoundingClientRect();
+  el.style.width = `${width}px`;
+  el.style.maxHeight = `${Math.max(180, vh - margin * 2)}px`;
+  const left = Math.min(Math.max(margin, rect.left), Math.max(margin, vw - width - margin));
+  el.style.left = `${Math.round(left)}px`;
+  el.style.top = '0px';
+  const h = el.offsetHeight || 260;
+  let top = rect.bottom + 6;
+  if (top + h > vh - margin) {
+    const above = rect.top - h - 6;
+    top = above >= margin ? above : Math.max(margin, vh - h - margin);
+  }
+  el.style.top = `${Math.round(top)}px`;
+}
+
+function renderDiskPop() {
+  const el = ensureDiskPop();
+  if (!diskPop.path) return;
+  if (diskPop.data) {
+    el.innerHTML = diskActivityHtml(diskPop.data);
+  } else if (diskPop.error) {
+    el.innerHTML = `<div class="disk-act-head"><b>${escapeHtml(diskPop.label || '')}</b>`
+      + `<span class="disk-act-status sleep">상태 없음</span>`
+      + `<button type="button" class="disk-act-close" data-disk-activity-close="1" aria-label="닫기">✕</button></div>`
+      + `<p class="disk-act-msg">${escapeHtml(diskPop.error)}</p>`
+      + '<div class="disk-act-foot"><button type="button" data-disk-activity-refresh="1">🔄 새로고침</button></div>';
+  } else {
+    el.innerHTML = `<div class="disk-act-head"><b>${escapeHtml(diskPop.label || '')}</b></div>`
+      + '<p class="disk-act-msg">지금 상태를 읽는 중...</p>';
+  }
+  el.hidden = false;
+}
+
+function startDiskPopPoll(path) {
+  clearInterval(diskPopPollTimer);
+  diskPopPollTimer = setInterval(() => {
+    if (!diskPopEl || diskPopEl.hidden || document.hidden || diskPop.path !== path) return;
+    loadDiskActivity(path, true);
+  }, DISK_ACTIVITY_POLL_MS);
+}
+
+function stopDiskPopPoll() {
+  clearInterval(diskPopPollTimer);
+  diskPopPollTimer = null;
+}
+
+function scheduleDiskPopHide(ms) {
+  clearTimeout(diskPopHideTimer);
+  diskPopHideTimer = setTimeout(() => { if (!diskPop.pinned) closeDiskPop(false); }, ms);
+}
+
+function openDiskPop(path, label, pinned, anchorEl) {
+  if (!path) return;
+  clearTimeout(diskPopHideTimer);
+  ensureDiskPop();
+  const same = diskPop.path === path;
+  diskPop.path = path;
+  diskPop.label = label || '';
+  if (pinned) diskPop.pinned = true;
+  else if (!same) diskPop.pinned = false;
+  if (anchorEl) diskPopAnchor = anchorEl;
+  if (!same) { diskPop.data = null; diskPop.error = ''; diskPop.loading = false; }
+  diskPopEl.hidden = false;
+  renderDiskPop();
+  positionDiskPop();
+  updateDiskPopAria();
+  if (!same || !diskPop.data) loadDiskActivity(path, true);
+  startDiskPopPoll(path);
+}
+
+function closeDiskPop(force) {
+  if (diskPop.pinned && !force) return;
+  clearTimeout(diskPopHideTimer);
+  stopDiskPopPoll();
+  diskPop.path = null;
+  diskPop.pinned = false;
+  diskPop.data = null;
+  diskPop.error = '';
+  diskPop.loading = false;
+  diskPop.seq += 1;
+  if (diskPopEl) diskPopEl.hidden = true;
+  updateDiskPopAria();
+}
+
+async function loadDiskActivity(path, silent) {
+  if (!path) return;
+  if (!silent) { diskPop.loading = true; diskPop.error = ''; }
+  const seq = ++diskPop.seq;
+  try {
+    const resp = await fetch(`/api/disks/activity?path=${encodeURIComponent(path)}`, { cache: 'no-store' });
+    const data = await resp.json().catch(() => ({}));
+    if (seq !== diskPop.seq || diskPop.path !== path) return;
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    diskPop.data = data;
+    diskPop.error = '';
+    diskPop.loading = false;
+    renderDiskPop();
+    positionDiskPop();
+  } catch (e) {
+    if (seq !== diskPop.seq || diskPop.path !== path) return;
+    diskPop.loading = false;
+    if (!diskPop.data) diskPop.error = e.message || '상태를 불러오지 못했습니다';
+    renderDiskPop();
+    positionDiskPop();
+  }
+}
+
+function diskTriggerFrom(ev) {
+  return ev.target && ev.target.closest ? ev.target.closest('.disk-activity-trigger') : null;
+}
+
+storageList.addEventListener('mouseover', (ev) => {
+  const trigger = diskTriggerFrom(ev);
+  if (!trigger || diskPop.pinned) return;
+  const p = trigger.dataset.diskPath;
+  if (diskPop.path === p && diskPopEl && !diskPopEl.hidden) return;
+  openDiskPop(p, trigger.dataset.diskLabel, false, trigger);
+});
+storageList.addEventListener('mouseout', (ev) => {
+  const trigger = diskTriggerFrom(ev);
+  if (!trigger || diskPop.pinned || diskPop.path !== trigger.dataset.diskPath) return;
+  if (ev.relatedTarget && diskPopEl && diskPopEl.contains(ev.relatedTarget)) return;
+  scheduleDiskPopHide(220);
+});
+storageList.addEventListener('focusin', (ev) => {
+  const trigger = diskTriggerFrom(ev);
+  if (trigger && !diskPop.pinned) openDiskPop(trigger.dataset.diskPath, trigger.dataset.diskLabel, false, trigger);
+});
+storageList.addEventListener('focusout', (ev) => {
+  const trigger = diskTriggerFrom(ev);
+  if (!trigger || diskPop.pinned || diskPop.path !== trigger.dataset.diskPath) return;
+  if (ev.relatedTarget && diskPopEl && diskPopEl.contains(ev.relatedTarget)) return;
+  scheduleDiskPopHide(220);
+});
+storageList.addEventListener('keydown', (ev) => {
+  const trigger = diskTriggerFrom(ev);
+  if (!trigger) return;
+  if (ev.key === 'Enter' || ev.key === ' ') {
+    ev.preventDefault();
+    const triggerPath = trigger.dataset.diskPath;
+    if (diskPop.pinned && diskPop.path === triggerPath) closeDiskPop(true);
+    else openDiskPop(triggerPath, trigger.dataset.diskLabel, true, trigger);
+  } else if (ev.key === 'Escape' && diskPop.path) {
+    ev.preventDefault();
+    closeDiskPop(true);
+  }
+});
+
+document.addEventListener('click', (ev) => {
+  if (!diskPop.path || !diskPopEl || diskPopEl.hidden) return;
+  if (ev.target.closest && (ev.target.closest('.disk-activity-trigger') || diskPopEl.contains(ev.target))) return;
+  closeDiskPop(true);
+});
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape' && diskPop.path) { ev.preventDefault(); closeDiskPop(true); }
+});
+window.addEventListener('resize', () => { if (diskPopEl && !diskPopEl.hidden) positionDiskPop(); });
+window.addEventListener('scroll', () => { if (diskPopEl && !diskPopEl.hidden) positionDiskPop(); }, true);
+window.onOfficeStorageRendered = function () {
+  if (!diskPop.path) return;
+  updateDiskPopAria();
+  if (diskPopEl && !diskPopEl.hidden) positionDiskPop();
+};
 
 // ---------------------------------------------------------------- 업무 보고 팝업
 // 직원(3D 책상·목록 이름)을 누르면 바로 부르지 않고, 지금 하고 있는 일을 보고하는 팝업을 띄웁니다.

@@ -228,8 +228,8 @@ def disk_label(m, index):
 def _usage(m, index=0):
     """사진 매체(Data 디스크)의 용량. 연결되지 않았으면 SD카드의 용량을 잘못 보여주지 않도록 비워 둡니다."""
     info = {"name": m.get("name") or "SSD", "label": disk_label(m, index), "role": "data",
-            "connected": pix.check_medium(m)[0], "total": None, "used": None, "free": None,
-            "media_type": None, "media_label": None}
+            "path": m.get("path") or "", "connected": pix.check_medium(m)[0],
+            "total": None, "used": None, "free": None, "media_type": None, "media_label": None}
     info["state"], mount = disks.state(m)
     info["auto"] = mount["auto"]   # 안 쓰면 저절로 꺼지는 디스크
     info["usb"] = disks.usb_link(m)
@@ -248,6 +248,7 @@ def _backup_usage(b, name="Backup"):
     여기서는 연결 상태와 용량만 보여 줍니다. 실제 복사는 tools/disk_backup.py 가 매일 합니다."""
     b = {**(b or {}), "name": name}   # name: 저절로 꺼지는 디스크의 용량을 저장해 두는 이름 (disks.usage)
     info = {"name": name, "label": (b.get("label") or "").strip() or name, "role": "backup",
+            "path": (b.get("path") or "").strip(),
             "configured": bool((b.get("path") or "").strip()), "connected": False,
             "state": "unset", "auto": False, "total": None, "used": None, "free": None,
             "media_type": None, "media_label": None}
@@ -351,6 +352,354 @@ def api_disk_control():
         invalidate_disk_cache()
         photos.forget_mounts()
     return jsonify({"success": True, "state": disks.state(m)[0]})
+
+
+# ---------------------------------------------------------------- 디스크 지금 하는 작업
+# 디스크 줄을 클릭·호버하면 그 디스크에서 지금 어떤 작업·프로세스가 읽고 쓰는지 보여 줍니다.
+# /proc/diskstats · /proc/<pid>/fd(os.readlink) · /sys · 파일 잠금만 읽고,
+# 마운트 경로 아래 파일을 stat/ls/find 하지 않으므로 절전 중인 MyPassport 같은 HDD 도 깨우지 않습니다.
+
+DISKSTATS_PATH = "/proc/diskstats"
+PROC_ROOT = "/proc"
+DISK_ACTIVITY_MAX_PROCESSES = 10
+DISK_ACTIVITY_MAX_EXAMPLES = 2
+DISK_ACTIVITY_MIN_DELTA = 0.2      # 이보다 짧은 간격의 재요청은 직전에 계산한 속도를 그대로 씁니다
+DISK_ACTIVITY_SECTOR_BYTES = 512   # /proc/diskstats 의 섹터 단위(항상 512바이트)
+SLEEP_ACTIVITY_MESSAGE = "절전 / 미연결 — 깨우지 않음"
+
+_activity_samples = {}
+_activity_samples_lock = threading.Lock()
+
+_PROCESS_ROLES = (
+    ("photo_index.py", "사진 색인"),
+    ("photo_ai.py", "AI 사진 분석"),
+    ("photo_stt.py", "음성 인식"),
+    ("photo_faces.py", "얼굴 스캔"),
+    ("disk_backup.py", "SD카드 백업"),
+    ("drive_backup.py", "Drive 백업"),
+    ("iphone-usb-sync", "아이폰 USB 복사"),
+    ("ifuse", "아이폰 USB 마운트"),
+    ("ffmpeg", "동영상 변환"),
+    ("ffprobe", "동영상 확인"),
+    ("rsync", "파일 복사"),
+    ("smbd", "삼바 공유"),
+    ("nmbd", "삼바 공유"),
+    ("myagent-dashboard", "대시보드"),
+    ("app.py", "대시보드"),
+)
+
+
+def reset_disk_activity_cache():
+    """디스크 I/O 속도 샘플 캐시를 비웁니다 (테스트용)."""
+    with _activity_samples_lock:
+        _activity_samples.clear()
+
+
+def _clean_mount_path(value):
+    text = str(value or "").strip()
+    if not text.startswith("/") or "\x00" in text:
+        return ""
+    return text.rstrip("/")
+
+
+def disk_targets():
+    """활동을 볼 수 있는 설정된 디스크 목록 (사진 매체 + Backup + MyPassport).
+    config.json 만 읽고 마운트 경로에는 접근하지 않습니다."""
+    targets, seen = [], set()
+    try:
+        media = pix.load_config().get("media") or []
+    except Exception:
+        media = []
+    for i, m in enumerate(media):
+        if not isinstance(m, dict):
+            continue
+        path = _clean_mount_path(m.get("path"))
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        targets.append({"name": m.get("name") or "SSD", "label": disk_label(m, i), "role": "data",
+                        "path": path, "fs_uuid": (m.get("fs_uuid") or "").strip()})
+    for name, getter in (("Backup", disks.load_backup_config), ("MyPassport", disks.load_backup2_config)):
+        try:
+            b = getter() or {}
+        except Exception:
+            b = {}
+        path = _clean_mount_path(b.get("path"))
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        targets.append({"name": name, "label": (b.get("label") or "").strip() or name, "role": "backup",
+                        "path": path, "fs_uuid": (b.get("fs_uuid") or "").strip()})
+    return targets
+
+
+def parse_diskstats(text):
+    """{디바이스 이름: {reads, sectors_read, writes, sectors_written, in_flight, io_ticks}} — /proc/diskstats 해석."""
+    rows = {}
+    for line in str(text or "").splitlines():
+        parts = line.split()
+        if len(parts) < 14:
+            continue
+        try:
+            rows[parts[2]] = {
+                "reads": int(parts[3]), "sectors_read": int(parts[5]),
+                "writes": int(parts[7]), "sectors_written": int(parts[9]),
+                "in_flight": int(parts[11]), "io_ticks": int(parts[12]),
+            }
+        except ValueError:
+            continue
+    return rows
+
+
+def _diskstats_row(rows, device):
+    """마운트된 파티션(/dev/sda1)의 부모 디스크(sda) 집계를 우선 씁니다. 없으면 파티션 행을 씁니다."""
+    base = os.path.basename(str(device or ""))
+    parent = disks._block_disk_name(device) if device else None
+    for name in (parent, base):
+        if name and name in rows:
+            return name, rows[name]
+    return None, None
+
+
+def read_diskstats(device, path=None):
+    try:
+        text = Path(path or DISKSTATS_PATH).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None, None
+    return _diskstats_row(parse_diskstats(text), device)
+
+
+def _disk_rate(key, row, now=None):
+    """직전 샘플과의 차이로 읽기/쓰기 bytes/s 를 계산합니다 (짧은 간격이면 이전 값을 재사용)."""
+    now = time.time() if now is None else now
+    with _activity_samples_lock:
+        prev = _activity_samples.get(key)
+        if prev is not None and 0 <= now - prev["at"] < DISK_ACTIVITY_MIN_DELTA:
+            return {"read_bps": prev.get("read_bps"), "write_bps": prev.get("write_bps"),
+                    "io_active": bool(prev.get("io_active"))}
+        if prev is None or now <= prev["at"]:
+            _activity_samples[key] = {"at": now, **row, "read_bps": None, "write_bps": None, "io_active": False}
+            return {"read_bps": None, "write_bps": None, "io_active": False}
+        elapsed = now - prev["at"]
+        d_read = max(0, row["sectors_read"] - prev["sectors_read"])
+        d_write = max(0, row["sectors_written"] - prev["sectors_written"])
+        read_bps = int(d_read * DISK_ACTIVITY_SECTOR_BYTES / elapsed)
+        write_bps = int(d_write * DISK_ACTIVITY_SECTOR_BYTES / elapsed)
+        io_active = row["io_ticks"] > prev["io_ticks"]
+        _activity_samples[key] = {"at": now, **row, "read_bps": read_bps, "write_bps": write_bps, "io_active": io_active}
+        return {"read_bps": read_bps, "write_bps": write_bps, "io_active": io_active}
+
+
+def _proc_cmdline(pid, proc_root=None):
+    try:
+        raw = Path(proc_root or PROC_ROOT, str(pid), "cmdline").read_bytes()
+    except OSError:
+        return []
+    return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+
+
+def _proc_comm(pid, proc_root=None):
+    try:
+        return Path(proc_root or PROC_ROOT, str(pid), "comm").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def _process_role(name, cmdline):
+    joined = " ".join(cmdline).lower()
+    for needle, role in _PROCESS_ROLES:
+        if needle.lower() in joined:
+            return role
+    return name or "프로세스"
+
+
+def scan_open_processes(mount_path, proc_root=None, limit=DISK_ACTIVITY_MAX_PROCESSES):
+    """마운트 경로 아래 파일을 열어 둔 프로세스 목록. /proc/<pid>/fd 의 readlink 만 읽습니다
+    (마운트 경로의 파일시스템은 건드리지 않음 — 디스크를 깨우지 않습니다). 권한 없는 PID 는 조용히 건너뜁니다."""
+    root = _clean_mount_path(mount_path)
+    if not root:
+        return []
+    proc_root = proc_root or PROC_ROOT
+    prefix = root + "/"
+    found = []
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        fd_dir = os.path.join(proc_root, entry, "fd")
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue   # 권한 없는 프로세스(PID)는 조용히 건너뜁니다
+        files = []
+        for fd in fds:
+            try:
+                target = os.readlink(os.path.join(fd_dir, fd))
+            except OSError:
+                continue
+            if target.startswith(prefix):
+                files.append(target)
+        if not files:
+            continue
+        pid = int(entry)
+        cmdline = _proc_cmdline(pid, proc_root)
+        name = _proc_comm(pid, proc_root) or (os.path.basename(cmdline[0]) if cmdline else f"pid {pid}")
+        examples = []
+        for target in sorted(files)[:DISK_ACTIVITY_MAX_EXAMPLES]:
+            examples.append(target[len(prefix):] if target.startswith(prefix) else os.path.basename(target))
+        found.append({"pid": pid, "name": name, "role": _process_role(name, cmdline),
+                      "open_files": len(files), "examples": examples})
+    found.sort(key=lambda p: (-p["open_files"], p["pid"]))
+    return found[:limit]
+
+
+def _disk_backup_detail(info):
+    if not isinstance(info, dict):
+        return ""
+    second = info.get("second") if isinstance(info.get("second"), dict) else {}
+    if second.get("state") == "running":
+        return "Backup → MyPassport 2차 백업"
+    return "사진 디스크 → SD카드 복사"
+
+
+def _active_jobs(targets=None):
+    """지금 돌고 있는 알려진 작업 목록. 각 항목: {"key", "label", "detail", "paths"(영향받는 마운트 경로)}."""
+    targets = disk_targets() if targets is None else targets
+    data_paths = [t["path"] for t in targets if t.get("role") == "data"]
+    backup_paths = [t["path"] for t in targets if t.get("role") == "backup"]
+    jobs = []
+
+    def locked(path):
+        try:
+            return _is_locked(path, lambda: False)
+        except Exception:
+            return False
+
+    if locked(pix.SCAN_LOCK):
+        jobs.append({"key": "photo_scan", "label": "📸 사진 스캔 중",
+                     "detail": _progress(pix.SCAN_LOG), "paths": data_paths})
+    if locked(photo_ai.AI_LOCK):
+        jobs.append({"key": "photo_ai", "label": "🔍 AI 사진 분석 중",
+                     "detail": _progress(photo_ai.AI_LOG), "paths": data_paths})
+    if locked(photo_stt.STT_LOCK):
+        jobs.append({"key": "photo_stt", "label": "🎙️ 음성 인식 중",
+                     "detail": _progress(photo_stt.STT_LOG), "paths": data_paths})
+    if locked(pix.TRANSCODE_LOCK):
+        jobs.append({"key": "video_transcode", "label": "🎬 동영상 변환 중",
+                     "detail": _progress(TRANSCODE_LOG), "paths": data_paths})
+    if locked(disk_backup.LOCK):
+        jobs.append({"key": "disk_backup", "label": "💾 백업 중",
+                     "detail": _disk_backup_detail(disk_backup.read_status() or {}),
+                     "paths": data_paths + backup_paths})
+    if locked(drive_backup.LOCK):
+        info = drive_backup.read_json(drive_backup.STATUS) or {}
+        step = info.get("step") or ""
+        percent = info.get("percent")
+        detail = f"{step} {percent}%" if step and percent is not None else step
+        jobs.append({"key": "drive_backup", "label": "☁️ Drive 백업 중", "detail": detail, "paths": data_paths})
+    try:
+        if iphone_usb._is_running():
+            usb = iphone_usb._status() or {}
+            copied, total = int(usb.get("copied") or 0), int(usb.get("total") or 0)
+            detail = f"{copied:,}/{total:,}" if total else (usb.get("current_file") or "")
+            jobs.append({"key": "iphone_usb_sync", "label": "📱 아이폰 USB 복사 중",
+                         "detail": detail, "paths": data_paths})
+    except Exception:
+        pass
+    try:
+        import phone_upload   # phone_upload 가 이 모듈을 import 하므로 쓸 때 가져옵니다
+        act = phone_upload.upload_activity() or {}
+        if int(act.get("in_flight") or 0) > 0:
+            cur = act.get("current") or {}
+            jobs.append({"key": "phone_upload", "label": "📱 사진 업로드 받는 중",
+                         "detail": cur.get("file_name") or "", "paths": data_paths})
+    except Exception:
+        pass
+    try:
+        scan = faces.get_scan_state() or {}
+        if scan.get("running"):
+            done, total = int(scan.get("done") or 0), int(scan.get("total") or 0)
+            jobs.append({"key": "face_scan", "label": "🙂 얼굴 스캔 중",
+                         "detail": f"{done:,}/{total:,}" if total else "", "paths": data_paths})
+    except Exception:
+        pass
+    return jobs
+
+
+def _disk_activity(target):
+    """디스크 하나의 지금 상태. 마운트되지 않았으면(절전·미연결) 아무것도 건드리지 않고 바로 돌려줍니다."""
+    m = {"name": target["name"], "path": target["path"], "fs_uuid": target.get("fs_uuid") or ""}
+    state, mount = disks.state(m)
+    info = {
+        "path": target["path"], "name": target["name"], "label": target["label"], "role": target["role"],
+        "state": state, "mounted": state == "on", "sleeping": False,
+        "media_type": None, "media_label": None,
+        "status": "idle", "status_label": "유휴",
+        "device": None, "read_bps": None, "write_bps": None, "in_flight": None,
+        "read_bytes_total": None, "write_bytes_total": None,
+        "jobs": [], "processes": [], "message": "",
+        "sampled_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+    device = None
+    try:
+        device = disks.device_for(m, mount)
+    except Exception:
+        device = None
+    if state != "absent" and device:
+        try:
+            info.update(disks.media_info(device))
+        except Exception:
+            pass
+    if state != "on":   # standby(automount 대기) · off(분리) · absent(없음): 깨우지 않고 바로 반환
+        info.update(sleeping=True, status="sleep", status_label="절전", message=SLEEP_ACTIVITY_MESSAGE)
+        return info
+
+    # 마운트된(켜져 있는) 디스크: /proc · /sys 만 읽고 마운트 경로의 파일시스템은 건드리지 않습니다.
+    device_name, row = read_diskstats(device)
+    in_flight, read_bps, write_bps, io_active = 0, None, None, False
+    if row is not None:
+        in_flight = int(row.get("in_flight") or 0)
+        rate = _disk_rate(target["path"], row)
+        read_bps, write_bps, io_active = rate["read_bps"], rate["write_bps"], rate["io_active"]
+        info["read_bytes_total"] = row["sectors_read"] * DISK_ACTIVITY_SECTOR_BYTES
+        info["write_bytes_total"] = row["sectors_written"] * DISK_ACTIVITY_SECTOR_BYTES
+    jobs = [j for j in _active_jobs(disk_targets()) if target["path"] in j["paths"]]
+    processes = scan_open_processes(target["path"])
+    active = in_flight > 0 or bool(io_active) or (read_bps or 0) > 0 or (write_bps or 0) > 0
+    busy = active or bool(jobs)
+    info.update({
+        "device": device_name or (os.path.basename(device) if device else None),
+        "in_flight": in_flight,
+        "read_bps": read_bps, "write_bps": write_bps, "io_active": bool(io_active),
+        "status": "busy" if busy else "idle",
+        "status_label": "읽기·쓰기 중" if busy else "유휴",
+        "jobs": [{k: j.get(k) for k in ("key", "label", "detail")} for j in jobs],
+        "processes": processes,
+    })
+    return info
+
+
+@bp.route("/api/disks/activity")
+def api_disk_activity():
+    """디스크 지금 하는 작업 (관리자 전용). ?path=<마운트 경로> — 설정된 디스크 경로만 허용합니다."""
+    if not _auth["is_authenticated"]():
+        return jsonify({"error": "Unauthorized"}), 401
+    if not _auth["is_admin"]():
+        return _admin_required()
+    raw = request.args.get("path")
+    text = str(raw or "").strip()
+    if not text or "\x00" in text:
+        return jsonify({"error": "디스크 경로(path)가 필요합니다.", "code": "invalid_path"}), 400
+    if ".." in text.replace("\\", "/").split("/"):
+        return jsonify({"error": "경로가 올바르지 않습니다.", "code": "invalid_path"}), 400
+    wanted = _clean_mount_path(text)
+    target = next((t for t in disk_targets() if t["path"] == wanted), None)
+    if target is None:
+        return jsonify({"error": "설정된 디스크 경로가 아닙니다.", "code": "path_not_allowed"}), 403
+    return jsonify(_disk_activity(target))
 
 
 NO_MEDIUM = "Data 디스크가 연결되지 않아 쉬는 중"
@@ -1007,8 +1356,14 @@ def _guard_status_view(snap, admin=False):
 
 
 def _office_view(data, admin):
-    """캐시된 사무실 상태의 요청자별 사본 — 보안관의 외부 IP·차단 상세는 관리자에게만 붙입니다."""
+    """캐시된 사무실 상태의 요청자별 사본 — 보안관의 외부 IP·차단 상세와 디스크 마운트 경로는 관리자에게만 붙입니다."""
     if not admin:
+        storage = data.get("storage") or []
+        if any(isinstance(s, dict) and "path" in s for s in storage):
+            out = dict(data)
+            out["storage"] = [{k: v for k, v in s.items() if k != "path"} if isinstance(s, dict) else s
+                              for s in storage]
+            return out
         return data
     out = dict(data)
     staff = []

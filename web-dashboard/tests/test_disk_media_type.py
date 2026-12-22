@@ -29,13 +29,17 @@ import disks  # noqa: E402
 import office  # noqa: E402
 
 
-def make_sys_block(base, rotational):
-    """base/sys/block/<disk>/queue/rotational 파일을 만들고 그 경로를 돌려줍니다."""
+def make_sys_block(base, rotational, removable=None):
+    """base/sys/block/<disk>/queue/rotational(+ removable) 파일을 만들고 그 경로를 돌려줍니다."""
     block = Path(base) / "sys" / "block"
     for disk, value in rotational.items():
         queue = block / disk / "queue"
         queue.mkdir(parents=True, exist_ok=True)
         (queue / "rotational").write_text(str(value) + "\n", encoding="utf-8")
+    for disk, value in (removable or {}).items():
+        folder = block / disk
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "removable").write_text(str(value) + "\n", encoding="utf-8")
     if not block.exists():
         block.mkdir(parents=True, exist_ok=True)
     return block
@@ -47,7 +51,7 @@ class DiskMediaTypeTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.sys_block = make_sys_block(self.tmp.name, {
             "sda": 0, "sdb": 1, "sdc": 0, "sdd": 1, "vda": 0, "xvdb": 1, "sdf": 2,
-        })
+        }, removable={"sda": 0, "sdb": 0, "sdd": 1})
 
     def test_partition_names_map_to_parent_disk(self):
         self.assertEqual(disks._block_disk_name("/dev/mmcblk0p2"), "mmcblk0")
@@ -78,6 +82,17 @@ class DiskMediaTypeTest(unittest.TestCase):
                          {"media_type": "HDD", "media_label": "HDD"})
         self.assertEqual(disks.media_info("/dev/vda1", self.sys_block)["media_type"], "SSD")
         self.assertEqual(disks.media_info("/dev/xvdb1", self.sys_block)["media_type"], "HDD")
+
+    def test_usb_card_reader_with_rotational_1_is_sd_card(self):
+        # microSD USB 카드리더기: sd* + ROTA=1 이어도 /sys/block/sdd/removable=1 이면 SD 카드
+        self.assertEqual(disks.media_info("/dev/sdd1", self.sys_block),
+                         {"media_type": "SD", "media_label": "SD 카드"})
+        # USB 외장 HDD(MyPassport): ROTA=1, removable=0 → HDD 그대로 (영향 없음)
+        self.assertEqual(disks.media_info("/dev/sdb1", self.sys_block),
+                         {"media_type": "HDD", "media_label": "HDD"})
+        # 내장 SSD: ROTA=0, removable=0 → SSD 그대로
+        self.assertEqual(disks.media_info("/dev/sda1", self.sys_block),
+                         {"media_type": "SSD", "media_label": "SSD"})
 
     def test_usb_bridge_or_unknown_fails_safe_to_none(self):
         # /sys/block/<disk>/queue/rotational 이 없거나 값이 이상하면 표시하지 않습니다 (추측 금지)
