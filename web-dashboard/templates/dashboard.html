@@ -2181,6 +2181,28 @@
     .disk-browse-empty { padding: 8px 2px; color: #64748b; font-size: 12px; }
     .ext-alert-panel .backup-config-grid { align-items: end; }
     #extAlertNote { margin-top: 8px; min-height: 16px; }
+    /* Settings 탭: 🛡️ IP 차단 · 스캔 경로 자동 차단 (static/backup.js) */
+    .ip-block-panel { margin-top: 14px; padding-top: 12px; border-top: 1px dashed #cbd5e1; }
+    .ip-block-title { margin: 12px 0 4px; font-size: 13px; color: #334155; }
+    .ip-block-panel .backup-config-grid { align-items: end; }
+    .ip-block-add-grid { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
+    #ipBlockNote, #ipBlockAddNote { margin-top: 8px; min-height: 16px; }
+    .ip-block-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+    .ip-block-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 8px 10px; border: 1px solid #e2e8f0; border-radius: 8px; background: #f8fafc; font-size: 12px; }
+    .ip-block-row .ip-block-target { font-weight: 700; color: #0f172a; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .ip-block-row .ip-block-meta { color: #64748b; }
+    .ip-block-row .ip-block-reason { flex: 1 1 140px; min-width: 0; color: #334155; word-break: break-all; }
+    .ip-block-badge { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+    .ip-block-badge.auto { background: #fee2e2; color: #b91c1c; }
+    .ip-block-badge.manual { background: #e0e7ff; color: #3730a3; }
+    .ip-block-row button { margin-left: auto; padding: 4px 10px; font-size: 12px; }
+    .ip-block-empty { padding: 8px 2px; color: #64748b; font-size: 12px; }
+    /* Settings 탭: 🕘 접속 시도 이력 (static/backup.js) */
+    .access-log-view-btn.is-active { outline: 2px solid #6366f1; outline-offset: 1px; font-weight: 700; }
+    #accessLogNote { margin-top: 8px; min-height: 16px; }
+    .access-log-row .access-log-ua { flex-basis: 100%; color: #94a3b8; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ip-block-badge.normal { background: #e2e8f0; color: #334155; }
+    .ip-block-badge.blocked { background: #fef3c7; color: #92400e; }
 
     /* Settings 탭: ⚡ PC 깨우기 (Wake-on-LAN) (static/wol.js) */
     .wol-panel { margin: 0 30px 24px; padding: 16px; border: 1px solid var(--border-subtle); border-radius: var(--radius-card); background: #fff; font-size: 14px; color: #1f2937; }
@@ -3800,6 +3822,77 @@
                     <button type="button" id="extAlertReloadBtn" class="sub-btn">🔄 다시 불러오기</button>
                   </div>
                   <div id="extAlertNote" class="sub" role="status"></div>
+                </div>
+
+                <!-- 🛡️ IP 차단 · 스캔 경로 자동 차단 (관리자 전용) -->
+                <div class="backup-panel ip-block-panel" id="ipBlockPanel">
+                  <h4 class="ip-block-title">🛡️ IP 차단 · 스캔 경로 자동 차단</h4>
+                  <p class="sub">/.env · /.bash_history · /.git · /wp-admin 같은 취약점 스캔 경로로 들어오는 외부 IP 를 바로 403 으로 막고 자동 차단 목록에 올립니다. 내부망·관리자 로그인 세션은 막지 않습니다.</p>
+                  <label class="backup-config-check" for="ipBlockAutoEnabled"><input type="checkbox" id="ipBlockAutoEnabled"> 스캔 경로 자동 차단</label>
+                  <div class="backup-config-grid">
+                    <label for="ipBlockAutoHours">차단 시간(시간)
+                      <input type="number" id="ipBlockAutoHours" min="1" max="8760" step="1" inputmode="numeric">
+                      <span class="sub">자동 차단한 IP 가 목록에서 풀릴 때까지의 시간입니다 (1~8760시간).</span>
+                    </label>
+                  </div>
+                  <label class="backup-config-check" for="ipBlockNotify"><input type="checkbox" id="ipBlockNotify"> 신규 차단 시 텔레그램 알림</label>
+                  <div class="backup-config-actions">
+                    <button type="button" id="ipBlockConfigSaveBtn">💾 설정 저장</button>
+                    <button type="button" id="ipBlockReloadBtn" class="sub-btn">🔄 다시 불러오기</button>
+                  </div>
+                  <div id="ipBlockNote" class="sub" role="status"></div>
+
+                  <h4 class="ip-block-title">수동 차단</h4>
+                  <div class="backup-config-grid ip-block-add-grid">
+                    <label for="ipBlockTarget">IP 또는 CIDR
+                      <input type="text" id="ipBlockTarget" placeholder="예: 91.148.244.131 또는 203.0.113.0/24" autocomplete="off" spellcheck="false">
+                    </label>
+                    <label for="ipBlockReason">사유(선택)
+                      <input type="text" id="ipBlockReason" maxlength="200" placeholder="예: 반복 스캔" autocomplete="off">
+                    </label>
+                    <label for="ipBlockHours">차단 기간
+                      <select id="ipBlockHours">
+                        <option value="24" selected>24시간</option>
+                        <option value="168">7일</option>
+                        <option value="0">영구</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div class="backup-config-actions">
+                    <button type="button" id="ipBlockAddBtn">➕ 차단 추가</button>
+                  </div>
+                  <div id="ipBlockAddNote" class="sub" role="status"></div>
+
+                  <h4 class="ip-block-title">활성 차단 목록 <span class="sub" id="ipBlockSummary"></span></h4>
+                  <div id="ipBlockList" class="ip-block-list"></div>
+                </div>
+
+                <!-- 🕘 접속 시도 이력 (관리자 전용) -->
+                <div class="backup-panel ip-block-panel access-log-panel" id="accessLogPanel">
+                  <h4 class="ip-block-title">🕘 접속 시도 이력</h4>
+                  <p class="sub">외부 IP 의 최근 접속 시도를 최대 500건·30일까지 저장합니다. 허용/미인증 접속, 스캔 경로 자동 차단, 차단된 IP 의 재접속을 구분해 보여 줍니다.</p>
+                  <div class="backup-config-grid ip-block-add-grid">
+                    <label for="accessLogOutcome">구분
+                      <select id="accessLogOutcome">
+                        <option value="all" selected>전체</option>
+                        <option value="normal">허용·미인증</option>
+                        <option value="auto_blocked">자동 차단</option>
+                        <option value="blocked">차단됨</option>
+                      </select>
+                    </label>
+                    <label for="accessLogIp">IP 검색
+                      <input type="text" id="accessLogIp" placeholder="예: 91.148.244" autocomplete="off" spellcheck="false">
+                    </label>
+                  </div>
+                  <div class="backup-config-actions">
+                    <button type="button" id="accessLogRefreshBtn" class="sub-btn">🔄 새로고침</button>
+                    <button type="button" id="accessLogClearBtn" class="sub-btn">🧹 이력 비우기</button>
+                    <button type="button" id="accessLogViewSummaryBtn" class="access-log-view-btn is-active" data-view="summary" aria-pressed="true">📋 IP별 요약</button>
+                    <button type="button" id="accessLogViewDetailBtn" class="access-log-view-btn" data-view="detail" aria-pressed="false">📜 상세 로그</button>
+                  </div>
+                  <div id="accessLogNote" class="sub" role="status"></div>
+                  <div id="accessLogSummaryList" class="ip-block-list"></div>
+                  <div id="accessLogDetailList" class="ip-block-list" hidden></div>
                 </div>
               </div>
             </article>

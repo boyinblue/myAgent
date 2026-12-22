@@ -132,6 +132,7 @@ if str(tools_dir) not in sys.path:
 import crawl_runner  # 로컬 크롤러 실행/상태 조회
 import disks  # 사진 디스크 상태·Disk 수명
 import external_access  # 🌐 외부 접속 시도 감지 → 텔레그램 요약 알림
+import ip_block  # 🛡️ 스캔 경로 자동 차단 · IP/CIDR 블랙리스트
 import pi_metrics  # Health Check 🌡️ 라즈베리파이 온도·쓰로틀 이력
 import gemini_status  # Gemini 한도 도달 기록
 import llm_health  # LLM 서버 마지막 성공·끊김 기록 (Health Check)
@@ -426,6 +427,12 @@ def is_authenticated() -> bool:
     return bool(session_user())
 
 
+# 🛡️ 스캔 경로 자동 차단·IP/CIDR 블랙리스트 — 로그인 관문(_require_login)보다 먼저 등록해
+#    차단 대상·스캔 경로 요청은 어느 경로든(로그인 화면 포함) 바로 403 으로 막습니다.
+#    (is_admin 은 아래에서 정의되므로 호출 시점에 찾도록 람다로 넘깁니다.)
+ip_block.register_ip_block(app, lambda: is_authenticated(), lambda: is_admin())
+
+
 # ---- 로그인 관문 ----
 # 로그인하지 않은 요청은 아래 예외를 빼고 전부 막습니다 (페이지·사진·API·정적 파일 모두).
 LOGIN_REQUIRED_MESSAGE = '로그인이 필요합니다.'
@@ -694,6 +701,8 @@ from day_links import register_day_link_routes  # 📝 블로그 사진 ↔ 로�
 register_day_link_routes(app, is_authenticated, is_admin)
 from external_access import register_external_access  # 🌐 외부 접속 알림 기록·관리자 설정 API
 register_external_access(app, is_authenticated, is_admin)
+import access_log  # 🕘 외부 접속 시도 이력 조회·비우기 API (관리자 전용)
+access_log.register_access_log(app, is_authenticated, is_admin)
 
 
 def start_external_access_flusher():

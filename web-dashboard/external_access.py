@@ -17,6 +17,8 @@ from pathlib import Path
 
 from flask import Blueprint, g, jsonify, request, session
 
+import access_log  # 🕘 외부 접속 시도 이력 (관리자 화면 조회·관리용)
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = Path(os.environ.get("MYAGENT_CONFIG_PATH") or (PROJECT_ROOT / "config.json"))
 SECTION = "external_access_alert"
@@ -314,9 +316,10 @@ def should_record(path, status, authenticated, login_attempt=False, mode="unauth
 
 def _after_request(response):
     try:
-        cfg = load_config()
-        if not cfg["enabled"]:
+        # 🛡️ IP 차단(ip_block)이 403 으로 막은 요청은 1분 알림 버퍼에 쌓지 않습니다.
+        if getattr(g, "ip_block_skip_alert", False):
             return response
+        cfg = load_config()
         path = request.path or ""
         if is_excluded_path(path):
             return response
@@ -328,7 +331,15 @@ def _after_request(response):
             getattr(g, "device_widget", False))
         login_attempt = path == "/api/auth/login"
         if should_record(path, response.status_code, authenticated, login_attempt, cfg["mode"]):
-            record_attempt(ip, path, response.status_code)
+            if cfg["enabled"]:
+                record_attempt(ip, path, response.status_code)
+            try:   # 🕘 접속 시도 이력 — 알림 설정과 무관하게 남김
+                access_log.record_event(
+                    ip, request.method, path, response.status_code, outcome="normal",
+                    user_agent=request.headers.get("User-Agent", ""),
+                    note="로그인 시도" if login_attempt else "")
+            except Exception:
+                pass
     except Exception:
         pass   # 기록 실패가 본 요청을 망가뜨리면 안 됩니다
     return response

@@ -402,6 +402,253 @@
   $('extAlertSaveBtn')?.addEventListener('click', saveExternalAlert);
   $('extAlertReloadBtn')?.addEventListener('click', loadExternalAlert);
 
+  // ---------------------------------------------------------------- 🛡️ IP 차단 · 스캔 경로 자동 차단
+
+  const ipBlockNote = (id, text, kind = '') => {
+    const el = $(id);
+    if (!el) return;
+    el.textContent = text;
+    el.classList.toggle('bad', kind === 'bad');
+    el.classList.toggle('ok', kind === 'ok');
+  };
+
+  const accessLogState = { view: 'summary', data: null };
+
+  function ipBlockBadge(source) {
+    const auto = source === 'auto';
+    return `<span class="ip-block-badge ${auto ? 'auto' : 'manual'}">${auto ? '자동' : '수동'}</span>`;
+  }
+
+  function ipBanMeta(ban) {
+    const expires = ban.permanent ? '영구' : `${ban.expires_at_text || '?'} 까지`;
+    return `${expires} · ${Number(ban.hit_count || 0)}회 차단`;
+  }
+
+  function renderIpBlocks(data) {
+    const cfg = (data && data.config) || {};
+    if ($('ipBlockAutoEnabled')) $('ipBlockAutoEnabled').checked = Boolean(cfg.auto_block_enabled);
+    if ($('ipBlockAutoHours')) $('ipBlockAutoHours').value = cfg.auto_block_hours ?? '';
+    if ($('ipBlockNotify')) $('ipBlockNotify').checked = Boolean(cfg.notify_on_block);
+    const bans = (data && data.bans) || [];
+    const summary = (data && data.summary) || {};
+    const sumEl = $('ipBlockSummary');
+    if (sumEl) sumEl.textContent = bans.length ? `(${bans.length}개 · 자동 ${Number(summary.auto || 0)} · 수동 ${Number(summary.manual || 0)})` : '';
+    const list = $('ipBlockList');
+    if (!list) return;
+    if (!bans.length) {
+      list.innerHTML = '<div class="ip-block-empty">현재 차단된 IP 가 없습니다.</div>';
+      return;
+    }
+    list.innerHTML = bans.map((ban) => `
+      <div class="ip-block-row" data-ban-target="${escapeHtml(ban.target)}">
+        <span class="ip-block-target">${escapeHtml(ban.target)}</span>
+        ${ipBlockBadge(ban.source)}
+        <span class="ip-block-meta">${escapeHtml(ipBanMeta(ban))}</span>
+        <span class="ip-block-reason">${escapeHtml(ban.reason || '')}</span>
+        <button type="button" class="sub-btn" data-ip-block-action="remove" data-target="${escapeHtml(ban.target)}">해제</button>
+      </div>`).join('');
+  }
+
+  async function loadIpBlocks() {
+    if (!$('ipBlockPanel')) return;
+    try {
+      const data = await sendJson('GET', '/api/ip-block/list');
+      state.ipBlocks = data;
+      renderIpBlocks(data);
+    } catch (e) {
+      ipBlockNote('ipBlockNote', '❌ ' + e.message, 'bad');
+    }
+  }
+
+  async function saveIpBlockConfig() {
+    const hours = Number(($('ipBlockAutoHours')?.value || '').trim());
+    if (!Number.isFinite(hours) || !Number.isInteger(hours) || hours < 1 || hours > 8760) {
+      ipBlockNote('ipBlockNote', '차단 시간은 1~8760시간 사이 정수로 적어 주세요.', 'bad');
+      return;
+    }
+    ipBlockNote('ipBlockNote', '저장하는 중...');
+    try {
+      const data = await sendJson('PUT', '/api/ip-block/config', {
+        auto_block_enabled: $('ipBlockAutoEnabled').checked,
+        auto_block_hours: hours,
+        notify_on_block: $('ipBlockNotify').checked,
+      });
+      state.ipBlocks = data;
+      renderIpBlocks(data);
+      ipBlockNote('ipBlockNote', '💾 저장했습니다. 바로 적용됩니다.', 'ok');
+    } catch (e) {
+      ipBlockNote('ipBlockNote', '❌ ' + e.message, 'bad');
+    }
+  }
+
+  async function addIpBlock(target, reason, hours) {
+    const payload = {
+      target: String(target || '').trim(),
+      reason: String(reason || ''),
+      hours: (hours === '' || hours == null) ? null : Number(hours),
+    };
+    if (!payload.target) throw new Error('IP 또는 CIDR 을 입력해 주세요.');
+    return sendJson('POST', '/api/ip-block/add', payload);
+  }
+
+  async function removeIpBlock(target) {
+    return sendJson('POST', '/api/ip-block/remove', { target });
+  }
+
+  async function onAddIpBlock() {
+    const target = ($('ipBlockTarget')?.value || '').trim();
+    const reason = ($('ipBlockReason')?.value || '').trim();
+    const hours = $('ipBlockHours')?.value ?? '24';
+    if (!target) { ipBlockNote('ipBlockAddNote', 'IP 또는 CIDR 을 입력해 주세요.', 'bad'); return; }
+    ipBlockNote('ipBlockAddNote', '차단 추가 중...');
+    try {
+      const data = await addIpBlock(target, reason, hours);
+      state.ipBlocks = data;
+      renderIpBlocks(data);
+      if ($('ipBlockTarget')) $('ipBlockTarget').value = '';
+      if ($('ipBlockReason')) $('ipBlockReason').value = '';
+      ipBlockNote('ipBlockAddNote', `✅ ${target} 차단을 추가했습니다.`, 'ok');
+      loadAccessLog();
+    } catch (e) {
+      ipBlockNote('ipBlockAddNote', '❌ ' + e.message, 'bad');
+    }
+  }
+
+  // ---------------------------------------------------------------- 🕘 접속 시도 이력
+
+  function outcomeBadge(outcome, label) {
+    return `<span class="ip-block-badge ${escapeHtml(outcome)}">${escapeHtml(label || outcome)}</span>`;
+  }
+
+  function applyAccessLogView() {
+    const view = accessLogState.view;
+    const sumList = $('accessLogSummaryList');
+    const detailList = $('accessLogDetailList');
+    if (sumList) sumList.hidden = view !== 'summary';
+    if (detailList) detailList.hidden = view !== 'detail';
+    $('accessLogViewSummaryBtn')?.classList.toggle('is-active', view === 'summary');
+    $('accessLogViewDetailBtn')?.classList.toggle('is-active', view === 'detail');
+    $('accessLogViewSummaryBtn')?.setAttribute('aria-pressed', String(view === 'summary'));
+    $('accessLogViewDetailBtn')?.setAttribute('aria-pressed', String(view === 'detail'));
+  }
+
+  function renderAccessLog(data) {
+    const events = (data && data.events) || [];
+    const summary = (data && data.summary) || [];
+    const sumList = $('accessLogSummaryList');
+    const detailList = $('accessLogDetailList');
+    if (sumList) {
+      sumList.innerHTML = summary.length ? summary.map((row) => {
+        const top = (row.paths || []).map((p) => `${p.path} (${p.count})`).join(', ');
+        const banBtn = row.banned
+          ? `<button type="button" class="sub-btn" data-access-action="unblock" data-target="${escapeHtml(row.ban_target || row.ip)}">해제</button>`
+          : `<button type="button" class="sub-btn" data-access-action="block" data-target="${escapeHtml(row.ip)}">차단</button>`;
+        return `<div class="ip-block-row access-log-row" data-ip="${escapeHtml(row.ip)}">
+          <span class="ip-block-target">${escapeHtml(row.ip)}</span>
+          ${row.banned ? '<span class="ip-block-badge auto">차단중</span>' : ''}
+          <span class="ip-block-meta">${Number(row.count)}건 · 최근 ${escapeHtml(row.last_seen_text || '')}</span>
+          <span class="ip-block-reason" title="${escapeHtml(top)}">${escapeHtml(top)}</span>
+          ${banBtn}
+        </div>`;
+      }).join('') : '<div class="ip-block-empty">저장된 접속 시도 이력이 없습니다.</div>';
+    }
+    if (detailList) {
+      detailList.innerHTML = events.length ? events.map((ev) => `
+        <div class="ip-block-row access-log-row">
+          <span class="ip-block-meta">${escapeHtml(ev.ts_text || '')}</span>
+          <span class="ip-block-target">${escapeHtml(ev.ip)}</span>
+          <span class="ip-block-meta">${escapeHtml(ev.method)} ${escapeHtml(ev.path)}</span>
+          <span class="ip-block-meta">HTTP ${Number(ev.status_code || 0)}</span>
+          ${outcomeBadge(ev.outcome, ev.outcome_label || ev.outcome)}
+          <span class="ip-block-reason">${escapeHtml(ev.note || '')}</span>
+          <span class="access-log-ua" title="${escapeHtml(ev.user_agent || '')}">${escapeHtml(ev.user_agent || '')}</span>
+        </div>`).join('') : '<div class="ip-block-empty">조건에 맞는 접속 시도 이력이 없습니다.</div>';
+    }
+    const bits = [`표시 ${events.length}건 / 저장 ${Number((data || {}).total_stored || 0)}건`, `IP ${summary.length}개`];
+    if (data && data.filters && data.filters.ip) bits.push(`IP 검색: ${data.filters.ip}`);
+    ipBlockNote('accessLogNote', bits.join(' · '));
+    applyAccessLogView();
+  }
+
+  async function loadAccessLog() {
+    if (!$('accessLogPanel')) return;
+    const params = new URLSearchParams();
+    params.set('limit', '200');
+    const outcome = $('accessLogOutcome')?.value || 'all';
+    const ip = ($('accessLogIp')?.value || '').trim();
+    if (outcome && outcome !== 'all') params.set('outcome', outcome);
+    if (ip) params.set('ip', ip);
+    try {
+      const data = await sendJson('GET', '/api/external-access/history?' + params.toString());
+      accessLogState.data = data;
+      renderAccessLog(data);
+    } catch (e) {
+      ipBlockNote('accessLogNote', '❌ ' + e.message, 'bad');
+    }
+  }
+
+  async function clearAccessLog() {
+    const ip = ($('accessLogIp')?.value || '').trim();
+    const msg = ip ? `${ip} 의 접속 시도 이력을 지울까요?` : '접속 시도 이력을 모두 비울까요? (되돌릴 수 없습니다)';
+    if (!window.confirm(msg)) return;
+    try {
+      const data = await sendJson('POST', '/api/external-access/history/clear', ip ? { ip } : {});
+      ipBlockNote('accessLogNote', `🧹 ${Number(data.cleared || 0)}건의 이력을 비웠습니다.`, 'ok');
+      await loadAccessLog();
+    } catch (e) {
+      ipBlockNote('accessLogNote', '❌ ' + e.message, 'bad');
+    }
+  }
+
+  async function actOnIpFromHistory(action, target) {
+    const ip = String(target || '').trim();
+    if (!ip) return;
+    try {
+      if (action === 'block') {
+        const hours = $('ipBlockHours')?.value ?? '24';
+        const data = await addIpBlock(ip, '접속 이력에서 차단', hours);
+        state.ipBlocks = data;
+        renderIpBlocks(data);
+        ipBlockNote('accessLogNote', `🛡️ ${ip} 차단을 추가했습니다.`, 'ok');
+      } else {
+        const data = await removeIpBlock(ip);
+        state.ipBlocks = data;
+        renderIpBlocks(data);
+        ipBlockNote('accessLogNote', `🔓 ${ip} 차단을 해제했습니다.`, 'ok');
+      }
+      await loadAccessLog();
+    } catch (e) {
+      ipBlockNote('accessLogNote', '❌ ' + e.message, 'bad');
+    }
+  }
+
+  $('ipBlockConfigSaveBtn')?.addEventListener('click', saveIpBlockConfig);
+  $('ipBlockReloadBtn')?.addEventListener('click', () => { loadIpBlocks(); loadAccessLog(); });
+  $('ipBlockAddBtn')?.addEventListener('click', onAddIpBlock);
+  $('ipBlockList')?.addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('[data-ip-block-action="remove"]');
+    if (!btn) return;
+    try {
+      const data = await removeIpBlock(btn.dataset.target);
+      state.ipBlocks = data;
+      renderIpBlocks(data);
+      ipBlockNote('ipBlockAddNote', `🔓 ${btn.dataset.target} 차단을 해제했습니다.`, 'ok');
+      loadAccessLog();
+    } catch (e) {
+      ipBlockNote('ipBlockAddNote', '❌ ' + e.message, 'bad');
+    }
+  });
+  $('accessLogRefreshBtn')?.addEventListener('click', loadAccessLog);
+  $('accessLogClearBtn')?.addEventListener('click', clearAccessLog);
+  $('accessLogOutcome')?.addEventListener('change', loadAccessLog);
+  $('accessLogIp')?.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') loadAccessLog(); });
+  $('accessLogViewSummaryBtn')?.addEventListener('click', () => { accessLogState.view = 'summary'; applyAccessLogView(); });
+  $('accessLogViewDetailBtn')?.addEventListener('click', () => { accessLogState.view = 'detail'; applyAccessLogView(); });
+  $('accessLogSummaryList')?.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-access-action]');
+    if (btn) actOnIpFromHistory(btn.dataset.accessAction, btn.dataset.target);
+  });
+
   panel.addEventListener('click', (ev) => {
     const b = ev.target.closest('[data-act]');
     if (!b) return;
@@ -419,6 +666,6 @@
   });
   document.addEventListener('visibilitychange', () => { if (visible() && state.data) load(); });
 
-  window.backupPanel = { open: () => { load(); loadExternalAlert(); }, openConfig: () => { if (!state.configLoaded) loadConfig(); },
-                         openExternalAlert: loadExternalAlert };
+  window.backupPanel = { open: () => { load(); loadExternalAlert(); loadIpBlocks(); loadAccessLog(); }, openConfig: () => { if (!state.configLoaded) loadConfig(); },
+                         openExternalAlert: () => { loadExternalAlert(); loadIpBlocks(); loadAccessLog(); } };
 })();

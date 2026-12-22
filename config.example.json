@@ -169,6 +169,11 @@
     "mode": "unauth_only",
     "trust_tailscale": false
   },
+  "ip_block": {
+    "auto_block_enabled": true,
+    "auto_block_hours": 24,
+    "notify_on_block": true
+  },
   "photo_dedupe": {
     "models": ["gemini-3.8-flash", "gemini-flash-lite-latest"]
   },
