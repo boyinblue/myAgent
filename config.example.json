@@ -188,6 +188,7 @@
   },
   "photo_faces": {
     "local_fallback": true,
+    "parallel_local_with_remote": true,
     "local_sleep_seconds": 0.2,
     "local_intra_op_num_threads": 2,
     "local_yield_transcode": true,

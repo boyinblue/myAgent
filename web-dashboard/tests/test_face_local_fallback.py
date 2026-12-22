@@ -374,7 +374,9 @@ class _ScanBase(_EnvBase):
 
 
 class ScanFallbackTest(_ScanBase):
-    def test_remote_is_always_preferred_when_responding(self):
+    def test_remote_only_when_parallel_is_off(self):
+        # 병렬(parallel_local_with_remote)을 끄면 예전처럼 원격(PC GPU)만 쓰고 로컬은 폴백으로만 대기합니다
+        self.settings["parallel_local_with_remote"] = False
         self.add_photo(2)
         called = []
 

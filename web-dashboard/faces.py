@@ -88,6 +88,7 @@ def _default_scan_state():
         "errors": 0, "last_error": None, "started_at": None, "finished_at": None,
         "last_message": "", "limit": SCAN_DEFAULT_LIMIT, "only_people": True,
         "redo": False, "stopped": False, "engine": None,
+        "workers": {"remote": 0, "local": 0},   # 병렬 모드 워커별 처리 건수 (PC GPU · Pi CPU)
     }
 
 
@@ -155,11 +156,17 @@ def _on_scan_progress(info):
         msg = f"스캔 중 · {done}장 · 얼굴 {faces}개 발견"
     else:
         msg = "스캔 중…"
+    workers = info.get("workers")
+    extra = {}
+    if info.get("engine"):
+        extra["engine"] = info.get("engine")
+    if isinstance(workers, dict):
+        extra["workers"] = {"remote": int(workers.get("remote") or 0),
+                            "local": int(workers.get("local") or 0)}
     _scan_update(done=done, total=total, faces_found=faces,
                  matched=int(info.get("matched") or 0),
                  errors=int(info.get("failed") or 0),
-                 stopped=bool(info.get("stopped")), last_message=msg,
-                 **(({"engine": info.get("engine")}) if info.get("engine") else {}))
+                 stopped=bool(info.get("stopped")), last_message=msg, **extra)
 
 
 def _scan_log(msg):
@@ -316,8 +323,16 @@ def _scan_worker(limit, only_people, redo, auto=False):
                     message += f" (자동 일치 {matched}개)"
                 with _SCAN_LOCK:
                     scan_engine = _scan_state.get("engine")
-                if scan_engine == pf.LOCAL_ENGINE:
+                    scan_workers = dict(_scan_state.get("workers") or {})
+                if scan_engine == pf.PARALLEL_ENGINE:
+                    message += " · PC GPU + Pi CPU 병렬"
+                elif scan_engine == pf.LOCAL_ENGINE:
                     message += " · Pi CPU 폴백"
+                if scan_engine == pf.PARALLEL_ENGINE:
+                    wr = int(scan_workers.get("remote") or 0)
+                    wl = int(scan_workers.get("local") or 0)
+                    if wr or wl:
+                        message += f" (PC {wr}장 · Pi {wl}장)"
                 message += cluster_note
                 # 자동 출근 스캔이 (전부 실패하지 않고) 잘 끝났으면 쉬지 않고 다음 묶음으로 —
                 # '끝남' 으로 바꾸기 전에 쿨다운부터 풀어, 그 사이 점검이 쿨다운에 걸리지 않게 합니다
@@ -373,19 +388,29 @@ def _effective_engine(engine):
     return None
 
 
+def _initial_engine(engine):
+    """스캔 시작 시 표시할 엔진: PC GPU + Pi CPU 를 동시에 쓸 수 있으면 'parallel'."""
+    eff = (engine or {}).get("effective") or pf.REMOTE_ENGINE
+    if eff == pf.REMOTE_ENGINE and (engine or {}).get("parallel_with_remote"):
+        return pf.PARALLEL_ENGINE
+    return eff
+
+
 def get_face_engine_state():
     """사무실 Face 상태용: 지금(또는 마지막으로) 쓴 엔진과 로컬 CPU 폴백 가능 여부."""
     with _SCAN_LOCK:
         engine = _scan_state.get("engine")
-    if engine not in (pf.LOCAL_ENGINE, pf.REMOTE_ENGINE):
+    if engine not in (pf.LOCAL_ENGINE, pf.REMOTE_ENGINE, pf.PARALLEL_ENGINE):
         engine = None
     try:
         local = pf.local_engine_status()
     except Exception:
         local = {"installed": False, "available": False, "enabled": False, "model": pf.LOCAL_MODEL_NAME}
-    label = {pf.LOCAL_ENGINE: "Pi CPU 폴백", pf.REMOTE_ENGINE: "PC GPU"}.get(engine, "")
+    label = {pf.LOCAL_ENGINE: "Pi CPU 폴백", pf.REMOTE_ENGINE: "PC GPU",
+             pf.PARALLEL_ENGINE: "PC GPU + Pi CPU 병렬"}.get(engine, "")
     return {"engine": engine, "label": label,
             "local_fallback_available": bool(local.get("available")),
+            "parallel_with_remote": bool(local.get("parallel_with_remote")),
             "local_engine": local}
 
 
@@ -1195,7 +1220,7 @@ def _begin_face_scan(limit=SCAN_DEFAULT_LIMIT, only_people=True, redo=False, eng
     if err:
         code, message = err
         return 503, {"error": message, "code": code, "remote_engine": engine}
-    initial_engine = engine.get("effective") or pf.REMOTE_ENGINE
+    initial_engine = _initial_engine(engine)
 
     if not auto:   # 사람이 직접 시작하면 쉬는 것을 풉니다 (안 풀면 시작하자마자 멈춤)
         staff_hold.release("face")
@@ -1395,7 +1420,7 @@ def auto_trigger_face_scan(source=AUTO_SCAN_SOURCE, photo_ids=None, reason="", a
             _record_auto_attempt(code, message)
             out.update(reason=code, message=message, remote_engine=engine)
             return out
-        initial_engine = engine.get("effective") or pf.REMOTE_ENGINE
+        initial_engine = _initial_engine(engine)
 
         scan_limit = SCAN_DEFAULT_LIMIT if limit is None else limit
         if initial_engine == pf.LOCAL_ENGINE and (scan_limit == 0 or scan_limit > SCAN_DEFAULT_LIMIT):

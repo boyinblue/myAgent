@@ -12452,13 +12452,18 @@
         engineEl.title = [eng.error, eng.install_hint].filter(Boolean).join('\n');
       } else if (!eng.loaded) {
         engineEl.classList.add('idle');
-        engineEl.textContent = '검출 엔진 · 대기 (첫 스캔 때 자동 로드)';
+        engineEl.textContent = eng.parallel_with_remote
+          ? '검출 엔진 · PC GPU + Pi CPU 병렬 (첫 스캔 때 로드)' : '검출 엔진 · 대기 (첫 스캔 때 자동 로드)';
         engineEl.title = ['첫 얼굴 스캔을 시작하면 InsightFace 모델을 자동으로 올립니다.',
           eng.model ? `모델: ${eng.model}` : '', (eng.providers || []).join(', ')].filter(Boolean).join('\n');
       } else {
         engineEl.classList.add('ok');
-        engineEl.textContent = `검출 엔진 · 준비함${eng.model ? ' (' + eng.model + ')' : ''}`;
-        engineEl.title = (eng.providers || []).join(', ');
+        engineEl.textContent = eng.parallel_with_remote
+          ? `검출 엔진 · PC GPU + Pi CPU 병렬${eng.model ? ' (' + eng.model + ')' : ''}`
+          : `검출 엔진 · 준비함${eng.model ? ' (' + eng.model + ')' : ''}`;
+        engineEl.title = eng.parallel_with_remote
+          ? 'PC GPU(llm-dashboard)와 라즈베리파이 CPU 가 사진을 나눠 동시에 얼굴을 검출합니다.\n' + (eng.providers || []).join(', ')
+          : (eng.providers || []).join(', ');
       }
     }
   }
@@ -12603,10 +12608,13 @@
     const done = Number(scan.done || 0);
     const total = Number(scan.total || 0);
     const faces = Number(scan.faces_found || 0);
+    const engLabel = scan.engine === 'parallel' ? 'PC GPU + Pi CPU 병렬'
+      : scan.engine === 'local_cpu' ? 'Pi CPU 폴백' : scan.engine === 'remote' ? 'PC GPU' : '';
+    const engNote = engLabel ? ` · ${engLabel}` : '';
     if (scan.running) {
       if (!total && !done) return '스캔 준비 중…';
-      if (total > 0) return `스캔 중 · ${done}/${total}장 · 얼굴 ${faces}개 발견`;
-      return `스캔 중 · ${done}장 · 얼굴 ${faces}개 발견`;
+      if (total > 0) return `스캔 중${engNote} · ${done}/${total}장 · 얼굴 ${faces}개 발견`;
+      return `스캔 중${engNote} · ${done}장 · 얼굴 ${faces}개 발견`;
     }
     if (scan.last_error) return `⚠ ${scan.last_error}`;
     if (scan.finished_at) return scan.last_message || `완료 · ${done}장 중 얼굴 ${faces}개 발견`;

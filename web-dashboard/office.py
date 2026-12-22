@@ -759,13 +759,27 @@ def _face_summary(conn):
 
 
 def _face_engine_suffix(scan):
-    """Face 상태 문구 끝에 붙일 현재 엔진 표시 (PC GPU / Pi CPU 폴백). 스캔 상태에 엔진이 없으면 빈 문자열."""
+    """Face 상태 문구 끝에 붙일 현재 엔진 표시 (PC GPU / Pi CPU 폴백 / PC GPU + Pi CPU 병렬)."""
     eng = (scan or {}).get("engine")
     if eng == "local_cpu":
         return " · Pi CPU 폴백"
     if eng == "remote":
         return " · PC GPU"
+    if eng == "parallel":
+        return " · PC GPU + Pi CPU 병렬"
     return ""
+
+
+def _face_workers_suffix(scan):
+    """병렬 스캔에서 워커별 처리 건수 (PC n장 · Pi m장). 없으면 빈 문자열."""
+    workers = (scan or {}).get("workers")
+    if not isinstance(workers, dict):
+        return ""
+    remote = int(workers.get("remote") or 0)
+    local = int(workers.get("local") or 0)
+    if not (remote or local):
+        return ""
+    return f" · PC {remote:,}장 · Pi {local:,}장"
 
 
 def _face(conn):
@@ -774,12 +788,13 @@ def _face(conn):
     scan = _face_scan()
     now = time.time()
     suffix = _face_engine_suffix(scan)
+    workers = _face_workers_suffix(scan)
     if scan.get("running"):
         done, total = int(scan.get("done") or 0), int(scan.get("total") or 0)
         found = int(scan.get("faces_found") or 0)
         started = _epoch(scan.get("started_at")) or now
         if total > 0:
-            detail = f"얼굴 스캔 중{suffix} · {done}/{total}장 · 얼굴 {found}개 발견"
+            detail = f"얼굴 스캔 중{suffix}{workers} · {done}/{total}장 · 얼굴 {found}개 발견"
         else:
             detail = scan.get("last_message") or "얼굴 스캔 준비 중…"
             if suffix and suffix not in detail:
@@ -991,7 +1006,7 @@ def _collect():
                 scan = _face_scan()
                 entry["face_scan"] = {k: scan.get(k) for k in (
                     "running", "done", "total", "faces_found", "matched", "errors",
-                    "started_at", "finished_at", "last_message", "stopped", "engine")}
+                    "started_at", "finished_at", "last_message", "stopped", "engine", "workers")}
                 progress = _face_progress_base(conn)
                 progress["eta_seconds"] = _face_eta_seconds(progress, scan)
                 entry["face_progress"] = progress

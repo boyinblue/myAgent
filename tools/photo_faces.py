@@ -21,13 +21,15 @@
                                      [--local | --force-local]     # 아직 얼굴을 못 뽑은 사진을 검출해 저장
     python tools/photo_faces.py cluster [--threshold 0.45]          # 미분류 얼굴을 비슷한 끼리 묶기
 
-로컬 CPU 폴백(라즈베리파이 · InsightFace buffalo_l):
-- 원격 llm-dashboard(PC)가 정상이면 항상 원격(PC GPU)을 먼저 씁니다.
-- 원격 연결 실패·꺼짐(FaceRemoteError fatal)이고 insightface/onnxruntime 이 설치돼 있으며
-  config.json photo_faces.local_fallback(기본 true · PHOTO_FACES_LOCAL_FALLBACK=0 으로 끔)이 켜져 있으면
-  Pi 로컬 CPU로 이어서 검출합니다(동시성 1 · onnxruntime intra_op 2 · 사진마다 local_sleep_seconds 휴식 ·
-  동영상 변환 중에는 양보). --force-local 은 변환 중이어도 강제로 로컬 CPU로 실행합니다.
-  같은 모델 buffalo_l 만 써서 기존 DB 임베딩과 호환됩니다.
+로컬 CPU + 원격 PC GPU 병렬(라즈베리파이 InsightFace buffalo_l · PC llm-dashboard):
+- insightface/onnxruntime 이 설치돼 있고 config.json photo_faces.local_fallback(기본 true · PHOTO_FACES_LOCAL_FALLBACK=0 으로 끔)이
+  켜져 있으며 원격(PC GPU)도 쓸 수 있으면, photo_faces.parallel_local_with_remote(기본 true ·
+  PHOTO_FACES_PARALLEL_LOCAL_WITH_REMOTE=0 으로 끔)에 따라 PC 원격 워커(동시 기본 2)와 Pi 로컬 CPU 워커(1개)가
+  공유 큐에서 서로 다른 사진을 나눠 **동시에 병렬로** 처리합니다. 같은 모델 buffalo_l 이라 임베딩이 호환됩니다.
+- 원격 연결 실패·꺼짐(FaceRemoteError fatal)이면 원격 워커만 멈추고 Pi 로컬 CPU 워커가 남은 사진을 이어서 처리합니다.
+- Pi 로컬 워커(동시성 1 · onnxruntime intra_op 2 · 사진마다 local_sleep_seconds 휴식)는 동영상 변환 중에는 양보하고
+  그동안에도 원격 워커는 계속 처리합니다. --local / --force-local 은 원격 없이 Pi 로컬 CPU로만 실행합니다.
+- 병렬을 끄면 예전처럼 원격(PC GPU)만 쓰고 원격이 안 될 때만 Pi 로컬 CPU로 폴백합니다.
 
 동시 처리(scan_faces concurrency, 기본 2 · PHOTO_FACES_CONCURRENCY 환경변수 · --concurrency):
 - ThreadPoolExecutor 로 Pi 이미지 준비(photo_ai.prepare_image)와 원격 검출(detect)을 병렬로 미리 해 둡니다.
@@ -42,6 +44,7 @@ import io
 import json
 import math
 import os
+import queue
 import shutil
 import struct
 import subprocess
@@ -79,6 +82,7 @@ SCAN_CONCURRENCY_ENV = "PHOTO_FACES_CONCURRENCY"
 # - insightface/onnxruntime 이 아직 설치되지 않은 환경에서도 import 오류 없이 기존 원격 전용 동작을 유지합니다.
 LOCAL_ENGINE = "local_cpu"
 REMOTE_ENGINE = "remote"
+PARALLEL_ENGINE = "parallel"          # PC GPU(원격) + Pi CPU(로컬) 동시 병렬
 LOCAL_MODEL_NAME = "buffalo_l"
 LOCAL_PROVIDERS = ("CPUExecutionProvider",)
 LOCAL_DET_SIZE = (640, 640)
@@ -86,6 +90,7 @@ LOCAL_INTRA_OP_THREADS = 2      # onnxruntime 세션 스레드 (Pi 보호)
 LOCAL_INTER_OP_THREADS = 1
 LOCAL_SLEEP_SECONDS = 0.2       # 사진 1장 처리 뒤 잠깐 쉬어 Pi 대시보드·다른 작업에 CPU를 내어 줌
 LOCAL_FALLBACK_ENV = "PHOTO_FACES_LOCAL_FALLBACK"
+PARALLEL_ENV = "PHOTO_FACES_PARALLEL_LOCAL_WITH_REMOTE"
 LOCAL_TRANSCODE_POLL_SECONDS = 5.0
 LOCAL_TRANSCODE_WAIT_SECONDS = 30.0
 LOCAL_REQUIRED_PACKAGES = ("insightface", "onnxruntime", "numpy", "cv2")
@@ -95,6 +100,7 @@ LOCAL_INSTALL_LOG_KEEP = 200    # 최근 로그를 이만큼만 메모리에 보
 LOCAL_INSTALL_LOG_TAIL = 40     # 상태 응답으로 돌려줄 최근 줄 수 (30~50줄)
 FACE_SETTINGS_DEFAULTS = {
     "local_fallback": True,
+    "parallel_local_with_remote": True,
     "local_sleep_seconds": LOCAL_SLEEP_SECONDS,
     "local_intra_op_num_threads": LOCAL_INTRA_OP_THREADS,
     "local_yield_transcode": True,
@@ -143,7 +149,8 @@ def _num_setting(value, default, lo=0.0, hi=300.0):
 def load_face_settings():
     """config.json 의 photo_faces 설정(기본값 포함) + PHOTO_FACES_LOCAL_FALLBACK 환경변수 override.
 
-    - local_fallback (기본 true): PC(llm-dashboard)가 안 될 때 Pi 로컬 CPU 폴백 사용
+    - local_fallback (기본 true): PC(llm-dashboard)가 안 될 때 Pi 로컬 CPU 폴백 사용 (병렬의 전제 조건)
+    - parallel_local_with_remote (기본 true): PC GPU 원격 워커와 Pi CPU 로컬 워커를 동시에 병렬로 돌림
     - local_sleep_seconds (기본 0.2): 로컬 모드에서 사진 1장 처리 뒤 쉬는 시간
     - local_intra_op_num_threads (기본 2): onnxruntime CPU 스레드 수
     - local_yield_transcode (기본 true): 동영상 변환(TRANSCODE_LOCK) 중에는 로컬 CPU 스캔을 양보
@@ -160,6 +167,8 @@ def load_face_settings():
     settings = dict(FACE_SETTINGS_DEFAULTS)
     if "local_fallback" in raw:
         settings["local_fallback"] = _bool_setting(raw.get("local_fallback"), True)
+    if "parallel_local_with_remote" in raw:
+        settings["parallel_local_with_remote"] = _bool_setting(raw.get("parallel_local_with_remote"), True)
     if "local_sleep_seconds" in raw:
         settings["local_sleep_seconds"] = _num_setting(raw.get("local_sleep_seconds"), LOCAL_SLEEP_SECONDS, 0.0, 5.0)
     if "local_intra_op_num_threads" in raw:
@@ -180,12 +189,23 @@ def load_face_settings():
         settings["local_fallback"] = False
     elif env_flag in ("1", "true", "on", "yes"):
         settings["local_fallback"] = True
+    env_parallel = str(os.environ.get(PARALLEL_ENV, "") or "").strip().lower()
+    if env_parallel in ("0", "false", "off", "no"):
+        settings["parallel_local_with_remote"] = False
+    elif env_parallel in ("1", "true", "on", "yes"):
+        settings["parallel_local_with_remote"] = True
     return settings
 
 
 def local_fallback_enabled(settings=None):
     settings = settings if settings is not None else load_face_settings()
     return bool(settings.get("local_fallback", True))
+
+
+def parallel_local_enabled(settings=None):
+    """PC GPU 원격 워커와 Pi CPU 로컬 워커를 동시에 병렬로 돌릴지 (기본 true)."""
+    settings = settings if settings is not None else load_face_settings()
+    return bool(settings.get("parallel_local_with_remote", True))
 
 
 def _package_installed(name):
@@ -238,6 +258,7 @@ def local_engine_status(settings=None):
         "installed": installed,
         "available": bool(installed and enabled),
         "enabled": enabled,
+        "parallel_with_remote": parallel_local_enabled(settings) if installed and enabled else False,
         "providers": list(LOCAL_PROVIDERS) if installed else [],
         "missing": missing,
         "model_cached": local_model_cached(),
@@ -1409,6 +1430,9 @@ def _with_local_engine_info(status):
         out["effective"] = LOCAL_ENGINE
     else:
         out["effective"] = None
+    # PC GPU 와 Pi CPU 를 동시에 병렬로 쓸 수 있는 상태인지 (원격 정상 + 로컬 설치·활성 + 병렬 설정 on)
+    out["parallel_with_remote"] = bool(remote_ok and out["local_fallback_available"]
+                                       and parallel_local_enabled())
     return out
 
 
@@ -1600,7 +1624,11 @@ def _detect_one(photo_id, src, rotation, max_side, base_url, token, detect):
 
 
 def _engine_label(engine):
-    return "Pi CPU 폴백" if engine == LOCAL_ENGINE else "PC GPU"
+    if engine == LOCAL_ENGINE:
+        return "Pi CPU 폴백"
+    if engine == PARALLEL_ENGINE:
+        return "PC GPU + Pi CPU 병렬"
+    return "PC GPU"
 
 
 def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
@@ -1641,7 +1669,7 @@ def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
         rows = rows[:limit]
 
     stats = {"scanned": 0, "faces": 0, "matched": 0, "failed": 0, "no_source": 0, "stopped": False,
-             "yielded": False, "engine": None}
+             "yielded": False, "engine": None, "workers": {"remote": 0, "local": 0}}
 
     def notify(n_done):
         if progress is None:
@@ -1650,7 +1678,8 @@ def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
             progress({"done": n_done, "total": len(rows), "scanned": stats["scanned"],
                       "faces": stats["faces"], "matched": stats["matched"], "failed": stats["failed"],
                       "no_source": stats["no_source"], "stopped": stats["stopped"],
-                      "yielded": stats["yielded"], "engine": stats["engine"] or engine_mode})
+                      "yielded": stats["yielded"], "engine": stats["engine"] or engine_mode,
+                      "workers": dict(stats["workers"])})
         except Exception:
             pass
 
@@ -1840,7 +1869,317 @@ def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
             finally:
                 notify(n)
 
+    def run_parallel(remote_workers):
+        """PC GPU 원격 워커(remote_workers) + Pi 로컬 CPU 워커(1)가 공유 큐에서 서로 다른 사진을 나눠 병렬 처리.
+
+        - 원격 워커: 사진 준비(prepare_image) + 원격 검출(detect). fatal 오류(PC 꺼짐·연결 끊김)면 자기 사진을
+          큐 앞으로 되돌리고 원격 워커들을 멈춥니다 — 남은 사진은 Pi 로컬 워커가 이어서 처리합니다(기존 폴백 유지).
+        - Pi 로컬 워커(1개·onnxruntime intra_op 2): 동영상 변환 중에는 양보하고, 그동안에도 원격 워커는 계속 돕니다.
+        - 결과 처리(SQLite 쓰기·zero_face·progress·연속 실패 중단)는 기존처럼 전부 메인 스레드에서만 합니다.
+        """
+        nonlocal streak, engine_mode
+        stats["engine"] = PARALLEL_ENGINE
+        stats["workers"] = {"remote": 0, "local": 0}
+        sources = [pix._find_source(conn, roots, r["id"]) for r in rows]   # 원본 조회는 메인 스레드에서만 (SQLite)
+
+        work_cond = threading.Condition()
+        work_items = deque(range(len(rows)))
+        remote_active = [0]            # 살아 있는 원격 워커 수 (로컬 워커는 이들이 끝날 때까지 큐가 비어도 기다림)
+        active = [0]                   # 살아 있는 워커 전체 수
+        stop_new = threading.Event()   # 일시 정지(should_stop)·연속 실패 중단 — 새 사진을 꺼내지 않음
+        remote_stop = threading.Event()  # 원격 fatal — 원격 워커 중단
+        local_stop = threading.Event()   # 로컬 fatal·양보 — 로컬 워커 중단
+        local_yielded = [False]
+        held_seen = threading.Event()   # 워커가 should_stop(일시 정지)을 보고 새 사진 꺼내기를 멈춤
+        results = queue.Queue()
+        done_count = 0
+
+        def take_work(is_local):
+            with work_cond:
+                while True:
+                    if stop_new.is_set():
+                        return None
+                    if is_local and local_stop.is_set():
+                        return None
+                    if not is_local and remote_stop.is_set():
+                        return None
+                    if work_items:
+                        return work_items.popleft()
+                    if not is_local:
+                        return None
+                    if remote_active[0] <= 0:
+                        return None   # 원격 워커가 모두 끝나고 큐도 비었음
+                    work_cond.wait(timeout=0.2)   # 원격이 fatal 로 사진을 되돌릴 수도 있어 조금 더 기다림
+
+        def requeue_front(idx):
+            with work_cond:
+                work_items.appendleft(idx)
+                work_cond.notify_all()
+
+        def finish_worker(is_local):
+            with work_cond:
+                if not is_local:
+                    remote_active[0] -= 1
+                active[0] -= 1
+                work_cond.notify_all()
+
+        def alive_count():
+            with work_cond:
+                return active[0]
+
+        def remote_alive():
+            with work_cond:
+                return remote_active[0] > 0
+
+        def should_stop_now():
+            if not should_stop:
+                return False
+            try:
+                return bool(should_stop())
+            except Exception:
+                return False
+
+        def prepare_one(idx, src, r):
+            return photo_ai.prepare_image(src, int(max_side), int(r["rotation"] or 0))
+
+        def remote_worker():
+            try:
+                while True:
+                    if stop_new.is_set():
+                        break
+                    if should_stop_now():   # 일시 정지 — 새 사진은 꺼내지 않고 하던 것만 마칩니다
+                        held_seen.set()
+                        break
+                    idx = take_work(False)
+                    if idx is None:
+                        break
+                    if stop_new.is_set():
+                        requeue_front(idx)
+                        break
+                    if should_stop_now():
+                        held_seen.set()
+                        requeue_front(idx)
+                        break
+                    r = rows[idx]
+                    src = sources[idx]
+                    if src is None:
+                        results.put({"idx": idx, "kind": "no_source"})
+                        continue
+                    try:
+                        jpeg = prepare_one(idx, src, r)
+                    except Exception as exc:
+                        results.put({"idx": idx, "kind": "image",
+                                     "error": f"이미지를 읽지 못했습니다 — {type(exc).__name__}: {exc}"})
+                        continue
+                    if remote_stop.is_set():
+                        requeue_front(idx)   # 다른 원격 워커가 fatal 로 멈춘 뒤 — 이 사진은 Pi 로컬이 처리
+                        break
+                    try:
+                        result = detect(jpeg, base_url, timeout=SCAN_DETECT_TIMEOUT, token=token)
+                    except FaceRemoteError as exc:
+                        if exc.fatal:
+                            remote_stop.set()
+                            requeue_front(idx)
+                            results.put({"idx": idx, "kind": "remote_fatal", "error": str(exc)})
+                            break
+                        results.put({"idx": idx, "kind": "remote", "error": str(exc)})
+                        continue
+                    except Exception as exc:   # 예상 밖 오류도 한 장 때문에 멈추지 않게
+                        results.put({"idx": idx, "kind": "unexpected", "error": f"{type(exc).__name__}: {exc}"})
+                        continue
+                    eng = (result.get("engine") if isinstance(result, dict) else None) or REMOTE_ENGINE
+                    results.put({"idx": idx, "kind": "ok", "engine": eng, "result": result})
+            finally:
+                finish_worker(False)
+
+        def parallel_local_gate():
+            """병렬 모드의 Pi 로컬 워커용 양보 규칙. True = 로컬 계속, False = 이번 스캔은 로컬 양보(원격은 계속)."""
+            if force_local:
+                return True
+            if not settings.get("local_yield_transcode", True):
+                return True
+            if not _transcode_running():
+                return True
+            wait = max(0.0, float(settings.get("local_transcode_wait_seconds") or 0.0))
+            poll = max(0.05, float(settings.get("local_transcode_poll_seconds") or LOCAL_TRANSCODE_POLL_SECONDS))
+            log("[i] 동영상 변환이 실행 중이라 Pi 로컬 CPU 얼굴 인식만 잠시 기다립니다 (PC GPU 는 계속).")
+            deadline = time.monotonic() + wait
+            while True:
+                if stop_new.is_set() or local_stop.is_set():
+                    return False
+                if should_stop_now():
+                    held_seen.set()
+                    return False
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(poll, remaining))
+                if not _transcode_running():
+                    log("[i] 동영상 변환이 끝나 Pi 로컬 CPU 얼굴 인식을 이어서 시작합니다.")
+                    return True
+            local_yielded[0] = True
+            local_stop.set()
+            log("[i] 동영상 변환이 계속되고 있어 Pi 로컬 CPU 얼굴 인식만 이번 스캔에서 양보합니다. (PC GPU 는 계속)")
+            return False
+
+        def local_worker():
+            try:
+                while True:
+                    if stop_new.is_set() or local_stop.is_set():
+                        break
+                    if should_stop_now():
+                        held_seen.set()
+                        break
+                    if not parallel_local_gate():
+                        break
+                    idx = take_work(True)
+                    if idx is None:
+                        break
+                    if stop_new.is_set():
+                        requeue_front(idx)
+                        break
+                    if should_stop_now():
+                        held_seen.set()
+                        requeue_front(idx)
+                        break
+                    r = rows[idx]
+                    src = sources[idx]
+                    if src is None:
+                        results.put({"idx": idx, "kind": "no_source"})
+                        continue
+                    try:
+                        jpeg = prepare_one(idx, src, r)
+                    except Exception as exc:
+                        results.put({"idx": idx, "kind": "image",
+                                     "error": f"이미지를 읽지 못했습니다 — {type(exc).__name__}: {exc}"})
+                        continue
+                    if local_stop.is_set() or stop_new.is_set():
+                        requeue_front(idx)
+                        break
+                    try:
+                        result = detect_local_safe(jpeg)
+                    except FaceRemoteError as exc:
+                        if exc.fatal:
+                            local_stop.set()
+                            requeue_front(idx)
+                            results.put({"idx": idx, "kind": "local_fatal", "error": str(exc)})
+                            break
+                        results.put({"idx": idx, "kind": "local", "error": str(exc)})
+                        continue
+                    except Exception as exc:   # 예상 밖 오류도 한 장 때문에 멈추지 않게
+                        results.put({"idx": idx, "kind": "unexpected", "error": f"{type(exc).__name__}: {exc}"})
+                        continue
+                    results.put({"idx": idx, "kind": "ok", "engine": LOCAL_ENGINE, "result": result})
+                    sleep_s = float(settings.get("local_sleep_seconds") or 0.0)
+                    if sleep_s > 0:
+                        time.sleep(sleep_s)   # Pi 보호: 한 장 처리 뒤 쉬어 줌
+            finally:
+                finish_worker(True)
+
+        def update_parallel_engine():
+            if engine_mode == LOCAL_ENGINE:
+                stats["engine"] = LOCAL_ENGINE
+            elif local_stop.is_set() and not remote_stop.is_set():
+                stats["engine"] = REMOTE_ENGINE
+            elif remote_stop.is_set() and not local_stop.is_set():
+                stats["engine"] = LOCAL_ENGINE
+            else:
+                stats["engine"] = PARALLEL_ENGINE
+
+        def record_result(outcome):
+            nonlocal streak, done_count
+            idx = outcome.get("idx")
+            r = rows[idx] if isinstance(idx, int) and 0 <= idx < len(rows) else None
+            kind = outcome.get("kind")
+            if kind == "ok":
+                eng = outcome.get("engine") or REMOTE_ENGINE
+                key = "local" if eng == LOCAL_ENGINE else "remote"
+                stats["workers"][key] = int(stats["workers"].get(key) or 0) + 1
+                apply_success(r, outcome.get("result"))
+                done_count += 1
+                if done_count % 20 == 0:
+                    el = time.time() - t0
+                    log(f"[*] {done_count}/{len(rows)} ({_engine_label(stats['engine'] or engine_mode)}, {el / done_count:.1f}초/장): "
+                        f"얼굴 {stats['faces']}, 자동 일치 {stats['matched']}, 실패 {stats['failed']}, 매체 없음 {stats['no_source']}")
+                return
+            if kind == "no_source":
+                stats["no_source"] += 1
+                done_count += 1
+                return
+            if kind == "remote_fatal":
+                # 원격 워커가 사진을 큐 앞으로 되돌렸습니다 — Pi 로컬 워커가 이어서 처리합니다
+                switch_to_local(str(outcome.get("error") or ""))
+                return
+            if kind == "local_fatal":
+                # Pi 로컬 엔진만 멈춥니다. 원격이 살아 있으면 원격으로 계속 처리합니다
+                log(f"[!] Pi 로컬 CPU 얼굴 엔진을 쓸 수 없어 이번 스캔에서 제외합니다: {outcome.get('error')}")
+                local_stop.set()
+                if remote_stop.is_set() or not remote_alive():
+                    stats["stopped"] = True
+                    stop_new.set()
+                return
+            stats["failed"] += 1
+            streak += 1
+            if r is not None:
+                src = sources[idx]
+                src_name = src.name if src is not None else r["id"]
+                log(f"[!] {r['id']} ({src_name}): {outcome.get('error')}")
+            else:
+                log(f"[!] {outcome.get('error')}")
+            done_count += 1
+            if streak >= photo_ai.STOP_AFTER_CONSECUTIVE_FAILURES:
+                stats["stopped"] = True
+                stop_new.set()
+
+        remote_threads = [threading.Thread(target=remote_worker, name=f"face-remote-{i}", daemon=True)
+                          for i in range(max(1, int(remote_workers)))]
+        local_thread = threading.Thread(target=local_worker, name="face-local", daemon=True)
+        with work_cond:
+            active[0] = len(remote_threads) + 1
+            remote_active[0] = len(remote_threads)
+        try:
+            for t in remote_threads:
+                t.start()
+            local_thread.start()
+            while True:
+                if not stop_new.is_set() and should_stop_now():
+                    held_seen.set()
+                    stop_new.set()
+                    with work_cond:
+                        work_cond.notify_all()
+                try:
+                    outcome = results.get(timeout=0.1)
+                except queue.Empty:
+                    if alive_count() <= 0 and results.empty():
+                        break
+                    continue
+                record_result(outcome)
+                update_parallel_engine()
+                if stats.get("stopped"):
+                    stop_new.set()
+                notify(done_count)
+        finally:
+            stop_new.set()
+            with work_cond:
+                work_cond.notify_all()
+            for t in remote_threads:
+                t.join(timeout=SCAN_DETECT_TIMEOUT + 5)
+            local_thread.join(timeout=SCAN_DETECT_TIMEOUT + 5)
+
+        if held_seen.is_set():
+            stats["held"] = True
+        with work_cond:
+            remaining_work = len(work_items)
+        if remaining_work > 0 and not stats.get("held") and not stats.get("stopped"):
+            if local_yielded[0]:
+                stats["yielded"] = True   # 원격도 없고 Pi 가 동영상 변환 중이라 양보 — 다음에 이어서
+            else:
+                stats["stopped"] = True
+        update_parallel_engine()
+
     mode = scan_concurrency(concurrency)
+    parallel_ok = bool(not force_engine_local and local_ok
+                       and settings.get("parallel_local_with_remote", True))
     if engine_mode == LOCAL_ENGINE:
         mode = 1   # 로컬 CPU 폴백은 항상 단일 작업(Pi 보호)
     if engine_mode == LOCAL_ENGINE:
@@ -1849,6 +2188,9 @@ def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
             run_serial(0)
         else:
             stats["engine"] = LOCAL_ENGINE
+    elif parallel_ok:
+        log(f"[*] {len(rows)}장에서 얼굴을 검출합니다 ({ai_cfg.get('base_url') or '?'} + Pi CPU 병렬, PC 동시 {mode} + Pi 1)")
+        run_parallel(mode)
     elif mode <= 1:
         # 예전과 같은 직렬 경로 (concurrency=1)
         log(f"[*] {len(rows)}장에서 얼굴을 검출합니다 ({ai_cfg.get('base_url') or '?'})")
@@ -1930,8 +2272,11 @@ def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
                 run_serial(fallback_at)
     _save_scan_state(state)
     eng_label = _engine_label(stats["engine"] or engine_mode)
+    wr = int(stats["workers"].get("remote") or 0)
+    wl = int(stats["workers"].get("local") or 0)
+    worker_note = f" · PC GPU {wr}장 · Pi CPU {wl}장" if (wr or wl) else ""
     log(f"[+] 얼굴 검출 끝 ({eng_label} · {time.time() - t0:.0f}초): 사진 {stats['scanned']}장, 얼굴 {stats['faces']}개, "
-        f"자동 일치 {stats['matched']}, 실패 {stats['failed']}, 매체 없음 {stats['no_source']}"
+        f"자동 일치 {stats['matched']}, 실패 {stats['failed']}, 매체 없음 {stats['no_source']}{worker_note}"
         + (" · 동영상 변환 중이라 양보" if stats.get("yielded") else ""))
     return stats
 

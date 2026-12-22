@@ -422,6 +422,7 @@ const REPORT_STYLE = `
 .office-face-stats dd { margin: 0; font-size: 15px; font-weight: 700; color: #1e293b; font-variant-numeric: tabular-nums; word-break: break-word; }
 .office-face-scanline { margin: 8px 0 0; font-size: 12px; color: #475569; line-height: 1.45; word-break: keep-all; overflow-wrap: anywhere; }
 .office-face-scanline.running { color: #9d174d; font-weight: 600; }
+.office-face-workers { margin: 6px 0 0; font-size: 12px; color: #475569; font-variant-numeric: tabular-nums; word-break: keep-all; }
 .office-face-bar { position: relative; height: 8px; margin-top: 6px; border-radius: 999px; background: #fce7f3; overflow: hidden; }
 .office-face-bar i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #f472b6, #ec4899); transition: width 0.6s ease; }
 .office-face-bar.indeterminate i { width: 40%; animation: officeIndeterminate 1.4s ease-in-out infinite; }
@@ -594,7 +595,13 @@ function faceWorkHtml(s) {
       ? `<div class="office-face-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" aria-label="이번 배치 얼굴 스캔 ${pct}%"><i style="width:${pct}%"></i></div>`
       : '<div class="office-face-bar indeterminate" role="progressbar" aria-label="이번 배치 얼굴 스캔 진행 중"><i></i></div>')
     : '';
-  const engineLabel = scan.engine === 'local_cpu' ? 'Pi CPU 폴백' : (scan.engine === 'remote' ? 'PC GPU' : '');
+  const engineLabel = scan.engine === 'parallel' ? 'PC GPU + Pi CPU 병렬'
+    : (scan.engine === 'local_cpu' ? 'Pi CPU 폴백' : (scan.engine === 'remote' ? 'PC GPU' : ''));
+  const workers = scan.workers || {};
+  const wr = Number(workers.remote) || 0;
+  const wl = Number(workers.local) || 0;
+  const workersText = (wr || wl) ? `PC GPU ${wr.toLocaleString()}장 · Pi CPU ${wl.toLocaleString()}장` : '';
+  const workersLine = workersText ? `<p class="office-face-workers">워커별 처리 · ${escapeHtml(workersText)}</p>` : '';
   const scanText = running
     ? (scan.last_message || `얼굴 스캔 중 · ${done}/${total}장`)
     : (scan.last_message || '');
@@ -634,7 +641,7 @@ function faceWorkHtml(s) {
         <div><dt>이름</dt><dd>${people.toLocaleString()}명</dd></div>
       </dl>
       ${overallHtml}
-      ${scanLine}${bar}
+      ${scanLine}${bar}${workersLine}
     </section>`;
 }
 
