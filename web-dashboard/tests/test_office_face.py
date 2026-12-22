@@ -1020,7 +1020,7 @@ class FaceOfficeJsTest(unittest.TestCase):
         for token in ("office-face-overall", "전체 진행", "이번 배치", "faceEtaText", "전체 완료!", "예상 "):
             self.assertIn(token, self.js)
         # 부르기 버튼은 관리자에게만 (office.js)
-        self.assertIn("Boolean(window.dashboardAdminAuthenticated) && s.state !== 'working'", self.js)
+        self.assertIn("Boolean(window.dashboardAdminAuthenticated) && (s.state !== 'working' || Boolean(s.hold))", self.js)
 
     def test_face_eta_text_formats(self):
         import quickjs

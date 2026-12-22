@@ -30,6 +30,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import photo_ai  # noqa: E402
 import photo_index as pix  # noqa: E402
+import staff_hold  # noqa: E402  사무실 일시 정지·퇴근
 
 LLMError = photo_ai.LLMError
 STT_LOCK = pix.PROJECT_ROOT / ".runtime" / "photo_stt.lock"
@@ -186,6 +187,9 @@ def start_background():
 
 def cmd_run(conn, cfg, pcfg, args):
     """목록을 다 인식하면 그사이 포터 등으로 새로 들어온 동영상이 있는지 다시 보고, 있으면 이어서 합니다."""
+    if staff_hold.held("scribe"):   # PC 를 깨우기 전에 확인합니다
+        print("[i] Scribe 가 쉬는 중이라 인식하지 않습니다 (사무실에서 부르면 다시 시작)", flush=True)
+        return
     check_model(cfg)
     tried = set()
     while True:
@@ -210,6 +214,10 @@ def _run_rows(conn, cfg, pcfg, args, rows):
     finished = True
     t0 = time.time()
     for n, row in enumerate(rows, 1):
+        if staff_hold.held("scribe"):
+            print("[i] 사무실에서 쉬게 해서 멈춥니다. 남은 동영상은 다음에 이어서 합니다", flush=True)
+            finished = False
+            break
         src = _source(conn, roots, row)
         if src is None:
             no_source += 1

@@ -84,6 +84,7 @@ function sizeText(bytes) {
 function statusText(s) {
   if (s.state === 'working') return `작업 중${s.detail ? ` · ${s.detail}` : ''}`;
   if (s.state === 'sleeping') return `취침 중 · ${Math.max(1, Math.ceil(s.leave_in / 60))}분 안에 일이 없으면 퇴근`;
+  if (s.state === 'paused') return `일시 정지 · ${s.detail}`;
   if (s.detail) return `퇴근 · ${s.detail}`;
   return `퇴근${s.last_active ? ` · 마지막 작업 ${whenText(s.last_active)}` : ''}`;
 }
@@ -99,7 +100,7 @@ function renderStaff(staff) {
       ${(s.state === 'working' || !window.dashboardAdminAuthenticated) ? '' : `<button type="button" data-call="${escapeHtml(s.key)}">부르기</button>`}</li>`).join('');
   if (focused) staffList.querySelector(`[data-${focused.attr}="${CSS.escape(focused.key)}"]`)?.focus();
   const n = (state) => staff.filter((s) => s.state === state).length;
-  summary.textContent = `작업 ${n('working')} · 취침 ${n('sleeping')} · 퇴근 ${n('off')}`;
+  summary.textContent = `작업 ${n('working')} · 취침 ${n('sleeping')}${n('paused') ? ` · 정지 ${n('paused')}` : ''} · 퇴근 ${n('off')}`;
   renderAttendance(staff);
 }
 
@@ -198,6 +199,7 @@ async function toggleUploads(paused) {
     alert(`사진 업로드 ${paused ? '일시 중지' : '다시 받기'} 실패: ${e.message}`);
   } finally {
     uploadsBusy = false;
+    lastReportHtml = '';
     renderStorage(lastStorage);
     poll();
   }
@@ -280,6 +282,30 @@ async function callStaff(key, name, afterLogin = false) {
   }
 }
 
+// 일시 정지(pause)·퇴근(off): 하던 한 장을 마치고 멈춥니다. 다시 부르면 풀립니다.
+async function holdStaff(key, mode) {
+  const name = staffName(key);
+  try {
+    const send = () => fetch('/api/office/hold', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key, mode }),
+    });
+    let resp = await send();
+    let data = await resp.json();
+    if (resp.status === 403 && data.code === 'admin_required' && window.adminLogin) {
+      if (!(await window.adminLogin(data.error))) throw new Error('관리자 로그인이 필요합니다.');
+      resp = await send();
+      data = await resp.json();
+    }
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    toast(`${name}: ${data.message}`);
+  } catch (e) {
+    toast(`${name}을(를) 멈추지 못했습니다: ${e.message}`);
+  } finally {
+    lastReportHtml = '';   // 실패해도 눌렀던 버튼을 다시 쓸 수 있게 그립니다
+    poll();
+  }
+}
+
 staffList.addEventListener('click', (ev) => {
   const btn = ev.target.closest('[data-call]');
   if (btn) { callStaff(btn.dataset.call, btn.closest('li').querySelector('b').textContent); return; }
@@ -302,7 +328,7 @@ if (attendance) {
 // 직원(3D 책상·목록 이름)을 누르면 바로 부르지 않고, 지금 하고 있는 일을 보고하는 팝업을 띄웁니다.
 // 팝업의 '부르기 (출근시키기)' 를 눌러야 POST /api/office/call 이 나갑니다 (관리자가 아니면 로그인 창).
 const CALLABLE = ['crawler', 'pixel', 'scout', 'reel', 'cloud', 'scribe', 'face'];   // 퇴근·취침 중일 때 불러 출근시킬 수 있는 직원
-const REPORT_LABELS = { working: '작업 중', sleeping: '취침', off: '퇴근' };
+const REPORT_LABELS = { working: '작업 중', sleeping: '취침', paused: '일시 정지', off: '퇴근' };
 const REPORT_WHY_NOT = {
   working: '지금 작업 중이라 부를 필요가 없습니다.',
   porter: '아이폰 앱에서 사진을 보내면 일을 시작합니다. 직접 부를 수는 없습니다.',
@@ -329,6 +355,7 @@ const REPORT_STYLE = `
 .office-report-badge::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .office-report-badge.working { background: #dcfce7; color: #166534; }
 .office-report-badge.sleeping { background: #fef3c7; color: #92400e; }
+.office-report-badge.paused { background: #fef3c7; color: #92400e; }
 .office-report-badge.off { background: #e2e8f0; color: #475569; }
 .office-profile { position: relative; overflow: hidden; margin: 0 0 4px; padding: 15px 14px 13px; border-radius: 14px;
   background: #f8fafc; border: 1px solid #e2e8f0; }
@@ -623,6 +650,10 @@ function openStaffReport(key) {
       if (ev.target === reportEl) { closeStaffReport(); return; }
       if (ev.target.closest('[data-report-close]')) { closeStaffReport(); return; }
       if (ev.target.closest('[data-open-face-labeling]')) { closeStaffReport(); openFaceLabeling(); return; }
+      const uploadsBtn = ev.target.closest('[data-report-uploads]');
+      if (uploadsBtn) { uploadsBtn.disabled = true; toggleUploads(uploadsBtn.dataset.reportUploads === '1'); return; }
+      const holdBtn = ev.target.closest('[data-report-hold]');
+      if (holdBtn) { holdBtn.disabled = true; holdStaff(holdBtn.dataset.key, holdBtn.dataset.reportHold); return; }
       const callBtn = ev.target.closest('[data-report-call]');
       if (!callBtn) return;
       const k = callBtn.dataset.reportCall;
@@ -664,9 +695,16 @@ function renderStaffReport() {
   const photo = s.photo_id ? { id: s.photo_id, label: '지금 보고 있는 사진' }
     : related.map((h) => h.photo_id).find(Boolean) ? { id: related.map((h) => h.photo_id).find(Boolean), label: '최근 전달된 사진' } : null;
   const leave = s.leave_in != null ? `${Math.max(1, Math.ceil(s.leave_in / 60))}분 뒤 퇴근 (일이 없으면)`
-    : s.state === 'working' ? '작업이 끝나고 5분 뒤' : '퇴근함';
+    : s.state === 'working' ? (s.hold ? '하던 일을 마치면' : '작업이 끝나고 5분 뒤') : s.state === 'paused' ? '일시 정지 중' : '퇴근함';
   const doing = s.detail || (s.state === 'working' ? '작업 중' : s.state === 'sleeping' ? '자리에서 쉬는 중' : '지금은 퇴근한 상태입니다');
-  const canCall = Boolean(window.dashboardAdminAuthenticated) && s.state !== 'working' && CALLABLE.includes(s.key);
+  // 일하거나 쉬고 있는 직원은 멈출 수 있습니다. 포터는 디스크 카드의 업로드 일시 중지와 같은 스위치를 씁니다.
+  const admin = Boolean(window.dashboardAdminAuthenticated);
+  const holdButtons = !admin ? '' : s.key === 'porter' && lastUploads
+    ? `<button type="button" data-report-uploads="${lastUploads.paused ? '0' : '1'}">${lastUploads.paused ? '▶ 업로드 다시 받기' : '⏸ 업로드 일시 중지'}</button>`
+    : !s.holdable || s.state === 'off' ? ''
+      : `${s.hold ? '' : `<button type="button" data-report-hold="pause" data-key="${escapeHtml(s.key)}">⏸ 일시 정지</button>`}`
+        + `${s.hold && s.hold.mode === 'off' ? '' : `<button type="button" data-report-hold="off" data-key="${escapeHtml(s.key)}" title="내일 오전 8시까지 쉽니다">🏠 퇴근</button>`}`;
+  const canCall = Boolean(window.dashboardAdminAuthenticated) && (s.state !== 'working' || Boolean(s.hold)) && CALLABLE.includes(s.key);
   const whyNot = s.state === 'working' ? REPORT_WHY_NOT.working
     : (REPORT_WHY_NOT[s.key] || (!window.dashboardAdminAuthenticated && CALLABLE.includes(s.key)
       ? '직원을 부르는 것은 관리자만 할 수 있습니다.' : ''));
@@ -711,8 +749,8 @@ function renderStaffReport() {
     </section>
     <footer class="office-report-foot">
       ${canCall
-        ? `<button type="button" class="office-report-call" data-report-call="${escapeHtml(s.key)}">부르기 (출근시키기)</button><button type="button" data-report-close>닫기</button>`
-        : `${whyNot ? `<p class="office-report-hint">${escapeHtml(whyNot)}</p>` : ''}<button type="button" data-report-close>닫기</button>`}
+        ? `<button type="button" class="office-report-call" data-report-call="${escapeHtml(s.key)}">${s.hold && s.state !== 'off' ? '▶ 다시 일하기' : '부르기 (출근시키기)'}</button>${holdButtons}<button type="button" data-report-close>닫기</button>`
+        : `${whyNot ? `<p class="office-report-hint">${escapeHtml(whyNot)}</p>` : ''}${holdButtons}<button type="button" data-report-close>닫기</button>`}
       ${faceLink}
     </footer>
   </div>`;
@@ -721,6 +759,7 @@ function renderStaffReport() {
   const active = document.activeElement;
   const focusSel = active && reportEl.contains(active)
     ? ('reportClose' in active.dataset ? '[data-report-close]'
+      : active.dataset.reportHold ? `[data-report-hold="${active.dataset.reportHold}"]`
       : active.dataset.reportCall ? `[data-report-call="${CSS.escape(active.dataset.reportCall)}"]` : null) : null;
   const prev = reportEl.querySelector('.office-report');
   const scrollTop = prev ? prev.scrollTop : 0;
@@ -1201,7 +1240,7 @@ function createScene(THREE, initialStaff, initialHandoffs = []) {
     updateTag(width, height) {
       const compact = width > 0 && width <= MOBILE_STAGE_WIDTH;
       const note = { arriving: ' 출근 중', leaving: ' 퇴근 중', away: ' 퇴근' }[this.place]
-        ?? (this.state === 'working' ? '' : ' 💤');
+        ?? (this.state === 'working' ? '' : this.state === 'paused' ? ' ⏸' : ' 💤');
       if (compact) {
         // 모바일(좁은 캔버스): 이름 말풍선이 서로 겹쳐 캐릭터를 가리므로 작은 상태 점만 찍습니다
         if (this.tag.textContent !== '') this.tag.textContent = '';

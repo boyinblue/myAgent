@@ -923,7 +923,7 @@ def _detect_one(photo_id, src, rotation, max_side, base_url, token, detect):
 
 def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
                max_side=FACE_MAX_SIDE, auto_match_threshold=AUTO_MATCH_THRESHOLD, log=print,
-               detect_fn=None, progress=None, concurrency=None):
+               detect_fn=None, progress=None, concurrency=None, should_stop=None):
     """아직 얼굴을 저장하지 않은 사진을 검출해 photo_faces 에 저장합니다.
 
     얼굴이 하나도 없는 사진은 .runtime/photo_faces_scanned.json 에 적어 두어 다음 스캔에서 또 부르지 않습니다
@@ -932,6 +932,7 @@ def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
                  병렬이어도 DB 쓰기(store_detected_faces)·zero_face 저장·progress·연속 실패 중단은 메인 스레드에서만 합니다.
     progress: 대시보드 진행률 표시용 콜백(선택). 사진 한 장마다
               {"done", "total", "scanned", "faces", "matched", "failed", "no_source", "stopped"} 를 받습니다.
+    should_stop: True 를 돌려주면 새 사진을 시작하지 않고, 하던 것만 저장한 뒤 끝냅니다 (결과에 "held": True).
     돌려줌: {"scanned", "faces", "matched", "failed", "no_source", "stopped"}
     """
     detect = detect_fn or detect_faces_remote
@@ -982,6 +983,9 @@ def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
         # 예전과 같은 직렬 경로 (concurrency=1)
         log(f"[*] {len(rows)}장에서 얼굴을 검출합니다 ({ai_cfg.get('base_url') or '?'})")
         for n, r in enumerate(rows, 1):
+            if should_stop and should_stop():
+                stats["held"] = True
+                break
             try:
                 src = pix._find_source(conn, roots, r["id"])
                 if src is None:
@@ -1035,6 +1039,10 @@ def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
             stop = False
             while True:
                 while not stop and len(pending) < mode and next_pos < len(rows):
+                    if should_stop and should_stop():
+                        stats["held"] = True
+                        next_pos = len(rows)
+                        break
                     next_pos += 1
                     r = rows[next_pos - 1]
                     src = pix._find_source(conn, roots, r["id"])

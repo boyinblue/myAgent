@@ -27,6 +27,7 @@ from flask import Blueprint, Response, current_app, jsonify, request, send_file
 import photo_ai
 import photo_faces as pf
 import photos as photos_api
+import staff_hold
 import photo_index as pix
 
 try:   # 살짝 잘린 사진 파일도 열 수 있게 (기본 Pillow 는 OSError: image file is truncated)
@@ -181,7 +182,7 @@ def _execute_scan(limit, only_people, redo, progress, log):
             pass
         ai_cfg = photo_ai.load_ai_config()
         return pf.scan_faces(conn, cfg, ai_cfg, limit=limit, only_people=only_people, redo=redo,
-                             log=log, progress=progress)
+                             log=log, progress=progress, should_stop=lambda: staff_hold.held("face"))
     finally:
         conn.close()
 
@@ -271,7 +272,11 @@ def _scan_worker(limit, only_people, redo, auto=False):
             last_error = _scan_state.get("last_error")
             total = int(_scan_state.get("total") or 0)
         total = total or scanned
-        if stopped:
+        if res.get("held"):   # 사무실에서 일시 정지·퇴근: 오류가 아니고, 다음 묶음으로 이어 가지도 않습니다
+            _scan_update(running=False, finished_at=pix.now_iso(), done=scanned, total=total,
+                         faces_found=faces, matched=matched, errors=failed, stopped=False,
+                         last_error=None, last_message=f"쉬는 중 · {scanned}장까지 스캔함")
+        elif stopped:
             err = last_error or "스캔이 중간에 멈췄습니다."
             message = f"중단됨 · {err}"
             _scan_update(running=False, finished_at=pix.now_iso(), done=scanned, total=total,
@@ -1089,6 +1094,8 @@ def _begin_face_scan(limit=SCAN_DEFAULT_LIMIT, only_people=True, redo=False, eng
         code, message = err
         return 503, {"error": message, "code": code, "remote_engine": engine}
 
+    if not auto:   # 사람이 직접 시작하면 쉬는 것을 풉니다 (안 풀면 시작하자마자 멈춤)
+        staff_hold.release("face")
     with _SCAN_LOCK:
         if _scan_state.get("running"):
             return 409, running_payload()
@@ -1251,6 +1258,9 @@ def auto_trigger_face_scan(source=AUTO_SCAN_SOURCE, photo_ids=None, reason="", a
     try:
         if not auto_scan_enabled(app):
             out.update(reason="disabled", message="자동 얼굴 스캔이 꺼져 있습니다.")
+            return out
+        if staff_hold.held("face"):
+            out.update(reason="held", message="Face 가 쉬는 중입니다.")
             return out
         with _SCAN_LOCK:
             if _scan_state.get("running"):

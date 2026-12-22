@@ -31,6 +31,7 @@ if str(WEB_DASHBOARD_DIR) not in sys.path:
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
+import _login_helper  # noqa: E402,F401  실제 일시 정지 기록과 분리
 import photo_ai  # noqa: E402
 import photo_faces as pf  # noqa: E402
 import photo_index as pix  # noqa: E402

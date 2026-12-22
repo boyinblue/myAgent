@@ -212,6 +212,7 @@ class AdminLockTest(unittest.TestCase):
             "/api/history/events/<int:event_id>",
             "/api/history/people",
             "/api/office/call",
+            "/api/office/hold",
             "/api/voice/<voice_id>",
             "/api/disks",
             "/api/uploads/pause",

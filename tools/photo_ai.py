@@ -55,6 +55,7 @@ from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import photo_index as pix  # noqa: E402
+import staff_hold  # noqa: E402  사무실 일시 정지·퇴근
 import wol  # noqa: E402  PC Wake-on-LAN (config.json llm_wol)
 import llm_health  # noqa: E402  LLM 서버 마지막 성공·끊김 기록
 
@@ -1309,6 +1310,9 @@ def handoff_person_photos_to_face(stats, finished=True, dashboard_url=None, time
 def cmd_analyze(conn, cfg, pcfg, args):
     """목록을 다 분석하면 그사이 새로 스캔된 사진이 있는지 다시 보고, 있으면 이어서 합니다.
     분석이 끝나면 사람 사진이 있는 경우 Face(인물 라벨링)에게 넘겨 자동 얼굴 스캔을 부릅니다."""
+    if staff_hold.held("pixel"):   # PC 를 깨우기 전에 확인합니다
+        print("[i] Pixel 이 쉬는 중이라 분석하지 않습니다 (사무실에서 부르면 다시 시작)", flush=True)
+        return
     model = pick_model(cfg, args.model)
     tried = set()
     stats = {"done": 0, "person_ids": []}
@@ -1357,6 +1361,9 @@ def _analyze_rows(conn, cfg, pcfg, args, model, rows, stats=None):
     return _analyze_rows_parallel(conn, cfg, pcfg, args, model, rows, stats=stats, concurrency=concurrency)
 
 
+HELD_MESSAGE = "[i] 사무실에서 쉬게 해서 멈춥니다. 남은 사진은 다음에 이어서 합니다"
+
+
 def _analyze_rows_serial(conn, cfg, pcfg, args, model, rows, stats=None):
     """예전과 같은 한 장씩 직렬 분석 (concurrency=1)."""
     print(f"[*] 모델 {model} 로 {len(rows)}장 분석 ({cfg['base_url']})", flush=True)
@@ -1365,6 +1372,10 @@ def _analyze_rows_serial(conn, cfg, pcfg, args, model, rows, stats=None):
     finished = True
     t0 = time.time()
     for n, r in enumerate(rows, 1):
+        if staff_hold.held("pixel"):
+            print(HELD_MESSAGE, flush=True)
+            finished = False
+            break
         src = pix._find_source(conn, roots, r["id"])
         if src is None:
             no_source += 1
@@ -1429,6 +1440,11 @@ def _analyze_rows_parallel(conn, cfg, pcfg, args, model, rows, stats=None, concu
         while True:
             # 창(concurrency)만큼 미리 준비·요청을 제출해 다음 사진을 겹쳐 처리합니다
             while not stop and len(pending) < concurrency and next_pos < len(rows):
+                if staff_hold.held("pixel"):   # 새로 시작하지 않고, 이미 보낸 것은 끝까지 받아 저장합니다
+                    print(HELD_MESSAGE, flush=True)
+                    finished = False
+                    next_pos = len(rows)
+                    break
                 r = rows[next_pos]
                 next_pos += 1
                 src = pix._find_source(conn, roots, r["id"])

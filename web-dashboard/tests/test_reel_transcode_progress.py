@@ -47,7 +47,7 @@ class CmdTranscodeProgressTest(unittest.TestCase):
         def fake_find(conn, roots, photo_id):
             return files.get(photo_id)
 
-        def fake_transcode(src, dest, duration=None, progress=None):
+        def fake_transcode(src, dest, duration=None, progress=None, should_stop=None):
             if fail_on is not None and src.name == fail_on:
                 raise RuntimeError("ffmpeg 실패")
             return dest

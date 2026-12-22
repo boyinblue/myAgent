@@ -7,6 +7,21 @@ role 은 넣지 않습니다: 각 테스트가 admin_authenticated 를 켜고 �
 """
 
 
+import atexit
+import shutil
+import tempfile
+from pathlib import Path
+
+import staff_hold
+import upload_pause
+
+# 지금 대시보드에서 업로드를 일시 중지했거나 직원을 쉬게 했어도 테스트 결과가 달라지지 않게, 빈 기록을 씁니다.
+_state_dir = Path(tempfile.mkdtemp(prefix="myagent-test-"))
+atexit.register(shutil.rmtree, _state_dir, ignore_errors=True)
+upload_pause.STORE_FILE = _state_dir / "upload_pause.json"
+staff_hold.STORE_FILE = _state_dir / "staff_hold.json"
+
+
 def login_viewer(client, username="tester"):
     with client.session_transaction() as sess:
         sess["authenticated"] = True

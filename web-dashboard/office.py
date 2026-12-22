@@ -42,6 +42,7 @@ import photo_index as pix
 import photo_share
 import photo_stt
 import photos
+import staff_hold
 import upload_pause
 import wol
 import iphone_usb
@@ -864,6 +865,12 @@ def _handoffs_view(conn):
     return items
 
 
+def _until_text(iso):
+    until = datetime.fromisoformat(iso)
+    day = "오늘" if until.date() == datetime.now(until.tzinfo).date() else "내일"
+    return f"{day} 오전 {until.hour}시"
+
+
 def _collect():
     now = time.time()
     conn, _ = photos._db()
@@ -889,8 +896,15 @@ def _collect():
                     photo_id = THINK_PHOTO[key](conn)
                 except Exception:   # 미리보기를 못 찾아도 직원 상태는 보여줍니다
                     photo_id = None
+            hold = staff_hold.get(key)
+            if hold and busy:
+                detail = f"하던 일까지 마치고 멈추는 중{f' · {detail}' if detail else ''}"
+            elif hold:   # 남은 취침 시간을 기다리지 않고 바로 바꿉니다
+                state, leave_in = ("paused" if hold["mode"] == "pause" else "off"), None
+                detail = "부를 때까지 쉽니다" if hold["mode"] == "pause" else f"{_until_text(hold['until'])}까지 쉽니다"
             entry = {
                 "key": key, "name": name, "role": role, "state": state, "detail": detail, "leave_in": leave_in,
+                "hold": hold, "holdable": key in staff_hold.KEYS,
                 "last_active": datetime.fromtimestamp(last).astimezone().isoformat(timespec="seconds") if last else None,
                 "photo_id": photo_id, "profile": _profile(key),
             }
@@ -1007,6 +1021,24 @@ CALLS = {
 }
 
 
+@bp.route("/api/office/hold", methods=["POST"])
+def api_office_hold():
+    """일시 정지·퇴근 (관리자). body: {key, mode: "pause"|"off"}. 하던 한 장을 마치고 멈춥니다. 다시 부르면 풀립니다."""
+    if not _auth["is_authenticated"]() or not _auth["is_admin"]():
+        return _admin_required()
+    body = request.get_json(silent=True)
+    body = body if isinstance(body, dict) else {}
+    try:
+        hold = staff_hold.hold(body.get("key"), body.get("mode"))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    _called.pop(body["key"], None)
+    _cache["at"] = 0.0
+    message = "일시 정지합니다. 부르면 이어서 일합니다." if hold["mode"] == "pause" \
+        else f"퇴근합니다. {_until_text(hold['until'])}부터 다시 일합니다."
+    return jsonify({"success": True, "hold": hold, "message": message})
+
+
 @bp.route("/api/office/call", methods=["POST"])
 def api_office_call():
     if not _auth["is_authenticated"]():
@@ -1019,8 +1051,12 @@ def api_office_call():
     call, admin_only = CALLS[key]
     if admin_only and not _auth["is_admin"]():
         return _admin_required()
+    released = staff_hold.release(key)   # 쉬던 직원을 부르면 다시 자동으로도 출근합니다
     with _lock:
+        _cache["at"] = 0.0
         working = next(s for s in _collect()["staff"] if s["key"] == key)["state"] == "working"
+        if working and released:
+            return jsonify({"started": False, "message": "계속 일합니다. 이미 멈추던 중이었다면 잠시 뒤 다시 불러 주세요."})
         if working:
             return jsonify({"started": False, "message": "이미 일하고 있습니다."})
         conn, _ = photos._db()
@@ -1210,6 +1246,9 @@ def _auto_dispatch_face(app=None):
     if not faces.auto_scan_enabled(app):
         out["reason"] = "disabled"
         return out
+    if staff_hold.held("face"):
+        out["reason"] = "held"
+        return out
     try:
         scan = faces.get_face_scan_state() or {}
     except Exception:
@@ -1259,6 +1298,9 @@ def _auto_dispatch_scribe(app=None):
     out = {"checked": False, "started": False, "reason": "", "count": None, "message": ""}
     if not scribe_auto_enabled():
         out["reason"] = "disabled"
+        return out
+    if staff_hold.held("scribe"):
+        out["reason"] = "held"
         return out
     if _is_locked(photo_stt.STT_LOCK, lambda: pix._lock_holder(photo_stt.STT_LOCK)):
         out["reason"] = "already_running"
@@ -1321,6 +1363,9 @@ def _auto_dispatch_pixel(app=None):
     out = {"checked": False, "started": False, "reason": "", "count": None, "message": ""}
     if not pixel_auto_enabled(app):
         out["reason"] = "disabled"
+        return out
+    if staff_hold.held("pixel"):
+        out["reason"] = "held"
         return out
     if _is_locked(photo_ai.AI_LOCK, lambda: pix._lock_holder(photo_ai.AI_LOCK)):
         out["reason"] = "already_running"

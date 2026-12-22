@@ -66,6 +66,7 @@ from fractions import Fraction
 from pathlib import Path
 
 import disks
+import staff_hold
 
 try:   # 살짝 잘린 사진 파일도 열 수 있게 (기본 Pillow 는 OSError: image file is truncated)
     from PIL import ImageFile as _PILImageFile
@@ -3641,7 +3642,11 @@ def compat_path(sha256):
     return VIDEO_COMPAT_DIR / f"{sha256}.mp4"
 
 
-def transcode_compat(src, dest, duration=None, progress=None):
+class TranscodeStopped(Exception):
+    """should_stop 이 True 를 돌려줘 변환을 그만둠 (만들던 파일은 지움)."""
+
+
+def transcode_compat(src, dest, duration=None, progress=None, should_stop=None):
     """긴 변 1280px H.264(CRF 23)·AAC MP4 로 변환. 라즈베리파이 5에서 1080p 기준 실제 길이의 약 0.75배 시간.
     progress(0~1) 콜백. 임시 파일에 쓰고 끝나면 교체하므로 중간에 멈춰도 반쪽 파일이 남지 않습니다."""
     dest = Path(dest)
@@ -3658,7 +3663,9 @@ def transcode_compat(src, dest, duration=None, progress=None):
     reader = threading.Thread(target=lambda: errors.extend(proc.stderr), daemon=True)
     reader.start()
     try:
-        for line in proc.stdout:
+        for line in proc.stdout:   # -progress 가 0.5초마다 줄을 냅니다
+            if should_stop and should_stop():
+                raise TranscodeStopped()
             if progress and duration and line.startswith("out_time_us="):
                 try:
                     progress(min(0.99, int(line.split("=", 1)[1]) / 1e6 / duration))
@@ -3753,6 +3760,9 @@ def _duration_text(seconds):
 
 def cmd_transcode(conn, cfg, limit=0, quiet=False):
     """브라우저가 바로 못 여는 동영상(HEVC·AVI 등)의 H.264 변환본을 미리 만듭니다 (짧은 것부터, 한 번에 하나)."""
+    if staff_hold.held("reel"):
+        print("[i] Reel 이 쉬는 중이라 변환하지 않습니다 (사무실에서 부르면 다시 시작)", flush=True)
+        return 0
     roots = _connected_roots(cfg)
     todo = transcode_todo(conn)
     if limit:
@@ -3773,9 +3783,12 @@ def cmd_transcode(conn, cfg, limit=0, quiet=False):
         print(f"[*] [{n}/{len(todo)}] 변환 중: {src.name}" + (f" ({dur})" if dur else ""), flush=True)
         t_one = time.time()
         try:
-            transcode_compat(src, compat_path(r["sha256"]), r["duration"])
+            transcode_compat(src, compat_path(r["sha256"]), r["duration"], should_stop=lambda: staff_hold.held("reel"))
             done += 1
             print(f"[+] [{n}/{len(todo)}] 완료: {src.name} ({time.time() - t_one:.1f}초)", flush=True)
+        except TranscodeStopped:
+            print("[i] 사무실에서 쉬게 해서 멈춥니다. 남은 동영상은 다음에 이어서 합니다", flush=True)
+            break
         except Exception as exc:
             failed += 1
             print(f"[!] {src}: {exc}", flush=True)
