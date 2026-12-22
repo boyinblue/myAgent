@@ -594,11 +594,12 @@ function faceWorkHtml(s) {
       ? `<div class="office-face-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" aria-label="이번 배치 얼굴 스캔 ${pct}%"><i style="width:${pct}%"></i></div>`
       : '<div class="office-face-bar indeterminate" role="progressbar" aria-label="이번 배치 얼굴 스캔 진행 중"><i></i></div>')
     : '';
+  const engineLabel = scan.engine === 'local_cpu' ? 'Pi CPU 폴백' : (scan.engine === 'remote' ? 'PC GPU' : '');
   const scanText = running
     ? (scan.last_message || `얼굴 스캔 중 · ${done}/${total}장`)
     : (scan.last_message || '');
-  const scanLine = scanText
-    ? `<p class="office-face-scanline${running ? ' running' : ''}">${running ? '<span class="office-face-batch-tag">이번 배치</span>' : ''}${escapeHtml(scanText)}${running && pct !== null ? ` · ${pct}%` : ''}</p>`
+  const scanLine = (scanText || engineLabel)
+    ? `<p class="office-face-scanline${running ? ' running' : ''}">${running ? '<span class="office-face-batch-tag">이번 배치</span>' : ''}${engineLabel ? `<span class="office-face-batch-tag">${escapeHtml(engineLabel)}</span>` : ''}${escapeHtml(scanText)}${running && pct !== null ? ` · ${pct}%` : ''}</p>`
     : '';
   // 전체 진행: 스캔 대상 사진 중 마친 사진 수·남은 장수·예상 남은 시간
   const scanned = Number(prog.scanned_total) || 0;

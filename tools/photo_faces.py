@@ -16,10 +16,18 @@
   대시보드의 얼굴 크롭(web-dashboard/faces.py)도 같은 방향으로 잘라 씁니다.
 
 사용법:
-    python tools/photo_faces.py status [--json]                     # 얼굴·인물 현황
+    python tools/photo_faces.py status [--json]                     # 얼굴·인물 현황 (+ 로컬 CPU 폴백 설치 여부)
     python tools/photo_faces.py scan [--limit N] [--only-people] [--redo] [--max-side 1280] [--concurrency 2]
-                                                                    # 아직 얼굴을 못 뽑은 사진을 검출해 저장
+                                     [--local | --force-local]     # 아직 얼굴을 못 뽑은 사진을 검출해 저장
     python tools/photo_faces.py cluster [--threshold 0.45]          # 미분류 얼굴을 비슷한 끼리 묶기
+
+로컬 CPU 폴백(라즈베리파이 · InsightFace buffalo_l):
+- 원격 llm-dashboard(PC)가 정상이면 항상 원격(PC GPU)을 먼저 씁니다.
+- 원격 연결 실패·꺼짐(FaceRemoteError fatal)이고 insightface/onnxruntime 이 설치돼 있으며
+  config.json photo_faces.local_fallback(기본 true · PHOTO_FACES_LOCAL_FALLBACK=0 으로 끔)이 켜져 있으면
+  Pi 로컬 CPU로 이어서 검출합니다(동시성 1 · onnxruntime intra_op 2 · 사진마다 local_sleep_seconds 휴식 ·
+  동영상 변환 중에는 양보). --force-local 은 변환 중이어도 강제로 로컬 CPU로 실행합니다.
+  같은 모델 buffalo_l 만 써서 기존 DB 임베딩과 호환됩니다.
 
 동시 처리(scan_faces concurrency, 기본 2 · PHOTO_FACES_CONCURRENCY 환경변수 · --concurrency):
 - ThreadPoolExecutor 로 Pi 이미지 준비(photo_ai.prepare_image)와 원격 검출(detect)을 병렬로 미리 해 둡니다.
@@ -29,14 +37,20 @@
 
 import argparse
 import base64
+import importlib.util
+import io
 import json
 import math
 import os
+import shutil
 import struct
+import subprocess
 import sys
+import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -59,6 +73,35 @@ DEFAULT_SCAN_CONCURRENCY = 2   # Pi 이미지 준비 + 원격 검출을 동시�
 MAX_SCAN_CONCURRENCY = 8       # Pi·PC 가 감당할 수 있는 상한
 SCAN_CONCURRENCY_ENV = "PHOTO_FACES_CONCURRENCY"
 
+# ---------------------------------------------------------------- 로컬 CPU 폴백 (라즈베리파이 · InsightFace buffalo_l)
+# llm-dashboard(PC)가 꺼져 있거나 응답이 없을 때만 Pi 로컬 CPU로 얼굴 검출을 이어서 합니다.
+# - 기존 DB의 26,144개 얼굴 임베딩(512차원 ArcFace)과 호환되도록 모델은 반드시 buffalo_l 만 씁니다.
+# - insightface/onnxruntime 이 아직 설치되지 않은 환경에서도 import 오류 없이 기존 원격 전용 동작을 유지합니다.
+LOCAL_ENGINE = "local_cpu"
+REMOTE_ENGINE = "remote"
+LOCAL_MODEL_NAME = "buffalo_l"
+LOCAL_PROVIDERS = ("CPUExecutionProvider",)
+LOCAL_DET_SIZE = (640, 640)
+LOCAL_INTRA_OP_THREADS = 2      # onnxruntime 세션 스레드 (Pi 보호)
+LOCAL_INTER_OP_THREADS = 1
+LOCAL_SLEEP_SECONDS = 0.2       # 사진 1장 처리 뒤 잠깐 쉬어 Pi 대시보드·다른 작업에 CPU를 내어 줌
+LOCAL_FALLBACK_ENV = "PHOTO_FACES_LOCAL_FALLBACK"
+LOCAL_TRANSCODE_POLL_SECONDS = 5.0
+LOCAL_TRANSCODE_WAIT_SECONDS = 30.0
+LOCAL_REQUIRED_PACKAGES = ("insightface", "onnxruntime", "numpy", "cv2")
+LOCAL_INSTALL_PACKAGES = ("onnxruntime", "insightface")
+LOCAL_INSTALL_HINT = "pip install --no-cache-dir onnxruntime insightface"
+LOCAL_INSTALL_LOG_KEEP = 200    # 최근 로그를 이만큼만 메모리에 보관
+LOCAL_INSTALL_LOG_TAIL = 40     # 상태 응답으로 돌려줄 최근 줄 수 (30~50줄)
+FACE_SETTINGS_DEFAULTS = {
+    "local_fallback": True,
+    "local_sleep_seconds": LOCAL_SLEEP_SECONDS,
+    "local_intra_op_num_threads": LOCAL_INTRA_OP_THREADS,
+    "local_yield_transcode": True,
+    "local_transcode_wait_seconds": LOCAL_TRANSCODE_WAIT_SECONDS,
+    "local_transcode_poll_seconds": LOCAL_TRANSCODE_POLL_SECONDS,
+}
+
 
 class FaceRemoteError(Exception):
     """llm-dashboard 얼굴 검출 호출 실패. fatal=True 면 스캔을 멈춥니다 (PC 잠듦·토큰·엔진 없음)."""
@@ -66,6 +109,579 @@ class FaceRemoteError(Exception):
     def __init__(self, msg, fatal=False):
         super().__init__(msg)
         self.fatal = fatal
+
+
+# ---------------------------------------------------------------- 로컬 CPU 폴백 설정
+
+def _now_iso():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _bool_setting(value, default):
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if text in ("1", "true", "on", "yes", "y"):
+        return True
+    if text in ("0", "false", "off", "no", "n"):
+        return False
+    return default
+
+
+def _num_setting(value, default, lo=0.0, hi=300.0):
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num):
+        return default
+    return max(lo, min(num, hi))
+
+
+def load_face_settings():
+    """config.json 의 photo_faces 설정(기본값 포함) + PHOTO_FACES_LOCAL_FALLBACK 환경변수 override.
+
+    - local_fallback (기본 true): PC(llm-dashboard)가 안 될 때 Pi 로컬 CPU 폴백 사용
+    - local_sleep_seconds (기본 0.2): 로컬 모드에서 사진 1장 처리 뒤 쉬는 시간
+    - local_intra_op_num_threads (기본 2): onnxruntime CPU 스레드 수
+    - local_yield_transcode (기본 true): 동영상 변환(TRANSCODE_LOCK) 중에는 로컬 CPU 스캔을 양보
+    - local_transcode_wait_seconds / local_transcode_poll_seconds: 변환이 끝나기를 기다려 보는 시간·확인 간격
+    """
+    raw = {}
+    try:
+        with open(pix.CONFIG_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("photo_faces"), dict):
+            raw = data["photo_faces"]
+    except (OSError, ValueError):
+        raw = {}
+    settings = dict(FACE_SETTINGS_DEFAULTS)
+    if "local_fallback" in raw:
+        settings["local_fallback"] = _bool_setting(raw.get("local_fallback"), True)
+    if "local_sleep_seconds" in raw:
+        settings["local_sleep_seconds"] = _num_setting(raw.get("local_sleep_seconds"), LOCAL_SLEEP_SECONDS, 0.0, 5.0)
+    if "local_intra_op_num_threads" in raw:
+        try:
+            settings["local_intra_op_num_threads"] = max(1, min(int(raw.get("local_intra_op_num_threads")), 16))
+        except (TypeError, ValueError):
+            pass
+    if "local_yield_transcode" in raw:
+        settings["local_yield_transcode"] = _bool_setting(raw.get("local_yield_transcode"), True)
+    if "local_transcode_wait_seconds" in raw:
+        settings["local_transcode_wait_seconds"] = _num_setting(
+            raw.get("local_transcode_wait_seconds"), LOCAL_TRANSCODE_WAIT_SECONDS, 0.0, 3600.0)
+    if "local_transcode_poll_seconds" in raw:
+        settings["local_transcode_poll_seconds"] = _num_setting(
+            raw.get("local_transcode_poll_seconds"), LOCAL_TRANSCODE_POLL_SECONDS, 0.05, 600.0)
+    env_flag = str(os.environ.get(LOCAL_FALLBACK_ENV, "") or "").strip().lower()
+    if env_flag in ("0", "false", "off", "no"):
+        settings["local_fallback"] = False
+    elif env_flag in ("1", "true", "on", "yes"):
+        settings["local_fallback"] = True
+    return settings
+
+
+def local_fallback_enabled(settings=None):
+    settings = settings if settings is not None else load_face_settings()
+    return bool(settings.get("local_fallback", True))
+
+
+def _package_installed(name):
+    """importlib.util.find_spec 로 설치 여부만 봅니다 (무거운 패키지를 import 하지 않음)."""
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def local_missing_packages():
+    return [name for name in LOCAL_REQUIRED_PACKAGES if not _package_installed(name)]
+
+
+def local_engine_installed():
+    """insightface · onnxruntime 등 로컬 CPU 얼굴 엔진 패키지가 설치돼 있는지."""
+    try:
+        importlib.invalidate_caches()
+    except Exception:
+        pass
+    return not local_missing_packages()
+
+
+def local_model_dir():
+    """InsightFace buffalo_l 모델 디렉터리 (기본 ~/.insightface/models/buffalo_l)."""
+    env_dir = str(os.environ.get("PHOTO_FACES_MODEL_DIR", "") or "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path.home() / ".insightface" / "models" / LOCAL_MODEL_NAME
+
+
+def local_model_cached():
+    """buffalo_l 모델 파일(.onnx)이 이미 내려받아져 있는지."""
+    folder = local_model_dir()
+    try:
+        return folder.is_dir() and any(folder.glob("*.onnx"))
+    except OSError:
+        return False
+
+
+def local_engine_status(settings=None):
+    """로컬 CPU 폴백 상태 dict. 패키지가 없어도 절대 예외를 내지 않습니다."""
+    settings = settings if settings is not None else load_face_settings()
+    enabled = bool(settings.get("local_fallback", True))
+    missing = local_missing_packages()
+    installed = not missing
+    return {
+        "engine": LOCAL_ENGINE,
+        "model": LOCAL_MODEL_NAME,
+        "installed": installed,
+        "available": bool(installed and enabled),
+        "enabled": enabled,
+        "providers": list(LOCAL_PROVIDERS) if installed else [],
+        "missing": missing,
+        "model_cached": local_model_cached(),
+        "intra_op_num_threads": int(settings.get("local_intra_op_num_threads") or LOCAL_INTRA_OP_THREADS),
+        "sleep_seconds": float(settings.get("local_sleep_seconds") or 0.0),
+    }
+
+
+def local_engine_available(settings=None):
+    """자동 폴백으로 로컬 CPU를 쓸 수 있는지: 패키지 설치 + 설정 활성화(local_fallback)."""
+    try:
+        return bool(local_engine_status(settings).get("available"))
+    except Exception:
+        return False
+
+
+def _local_unavailable_message(settings=None):
+    settings = settings if settings is not None else load_face_settings()
+    if not local_engine_installed():
+        missing = ", ".join(local_missing_packages()) or "insightface, onnxruntime"
+        return (f"로컬 CPU 얼굴 엔진(InsightFace {LOCAL_MODEL_NAME})이 설치되어 있지 않습니다 ({missing}) — "
+                f"{LOCAL_INSTALL_HINT}")
+    if not settings.get("local_fallback", True):
+        return ("로컬 CPU 얼굴 폴백이 설정에서 꺼져 있습니다 "
+                f"(photo_faces.local_fallback=false 또는 {LOCAL_FALLBACK_ENV}=0)")
+    return f"로컬 CPU 얼굴 엔진(InsightFace {LOCAL_MODEL_NAME})을 사용할 수 없습니다"
+
+
+def _transcode_running():
+    """동영상 변환(TRANSCODE_LOCK)이 실행 중인지 (Pi 과열·스왑 방지를 위해 로컬 CPU 스캔을 양보)."""
+    try:
+        return pix._lock_holder(pix.TRANSCODE_LOCK) is not None
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------- 로컬 CPU 엔진 (InsightFace buffalo_l)
+
+_local_engine_lock = threading.RLock()
+_local_infer_lock = threading.Lock()
+_local_engine_state = {"app": None, "loaded": False, "injected": False, "error": None}
+
+
+def reset_local_engine():
+    """테스트용: 로드해 둔 로컬 CPU 엔진 싱글턴을 비웁니다."""
+    with _local_engine_lock:
+        _local_engine_state.update({"app": None, "loaded": False, "injected": False, "error": None})
+
+
+def set_local_engine(app):
+    """테스트·시험용: 로컬 CPU 엔진 자리에 가짜/외부 엔진을 꽂습니다 (get(bgr) 만 구현하면 됨)."""
+    with _local_engine_lock:
+        _local_engine_state.update({"app": app, "loaded": True, "injected": True, "error": None})
+
+
+def _make_local_session_options(intra_threads):
+    opts = None
+    try:
+        import onnxruntime as ort
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = int(intra_threads)
+        opts.inter_op_num_threads = LOCAL_INTER_OP_THREADS
+    except Exception:
+        return None
+    return opts
+
+
+def _load_local_engine(settings=None):
+    """InsightFace FaceAnalysis(buffalo_l)를 CPU 전용·스레드 제한(det_size 640)으로 만듭니다."""
+    settings = settings or {}
+    try:
+        threads = int(settings.get("local_intra_op_num_threads") or LOCAL_INTRA_OP_THREADS)
+    except (TypeError, ValueError):
+        threads = LOCAL_INTRA_OP_THREADS
+    threads = max(1, min(threads, 16))
+    from insightface.app import FaceAnalysis
+    ses = _make_local_session_options(threads)
+    kwargs = {"name": LOCAL_MODEL_NAME, "providers": list(LOCAL_PROVIDERS)}
+    if ses is not None:
+        kwargs["sess_options"] = ses
+    try:
+        app = FaceAnalysis(**kwargs)
+    except TypeError:
+        kwargs.pop("sess_options", None)
+        app = FaceAnalysis(**kwargs)
+    try:
+        app.prepare(ctx_id=-1, det_thresh=FACE_MIN_SCORE, det_size=LOCAL_DET_SIZE)
+    except TypeError:
+        app.prepare(ctx_id=-1, det_size=LOCAL_DET_SIZE)
+    return app
+
+
+def get_local_engine(settings=None, require_enabled=True, loader=None):
+    """로컬 CPU 엔진 싱글턴을 지연 로드합니다(스레드 안전).
+
+    require_enabled=True 면 설정(local_fallback)이 켜져 있을 때만 씁니다.
+    실패하면 FaceRemoteError(fatal=True).
+    """
+    settings = settings if settings is not None else load_face_settings()
+    with _local_engine_lock:
+        app = _local_engine_state.get("app")
+        if app is not None:
+            return app
+        if not local_engine_installed():
+            raise FaceRemoteError(_local_unavailable_message(settings), fatal=True)
+        if require_enabled and not settings.get("local_fallback", True):
+            raise FaceRemoteError(_local_unavailable_message(settings), fatal=True)
+        try:
+            app = (loader or _load_local_engine)(settings)
+        except FaceRemoteError:
+            raise
+        except Exception as exc:
+            _local_engine_state["error"] = f"{type(exc).__name__}: {exc}"
+            raise FaceRemoteError(f"로컬 CPU 얼굴 엔진({LOCAL_MODEL_NAME})을 불러오지 못했습니다: {type(exc).__name__}: {exc}",
+                                  fatal=True)
+        _local_engine_state.update({"app": app, "loaded": True, "error": None})
+        return app
+
+
+def _face_attr(face, name, default=None):
+    value = getattr(face, name, None)
+    if value is None and isinstance(face, dict):
+        value = face.get(name, default)
+    return default if value is None else value
+
+
+def _normalize_embedding_list(vector):
+    """임베딩을 L2 정규화(단위 길이)해 float 목록으로 (llm-dashboard 응답과 같은 반올림)."""
+    if vector is None:
+        return None
+    try:
+        import numpy as np
+        arr = np.asarray(vector, dtype=np.float64).reshape(-1)
+        if arr.size == 0:
+            return None
+        norm = float(np.linalg.norm(arr))
+        if not math.isfinite(norm) or norm <= 0.0:
+            return None
+        arr = arr / norm
+        return [round(float(x), 6) for x in arr]
+    except Exception:
+        try:
+            values = [float(v) for v in list(vector)]
+        except (TypeError, ValueError):
+            return None
+        norm = math.sqrt(sum(v * v for v in values))
+        if not values or not math.isfinite(norm) or norm <= 0.0:
+            return None
+        return [round(v / norm, 6) for v in values]
+
+
+def _local_gender(face):
+    raw = _face_attr(face, "sex")
+    if raw is None:
+        raw = _face_attr(face, "gender")
+    if isinstance(raw, bytes):
+        try:
+            raw = raw.decode("utf-8", "ignore")
+        except Exception:
+            return None
+    if isinstance(raw, str):
+        text = raw.strip().upper()
+        if text.startswith("M"):
+            return "M"
+        if text.startswith("F"):
+            return "F"
+    return None
+
+
+def _local_age(face):
+    raw = _face_attr(face, "age")
+    if raw is None:
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value):
+        return None
+    return int(round(value))
+
+
+def _local_face_to_dict(face, width, height):
+    """InsightFace Face → llm-dashboard /v1/faces/detect 응답과 같은 dict 로 변환."""
+    bbox = _face_attr(face, "bbox")
+    if bbox is None:
+        return None
+    try:
+        values = [float(v) for v in list(bbox)[:4]]
+    except (TypeError, ValueError):
+        return None
+    if len(values) < 4 or not all(math.isfinite(v) for v in values):
+        return None
+    x1, y1, x2, y2 = values
+    if x2 < x1:
+        x1, x2 = x2, x1
+    if y2 < y1:
+        y1, y2 = y2, y1
+    x1 = min(max(x1, 0.0), float(width))
+    x2 = min(max(x2, 0.0), float(width))
+    y1 = min(max(y1, 0.0), float(height))
+    y2 = min(max(y2, 0.0), float(height))
+    try:
+        score = float(_face_attr(face, "det_score", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        score = 0.0
+    if not math.isfinite(score):
+        score = 0.0
+    embedding_vector = _face_attr(face, "normed_embedding")
+    if embedding_vector is None:
+        embedding_vector = _face_attr(face, "embedding")
+    embedding = _normalize_embedding_list(embedding_vector)
+    return {
+        "bbox": [round(x1, 2), round(y1, 2), round(x2, 2), round(y2, 2)],
+        "norm_bbox": [
+            round(x1 / width, 6),
+            round(y1 / height, 6),
+            round((x2 - x1) / width, 6),
+            round((y2 - y1) / height, 6),
+        ],
+        "score": round(score, 6),
+        "embedding": embedding,
+        "age": _local_age(face),
+        "gender": _local_gender(face),
+    }
+
+
+def _decode_local_bgr(image_bytes):
+    """사진 바이트 → (width, height, BGR numpy 배열). EXIF 회전을 바로잡습니다."""
+    if not image_bytes:
+        raise FaceRemoteError("이미지가 비어 있습니다.", fatal=False)
+    try:
+        import numpy as np
+        from PIL import Image, ImageOps
+    except ImportError as exc:
+        raise FaceRemoteError(f"이미지 해석에 필요한 패키지가 없습니다: {exc}", fatal=True)
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as original:
+            original.load()
+            try:
+                im = ImageOps.exif_transpose(original)
+            except Exception:
+                im = original
+            if im.mode != "RGB":
+                converted = im.convert("RGB")
+                if converted is not im:
+                    im = converted
+            width, height = im.size
+            rgb = np.asarray(im, dtype=np.uint8)
+    except Exception as exc:
+        raise FaceRemoteError(f"이미지를 해석할 수 없습니다: {exc}", fatal=False)
+    if width <= 0 or height <= 0 or rgb.ndim != 3 or rgb.shape[0] != height or rgb.shape[1] != width:
+        raise FaceRemoteError("이미지 크기가 올바르지 않습니다.", fatal=False)
+    bgr = np.ascontiguousarray(rgb[:, :, ::-1])
+    return int(width), int(height), bgr
+
+
+def detect_faces_local(image_bytes, min_score=FACE_MIN_SCORE, max_faces=30, engine=None,
+                       settings=None, require_enabled=True):
+    """라즈베리파이 로컬 CPU InsightFace buffalo_l 로 얼굴을 검출합니다.
+
+    detect_faces_remote() 와 완전히 같은 모양의 dict 를 돌려줍니다:
+    {"ok": True, "width": W, "height": H, "count": N,
+     "faces": [{"bbox", "norm_bbox", "score", "embedding": [512 floats], "age", "gender"}, ...],
+     "engine": "local_cpu"}
+    패키지 미설치·모델 로드 실패는 FaceRemoteError(fatal=True), 사진 해석 실패는 fatal=False.
+    """
+    settings = settings if settings is not None else load_face_settings()
+    width, height, bgr = _decode_local_bgr(image_bytes)
+    if engine is None:
+        engine = get_local_engine(settings, require_enabled=require_enabled)
+    with _local_infer_lock:   # 로컬 CPU 추론은 한 번에 하나만 (동시성 1 · Pi 보호)
+        try:
+            raw_faces = engine.get(bgr)
+        except FaceRemoteError:
+            raise
+        except Exception as exc:
+            raise FaceRemoteError(f"로컬 CPU 얼굴 검출 중 오류: {type(exc).__name__}: {exc}", fatal=False)
+    faces = []
+    for face in raw_faces or []:
+        item = _local_face_to_dict(face, width, height)
+        if item is None:
+            continue
+        if item["score"] < float(min_score):
+            continue
+        faces.append(item)
+    faces.sort(key=lambda f: f["score"], reverse=True)
+    limit = int(max_faces)
+    if limit >= 0:
+        faces = faces[:limit]
+    return {"ok": True, "width": width, "height": height, "count": len(faces), "faces": faces,
+            "engine": LOCAL_ENGINE}
+
+
+# ---------------------------------------------------------------- 로컬 엔진 설치 (관리자 버튼 · 백그라운드 pip)
+
+_local_install_lock = threading.Lock()
+_local_install = {
+    "status": "idle",   # idle | installing | done | failed
+    "log": deque(maxlen=LOCAL_INSTALL_LOG_KEEP),
+    "error": None,
+    "started_at": None,
+    "finished_at": None,
+    "returncode": None,
+    "pid": None,
+    "thread": None,
+}
+
+
+def reset_local_install_state():
+    """테스트용: 설치 상태를 처음으로 되돌립니다 (설치 중이 아니면)."""
+    with _local_install_lock:
+        if _local_install.get("status") == "installing":
+            return False
+        _local_install.update({"status": "idle", "log": deque(maxlen=LOCAL_INSTALL_LOG_KEEP),
+                               "error": None, "started_at": None, "finished_at": None,
+                               "returncode": None, "pid": None, "thread": None})
+        return True
+
+
+def _append_install_log(line):
+    text = str(line if line is not None else "").rstrip("\r\n")
+    with _local_install_lock:
+        _local_install["log"].append(text)
+
+
+def local_install_command():
+    """대시보드 '설치' 버튼이 실행하는 pip 명령. 서비스와 같은 인터프리터(sys.executable, 운영은 .venv)를 씁니다."""
+    python = sys.executable or "python3"
+    return [python, "-m", "pip", "install", "--no-cache-dir", *LOCAL_INSTALL_PACKAGES]
+
+
+def _install_argv(cmd=None):
+    """Pi 보호: POSIX 에서는 nice -n 10 으로 낮은 우선순위에서 실행합니다."""
+    base = list(cmd or local_install_command())
+    if os.name == "posix":
+        nice = shutil.which("nice")
+        if nice:
+            return [nice, "-n", "10", *base]
+    return base
+
+
+def _run_local_engine_install(cmd=None):
+    """백그라운드 스레드: pip install 실행, 출력 한 줄씩 로그 버퍼에, 끝나면 status=done/failed."""
+    argv = _install_argv(cmd)
+    _append_install_log("$ " + " ".join(argv))
+    rc = None
+    error = None
+    try:
+        env = dict(os.environ)
+        env.setdefault("PIP_NO_INPUT", "1")
+        env.setdefault("PIP_DISABLE_PIP_VERSION_CHECK", "1")
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, bufsize=1, env=env)
+        try:
+            with _local_install_lock:
+                _local_install["pid"] = getattr(proc, "pid", None)
+            stream = getattr(proc, "stdout", None)
+            if stream is not None:
+                for line in stream:
+                    _append_install_log(line)
+            rc = proc.wait()
+        finally:
+            try:
+                if getattr(proc, "stdout", None) is not None:
+                    proc.stdout.close()
+            except Exception:
+                pass
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        _append_install_log(f"[!] 설치 실행 오류: {error}")
+    if not error and rc not in (0, None):
+        error = f"pip install 실패 (종료 코드 {rc})"
+    if not error:
+        try:
+            importlib.invalidate_caches()
+        except Exception:
+            pass
+        if not local_engine_installed():
+            error = "설치 명령이 끝났지만 insightface/onnxruntime 패키지를 찾지 못했습니다"
+    with _local_install_lock:
+        _local_install["returncode"] = rc
+        _local_install["error"] = error
+        _local_install["status"] = "failed" if error else "done"
+        _local_install["finished_at"] = _now_iso()
+    if error:
+        _append_install_log(f"[!] {error}")
+    else:
+        _append_install_log("[+] 로컬 CPU 얼굴 엔진 설치 완료")
+
+
+def start_local_engine_install():
+    """로컬 CPU 얼굴 엔진 설치를 백그라운드로 시작합니다 (단일 작업 · 중복 실행 방지).
+
+    돌려줌: "installed" (이미 설치됨) | "installing" (이미 설치 중) | "started" (새로 시작)
+    """
+    try:
+        importlib.invalidate_caches()
+    except Exception:
+        pass
+    if local_engine_installed():
+        return "installed"
+    with _local_install_lock:
+        if _local_install.get("status") == "installing":
+            return "installing"
+        _local_install.update({"status": "installing", "log": deque(maxlen=LOCAL_INSTALL_LOG_KEEP),
+                               "error": None, "started_at": _now_iso(), "finished_at": None,
+                               "returncode": None, "pid": None})
+        worker = threading.Thread(target=_run_local_engine_install, name="face-local-install", daemon=True)
+        _local_install["thread"] = worker
+        worker.start()
+        return "started"
+
+
+def local_install_status():
+    """GET /api/faces/local-engine/status 응답: 설치 여부·상태·최근 로그(30~50줄)·모델 캐시 여부."""
+    try:
+        settings = load_face_settings()
+        local = local_engine_status(settings)
+    except Exception:
+        local = {"installed": False, "available": False, "enabled": False, "model": LOCAL_MODEL_NAME,
+                 "missing": list(LOCAL_REQUIRED_PACKAGES), "model_cached": False}
+    with _local_install_lock:
+        status = _local_install.get("status") or "idle"
+        log_tail = list(_local_install.get("log") or [])[-LOCAL_INSTALL_LOG_TAIL:]
+        error = _local_install.get("error")
+        started_at = _local_install.get("started_at")
+        finished_at = _local_install.get("finished_at")
+        returncode = _local_install.get("returncode")
+    return {
+        "engine": LOCAL_ENGINE,
+        "model": LOCAL_MODEL_NAME,
+        "installed": bool(local.get("installed")),
+        "available": bool(local.get("available")),
+        "enabled": bool(local.get("enabled")),
+        "status": status,
+        "log_tail": log_tail,
+        "error": error,
+        "model_cached": bool(local.get("model_cached")),
+        "missing": list(local.get("missing") or []),
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "returncode": returncode,
+    }
 
 
 # ---------------------------------------------------------------- 벡터 도우미 (표준 라이브러리만)
@@ -737,16 +1353,40 @@ def _probe_detect_engine(base_url, token=None, timeout=DETECT_PROBE_TIMEOUT, rea
     return out
 
 
+def _with_local_engine_info(status):
+    """원격 엔진 상태 dict 에 로컬 CPU 폴백 가능 여부(local_engine · local_fallback_available · effective)를 붙입니다."""
+    out = dict(status) if isinstance(status, dict) else {"reachable": False, "available": False, "loaded": False,
+                                                       "error": "상태 응답을 해석하지 못했습니다"}
+    try:
+        local = local_engine_status()
+    except Exception as exc:
+        local = {"engine": LOCAL_ENGINE, "model": LOCAL_MODEL_NAME, "installed": False,
+                 "available": False, "enabled": False, "missing": list(LOCAL_REQUIRED_PACKAGES),
+                 "error": f"{type(exc).__name__}: {exc}"}
+    out["local_engine"] = local
+    out["local_fallback_available"] = bool(local.get("available"))
+    remote_ok = bool(out.get("reachable") and out.get("available")
+                     and not (not out.get("loaded") and out.get("error")))
+    if remote_ok:
+        out["effective"] = REMOTE_ENGINE
+    elif out["local_fallback_available"]:
+        out["effective"] = LOCAL_ENGINE
+    else:
+        out["effective"] = None
+    return out
+
+
 def remote_engine_status(base_url, timeout=1.5, token=None):
     """llm-dashboard 의 GET /api/faces/status 를 짧게 확인합니다 (PC 가 잠들어 있으면 실패해도 그만).
 
     돌려줌: llm-dashboard 의 {available, loaded, model, providers, error?, install_hint?} + reachable
-    연결하지 못하면 {"reachable": False, "available": False, "loaded": False, "error": ...}
+           + local_engine(로컬 CPU 폴백 상태) · local_fallback_available · effective("remote"|"local_cpu"|None)
+    연결하지 못하면 {"reachable": False, "available": False, "loaded": False, "error": ...} + 로컬 폴백 정보
     """
     url = faces_status_url(base_url)
     if not url:
-        return {"reachable": False, "available": False, "loaded": False,
-                "error": "photo_ai.base_url 이 설정되지 않았습니다"}
+        return _with_local_engine_info({"reachable": False, "available": False, "loaded": False,
+                                        "error": "photo_ai.base_url 이 설정되지 않았습니다"})
     headers = {}
     tok = _token(token)
     if tok:
@@ -757,8 +1397,8 @@ def remote_engine_status(base_url, timeout=1.5, token=None):
         status, text = resp.status_code, resp.text
     except Exception as exc:
         llm_health.record_disconnect("faces_status", f"{type(exc).__name__}: {exc}")
-        return {"reachable": False, "available": False, "loaded": False,
-                "error": f"연결하지 못했습니다: {type(exc).__name__}"}
+        return _with_local_engine_info({"reachable": False, "available": False, "loaded": False,
+                                        "error": f"연결하지 못했습니다: {type(exc).__name__}"})
     try:
         data = json.loads(text) if text else {}
     except ValueError:
@@ -771,15 +1411,16 @@ def remote_engine_status(base_url, timeout=1.5, token=None):
             detail = data.get("detail") or data.get("error") or detail
         if status in (403, 404):
             # 상태 주소만 막혔거나 없어진 경우 — 실제 검출 주소(/v1/faces/detect)로 확인합니다
-            return _probe_detect_engine(base_url, token=token, reason=f"HTTP {status}: {detail}"[:200])
-        return {"reachable": False, "available": False, "loaded": False,
-                "error": f"HTTP {status}: {detail}"[:300]}
+            return _with_local_engine_info(_probe_detect_engine(base_url, token=token,
+                                                                reason=f"HTTP {status}: {detail}"[:200]))
+        return _with_local_engine_info({"reachable": False, "available": False, "loaded": False,
+                                        "error": f"HTTP {status}: {detail}"[:300]})
     if not isinstance(data, dict):
-        return {"reachable": False, "available": False, "loaded": False,
-                "error": "상태 응답을 해석하지 못했습니다"}
+        return _with_local_engine_info({"reachable": False, "available": False, "loaded": False,
+                                        "error": "상태 응답을 해석하지 못했습니다"})
     out = dict(data)
     out["reachable"] = True
-    return out
+    return _with_local_engine_info(out)
 
 
 # ---------------------------------------------------------------- 명령
@@ -918,29 +1559,53 @@ def _detect_one(photo_id, src, rotation, max_side, base_url, token, detect):
         return {"photo_id": photo_id, "kind": "fatal" if exc.fatal else "remote", "error": str(exc)}
     except Exception as exc:   # 예상 밖 오류도 한 장 때문에 멈추지 않게
         return {"photo_id": photo_id, "kind": "unexpected", "error": f"{type(exc).__name__}: {exc}"}
-    return {"photo_id": photo_id, "result": result}
+    return {"photo_id": photo_id, "result": result,
+            "engine": (result.get("engine") if isinstance(result, dict) else None) or REMOTE_ENGINE}
+
+
+def _engine_label(engine):
+    return "Pi CPU 폴백" if engine == LOCAL_ENGINE else "PC GPU"
 
 
 def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
                max_side=FACE_MAX_SIDE, auto_match_threshold=AUTO_MATCH_THRESHOLD, log=print,
-               detect_fn=None, progress=None, concurrency=None, should_stop=None):
+               detect_fn=None, progress=None, concurrency=None, should_stop=None,
+               local_only=False, force_local=False):
     """아직 얼굴을 저장하지 않은 사진을 검출해 photo_faces 에 저장합니다.
 
-    얼굴이 하나도 없는 사진은 .runtime/photo_faces_scanned.json 에 적어 두어 다음 스캔에서 또 부르지 않습니다
-    (--redo 면 그 기록도 무시하고 다시 검출).
-    concurrency: 준비+검출을 동시에 할 사진 수 (기본 2, 1 이면 예전처럼 직렬).
-                 병렬이어도 DB 쓰기(store_detected_faces)·zero_face 저장·progress·연속 실패 중단은 메인 스레드에서만 합니다.
-    progress: 대시보드 진행률 표시용 콜백(선택). 사진 한 장마다
-              {"done", "total", "scanned", "faces", "matched", "failed", "no_source", "stopped"} 를 받습니다.
-    should_stop: True 를 돌려주면 새 사진을 시작하지 않고, 하던 것만 저장한 뒤 끝냅니다 (결과에 "held": True).
-    돌려줌: {"scanned", "faces", "matched", "failed", "no_source", "stopped"}
+    - 원격(llm-dashboard PC)을 먼저 쓰고, 원격이 연결 실패·꺼짐(FaceRemoteError fatal)이면
+      로컬 폴백이 가능할 때(local_engine_available — 패키지 설치 + photo_faces.local_fallback 활성)
+      라즈베리파이 로컬 CPU InsightFace buffalo_l 로 이어서 검출합니다.
+    - 로컬 CPU 폴백 모드에서는 동시성을 1로 강제하고, 사진 1장 처리 뒤 local_sleep_seconds 만큼 쉽니다.
+      동영상 변환(TRANSCODE_LOCK) 중에는 잠깐 기다렸다가 양보합니다(--force-local 은 예외).
+    - 얼굴이 하나도 없는 사진은 .runtime/photo_faces_scanned.json 에 적어 두어 다음 스캔에서 또 부르지 않습니다
+      (--redo 면 그 기록도 무시하고 다시 검출).
+    - concurrency: 준비+검출을 동시에 할 사진 수 (기본 2, 1 이면 예전처럼 직렬 · 로컬 CPU는 항상 1).
+                  병렬이어도 DB 쓰기(store_detected_faces)·zero_face 저장·progress·연속 실패 중단은 메인 스레드에서만 합니다.
+    - progress: 사진 한 장마다 {"done", "total", "scanned", "faces", "matched", "failed", "no_source",
+                "stopped", "yielded", "engine"} 를 받습니다.
+    - should_stop: True 를 돌려주면 새 사진을 시작하지 않고, 하던 것만 저장한 뒤 끝냅니다 (결과에 "held": True).
+    - local_only: 이번 스캔은 원격을 시도하지 않고 로컬 CPU로만 (동영상 변환 중이면 양보).
+    - force_local: 로컬 CPU 강제 (동영상 변환 중이어도 양보하지 않음 · 수동 CLI --force-local).
+    돌려줌: {"scanned", "faces", "matched", "failed", "no_source", "stopped", "yielded", "engine"}
     """
     detect = detect_fn or detect_faces_remote
+    settings = load_face_settings()
+    force_local = bool(force_local)
+    local_only = bool(local_only)
+    force_engine_local = force_local or local_only
+    local_ok = local_engine_available(settings)
+    engine_mode = LOCAL_ENGINE if force_engine_local else REMOTE_ENGINE
+    if force_engine_local and not local_engine_installed():
+        raise FaceRemoteError(_local_unavailable_message(settings), fatal=True)
     state = _load_scan_state()
     zero_face = state.setdefault("zero_face", {})
     rows = pending_scan_candidates(conn, only_people=only_people, redo=redo)
     if limit and limit > 0:
         rows = rows[:limit]
+
+    stats = {"scanned": 0, "faces": 0, "matched": 0, "failed": 0, "no_source": 0, "stopped": False,
+             "yielded": False, "engine": None}
 
     def notify(n_done):
         if progress is None:
@@ -948,15 +1613,16 @@ def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
         try:
             progress({"done": n_done, "total": len(rows), "scanned": stats["scanned"],
                       "faces": stats["faces"], "matched": stats["matched"], "failed": stats["failed"],
-                      "no_source": stats["no_source"], "stopped": stats["stopped"]})
+                      "no_source": stats["no_source"], "stopped": stats["stopped"],
+                      "yielded": stats["yielded"], "engine": stats["engine"] or engine_mode})
         except Exception:
             pass
 
-    stats = {"scanned": 0, "faces": 0, "matched": 0, "failed": 0, "no_source": 0, "stopped": False}
     if not rows:
         log("[i] 새로 얼굴을 검출할 사진이 없습니다.")
+        stats["engine"] = engine_mode
         notify(0)
-        return {"scanned": 0, "faces": 0, "matched": 0, "failed": 0, "no_source": 0, "stopped": False}
+        return stats
     roots = pix._connected_roots(pcfg)
     t0 = time.time()
     base_url = ai_cfg.get("base_url") or ""
@@ -978,14 +1644,60 @@ def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
             zero_face[r["sha256"]] = pix.now_iso()
             _save_scan_state(state)
 
-    mode = scan_concurrency(concurrency)
-    if mode <= 1:
-        # 예전과 같은 직렬 경로 (concurrency=1)
-        log(f"[*] {len(rows)}장에서 얼굴을 검출합니다 ({ai_cfg.get('base_url') or '?'})")
-        for n, r in enumerate(rows, 1):
+    def switch_to_local(reason):
+        """원격이 fatal 로 실패하면 로컬 CPU 폴백으로 전환 (가능할 때만)."""
+        nonlocal engine_mode
+        if engine_mode == LOCAL_ENGINE:
+            return True
+        if force_engine_local or not local_ok:
+            return False
+        engine_mode = LOCAL_ENGINE
+        stats["engine"] = LOCAL_ENGINE
+        log(f"[i] llm-dashboard 얼굴 엔진을 쓸 수 없어 라즈베리파이 로컬 CPU({LOCAL_MODEL_NAME}) 폴백으로 전환합니다 "
+            f"— {reason}")
+        return True
+
+    def local_yield_gate():
+        """로컬 CPU 모드에서 동영상 변환(TRANSCODE_LOCK) 중이면 잠깐 기다리거나 양보합니다. True = 계속."""
+        if engine_mode != LOCAL_ENGINE or force_local:
+            return True
+        if not settings.get("local_yield_transcode", True):
+            return True
+        if not _transcode_running():
+            return True
+        wait = max(0.0, float(settings.get("local_transcode_wait_seconds") or 0.0))
+        poll = max(0.05, float(settings.get("local_transcode_poll_seconds") or LOCAL_TRANSCODE_POLL_SECONDS))
+        log("[i] 동영상 변환이 실행 중이라 로컬 CPU 얼굴 인식을 잠시 기다립니다 (과열·스왑 방지).")
+        deadline = time.monotonic() + wait
+        while True:
+            if should_stop and should_stop():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(poll, remaining))
+            if not _transcode_running():
+                log("[i] 동영상 변환이 끝나 로컬 CPU 얼굴 인식을 이어서 시작합니다.")
+                return True
+        stats["yielded"] = True
+        log("[i] 동영상 변환이 계속되고 있어 로컬 CPU 얼굴 인식을 이번 스캔에서는 양보합니다. (수동 강제: --force-local)")
+        return False
+
+    def detect_local_safe(jpeg):
+        return detect_faces_local(jpeg, min_score=FACE_MIN_SCORE, settings=settings,
+                                  require_enabled=not force_engine_local)
+
+    def run_serial(start_index):
+        """rows[start_index:] 를 한 장씩 처리 (원격 모드면 fatal 시 로컬 CPU 폴백으로 전환)."""
+        nonlocal streak, engine_mode
+        for idx in range(start_index, len(rows)):
+            r = rows[idx]
+            n = idx + 1
             if should_stop and should_stop():
                 stats["held"] = True
                 break
+            if engine_mode == LOCAL_ENGINE and not local_yield_gate():
+                break   # 동영상 변환 중 — 이번 스캔 양보
             try:
                 src = pix._find_source(conn, roots, r["id"])
                 if src is None:
@@ -1001,38 +1713,114 @@ def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
                         stats["stopped"] = True
                         break
                     continue
-                try:
-                    result = detect(jpeg, base_url, timeout=SCAN_DETECT_TIMEOUT, token=token)
-                except FaceRemoteError as exc:
-                    if exc.fatal:
-                        log(f"[!] 중단: {exc}")
-                        stats["stopped"] = True
-                        break
-                    stats["failed"] += 1
-                    streak += 1
-                    log(f"[!] {r['id']} ({src.name}): {exc}")
-                    if streak >= photo_ai.STOP_AFTER_CONSECUTIVE_FAILURES:
-                        stats["stopped"] = True
-                        break
-                    continue
-                except Exception as exc:   # 예상 밖 오류도 한 장 때문에 멈추지 않게
-                    stats["failed"] += 1
-                    streak += 1
-                    log(f"[!] {r['id']} ({src.name}): {type(exc).__name__}: {exc}")
-                    if streak >= photo_ai.STOP_AFTER_CONSECUTIVE_FAILURES:
-                        stats["stopped"] = True
-                        break
-                    continue
+                if engine_mode == LOCAL_ENGINE:
+                    try:
+                        result = detect_local_safe(jpeg)
+                    except FaceRemoteError as exc:
+                        if exc.fatal:
+                            log(f"[!] 중단: {exc}")
+                            stats["stopped"] = True
+                            break
+                        stats["failed"] += 1
+                        streak += 1
+                        log(f"[!] {r['id']} ({src.name}): {exc}")
+                        if streak >= photo_ai.STOP_AFTER_CONSECUTIVE_FAILURES:
+                            stats["stopped"] = True
+                            break
+                        continue
+                    except Exception as exc:   # 예상 밖 오류도 한 장 때문에 멈추지 않게
+                        stats["failed"] += 1
+                        streak += 1
+                        log(f"[!] {r['id']} ({src.name}): {type(exc).__name__}: {exc}")
+                        if streak >= photo_ai.STOP_AFTER_CONSECUTIVE_FAILURES:
+                            stats["stopped"] = True
+                            break
+                        continue
+                    stats["engine"] = LOCAL_ENGINE
+                else:
+                    try:
+                        result = detect(jpeg, base_url, timeout=SCAN_DETECT_TIMEOUT, token=token)
+                    except FaceRemoteError as exc:
+                        if exc.fatal and switch_to_local(str(exc)):
+                            # 원격이 죽었을 때 이 사진부터 로컬 CPU로 다시 시도
+                            if not local_yield_gate():
+                                break
+                            try:
+                                result = detect_local_safe(jpeg)
+                            except FaceRemoteError as lexc:
+                                if lexc.fatal:
+                                    log(f"[!] 중단: {lexc}")
+                                    stats["stopped"] = True
+                                    break
+                                stats["failed"] += 1
+                                streak += 1
+                                log(f"[!] {r['id']} ({src.name}): {lexc}")
+                                if streak >= photo_ai.STOP_AFTER_CONSECUTIVE_FAILURES:
+                                    stats["stopped"] = True
+                                    break
+                                continue
+                            except Exception as exc:
+                                stats["failed"] += 1
+                                streak += 1
+                                log(f"[!] {r['id']} ({src.name}): {type(exc).__name__}: {exc}")
+                                if streak >= photo_ai.STOP_AFTER_CONSECUTIVE_FAILURES:
+                                    stats["stopped"] = True
+                                    break
+                                continue
+                            stats["engine"] = LOCAL_ENGINE
+                        elif exc.fatal:
+                            log(f"[!] 중단: {exc}")
+                            stats["stopped"] = True
+                            break
+                        else:
+                            stats["failed"] += 1
+                            streak += 1
+                            log(f"[!] {r['id']} ({src.name}): {exc}")
+                            if streak >= photo_ai.STOP_AFTER_CONSECUTIVE_FAILURES:
+                                stats["stopped"] = True
+                                break
+                            continue
+                    except Exception as exc:   # 예상 밖 오류도 한 장 때문에 멈추지 않게
+                        stats["failed"] += 1
+                        streak += 1
+                        log(f"[!] {r['id']} ({src.name}): {type(exc).__name__}: {exc}")
+                        if streak >= photo_ai.STOP_AFTER_CONSECUTIVE_FAILURES:
+                            stats["stopped"] = True
+                            break
+                        continue
+                    else:
+                        stats["engine"] = (result.get("engine") if isinstance(result, dict) else None) \
+                            or REMOTE_ENGINE
                 apply_success(r, result)
+                if engine_mode == LOCAL_ENGINE:
+                    sleep_s = float(settings.get("local_sleep_seconds") or 0.0)
+                    if sleep_s > 0:
+                        time.sleep(sleep_s)
                 if n % 20 == 0:
                     el = time.time() - t0
-                    log(f"[*] {n}/{len(rows)} ({el / n:.1f}초/장): 얼굴 {stats['faces']}, 자동 일치 {stats['matched']}, "
-                        f"실패 {stats['failed']}, 매체 없음 {stats['no_source']}")
+                    eng_label = _engine_label(stats["engine"] or engine_mode)
+                    log(f"[*] {n}/{len(rows)} ({eng_label}, {el / n:.1f}초/장): 얼굴 {stats['faces']}, "
+                        f"자동 일치 {stats['matched']}, 실패 {stats['failed']}, 매체 없음 {stats['no_source']}")
             finally:
                 notify(n)
+
+    mode = scan_concurrency(concurrency)
+    if engine_mode == LOCAL_ENGINE:
+        mode = 1   # 로컬 CPU 폴백은 항상 단일 작업(Pi 보호)
+    if engine_mode == LOCAL_ENGINE:
+        log(f"[*] {len(rows)}장에서 얼굴을 검출합니다 (Pi CPU 폴백 · {LOCAL_MODEL_NAME}, 동시 1)")
+        if local_yield_gate():
+            run_serial(0)
+        else:
+            stats["engine"] = LOCAL_ENGINE
+    elif mode <= 1:
+        # 예전과 같은 직렬 경로 (concurrency=1)
+        log(f"[*] {len(rows)}장에서 얼굴을 검출합니다 ({ai_cfg.get('base_url') or '?'})")
+        run_serial(0)
     else:
         # 병렬 경로: 창(mode)만큼 미리 제출해 다음 사진 준비·검출을 겹칩니다. 결과 처리는 제출 순서대로 메인 스레드에서.
         log(f"[*] {len(rows)}장에서 얼굴을 검출합니다 ({ai_cfg.get('base_url') or '?'}, 동시 {mode})")
+        fallback_at = None
         with ThreadPoolExecutor(max_workers=mode, thread_name_prefix="face-scan") as pool:
             pending = deque()   # (n, row, src, future|None) — future 가 None 이면 원본 없음
             next_pos = 0
@@ -1063,6 +1851,15 @@ def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
                     if "error" in outcome:
                         kind = outcome["kind"]
                         if kind == "fatal":
+                            if switch_to_local(outcome["error"]):
+                                # 남은 원격 대기 결과는 버리고, 실패한 사진(n)부터 로컬 CPU로 이어 갑니다
+                                for _, _, _, f in pending:
+                                    if f is not None:
+                                        f.cancel()
+                                pending.clear()
+                                stop = True
+                                fallback_at = n - 1
+                                break
                             log(f"[!] 중단: {outcome['error']}")
                             stats["stopped"] = True
                             stop = True
@@ -1075,38 +1872,51 @@ def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
                             stop = True
                             break
                         continue
+                    stats["engine"] = outcome.get("engine") or REMOTE_ENGINE
                     apply_success(r, outcome["result"])
                     if n % 20 == 0:
                         el = time.time() - t0
-                        log(f"[*] {n}/{len(rows)} ({el / n:.1f}초/장): 얼굴 {stats['faces']}, 자동 일치 {stats['matched']}, "
-                            f"실패 {stats['failed']}, 매체 없음 {stats['no_source']}")
+                        log(f"[*] {n}/{len(rows)} ({_engine_label(stats['engine'])}, {el / n:.1f}초/장): "
+                            f"얼굴 {stats['faces']}, 자동 일치 {stats['matched']}, 실패 {stats['failed']}, "
+                            f"매체 없음 {stats['no_source']}")
                 finally:
                     notify(n)
-            if stop:
+            if stop and fallback_at is None:
                 # 새 작업 제출 중단: 아직 시작하지 않은 대기는 취소하고 이미 도는 것만 마저 정리합니다
                 for _, _, _, f in pending:
                     if f is not None:
                         f.cancel()
                 pending.clear()
+        if fallback_at is not None:
+            engine_mode = LOCAL_ENGINE
+            stats["engine"] = LOCAL_ENGINE
+            if local_yield_gate():
+                run_serial(fallback_at)
     _save_scan_state(state)
-    log(f"[+] 얼굴 검출 끝 ({time.time() - t0:.0f}초): 사진 {stats['scanned']}장, 얼굴 {stats['faces']}개, "
-        f"자동 일치 {stats['matched']}, 실패 {stats['failed']}, 매체 없음 {stats['no_source']}")
+    eng_label = _engine_label(stats["engine"] or engine_mode)
+    log(f"[+] 얼굴 검출 끝 ({eng_label} · {time.time() - t0:.0f}초): 사진 {stats['scanned']}장, 얼굴 {stats['faces']}개, "
+        f"자동 일치 {stats['matched']}, 실패 {stats['failed']}, 매체 없음 {stats['no_source']}"
+        + (" · 동영상 변환 중이라 양보" if stats.get("yielded") else ""))
     return stats
 
 
 def rescan_photo(conn, pcfg, ai_cfg, photo_id, max_side=FACE_MAX_SIDE,
                  auto_match_threshold=AUTO_MATCH_THRESHOLD, detect_fn=None, log=print,
-                 timeout=FACE_RESCAN_TIMEOUT):
+                 timeout=FACE_RESCAN_TIMEOUT, local_only=False, force_local=False):
     """한 사진만 지금 얼굴 검출해 photo_faces 를 갱신합니다 (대시보드 '👥 인물 다시 분석').
 
+    - 원격(llm-dashboard) 우선. 원격이 fatal 로 실패하면 로컬 폴백이 가능할 때 Pi CPU buffalo_l 로 다시 분석합니다.
     - 기존 source='auto' 얼굴은 새 결과로 바뀝니다. source='manual'(사람이 이름 붙인 얼굴)과
       ignored=1(얼굴 아님으로 무시)은 store_detected_faces 가 그대로 보존합니다.
     - 검출 뒤 이름 없는 얼굴은 cluster_unassigned_faces 로 다시 묶습니다.
     - 원본 파일은 바꾸지 않습니다.
     돌려줌: {"scanned": 1, "faces": 저장된 얼굴 수, "matched": 자동 일치 수, "auto_removed": ... ,
-             "cluster": cluster_unassigned_faces 결과 또는 None}
+             "cluster": cluster_unassigned_faces 결과 또는 None, "engine": "remote"|"local_cpu"}
     """
     detect = detect_fn or detect_faces_remote
+    settings = load_face_settings()
+    force_local = bool(force_local)
+    local_only = bool(local_only)
     row = conn.execute(
         """SELECT p.id, p.sha256, COALESCE(p.media_type, 'image') AS media_type,
                   COALESCE((SELECT fl.rotation FROM photo_flags fl WHERE fl.sha256 = p.sha256), 0) AS rotation
@@ -1123,8 +1933,25 @@ def rescan_photo(conn, pcfg, ai_cfg, photo_id, max_side=FACE_MAX_SIDE,
         jpeg = photo_ai.prepare_image(src, int(max_side), int(row["rotation"] or 0))
     except Exception as exc:
         raise ValueError(f"이미지를 읽지 못했습니다: {type(exc).__name__}: {exc}")
-    result = detect(jpeg, ai_cfg.get("base_url") or "", timeout=timeout, token=ai_cfg.get("token") or None)
-    faces = result.get("faces") or []
+    engine = REMOTE_ENGINE
+    if force_local or local_only:
+        if not local_engine_installed():
+            raise FaceRemoteError(_local_unavailable_message(settings), fatal=True)
+        result = detect_faces_local(jpeg, min_score=FACE_MIN_SCORE, settings=settings, require_enabled=False)
+        engine = LOCAL_ENGINE
+    else:
+        try:
+            result = detect(jpeg, ai_cfg.get("base_url") or "", timeout=timeout, token=ai_cfg.get("token") or None)
+            if isinstance(result, dict) and result.get("engine"):
+                engine = result.get("engine")
+        except FaceRemoteError as exc:
+            if exc.fatal and local_engine_available(settings):
+                log(f"[i] llm-dashboard 얼굴 엔진 연결 실패 ({exc}) — Pi 로컬 CPU({LOCAL_MODEL_NAME}) 폴백으로 다시 분석합니다")
+                result = detect_faces_local(jpeg, min_score=FACE_MIN_SCORE, settings=settings)
+                engine = LOCAL_ENGINE
+            else:
+                raise
+    faces = (result or {}).get("faces") or []
     res = store_detected_faces(conn, row["sha256"], faces, auto_match_threshold=auto_match_threshold)
     # 얼굴이 없다고 기록해 둔 상태(zero_face)도 새 결과에 맞춥니다
     state = _load_scan_state()
@@ -1138,9 +1965,9 @@ def rescan_photo(conn, pcfg, ai_cfg, photo_id, max_side=FACE_MAX_SIDE,
         cluster = cluster_unassigned_faces(conn)
     except Exception:
         cluster = None
-    log(f"[*] 사진 #{photo_id} 얼굴 다시 분석: {res['stored']}개 (자동 일치 {res['matched']})")
+    log(f"[*] 사진 #{photo_id} 얼굴 다시 분석 ({_engine_label(engine)}): {res['stored']}개 (자동 일치 {res['matched']})")
     return {"scanned": 1, "faces": res["stored"], "matched": res["matched"],
-            "auto_removed": res["auto_removed"], "cluster": cluster}
+            "auto_removed": res["auto_removed"], "cluster": cluster, "engine": engine}
 
 
 def cmd_status(conn, as_json=False):
@@ -1150,6 +1977,20 @@ def cmd_status(conn, as_json=False):
         return st
     print(f"얼굴 {st['face_count']:,}개 · 분류됨 {st['labeled_count']:,}개 · 미분류 {st['unassigned_count']:,}개 "
           f"(그룹 {st['cluster_count']:,}개) · 등록 인물 {st['people_count']:,}명")
+    try:
+        local = local_engine_status()
+    except Exception:
+        local = {"installed": False, "available": False, "enabled": False, "missing": list(LOCAL_REQUIRED_PACKAGES),
+                 "model_cached": False}
+    if local.get("available"):
+        model_note = "모델 캐시됨" if local.get("model_cached") else "모델은 첫 실행 때 내려받음"
+        print(f"로컬 CPU 폴백({LOCAL_MODEL_NAME}): 설치됨 · 사용 가능 · {model_note}")
+    elif local.get("installed"):
+        print(f"로컬 CPU 폴백({LOCAL_MODEL_NAME}): 설치됨 · 꺼짐 "
+              f"(photo_faces.local_fallback=false 또는 {LOCAL_FALLBACK_ENV}=0)")
+    else:
+        missing = ", ".join(local.get("missing") or []) or "insightface, onnxruntime"
+        print(f"로컬 CPU 폴백({LOCAL_MODEL_NAME}): 미설치 ({missing}) — {LOCAL_INSTALL_HINT}")
     for row in conn.execute(
             """SELECT pe.id, pe.name, COUNT(pf.id) AS faces, COUNT(DISTINCT pf.sha256) AS photos
                FROM people pe LEFT JOIN photo_faces pf ON pf.person_id = pe.id AND COALESCE(pf.ignored, 0) = 0
@@ -1177,6 +2018,10 @@ def main(argv=None):
     p_sc.add_argument("--max-side", type=int, default=FACE_MAX_SIDE)
     p_sc.add_argument("--concurrency", type=int, default=None,
                       help=f"동시에 준비·검출할 사진 수 (기본 {DEFAULT_SCAN_CONCURRENCY}, 1 이면 한 장씩)")
+    p_sc.add_argument("--local", action="store_true",
+                      help="이번 스캔은 PC 원격 없이 라즈베리파이 로컬 CPU(buffalo_l)로만 (동영상 변환 중이면 양보)")
+    p_sc.add_argument("--force-local", action="store_true",
+                      help="로컬 CPU로 강제 실행 (동영상 변환 중이어도 양보하지 않음)")
     p_cl = sub.add_parser("cluster", help="이름 없는 얼굴을 비슷한 끼리 묶기")
     p_cl.add_argument("--threshold", type=float, default=CLUSTER_THRESHOLD)
     args = parser.parse_args(argv)
@@ -1192,7 +2037,8 @@ def main(argv=None):
         elif args.cmd == "scan":
             ai_cfg = photo_ai.load_ai_config()
             scan_faces(conn, pcfg, ai_cfg, limit=args.limit, only_people=args.only_people,
-                       redo=args.redo, max_side=args.max_side, concurrency=args.concurrency)
+                       redo=args.redo, max_side=args.max_side, concurrency=args.concurrency,
+                       local_only=args.local, force_local=args.force_local)
     except FaceRemoteError as exc:
         print(f"[!] {exc}")
         return 1

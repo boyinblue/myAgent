@@ -696,19 +696,32 @@ def _face_summary(conn):
     return " · ".join(parts)
 
 
+def _face_engine_suffix(scan):
+    """Face 상태 문구 끝에 붙일 현재 엔진 표시 (PC GPU / Pi CPU 폴백). 스캔 상태에 엔진이 없으면 빈 문자열."""
+    eng = (scan or {}).get("engine")
+    if eng == "local_cpu":
+        return " · Pi CPU 폴백"
+    if eng == "remote":
+        return " · PC GPU"
+    return ""
+
+
 def _face(conn):
     """Face: 얼굴 스캔이 도는 동안은 작업 중, 끝나고 LINGER_SECONDS 안에는 작업 중,
     그 뒤 NAP_SECONDS 까지는 취침(잠시 휴식), 그 다음은 퇴근(DB 요약)입니다."""
     scan = _face_scan()
     now = time.time()
+    suffix = _face_engine_suffix(scan)
     if scan.get("running"):
         done, total = int(scan.get("done") or 0), int(scan.get("total") or 0)
         found = int(scan.get("faces_found") or 0)
         started = _epoch(scan.get("started_at")) or now
         if total > 0:
-            detail = f"얼굴 스캔 중 · {done}/{total}장 · 얼굴 {found}개 발견"
+            detail = f"얼굴 스캔 중{suffix} · {done}/{total}장 · 얼굴 {found}개 발견"
         else:
             detail = scan.get("last_message") or "얼굴 스캔 준비 중…"
+            if suffix and suffix not in detail:
+                detail += suffix
         return True, started, detail
     finished = _epoch(scan.get("finished_at"))
     if finished and now - finished <= LINGER_SECONDS + NAP_SECONDS:
@@ -916,10 +929,14 @@ def _collect():
                 scan = _face_scan()
                 entry["face_scan"] = {k: scan.get(k) for k in (
                     "running", "done", "total", "faces_found", "matched", "errors",
-                    "started_at", "finished_at", "last_message", "stopped")}
+                    "started_at", "finished_at", "last_message", "stopped", "engine")}
                 progress = _face_progress_base(conn)
                 progress["eta_seconds"] = _face_eta_seconds(progress, scan)
                 entry["face_progress"] = progress
+                try:
+                    entry["face_engine"] = faces.get_face_engine_state()
+                except Exception:
+                    entry["face_engine"] = {"engine": None, "label": "", "local_fallback_available": False}
             staff.append(entry)
         handoffs = _handoffs_view(conn)
     finally:
@@ -1285,10 +1302,13 @@ def _auto_dispatch_face(app=None):
     res = res if isinstance(res, dict) else {}
     out.update(started=bool(res.get("started")), reason=res.get("reason") or "error",
                message=res.get("message") or "")
+    if res.get("engine"):
+        out["engine"] = res.get("engine")
     if res.get("retry_after") is not None:
         out["retry_after"] = res.get("retry_after")
-    if out["reason"] == "engine_unreachable":
-        # PC 가 꺼져 있으면 깨워 둡니다. 얼굴 스캔 쿨다운(기본 1분) 뒤 다음 점검에서 출근합니다.
+    if out["reason"] == "engine_unreachable" or (out.get("started") and res.get("engine") == photo_faces.LOCAL_ENGINE):
+        # PC 가 꺼져 있으면 깨워 둡니다 — 로컬 CPU 폴백으로 스캔하더라도 WoL 시도는 유지해 PC 가 켜지면 원격으로 복귀합니다.
+        # 얼굴 스캔 쿨다운(기본 1분) 뒤 다음 점검에서 출근합니다.
         out["wake"] = _wake_pc_for_face()
     return out
 

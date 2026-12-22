@@ -87,7 +87,7 @@ def _default_scan_state():
         "running": False, "done": 0, "total": 0, "faces_found": 0, "matched": 0,
         "errors": 0, "last_error": None, "started_at": None, "finished_at": None,
         "last_message": "", "limit": SCAN_DEFAULT_LIMIT, "only_people": True,
-        "redo": False, "stopped": False,
+        "redo": False, "stopped": False, "engine": None,
     }
 
 
@@ -158,7 +158,8 @@ def _on_scan_progress(info):
     _scan_update(done=done, total=total, faces_found=faces,
                  matched=int(info.get("matched") or 0),
                  errors=int(info.get("failed") or 0),
-                 stopped=bool(info.get("stopped")), last_message=msg)
+                 stopped=bool(info.get("stopped")), last_message=msg,
+                 **(({"engine": info.get("engine")}) if info.get("engine") else {}))
 
 
 def _scan_log(msg):
@@ -268,6 +269,7 @@ def _scan_worker(limit, only_people, redo, auto=False):
         matched = int(res.get("matched") or 0)
         failed = int(res.get("failed") or 0)
         stopped = bool(res.get("stopped"))
+        yielded = bool(res.get("yielded"))
         with _SCAN_LOCK:
             last_error = _scan_state.get("last_error")
             total = int(_scan_state.get("total") or 0)
@@ -276,6 +278,11 @@ def _scan_worker(limit, only_people, redo, auto=False):
             _scan_update(running=False, finished_at=pix.now_iso(), done=scanned, total=total,
                          faces_found=faces, matched=matched, errors=failed, stopped=False,
                          last_error=None, last_message=f"쉬는 중 · {scanned}장까지 스캔함")
+        elif yielded and not stopped:   # 동영상 변환 중 — 로컬 CPU 스캔을 양보 (오류 아님, 쿨다운 뒤 다시)
+            _scan_update(running=False, finished_at=pix.now_iso(), done=scanned, total=total,
+                         faces_found=faces, matched=matched, errors=failed, stopped=False,
+                         last_error=None,
+                         last_message="동영상 변환 중이라 로컬 CPU 얼굴 인식을 잠시 양보했습니다.")
         elif stopped:
             err = last_error or "스캔이 중간에 멈췄습니다."
             message = f"중단됨 · {err}"
@@ -307,10 +314,14 @@ def _scan_worker(limit, only_people, redo, auto=False):
                 message = f"완료 · {scanned}장 중 얼굴 {faces}개 발견"
                 if matched:
                     message += f" (자동 일치 {matched}개)"
+                with _SCAN_LOCK:
+                    scan_engine = _scan_state.get("engine")
+                if scan_engine == pf.LOCAL_ENGINE:
+                    message += " · Pi CPU 폴백"
                 message += cluster_note
                 # 자동 출근 스캔이 (전부 실패하지 않고) 잘 끝났으면 쉬지 않고 다음 묶음으로 —
                 # '끝남' 으로 바꾸기 전에 쿨다운부터 풀어, 그 사이 점검이 쿨다운에 걸리지 않게 합니다
-                chain = bool(auto and scanned > 0 and failed < scanned and auto_scan_continuous())
+                chain = bool(auto and not yielded and scanned > 0 and failed < scanned and auto_scan_continuous())
                 if chain:
                     with _AUTO_LOCK:
                         _auto_scan_state["last_attempt_at"] = 0.0
@@ -327,8 +338,62 @@ def _scan_worker(limit, only_people, redo, auto=False):
         _continue_auto_scan()
 
 
+def _remote_engine_state(ai_cfg=None):
+    """원격 얼굴 엔진 상태(+ 로컬 CPU 폴백 가능 여부). 설정 오류도 dict 로 돌려줍니다."""
+    try:
+        if ai_cfg is None:
+            ai_cfg = photo_ai.load_ai_config()
+        engine = pf.remote_engine_status(ai_cfg.get("base_url") or "", timeout=REMOTE_STATUS_TIMEOUT,
+                                         token=ai_cfg.get("token") or None)
+    except Exception as exc:
+        engine = {"reachable": False, "available": False, "loaded": False,
+                  "error": f"{type(exc).__name__}: {exc}"}
+    if not isinstance(engine, dict):
+        engine = {"reachable": False, "available": False, "loaded": False,
+                  "error": "상태 응답을 해석하지 못했습니다"}
+    engine = dict(engine)
+    if "local_engine" not in engine:
+        engine["local_engine"] = {}
+    if "local_fallback_available" not in engine:
+        # 실제 pf.remote_engine_status 는 로컬 폴백 가능 여부를 함께 붙여 줍니다.
+        # 시험에서 원격 상태만 꽂아 넣었을 때는 로컬 폴백 없음으로 둡니다.
+        engine["local_fallback_available"] = False
+    if "effective" not in engine:
+        engine["effective"] = _effective_engine(engine)
+    return engine
+
+
+def _effective_engine(engine):
+    """지금 쓸 수 있는 얼굴 검출 엔진: 'remote'(PC GPU) | 'local_cpu'(Pi CPU 폴백) | None."""
+    engine = engine or {}
+    if engine.get("reachable") and engine.get("available") and not (not engine.get("loaded") and engine.get("error")):
+        return pf.REMOTE_ENGINE
+    if engine.get("local_fallback_available"):
+        return pf.LOCAL_ENGINE
+    return None
+
+
+def get_face_engine_state():
+    """사무실 Face 상태용: 지금(또는 마지막으로) 쓴 엔진과 로컬 CPU 폴백 가능 여부."""
+    with _SCAN_LOCK:
+        engine = _scan_state.get("engine")
+    if engine not in (pf.LOCAL_ENGINE, pf.REMOTE_ENGINE):
+        engine = None
+    try:
+        local = pf.local_engine_status()
+    except Exception:
+        local = {"installed": False, "available": False, "enabled": False, "model": pf.LOCAL_MODEL_NAME}
+    label = {pf.LOCAL_ENGINE: "Pi CPU 폴백", pf.REMOTE_ENGINE: "PC GPU"}.get(engine, "")
+    return {"engine": engine, "label": label,
+            "local_fallback_available": bool(local.get("available")),
+            "local_engine": local}
+
+
 def _scan_engine_error(engine):
     """얼굴 스캔을 시작할 수 없는 엔진 상태면 (code, 안내 문구), 시작할 수 있으면 None."""
+    engine = engine or {}
+    if engine.get("local_fallback_available"):
+        return None   # PC가 꺼져 있어도 Pi 로컬 CPU 폴백으로 얼굴 스캔을 진행할 수 있습니다
     if not engine.get("reachable"):
         return ("engine_unreachable",
                 "얼굴 검출 엔진(llm-dashboard PC)에 연결하지 못했습니다. PC가 켜져 있고 llm-dashboard가 실행 중인지 확인해 주세요.")
@@ -628,16 +693,58 @@ def api_faces_status():
     finally:
         conn.close()
     try:
-        ai_cfg = photo_ai.load_ai_config()
-        engine = pf.remote_engine_status(ai_cfg.get("base_url") or "", timeout=REMOTE_STATUS_TIMEOUT,
-                                         token=ai_cfg.get("token") or None)
+        engine = _remote_engine_state()
     except Exception as exc:   # 설정 파일 문제 등도 상태 확인을 막지 않게
         engine = {"reachable": False, "available": False, "loaded": False,
                   "error": f"{type(exc).__name__}: {exc}"}
     data["remote_engine"] = engine
+    data["local_engine"] = engine.get("local_engine") or {}
     data["scan"] = get_scan_state()
     data["auto_scan"] = auto_scan_status(current_app._get_current_object())
     return jsonify(data)
+
+
+@bp.route("/api/faces/local-engine/status")
+def api_faces_local_engine_status():
+    """Pi 로컬 CPU 폴백 엔진(InsightFace buffalo_l) 설치·사용 가능 상태 (관리자 전용).
+
+    돌려줌: {installed, available, enabled, status: idle|installing|done|failed, log_tail, error, model_cached, ...}
+    """
+    denied = _require_admin()
+    if denied:
+        return denied
+    try:
+        data = pf.local_install_status()
+    except Exception as exc:
+        return jsonify({"error": f"로컬 엔진 상태를 확인하지 못했습니다: {type(exc).__name__}: {exc}",
+                        "code": "local_engine_status_error"}), 500
+    data["engine"] = pf.LOCAL_ENGINE
+    return jsonify(data)
+
+
+@bp.route("/api/faces/local-engine/install", methods=["POST"])
+def api_faces_local_engine_install():
+    """Pi 로컬 CPU 엔진(onnxruntime · insightface) 설치를 백그라운드로 시작합니다 (관리자 전용).
+
+    - 이미 설치돼 있으면 {ok: true, status: "installed"}
+    - 이미 설치 중이면 중복 실행하지 않고 {ok: true, status: "installing"}
+    - 새로 시작하면 백그라운드 pip install 을 돌리고 {ok: true, status: "installing", started: true}
+    진행 상태·최근 로그는 GET /api/faces/local-engine/status 로 확인합니다.
+    """
+    denied = _require_admin()
+    if denied:
+        return denied
+    try:
+        result = pf.start_local_engine_install()
+        data = pf.local_install_status()
+    except Exception as exc:
+        return jsonify({"error": f"로컬 엔진 설치를 시작하지 못했습니다: {type(exc).__name__}: {exc}",
+                        "code": "local_engine_install_error"}), 500
+    if result == "installed":
+        return jsonify({"ok": True, "status": "installed", "started": False, "local_engine": data})
+    if result == "installing":
+        return jsonify({"ok": True, "status": "installing", "started": False, "local_engine": data})
+    return jsonify({"ok": True, "status": "installing", "started": True, "local_engine": data})
 
 
 @bp.route("/api/faces/clusters")
@@ -938,7 +1045,8 @@ def api_faces_rescan():
                WHERE pf.sha256 = ? AND COALESCE(pf.ignored, 0) = 0 ORDER BY pe.name""", (prow["sha256"],))]
         payload["rescan"] = stats
         payload["message"] = (f"인물 다시 분석 완료 · 얼굴 {stats['faces']}개" +
-                              (f" (자동 일치 {stats['matched']}개)" if stats.get("matched") else ""))
+                              (f" (자동 일치 {stats['matched']}개)" if stats.get("matched") else "") +
+                              (" · Pi CPU 폴백" if stats.get("engine") == pf.LOCAL_ENGINE else ""))
         return jsonify(payload)
     except sqlite3.OperationalError as exc:
         if _is_db_locked(exc):
@@ -1082,17 +1190,12 @@ def _begin_face_scan(limit=SCAN_DEFAULT_LIMIT, only_people=True, redo=False, eng
     conn.close()
 
     if engine is None:
-        try:
-            ai_cfg = photo_ai.load_ai_config()
-            engine = pf.remote_engine_status(ai_cfg.get("base_url") or "", timeout=REMOTE_STATUS_TIMEOUT,
-                                             token=ai_cfg.get("token") or None)
-        except Exception as exc:
-            engine = {"reachable": False, "available": False, "loaded": False,
-                      "error": f"{type(exc).__name__}: {exc}"}
+        engine = _remote_engine_state()
     err = _scan_engine_error(engine)
     if err:
         code, message = err
         return 503, {"error": message, "code": code, "remote_engine": engine}
+    initial_engine = engine.get("effective") or pf.REMOTE_ENGINE
 
     if not auto:   # 사람이 직접 시작하면 쉬는 것을 풉니다 (안 풀면 시작하자마자 멈춤)
         staff_hold.release("face")
@@ -1104,7 +1207,7 @@ def _begin_face_scan(limit=SCAN_DEFAULT_LIMIT, only_people=True, redo=False, eng
         _scan_state.update({
             "running": True, "started_at": pix.now_iso(), "finished_at": None,
             "limit": limit, "only_people": only_people, "redo": redo, "auto": bool(auto),
-            "last_message": "스캔 준비 중…",
+            "engine": initial_engine, "last_message": "스캔 준비 중…",
         })
         snapshot = _scan_snapshot_locked()
     worker = threading.Thread(target=_scan_worker, args=(limit, only_people, redo, bool(auto)),
@@ -1282,9 +1385,7 @@ def auto_trigger_face_scan(source=AUTO_SCAN_SOURCE, photo_ids=None, reason="", a
         conn.close()
 
         try:
-            ai_cfg = photo_ai.load_ai_config()
-            engine = pf.remote_engine_status(ai_cfg.get("base_url") or "", timeout=REMOTE_STATUS_TIMEOUT,
-                                             token=ai_cfg.get("token") or None)
+            engine = _remote_engine_state()
         except Exception as exc:
             engine = {"reachable": False, "available": False, "loaded": False,
                       "error": f"{type(exc).__name__}: {exc}"}
@@ -1294,14 +1395,20 @@ def auto_trigger_face_scan(source=AUTO_SCAN_SOURCE, photo_ids=None, reason="", a
             _record_auto_attempt(code, message)
             out.update(reason=code, message=message, remote_engine=engine)
             return out
+        initial_engine = engine.get("effective") or pf.REMOTE_ENGINE
 
         scan_limit = SCAN_DEFAULT_LIMIT if limit is None else limit
+        if initial_engine == pf.LOCAL_ENGINE and (scan_limit == 0 or scan_limit > SCAN_DEFAULT_LIMIT):
+            scan_limit = SCAN_DEFAULT_LIMIT   # Pi CPU 폴백은 한 묶음을 소량(50장)으로 제한해 이어서 처리
         # 시도 시각은 스캔 스레드를 띄우기 전에 남깁니다 — 스캔이 아주 빨리 끝나 연속 처리로 쿨다운을
         # 풀어 둔 뒤에 이 기록이 덮어써 다시 쿨다운이 걸리는 일이 없게
         _record_auto_attempt("starting", "얼굴 스캔을 시작하는 중")
         status, payload = _begin_face_scan(scan_limit, only_people is not False, False, engine=engine, auto=True)
         if status == 202:
-            message = "인물 사진이 도착해 얼굴 스캔을 자동으로 시작했습니다."
+            if initial_engine == pf.LOCAL_ENGINE:
+                message = "PC가 꺼져 있어 Pi 로컬 CPU 폴백으로 인물 사진 얼굴 스캔을 자동으로 시작했습니다."
+            else:
+                message = "인물 사진이 도착해 얼굴 스캔을 자동으로 시작했습니다."
             with _AUTO_LOCK:
                 _auto_scan_state["last_reason"] = "started"
                 _auto_scan_state["last_message"] = message
@@ -1313,7 +1420,8 @@ def auto_trigger_face_scan(source=AUTO_SCAN_SOURCE, photo_ids=None, reason="", a
                 office.record_handoff(["face"], photo_id=(max(ids) if ids else None), kind="photo", sender=source)
             except Exception:
                 pass
-            out.update(started=True, reason="started", message=message, scan=payload.get("scan"))
+            out.update(started=True, reason="started", message=message, scan=payload.get("scan"),
+                       engine=initial_engine)
             return out
         if status == 409:
             out.update(reason="already_running", message="이미 얼굴 스캔이 진행 중입니다.")

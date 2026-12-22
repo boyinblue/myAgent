@@ -592,6 +592,18 @@
     .photo-faces-engine.idle { background: #e0f2fe; color: #075985; }
     .photo-faces-engine.warn { background: #fef3c7; color: #92400e; }
     .photo-faces-engine.off { background: #fee2e2; color: #991b1b; }
+    .photo-faces-local { border: 1px dashed #cbd5e1; border-radius: 10px; background: #f8fafc; padding: 8px 10px; margin-bottom: 8px; }
+    .photo-faces-local-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .photo-faces-local-title { font-size: 12px; font-weight: 700; color: #334155; flex: 1 1 160px; }
+    .photo-faces-local-badge { font-size: 11px; border-radius: 999px; padding: 2px 8px; background: #f1f5f9; color: #475569; white-space: nowrap; }
+    .photo-faces-local-badge.ok { background: #dcfce7; color: #166534; }
+    .photo-faces-local-badge.installing { background: #e0f2fe; color: #075985; }
+    .photo-faces-local-badge.warn { background: #fef3c7; color: #92400e; }
+    .photo-faces-local-badge.failed { background: #fee2e2; color: #991b1b; }
+    .photo-faces-local-head button { font-size: 12px; padding: 4px 10px; background: #fff; color: #334155; border: 1px solid #cbd5e1; border-radius: 6px; cursor: pointer; }
+    .photo-faces-local-head button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .photo-faces-local-note { font-size: 11px; color: #64748b; margin: 4px 0 0; }
+    .photo-faces-local-log { margin: 6px 0 0; padding: 6px 8px; max-height: 160px; overflow: auto; background: #0f172a; color: #e2e8f0; font-size: 10px; line-height: 1.4; border-radius: 6px; white-space: pre-wrap; word-break: break-all; }
     .photo-faces-hint { color: #64748b; font-size: 12px; margin: 0 0 8px; }
     .photo-faces-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 6px; }
     .photo-faces-head b { font-size: 13px; color: #111827; }
@@ -2895,6 +2907,15 @@
             <div class="photo-faces-status">
               <span class="photo-faces-status-text" id="photoFacesStatus">불러오는 중…</span>
               <span class="photo-faces-engine" id="photoFacesEngine" hidden></span>
+            </div>
+            <div class="photo-faces-local" id="photoFacesLocalEngine">
+              <div class="photo-faces-local-head">
+                <span class="photo-faces-local-title">로컬 CPU 폴백 (Pi · buffalo_l)</span>
+                <span class="photo-faces-local-badge" id="photoFacesLocalBadge">확인 중…</span>
+                <button type="button" id="photoFacesLocalInstallBtn" onclick="installFaceLocalEngine()" style="display:none;" title="PC(llm-dashboard)가 꺼져 있을 때 라즈베리파이 CPU로 얼굴을 검출할 수 있게 onnxruntime·insightface를 설치합니다">📦 Pi 로컬 엔진 설치</button>
+              </div>
+              <p class="photo-faces-local-note" id="photoFacesLocalNote"></p>
+              <pre class="photo-faces-local-log" id="photoFacesLocalLog" hidden></pre>
             </div>
             <div class="photo-faces-toolbar">
               <button type="button" id="photoFacesScanBtn" onclick="runFaceScan()" title="아직 얼굴을 스캔하지 않은 사진에서 얼굴을 찾아 저장합니다">🔍 얼굴 스캔 (50장)</button>
@@ -10826,6 +10847,7 @@
     if (!box || !box.open) return;
     if (!(await unlockSensitive())) { renderFacesLocked(); return; }
     loadFaceStatus();
+    loadFaceLocalStatus();
     loadFaceClusters();
     loadFacePeople();
   }
@@ -10873,9 +10895,15 @@
       engineEl.hidden = false;
       engineEl.className = 'photo-faces-engine';
       if (!eng.reachable) {
-        engineEl.classList.add('off');
-        engineEl.textContent = '검출 엔진 · PC 연결 안 됨';
-        engineEl.title = eng.error || '';
+        if (eng.local_fallback_available) {
+          engineEl.classList.add('ok');
+          engineEl.textContent = '검출 엔진 · PC 연결 안 됨 · Pi CPU 폴백 사용';
+          engineEl.title = 'llm-dashboard PC가 꺼져 있으면 라즈베리파이 로컬 CPU(buffalo_l)로 얼굴을 검출합니다.';
+        } else {
+          engineEl.classList.add('off');
+          engineEl.textContent = '검출 엔진 · PC 연결 안 됨';
+          engineEl.title = eng.error || '';
+        }
       } else if (!eng.available) {
         engineEl.classList.add('warn');
         engineEl.textContent = '검출 엔진 · InsightFace 없음';
@@ -10894,6 +10922,106 @@
         engineEl.textContent = `검출 엔진 · 준비함${eng.model ? ' (' + eng.model + ')' : ''}`;
         engineEl.title = (eng.providers || []).join(', ');
       }
+    }
+  }
+
+  // ---------------- 📦 Pi 로컬 CPU 폴백 엔진 (관리자 전용) ----------------
+  // PC(llm-dashboard)가 꺼져 있을 때 라즈베리파이 로컬 CPU(InsightFace buffalo_l)로 얼굴 인식을 이어서 합니다.
+  const faceLocalState = { status: null, timer: null, polling: false };
+
+  function faceLocalBadgeText(st) {
+    if (!st) return '확인 중…';
+    if (st.status === 'installing') return '설치 중…';
+    if (st.installed) return st.enabled === false ? '사용 가능 (설정에서 꺼짐)' : '사용 가능';
+    if (st.status === 'failed') return '설치 실패';
+    return '미설치';
+  }
+
+  function renderFaceLocalStatus() {
+    const st = faceLocalState.status;
+    const badge = document.getElementById('photoFacesLocalBadge');
+    const btn = document.getElementById('photoFacesLocalInstallBtn');
+    const note = document.getElementById('photoFacesLocalNote');
+    const logEl = document.getElementById('photoFacesLocalLog');
+    if (!badge) return;
+    if (!st) {
+      badge.textContent = '확인 중…';
+      if (btn) btn.style.display = 'none';
+      if (note) note.textContent = '';
+      if (logEl) logEl.hidden = true;
+      return;
+    }
+    const installing = st.status === 'installing';
+    badge.textContent = faceLocalBadgeText(st);
+    badge.className = 'photo-faces-local-badge ' + (installing ? 'installing' : (st.installed ? (st.enabled === false ? 'warn' : 'ok') : (st.status === 'failed' ? 'failed' : 'off')));
+    if (btn) {
+      btn.style.display = st.installed ? 'none' : '';
+      btn.disabled = installing;
+      btn.textContent = installing ? '설치 중…' : '📦 Pi 로컬 엔진 설치';
+    }
+    if (note) {
+      if (installing) note.textContent = '라즈베리파이에서 onnxruntime·insightface를 설치하고 있습니다. ARM64 빌드라 몇 분 걸릴 수 있어요.';
+      else if (st.installed) note.textContent = st.model_cached ? 'PC가 꺼져 있으면 Pi CPU로 얼굴 인식을 이어서 합니다.' : '첫 얼굴 스캔 때 buffalo_l 모델(약 300MB)을 내려받아 캐시합니다.';
+      else if (st.status === 'failed') note.textContent = '설치에 실패했습니다. 아래 로그를 확인하고 다시 시도해 주세요.';
+      else note.textContent = 'PC가 꺼져 있을 때도 얼굴 인식을 이어서 하려면 설치가 필요합니다. (약 300~500MB · ARM64 빌드로 몇 분 소요)';
+    }
+    const lines = (st.log_tail || []).slice(-40);
+    if (logEl) {
+      if (installing || (st.status === 'failed' && lines.length)) {
+        logEl.hidden = false;
+        logEl.textContent = lines.join('\n');
+        logEl.scrollTop = logEl.scrollHeight;
+      } else {
+        logEl.hidden = true;
+        logEl.textContent = '';
+      }
+    }
+    if (installing) scheduleFaceLocalPoll(3000);
+  }
+
+  function scheduleFaceLocalPoll(delay) {
+    if (faceLocalState.timer) clearTimeout(faceLocalState.timer);
+    faceLocalState.timer = setTimeout(loadFaceLocalStatus, delay);
+  }
+
+  async function loadFaceLocalStatus() {
+    faceLocalState.timer = null;
+    if (faceLocalState.polling) return;
+    faceLocalState.polling = true;
+    try {
+      const resp = await fetch('/api/faces/local-engine/status', { cache: 'no-store' });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      const wasInstalling = !!(faceLocalState.status && faceLocalState.status.status === 'installing');
+      faceLocalState.status = data;
+      renderFaceLocalStatus();
+      if (wasInstalling && data.status !== 'installing') loadFaceStatus();
+    } catch (e) {
+      if (!faceLocalState.status) faceLocalState.status = { installed: false, status: 'idle' };
+      renderFaceLocalStatus();
+    } finally {
+      faceLocalState.polling = false;
+    }
+  }
+
+  async function installFaceLocalEngine() {
+    const cur = faceLocalState.status || {};
+    if (cur.status === 'installing') return;
+    const ok = confirm('라즈베리파이에 얼굴 검출 로컬 엔진(onnxruntime · insightface)을 설치합니다.\n\n· 내려받기 약 300~500MB\n· ARM64에서 빌드하므로 몇 분 걸릴 수 있습니다\n· 설치 중에는 Pi의 다른 작업(동영상 변환 등)이 느려질 수 있습니다\n\n계속할까요?');
+    if (!ok) return;
+    const btn = document.getElementById('photoFacesLocalInstallBtn');
+    if (btn) btn.disabled = true;
+    try {
+      const { resp, data } = await adminSend('/api/faces/local-engine/install', { method: 'POST' }, '로컬 엔진을 설치하려면 관리자 로그인이 필요합니다.');
+      if (!resp.ok) throw new Error(data.error || resp.status);
+      if (data.local_engine) faceLocalState.status = data.local_engine;
+      if (data.status === 'installed' && faceLocalState.status) faceLocalState.status.installed = true;
+      renderFaceLocalStatus();
+      if (data.status === 'installing') scheduleFaceLocalPoll(3000);
+      loadFaceStatus();
+    } catch (e) {
+      alert('❌ ' + e.message);
+      if (btn) btn.disabled = false;
     }
   }
 
