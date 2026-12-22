@@ -33,6 +33,7 @@ if str(WEB_DASHBOARD_DIR) not in sys.path:
     sys.path.insert(0, str(WEB_DASHBOARD_DIR))
 
 import app as dashboard_app  # noqa: E402
+from _login_helper import block_real_telegram  # noqa: E402
 import config_editor  # noqa: E402
 import users  # noqa: E402
 
@@ -61,13 +62,10 @@ class LoginLockoutTest(unittest.TestCase):
             dashboard_app._admin_login_locked_until.clear()
         self.addCleanup(dashboard_app.reset_auth_login_rate_limit)
         self.client = dashboard_app.app.test_client()
-        # 텔레그램 발송은 외부 네트워크를 타지 않게 가로챕니다
-        self.sent = []
-        self._telegram = mock.patch.object(
-            dashboard_app.external_access, "send_telegram",
-            side_effect=lambda text, **kw: self.sent.append((text, kw)) or True)
-        self._telegram.start()
-        self.addCleanup(self._telegram.stop)
+        # 텔레그램 발송은 외부 네트워크를 타지 않게 가로채고, 백그라운드 알림 스레드는
+        # mock 을 해제하기 전에 모두 join 해 실제 API 로 빠져나가지 못하게 합니다
+        self.telegram = block_real_telegram(self)
+        self.sent = self.telegram.sent
 
     def call(self, method, path, **kw):
         kw.setdefault("environ_base", {"REMOTE_ADDR": "127.0.0.1"})
@@ -94,12 +92,7 @@ class LoginLockoutTest(unittest.TestCase):
             sess["admin_authenticated"] = False
 
     def wait_for_telegram(self, timeout=2.0):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if self.sent:
-                return self.sent[0]
-            time.sleep(0.01)
-        return None
+        return self.telegram.wait(timeout)
 
     def lock_direct(self, username, attempts=5, password="wrong"):
         result = None

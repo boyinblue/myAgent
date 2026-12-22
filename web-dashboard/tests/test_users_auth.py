@@ -20,6 +20,7 @@ if str(WEB_DASHBOARD_DIR) not in sys.path:
     sys.path.insert(0, str(WEB_DASHBOARD_DIR))
 
 import app as dashboard_app  # noqa: E402
+from _login_helper import block_real_telegram  # noqa: E402
 import users  # noqa: E402
 
 ADMIN_ERROR = "관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요."
@@ -47,6 +48,8 @@ class UsersAuthTest(unittest.TestCase):
             dashboard_app._admin_login_locked_until.clear()
         self.addCleanup(dashboard_app.reset_auth_login_rate_limit)
         self.client = dashboard_app.app.test_client()
+        # 로그인 실패 5회째 잠금 알림이 실제 텔레그램(api.telegram.org)으로 나가지 않게 가로챕니다
+        self.telegram = block_real_telegram(self)
 
     # ---- 도우미 ----
 
@@ -583,6 +586,11 @@ class UsersAuthTest(unittest.TestCase):
             statuses.append(r.status_code)
         self.assertEqual(statuses[:4], [401, 401, 401, 401])
         self.assertEqual(statuses[4], 429)
+        # 5회째 잠금 알림은 가로채진 mock 으로만 가고 실제 텔레그램으로 나가지 않습니다
+        sent = self.telegram.wait(1.0)
+        self.assertIsNotNone(sent, "5회째 잠금 알림이 mock 으로 잡히지 않았습니다")
+        self.assertIn("계정: sejin", sent[0])
+        self.assertIn("연속 실패: 5회", sent[0])
         last = self.login("sejin", "user-pw-123")
         self.assertEqual(last.status_code, 429)
         self.assertIn("Retry-After", last.headers)
@@ -590,6 +598,7 @@ class UsersAuthTest(unittest.TestCase):
         self.make_db_user("other", "other-pw-123")
         dashboard_app.reset_auth_login_rate_limit()
         self.assertEqual(self.login("other", "other-pw-123").status_code, 200)
+        self.assertEqual(self.telegram.sent, [sent])
 
     def test_rate_limit_does_not_log_passwords(self):
         self.make_db_user("sejin", "user-pw-123")
@@ -598,6 +607,9 @@ class UsersAuthTest(unittest.TestCase):
             for i in range(6):
                 self.login("sejin", f"secret-guess-{i}")
         self.assertNotIn("secret-guess", out.getvalue() + err.getvalue())
+        sent = self.telegram.wait(1.0)
+        self.assertIsNotNone(sent)
+        self.assertNotIn("secret-guess", sent[0])
 
     # ---- 11. users.py 단위 ----
 
