@@ -1407,7 +1407,7 @@
     }
     .health-link:hover { background: #e0e7ff; }
 
-    /* Settings 탭 Health Check: 🌡️ 라즈베리파이 온도 · 쓰로틀 카드 */
+    /* Settings 탭 Health Check: 🌡️ 라즈베리파이 온도 카드 (쓰로틀은 CPU 온도 그래프에 통합) */
     .pi-metrics-card {
       margin: 0 30px 16px;
       padding: 16px 18px;
@@ -2689,7 +2689,7 @@
       #tab-settings .health-toolbar > span { font-size: 12px; line-height: 1.3; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       #tab-settings .health-toolbar .health-toolbar-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
       #tab-settings .health-toolbar .health-toolbar-actions button { width: 100%; min-width: 0; padding: 8px 6px; font-size: 13px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-radius: 8px; }
-      /* Settings 탭 🌡️ 라즈베리파이 온도 · 쓰로틀: 좁은 화면에서는 두 그래프를 위아래로 */
+      /* Settings 탭 🌡️ 라즈베리파이 온도: 좁은 화면에서는 그래프를 위아래로 */
       #tab-settings .pi-metrics-card { margin: 0; padding: 0; }
       #tab-settings .pi-charts { grid-template-columns: minmax(0, 1fr); gap: 10px; }
       .pi-chart-block canvas { max-height: 170px; }
@@ -3225,7 +3225,7 @@
               </button>
               <button type="button" class="settings-tile" data-settings-target="settingsCardPiMetrics" onclick="openSettingsDetail('settingsCardPiMetrics')">
                 <span class="settings-tile-icon" aria-hidden="true">🌡️</span>
-                <span class="settings-tile-label">라즈베리파이 온도 · 쓰로틀</span>
+                <span class="settings-tile-label">라즈베리파이 온도</span>
               </button>
               <button type="button" class="settings-tile" data-settings-target="settingsCardCrawl" onclick="openSettingsDetail('settingsCardCrawl')">
                 <span class="settings-tile-icon" aria-hidden="true">🔄</span>
@@ -3404,8 +3404,8 @@
               <header class="settings-card-head">
                 <span class="settings-card-icon" aria-hidden="true">🌡️</span>
                 <div class="settings-card-title">
-                  <h3>🌡️ 라즈베리파이 온도 · 쓰로틀</h3>
-                  <p>라즈베리파이의 온도·쓰로틀·CPU·메모리·네트워크·디스크 I/O·입력 전압·전력을 60초 간격 그래프로 봅니다.</p>
+                  <h3>🌡️ 라즈베리파이 온도</h3>
+                  <p>라즈베리파이의 온도·CPU·메모리·네트워크·디스크 I/O·입력 전압·전력을 60초 간격 그래프로 보고, 쓰로틀 여부는 CPU 온도 그래프에 함께 표시합니다.</p>
                 </div>
               </header>
               <div class="settings-card-body">
@@ -3428,8 +3428,8 @@
                   <div class="pi-metrics-empty" id="piMetricsEmpty" hidden></div>
                   <div class="pi-range" role="group" aria-label="그래프 구간"><button type="button" data-hours="1" onclick="setPiRange(1)">1시간</button><button type="button" data-hours="3" onclick="setPiRange(3)">3시간</button><button type="button" data-hours="6" onclick="setPiRange(6)">6시간</button><button type="button" data-hours="12" onclick="setPiRange(12)">12시간</button><button type="button" data-hours="24" onclick="setPiRange(24)">24시간</button></div>
                   <div class="pi-charts" id="piCharts">
-                    <div class="pi-chart-block">
-                      <div class="pi-chart-label">CPU 온도 (°C) · 사용률 (%)</div>
+                    <div class="pi-chart-block pi-chart-wide">
+                      <div class="pi-chart-label">CPU 온도 (°C) · 사용률 (%) · 쓰로틀</div>
                       <canvas id="piTempChart"></canvas>
                     </div>
                     <div class="pi-chart-block">
@@ -3439,10 +3439,6 @@
                     <div class="pi-chart-block">
                       <div class="pi-chart-label">디스크 I/O (Read / Write MB/s)</div>
                       <canvas id="piDiskChart"></canvas>
-                    </div>
-                    <div class="pi-chart-block">
-                      <div class="pi-chart-label">쓰로틀 여부 (0 정상 · 1 제한/저전압)</div>
-                      <canvas id="piThrottleChart"></canvas>
                     </div>
                     <div class="pi-chart-block pi-chart-wide" id="piPowerBlock">
                       <div class="pi-chart-label">전력 · 입력 전압 (W · V)</div>
@@ -5201,7 +5197,7 @@
 
   // 🌡️ Settings 탭 상태 카드 + Dashboard 탭 미니 카드: 라즈베리파이 CPU 온도·사용률·네트워크·디스크 I/O·메모리·쓰로틀·PMIC 전력
   // 두 화면 모두 같은 /api/health/pi-metrics 응답(piMetricsData) 하나를 받아 배지를 채우고,
-  // 각 탭 카드의 미니 그래프를 같은 Chart.js 헬퍼로 그립니다 (Dashboard 3종 · Settings 5종 — Dashboard CPU 그래프에는 쓰로틀 여부를 함께 표시).
+  // 각 탭 카드의 미니 그래프를 같은 Chart.js 헬퍼로 그립니다 (Dashboard 3종 · Settings 4종 — 두 탭 모두 CPU 온도 그래프에 쓰로틀 여부를 함께 표시).
   const PI_METRICS_VIEWS = {
     settings: {
       tempBadge: 'piTempBadge', throttleBadge: 'piThrottleBadge', voltBadge: 'piVoltBadge', powerBadge: 'piPowerBadge',
@@ -5209,7 +5205,7 @@
       flags: 'piFlags', empty: 'piMetricsEmpty', charts: 'piCharts', meta: 'piMetricsMeta',
       powerBlock: 'piPowerBlock', powerNote: 'piPowerNote',
       canvasTemp: 'piTempChart', canvasNet: 'piNetChart', canvasDisk: 'piDiskChart',
-      canvasThrottle: 'piThrottleChart', canvasPower: 'piPowerChart',
+      canvasPower: 'piPowerChart',
     },
     home: {
       tempBadge: 'homePiTempBadge', throttleBadge: 'homePiThrottleBadge', voltBadge: 'homePiVoltBadge', powerBadge: 'homePiPowerBadge',
@@ -5223,7 +5219,7 @@
   const PI_NEW_METRIC_FIELDS = ['cpu_pct', 'iowait_pct', 'mem_pct', 'net_rx_kbps', 'net_tx_kbps', 'disk_read_mbs', 'disk_write_mbs', 'load1'];
   let piMetricsData = null;
   const piChartState = {
-    settings: { temp: null, net: null, disk: null, throttle: null, power: null },
+    settings: { temp: null, net: null, disk: null, power: null },
     home: { temp: null, net: null, disk: null },
   };
   let piMetricsRaf = null;
@@ -5580,7 +5576,7 @@
   }
 
   // CPU 온도·사용률 그래프. thr(쓰로틀 여부 0/1 배열)를 넘기면 같은 그래프 안에 쓰로틀 시점을
-  // 주황 배경 띠·마커·범례·툴팁으로 함께 보여 줍니다 (메인 대시보드 — 별도 쓰로틀 그래프 대신 통합).
+  // 주황 배경 띠·마커·범례·툴팁으로 함께 보여 줍니다 (Dashboard·Settings 공통 — 별도 쓰로틀 그래프 대신 통합).
   function piTempChartConfig(labels, temps, cpus, thr, threshold, yMin, yMax, compact) {
     const datasets = [
       {
@@ -5684,26 +5680,6 @@
     };
   }
 
-  function piThrottleChartConfig(labels, thr, compact) {
-    return {
-      type: 'line',
-      data: {
-        labels,
-        datasets: [{
-          label: '쓰로틀', data: thr, stepped: 'middle', borderColor: '#f97316', borderWidth: 2,
-          backgroundColor: 'rgba(249, 115, 22, 0.14)', fill: 'origin',
-          pointRadius: 0, pointHitRadius: 8, spanGaps: true
-        }]
-      },
-      options: piBaseChartOptions({
-        compact: compact,
-        legend: false,
-        label: (ctx) => piThrottleText(piChartPoints[ctx.dataIndex]),
-        scales: { y: { min: 0, max: 1, ticks: { stepSize: 1, callback: (v) => (v === 1 ? '제한' : '정상') } } }
-      })
-    };
-  }
-
   function piPowerChartConfig(labels, power, volts, compact) {
     return {
       type: 'line',
@@ -5801,16 +5777,13 @@
       piMetricsRaf = null;
       if (!piMetricsViewActive(viewKey) || !piMetricsData) return;
       const state = piChartState[viewKey];
-      // 메인 대시보드는 CPU 온도·사용률 그래프 안에 쓰로틀 여부를 통합해 그리고, 설정 탭은 기존처럼 별도 그래프를 씁니다
-      const tempThr = viewKey === 'home' ? thr : null;
-      piCreateOrUpdateChart(state, 'temp', canvasT, piTempChartConfig(labels, temps, cpus, tempThr, threshold, yMin, yMax, compact));
+      // Dashboard·Settings 두 탭 모두 CPU 온도·사용률 그래프 안에 쓰로틀 여부를 통합해 그립니다 (별도 쓰로틀 그래프 없음)
+      piCreateOrUpdateChart(state, 'temp', canvasT, piTempChartConfig(labels, temps, cpus, thr, threshold, yMin, yMax, compact));
       const canvasNet = document.getElementById(view.canvasNet);
       piCreateOrUpdateChart(state, 'net', canvasNet, piNetChartConfig(labels, netRx, netTx, compact));
       const canvasDisk = document.getElementById(view.canvasDisk);
       piCreateOrUpdateChart(state, 'disk', canvasDisk, piDiskChartConfig(labels, diskRead, diskWrite, compact));
       if (viewKey === 'settings') {
-        const canvasH = document.getElementById(view.canvasThrottle);
-        piCreateOrUpdateChart(state, 'throttle', canvasH, piThrottleChartConfig(labels, thr, compact));
         if (hasPmic) {
           const canvasP = document.getElementById(view.canvasPower);
           piCreateOrUpdateChart(state, 'power', canvasP, piPowerChartConfig(labels, power, volts, compact));
@@ -8627,6 +8600,7 @@
   function removePhotosFromView(ids) {
     const idSet = new Set((ids || []).map(Number).filter((n) => n > 0));
     if (!idSet.size) return 0;
+    closePhotoOverlays();
     idSet.forEach((id) => {
       delete photoState.items[id];
       delete photoState.rot[id];
@@ -9304,6 +9278,21 @@
 
   function closePhotoMenu() { document.getElementById('photoMenu')?.remove(); }
 
+  // 사진을 민감·숨김 처리하거나 삭제해 목록으로 돌아갈 때, 리스트 위에 떠 있던 사진 메뉴(#photoMenu)와
+  // 버튼 툴팁(#photoTip)을 함께 닫습니다 (뷰어가 닫히거나 사진이 목록에서 빠질 때 잔류 방지)
+  function closePhotoOverlays() {
+    closePhotoMenu();
+    hidePhotoTip();
+  }
+
+  // 목록에서 사라진 사진을 선택 목록·커서에서도 지웁니다.
+  // 남은 선택이 없으면 하단 선택 메뉴 막대(#photoSelBar)도 renderPhotoSelection → updatePhotoSelBar 로 닫힙니다
+  function forgetRemovedPhotoSelection(id) {
+    const changed = photoState.selected.delete(Number(id));
+    if (photoState.cursor && !photoState.cursor.isConnected) photoState.cursor = null;
+    if (changed) renderPhotoSelection(); else updatePhotoSelBar();
+  }
+
   // 고르지 않은 사진에서 누르면 그 사진만 고르고, 고른 사진에서 누르면 고른 사진 모두에 적용합니다
   function onPhotoContextMenu(ev) {
     const cell = ev.target.closest?.('.photo-cell[data-id]');
@@ -9420,6 +9409,7 @@
 
   // 선택한 사진을 바꾼 뒤 지금 보고 있는 화면을 다시 불러옵니다
   function refreshAfterBulk() {
+    closePhotoOverlays();
     clearPhotoSelection();
     photoState.tags = null;
     if (document.getElementById('tab-day').classList.contains('active')) renderDayPhotos(true);
@@ -9526,6 +9516,7 @@
       return;
     }
     alert(cleanupSummary(data));
+    closePhotoOverlays();
     // 전체 목록을 다시 부르지 않고 이번에 사라진 사진 카드만 즉시 치웁니다
     const gone = Array.isArray(data.deleted_photo_ids) ? data.deleted_photo_ids
       : ids.filter((id) => !(data.absent_photo_ids || []).includes(id));
@@ -10942,14 +10933,17 @@
     // 지금 목록에 남을 수 없는 사진이면 칸을 치웁니다: 민감 사진을 숨긴 채 지정했거나, 민감 사진만 보기에서 해제했을 때
     const gone = (on && !photoSensitiveOn()) || (photoState.mode === 'sensitive' && !on);
     if (gone) {
+      closePhotoOverlays();
       if (photoState.mode === 'duplicates' || photoState.mode === 'similar') reloadPhotos();   // 묶음 장수·정리 버튼이 어긋나지 않게 다시 그립니다
       else {
         cells.forEach((c) => c.remove());
+        forgetRemovedPhotoSelection(id);   // 사라진 사진이 선택에 남아 하단 선택 메뉴 막대가 떠 있지 않게
         if (photoState.mode === 'all' || photoState.mode === 'sensitive') bumpPhotoTotal(-1);   // 머리의 장수만 고쳐 다시 불러오지 않습니다
       }
       if (viewed && document.getElementById('photoViewer').style.display !== 'none') closePhotoViewer();
       return;
     }
+    closePhotoOverlays();
     cells.forEach((c) => {
       c.classList.toggle('sensitive', on);
       syncSensitiveBtn(c.querySelector('.photo-sensitive-btn'), on);
@@ -11009,13 +11003,16 @@
     const hiddenOnly = !onDay && document.getElementById('photoHas') && document.getElementById('photoHas').value === 'hidden';
     const gone = hiddenOnly ? !on : (on && !viewingHiddenOnDay);
     if (gone) {
+      closePhotoOverlays();
       cells.forEach((c) => c.remove());
+      forgetRemovedPhotoSelection(id);
       if (!onDay && (photoState.mode === 'all' || photoState.mode === 'sensitive')) bumpPhotoTotal(-1);
       if (photoState.mode === 'duplicates' || photoState.mode === 'similar') { if (!onDay) reloadPhotos(); }
       if (document.getElementById('photoViewer').style.display !== 'none') closePhotoViewer();
       if (onDay) { loadDayHiddenStatus(); renderDayPhotos(true); }
       return;
     }
+    closePhotoOverlays();
     cells.forEach((c) => {
       c.classList.toggle('hidden-photo', on);
       const badge = c.querySelector('.photo-hidden-badge');
@@ -13459,7 +13456,7 @@
     photoState.viewerToken = (photoState.viewerToken || 0) + 1;
     photoState.viewerNav = null;
     photoState.enhance = null;
-    hidePhotoTip();
+    closePhotoOverlays();   // 뷰어 위에 떠 있던 사진 메뉴·툴팁도 함께 닫습니다
     updateViewerNav();
   }
 
@@ -13594,12 +13591,14 @@
     const resp = await fetch('/api/photos/sensitive', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     const data = await readApiJson(resp);
     if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return false; }
+    closePhotoOverlays();
     reloadPhotos();
     return true;
   }
 
   async function markSelectedPhotos(sensitive) {
     if (!photoState.selected.size) { alert('사진을 먼저 선택하세요.'); return; }
+    closePhotoOverlays();   // 우클릭 메뉴에서 실행한 경우에도 목록으로 돌아가기 전에 메뉴를 닫습니다
     if (await markPhotos([...photoState.selected], sensitive)) refreshAfterBulk();
   }
 
@@ -13615,6 +13614,7 @@
     const { resp, data } = await adminSend('/api/photos/hidden', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids, hidden }) }, '숨김 사진은 관리자만 바꿀 수 있습니다. 로그인한 뒤 다시 시도해 주세요.');
     if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
+    closePhotoOverlays();
     clearPhotoSelection();
     photoState.tags = null;
     if (document.getElementById('tab-day').classList.contains('active')) { renderDayPhotos(true); loadDayHiddenStatus(); }

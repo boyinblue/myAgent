@@ -448,8 +448,11 @@ class TemplateWiringTest(unittest.TestCase):
         self.assertIn('id="piTempBadge"', TEMPLATE)
         self.assertIn('id="piThrottleBadge"', TEMPLATE)
         self.assertIn('id="piTempChart"', TEMPLATE)
-        self.assertIn('id="piThrottleChart"', TEMPLATE)
-        self.assertIn("🌡️ 라즈베리파이 온도 · 쓰로틀", TEMPLATE)
+        # 설정 탭은 별도 쓰로틀 그래프 없이 CPU 온도 그래프에 쓰로틀을 통합합니다 (메인 대시보드와 동일)
+        self.assertNotIn('id="piThrottleChart"', TEMPLATE)
+        self.assertIn('<span class="settings-tile-label">라즈베리파이 온도</span>', TEMPLATE)
+        self.assertNotIn('<span class="settings-tile-label">라즈베리파이 온도 · 쓰로틀</span>', TEMPLATE)
+        self.assertIn("<h3>🌡️ 라즈베리파이 온도</h3>", TEMPLATE)
 
     def test_load_health_uses_short_badge_and_loads_pi_metrics(self):
         body = self._fn("loadHealth")
@@ -496,9 +499,9 @@ class TemplateWiringTest(unittest.TestCase):
         axis_label = self._fn("piAxisTimeLabel")
         self.assertIn("if (sameDay) return time;", axis_label)
         self.assertIn("return `${piPad2(at.getMonth() + 1)}-${piPad2(at.getDate())} ${time}`;", axis_label)
-        for fn_name in ("piTempChartConfig", "piNetChartConfig", "piDiskChartConfig",
-                        "piThrottleChartConfig", "piPowerChartConfig"):
+        for fn_name in ("piTempChartConfig", "piNetChartConfig", "piDiskChartConfig", "piPowerChartConfig"):
             self.assertIn("compact: compact,", self._fn(fn_name), fn_name)
+        self.assertNotIn("piThrottleChartConfig", TEMPLATE)
         self.assertNotIn("xTicks: 5", TEMPLATE)
 
     def test_pi_charts_ignore_touch_scroll_and_allow_tap_only_on_touch(self):
@@ -513,9 +516,9 @@ class TemplateWiringTest(unittest.TestCase):
         self.assertNotIn("touchstart", options)
         self.assertIn(".pi-chart-block canvas { max-height: 190px; touch-action: pan-y; }", TEMPLATE)
         self.assertIn(".pi-chart-wide canvas { max-height: 170px; touch-action: pan-y; }", TEMPLATE)
-        for fn_name in ("piTempChartConfig", "piNetChartConfig", "piDiskChartConfig",
-                        "piThrottleChartConfig", "piPowerChartConfig"):
+        for fn_name in ("piTempChartConfig", "piNetChartConfig", "piDiskChartConfig", "piPowerChartConfig"):
             self.assertIn("piBaseChartOptions({", self._fn(fn_name), fn_name)
+        self.assertNotIn("piThrottleChartConfig", TEMPLATE)
 
     def test_pi_load_fetches_endpoint_and_fills_badges(self):
         body = self._fn("loadPiMetrics")
@@ -587,8 +590,9 @@ class DashboardPiMetricsCardTest(unittest.TestCase):
         self.assertIn("전력 · 입력 전압", settings_html)
 
     def test_canvas_ids_are_distinct_between_tabs(self):
-        for canvas_id in ('piTempChart', 'piThrottleChart', 'piPowerChart'):
+        for canvas_id in ('piTempChart', 'piPowerChart'):
             self.assertEqual(TEMPLATE.count(f'<canvas id="{canvas_id}"></canvas>'), 1, canvas_id)
+        self.assertNotIn('<canvas id="piThrottleChart"></canvas>', TEMPLATE)
         all_canvas_ids = re.findall(r'<canvas id="([^"]+)"', TEMPLATE)
         self.assertEqual(len(all_canvas_ids), len(set(all_canvas_ids)))
         for removed_id in ('homePiTempChart', 'homePiThrottleChart', 'homePiPowerChart'):
@@ -602,8 +606,9 @@ class DashboardPiMetricsCardTest(unittest.TestCase):
         badge_body = self._fn("renderPiMetricsBadges")
         self.assertIn("PI_METRICS_VIEWS[viewKey]", badge_body)
         for mapping in ('homePiTempBadge', 'homePiThrottleBadge', 'homePiVoltBadge', 'homePiPowerBadge',
-                        'piTempChart', 'piThrottleChart', 'piPowerChart', 'piVoltBadge', 'piPowerBadge'):
+                        'piTempChart', 'piPowerChart', 'piVoltBadge', 'piPowerBadge'):
             self.assertIn(mapping, TEMPLATE)
+        self.assertNotIn('piThrottleChart', TEMPLATE)
         details_body = self._fn("openPiMetricsDetails")
         self.assertIn("switchTab('settings')", details_body)
         self.assertIn("getElementById('piMetricsCard')", details_body)
@@ -634,9 +639,9 @@ class DashboardPiMetricsCardTest(unittest.TestCase):
         helper = self._fn("piCreateOrUpdateChart")
         self.assertIn("chart.update('none');", helper)
         self.assertNotIn("destroy()", TEMPLATE)
-        for fn_name in ("piTempChartConfig", "piNetChartConfig", "piDiskChartConfig",
-                        "piThrottleChartConfig", "piPowerChartConfig"):
+        for fn_name in ("piTempChartConfig", "piNetChartConfig", "piDiskChartConfig", "piPowerChartConfig"):
             self.assertIn("type: 'line'", self._fn(fn_name), fn_name)
+        self.assertNotIn("piThrottleChartConfig", TEMPLATE)
         self.assertIn("stepped: 'middle'", TEMPLATE)
         self.assertIn("yAxisID: 'yPower'", TEMPLATE)
         self.assertIn("yAxisID: 'yVolt'", TEMPLATE)

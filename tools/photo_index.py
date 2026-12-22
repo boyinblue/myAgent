@@ -36,6 +36,8 @@
                                                       # 촬영일(taken_at)이 비어 있는 YYMMDD 앞자리 파일 이름
                                                       # (230615_어쩌고.jpg)을 날짜만(YYYY-MM-DD, 시각 없음)으로 DB 에 채움
                                                       # (이미 촬영일이 있는 사진은 덮어쓰지 않음)
+    python tools/photo_index.py backfill-pokemon-tags [--dry-run] [--limit N]
+                                                      # 파일 경로·AI 분석 결과에 포켓몬고 흔적이 있는 사진에 '포켓몬고' 태그 붙이기
     python tools/photo_index.py mark-old [--apply]    # 설정한 해(sensitive_until_year)까지의 사진을 모두 민감 사진으로
     python tools/photo_index.py hide-rules list       # 폴더 키워드 자동 숨김 규칙 목록 (로컬 DB 전용)
     python tools/photo_index.py hide-rules add <키워드> [--tag <태그>]
@@ -58,6 +60,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from collections import deque
 import zlib
 from collections import Counter, defaultdict
@@ -2666,6 +2669,9 @@ def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None):
                changed_at=excluded.changed_at, missing=0, last_seen_at=excluded.last_seen_at""",
         (photo_id, media_id, rel, path.name, ext, st.st_size, mtime, ctime, ts, ts),
     )
+    # 파일 이름·폴더 경로에 포켓몬고 흔적이 있으면 '포켓몬고' 태그를 자동으로 붙입니다 (이미 있으면 그대로)
+    if pokemon_go_path_evidence([rel]) and ensure_pokemon_go_tag(conn, digest):
+        stats["pokemon_tagged"] = stats.get("pokemon_tagged", 0) + 1
     if filled:   # 자동으로 EXIF 촬영일을 쓴 사실을 사진 id·sha256 과 함께 남깁니다 (아래 커밋에 같이)
         record_auto_log(conn, "exif_fill", target=f"{m['name']}:{rel}", photo_id=photo_id, sha256=digest,
                         detail=f"파일명 시각 기록 ({filled['taken_at']}, date_source={filled.get('date_source', DATE_SOURCE_FILENAME)})")
@@ -2927,6 +2933,155 @@ def apply_day_tags(conn, date=None):
             ON CONFLICT(sha256, tag) DO UPDATE SET source = 'user'""", params)
     conn.commit()
     return conn.total_changes - before
+
+
+# ---------------------------------------------------------------- 🎮 포켓몬고 태그
+# 파일 이름·폴더 경로나 AI 분석 결과(설명·사진 속 글자·태그)에 포켓몬고 흔적이 보이면 사진에 '포켓몬고' 태그를 붙입니다.
+# 'pogo'·'포고' 는 낱말 경계만 인정해 다른 낱말 속 글자(예: apogee, 포고문)를 걸러 냅니다.
+POKEMON_GO_TAG = "포켓몬고"
+_POKEMON_GO_PATH_RE = re.compile(
+    r"pok[eé]mon|pokego|(?<![a-z0-9])poke\s*go(?![a-z0-9])|(?<![a-z0-9])pogo(?![a-z0-9])"
+    r"|niantic|포켓몬|포켓\s*스톱|pok[eé]\s*stop|(?<![가-힣])포고(?![가-힣])",
+    re.IGNORECASE)
+_POKEMON_GO_TEXT_RE = re.compile(
+    r"포켓몬\s*고|포켓몬\s*go|포켓몬|pok[eé]mon\s*go|pokego|pok[eé]mon|pok[eé]\s*stop|포켓\s*스톱"
+    r"|niantic|(?<![가-힣])포고(?![가-힣])",
+    re.IGNORECASE)
+# '체육관' 만으로는 다른 운동 사진이 걸리므로, 레이드·포켓스톱·포켓볼 같은 포켓몬고 맥락 낱말과 함께일 때만 인정합니다
+_POKEMON_GO_GYM_RE = re.compile(r"체육관|(?<![a-z0-9])gym(?![a-z0-9])", re.IGNORECASE)
+_POKEMON_GO_GYM_CONTEXT_RE = re.compile(
+    r"포켓|레이드|필드\s*리서치"
+    r"|(?<![a-z0-9])(?:raid|pokestop|pok[eé]\s*stop|pokeball|valor|mystic|instinct)(?![a-z0-9])",
+    re.IGNORECASE)
+
+
+def pokemon_go_path_evidence(rel_paths):
+    """파일 경로(폴더 + 파일 이름)에 포켓몬고 흔적이 있으면 근거 문자열을, 없으면 None."""
+    for rel in rel_paths or ():
+        text = unicodedata.normalize("NFC", str(rel or "").replace("\\", "/"))
+        m = _POKEMON_GO_PATH_RE.search(text)
+        if m:
+            return f"파일 경로: {m.group(0)}"
+    return None
+
+
+def pokemon_go_text_evidence(texts=(), tags=()):
+    """AI 설명·사진 속 글자·태그 같은 글에 포켓몬고 흔적이 있으면 근거 문자열을, 없으면 None.
+    '체육관' 은 레이드·포켓스톱·포켓볼 같은 포켓몬고 맥락 낱말이 함께일 때만 인정합니다."""
+    parts = [str(t) for t in list(texts or ()) + list(tags or ()) if t]
+    blob = unicodedata.normalize("NFC", "\n".join(parts))
+    if not blob.strip():
+        return None
+    m = _POKEMON_GO_TEXT_RE.search(blob)
+    if m:
+        return f"설명·태그: {m.group(0)}"
+    if _POKEMON_GO_GYM_RE.search(blob) and _POKEMON_GO_GYM_CONTEXT_RE.search(blob):
+        return "체육관+포켓몬 맥락"
+    return None
+
+
+def pokemon_go_evidence_for_photo(conn, sha256, *, photo_id=None, extra_texts=(), extra_tags=(),
+                                  include_db_ai=True):
+    """사진 한 장(경로·사진 저장 설명·AI 분석 결과·태그)에서 포켓몬고 근거를 찾습니다. 근거 문자열 또는 None.
+    include_db_ai=False 면 저장된 photo_ai 행(이전 분석 결과)은 보지 않고 extra_texts 만 봅니다 (새 분석 결과 저장용)."""
+    if photo_id:
+        paths = [r[0] for r in conn.execute(
+            "SELECT rel_path FROM photo_files WHERE photo_id = ? ORDER BY id", (photo_id,))]
+    else:
+        paths = [r[0] for r in conn.execute(
+            "SELECT f.rel_path FROM photo_files f JOIN photos p ON p.id = f.photo_id "
+            "WHERE p.sha256 = ? ORDER BY f.id", (sha256,))]
+    evidence = pokemon_go_path_evidence(paths)
+    if evidence:
+        return evidence
+    texts = list(extra_texts or ())
+    tags = list(extra_tags or ())
+    row = conn.execute("SELECT image_description FROM photos WHERE sha256 = ? ORDER BY id LIMIT 1",
+                       (sha256,)).fetchone()
+    if row and row[0]:
+        texts.append(row[0])
+    if include_db_ai:
+        ai = conn.execute("SELECT caption, text_in_image, raw FROM photo_ai WHERE sha256 = ?",
+                          (sha256,)).fetchone()
+        if ai:
+            texts.extend([ai["caption"], ai["text_in_image"], ai["raw"]])
+    tags.extend(r[0] for r in conn.execute("SELECT tag FROM photo_tags WHERE sha256 = ?", (sha256,)))
+    return pokemon_go_text_evidence(texts, tags)
+
+
+def ensure_pokemon_go_tag(conn, sha256, source="ai"):
+    """photo_tags 에 '포켓몬고' 가 없으면 넣습니다. 이미 있으면(사용자 태그 포함) 그대로 두고 False."""
+    if conn.execute("SELECT 1 FROM photo_tags WHERE sha256 = ? AND tag = ?",
+                    (sha256, POKEMON_GO_TAG)).fetchone():
+        return False
+    conn.execute("INSERT OR IGNORE INTO photo_tags (sha256, tag, source) VALUES (?, ?, ?)",
+                 (sha256, POKEMON_GO_TAG, source))
+    return True
+
+
+def with_pokemon_go_tag(tags, evidence, max_tags=None):
+    """포켓몬고 근거가 있으면 태그 목록 맨 앞에 '포켓몬고' 를 넣습니다 (이미 있으면 중복으로 넣지 않음).
+    max_tags 를 주면 그 개수까지만 남깁니다."""
+    out = [t for t in (tags or []) if isinstance(t, str)]
+    if evidence and POKEMON_GO_TAG not in out:
+        out = [POKEMON_GO_TAG] + out
+    if max_tags is not None:
+        out = out[:max_tags]
+    return out
+
+
+def backfill_pokemon_go_tags(conn, *, dry_run=False, limit=0):
+    """이미 DB에 저장된 사진 중 경로·AI 분석 결과에 포켓몬고 흔적이 있는데 '포켓몬고' 태그가 없는 사진에
+    photo_tags(source='ai') 태그를 붙입니다. 이미 있으면(사용자 태그 포함) 건드리지 않습니다.
+    dry_run=True 면 DB 를 바꾸지 않고 숫자·예시만 돌려줍니다.
+    반환: {checked, matched, tagged, already, samples}"""
+    result = {"checked": 0, "matched": 0, "tagged": 0, "already": 0, "samples": []}
+    rows = conn.execute("SELECT id, sha256 FROM photos ORDER BY id").fetchall()
+    pending = 0
+    for r in rows:
+        if limit and result["checked"] >= limit:
+            break
+        result["checked"] += 1
+        evidence = pokemon_go_evidence_for_photo(conn, r["sha256"], photo_id=r["id"])
+        if not evidence:
+            continue
+        result["matched"] += 1
+        has = conn.execute("SELECT 1 FROM photo_tags WHERE sha256 = ? AND tag = ?",
+                           (r["sha256"], POKEMON_GO_TAG)).fetchone()
+        if has:
+            result["already"] += 1
+            continue
+        result["tagged"] += 1
+        if len(result["samples"]) < 20:
+            got = conn.execute(
+                """SELECT m.name AS media, f.rel_path FROM photo_files f
+                   LEFT JOIN media m ON m.id = f.media_id WHERE f.photo_id = ? ORDER BY f.id LIMIT 1""",
+                (r["id"],)).fetchone()
+            target = f"{got['media']}:{got['rel_path']}" if got and got["media"] else (got["rel_path"] if got else f"사진 #{r['id']}")
+            result["samples"].append({"photo_id": r["id"], "target": target, "evidence": evidence})
+        if not dry_run:
+            conn.execute("INSERT OR IGNORE INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'ai')",
+                         (r["sha256"], POKEMON_GO_TAG))
+            pending += 1
+            if pending >= 200:
+                conn.commit()
+                pending = 0
+    if not dry_run:
+        conn.commit()
+    return result
+
+
+def cmd_backfill_pokemon_tags(conn, dry_run=False, limit=0):
+    res = backfill_pokemon_go_tags(conn, dry_run=dry_run, limit=limit)
+    if dry_run:
+        print(f"[i] 포켓몬고 태그 (미리보기 — DB 는 그대로): {res['checked']:,}장 확인 · 대상 {res['matched']:,}장 · "
+              f"새로 붙일 {res['tagged']:,}장 · 이미 있음 {res['already']:,}장")
+    else:
+        print(f"[+] 포켓몬고 태그: {res['checked']:,}장 확인 · 대상 {res['matched']:,}장 · "
+              f"{res['tagged']:,}장에 붙였습니다 · 이미 있음 {res['already']:,}장")
+    for s in res["samples"]:
+        print(f"  - #{s['photo_id']} {s['target']}  ← {s['evidence']}")
+    return res
 
 
 # ---------------------------------------------------------------- 🏷 폴더 키워드 규칙 (태그 + 동작 선택)
@@ -4112,6 +4267,10 @@ def main():
                           help="비어 있는 촬영일을 파일 이름 앞자리 YYMMDD(230615_…)의 날짜만(YYYY-MM-DD)으로 채우기")
     p_yy.add_argument("--dry-run", action="store_true", help="채울 사진만 보여 주고 DB 는 그대로")
     p_yy.add_argument("--limit", type=int, default=0, help="최대 처리 수 (테스트용)")
+    p_pk = sub.add_parser("backfill-pokemon-tags",
+                          help="파일 경로·AI 분석 결과에 포켓몬고 흔적이 있는 사진에 '포켓몬고' 태그 붙이기")
+    p_pk.add_argument("--dry-run", action="store_true", help="붙일 사진만 보여 주고 DB 는 그대로")
+    p_pk.add_argument("--limit", type=int, default=0, help="최대 확인 사진 수 (테스트용)")
     p_sim = sub.add_parser("similar")
     p_sim.add_argument("--max-distance", type=int, default=6)
     p_sim.add_argument("--limit", type=int, default=20)
@@ -4198,6 +4357,8 @@ def main():
         cmd_backfill_unix_dates(conn, args.dry_run, args.limit)
     elif args.cmd == "backfill-yymmdd-dates":
         cmd_backfill_yymmdd_dates(conn, args.dry_run, args.limit)
+    elif args.cmd == "backfill-pokemon-tags":
+        cmd_backfill_pokemon_tags(conn, args.dry_run, args.limit)
     elif args.cmd == "thumbs":
         cmd_thumbs(conn, cfg, args.workers, args.limit)
     elif args.cmd == "transcode":

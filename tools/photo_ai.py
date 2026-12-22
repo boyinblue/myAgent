@@ -96,7 +96,8 @@ _EMPTY_LOCATION = {"", "없음", "모름", "알 수 없음", "빈 문자열", "�
 MAX_TAG_LEN = 20
 STOP_AFTER_CONSECUTIVE_FAILURES = 5
 
-SYSTEM_PROMPT = "너는 사진을 보고 내용을 한국어로 정리하는 도우미다. 반드시 JSON 객체 하나만 출력한다."
+SYSTEM_PROMPT = ("너는 사진을 보고 내용을 한국어로 정리하는 도우미다. 게임 화면·스크린캡처(특히 Pokémon GO·포켓몬고)면 그 게임을 알아보고 "
+                 "태그에 게임 이름(예: '포켓몬고')을 넣는다. 반드시 JSON 객체 하나만 출력한다.")
 
 # 날짜 페이지 '그날의 요약(AI)' — 사진 설명·태그·시각·위치를 모은 기록으로 하루를 요약합니다
 DAY_SUMMARY_SYSTEM_PROMPT = (
@@ -162,6 +163,7 @@ tags 규칙:
 - category·people·place·activity 에 이미 쓴 단어는 다시 쓰지 말 것
 - 증명사진·여권사진·신분증사진처럼 한 사람의 얼굴이 정면으로 화면에 크게 클로즈업되어 있으면 tags 에 반드시 '증명사진' 을 포함할 것
 - AI로 생성·합성한 이미지나 동영상(AI 특유의 질감·구도·문자 왜곡·메타데이터·워터마크 등으로 AI 생성물로 보이면) tags 에 반드시 'AI생성' 을 포함할 것
+- 게임 화면·스크린캡처면 어떤 게임인지 알아보고 게임 이름을 tags 에 넣을 것. 특히 Pokémon GO(포켓몬고) 스크린캡처·게임 화면이면 tags 에 반드시 '포켓몬고' 를 포함할 것
 
 sensitive 규칙:
 - 사진에 나체·알몸이 보이면 true 로 답해 (목욕·탈의·수영장·침실에서 옷을 벗은 모습, 성기·가슴·엉덩이 같은 신체 노출이 보이는 경우).
@@ -394,6 +396,9 @@ TAG_SYNONYMS = {
     # AI 로 만든 이미지·동영상. 모델이 여러 말로 답해도 한 태그로 모읍니다 (영문 대소문자는 _clean_tag 가 맞춥니다)
     "AI생성": ["AI 생성", "AI생성물", "AI 생성물", "AI이미지", "AI 이미지", "AI영상", "AI 영상", "AI그림", "AI 그림",
              "생성형AI", "생성형 AI", "인공지능 생성", "인공지능생성", "AI아트", "AI 아트", "AI합성", "AI 합성"],
+    # 포켓몬고 게임 화면·스크린캡처. 모델이 영문으로 답해도 한 태그 '포켓몬고' 로 모읍니다
+    "포켓몬고": ["포켓몬 go", "포켓몬go", "포켓몬 GO", "포켓몬 Go", "pokemon go", "pokémon go", "pokego", "poke go",
+             "pokemongo", "포고"],
 }
 # 찾을 때는 소문자로 (모델이 "AI 생성"·"ai생성" 처럼 섞어 답해도 같은 태그가 되게). 값(canonical)은 화면에 보일 그대로.
 TAG_SYNONYM_MAP = {**{canon.lower(): canon for canon in TAG_SYNONYMS},
@@ -1035,9 +1040,16 @@ def _save_result_body(conn, sha256, model, result=None, error=None, photo_id=Non
             (sha256, model, result["caption"], result["text"], result["raw"], now,
              "\n".join(result.get("hints") or []) or None, result.get("comment") or None, result.get("location"),
              "location" in result))
+        # 파일 이름·폴더 경로나 이번 AI 결과(설명·사진 속 글자·태그)에 포켓몬고 흔적이 있으면 '포켓몬고' 태그를 붙입니다
+        tags = list(result["tags"])
+        evidence = pix.pokemon_go_evidence_for_photo(
+            conn, sha256, photo_id=photo_id,
+            extra_texts=[result.get("caption"), result.get("text"), result.get("raw")],
+            extra_tags=tags, include_db_ai=False)
+        tags = pix.with_pokemon_go_tag(tags, evidence)
         conn.execute("DELETE FROM photo_tags WHERE sha256 = ? AND source = 'ai'", (sha256,))
         conn.executemany("INSERT OR IGNORE INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'ai')",
-                         [(sha256, t) for t in result["tags"]])
+                         [(sha256, t) for t in tags])
         # 나체 사진으로 나오면 민감 사진으로 표시해 목록·썸네일에서 숨깁니다 (관리자 2차 비밀번호로만 보임).
         # 민감 표시를 붙이는 것만 자동으로 합니다 — 1 → 0 으로 자동으로 푸는 일은 하지 않습니다.
         # 사람이 안 찍혔다고 AI 가 본 민감 사진은 대시보드 🛠 사진 관리 → 🛡️ 민감 사진 검토에 추천으로 올라가고,
@@ -1122,9 +1134,15 @@ def _record_analyze_failure(conn, model, job, exc):
 
 
 def _save_analyze_success(conn, cfg, job, result):
-    """메인 스레드: AI 생성 태그를 보탬하고 분석 결과를 DB 에 저장합니다."""
+    """메인 스레드: AI 생성 태그·포켓몬고 태그를 보탬하고 분석 결과를 DB 에 저장합니다."""
     # EXIF Software·XMP 에 AI 생성 도구 이름이 남아 있으면 모델이 빠뜨려도 'AI생성' 태그를 넣습니다
     result["tags"] = with_ai_tag(result["tags"], ai_generated_evidence(conn, job["photo_id"]), cfg["max_tags"])
+    # 파일 이름·폴더 경로나 모델 결과에 포켓몬고 흔적이 있으면 '포켓몬고' 태그를 넣습니다 (모델이 빠뜨려도)
+    evidence = pix.pokemon_go_evidence_for_photo(
+        conn, job["sha256"], photo_id=job["photo_id"],
+        extra_texts=[result.get("caption"), result.get("text"), result.get("raw")],
+        extra_tags=result["tags"], include_db_ai=False)
+    result["tags"] = pix.with_pokemon_go_tag(result["tags"], evidence, cfg["max_tags"])
     save_result(conn, job["sha256"], result["model"], result, photo_id=job["photo_id"])
     return result
 
@@ -1540,6 +1558,10 @@ def cmd_retag(conn, cfg):
         pid = conn.execute("SELECT id FROM photos WHERE sha256 = ? ORDER BY id LIMIT 1", (r["sha256"],)).fetchone()
         if pid:     # EXIF 에 AI 생성 도구 이름이 있으면 'AI생성' 태그를 다시 넣습니다
             new = with_ai_tag(new, ai_generated_evidence(conn, pid["id"]), cfg["max_tags"])
+        # 파일 경로나 저장된 응답(설명·사진 속 글자·태그)에 포켓몬고 흔적이 있으면 '포켓몬고' 태그를 유지합니다
+        evidence = pix.pokemon_go_evidence_for_photo(
+            conn, r["sha256"], photo_id=pid["id"] if pid else None, extra_texts=[r["raw"]], extra_tags=new)
+        new = pix.with_pokemon_go_tag(new, evidence, cfg["max_tags"])
         old = [t[0] for t in conn.execute("SELECT tag FROM photo_tags WHERE sha256 = ? AND source = 'ai' ORDER BY rowid",
                                           (r["sha256"],))]
         if new != old:
