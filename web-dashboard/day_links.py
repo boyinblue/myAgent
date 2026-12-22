@@ -4,6 +4,8 @@
 라우트
   GET  /api/day-links/<day>                 (로그인 사용자) 그 날짜에 연결된 글 목록 (dismissed=0)
   GET  /api/day-links/dates?from=&to=       (로그인 사용자) 달력·하루씩 보기 배지용 연결 글이 있는 날짜 목록
+  GET  /api/day-links/search?q=&day=        (관리자) 키워드로 블로그 글·컨텐츠 검색 + 그 날짜 연결 여부(already_linked)
+  POST /api/day-links/manual                (관리자) 검색으로 고른 글을 그 날짜에 수동 연결(source='manual')
   POST /api/day-links/run                   (관리자) 백그라운드 스레드로 네이버 블로그 pHash 매칭 실행
   GET  /api/day-links/status                (관리자) 매칭 진행 상태 + 마지막 스캔 요약
   POST /api/day-links/<int:post_id>/<day>/dismiss (관리자) 잘못 붙은 링크 해제(dismissed=1, 재스캔 부활 방지)
@@ -274,6 +276,50 @@ def api_day_link_run():
     paths = _paths()
     return jsonify({"success": True, "started": True, "already_running": False,
                     "status": _status_snapshot(paths["photo_db"])})
+
+
+@bp.route("/api/day-links/search")
+def api_day_link_search():
+    """키워드로 archive_index.db 의 블로그 글·컨텐츠를 찾고 그 날짜에 이미 연결됐는지 알려 줍니다 (관리자)."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    query = (request.args.get("q") or "").strip()
+    if not query:
+        return jsonify({"error": "검색어를 입력해 주세요"}), 400
+    query = query[:100]
+    valid = _valid_day(request.args.get("day"))
+    if not valid:
+        return jsonify({"error": "날짜는 YYYY-MM-DD 형식이어야 합니다"}), 400
+    paths = _paths()
+    items = pdl.search_archive_posts(paths["archive_db"], paths["photo_db"], query, valid, limit=25)
+    return jsonify({"q": query, "day": valid, "items": items, "total": len(items)})
+
+
+@bp.route("/api/day-links/manual", methods=["POST"])
+def api_day_link_manual_add():
+    """검색으로 고른 글을 그 날짜에 수동 연결합니다 (관리자 · source='manual')."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = _json_object()
+    valid = _valid_day(body.get("day"))
+    if not valid:
+        return jsonify({"error": "날짜는 YYYY-MM-DD 형식이어야 합니다"}), 400
+    post_id = body.get("post_id")
+    if isinstance(post_id, bool):
+        post_id = None
+    try:
+        post_id = int(post_id)
+    except (TypeError, ValueError):
+        return jsonify({"error": "post_id 값이 올바르지 않습니다"}), 400
+    if post_id <= 0:
+        return jsonify({"error": "post_id 값이 올바르지 않습니다"}), 400
+    paths = _paths()
+    item = pdl.add_manual_day_link(paths["photo_db"], paths["archive_db"], valid, post_id)
+    if item is None:
+        return jsonify({"error": "글을 찾을 수 없습니다"}), 404
+    return jsonify({"success": True, "day": valid, "post_id": post_id, "item": item})
 
 
 @bp.route("/api/day-links/<day>")

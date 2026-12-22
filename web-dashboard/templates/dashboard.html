@@ -840,6 +840,25 @@
     .day-linked-meta { color: #64748b; font-size: 12px; margin-top: 2px; }
     .day-linked-dismiss { flex: none; width: 26px; height: 26px; padding: 0; border: 1px solid #e2e8f0; border-radius: 6px; background: #fff; color: #94a3b8; font-size: 15px; line-height: 1; cursor: pointer; }
     .day-linked-dismiss:hover { color: #b91c1c; border-color: #fecaca; background: #fef2f2; }
+    /* 📝 이 날의 블로그 글: 키워드로 찾아 수동 연결 (관리자) */
+    .day-link-add-toggle { margin-left: auto; font-size: 12px; font-weight: 600; padding: 4px 9px; border: 1px solid #c7d2fe; border-radius: 999px; background: #eef2ff; color: #3730a3; cursor: pointer; white-space: nowrap; }
+    .day-link-add-toggle:hover { background: #e0e7ff; }
+    .day-link-add-toggle[aria-expanded="true"] { background: #e2e8f0; border-color: #cbd5e1; color: #334155; }
+    .day-link-search { margin: 0 0 10px; padding: 10px; border: 1px solid #e2e8f0; border-radius: 8px; background: #f8fafc; }
+    .day-link-search-row { display: flex; gap: 6px; }
+    .day-link-search-row input { flex: 1; min-width: 0; padding: 7px 9px; border: 1px solid #cbd5e1; border-radius: 6px; font: inherit; font-size: 13px; background: #fff; }
+    .day-link-search-row button { flex: none; padding: 7px 12px; border: none; border-radius: 6px; background: #4f46e5; color: #fff; font-size: 13px; font-weight: 600; cursor: pointer; }
+    .day-link-search-row button:disabled { opacity: 0.55; cursor: default; }
+    .day-link-search-results { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+    .day-link-search-item { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border: 1px solid #e2e8f0; border-radius: 7px; background: #fff; }
+    .day-link-search-main { flex: 1; min-width: 0; }
+    .day-link-search-main a { font-weight: 600; color: #0f172a; text-decoration: none; word-break: break-word; }
+    .day-link-search-main a:hover { text-decoration: underline; }
+    .day-link-search-snippet { color: #475569; font-size: 12px; margin-top: 3px; line-height: 1.4; word-break: break-word; }
+    .day-link-search-add { flex: none; padding: 4px 10px; border: 1px solid #4f46e5; border-radius: 999px; background: #4f46e5; color: #fff; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+    .day-link-search-add:disabled { opacity: 0.55; cursor: default; }
+    .day-link-search-linked { flex: none; padding: 4px 9px; border-radius: 999px; background: #dcfce7; color: #166534; font-size: 12px; font-weight: 600; white-space: nowrap; }
+    .day-link-empty { margin: 0 0 4px; }
     /* 🛠 사진 관리: 📝 블로그 사진-날짜 자동 매칭 (관리자 전용) */
     .day-links-panel-body { padding: 10px 12px; font-size: 13px; color: #334155; }
     .day-links-panel-body .day-links-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }
@@ -3032,7 +3051,17 @@
       </div>
       <!-- 📝 이 날의 블로그 글: 네이버 블로그 사진과 로컬 사진의 pHash 가 일치해 실제 촬영일에 자동 연결된 글 -->
       <div class="day-section" id="dayBlogLinksSection" style="display:none;">
-        <h3>📝 이 날의 블로그 글 <span class="count" id="dayLinkCount"></span></h3>
+        <h3>📝 이 날의 블로그 글 <span class="count" id="dayLinkCount"></span>
+          {% if is_admin_user %}<button type="button" class="day-link-add-toggle" id="dayLinkAddToggle" onclick="toggleDayLinkSearch()" aria-expanded="false" aria-controls="dayLinkSearchPanel" title="키워드로 블로그 글·컨텐츠를 찾아 이 날에 연결">+ 글 링크 추가</button>{% endif %}</h3>
+        {% if is_admin_user %}
+        <div class="day-link-search" id="dayLinkSearchPanel" style="display:none;">
+          <div class="day-link-search-row">
+            <input type="search" id="dayLinkQuery" placeholder="키워드로 블로그 글·컨텐츠 검색" autocomplete="off" onkeydown="if(event.key==='Enter'){event.preventDefault(); searchDayLinkPosts();}">
+            <button type="button" id="dayLinkSearchBtn" onclick="searchDayLinkPosts()">🔍 검색</button>
+          </div>
+          <div class="day-link-search-results" id="dayLinkSearchResults"></div>
+        </div>
+        {% endif %}
         <div id="dayBlogLinks"></div>
       </div>
       <div class="day-section photo-day-section" id="dayPhotoSection">
@@ -6514,6 +6543,7 @@
     document.getElementById('dayPicker').value = date;
     if (!photoState.adminChecked) await refreshPhotoAdmin();
     clearPhotoSelection();
+    resetDayLinkSearch();
     loadDayNote();
     loadDaySummary();
     loadDayTags();
@@ -6797,9 +6827,10 @@
     const url = dayLinkSafeUrl(item.url);
     const title = escapeHtml(item.title || url || '(제목 없음)');
     const pdate = String(item.published_at || '').slice(0, 10);
+    const isManual = item.source === 'manual';
     const parts = [];
     if (pdate) parts.push(`작성: ${escapeHtml(pdate)}`);
-    parts.push(`사진 ${Number(item.match_count || 0).toLocaleString()}장 일치`);
+    if (Number(item.match_count || 0) > 0) parts.push(`사진 ${Number(item.match_count || 0).toLocaleString()}장 일치`);
     if (item.best_distance != null) parts.push(`거리 ${Number(item.best_distance)}`);
     parts.push(isManual ? '수동 연결' : '자동 매칭');
     const linkHtml = url
@@ -6825,19 +6856,186 @@
       if (data.error) throw new Error(data.error);
       if (dayState.date !== date) return;
       const items = Array.isArray(data.items) ? data.items : [];
+      // 관리자는 연결된 글이 없어도 키워드로 찾아 추가할 수 있도록 섹션을 항상 보여 줍니다
       if (!items.length) {
-        section.style.display = 'none';
-        box.innerHTML = '';
         if (count) count.textContent = '';
+        syncDayLinkBadgeState(date, false);
+        if (!photoState.admin) {
+          section.style.display = 'none';
+          box.innerHTML = '';
+          return;
+        }
+        section.style.display = '';
+        box.innerHTML = '<p class="day-note-empty day-link-empty">이 날 연결된 글이 없습니다. [+ 글 링크 추가]로 키워드 검색해 연결할 수 있습니다.</p>';
         return;
       }
       section.style.display = '';
       if (count) count.textContent = `${items.length.toLocaleString()}개`;
       box.innerHTML = items.map(dayLinkHtml).join('');
+      syncDayLinkBadgeState(date, true);
     } catch (e) {
       if (dayState.date !== date) return;
       section.style.display = 'none';
       box.innerHTML = '';
+    }
+  }
+
+  // 달력·하루씩 보기 배지에 그 날짜 연결 글 유무를 바로 반영합니다 (추가·해제 직후)
+  function syncDayLinkBadgeState(day, has) {
+    if (!day) return;
+    if (calendarExtras && calendarExtras.links) {
+      if (has) calendarExtras.links.add(day); else calendarExtras.links.delete(day);
+    }
+    if (has) {
+      if (!(photoState.dayLinkDates instanceof Set)) photoState.dayLinkDates = new Set();
+      photoState.dayLinkDates.add(day);
+    } else if (photoState.dayLinkDates && photoState.dayLinkDates.delete) {
+      photoState.dayLinkDates.delete(day);
+    }
+    document.querySelectorAll('.photo-day-cell').forEach((cell) => {
+      const match = cell.dataset.date === day || (cell.getAttribute('onclick') || '').includes(`'${day}'`);
+      if (!match) return;
+      const existing = cell.querySelector('.photo-day-blog');
+      if (has && !existing) {
+        const badge = document.createElement('span');
+        badge.className = 'photo-day-blog' + (cell.querySelector('.photo-day-video') ? ' with-video' : '');
+        badge.title = '이 날 연결된 블로그 글';
+        badge.textContent = '📝';
+        const dateEl = cell.querySelector('.photo-day-date');
+        if (dateEl) cell.insertBefore(badge, dateEl); else cell.appendChild(badge);
+      } else if (!has && existing) {
+        existing.remove();
+      }
+    });
+    // 달력 칸의 🔗 배지도 지금 그려져 있으면 바로 맞춥니다
+    document.querySelectorAll('.calendar-day').forEach((cell) => {
+      if (!(cell.getAttribute('onclick') || '').includes(`'${day}'`)) return;
+      const extra = cell.querySelector('.calendar-day-extra');
+      const linkSpan = extra ? [...extra.querySelectorAll('span')].find((s) => (s.getAttribute('title') || '').includes('연결된 블로그 글')) : null;
+      if (has && !linkSpan) {
+        let box = extra;
+        if (!box) {
+          box = document.createElement('div');
+          box.className = 'calendar-day-extra';
+          const titles = cell.querySelector('.calendar-day-titles');
+          if (titles) cell.insertBefore(box, titles); else cell.appendChild(box);
+        }
+        const badge = document.createElement('span');
+        badge.title = '이 날 연결된 블로그 글';
+        badge.textContent = '🔗';
+        box.appendChild(badge);
+      } else if (!has) {
+        if (linkSpan) linkSpan.remove();
+        if (extra && !extra.children.length) extra.remove();
+      }
+    });
+  }
+
+  // ---------------- 📝 이 날의 블로그 글: 키워드로 찾아 수동 연결 (관리자) ----------------
+  // 관리자 HTML에만 있는 검색 패널(#dayLinkSearchPanel) · 결과(#dayLinkSearchResults)를 다룹니다.
+  let dayLinkSearchSeq = 0;
+
+  function resetDayLinkSearch() {
+    dayLinkSearchSeq += 1;
+    const panel = document.getElementById('dayLinkSearchPanel');
+    if (panel) panel.style.display = 'none';
+    const btn = document.getElementById('dayLinkAddToggle');
+    if (btn) { btn.setAttribute('aria-expanded', 'false'); btn.textContent = '+ 글 링크 추가'; }
+    const input = document.getElementById('dayLinkQuery');
+    if (input) input.value = '';
+    const box = document.getElementById('dayLinkSearchResults');
+    if (box) box.innerHTML = '';
+  }
+
+  function toggleDayLinkSearch() {
+    const panel = document.getElementById('dayLinkSearchPanel');
+    if (!panel) return;
+    const show = panel.style.display === 'none' || !panel.style.display;
+    panel.style.display = show ? '' : 'none';
+    const btn = document.getElementById('dayLinkAddToggle');
+    if (btn) { btn.setAttribute('aria-expanded', show ? 'true' : 'false'); btn.textContent = show ? '닫기' : '+ 글 링크 추가'; }
+    if (show) {
+      const input = document.getElementById('dayLinkQuery');
+      if (input) { input.focus(); if (input.value.trim()) searchDayLinkPosts(); }
+    }
+  }
+
+  function dayLinkSearchItemHtml(item) {
+    const url = dayLinkSafeUrl(item.url);
+    const title = escapeHtml(item.title || url || '(제목 없음)');
+    const pdate = String(item.published_at || '').slice(0, 10);
+    const meta = [escapeHtml(item.platform || ''), pdate ? `발행 ${escapeHtml(pdate)}` : ''].filter(Boolean).join(' · ');
+    const linkHtml = url
+      ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener">${title}</a>`
+      : `<span>${title}</span>`;
+    const snippet = item.snippet ? `<div class="day-link-search-snippet">${escapeHtml(item.snippet)}</div>` : '';
+    const action = item.already_linked
+      ? '<span class="day-link-search-linked">연결됨</span>'
+      : `<button type="button" class="day-link-search-add" onclick="addManualDayLink(${Number(item.post_id)}, this)">+ 추가</button>`;
+    return `<div class="day-link-search-item" data-post-id="${Number(item.post_id)}">
+      <div class="day-link-search-main">${linkHtml}<div class="day-linked-meta">${meta}</div>${snippet}</div>${action}
+    </div>`;
+  }
+
+  async function searchDayLinkPosts() {
+    const date = dayState.date;
+    const input = document.getElementById('dayLinkQuery');
+    const box = document.getElementById('dayLinkSearchResults');
+    if (!input || !box) return;
+    const q = input.value.trim();
+    if (!q) {
+      box.innerHTML = '<p class="day-note-empty">검색어를 입력해 주세요.</p>';
+      input.focus();
+      return;
+    }
+    const seq = ++dayLinkSearchSeq;
+    box.innerHTML = '<p class="day-note-empty">검색 중…</p>';
+    try {
+      const params = new URLSearchParams({ q, day: date });
+      const data = await readApiJson(await fetch(`/api/day-links/search?${params}`));
+      if (seq !== dayLinkSearchSeq || dayState.date !== date) return;
+      if (data.error) throw new Error(data.error);
+      const items = Array.isArray(data.items) ? data.items : [];
+      if (!items.length) {
+        box.innerHTML = '<p class="day-note-empty">검색 결과가 없습니다.</p>';
+        return;
+      }
+      box.innerHTML = items.map(dayLinkSearchItemHtml).join('');
+    } catch (e) {
+      if (seq !== dayLinkSearchSeq || dayState.date !== date) return;
+      box.innerHTML = `<p style="color:#b91c1c;">검색하지 못했습니다: ${escapeHtml(e && e.message ? e.message : e)}</p>`;
+    }
+  }
+
+  function setDayLinkSearchRowLinked(postId, linked) {
+    document.querySelectorAll(`#dayLinkSearchResults .day-link-search-item[data-post-id="${Number(postId)}"]`).forEach((row) => {
+      const addBtn = row.querySelector('.day-link-search-add');
+      const linkedTag = row.querySelector('.day-link-search-linked');
+      if (linked && addBtn) {
+        addBtn.outerHTML = '<span class="day-link-search-linked">연결됨</span>';
+      } else if (!linked && linkedTag) {
+        linkedTag.outerHTML = `<button type="button" class="day-link-search-add" onclick="addManualDayLink(${Number(postId)}, this)">+ 추가</button>`;
+      }
+    });
+  }
+
+  async function addManualDayLink(postId, btn) {
+    const date = dayState.date;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '')) return;
+    if (!(await ensureAdmin('글을 연결하려면 관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.'))) return;
+    if (btn) { btn.disabled = true; btn.textContent = '추가 중…'; }
+    try {
+      const { resp, data } = await adminSend('/api/day-links/manual', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ day: date, post_id: Number(postId) }),
+      }, '글을 연결하려면 관리자 로그인이 필요합니다.');
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      if (dayState.date !== date) return;
+      setDayLinkSearchRowLinked(postId, true);   // 검색 결과에서 바로 '연결됨'으로
+      await loadDayLinks();                       // 그날의 링크 목록 + 달력·하루씩 배지 갱신
+    } catch (e) {
+      if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = '+ 추가'; }
+      alert('❌ 글을 연결하지 못했습니다: ' + (e && e.message ? e.message : e));
     }
   }
 
@@ -6851,6 +7049,7 @@
         '연결된 글을 해제하려면 관리자 로그인이 필요합니다.');
       if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
       if (dayState.date !== date) return;
+      setDayLinkSearchRowLinked(postId, false);   // 검색 결과가 열려 있으면 다시 '+ 추가'로
       await loadDayLinks();
     } catch (e) {
       alert('❌ 연결을 해제하지 못했습니다: ' + (e && e.message ? e.message : e));
@@ -9054,7 +9253,7 @@
 
   function photoDayCell(d, wd) {
     const hasBlogLink = !!(photoState.dayLinkDates && photoState.dayLinkDates.has(d.date));
-    return `<div class="photo-day-cell" onclick="openDayPage('${d.date}')" title="${d.date} · ${d.count.toLocaleString()}장" data-cover-id="${Number(d.cover) || ''}">
+    return `<div class="photo-day-cell" onclick="openDayPage('${d.date}')" title="${d.date} · ${d.count.toLocaleString()}장" data-date="${d.date}" data-cover-id="${Number(d.cover) || ''}">
       <img loading="lazy" src="${photoImgUrl(d.cover, 's', d.rotation)}" alt="" onerror="this.remove()">
       ${d.video ? '<span class="photo-day-video">▶</span>' : ''}
       ${hasBlogLink ? `<span class="photo-day-blog${d.video ? ' with-video' : ''}" title="이 날 연결된 블로그 글">📝</span>` : ''}

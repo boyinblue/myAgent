@@ -171,9 +171,18 @@ def _connect_ro(db_path):
     return conn
 
 
+def _migrate_schema(conn):
+    """구 DB 마이그레이션: post_day_links 에 수동/자동 구분 source 컬럼이 없으면 추가합니다."""
+    if not _table_exists(conn, "post_day_links"):
+        return
+    if "source" not in _columns(conn, "post_day_links"):
+        conn.execute("ALTER TABLE post_day_links ADD COLUMN source TEXT NOT NULL DEFAULT 'auto_phash'")
+
+
 def ensure_schema(conn):
     def _do():
         conn.executescript(SCHEMA)
+        _migrate_schema(conn)
         if conn.in_transaction:
             conn.commit()
     pix.with_db_retry(conn, _do)
@@ -1097,6 +1106,221 @@ def list_day_link_dates(photo_db, start_day, end_day, *, admin_view=False):
         return {"dates": sorted(counts), "counts": {d: int(counts[d]) for d in sorted(counts)}}
     except sqlite3.Error:
         return {"dates": [], "counts": {}}
+    finally:
+        conn.close()
+
+
+def _like_escape(value):
+    """LIKE 패턴에서 % · _ · \\ 를 글자 그대로 찾도록 이스케이프합니다 (ESCAPE '\\' 와 함께 사용)."""
+    return str(value).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _search_tokens(query, max_tokens=6):
+    """검색어를 공백 기준 토큰으로 나눕니다. 비어 있으면 [] ."""
+    tokens = []
+    for raw in re.split(r"\s+", str(query or "").strip()):
+        token = raw.strip()
+        if token and token not in tokens:
+            tokens.append(token[:60])
+        if len(tokens) >= max_tokens:
+            break
+    return tokens
+
+
+def _archive_post_row(archive_db, post_id):
+    """archive_index.db(읽기 전용)에서 수동 링크할 글 한 건을 찾습니다. 숨김 글과 없는 글은 None."""
+    conn = _connect_ro(archive_db)
+    if conn is None:
+        return None
+    try:
+        if not _table_exists(conn, "posts"):
+            return None
+        cols = _columns(conn, "posts")
+        wanted = ("id", "title", "url", "platform", "media_name", "published_date", "created_at")
+        parts = [name if name in cols else f"NULL AS {name}" for name in wanted]
+        where = ["id = ?"]
+        if "is_hidden" in cols:
+            where.append("COALESCE(is_hidden, 0) = 0")
+        row = conn.execute(
+            f"SELECT {', '.join(parts)} FROM posts WHERE {' AND '.join(where)}", (int(post_id),)
+        ).fetchone()
+        return row
+    except (sqlite3.Error, TypeError, ValueError):
+        return None
+    finally:
+        conn.close()
+
+
+def _search_snippet(text, tokens, span=60):
+    """본문에서 첫 검색어 주변만 잘라 미리보기로 돌려줍니다."""
+    body = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not body:
+        return ""
+    low = body.lower()
+    pos = -1
+    for token in tokens:
+        p = low.find(token.lower())
+        if p >= 0 and (pos < 0 or p < pos):
+            pos = p
+    if pos < 0:
+        return body[:span * 2].strip() + ("…" if len(body) > span * 2 else "")
+    start = max(0, pos - span // 2)
+    end = min(len(body), pos + span)
+    return ("…" if start > 0 else "") + body[start:end].strip() + ("…" if end < len(body) else "")
+
+
+def search_archive_posts(archive_db, photo_db, query, day, limit=25):
+    """키워드로 archive_index.db 의 블로그 글·컨텐츠를 찾아, 그 날짜에 이미 연결됐는지 표시합니다.
+
+    - 제목·키워드·태그·URL·설명(comment)·본문(post_bodies) 안에서 공백으로 나눈 모든 단어를 찾습니다 (AND).
+    - 숨김(is_hidden=1) 글과 제목 없는 글은 제외합니다. archive_index.db 는 읽기 전용입니다.
+    - 모든 값은 SQLite 파라미터 바인딩으로 넘기고, 반환 필드는 화면 표시용 값만 고릅니다.
+    """
+    tokens = _search_tokens(query)
+    if not tokens:
+        return []
+    try:
+        limit = max(1, min(int(limit), 30))
+    except (TypeError, ValueError):
+        limit = 25
+    conn = _connect_ro(archive_db)
+    if conn is None:
+        return []
+    try:
+        if not _table_exists(conn, "posts"):
+            return []
+        cols = _columns(conn, "posts")
+        if "id" not in cols:
+            return []
+        has_bodies = _table_exists(conn, "post_bodies") and _table_exists(conn, "posts")
+        wanted = ("id", "title", "url", "platform", "media_name", "published_date", "created_at",
+                  "keywords", "tags", "comment")
+        parts = [f"p.{name}" if name in cols else f"NULL AS {name}" for name in wanted]
+        parts.append("b.body AS body" if has_bodies else "NULL AS body")
+        join = "LEFT JOIN post_bodies b ON b.url = p.url" if has_bodies else ""
+        fields = [name for name in ("title", "keywords", "tags", "comment", "media_name") if name in cols]
+        where = []
+        params = []
+        for token in tokens:
+            like = f"%{_like_escape(token)}%"
+            ors = []
+            for name in fields:
+                ors.append(f"p.{name} LIKE ? ESCAPE '\\'")
+                params.append(like)
+            if "url" in cols:
+                ors.append("p.url LIKE ? ESCAPE '\\'")
+                params.append(like)
+            if has_bodies:
+                ors.append("b.body LIKE ? ESCAPE '\\'")
+                params.append(like)
+            if ors:
+                where.append("(" + " OR ".join(ors) + ")")
+        if "title" in cols:
+            where.append("p.title IS NOT NULL AND p.title NOT IN ('', 'untitled', '제목 없음')")
+        if "is_hidden" in cols:
+            where.append("COALESCE(p.is_hidden, 0) = 0")
+        sql = f"SELECT {', '.join(parts)} FROM posts p {join}"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += (" ORDER BY datetime(COALESCE(NULLIF(p.published_date, ''), NULLIF(p.published_date, 'None'), "
+                "p.created_at)) DESC, p.id DESC LIMIT ?")
+        rows = conn.execute(sql, [*params, limit]).fetchall()
+        if not rows:
+            return []
+        linked = {}
+        post_ids = [int(r["id"]) for r in rows]
+        pconn = _connect_ro(photo_db)
+        if pconn is not None:
+            try:
+                if _table_exists(pconn, "post_day_links"):
+                    marks = ",".join("?" * len(post_ids))
+                    lrows = pconn.execute(
+                        f"SELECT post_id, source FROM post_day_links WHERE day = ? AND COALESCE(dismissed, 0) = 0 "
+                        f"AND post_id IN ({marks})",
+                        [day, *post_ids],
+                    ).fetchall()
+                    linked = {int(r["post_id"]): (r["source"] or "auto_phash") for r in lrows}
+            except sqlite3.Error:
+                linked = {}
+            finally:
+                pconn.close()
+        out = []
+        for row in rows:
+            published = row["published_date"] or row["created_at"]
+            snippet = _search_snippet(row["body"], tokens)
+            if not snippet:
+                fallback = row["keywords"] or row["tags"] or row["comment"] or ""
+                snippet = str(fallback)[:120]
+            pid = int(row["id"])
+            out.append({
+                "post_id": pid,
+                "title": row["title"] or "",
+                "url": row["url"] or "",
+                "platform": row["platform"] or "",
+                "published_at": str(published)[:10] if published else None,
+                "snippet": snippet,
+                "already_linked": pid in linked,
+            })
+        return out
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+
+def add_manual_day_link(photo_db, archive_db, day, post_id):
+    """사람이 고른 글을 그 날짜에 수동 연결합니다 (source='manual', dismissed=0).
+
+    이미 같은 (post_id, day) 가 있으면 수동으로 덮어씁니다(해제했던 링크도 다시 살아납니다).
+    자동 재스캔은 source='manual' 행을 덮어쓰거나 지우지 않습니다.
+    글을 찾지 못하면(또는 숨김 글) None.
+    """
+    valid_day = _day_from_taken(day)
+    if not valid_day:
+        return None
+    try:
+        post_id = int(post_id)
+    except (TypeError, ValueError):
+        return None
+    if post_id <= 0:
+        return None
+    row = _archive_post_row(archive_db, post_id)
+    if row is None:
+        return None
+    platform = (row["platform"] if "platform" in row.keys() and row["platform"] else DEFAULT_PLATFORM)
+    title = row["title"] if "title" in row.keys() else ""
+    url = row["url"] if "url" in row.keys() else ""
+    published = None
+    if "published_date" in row.keys() and row["published_date"]:
+        published = row["published_date"]
+    elif "created_at" in row.keys():
+        published = row["created_at"]
+    photo_db = Path(photo_db)
+    conn = _connect_rw(photo_db)
+    try:
+        def _do():
+            conn.execute(
+                """INSERT INTO post_day_links
+                       (post_id, day, platform, post_title, post_url, published_at, source,
+                        match_count, best_distance, matched_photo_ids, all_photo_ids, dismissed, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 'manual', 0, NULL, '[]', '[]', 0, ?)
+                   ON CONFLICT(post_id, day) DO UPDATE SET
+                       platform = excluded.platform,
+                       post_title = excluded.post_title,
+                       post_url = excluded.post_url,
+                       published_at = excluded.published_at,
+                       source = 'manual',
+                       dismissed = 0,
+                       updated_at = excluded.updated_at""",
+                (post_id, valid_day, platform, title, url, published, now_iso()),
+            )
+            return conn.execute(
+                "SELECT * FROM post_day_links WHERE post_id = ? AND day = ?", (post_id, valid_day)
+            ).fetchone()
+        saved = pix.with_db_retry(conn, _do, immediate=True, commit=True)
+        if saved is None:
+            return None
+        return _link_dict(saved, include_photo_ids=False)
     finally:
         conn.close()
 
