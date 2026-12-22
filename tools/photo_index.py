@@ -3706,14 +3706,39 @@ def prune_compat_cache(max_bytes=VIDEO_COMPAT_MAX_BYTES):
         total -= st.st_size
 
 
-def transcode_todo(conn):
-    """변환본이 필요한데 아직 없는 동영상 (짧은 것부터)."""
+def _transcode_candidates(conn):
+    """브라우저 호환 변환이 필요한 동영상 전체 (변환본 유무와 무관, 짧은 것부터).
+
+    transcode_todo 와 transcode_progress 가 같은 대상 조건을 쓰도록 한 곳에 모읍니다."""
     rows = conn.execute(
         """SELECT p.id, p.sha256, p.format, p.video_codec, p.duration FROM photos p
            WHERE p.media_type = 'video' AND p.error IS NULL
              AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
            ORDER BY p.duration""").fetchall()
-    return [r for r in rows if needs_compat(r["format"], r["video_codec"]) and not compat_path(r["sha256"]).exists()]
+    return [r for r in rows if needs_compat(r["format"], r["video_codec"])]
+
+
+def transcode_todo(conn):
+    """변환본이 필요한데 아직 없는 동영상 (짧은 것부터)."""
+    return [r for r in _transcode_candidates(conn) if not compat_path(r["sha256"]).exists()]
+
+
+def transcode_progress(conn):
+    """동영상 H.264 변환 전체 진행률용 숫자 (Reel 팝업의 '전체 진행').
+
+    - eligible_total: 변환이 필요한 전체 동영상 (transcode_todo 와 같은 대상 조건, 변환본 유무 무관)
+    - remaining: 아직 변환본이 없는 남은 동영상 수 (len(transcode_todo(conn)) 와 같음)
+    - done_total: 변환본이 이미 있는 동영상 수 (eligible_total - remaining, 0 이상)
+    - overall_pct: 0~100 진행률 (소수점 첫째 자리, 대상 0개면 0.0)
+
+    동영상이 많으면 변환본 파일 존재 확인이 많으므로 부르는 쪽(office)에서 짧게 캐시해 씁니다.
+    """
+    eligible_total = len(_transcode_candidates(conn))
+    remaining = len(transcode_todo(conn))
+    done_total = max(0, eligible_total - remaining)
+    overall_pct = round(done_total * 100.0 / eligible_total, 1) if eligible_total > 0 else 0.0
+    return {"done_total": done_total, "eligible_total": eligible_total,
+            "remaining": remaining, "overall_pct": overall_pct}
 
 
 def start_transcode_background():

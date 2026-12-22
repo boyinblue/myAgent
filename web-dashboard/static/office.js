@@ -638,6 +638,43 @@ function faceWorkHtml(s) {
     </section>`;
 }
 
+// 릴 팝업: 전체 동영상 H.264 변환 진행률(완료·대상·남은 개수·%)과 지금 변환 중인 이번 작업 진행 줄
+function reelWorkHtml(s) {
+  const prog = s.reel_progress || {};
+  const done = Number(prog.done_total) || 0;
+  const eligible = Number(prog.eligible_total) || 0;
+  const remaining = Math.max(0, Number(prog.remaining) || 0);
+  const overallPct = eligible > 0 ? Math.max(0, Math.min(100, Number(prog.overall_pct) || 0)) : 0;
+  const overallPctText = eligible > 0 ? (Number.isInteger(overallPct) ? String(overallPct) : overallPct.toFixed(1)) : '–';
+  const allDone = eligible > 0 && remaining <= 0;
+  const overallBar = eligible > 0
+    ? `<div class="office-face-bar office-face-overall-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${overallPctText}" aria-label="전체 동영상 변환 진행률 ${overallPctText}%"><i style="width:${overallPct}%"></i></div>`
+    : '';
+  const overallSub = eligible <= 0
+    ? '<span>변환 대상 동영상이 없습니다.</span>'
+    : (allDone
+      ? '<span class="office-face-done">전체 완료!</span>'
+      : `<span>남은 ${remaining.toLocaleString()}개</span>`);
+  const overallHtml = `<div class="office-face-overall">
+      <div class="office-face-overall-head">
+        <span class="office-face-overall-title">전체 진행</span>
+        <span class="office-face-overall-count">${done.toLocaleString()} / ${eligible.toLocaleString()}개</span>
+        <span class="office-face-overall-pct">${overallPctText}${eligible > 0 ? '%' : ''}</span>
+      </div>
+      ${overallBar}
+      <p class="office-face-overall-sub">${overallSub}</p>
+    </div>`;
+  const running = Boolean(s.detail) && s.state === 'working';
+  const batchLine = s.detail
+    ? `<p class="office-face-scanline${running ? ' running' : ''}">${running ? '<span class="office-face-batch-tag">이번 작업</span>' : ''}${escapeHtml(s.detail)}</p>`
+    : '';
+  return `<section class="office-report-section">
+      <h4 class="office-report-label">동영상 변환 현황</h4>
+      ${overallHtml}
+      ${batchLine}
+    </section>`;
+}
+
 function openStaffReport(key) {
   const staff = lastStaff.find((s) => s.key === key);
   if (!staff) { toast('직원 정보를 아직 불러오지 못했습니다.'); return; }
@@ -728,6 +765,7 @@ function renderStaffReport() {
     </div>`;
   const workSection = (s.key === 'porter' || Array.isArray(s.transfers) || Array.isArray(s.recent)) ? porterWorkHtml(s) : '';
   const faceSection = (s.key === 'face' || s.face_stats) ? faceWorkHtml(s) : '';
+  const reelSection = (s.key === 'reel' || s.reel_progress) ? reelWorkHtml(s) : '';
   const faceLink = (s.key === 'face' && window.dashboardAdminAuthenticated)
     ? '<button type="button" class="office-face-link" data-open-face-labeling>👥 인물 라벨링 열기</button>' : '';
   const html = `<div class="office-report" role="dialog" aria-modal="true" aria-labelledby="officeReportTitle">
@@ -744,6 +782,7 @@ function renderStaffReport() {
     </section>
     ${workSection}
     ${faceSection}
+    ${reelSection}
     <section class="office-report-section">
       <h4 class="office-report-label">최근 전달 내역</h4>
       ${handoffsHtml}

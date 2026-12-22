@@ -51,6 +51,7 @@ NAP_SECONDS = 5 * 60       # 작업이 끝난 뒤 자리에서 자는 시간
 LINGER_SECONDS = 20        # 몇 초 만에 끝나는 작업도 화면에 보이도록, 끝난 뒤 이만큼은 작업 중으로 봅니다
 CACHE_SECONDS = 2
 FACE_PROGRESS_CACHE_SECONDS = 20   # Face 팝업 '전체 진행' 집계 캐시 (사진이 많아 무거운 쿼리를 20초에 한 번만)
+REEL_PROGRESS_CACHE_SECONDS = 20   # Reel 팝업 '전체 진행' 집계 캐시 (변환 대상 확인을 20초에 한 번만)
 HANDOFF_MAX = 20           # 3D 사무실 전달 애니메이션용 최근 전달 기록 개수
 TRANSCODE_LOG = pix.PROJECT_ROOT / "logs" / "video_transcode.log"
 VIDEO_COMPAT_DIR = pix.PROJECT_ROOT / ".runtime" / "video_compat"
@@ -69,6 +70,8 @@ def _admin_required():
 _cache = {"at": 0.0, "data": None}
 _face_progress_cache = {"key": None, "at": 0.0, "data": None}
 _face_progress_lock = threading.Lock()
+_reel_progress_cache = {"key": None, "at": 0.0, "data": None}
+_reel_progress_lock = threading.Lock()
 _seen_busy = {}            # 직원 -> 마지막으로 작업 중인 것을 본 시각 (기록이 남지 않는 작업 보완)
 _called = {}               # 직원 -> 화면에서 부른 시각
 _medium = {"at": 0.0, "ok": True, "storage": []}
@@ -660,6 +663,39 @@ def _face_progress_base(conn, now=None):
     return dict(data)
 
 
+def reset_reel_progress_cache():
+    """테스트·수동 갱신용: Reel 전체 진행률 캐시를 비웁니다."""
+    with _reel_progress_lock:
+        _reel_progress_cache.update({"key": None, "at": 0.0, "data": None})
+
+
+def _reel_progress_base(conn, now=None):
+    """Reel 팝업 '전체 진행' 숫자 — 변환 대상·완료·남은 동영상 수와 진행률.
+
+    동영상이 많으면 집계가 무거우므로 20초 동안 캐시하고, DB 가 아직 없거나 모듈이 깨져도
+    사무실이 멈추지 않게 빈 값을 돌려줍니다."""
+    empty = {"done_total": 0, "eligible_total": 0, "remaining": 0, "overall_pct": 0.0}
+    if conn is None:
+        return dict(empty)
+    now = time.time() if now is None else now
+    key = _face_progress_db_key(conn)
+    with _reel_progress_lock:
+        if (_reel_progress_cache["key"] == key and _reel_progress_cache["data"] is not None
+                and now - _reel_progress_cache["at"] < REEL_PROGRESS_CACHE_SECONDS):
+            return dict(_reel_progress_cache["data"])
+    try:
+        tables = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('photos', 'photo_files')")}
+        if len(tables) < 2:
+            return dict(empty)
+        data = pix.transcode_progress(conn)
+    except Exception:
+        return dict(empty)
+    with _reel_progress_lock:
+        _reel_progress_cache.update({"key": key, "at": now, "data": dict(data)})
+    return dict(data)
+
+
 def _face_eta_seconds(progress, scan, now=None):
     """남은 작업 예상 시간(초) — 지금 도는 배치의 시작 시각과 처리 건수(done)로 계산.
 
@@ -937,6 +973,8 @@ def _collect():
                     entry["face_engine"] = faces.get_face_engine_state()
                 except Exception:
                     entry["face_engine"] = {"engine": None, "label": "", "local_fallback_available": False}
+            if key == "reel":     # 릴: 동영상 H.264 변환 전체 진행률 (팝업 카드)
+                entry["reel_progress"] = _reel_progress_base(conn)
             staff.append(entry)
         handoffs = _handoffs_view(conn)
     finally:
