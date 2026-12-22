@@ -1897,6 +1897,7 @@ def _wake_pc_for_face():
     """얼굴 엔진(llm-dashboard PC)에 연결되지 않을 때 Wake-on-LAN 매직 패킷을 한 번 보냅니다.
 
     기다리지 않습니다 — PC 가 켜지면 다음 점검(쿨다운 뒤)에서 Face 가 출근합니다.
+    깨우기 실패 쿨다운(.runtime/wol_cooldown.json, 기본 30분) 중에는 다시 패킷을 보내지 않습니다.
     돌려줌: {"sent": bool, "reason": "sent"|"disabled"|"not_configured"|"cooldown"|"error", ...}
     """
     if not face_auto_wake_enabled():
@@ -1908,14 +1909,24 @@ def _wake_pc_for_face():
     if not wol.is_configured(cfg):
         return {"sent": False, "reason": "not_configured"}
     now = time.time()
+    # 깨우기 실패 쿨다운 (photo_ai 등 다른 자동 경로의 실패까지 함께 봅니다)
+    try:
+        failure_remaining = float(wol.failure_cooldown_remaining(now=now) or 0.0)
+    except Exception:
+        failure_remaining = 0.0
+    if failure_remaining > 0:
+        return {"sent": False, "reason": "cooldown", "retry_after": max(1, int(failure_remaining))}
     last = float(_auto_dispatch_state.get("last_face_wake_at") or 0.0)
     cooldown = face_wake_cooldown()
     if last and cooldown > 0 and now - last < cooldown:
         return {"sent": False, "reason": "cooldown", "retry_after": max(1, int(cooldown - (now - last)))}
     try:
-        wol.wake_now(cfg=cfg)
+        res = wol.wake_now(cfg=cfg, ignore_cooldown=False)
     except Exception as exc:
         return {"sent": False, "reason": "error", "message": f"{type(exc).__name__}: {exc}"}
+    if isinstance(res, dict) and res.get("skipped"):
+        return {"sent": False, "reason": "cooldown",
+                "retry_after": max(1, int(res.get("cooldown_remaining") or 0))}
     _auto_dispatch_state["last_face_wake_at"] = now
     print("[*] 얼굴 스캔 대기 사진이 있어 PC(llm-dashboard)를 Wake-on-LAN 으로 깨웠습니다", flush=True)
     return {"sent": True, "reason": "sent"}
@@ -2029,8 +2040,19 @@ def _auto_dispatch_scribe(app=None):
         reachable = bool(photo_ai.llm_host_reachable(cfg.get("base_url"), timeout=SCRIBE_REACHABLE_TIMEOUT))
     except Exception:
         reachable = False
+    if reachable:
+        try:
+            wol.notify_awake()   # PC 가 응답하면 깨우기 실패 쿨다운을 즉시 해제합니다
+        except Exception:
+            pass
     if not reachable:
         out["reason"] = "pc_unreachable"
+        try:
+            remaining = int(wol.failure_cooldown_remaining() or 0)
+        except Exception:
+            remaining = 0
+        if remaining > 0:
+            out["wol_cooldown_remaining"] = remaining   # 실패 쿨다운 중 — 다시 WoL 을 보내지 않고 조용히 대기
         return out
     try:
         via = photo_stt.start_background()
@@ -2097,8 +2119,19 @@ def _auto_dispatch_pixel(app=None):
         reachable = bool(photo_ai.llm_host_reachable(cfg.get("base_url"), timeout=PIXEL_REACHABLE_TIMEOUT))
     except Exception:
         reachable = False
+    if reachable:
+        try:
+            wol.notify_awake()   # PC 가 응답하면 깨우기 실패 쿨다운을 즉시 해제합니다
+        except Exception:
+            pass
     if not reachable:
         out["reason"] = "pc_unreachable"
+        try:
+            remaining = int(wol.failure_cooldown_remaining() or 0)
+        except Exception:
+            remaining = 0
+        if remaining > 0:
+            out["wol_cooldown_remaining"] = remaining   # 실패 쿨다운 중 — 다시 WoL 을 보내지 않고 조용히 대기
         return out
     try:
         via = photo_ai.start_background()

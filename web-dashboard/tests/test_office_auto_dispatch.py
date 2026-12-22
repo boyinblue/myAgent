@@ -101,6 +101,7 @@ class AutoDispatchTestBase(unittest.TestCase):
             mock.patch.object(pf, "remote_engine_status", return_value=dict(ENGINE_OK)),
             mock.patch.object(pf, "FACE_SCAN_STATE", Path(self.tmp.name) / "photo_faces_scanned.json"),
             mock.patch.object(office.wol, "load_wol_config", return_value=dict(WOL_CFG)),
+            mock.patch.object(office.wol, "COOLDOWN_PATH", Path(self.tmp.name) / "wol_cooldown.json"),
             mock.patch.object(office.wol, "wake_now", return_value={"mac": WOL_CFG["mac"]}),
         ]
         for p in patches:

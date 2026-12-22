@@ -529,7 +529,8 @@ def load_ai_config():
 
 
 def llm_host_reachable(base_url, timeout=2.0):
-    """LLM Dashboard 의 호스트:포트가 TCP 로 열려 있는지 (PC 가 깨어났는지 확인)."""
+    """LLM Dashboard 의 호스트:포트가 TCP 로 열려 있는지 (PC 가 깨어났는지 확인).
+    열려 있으면(PC 가 실제로 응답하면) 깨우기 실패 쿨다운을 즉시 해제합니다."""
     try:
         u = urlparse(base_url if "://" in str(base_url) else "http://" + str(base_url))
         host = u.hostname
@@ -537,14 +538,20 @@ def llm_host_reachable(base_url, timeout=2.0):
         if not host:
             return False
         with socket.create_connection((host, port), timeout=timeout):
+            try:
+                wol.notify_awake()
+            except Exception:
+                pass
             return True
     except (OSError, ValueError):
         return False
 
 
-def wake_llm_pc(cfg=None, poll_interval=wol.POLL_INTERVAL, log=None):
+def wake_llm_pc(cfg=None, poll_interval=wol.POLL_INTERVAL, log=None, ignore_cooldown=False):
     """LLM Dashboard PC 가 잠들었을 때 Wake-on-LAN 으로 깨워 포트가 열릴 때까지 기다립니다.
-    설정(config.json llm_wol)에 MAC 이 없거나 꺼져 있으면 아무것도 하지 않고 False. 깨어났으면 True."""
+    설정(config.json llm_wol)에 MAC 이 없거나 꺼져 있으면 아무것도 하지 않고 False. 깨어났으면 True.
+    깨우기 실패 쿨다운(기본 30분) 중에는 자동으로 다시 패킷을 보내지 않고 조용히 False —
+    ignore_cooldown=True(수동 실행)면 쿨다운을 무시하고 다시 시도합니다."""
     wcfg = wol.load_wol_config()
     if not wol.is_configured(wcfg):
         return False
@@ -553,7 +560,8 @@ def wake_llm_pc(cfg=None, poll_interval=wol.POLL_INTERVAL, log=None):
         return False
     say = log if log is not None else (lambda msg: print(msg, flush=True))
     return wol.wake_and_wait(lambda: llm_host_reachable(base), timeout=wcfg.get("wait_seconds"),
-                             poll_interval=poll_interval, cfg=wcfg, cooldown=WOL_COOLDOWN, log=say)
+                             poll_interval=poll_interval, cfg=wcfg, cooldown=WOL_COOLDOWN, log=say,
+                             ignore_cooldown=ignore_cooldown)
 
 
 def _is_connection_failure(exc):
@@ -577,6 +585,10 @@ def _source_from_path(path):
 def _record_success(source, started):
     try:
         llm_health.record_success(source, latency_ms=(time.monotonic() - started) * 1000)
+    except Exception:
+        pass
+    try:
+        wol.notify_awake()   # PC 가 응답했으니 깨우기 실패 쿨다운을 즉시 해제합니다
     except Exception:
         pass
 

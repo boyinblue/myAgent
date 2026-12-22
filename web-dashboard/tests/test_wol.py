@@ -142,11 +142,14 @@ class ConfigStorageTest(unittest.TestCase):
         p = mock.patch.object(wol, "CONFIG_PATH", self.cfg_path)
         p.start()
         self.addCleanup(p.stop)
+        p = mock.patch.object(wol, "COOLDOWN_PATH", Path(self.tmp.name) / "wol_cooldown.json")
+        p.start()
+        self.addCleanup(p.stop)
 
     def test_defaults_without_section(self):
         cfg = wol.load_wol_config()
         self.assertEqual(cfg, {"enabled": True, "mac": "", "broadcast": "255.255.255.255",
-                               "port": 9, "wait_seconds": 45})
+                               "port": 9, "wait_seconds": 90})
         self.assertFalse(wol.is_configured(cfg))
 
     def test_save_normalizes_mac_and_preserves_other_sections(self):
@@ -207,6 +210,9 @@ class WakeAndWaitTest(unittest.TestCase):
         p = mock.patch.object(wol, "CONFIG_PATH", self.cfg_path)
         p.start()
         self.addCleanup(p.stop)
+        p = mock.patch.object(wol, "COOLDOWN_PATH", Path(self.tmp.name) / "wol_cooldown.json")
+        p.start()
+        self.addCleanup(p.stop)
         wol.reset_cooldown()
         self.addCleanup(wol.reset_cooldown)
         self.clock = FakeClock()
@@ -255,13 +261,19 @@ class WakeAndWaitTest(unittest.TestCase):
         logs = []
         self.assertFalse(wol.wake_and_wait(lambda: False, timeout=0, log=logs.append))
         self.assertEqual(self.send.call_count, 1)
-        # 바로 다시 실패해도 60초 안에는 패킷을 또 보내지 않습니다
-        self.assertFalse(wol.wake_and_wait(lambda: False, timeout=0, log=logs.append))
+        # 실패하면 기본 30분(실패 쿨다운) 동안은 패킷을 다시 보내지 않고 조용히 기다립니다
+        logs2 = []
+        self.assertFalse(wol.wake_and_wait(lambda: False, timeout=0, log=logs2.append))
         self.assertEqual(self.send.call_count, 1)
-        self.assertTrue(any("방금 Wake-on-LAN 패킷을 보냈습니다" in m for m in logs))
+        self.assertTrue(any("실패 쿨다운" in m for m in logs2))
+        # 수동 실행(ignore_cooldown=True)은 실패 쿨다운을 무시하되, 바로 다시 부르면 60초 패킷 쿨다운 안이라 보내지 않습니다
+        logs3 = []
+        self.assertFalse(wol.wake_and_wait(lambda: False, timeout=0, log=logs3.append, ignore_cooldown=True))
+        self.assertEqual(self.send.call_count, 1)
+        self.assertTrue(any("방금 Wake-on-LAN 패킷을 보냈습니다" in m for m in logs3))
         # 60초가 지나면 다시 보냅니다
         self.clock.t += 61
-        self.assertFalse(wol.wake_and_wait(lambda: False, timeout=0, log=logs.append))
+        self.assertFalse(wol.wake_and_wait(lambda: False, timeout=0, log=logs3.append, ignore_cooldown=True))
         self.assertEqual(self.send.call_count, 2)
 
     def test_cooldown_still_waits_for_awake_without_resending(self):
@@ -292,6 +304,9 @@ class SettingsApiTest(unittest.TestCase):
         p = mock.patch.object(wol, "CONFIG_PATH", self.cfg_path)
         p.start()
         self.addCleanup(p.stop)
+        p = mock.patch.object(wol, "COOLDOWN_PATH", Path(self.tmp.name) / "wol_cooldown.json")
+        p.start()
+        self.addCleanup(p.stop)
         wol.reset_cooldown()
         self.addCleanup(wol.reset_cooldown)
         self.client = dashboard_app.app.test_client()
@@ -316,7 +331,7 @@ class SettingsApiTest(unittest.TestCase):
         resp = self.call("get", "/api/settings/wol")
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.get_json(), {"enabled": True, "mac": "", "broadcast": "255.255.255.255",
-                                           "port": 9, "wait_seconds": 45, "configured": False})
+                                           "port": 9, "wait_seconds": 90, "configured": False})
 
     def test_get_requires_login(self):
         with mock.patch.dict(wol_api._auth, {"is_authenticated": lambda: False, "is_admin": lambda: False}):
@@ -414,6 +429,9 @@ class PhotoAiWolTest(unittest.TestCase):
                                                      "broadcast": "255.255.255.255", "port": 9,
                                                      "wait_seconds": 5})
         p = mock.patch.object(wol, "CONFIG_PATH", self.cfg_path)
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.object(wol, "COOLDOWN_PATH", Path(self.tmp.name) / "wol_cooldown.json")
         p.start()
         self.addCleanup(p.stop)
         wol.reset_cooldown()
