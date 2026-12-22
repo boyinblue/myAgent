@@ -29,10 +29,10 @@ import app as dashboard_app  # noqa: E402
 TEMPLATE = (WEB_DASHBOARD_DIR / "templates" / "dashboard.html").read_text(encoding="utf-8")
 
 REGULAR_TILE_IDS = [
-    "settingsCardServer", "settingsCardHealth", "settingsCardPiMetrics",
-    "settingsCardCrawl", "settingsCardWol", "settingsCardVoc",
+    "settingsCardServer", "settingsCardCrawl", "settingsCardWol", "settingsCardVoc",
 ]
 ADMIN_TILE_IDS = [
+    "settingsCardHealth", "settingsCardPiMetrics",   # 서버 상태·온도는 관리자 전용
     "settingsCardBackup", "settingsCardExtAlert", "settingsCardPlugins", "settingsCardConfigFile",
     "settingsCardUserAdmin", "settingsCardGemini", "settingsCardOverflow", "settingsCardUsb",
 ]

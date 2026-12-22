@@ -510,9 +510,8 @@
     /* ⚙️ 설정에서 관리 →: 사진 탭의 작은 바로가기 링크 (설정 탭 🛠 사진 관리 카드 그룹으로 이동) */
     .photo-manage-open { background: #eef2ff; color: #3730a3; border: 1px solid #c7d2fe; }
     .photo-manage-open:hover { background: #e0e7ff; }
-    /* 📆 오늘: 보기 모드 옆의 컴팩트 버튼 — 오늘 날짜의 하루 보기로 바로 이동 */
-    .photo-today-open { background: #ecfeff; color: #0e7490; border: 1px solid #a5f3fc; }
-    .photo-today-open:hover { background: #cffafe; border-color: #67e8f9; }
+    /* 📆 오늘: 보기 모드 옆의 컴팩트 버튼 — 다른 .photo-mode 버튼과 같은 색으로 통일 */
+    /* (드물게 예전 클래스가 남아 있어도 색이 바뀌지 않도록 전용 스타일은 두지 않습니다) */
     /* Settings 탭 🛠 사진 관리 그룹: 카드로 옮겨온 기존 사진 관리 패널 정리 */
     .settings-photo-manage-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 0 0 12px; }
     .settings-photo-manage-bar > span { color: #64748b; font-size: 12.5px; }
@@ -546,7 +545,7 @@
     .plugin-item-note { margin: 6px 0 0; font-size: 11.5px; color: #94a3b8; line-height: 1.4; }
     .plugin-item.plugin-item-soon .plugin-item-icon { background: #f1f5f9; border-color: #e2e8f0; }
     .plugin-list-hint { margin: 10px 0 0; font-size: 11px; color: #94a3b8; }
-    /* 헬스체크에서 사진 관리(📅 파일명 날짜 채우기)로 왔을 때 그 버튼을 잠깐 빛나게 */
+    /* 상태 점검에서 사진 관리(📅 파일명 날짜 채우기)로 왔을 때 그 버튼을 잠깐 빛나게 */
     @keyframes photo-flash { 0%, 100% { box-shadow: 0 0 0 0 rgba(99,102,241,0); } 30%, 70% { box-shadow: 0 0 0 4px rgba(99,102,241,0.5); } }
     .photo-flash { animation: photo-flash 0.9s ease-out 2; }
     /* 📜 자동 처리 히스토리 (사진 관리 페이지): 접어 두는 목록. 종류 배지·경로·내용을 한 줄씩 보여 줍니다 */
@@ -1512,7 +1511,7 @@
       background: #475569;
     }
 
-    /* 헬스체크 카드의 이동 링크(예: 사진 날짜 → 🛠 사진 관리): 카드 안에서 직접 처리하지 않고 처리 화면으로 보냅니다 */
+    /* 상태 점검 카드의 이동 링크(예: 사진 날짜 → 🛠 사진 관리): 카드 안에서 직접 처리하지 않고 처리 화면으로 보냅니다 */
     .health-link {
       display: inline-flex;
       align-items: center;
@@ -1528,7 +1527,7 @@
     }
     .health-link:hover { background: #e0e7ff; }
 
-    /* Settings 탭 Health Check: 🌡️ 라즈베리파이 온도 카드 (쓰로틀은 CPU 온도 그래프에 통합) */
+    /* Settings 탭 관리자 상태 카드: 🌡️ 온도 카드 (쓰로틀은 CPU 온도 그래프에 통합) */
     .pi-metrics-card {
       margin: 0 30px 16px;
       padding: 16px 18px;
@@ -1570,7 +1569,7 @@
     .pi-power-empty { margin-top: 10px; padding: 10px; border-radius: 8px; background: #f8fafc; color: #64748b; font-size: 12px; text-align: center; }
     .pi-power-empty[hidden] { display: none; }
     .pi-metrics-meta { margin-top: 8px; font-size: 11.5px; color: #94a3b8; }
-    /* Dashboard 탭 헬스체크 아래 미니 카드: Settings 카드와 같은 데이터를 배지로만 작게 보여 줍니다 */
+    /* Dashboard 탭 상태 점검 아래 미니 카드: Settings 카드와 같은 데이터를 배지로만 작게 보여 줍니다 */
     .home-side .pi-metrics-card { margin: 0; padding: 14px 16px; background: #fff; }
     .home-side .pi-metrics-card .pi-metrics-head { margin-bottom: 8px; }
     .home-side .pi-metrics-card .pi-metrics-head h3 { color: #1f2937; }
@@ -2038,7 +2037,7 @@
       padding: 16px 30px 0;
     }
 
-    /* Dashboard 탭: 왼쪽 N년 전 오늘, 오른쪽 사무실·Random */
+    /* Dashboard 탭: 왼쪽 N년 전 오늘, 오른쪽 운영 카드·Random */
     .home-grid { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 16px; padding: 20px 30px 30px; align-items: start; }
     /* Dashboard 왼쪽 열 🎬 N년 전 오늘 영상 (매일 오전 8시 ffmpeg 자동 생성 · 임시 파일 1개만 유지) */
     /* 왼쪽 열: 📅 N년 전 오늘 카드 바로 아래에 놓아 열 너비에 맞게 작게 보입니다 */
@@ -2086,7 +2085,7 @@
     .office-tag.compact.sleeping { background: #f59e0b; border-color: #fef3c7; }
     .office-tag.compact.off { background: #64748b; opacity: 0.55; }
     @keyframes officeTagPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
-    /* 사무실 바로 아래 컴팩트 출근 현황 바: 작업 중 N명 + 직원별 이름·상태 점 (탭하면 업무 보고 팝업) */
+    /* 직원 상태 줄 바로 아래 컴팩트 출근 현황 바: 작업 중 N명 + 직원별 이름·상태 점 (탭하면 업무 보고 팝업) */
     .office-attendance { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 8px; }
     .office-att-summary { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; background: #0f172a; color: #fff; font-size: 11px; font-weight: 700; line-height: 1.35; white-space: nowrap; }
     .office-att-summary.idle { background: #e2e8f0; color: #475569; }
@@ -2119,7 +2118,7 @@
     .storage-line b, .storage-line strong, .home-health b { color: #1f2937; }
     .storage-line b { min-width: 0; overflow-wrap: anywhere; }
     .storage-line small { font-weight: 400; color: #64748b; }
-    /* 디스크 매체 배지: 사무실 디스크 줄·설정 /mnt 탐색 공용 (office.js · backup.js) */
+    /* 디스크 매체 배지: 운영 카드 디스크 줄·설정 /mnt 탐색 공용 (office.js · backup.js) */
     .disk-media-badge { display: inline-block; margin-left: 3px; padding: 1px 6px; border-radius: 999px; background: #e2e8f0; color: #475569;
       font-size: 10px; font-weight: 700; line-height: 1.45; letter-spacing: 0.02em; vertical-align: middle; white-space: nowrap; }
     .disk-media-badge.sd { background: #e0f2fe; color: #075985; }
@@ -2877,7 +2876,7 @@
       #tab-settings .health-toolbar > span { font-size: 12px; line-height: 1.3; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       #tab-settings .health-toolbar .health-toolbar-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
       #tab-settings .health-toolbar .health-toolbar-actions button { width: 100%; min-width: 0; padding: 8px 6px; font-size: 13px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-radius: 8px; }
-      /* Settings 탭 🌡️ 라즈베리파이 온도: 좁은 화면에서는 그래프를 위아래로 */
+      /* Settings 탭 🌡️ 온도: 좁은 화면에서는 그래프를 위아래로 */
       #tab-settings .pi-metrics-card { margin: 0; padding: 0; }
       #tab-settings .pi-charts { grid-template-columns: minmax(0, 1fr); gap: 10px; }
       .pi-chart-block canvas { max-height: 170px; }
@@ -2983,6 +2982,7 @@
           </div>
         </div>
         <div class="home-side">
+          {% if is_admin_user %}
           <div class="discover-card">
             <div class="home-head"><h4 title="자리를 누르면 직원을 부릅니다">🏢 사무실</h4><span class="home-empty" id="officeSummary"></span></div>
             <div class="office"><div class="office-stage" id="officeStage" role="img" aria-label="서비스 직원들이 일하는 3D 사무실. 직원별 상태는 아래 목록에 있습니다."></div><div class="office-toast" id="officeToast" role="status"></div></div>
@@ -3037,6 +3037,7 @@
               <button type="button" class="btn-ghost pi-more-btn" onclick="openPiMetricsDetails()">📈 자세히 (그래프) → 설정</button>
             </div>
           </div>
+          {% endif %}
           <div class="discover-card">
             <div class="home-head"><h4>🎲 랜덤 글</h4>
               <div class="btns"><button type="button" onclick="loadRandomPosts(true)">🔀 다시 뽑기</button>
@@ -3195,7 +3196,7 @@
           <div class="photo-mode-scroll">
             <button type="button" class="photo-mode active" data-mode="all" onclick="setPhotoMode('all')">전체</button>
             <button type="button" class="photo-mode" data-mode="days" onclick="setPhotoMode('days')">📅 주차별</button>
-            <button type="button" class="photo-mode photo-today-open" id="photoTodayBtn" onclick="openTodayPhotos()" title="오늘 날짜의 하루 보기 — 오늘 찍은 사진만 모아 봅니다">📆 오늘</button>
+            <button type="button" class="photo-mode" id="photoTodayBtn" onclick="openTodayPhotos()" title="오늘 날짜의 하루 보기 — 오늘 찍은 사진만 모아 봅니다">📆 오늘</button>
             <button type="button" class="photo-mode" data-mode="folders" onclick="setPhotoMode('folders')">📁 폴더</button>
             <button type="button" class="photo-mode" data-mode="tags" onclick="setPhotoMode('tags')">🏷 태그</button>
             <button type="button" class="photo-mode" data-mode="map" onclick="setPhotoMode('map')">🗺 지도</button>
@@ -3444,6 +3445,7 @@
                 <span class="settings-tile-icon" aria-hidden="true">🧾</span>
                 <span class="settings-tile-label">서버 버전 · 재시작</span>
               </button>
+              {% if is_admin_user %}
               <button type="button" class="settings-tile" data-settings-target="settingsCardHealth" onclick="openSettingsDetail('settingsCardHealth')">
                 <span class="settings-tile-icon" aria-hidden="true">🩺</span>
                 <span class="settings-tile-label">서비스 상태</span>
@@ -3452,6 +3454,7 @@
                 <span class="settings-tile-icon" aria-hidden="true">🌡️</span>
                 <span class="settings-tile-label">라즈베리파이 온도</span>
               </button>
+              {% endif %}
               <button type="button" class="settings-tile" data-settings-target="settingsCardCrawl" onclick="openSettingsDetail('settingsCardCrawl')">
                 <span class="settings-tile-icon" aria-hidden="true">🔄</span>
                 <span class="settings-tile-label">자동화 수집 · 크롤링</span>
@@ -3588,7 +3591,8 @@
               </div>
             </article>
 
-            <!-- 서비스 상태 (Health Check) -->
+            {% if is_admin_user %}
+            <!-- 서버 상태 (Health Check) · 온도 — 관리자 전용 -->
             <article class="settings-card" id="settingsCardHealth">
               <header class="settings-card-head">
                 <span class="settings-card-icon" aria-hidden="true">🩺</span>
@@ -3675,6 +3679,7 @@
                 </div>
               </div>
             </article>
+            {% endif %}
 
             <!-- 자동화 수집 · 크롤링 -->
             <article class="settings-card" id="settingsCardCrawl">
@@ -4785,8 +4790,10 @@
     if (['photos', 'settings'].includes(tabName)) syncPhotoAdminIfStale();
     if (tabName === 'dashboard') {
       initHome();
-      loadHomeHealth();
-      loadPiMetrics();
+      if (SERVER_IS_ADMIN) {   // 운영 카드(직원·디스크·서버 상태·온도)는 관리자 화면에만 있습니다
+        loadHomeHealth();
+        loadPiMetrics();
+      }
     } else if (tabName === 'contents') {
       if (!keywordState.loaded) loadKeywords();
       loadCrawlStatus();
@@ -4804,8 +4811,10 @@
       drawChartIfVisible();   // 숨겨진 동안 받아 둔 통계가 있으면 새 요청을 기다리지 않고 바로 그립니다
       loadStats();
     } else if (tabName === 'settings') {
-      loadHealth();
-      loadPiMetrics();
+      if (SERVER_IS_ADMIN) {
+        loadHealth();
+        loadPiMetrics();
+      }
       loadCrawlStatus();
       loadCrawlProgress();
       window.backupPanel.open();
@@ -5417,6 +5426,7 @@
     }
   }
 
+  /*{% if is_admin_user %}*/  // (관리자 전용 — 서버 상태·온도. 일반 사용자 HTML 에는 내려가지 않습니다)
   // LLM 서버 Health Check: 마지막 요청 성공·응답 끊김 시각을 상대 시간 + 절대 시각(MM-DD HH:MM:SS)으로 보여 줍니다
   function llmHealthTimeText(iso) {
     if (!iso) return '기록 없음';
@@ -5568,6 +5578,7 @@
     drawPiMetricsChartsIfVisible();
   }
   renderPiRangeButtons();  // 데이터를 받기 전에도 고른 구간 버튼을 표시
+  /*{% endif %}*/
   let piChartPoints = [];
 
   function isSettingsTabActive() {
@@ -5578,6 +5589,7 @@
     return !!document.getElementById('tab-dashboard')?.classList.contains('active');
   }
 
+  /*{% if is_admin_user %}*/
   function piMetricsViewActive(viewKey) {
     return viewKey === 'home' ? isDashboardTabActive() : isSettingsTabActive();
   }
@@ -6135,6 +6147,8 @@
   // Settings 탭 또는 Dashboard 탭을 열어 둔 동안 라즈베리파이 온도·쓰로틀·전력 그래프를 60초마다 새로 그립니다
   setInterval(() => { if ((isSettingsTabActive() || isDashboardTabActive()) && !document.hidden) loadPiMetrics(); }, 60 * 1000);
 
+  /*{% endif %}*/
+  /*{% if is_admin_user %}*/  // (관리자 전용 — 서비스 로그·서비스 재시작)
   async function openServiceLog(serviceKey, labelText = '') {
     if (!serviceKey) return;
     activeLogService = serviceKey;
@@ -6192,6 +6206,7 @@
       button.disabled = false;
     }
   }
+  /*{% endif %}*/
 
   // 🔄 서버 재시작 (관리자 전용): 재시작을 예약하고, 몇 초 끊긴 뒤 /api/admin/status 가 다시 응답하면 새로고침합니다.
   function setRestartServerStatus(text) {
@@ -8182,7 +8197,7 @@
     const m = photoState.prevBrowseMode;
     return !m || PHOTO_MANAGE_MODES.includes(m) ? 'all' : m;
   }
-  // 사진 탭의 '⚙️ 설정에서 관리 →' · 헬스체크 링크: 설정 탭의 🛠 사진 관리 카드 그룹을 열고 그 위치로 스크롤합니다
+  // 사진 탭의 '⚙️ 설정에서 관리 →' · 상태 점검 링크: 설정 탭의 🛠 사진 관리 카드 그룹을 열고 그 위치로 스크롤합니다
   function openPhotoManagePage(mode = null) {
     if (!document.getElementById('settingsPhotoManageGroup')) return;   // 관리자 전용 (일반 사용자 화면에는 사진 관리 카드가 없습니다)
     if (PHOTO_MANAGE_MODES.includes(mode)) photoState.manageMode = mode;
@@ -8190,7 +8205,7 @@
     switchTab('settings');
     scrollToPhotoManageGroup(60);
   }
-  // 사무실 Face 팝업의 '👥 인물 라벨링 열기': 설정 탭의 사진 관리 카드에서 인물 라벨링 상자를 펼쳐 보여 줍니다
+  // 직원 Face 팝업의 '👥 인물 라벨링 열기': 설정 탭의 사진 관리 카드에서 인물 라벨링 상자를 펼쳐 보여 줍니다
   function openFaceLabelingPage() {
     openPhotoManagePage();
     openSettingsDetail('settingsCardPhotoFaces');
@@ -8205,7 +8220,7 @@
       box.classList.add('photo-flash');
     }, 80);
   }
-  // 사무실 보안관 팝업의 '⚙️ 외부 접속·차단 설정 열기': 설정 탭의 🌐 외부 접속 알림 카드 상세를 바로 엽니다 (관리자 전용)
+  // 직원 보안관 팝업의 '⚙️ 외부 접속·차단 설정 열기': 설정 탭의 🌐 외부 접속 알림 카드 상세를 바로 엽니다 (관리자 전용)
   function openExternalAlertSettingsPage() {
     const card = document.getElementById('settingsCardExtAlert');
     if (!card) return false;
@@ -8220,7 +8235,7 @@
   }
   function backToPhotos() { switchTab('photos'); }
 
-  // 헬스체크 '사진 날짜 주의' 링크: 설정 탭의 🛠 사진 관리 카드로 옮겨 📅 파일명 날짜 채우기 버튼을 보여 줍니다 (카드 안에서 직접 처리하지 않음)
+  // 상태 점검 '사진 날짜 주의' 링크: 설정 탭의 🛠 사진 관리 카드로 옮겨 📅 파일명 날짜 채우기 버튼을 보여 줍니다 (카드 안에서 직접 처리하지 않음)
   function openPhotoDateManage() {
     openPhotoManagePage();
     openSettingsDetail('settingsCardPhotoScan');
@@ -8234,7 +8249,7 @@
     }, 80);
   }
 
-  // 헬스체크 '사진 날짜 주의' 링크: 사진 탭의 📅 날짜 없는 사진 필터(has=no_date)로 바로 보여 줍니다
+  // 상태 점검 '사진 날짜 주의' 링크: 사진 탭의 📅 날짜 없는 사진 필터(has=no_date)로 바로 보여 줍니다
   async function openPhotoNoDateFilter() {
     switchTab('photos');
     resetPhotoFilterInputs();
@@ -14889,6 +14904,28 @@
 <script src="{{ url_for('static', filename='storage_overflow.js') }}"></script>
 <script src="{{ url_for('static', filename='voc.js') }}"></script>
 <script>showTabFromUrl();  // history.js·backup.js 가 준비된 뒤에 주소의 탭을 엽니다</script>
+{% if is_admin_user %}
 <script type="module" src="{{ url_for('static', filename='office.js') }}"></script>
+<!-- 🔔 관리자 전용 알림 토스트 (오른쪽 아래) -->
+<style>
+  .admin-toast-stack { position: fixed; right: 16px; bottom: 16px; z-index: 1450; display: flex; flex-direction: column; gap: 8px; max-width: min(360px, calc(100vw - 24px)); pointer-events: none; }
+  .admin-toast-stack > * { pointer-events: auto; }
+  .admin-toast { display: flex; gap: 8px; align-items: flex-start; background: #fff; border: 1px solid #e2e8f0; border-left: 4px solid #6366f1; border-radius: 10px; box-shadow: 0 10px 28px rgba(15, 23, 42, 0.18); padding: 10px 12px; cursor: pointer; animation: adminToastIn 0.18s ease-out; }
+  .admin-toast.warning { border-left-color: #f59e0b; }
+  .admin-toast.critical { border-left-color: #dc2626; }
+  .admin-toast-icon { font-size: 18px; line-height: 1.2; }
+  .admin-toast-body { flex: 1 1 auto; min-width: 0; }
+  .admin-toast-title { font-size: 13px; font-weight: 700; color: #0f172a; word-break: break-word; }
+  .admin-toast-detail { margin-top: 2px; font-size: 12px; color: #475569; word-break: break-word; }
+  .admin-toast-close { flex: 0 0 auto; border: 0; background: transparent; color: #64748b; font-size: 16px; line-height: 1; cursor: pointer; padding: 0 2px; }
+  .admin-toast-clear { align-self: flex-end; border: 1px solid #cbd5e1; background: #fff; color: #334155; border-radius: 999px; padding: 4px 10px; font-size: 12px; cursor: pointer; box-shadow: 0 4px 12px rgba(15, 23, 42, 0.12); }
+  @keyframes adminToastIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+  @media (max-width: 480px) {
+    .admin-toast-stack { right: 8px; left: 8px; bottom: calc(12px + env(safe-area-inset-bottom, 0px)); max-width: none; }
+  }
+</style>
+<div class="admin-toast-stack" id="adminToastStack" aria-live="polite" aria-label="관리자 알림"></div>
+<script src="{{ url_for('static', filename='admin_notifications.js') }}"></script>
+{% endif %}
 </body>
 </html>

@@ -138,7 +138,11 @@ class TodayButtonTemplateTest(unittest.TestCase):
         scroll_start = TEMPLATE.index('class="photo-mode-scroll"')
         scroll_end = TEMPLATE.index("</div>", scroll_start)
         self.assertIn('id="photoTodayBtn"', TEMPLATE[scroll_start:scroll_end])
-        self.assertIn(".photo-today-open { background: #ecfeff; color: #0e7490; border: 1px solid #a5f3fc; }", STYLE)
+        # 📆 오늘 버튼도 다른 .photo-mode 버튼과 같은 색(#e2e8f0 / #334155) — 전용 하늘색 스타일은 없습니다
+        self.assertIn('.photo-mode { background: #e2e8f0; color: #334155; }', STYLE)
+        self.assertNotIn('.photo-today-open', STYLE)
+        self.assertNotIn('#ecfeff', STYLE)
+        self.assertNotIn('photo-today-open', TEMPLATE)
 
     def test_open_today_photos_opens_local_today_day_page(self):
         fn = _fn("openTodayPhotos")

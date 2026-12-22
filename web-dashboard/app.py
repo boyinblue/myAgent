@@ -712,6 +712,7 @@ from external_access import register_external_access  # 🌐 외부 접속 알�
 register_external_access(app, is_authenticated, is_admin)
 import access_log  # 🕘 외부 접속 시도 이력 조회·비우기 API (관리자 전용)
 access_log.register_access_log(app, is_authenticated, is_admin)
+import admin_notifications  # 🔔 관리자 전용 알림 (실제 기록·캐시만 읽음)
 
 
 def start_external_access_flusher():
@@ -1014,6 +1015,21 @@ def api_admin_status():
         'admin_seconds_left': admin_seconds_left(),
         'admin_timeout_seconds': int(ADMIN_TIMEOUT_SECONDS),
     })
+
+
+@app.route('/api/admin/notifications')
+def api_admin_notifications():
+    """🔔 관리자 전용 알림 — 실제 기록·캐시에서 모은 지금 확인이 필요한 알림 목록 (관리자만).
+    비로그인은 로그인 관문이 401 login_required, 로그인한 비관리자는 403 admin_required."""
+    if not is_authenticated():
+        return jsonify({'error': 'Unauthorized'}), 403
+    if not is_admin():
+        return _admin_required()
+    try:
+        items = admin_notifications.collect()
+    except Exception:
+        items = []
+    return jsonify({'ok': True, 'notifications': items, 'count': len(items)})
 
 
 @app.route('/api/admin/users', methods=['GET'])
