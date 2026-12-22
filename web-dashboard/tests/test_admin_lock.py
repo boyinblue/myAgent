@@ -53,7 +53,7 @@ VOICE_UPLOAD_ENDPOINTS = {"/api/voice/upload"}
 def _concrete(path):
     """URL 규칙을 실제 경로로 (photo_id·file_id·event_id 등은 1, day 는 DAY)."""
     path = re.sub(r"<(?:int:)?photo_id>", "1", path)
-    path = re.sub(r"<int:(?:file_id|event_id|post_id|user_id|person_id|face_id|rule_id|cluster_id)>", "1", path)
+    path = re.sub(r"<int:(?:file_id|event_id|post_id|user_id|person_id|face_id|rule_id|cluster_id|log_id|weight_id|workout_id)>", "1", path)
     path = re.sub(r"<(?:int:)?voice_id>", "1", path)
     path = re.sub(r"<day>", DAY, path)
     return path
@@ -180,6 +180,13 @@ class AdminLockTest(unittest.TestCase):
                   and not rule.startswith("/api/phone/")}
         for must in (
             "/api/day-notes/<day>",
+            "/api/life-logs/daily",
+            "/api/life-logs/daily/<int:log_id>",
+            "/api/life-logs/weight",
+            "/api/life-logs/weight/<int:weight_id>",
+            "/api/life-logs/workout",
+            "/api/life-logs/workout/<int:workout_id>",
+            "/api/life-logs/chat/<day>",
             "/api/photos/day-tags/<day>",
             "/api/photos/day-summary/<day>",
             "/api/photos/<int:photo_id>/like",

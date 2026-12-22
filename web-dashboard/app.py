@@ -708,6 +708,8 @@ from daily_memory import register_daily_memory_routes  # 🎬 매일 오전 8시
 register_daily_memory_routes(app, is_authenticated, is_admin, allowed_tags=current_allowed_tags)
 from day_links import register_day_link_routes  # 📝 블로그 사진 ↔ 로컬 사진 pHash 날짜 매칭·날짜별 글 링크 API
 register_day_link_routes(app, is_authenticated, is_admin)
+from life_logs_api import register_life_log_routes  # 📋 날짜별 로그·몸무게·운동·꼬몽 대화 히스토리 API (관리자 전용)
+register_life_log_routes(app, is_authenticated, is_admin)
 from external_access import register_external_access  # 🌐 외부 접속 알림 기록·관리자 설정 API
 register_external_access(app, is_authenticated, is_admin)
 import access_log  # 🕘 외부 접속 시도 이력 조회·비우기 API (관리자 전용)
