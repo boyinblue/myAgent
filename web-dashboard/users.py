@@ -11,6 +11,7 @@
 """
 
 import hmac
+import json
 import os
 import re
 import sqlite3
@@ -29,6 +30,10 @@ USERNAME_RE = re.compile(r'^[a-z0-9._-]{2,32}$')
 VALID_ROLES = ('admin', 'user')
 MIN_PASSWORD_LENGTH = 6
 MAX_DISPLAY_NAME_LENGTH = 64
+# 사용자별 허용 사진 태그 — 비어 있으면 제한 없음(기존 동작), 관리자(role == 'admin')는 항상 전체 열람
+MAX_ALLOWED_TAGS = 100
+MAX_TAG_LENGTH = 64
+_UNSET = object()
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -40,7 +45,8 @@ CREATE TABLE IF NOT EXISTS users (
     is_active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    last_login_at TEXT
+    last_login_at TEXT,
+    allowed_tags TEXT NOT NULL DEFAULT '[]'
 )
 """
 
@@ -98,6 +104,10 @@ def _connect(db_path: Path, create: bool = True):
         conn.row_factory = sqlite3.Row
         try:
             conn.execute(_SCHEMA)
+            # 기존 users.db 자동 마이그레이션: allowed_tags 컬럼이 없으면 추가합니다 (기본 '[]' = 제한 없음)
+            cols = {r[1] for r in conn.execute('PRAGMA table_info(users)')}
+            if 'allowed_tags' not in cols:
+                conn.execute("ALTER TABLE users ADD COLUMN allowed_tags TEXT NOT NULL DEFAULT '[]'")
             conn.commit()
         except sqlite3.Error:
             conn.close()
@@ -151,8 +161,62 @@ def _validate_password(password) -> str:
     return value
 
 
+def normalize_allowed_tags(raw) -> list:
+    """허용 사진 태그 정규화 — 트림, 빈 값·중복 제거(대소문자 무시), 순서 유지.
+    리스트나 쉼표로 구분된 문자열을 받습니다. None/빈 값은 [] (제한 없음)."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        items = raw.split(',')
+    elif isinstance(raw, (list, tuple)):
+        items = list(raw)
+    else:
+        raise ValueError('허용 사진 태그는 태그 목록이나 쉼표로 구분된 문자열이어야 합니다.')
+    out = []
+    seen = set()
+    for item in items:
+        if item is None:
+            continue
+        value = str(item).replace('\x00', '').strip()
+        if not value:
+            continue
+        if len(value) > MAX_TAG_LENGTH:
+            raise ValueError(f'태그는 {MAX_TAG_LENGTH}자 이하여야 합니다: {value[:20]}…')
+        key = value.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(value)
+        if len(out) > MAX_ALLOWED_TAGS:
+            raise ValueError(f'허용 태그는 {MAX_ALLOWED_TAGS}개까지 설정할 수 있습니다.')
+    return out
+
+
+def _parse_allowed_tags(raw) -> list:
+    """DB 의 allowed_tags(JSON 문자열) → 리스트. 잘못된 값은 빈 목록으로 봅니다."""
+    if raw is None or raw == '':
+        return []
+    if isinstance(raw, (list, tuple)):
+        return normalize_allowed_tags(raw)
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    try:
+        return normalize_allowed_tags(parsed)
+    except ValueError:
+        return []
+
+
+def _dump_allowed_tags(raw) -> str:
+    return json.dumps(normalize_allowed_tags(raw), ensure_ascii=False)
+
+
 def _public_user(row) -> dict:
     """DB row → 안전한 딕셔너리 (password_hash 없음)."""
+    keys = row.keys() if hasattr(row, 'keys') else []
     return {
         'id': row['id'],
         'username': row['username'],
@@ -162,6 +226,7 @@ def _public_user(row) -> dict:
         'created_at': row['created_at'],
         'updated_at': row['updated_at'],
         'last_login_at': row['last_login_at'],
+        'allowed_tags': _parse_allowed_tags(row['allowed_tags']) if 'allowed_tags' in keys else [],
         'source': 'db',
     }
 
@@ -172,7 +237,7 @@ def list_users(db_path=None) -> list:
         conn = _connect(path, create=True)
         try:
             rows = conn.execute(
-                'SELECT id, username, display_name, role, is_active, created_at, updated_at, last_login_at '
+                'SELECT id, username, display_name, role, is_active, created_at, updated_at, last_login_at, allowed_tags '
                 'FROM users ORDER BY id ASC'
             ).fetchall()
         finally:
@@ -186,7 +251,7 @@ def get_user(user_id, db_path=None):
         conn = _connect(path, create=True)
         try:
             row = conn.execute(
-                'SELECT id, username, display_name, role, is_active, created_at, updated_at, last_login_at '
+                'SELECT id, username, display_name, role, is_active, created_at, updated_at, last_login_at, allowed_tags '
                 'FROM users WHERE id = ?', (int(user_id),)
             ).fetchone()
         finally:
@@ -196,9 +261,26 @@ def get_user(user_id, db_path=None):
 
 def _get_user_row(conn, user_id):
     return conn.execute(
-        'SELECT id, username, display_name, role, is_active, created_at, updated_at, last_login_at '
+        'SELECT id, username, display_name, role, is_active, created_at, updated_at, last_login_at, allowed_tags '
         'FROM users WHERE id = ?', (int(user_id),)
     ).fetchone()
+
+
+def get_allowed_tags(user_id, db_path=None) -> list:
+    """지금 DB에 저장된 사용자(비관리자 포함)의 허용 사진 태그를 매번 새로 읽습니다.
+    관리자·없는 계정·미설정은 [] (제한 없음). 로그인 세션에 캐시하지 않아 변경이 다음 요청에 바로 반영됩니다."""
+    if user_id is None:
+        return []
+    path = resolve_db_path(db_path)
+    with _db_lock:
+        conn = _connect(path, create=True)
+        try:
+            row = conn.execute('SELECT allowed_tags FROM users WHERE id = ?', (int(user_id),)).fetchone()
+        finally:
+            conn.close()
+    if row is None:
+        return []
+    return _parse_allowed_tags(row['allowed_tags'])
 
 
 def has_active_admin(db_path=None) -> bool:
@@ -235,11 +317,12 @@ def _active_admin_count(conn, exclude_id=None) -> int:
     return int(row['n']) if row else 0
 
 
-def create_user(username, password, display_name='', role='user', db_path=None) -> dict:
+def create_user(username, password, display_name='', role='user', db_path=None, allowed_tags=None) -> dict:
     username = _normalize_username(username)
     password = _validate_password(password)
     display_name = _normalize_display_name(display_name)
     role = _validate_role(role)
+    allowed_json = _dump_allowed_tags(allowed_tags)
     now = _now_iso()
     password_hash = generate_password_hash(password)
     path = resolve_db_path(db_path)
@@ -250,9 +333,9 @@ def create_user(username, password, display_name='', role='user', db_path=None) 
             if existing:
                 raise ValueError('이미 사용 중인 아이디입니다.')
             cur = conn.execute(
-                'INSERT INTO users (username, display_name, password_hash, role, is_active, created_at, updated_at) '
-                'VALUES (?, ?, ?, ?, 1, ?, ?)',
-                (username, display_name, password_hash, role, now, now)
+                'INSERT INTO users (username, display_name, password_hash, role, is_active, created_at, updated_at, allowed_tags) '
+                'VALUES (?, ?, ?, ?, 1, ?, ?, ?)',
+                (username, display_name, password_hash, role, now, now, allowed_json)
             )
             conn.commit()
             row = _get_user_row(conn, cur.lastrowid)
@@ -261,7 +344,8 @@ def create_user(username, password, display_name='', role='user', db_path=None) 
     return _public_user(row)
 
 
-def update_user(user_id, display_name=None, role=None, is_active=None, password=None, db_path=None) -> dict:
+def update_user(user_id, display_name=None, role=None, is_active=None, password=None, db_path=None,
+                allowed_tags=_UNSET) -> dict:
     path = resolve_db_path(db_path)
     with _db_lock:
         conn = _connect(path, create=True)
@@ -272,6 +356,9 @@ def update_user(user_id, display_name=None, role=None, is_active=None, password=
             new_display_name = row['display_name'] if display_name is None else _normalize_display_name(display_name)
             new_role = row['role'] if role is None else _validate_role(role)
             new_active = int(bool(row['is_active'])) if is_active is None else (1 if is_active else 0)
+            new_allowed_json = None
+            if allowed_tags is not _UNSET:
+                new_allowed_json = _dump_allowed_tags(allowed_tags)
             new_password_hash = None
             if password is not None and password != '':
                 new_password_hash = generate_password_hash(_validate_password(password))
@@ -280,17 +367,15 @@ def update_user(user_id, display_name=None, role=None, is_active=None, password=
                 if _active_admin_count(conn, exclude_id=row['id']) == 0 and not env_admin_configured():
                     raise ValueError('마지막 관리자 계정은 일반 계정으로 바꾸거나 비활성화할 수 없습니다.')
             now = _now_iso()
+            updates = ['display_name = ?', 'role = ?', 'is_active = ?', 'updated_at = ?']
+            values = [new_display_name, new_role, new_active, now]
             if new_password_hash is not None:
-                conn.execute(
-                    'UPDATE users SET display_name = ?, role = ?, is_active = ?, password_hash = ?, updated_at = ? '
-                    'WHERE id = ?',
-                    (new_display_name, new_role, new_active, new_password_hash, now, int(user_id))
-                )
-            else:
-                conn.execute(
-                    'UPDATE users SET display_name = ?, role = ?, is_active = ?, updated_at = ? WHERE id = ?',
-                    (new_display_name, new_role, new_active, now, int(user_id))
-                )
+                updates.append('password_hash = ?')
+                values.append(new_password_hash)
+            if new_allowed_json is not None:
+                updates.append('allowed_tags = ?')
+                values.append(new_allowed_json)
+            conn.execute(f"UPDATE users SET {', '.join(updates)} WHERE id = ?", values + [int(user_id)])
             conn.commit()
             row = _get_user_row(conn, user_id)
         finally:

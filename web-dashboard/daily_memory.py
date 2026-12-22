@@ -119,7 +119,7 @@ FALLBACK_FONT_CANDIDATES = (
 )
 
 bp = Blueprint("daily_memory", __name__)
-_auth = {"is_authenticated": lambda: False, "is_admin": lambda: False}
+_auth = {"is_authenticated": lambda: False, "is_admin": lambda: False, "allowed_tags": lambda: []}
 
 _meta_lock = threading.RLock()          # meta·state 보호
 _generation_lock = threading.Lock()     # 한 번에 하나만 생성
@@ -1050,6 +1050,20 @@ def _require_login():
         return _unauthorized()
     if request.method not in ("GET", "HEAD") and not _auth["is_admin"]():
         return _admin_required()
+    # 🔖 허용 사진 태그가 설정된 비관리자에게는 전체 사진으로 만드는 'N년 전 오늘' 영상을 보여 주지 않습니다
+    # (사진 열람 제한을 우회해 영상으로 다른 사진을 보게 되는 것을 막습니다)
+    if request.method in ("GET", "HEAD") and not _auth["is_admin"]() and _allowed_tags_restricted():
+        return jsonify({"error": "허용 사진 태그가 설정된 계정은 오늘의 추억 영상을 볼 수 없습니다",
+                        "code": "tag_restricted", "allowed_tags_only": True}), 403
+    return None
+
+
+def _allowed_tags_restricted() -> bool:
+    try:
+        raw = _auth.get("allowed_tags", lambda: [])() or []
+    except Exception:
+        return True   # 확인하지 못하면 막습니다
+    return any(str(t or "").strip() for t in raw)
 
 
 @bp.route("/api/daily-memory/status", methods=["GET"])
@@ -1080,9 +1094,10 @@ def api_daily_memory_generate():
     return jsonify(payload), (202 if result.get("started") else 200)
 
 
-def register_daily_memory_routes(app, is_authenticated, is_admin):
+def register_daily_memory_routes(app, is_authenticated, is_admin, allowed_tags=None):
     """Blueprint 를 붙이고 백그라운드 워처(매일 08:00)를 시작합니다."""
     _auth["is_authenticated"] = is_authenticated
     _auth["is_admin"] = is_admin
+    _auth["allowed_tags"] = allowed_tags or (lambda: [])
     app.register_blueprint(bp)
     start_watcher(app)

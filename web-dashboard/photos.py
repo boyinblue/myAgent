@@ -44,7 +44,8 @@ THUMB_SIZES = pix.THUMB_SIZES
 PER_PAGE_MAX = 200
 
 bp = Blueprint("photos", __name__)
-_auth = {"is_authenticated": lambda: False, "is_admin": lambda: False, "sensitive_unlocked": lambda: False}
+_auth = {"is_authenticated": lambda: False, "is_admin": lambda: False, "sensitive_unlocked": lambda: False,
+         "allowed_tags": lambda: []}
 _mount_cache = {}
 _mount_lock = threading.Lock()
 _similar_cache = {}
@@ -122,10 +123,11 @@ LOW_PRIORITY_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha
 _PERSON_TAG_SQL_LIST = ",".join("'" + t.replace("'", "''") + "'" for t in sorted(photo_ai.PERSON_TAGS))
 
 
-def register_photo_routes(app, is_authenticated, is_admin, sensitive_unlocked):
+def register_photo_routes(app, is_authenticated, is_admin, sensitive_unlocked, allowed_tags=None):
     _auth["sensitive_unlocked"] = sensitive_unlocked
     _auth["is_authenticated"] = is_authenticated
     _auth["is_admin"] = is_admin
+    _auth["allowed_tags"] = allowed_tags or (lambda: [])
     app.register_blueprint(bp)
 
 
@@ -284,7 +286,7 @@ def _admin_required():
 def _show_sensitive():
     """민감 사진 함께 보기 (관리자 전용). 2차 비밀번호는 없어졌고 관리자 로그인(is_admin)만 있으면 됩니다.
     show_sensitive=1 이나 민감 사진만 보기(sensitive_only=1)·조건 필터(has=sensitive) 요청이면 포함합니다."""
-    if not _auth["is_admin"]() or not has_request_context():
+    if not has_request_context() or not _auth["is_admin"]():
         return False
     return (request.args.get("show_sensitive") == "1"
             or request.args.get("sensitive_only") == "1"
@@ -363,23 +365,62 @@ def _sensitive_forbidden():
     return None
 
 
+def _search_tags():
+    """이번 요청에서 비관리자에게 허용된 사진 태그 목록. 관리자이거나 제한이 없으면 [] (기존 동작 유지).
+    관리자(role=admin)는 allowed_tags 가 저장돼 있어도 항상 전체 열람입니다."""
+    if not has_request_context():
+        return []
+    try:
+        if _auth["is_admin"]():
+            return []
+        raw = _auth.get("allowed_tags", lambda: [])() or []
+    except Exception:
+        # 허용 태그를 확인하지 못하면 아무 사진도 보여 주지 않는 쪽으로 막습니다
+        return ["\x00allowed_tags_unavailable\x00"]
+    out = []
+    for t in raw:
+        value = str(t or "").replace("\x00", "").strip().lower()
+        if value and value not in out:
+            out.append(value)
+    return out
+
+
+def _allowed_tags_sql(alias="p"):
+    """비관리자에게 허용 사진 태그가 설정돼 있으면, 그 태그가 하나 이상 붙은 사진만 허용하는 EXISTS 조건.
+    비어 있으면 '' (제한 없음 — 예전과 같은 전체 열람). 태그는 정규화·이스케이프된 SQL 문자열 리터럴로 넣습니다."""
+    tags = _search_tags()
+    if not tags:
+        return ""
+    literals = ",".join("'" + t.replace("'", "''") + "'" for t in tags)
+    return (f"EXISTS (SELECT 1 FROM photo_tags pt WHERE pt.sha256 = {alias}.sha256 "
+            f"AND LOWER(pt.tag) IN ({literals}))")
+
+
 def _visibility_clause():
-    """이번 요청에서 볼 수 있는 사진 조건: 민감 사진(잠금 풀렸을 때만) + 숨김 사진(관리자가 명시했을 때만)."""
+    """이번 요청에서 볼 수 있는 사진 조건: 민감 사진(잠금 풀렸을 때만) + 숨김 사진(관리자가 명시했을 때만)
+    + 비관리자의 허용 사진 태그(allowed_tags)."""
     clauses = []
     if not _show_sensitive():
         clauses.append(f"NOT {SENSITIVE_SQL}")
     clauses.append(_hidden_vis_sql())
+    allowed = _allowed_tags_sql("p")
+    if allowed:
+        clauses.append(allowed)
     return " AND ".join(clauses)
 
 
 def _vis_join_clause(alias="fl"):
     """photo_flags 를 LEFT JOIN(alias) 한 쿼리에서 쓰는 가시성 조건 — 상관 EXISTS 대신 조인으로
-    같은 결과를 적은 비용으로 구합니다(커버링 인덱스 idx_photo_flags_cov 사용)."""
+    같은 결과를 적은 비용으로 구합니다(커버링 인덱스 idx_photo_flags_cov 사용).
+    비관리자 허용 태그 제한도 같은 위치에 강제합니다."""
     clauses = []
     if not _show_sensitive():
         clauses.append(f"COALESCE({alias}.sensitive, 0) = 0")
     if not _hidden_visible():
         clauses.append(f"COALESCE({alias}.hidden, 0) = 0")
+    allowed = _allowed_tags_sql("p")
+    if allowed:
+        clauses.append(allowed)
     return " AND ".join(clauses) or "1=1"
 
 
@@ -751,7 +792,7 @@ def monthly_photo_counts():
     try:
         return {r["ym"]: r["count"] for r in conn.execute(
             f"""SELECT substr(p.taken_at, 1, 7) AS ym, COUNT(*) AS count FROM photos p
-                WHERE p.taken_at IS NOT NULL AND NOT {SENSITIVE_SQL} AND NOT {HIDDEN_SQL} AND COALESCE(p.media_type, 'image') = 'image'
+                WHERE p.taken_at IS NOT NULL AND {_visibility_clause()} AND COALESCE(p.media_type, 'image') = 'image'
                   AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
                 GROUP BY ym""")}
     except sqlite3.Error:
@@ -772,7 +813,7 @@ def photos_on_this_day(today):
         seed = int(today.strftime("%Y%m%d"))  # 하루 동안은 같은 사진이 나오게
         years = {}
         for r in conn.execute(
-                f"""{SUMMARY_SELECT} WHERE substr(p.taken_at, 6, 5) = ? AND substr(p.taken_at, 1, 4) < ? AND NOT {SENSITIVE_SQL} AND NOT {HIDDEN_SQL}
+                f"""{SUMMARY_SELECT} WHERE substr(p.taken_at, 6, 5) = ? AND substr(p.taken_at, 1, 4) < ? AND {_visibility_clause()}
                     AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
                     ORDER BY liked DESC, {LOW_PRIORITY_SQL} ASC, shuffle_key(p.id, {seed})""",
                 (today.strftime("%m-%d"), today.strftime("%Y"))):
@@ -923,11 +964,7 @@ def _compute_tag_weights(conn):
     """태그별 베이지안 평균 weight: (tag_clicks + C * global_ctr) / (tag_views + C).
     tag_clicks = 해당 태그 사진들의 click_count + 3 * liked - 5 * disliked 합, tag_views = view_count 합."""
     global_ctr = _global_ctr(conn)
-    vis_clauses = []
-    if not _show_sensitive():
-        vis_clauses.append(f"NOT {SENSITIVE_SQL}")
-    vis_clauses.append(_hidden_vis_sql())
-    vis = "".join(f" AND {c}" for c in vis_clauses)
+    vis = _visibility_clause()
     rows = conn.execute(
         f"""SELECT t.tag AS tag,
                    COALESCE(SUM(COALESCE(f.click_count, 0) + {LIKED_BONUS} * COALESCE(f.liked, 0)
@@ -936,7 +973,7 @@ def _compute_tag_weights(conn):
             FROM photo_tags t
             JOIN photos p ON p.sha256 = t.sha256
             LEFT JOIN photo_flags f ON f.sha256 = t.sha256
-            WHERE 1=1{vis}
+            WHERE 1=1 AND {vis}
             GROUP BY t.tag""").fetchall()
     weights = {r["tag"]: max(0.0, (r["clicks"] + TAG_PRIOR_C * global_ctr) / (r["views"] + TAG_PRIOR_C)) for r in rows}
     return {"global_ctr": global_ctr, "weights": weights}
@@ -1428,7 +1465,7 @@ def api_photo_similar():
         pair_count = conn.execute("SELECT COUNT(*) FROM photo_similar_pairs").fetchone()[0]
         flag_state = conn.execute("SELECT COUNT(*), MAX(updated_at) FROM photo_flags WHERE sensitive = 1").fetchone()
         last_scan = conn.execute("SELECT MAX(last_scan_finished_at) FROM media").fetchone()[0]
-        key = (max_distance, show, _hidden_vis_sql(), pair_count, tuple(flag_state), last_scan)
+        key = (max_distance, show, _hidden_vis_sql(), _allowed_tags_sql("p"), pair_count, tuple(flag_state), last_scan)
         groups = _similar_cache.get(key)
         if groups is None:
             allowed = {r[0] for r in conn.execute(
@@ -1470,6 +1507,11 @@ def _get_visible_photo(conn, photo_id, allow_sensitive=False):
         return None
     # 🙈 숨김 사진은 관리자만 열 수 있습니다 (2차 민감 비밀번호는 필요 없습니다). 비관리자에게는 없는 사진(404)입니다
     if row["hidden"] and not _auth["is_admin"]():
+        return None
+    # 🔖 비관리자에게 허용 사진 태그가 설정돼 있으면, 그 태그가 붙은 사진만 열 수 있습니다 (아니면 404)
+    allowed = _allowed_tags_sql("p")
+    if allowed and not conn.execute(
+            f"SELECT 1 FROM photos p WHERE p.id = ? AND {allowed} LIMIT 1", (photo_id,)).fetchone():
         return None
     return row
 
@@ -2168,8 +2210,10 @@ def api_photo_day_hidden_count():
         # 관리자는 민감 사진도 셈에 넣고, 아니면 뺍니다 (민감 사진의 존재는 비관리자에게 보이지 않게)
         sens_clause = "1=1" if _auth["is_admin"]() else f"NOT {SENSITIVE_SQL}"
         live = "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"
+        allowed = _allowed_tags_sql("p")
+        allowed_sql = f" AND {allowed}" if allowed else ""
         base = f"FROM photos p WHERE {pix.PHOTO_DAY_SQL} = ? AND {live}"
-        visible = conn.execute(f"SELECT COUNT(*) {base} AND NOT {HIDDEN_SQL} AND {sens_clause}", (day,)).fetchone()[0]
+        visible = conn.execute(f"SELECT COUNT(*) {base} AND NOT {HIDDEN_SQL} AND {sens_clause}{allowed_sql}", (day,)).fetchone()[0]
         out = {"date": day, "visible_count": visible, "admin": False}
         if _auth["is_admin"]():
             hidden_count = conn.execute(f"SELECT COUNT(*) {base} AND {HIDDEN_SQL} AND {sens_clause}", (day,)).fetchone()[0]
@@ -3666,7 +3710,7 @@ def api_photo_day_tags(day):
             _invalidate_caches()
             applied = with_db_retry(conn, lambda: pix.apply_day_tags(conn, day))
         tags = [r[0] for r in conn.execute("SELECT tag FROM day_tags WHERE date = ? ORDER BY rowid", (day,))]
-        photos = conn.execute(f"SELECT COUNT(*) FROM photos p WHERE {pix.PHOTO_DAY_SQL} = ?", (day,)).fetchone()[0]
+        photos = conn.execute(f"SELECT COUNT(*) FROM photos p WHERE {pix.PHOTO_DAY_SQL} = ? AND {_visibility_clause()}", (day,)).fetchone()[0]
         return jsonify({"date": day, "tags": tags, "photos": photos, "applied": applied})
     finally:
         conn.close()
@@ -3721,6 +3765,8 @@ def api_photo_day_summary(day):
         # day_summaries 표는 _db() 의 스키마 확인에서 이미 보장됩니다 (조회(GET)에서 불필요한 DDL/쓰기를 하지 않음)
         rows = _day_summary_photos(conn, day)
         current = len(rows)
+        # 허용 태그 제한이 있는 비관리자에게는 그날 전체 사진 기준으로 저장된 요약 원문을 내려 주지 않습니다
+        restricted = bool(_allowed_tags_sql("p"))
         if request.method == "POST":
             if not rows:
                 return jsonify({"error": "이 날은 요약할 사진이 없습니다"}), 400
@@ -3744,7 +3790,7 @@ def api_photo_day_summary(day):
                "updated_at": None, "model": None, "stale": False}
         row = conn.execute("SELECT date, summary, photo_count, updated_at, model FROM day_summaries WHERE date = ?",
                            (day,)).fetchone()
-        if row:
+        if row and not restricted:
             out.update(summary=row["summary"], photo_count=row["photo_count"], updated_at=row["updated_at"],
                        model=row["model"], stale=row["photo_count"] != current)
         return jsonify(out)
@@ -3756,7 +3802,10 @@ DAY_SUMMARY_MAX_PHOTOS = 60   # 요약 프롬프트에 넣을 사진 기록 최�
 
 
 def _day_summary_photos(conn, day):
-    """하루 요약의 재료: 그날 사진들의 시각·설명·태그·위치·파일 이름. 민감 사진(SENSITIVE_SQL)은 언제나 빠집니다."""
+    """하루 요약의 재료: 그날 사진들의 시각·설명·태그·위치·파일 이름. 민감 사진(SENSITIVE_SQL)은 언제나 빠집니다.
+    비관리자에게 허용 사진 태그가 설정돼 있으면 그 태그가 붙은 사진만 재료로 씁니다."""
+    allowed = _allowed_tags_sql("p")
+    allowed_sql = f" AND {allowed}" if allowed else ""
     return conn.execute(
         f"""SELECT p.id, p.taken_at, COALESCE(p.media_type, 'image') AS media_type,
                    (SELECT a.caption FROM photo_ai a WHERE a.sha256 = p.sha256) AS caption,
@@ -3765,7 +3814,7 @@ def _day_summary_photos(conn, day):
                    (SELECT f.file_name FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0
                      ORDER BY f.id LIMIT 1) AS file_name
             FROM photos p
-            WHERE {pix.PHOTO_DAY_SQL} = ? AND NOT {SENSITIVE_SQL} AND {_hidden_vis_sql()}
+            WHERE {pix.PHOTO_DAY_SQL} = ? AND NOT {SENSITIVE_SQL} AND {_hidden_vis_sql()}{allowed_sql}
               AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
             ORDER BY p.taken_at IS NULL, p.taken_at, p.id""", (day,)).fetchall()
 

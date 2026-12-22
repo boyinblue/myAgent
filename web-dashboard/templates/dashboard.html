@@ -100,6 +100,13 @@
     .user-pw-form button { padding: 7px 12px; font-size: 12.5px; border-radius: 8px; border: none; background: #4f46e5; color: #fff; cursor: pointer; }
     .user-pw-form button.cancel { background: #e2e8f0; color: #334155; }
     .user-admin-empty { color: #94a3b8; font-size: 13px; padding: 6px 2px; }
+    /* 👥 사용자별 허용 사진 태그 (allowed_tags) — 비면 전체 열람, 관리자는 항상 전체 열람 */
+    .user-photo-tags { margin-top: 8px; padding-top: 8px; border-top: 1px dashed #e2e8f0; }
+    .user-photo-tags-status { font-size: 12.5px; color: #475569; }
+    .user-photo-tags-status b { color: #0f172a; }
+    .user-tags-form { margin-top: 5px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .user-tags-form input[type="text"] { flex: 1 1 200px; min-width: 0; padding: 7px 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; background: #fff; }
+    .user-tags-form button { padding: 7px 12px; font-size: 12.5px; border-radius: 8px; border: none; background: #4f46e5; color: #fff; cursor: pointer; }
     /* Settings 탭: 📊 Gemini API 사용 히스토리 (관리자 전용) */
     .gemini-usage-panel { margin: 10px 30px 12px; border: 1px solid var(--border-subtle); border-radius: var(--radius-card); padding: 10px 14px; background: #f8fafc; }
     .gemini-usage-panel > summary { cursor: pointer; font-weight: 700; font-size: 14px; color: #0f172a; list-style: none; display: flex; align-items: center; gap: 6px; }
@@ -2267,6 +2274,7 @@
       .voc-field input, .voc-field select, .voc-field textarea { font-size: 16px; }   /* iOS 는 16px 미만 입력칸에 포커스하면 화면을 확대합니다 */
       .voc-config-grid input[type="text"], .voc-config-grid input[type="password"] { font-size: 16px; }
       .user-admin-panel { padding: 10px; }
+      .user-tags-form input[type="text"] { font-size: 16px; }   /* iOS 는 16px 미만 입력칸에 포커스하면 화면을 확대합니다 */
       .user-create-form input, .user-create-form select { flex: 1 1 100%; }
       .user-create-form button { flex: 1 1 100%; }
       .user-row-actions button { flex: 1 1 auto; }
@@ -3954,9 +3962,11 @@
         : '<span class="user-tag">DB</span>';
       let actions;
       let pwForm = '';
+      let photoTags = '';
       if (isEnv) {
         actions = '<button type="button" disabled title="환경변수 관리자의 비밀번호는 서버 환경변수에서만 바꿀 수 있습니다">비밀번호 변경 불가</button>'
           + '<button type="button" disabled title="환경변수 관리자는 삭제할 수 없습니다">삭제 불가</button>';
+        photoTags = '<div class="user-photo-tags"><div class="user-photo-tags-status">허용 사진 태그: <b>전체 열람</b></div></div>';
       } else {
         const id = Number(u.id);
         const nextRole = u.role === 'admin' ? 'user' : 'admin';
@@ -3969,12 +3979,28 @@
           <button type="submit">저장</button>
           <button type="button" class="cancel" onclick="hideUserPasswordForm(${id})">취소</button>
         </form>`;
+        if (u.role === 'admin') {
+          // 관리자는 allowed_tags 와 상관없이 항상 전체 사진을 볼 수 있습니다
+          photoTags = '<div class="user-photo-tags"><div class="user-photo-tags-status">허용 사진 태그: <b>전체 열람 (관리자)</b></div></div>';
+        } else {
+          const allowedTags = Array.isArray(u.allowed_tags) ? u.allowed_tags : [];
+          const tagsJoined = allowedTags.join(', ');
+          const status = allowedTags.length ? `허용: ${escapeHtml(tagsJoined)}` : '전체 열람';
+          photoTags = `<div class="user-photo-tags">
+            <div class="user-photo-tags-status">허용 사진 태그: <b>${status}</b></div>
+            <form class="user-tags-form" autocomplete="off" onsubmit="submitUserPhotoTags(event, ${id})">
+              <input type="text" id="userPhotoTagsInput-${id}" value="${escapeHtml(tagsJoined)}" placeholder="쉼표 구분 예: 선우, 가족 (비우면 전체 열람)" aria-label="허용 사진 태그" autocomplete="off" spellcheck="false">
+              <button type="submit">저장</button>
+            </form>
+          </div>`;
+        }
       }
       return `<div class="user-row" data-user-id="${isEnv ? 'env' : Number(u.id)}">
         <div class="user-row-main"><b>${escapeHtml(u.username)}</b>${name}
           <span class="user-tag ${u.role === 'admin' ? 'role-admin' : ''}">${roleLabel}</span>
           <span class="user-tag ${u.is_active ? 'active' : 'inactive'}">${activeLabel}</span>${sourceTag}</div>
         <div class="user-row-meta">${last}</div>
+        ${photoTags}
         <div class="user-row-actions">${actions}</div>${pwForm}
       </div>`;
     }).join('');
@@ -4024,6 +4050,26 @@
     if (password.length < 6) { setUserAdminNote('비밀번호는 6자 이상이어야 합니다.', true); return; }
     const ok = await userPatch(id, { password: password }, '비밀번호를 바꿨습니다.');
     if (ok) hideUserPasswordForm(id);
+  }
+  async function submitUserPhotoTags(event, id) {
+    event.preventDefault();
+    const input = document.getElementById(`userPhotoTagsInput-${id}`);
+    if (!input) return;
+    const tags = input.value.split(',').map((t) => t.trim()).filter(Boolean);
+    try {
+      const resp = await fetch(`/api/admin/users/${id}/photo-tags`, {
+        method: 'PUT', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ allowed_tags: tags })
+      });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      setUserAdminNote(tags.length
+        ? `허용 사진 태그를 저장했습니다: ${tags.join(', ')}`
+        : '허용 사진 태그 제한을 풀었습니다 (전체 열람).');
+      await loadUsers();
+    } catch (e) {
+      setUserAdminNote(e.message, true);
+    }
   }
   async function deleteUserAccount(id) {
     if (!confirm('이 계정을 삭제할까요? 되돌릴 수 없습니다.')) return;

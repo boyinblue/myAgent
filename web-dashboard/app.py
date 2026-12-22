@@ -645,9 +645,22 @@ def sensitive_seconds_left() -> int:
 
 import users  # 사용자 계정 저장소 (credentials/users.db · 비밀번호는 단방향 해시만)
 
+
+def current_allowed_tags():
+    """지금 로그인한 사용자의 허용 사진 태그 목록. 관리자·환경변수 관리자·미설정은 [] (제한 없음).
+    세션에 담아 두지 않고 매 요청 users.db 에서 새로 읽어, 관리자가 바꾸면 재로그인 없이 다음 요청부터 바로 적용됩니다."""
+    if is_admin():
+        return []
+    uid = session.get('user_id')
+    if uid is None:
+        return []
+    return users.get_allowed_tags(uid)
+
+
 from photos import register_photo_routes, monthly_photo_counts  # 사진 탭 API
 # 민감 사진 권한은 관리자(is_admin) 하나만 봅니다 — 2차 비밀번호 잠금 해제 함수도 같은 is_admin 을 넘깁니다.
-register_photo_routes(app, is_authenticated, is_admin, is_admin)
+# allowed_tags: 비관리자에게 허용된 사진 태그만 보여 주도록 photos.py 가 모든 조회·파일 경로에서 강제합니다.
+register_photo_routes(app, is_authenticated, is_admin, is_admin, allowed_tags=current_allowed_tags)
 import photos as _photos  # noqa: E402
 from phone_upload import register_phone_routes  # 아이폰 앱 사진 업로드 API
 register_phone_routes(app, start_scan=_photos._start_scan, scan_running=_photos.pix.scan_running)
@@ -674,7 +687,7 @@ register_voice_routes(app, is_authenticated, is_admin)
 # Settings 탭 Health Check 🌡️ 라즈베리파이 온도·쓰로틀 그래프 API (읽기 전용)
 pi_metrics.register_pi_metrics_routes(app, is_authenticated)
 from daily_memory import register_daily_memory_routes  # 🎬 매일 오전 8시 N년 전 오늘 추억 영상(ffmpeg, 임시 저장) API
-register_daily_memory_routes(app, is_authenticated, is_admin)
+register_daily_memory_routes(app, is_authenticated, is_admin, allowed_tags=current_allowed_tags)
 from day_links import register_day_link_routes  # 📝 블로그 사진 ↔ 로컬 사진 pHash 날짜 매칭·날짜별 글 링크 API
 register_day_link_routes(app, is_authenticated, is_admin)
 from external_access import register_external_access  # 🌐 외부 접속 알림 기록·관리자 설정 API
@@ -891,6 +904,7 @@ def api_admin_users_list():
             'created_at': None,
             'updated_at': None,
             'last_login_at': None,
+            'allowed_tags': [],
             'source': 'env',
             'readonly_password': True,
         })
@@ -907,6 +921,7 @@ def api_admin_users_create():
             body.get('username'), body.get('password'),
             display_name=body.get('display_name', ''),
             role=body.get('role', 'user'),
+            allowed_tags=body.get('allowed_tags') if 'allowed_tags' in body else None,
         )
     except ValueError as exc:
         return jsonify({'error': str(exc)}), 400
@@ -925,12 +940,32 @@ def api_admin_users_update(user_id):
             role=body.get('role') if 'role' in body else None,
             is_active=body.get('is_active') if 'is_active' in body else None,
             password=body.get('password') if 'password' in body else None,
+            allowed_tags=body.get('allowed_tags') if 'allowed_tags' in body else users._UNSET,
         )
     except ValueError as exc:
         return jsonify({'error': str(exc)}), 400
     if updated is None:
         return jsonify({'error': '계정을 찾을 수 없습니다.'}), 404
     return jsonify({'user': updated})
+
+
+@app.route('/api/admin/users/<int:user_id>/photo-tags', methods=['PUT'])
+def api_admin_users_photo_tags(user_id):
+    """사용자별 허용 사진 태그 설정 (관리자 전용). body: {allowed_tags: ["선우", "가족"]} 또는 "선우, 가족".
+    빈 목록·빈 문자열이면 제한 해제(전체 열람). 저장하면 로그인 세션에 캐시하지 않으므로 다음 요청부터 바로 적용됩니다."""
+    if denied := require_admin():
+        return denied
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict) or ('allowed_tags' not in body and 'tags' not in body):
+        return jsonify({'error': 'allowed_tags 값이 필요합니다.'}), 400
+    raw = body.get('allowed_tags') if 'allowed_tags' in body else body.get('tags')
+    try:
+        updated = users.update_user(user_id, allowed_tags=raw)
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+    if updated is None:
+        return jsonify({'error': '계정을 찾을 수 없습니다.'}), 404
+    return jsonify({'ok': True, 'user': updated})
 
 
 @app.route('/api/admin/users/<int:user_id>', methods=['DELETE'])
