@@ -6,7 +6,7 @@
 - delta 계산(CPU % · iowait % · KB/s · MB/s), 첫 샘플 None, 카운터 리셋 None
 - 파티션(mmclk0p1·sda1·nvme0n1p1)과 가상 장치(loop·ram·zram·dm) 중복 집계 제외
 - 예전 저장 JSON(새 필드 없음) 하위 호환(null 채움)
-- Dashboard·Settings 두 탭 배지/미니 그래프 4종·공용 Chart.js 헬퍼 배선
+- Dashboard·Settings 두 탭 배지/미니 그래프(Dashboard 3종 — CPU 그래프에 쓰로틀 통합)·공용 Chart.js 헬퍼 배선
 
 실행: cd web-dashboard && python3 -m unittest tests.test_pi_metrics -v
 """
@@ -270,17 +270,22 @@ class TemplateLayoutTest(unittest.TestCase):
         self.assertIsNotNone(m, f"{name} 함수를 찾지 못했습니다")
         return m.group(0)
 
-    def test_dashboard_card_has_four_mini_charts_and_all_badges(self):
+    def test_dashboard_card_has_three_mini_charts_and_all_badges(self):
         start = TEMPLATE.index('id="tab-dashboard"')
         end = TEMPLATE.index('id="tab-contents"')
         dash = TEMPLATE[start:end]
         card = dash[dash.index('id="homePiMetricsCard"'):dash.index('id="randomList"')]
-        for canvas_id in ("homePiTempCpuChart", "homePiNetChart", "homePiDiskChart", "homePiThrottlePowerChart"):
+        # 별도 쓰로틀·전력 그래프 카드를 빼고 CPU 온도·사용률 그래프에 쓰로틀을 통합해 3종만 그립니다
+        for canvas_id in ("homePiTempCpuChart", "homePiNetChart", "homePiDiskChart"):
             self.assertIn(f'<canvas id="{canvas_id}"></canvas>', card, canvas_id)
-        for label in ("CPU 온도 (°C) · 사용률 (%)", "네트워크 대역폭 (RX / TX KB/s)",
-                      "디스크 I/O (Read / Write MB/s)", "쓰로틀 · 전력 (W · V)"):
+        self.assertNotIn("homePiThrottlePowerChart", TEMPLATE)
+        for label in ("CPU 온도 (°C) · 사용률 (%) · 쓰로틀", "네트워크 대역폭 (RX / TX KB/s)",
+                      "디스크 I/O (Read / Write MB/s)"):
             self.assertIn(label, card, label)
-        for badge_id in ("homePiCpuBadge", "homePiIowaitBadge", "homePiMemBadge", "homePiNetBadge", "homePiDiskBadge"):
+        self.assertNotIn("쓰로틀 · 전력 (W · V)", card)
+        # 통합된 CPU 그래프는 한 줄 전체(넓은 1열)를 씁니다
+        self.assertIn('<div class="pi-chart-block pi-chart-wide">', card)
+        for badge_id in ("homePiCpuBadge", "homePiIowaitBadge", "homePiMemBadge", "homePiNetBadge", "homePiDiskBadge", "homePiThrottleBadge"):
             self.assertIn(f'id="{badge_id}"', card, badge_id)
 
     def test_settings_card_has_new_badges_and_charts(self):
@@ -293,6 +298,9 @@ class TemplateLayoutTest(unittest.TestCase):
     def test_two_column_grid_with_mobile_single_column(self):
         self.assertIn(".pi-charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));", TEMPLATE)
         self.assertIn("@media (max-width: 640px) { .pi-charts { grid-template-columns: 1fr; } }", TEMPLATE)
+        # 메인 대시보드 3종: CPU(쓰로틀 통합)는 wide로 두 칸을 차지하고 네트워크·디스크는 나란히 2열
+        self.assertIn(".pi-chart-wide { grid-column: 1 / -1; }", TEMPLATE)
+        self.assertIn(".home-side .pi-chart-block.pi-chart-wide canvas { max-height: 185px; }", TEMPLATE)
 
     def test_badges_render_new_metrics(self):
         badges = self._fn("renderPiMetricsBadges")
@@ -312,11 +320,18 @@ class TemplateLayoutTest(unittest.TestCase):
         self.assertIn("state[key] = chart;", helper)
         for fn_name in ("piTempChartConfig", "piNetChartConfig", "piDiskChartConfig"):
             self.assertNotIn("new Chart(", self._fn(fn_name), fn_name)
-        configs = self._fn("piThrottlePowerChartConfig")
-        self.assertIn("label: '쓰로틀'", configs)
-        self.assertIn("yAxisID: 'yThr'", configs)
-        self.assertIn("yAxisID: 'yPower'", configs)
-        self.assertIn("yAxisID: 'yVolt'", configs)
+        temp_configs = self._fn("piTempChartConfig")
+        self.assertIn("label: '쓰로틀'", temp_configs)
+        self.assertIn("yAxisID: 'yThr'", temp_configs)
+        self.assertIn("fill: 'origin'", temp_configs)
+        self.assertIn("pointRadius: (ctx) => (ctx.raw === 1 ? 4 : 0)", temp_configs)
+        self.assertIn("scales.yThr = { display: false, min: 0, max: 1 };", temp_configs)
+        self.assertIn("piThrottleText(piChartPoints[ctx.dataIndex])", temp_configs)
+        draw = self._fn("drawPiMetricsCharts")
+        self.assertIn("const tempThr = viewKey === 'home' ? thr : null;", draw)
+        self.assertNotIn("piThrottlePowerChartConfig", TEMPLATE)
+        self.assertIn("yAxisID: 'yPower'", TEMPLATE)
+        self.assertIn("yAxisID: 'yVolt'", TEMPLATE)
 
     def test_new_metrics_are_plotted_in_chart_configs(self):
         temp_cfg = self._fn("piTempChartConfig")

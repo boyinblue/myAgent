@@ -497,7 +497,7 @@ class TemplateWiringTest(unittest.TestCase):
         self.assertIn("if (sameDay) return time;", axis_label)
         self.assertIn("return `${piPad2(at.getMonth() + 1)}-${piPad2(at.getDate())} ${time}`;", axis_label)
         for fn_name in ("piTempChartConfig", "piNetChartConfig", "piDiskChartConfig",
-                        "piThrottleChartConfig", "piPowerChartConfig", "piThrottlePowerChartConfig"):
+                        "piThrottleChartConfig", "piPowerChartConfig"):
             self.assertIn("compact: compact,", self._fn(fn_name), fn_name)
         self.assertNotIn("xTicks: 5", TEMPLATE)
 
@@ -514,7 +514,7 @@ class TemplateWiringTest(unittest.TestCase):
         self.assertIn(".pi-chart-block canvas { max-height: 190px; touch-action: pan-y; }", TEMPLATE)
         self.assertIn(".pi-chart-wide canvas { max-height: 170px; touch-action: pan-y; }", TEMPLATE)
         for fn_name in ("piTempChartConfig", "piNetChartConfig", "piDiskChartConfig",
-                        "piThrottleChartConfig", "piPowerChartConfig", "piThrottlePowerChartConfig"):
+                        "piThrottleChartConfig", "piPowerChartConfig"):
             self.assertIn("piBaseChartOptions({", self._fn(fn_name), fn_name)
 
     def test_pi_load_fetches_endpoint_and_fills_badges(self):
@@ -572,9 +572,11 @@ class DashboardPiMetricsCardTest(unittest.TestCase):
             self.assertIn(f'id="{element_id}"', dash, element_id)
         self.assertIn("openPiMetricsDetails()", dash)
         self.assertIn("자세히 (그래프) → 설정", dash)
-        # 메인 Dashboard 카드에도 2열 미니 그래프 4종을 그립니다
-        for canvas_id in ('homePiTempCpuChart', 'homePiNetChart', 'homePiDiskChart', 'homePiThrottlePowerChart'):
+        # 메인 Dashboard 카드는 별도 쓰로틀·전력 그래프를 빼고 3종만: CPU 그래프에 쓰로틀을 통합합니다
+        for canvas_id in ('homePiTempCpuChart', 'homePiNetChart', 'homePiDiskChart'):
             self.assertIn(f'<canvas id="{canvas_id}"></canvas>', dash, canvas_id)
+        self.assertNotIn('homePiThrottlePowerChart', dash)
+        self.assertIn('CPU 온도 (°C) · 사용률 (%) · 쓰로틀', dash)
 
     def test_settings_card_also_has_pmic_badges_and_chart(self):
         settings_start = TEMPLATE.index('id="tab-settings"')
@@ -633,7 +635,7 @@ class DashboardPiMetricsCardTest(unittest.TestCase):
         self.assertIn("chart.update('none');", helper)
         self.assertNotIn("destroy()", TEMPLATE)
         for fn_name in ("piTempChartConfig", "piNetChartConfig", "piDiskChartConfig",
-                        "piThrottleChartConfig", "piPowerChartConfig", "piThrottlePowerChartConfig"):
+                        "piThrottleChartConfig", "piPowerChartConfig"):
             self.assertIn("type: 'line'", self._fn(fn_name), fn_name)
         self.assertIn("stepped: 'middle'", TEMPLATE)
         self.assertIn("yAxisID: 'yPower'", TEMPLATE)

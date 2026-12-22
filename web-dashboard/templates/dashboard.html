@@ -175,7 +175,8 @@
 
     .primary-tabs {
       display: grid;
-      grid-template-columns: repeat(6, 1fr);
+      /* 탭 5개는 같은 폭, 설정은 톱니 아이콘만 담는 컴팩트 버튼으로 오른쪽 끝에 */
+      grid-template-columns: repeat(5, minmax(0, 1fr)) auto;
       gap: 8px;
       padding: 14px 20px;
       background: #f8fafc;
@@ -191,6 +192,18 @@
     .primary-tab.active {
       color: #fff;
       background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+    }
+
+    /* 설정 버튼: 문구 없이 ⚙️ 아이콘만 보이는 컴팩트 버튼 (접근성 이름·툴팁은 aria-label/title) */
+    .primary-tab-settings {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 44px;
+      padding: 9px 13px;
+      font-size: 17px;
+      line-height: 1.2;
+      justify-self: end;
     }
 
     .tab-panel {
@@ -983,6 +996,9 @@
     .tab-heading-compact { padding: 18px 30px 0; }
     .tab-heading-compact h2 { font-size: 20px; }
     .tab-heading-compact p { margin-top: 3px; font-size: 12.5px; }
+    /* 부제 문구가 없는 제목 전용 헤드: 제목 아래에 빈 여백을 남기지 않습니다 */
+    .tab-heading-title-only { padding-bottom: 0; }
+    .tab-heading-title-only h2 { margin-bottom: 0; }
 
     /* Settings 탭 그룹 제목 (🩺 상태·운영 / 🔄 수집·자동화 / 🔐 관리자 전용) */
     .settings-group-title {
@@ -1197,6 +1213,8 @@
     .home-side .pi-charts { gap: 10px 12px; }
     .home-side .pi-chart-block canvas { max-height: 155px; }
     .home-side .pi-chart-label { font-size: 11.5px; }
+    /* 메인 대시보드 3종 그래프: CPU(쓰로틀 통합)는 한 줄 전체, 네트워크·디스크는 2열 */
+    .home-side .pi-chart-block.pi-chart-wide canvas { max-height: 185px; }
     @media (max-width: 640px) { .pi-charts { grid-template-columns: 1fr; } }
     .pi-metrics-empty { padding: 14px; border-radius: 8px; background: #f8fafc; color: #64748b; font-size: 12.5px; text-align: center; }
     .pi-metrics-empty[hidden] { display: none; }
@@ -2258,6 +2276,8 @@
       .primary-tabs::-webkit-scrollbar { display: none; }
       .primary-tab { flex: 0 0 auto; white-space: nowrap; padding: 7px 13px; font-size: 13px; border-radius: 999px; background: #fff; border: 1px solid #e2e8f0; }
       .primary-tab.active { color: #fff; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); border-color: transparent; }
+      /* 모바일: 설정 톱니 아이콘도 우측 끝에 붙여 둡니다 */
+      .primary-tab-settings { margin-left: auto; padding: 6px 11px; font-size: 16px; }
 
       .post-layout {
         grid-template-columns: 1fr;
@@ -2513,13 +2533,12 @@
       <button class="primary-tab" data-tab="photos" onclick="switchTab('photos')">사진</button>
       <button class="primary-tab" data-tab="history" onclick="switchTab('history')">연표</button>
       <button class="primary-tab" data-tab="statistics" onclick="switchTab('statistics')">통계</button>
-      <button class="primary-tab" data-tab="settings" onclick="switchTab('settings')">설정</button>
+      <button class="primary-tab primary-tab-settings" data-tab="settings" onclick="switchTab('settings')" aria-label="설정" title="설정"><span aria-hidden="true">⚙️</span></button>
     </nav>
 
     <section class="tab-panel active" id="tab-dashboard">
-      <div class="tab-heading tab-heading-compact">
+      <div class="tab-heading tab-heading-compact tab-heading-title-only">
         <h2>대시보드</h2>
-        <p>오늘의 기록과 서버 상태를 한눈에 봅니다.</p>
       </div>
       <div class="home-grid">
         <div class="home-main">
@@ -2572,9 +2591,9 @@
             <div class="pi-flags" id="homePiFlags" hidden></div>
             <div class="pi-metrics-empty" id="homePiMetricsEmpty" hidden></div>
             <div class="pi-range" role="group" aria-label="그래프 구간"><button type="button" data-hours="1" onclick="setPiRange(1)">1시간</button><button type="button" data-hours="3" onclick="setPiRange(3)">3시간</button><button type="button" data-hours="6" onclick="setPiRange(6)">6시간</button><button type="button" data-hours="12" onclick="setPiRange(12)">12시간</button><button type="button" data-hours="24" onclick="setPiRange(24)">24시간</button></div>
-            <div class="pi-charts" id="homePiCharts">
-              <div class="pi-chart-block">
-                <div class="pi-chart-label">CPU 온도 (°C) · 사용률 (%)</div>
+            <div class="pi-charts pi-charts-home" id="homePiCharts">
+              <div class="pi-chart-block pi-chart-wide">
+                <div class="pi-chart-label">CPU 온도 (°C) · 사용률 (%) · 쓰로틀</div>
                 <canvas id="homePiTempCpuChart"></canvas>
               </div>
               <div class="pi-chart-block">
@@ -2584,10 +2603,6 @@
               <div class="pi-chart-block">
                 <div class="pi-chart-label">디스크 I/O (Read / Write MB/s)</div>
                 <canvas id="homePiDiskChart"></canvas>
-              </div>
-              <div class="pi-chart-block">
-                <div class="pi-chart-label">쓰로틀 · 전력 (W · V)</div>
-                <canvas id="homePiThrottlePowerChart"></canvas>
               </div>
             </div>
             <div class="pi-power-empty" id="homePiPowerNote" hidden></div>
@@ -4258,7 +4273,7 @@
 
   // 🌡️ Settings 탭 상태 카드 + Dashboard 탭 미니 카드: 라즈베리파이 CPU 온도·사용률·네트워크·디스크 I/O·메모리·쓰로틀·PMIC 전력
   // 두 화면 모두 같은 /api/health/pi-metrics 응답(piMetricsData) 하나를 받아 배지를 채우고,
-  // 각 탭 카드의 미니 그래프를 같은 Chart.js 헬퍼로 그립니다 (Dashboard 4종 · Settings 5종).
+  // 각 탭 카드의 미니 그래프를 같은 Chart.js 헬퍼로 그립니다 (Dashboard 3종 · Settings 5종 — Dashboard CPU 그래프에는 쓰로틀 여부를 함께 표시).
   const PI_METRICS_VIEWS = {
     settings: {
       tempBadge: 'piTempBadge', throttleBadge: 'piThrottleBadge', voltBadge: 'piVoltBadge', powerBadge: 'piPowerBadge',
@@ -4274,7 +4289,6 @@
       flags: 'homePiFlags', empty: 'homePiMetricsEmpty', charts: 'homePiCharts', meta: 'homePiMetricsMeta',
       powerNote: 'homePiPowerNote',
       canvasTemp: 'homePiTempCpuChart', canvasNet: 'homePiNetChart', canvasDisk: 'homePiDiskChart',
-      canvasThrottlePower: 'homePiThrottlePowerChart',
     },
   };
   const PI_METRICS_VIEW_KEYS = Object.keys(PI_METRICS_VIEWS);
@@ -4282,7 +4296,7 @@
   let piMetricsData = null;
   const piChartState = {
     settings: { temp: null, net: null, disk: null, throttle: null, power: null },
-    home: { temp: null, net: null, disk: null, throttlePower: null },
+    home: { temp: null, net: null, disk: null },
   };
   let piMetricsRaf = null;
   // 그래프 구간(시간). 두 카드가 함께 쓰고, 다음에 열 때도 그대로 보이게 브라우저에 기억합니다
@@ -4636,29 +4650,44 @@
     return chart;
   }
 
-  function piTempChartConfig(labels, temps, cpus, threshold, yMin, yMax, compact) {
+  // CPU 온도·사용률 그래프. thr(쓰로틀 여부 0/1 배열)를 넘기면 같은 그래프 안에 쓰로틀 시점을
+  // 주황 배경 띠·마커·범례·툴팁으로 함께 보여 줍니다 (메인 대시보드 — 별도 쓰로틀 그래프 대신 통합).
+  function piTempChartConfig(labels, temps, cpus, thr, threshold, yMin, yMax, compact) {
+    const datasets = [
+      {
+        label: 'CPU 온도', data: temps, yAxisID: 'yTemp', borderColor: '#2563eb', borderWidth: 2,
+        backgroundColor: 'rgba(37, 99, 235, 0.08)', fill: true, tension: 0.3,
+        pointRadius: 0, pointHitRadius: 8, spanGaps: true,
+        segment: { borderColor: (ctx) => { const v = ctx.p1.parsed.y; return v >= 80 ? '#dc2626' : v >= 70 ? '#f59e0b' : '#2563eb'; } }
+      },
+      {
+        label: 'CPU 사용률', data: cpus, yAxisID: 'yCpu', borderColor: '#10b981', borderWidth: 2,
+        backgroundColor: 'rgba(16, 185, 129, 0.08)', fill: false, tension: 0.3,
+        pointRadius: 0, pointHitRadius: 8, spanGaps: true
+      },
+      {
+        label: '80°C 기준선', data: threshold, yAxisID: 'yTemp', borderColor: 'rgba(220, 38, 38, 0.65)', borderWidth: 1,
+        borderDash: [5, 4], pointRadius: 0, pointHitRadius: 0, fill: false, tension: 0
+      }
+    ];
+    const scales = {
+      yTemp: { position: 'left', min: yMin, max: yMax, title: { display: true, text: '°C', font: { size: 10 } }, ticks: { callback: (v) => `${v}°C` } },
+      yCpu: { position: 'right', min: 0, max: 100, grid: { drawOnChartArea: false }, title: { display: true, text: '%', font: { size: 10 } }, ticks: { callback: (v) => `${v}%` } }
+    };
+    const withThrottle = Array.isArray(thr);
+    if (withThrottle) {
+      // 숨김 y축(0~1)에 올려 1(제한)인 구간은 차트 전체 높이의 반투명 배경 띠로, 그 시점에는 주황 마커로 강조합니다
+      datasets.push({
+        label: '쓰로틀', data: thr, yAxisID: 'yThr', stepped: 'middle', borderColor: '#f97316', borderWidth: 2,
+        backgroundColor: 'rgba(249, 115, 22, 0.14)', fill: 'origin',
+        pointRadius: (ctx) => (ctx.raw === 1 ? 4 : 0), pointBackgroundColor: '#f97316',
+        pointHitRadius: 8, spanGaps: true
+      });
+      scales.yThr = { display: false, min: 0, max: 1 };
+    }
     return {
       type: 'line',
-      data: {
-        labels,
-        datasets: [
-          {
-            label: 'CPU 온도', data: temps, yAxisID: 'yTemp', borderColor: '#2563eb', borderWidth: 2,
-            backgroundColor: 'rgba(37, 99, 235, 0.08)', fill: true, tension: 0.3,
-            pointRadius: 0, pointHitRadius: 8, spanGaps: true,
-            segment: { borderColor: (ctx) => { const v = ctx.p1.parsed.y; return v >= 80 ? '#dc2626' : v >= 70 ? '#f59e0b' : '#2563eb'; } }
-          },
-          {
-            label: 'CPU 사용률', data: cpus, yAxisID: 'yCpu', borderColor: '#10b981', borderWidth: 2,
-            backgroundColor: 'rgba(16, 185, 129, 0.08)', fill: false, tension: 0.3,
-            pointRadius: 0, pointHitRadius: 8, spanGaps: true
-          },
-          {
-            label: '80°C 기준선', data: threshold, yAxisID: 'yTemp', borderColor: 'rgba(220, 38, 38, 0.65)', borderWidth: 1,
-            borderDash: [5, 4], pointRadius: 0, pointHitRadius: 0, fill: false, tension: 0
-          }
-        ]
-      },
+      data: { labels, datasets },
       options: piBaseChartOptions({
         compact: compact,
         filter: (item) => item.datasetIndex !== 2,
@@ -4666,12 +4695,10 @@
         label: (ctx) => {
           if (ctx.datasetIndex === 0) return `CPU ${Number(ctx.parsed.y).toFixed(1)}°C`;
           if (ctx.datasetIndex === 1) return `사용률 ${Number(ctx.parsed.y).toFixed(1)}%`;
+          if (withThrottle && ctx.datasetIndex === 3) return piThrottleText(piChartPoints[ctx.dataIndex]);
           return '80°C 기준선';
         },
-        scales: {
-          yTemp: { position: 'left', min: yMin, max: yMax, title: { display: true, text: '°C', font: { size: 10 } }, ticks: { callback: (v) => `${v}°C` } },
-          yCpu: { position: 'right', min: 0, max: 100, grid: { drawOnChartArea: false }, title: { display: true, text: '%', font: { size: 10 } }, ticks: { callback: (v) => `${v}%` } }
-        }
+        scales
       })
     };
   }
@@ -4779,47 +4806,6 @@
     };
   }
 
-  function piThrottlePowerChartConfig(labels, thr, power, volts, hasPmic, compact) {
-    const datasets = [{
-      label: '쓰로틀', data: thr, yAxisID: 'yThr', stepped: 'middle', borderColor: '#f97316', borderWidth: 2,
-      backgroundColor: 'rgba(249, 115, 22, 0.10)', fill: false,
-      pointRadius: 0, pointHitRadius: 8, spanGaps: true
-    }];
-    const scales = {
-      yThr: { display: false, min: 0, max: 1 },
-      yPower: { display: hasPmic, position: 'left', beginAtZero: true, title: { display: true, text: 'W', font: { size: 10 } }, ticks: { callback: (v) => `${v}W` } },
-      yVolt: { display: hasPmic, position: 'right', grid: { drawOnChartArea: false }, suggestedMin: 4.5, suggestedMax: 5.3, title: { display: true, text: 'V', font: { size: 10 } }, ticks: { callback: (v) => `${Number(v).toFixed(1)}V` } }
-    };
-    if (hasPmic) {
-      datasets.push(
-        {
-          label: '보드 전력 (W)', data: power, yAxisID: 'yPower', borderColor: '#7c3aed', borderWidth: 2,
-          backgroundColor: 'rgba(124, 58, 237, 0.10)', fill: true, tension: 0.3,
-          pointRadius: 0, pointHitRadius: 8, spanGaps: true
-        },
-        {
-          label: 'EXT5V 입력 (V)', data: volts, yAxisID: 'yVolt', borderColor: '#0d9488', borderWidth: 2,
-          backgroundColor: 'rgba(13, 148, 136, 0.08)', fill: false, tension: 0.3,
-          pointRadius: 0, pointHitRadius: 8, spanGaps: true
-        }
-      );
-    }
-    return {
-      type: 'line',
-      data: { labels, datasets },
-      options: piBaseChartOptions({
-        compact: compact,
-        label: (ctx) => {
-          const yAxisID = ctx.dataset.yAxisID;
-          if (yAxisID === 'yThr') return piThrottleText(piChartPoints[ctx.dataIndex]);
-          if (yAxisID === 'yPower') return `전력 ${Number(ctx.parsed.y).toFixed(2)}W (USB 외장기기 제외)`;
-          return `EXT5V ${Number(ctx.parsed.y).toFixed(3)}V`;
-        },
-        scales
-      })
-    };
-  }
-
   function drawPiMetricsCharts(viewKey = 'settings') {
     // 숨김 탭(display: none)에서 그리면 캔버스 폭이 0이 되므로 이 탭이 보일 때만 그립니다
     if (!piMetricsViewActive(viewKey)) return;
@@ -4873,7 +4859,7 @@
       }
     } else if (powerNote) {
       powerNote.hidden = hasPmic;
-      if (!hasPmic) powerNote.textContent = 'PMIC 전력·입력 전압(EXT5V_V)은 라즈베리파이 5에서만 읽을 수 있습니다. (쓰로틀 그래프만 표시)';
+      if (!hasPmic) powerNote.textContent = 'PMIC 전력·입력 전압(EXT5V_V)은 라즈베리파이 5에서만 읽을 수 있습니다.';
     }
     const nums = temps.filter((v) => v !== null);
     const yMin = nums.length ? Math.max(0, Math.floor(Math.min(...nums) - 4)) : 30;
@@ -4886,7 +4872,9 @@
       piMetricsRaf = null;
       if (!piMetricsViewActive(viewKey) || !piMetricsData) return;
       const state = piChartState[viewKey];
-      piCreateOrUpdateChart(state, 'temp', canvasT, piTempChartConfig(labels, temps, cpus, threshold, yMin, yMax, compact));
+      // 메인 대시보드는 CPU 온도·사용률 그래프 안에 쓰로틀 여부를 통합해 그리고, 설정 탭은 기존처럼 별도 그래프를 씁니다
+      const tempThr = viewKey === 'home' ? thr : null;
+      piCreateOrUpdateChart(state, 'temp', canvasT, piTempChartConfig(labels, temps, cpus, tempThr, threshold, yMin, yMax, compact));
       const canvasNet = document.getElementById(view.canvasNet);
       piCreateOrUpdateChart(state, 'net', canvasNet, piNetChartConfig(labels, netRx, netTx, compact));
       const canvasDisk = document.getElementById(view.canvasDisk);
@@ -4898,9 +4886,6 @@
           const canvasP = document.getElementById(view.canvasPower);
           piCreateOrUpdateChart(state, 'power', canvasP, piPowerChartConfig(labels, power, volts, compact));
         }
-      } else {
-        const canvasTP = document.getElementById(view.canvasThrottlePower);
-        piCreateOrUpdateChart(state, 'throttlePower', canvasTP, piThrottlePowerChartConfig(labels, thr, power, volts, hasPmic, compact));
       }
     });
   }
