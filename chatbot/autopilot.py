@@ -1,3 +1,4 @@
+import ipaddress
 import json
 import logging
 import os
@@ -441,6 +442,21 @@ def _parse_help_intent(text: str) -> tuple[bool, str]:
     return True, query
 
 
+def _has_public_ip_intent(text: str) -> bool:
+    """공인IP 값을 묻는 문장인지 판별합니다. 개념 설명·글 검색·이슈 등록 요청은 제외합니다."""
+    compact = re.sub(r"\s+", "", (text or "").lower())
+    if not re.search(r"(공인|외부|public)(ip(?![a-z])|아이피)", compact):
+        return False
+    excluded = [
+        "이슈", "issue", "버그", "포스트", "블로그", "아카이브", "관련글",
+        "뭐야", "뭔가", "무엇", "무슨뜻", "의미", "차이", "설명", "바꾸", "변경", "차단",
+    ]
+    # "내 공인IP 뭐야?"는 개념이 아니라 값을 묻는 질문
+    if re.match(r"(지금|현재|내|우리|집|서버)", compact):
+        excluded = [word for word in excluded if word not in {"뭐야", "뭔가", "무엇"}]
+    return not any(word in compact for word in excluded)
+
+
 def _has_issue_intent(text: str) -> bool:
     lower = (text or "").lower()
     return any(k in lower for k in ["이슈", "issue", "버그", "문제 등록", "깃허브 이슈"])
@@ -586,6 +602,14 @@ def _get_command_help(command_name: str) -> str:
   /post random
   /post https://blog.naver.com/...""",
         
+        "ip": """📌 /ip 명령어
+
+사용법:
+  /ip - 봇이 실행 중인 네트워크의 공인 IP 확인
+
+일반 문장으로도 물어볼 수 있습니다:
+  공인IP 알려줘""",
+
         "diary": """📌 /diary 명령어
 
 사용법:
@@ -708,6 +732,7 @@ def _get_slash_commands_help() -> str:
 /issue create <내용> - 이슈 등록
 /search <키워드> - 검색
 /health - 시스템 상태 확인
+/ip - 공인 IP 확인
 /ver - 버전 정보
 /gdrive - 구글 드라이브 탐색
 /calc <수식> - 수식 계산 (예: /calc 2*(3+4))
@@ -777,6 +802,19 @@ def _get_health_status() -> str:
         lines.append(f"❌ 포스트: 조회 실패 ({e})")
 
     return "\n".join(lines)
+
+
+def _get_public_ip() -> str:
+    """외부 조회 서비스로 봇이 실행 중인 네트워크의 공인 IPv4 주소를 확인합니다."""
+    for url in ("https://api.ipify.org", "https://checkip.amazonaws.com"):
+        try:
+            response = requests.get(url, timeout=5)
+            response.raise_for_status()
+            address = ipaddress.IPv4Address(response.text.strip())
+            return f"🌐 공인 IP: {address}"
+        except (requests.RequestException, ValueError) as exc:
+            logging.warning("공인IP 조회 실패(%s): %s", url, exc)
+    return "❌ 공인 IP를 조회하지 못했습니다. 인터넷 연결을 확인한 뒤 다시 시도해 주세요."
 
 
 def _get_version_info() -> str:
@@ -1352,6 +1390,10 @@ def autopilot(user_prompt: str):
             print(_get_health_status())
             return
 
+        if command == "ip":
+            print(_get_public_ip())
+            return
+
         if command == "ver":
             print(_get_version_info())
             return
@@ -1414,6 +1456,11 @@ def autopilot(user_prompt: str):
         print("안녕하세요! 무엇을 도와드릴까요?\n예: /post 와인, /help, /health")
         return
     
+    # 공인IP 질문은 "찾아줘" 같은 표현이 검색으로 빠지지 않도록 검색보다 먼저 처리
+    if _has_public_ip_intent(user_prompt):
+        print(_get_public_ip())
+        return
+
     # 검색 의도 감지 시 즉시 검색 실행
     if _has_search_intent(user_prompt):
         keyword = _prepare_search_keyword(user_prompt)

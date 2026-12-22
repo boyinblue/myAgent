@@ -990,7 +990,8 @@ def _build_commands_keyboard() -> InlineKeyboardMarkup:
          InlineKeyboardButton("/gdrive", callback_data="/gdrive")],
         [InlineKeyboardButton("/randomimage", callback_data="/randomimage"),
          InlineKeyboardButton("/calc 1+1", callback_data="/calc 1+1")],
-        [InlineKeyboardButton("/ver", callback_data="/ver")],
+        [InlineKeyboardButton("/ver", callback_data="/ver"),
+         InlineKeyboardButton("/ip", callback_data="/ip")],
         [InlineKeyboardButton("/help", callback_data="/help")],
     ]
     return InlineKeyboardMarkup(rows)

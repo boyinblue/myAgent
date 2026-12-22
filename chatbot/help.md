@@ -7,6 +7,7 @@
 - `/search <키워드>` : 아카이브에서 키워드 검색
 - `/validate` : 아카이브 무결성 검사
 - `/issue <설명>` : GitHub 이슈 등록
+- `/ip` : 공인 IP 확인
 - `/dashboard` : 웹 대시보드 실행
 - `/dashboard_stop` : 웹 대시보드 종료
 - `/archive <URL>` : URL 아카이브 등록
