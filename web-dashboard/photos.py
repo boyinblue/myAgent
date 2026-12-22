@@ -499,7 +499,7 @@ def _media_unmounted_clause(conn, cfg):
     return clause, list(unmounted_ids)
 
 
-def _filters(ignore_year=False, conn=None, cfg=None):
+def _filters(ignore_year=False, conn=None, cfg=None, ignore_month=False):
     where, params = [], []
     a = request.args
     unmounted_clause, unmounted_params = (None, [])
@@ -512,7 +512,7 @@ def _filters(ignore_year=False, conn=None, cfg=None):
         else:
             where.append("substr(p.taken_at, 1, 4) = ?")
             params.append(a["year"])
-    if a.get("month"):
+    if a.get("month") and not ignore_month:
         where.append("substr(p.taken_at, 6, 2) = ?")
         params.append(a["month"].zfill(2))
     if a.get("camera"):
@@ -3878,7 +3878,7 @@ def _photo_day_cover_sql(conn):
 def api_photo_days():
     """하루씩 보기: 날짜마다 대표 사진 한 장과 그날 사진 수.
     ?page=1&per_page=70&sort=taken_asc (기본: 오래된 날짜부터, 1월→12월) · ?sort=taken_desc (최신 날짜부터)
-    · ?year=YYYY (그 해만; 없음·빈 값·all이면 모든 해).
+    · ?year=YYYY (그 해만; 없음·빈 값·all이면 모든 해) · ?month=YYYY-MM 또는 MM (그 달만; 하루씩 보기 기본 이번 달 이동).
     사진 목록과 같은 필터를 씁니다. 대표 사진은 좋아요 → 인물 사진 → 사진(동영상보다) → 선명한 것 → 먼저 찍은 것 순
     (비추천 사진과 폴더 규칙으로 우선순위를 낮춘 사진은 뒤로). 응답의 years 는 고를 수 있는 연도 목록(내림차순)입니다."""
     if not _auth["is_authenticated"]():
@@ -3903,15 +3903,24 @@ def api_photo_days():
         visibility = [_visibility_clause()]
         if not _filters_missing():
             visibility.append(LIVE_FILE_SQL)
-        where, params = _filters(ignore_year=True, conn=conn, cfg=cfg)
+        where, params = _filters(ignore_year=True, ignore_month=True, conn=conn, cfg=cfg)
         where += visibility
         if year:
             where.append(f"substr({pix.PHOTO_DAY_SQL}, 1, 4) = ?")
             params.append(year)
+        # 달 필터: 하루씩 보기 달 이동은 month=YYYY-MM, 그리드와 같은 month=MM 도 받습니다.
+        # 사진 날짜(PHOTO_DAY_SQL — 촬영일이 없으면 파일 이름·수정일로 짐작한 날) 기준이라 촬영일 없는 사진도 빠지지 않습니다.
+        month = (request.args.get("month") or "").strip()
+        if re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):
+            where.append(f"substr({pix.PHOTO_DAY_SQL}, 1, 7) = ?")
+            params.append(month)
+        elif re.fullmatch(r"\d{1,2}", month) and 1 <= int(month) <= 12:
+            where.append(f"substr({pix.PHOTO_DAY_SQL}, 6, 2) = ?")
+            params.append(month.zfill(2))
         # 기본은 오래된 날짜부터(1월→최신) — ?sort=taken_desc 를 명시했을 때만 최신 날짜부터
         direction = "DESC" if request.args.get("sort") == "taken_desc" else "ASC"
-        # 연도 선택지: 연도 필터만 빼고 같은 가시성·다른 필터 조건으로 사진이 있는 해
-        year_where, year_params = _filters(ignore_year=True, conn=conn, cfg=cfg)
+        # 연도 선택지: 연도·달 필터만 빼고 같은 가시성·다른 필터 조건으로 사진이 있는 해
+        year_where, year_params = _filters(ignore_year=True, ignore_month=True, conn=conn, cfg=cfg)
         year_where += visibility
         year_rows = conn.execute(
             f"""SELECT DISTINCT substr(d, 1, 4) AS y FROM (

@@ -249,6 +249,19 @@
     .pm-short { display: none; }
     .photo-filters select, .photo-filters input { padding: 6px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; }
     .photo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+    /* 사진 보기 한 줄 개수: 자동(기본)은 컨테이너 최대 폭(1200px)에서도 7열이 되지 않게 최소 칸 폭 180px → 화면 폭에 따라 3~6열.
+       60장씩 불러오므로 3·4·5·6열 모두 마지막 줄이 딱 떨어집니다. (하루씩 7칸 달력은 이 규칙과 별개)
+       사용자가 3개씩/4개씩 보기를 고르면 화면 폭과 무관하게 그 열 수로 고정합니다. */
+    body.photo-cols-auto #tab-photos .photo-grid:not(.home-photos),
+    body.photo-cols-auto #tab-day .photo-grid { grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); }
+    body.photo-cols-3 #tab-photos .photo-grid:not(.home-photos),
+    body.photo-cols-3 #tab-day .photo-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    body.photo-cols-4 #tab-photos .photo-grid:not(.home-photos),
+    body.photo-cols-4 #tab-day .photo-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    /* 지도에서 고른 자리 사진은 작은 칸 그대로 */
+    body.photo-cols-auto .photo-map-picked .photo-grid,
+    body.photo-cols-3 .photo-map-picked .photo-grid,
+    body.photo-cols-4 .photo-map-picked .photo-grid { grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); }
     .photo-cell { position: relative; aspect-ratio: 1; background: #f1f5f9; border-radius: 6px; overflow: hidden; cursor: pointer; }
     .photo-cell img { width: 100%; height: 100%; object-fit: cover; display: block; }
     .photo-cell .photo-cap { position: absolute; left: 0; right: 0; bottom: 0; padding: 14px 6px 3px; font-size: 11px; color: #fff; line-height: 1.3;
@@ -297,6 +310,19 @@
     .photo-days-toolbar p { margin: 0; }
     .photo-days-year { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; color: #475569; white-space: nowrap; flex: none; }
     .photo-days-year select { padding: 5px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; background: #fff; color: #1e293b; }
+    /* 하루씩 보기 달 이동: ◀ 이전 달 · 2026년 12월 · 다음 달 ▶ · 전체(월 필터 해제) */
+    .photo-days-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .photo-days-monthnav { display: inline-flex; align-items: center; gap: 4px; flex-wrap: nowrap; }
+    .photo-days-monthbtn, .photo-days-monthall { padding: 4px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; background: #fff; color: #334155; cursor: pointer; white-space: nowrap; }
+    .photo-days-monthbtn:hover:not(:disabled), .photo-days-monthall:hover { background: #f1f5f9; border-color: #94a3b8; }
+    .photo-days-monthbtn:disabled { opacity: 0.4; cursor: default; }
+    .photo-days-monthlabel { font-size: 13px; font-weight: 700; color: #1e293b; min-width: 72px; text-align: center; white-space: nowrap; }
+    .photo-days-monthall.active { background: #2563eb; border-color: #2563eb; color: #fff; }
+    .photo-days-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 28px 16px; margin-top: 8px;
+      border: 1px dashed #cbd5e1; border-radius: 12px; background: #f8fafc; color: #475569; text-align: center; }
+    .photo-days-empty-icon { font-size: 26px; }
+    .photo-days-empty-title { font-size: 15px; color: #1e293b; }
+    .photo-days-empty-msg { font-size: 12px; color: #64748b; }
     .photo-days-head { position: sticky; top: 0; z-index: 6; display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px;
       padding: 6px 0; margin-bottom: 4px; background: rgba(255,255,255,0.96); border-bottom: 1px solid #e2e8f0; }
     .photo-days-weekday { text-align: center; font-size: 12px; font-weight: 700; color: #64748b; padding: 2px 0; }
@@ -331,6 +357,10 @@
       .photo-days-toolbar p { flex: 1 1 160px; font-size: 12px; }
       .photo-days-year { font-size: 12px; }
       .photo-days-year select { padding: 4px 6px; font-size: 12px; }
+      .photo-days-controls { width: 100%; justify-content: space-between; gap: 4px; }
+      .photo-days-monthnav { gap: 3px; }
+      .photo-days-monthbtn, .photo-days-monthall { padding: 3px 5px; font-size: 11px; }
+      .photo-days-monthlabel { font-size: 12px; min-width: 0; }
       .photo-days-head, .photo-days-week { gap: 3px; }
       .photo-days-weekday { font-size: 11px; padding: 1px 0; }
       .photo-days-month { font-size: 14px; margin: 6px 0 3px; }
@@ -480,6 +510,9 @@
     /* ⚙️ 설정에서 관리 →: 사진 탭의 작은 바로가기 링크 (설정 탭 🛠 사진 관리 카드 그룹으로 이동) */
     .photo-manage-open { background: #eef2ff; color: #3730a3; border: 1px solid #c7d2fe; }
     .photo-manage-open:hover { background: #e0e7ff; }
+    /* 📆 오늘: 보기 모드 옆의 컴팩트 버튼 — 오늘 날짜의 하루 보기로 바로 이동 */
+    .photo-today-open { background: #ecfeff; color: #0e7490; border: 1px solid #a5f3fc; }
+    .photo-today-open:hover { background: #cffafe; border-color: #67e8f9; }
     /* Settings 탭 🛠 사진 관리 그룹: 카드로 옮겨온 기존 사진 관리 패널 정리 */
     .settings-photo-manage-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 0 0 12px; }
     .settings-photo-manage-bar > span { color: #64748b; font-size: 12.5px; }
@@ -2688,6 +2721,8 @@
       #tab-photos .photo-panel > .photo-more,
       #tab-photos .photo-panel #photoManageResults > p { margin-left: 8px; margin-right: 8px; }
       .photo-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1px; }
+      body.photo-cols-auto #tab-photos .photo-grid:not(.home-photos),
+      body.photo-cols-auto #tab-day .photo-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
       .photo-grid.home-photos { gap: 4px; }
       .photo-cell { border: none; border-radius: 0; box-shadow: none; }
       .home-photos .photo-cell { border-radius: 6px; }   /* 대시보드 'N년 전 오늘' 카드는 기존 모서리 유지 */
@@ -2748,6 +2783,7 @@
       #photoYear { order: 1; }
       #photoMonth { order: 2; }
       #photoType { order: 3; }
+      #photoCols { order: 4; }
       #photoCamera { order: 4; }
       #photoFolder { order: 5; }
       #photoTag { order: 6; }
@@ -2879,7 +2915,7 @@
     }
   </style>
 </head>
-<body>
+<body class="photo-cols-auto">
   <div class="container">
     <header>
       <h1>
@@ -3141,7 +3177,8 @@
         <div class="photo-modes">
           <div class="photo-mode-scroll">
             <button type="button" class="photo-mode active" data-mode="all" onclick="setPhotoMode('all')">전체</button>
-            <button type="button" class="photo-mode" data-mode="days" onclick="setPhotoMode('days')">📅 하루씩</button>
+            <button type="button" class="photo-mode" data-mode="days" onclick="setPhotoMode('days')">📅 주차별</button>
+            <button type="button" class="photo-mode photo-today-open" id="photoTodayBtn" onclick="openTodayPhotos()" title="오늘 날짜의 하루 보기 — 오늘 찍은 사진만 모아 봅니다">📆 오늘</button>
             <button type="button" class="photo-mode" data-mode="folders" onclick="setPhotoMode('folders')">📁 폴더</button>
             <button type="button" class="photo-mode" data-mode="tags" onclick="setPhotoMode('tags')">🏷 태그</button>
             <button type="button" class="photo-mode" data-mode="map" onclick="setPhotoMode('map')">🗺 지도</button>
@@ -3167,8 +3204,9 @@
         </div>
         <div class="photo-filters" id="photoFilters">
           <select id="photoYear" onchange="onPhotoYearChange()"><option value="">모든 연도</option></select>
-          <select id="photoMonth" onchange="reloadPhotos()"><option value="">모든 월</option></select>
+          <select id="photoMonth" onchange="onPhotoMonthChange()"><option value="">모든 월</option></select>
           <select id="photoType" onchange="reloadPhotos()"><option value="">사진·동영상</option><option value="image">사진만</option><option value="video">동영상만</option></select>
+          <select id="photoCols" onchange="onPhotoColsChange()" title="사진 보기 한 줄 개수"><option value="">자동</option><option value="3">3개씩 보기</option><option value="4">4개씩 보기</option></select>
           <select id="photoCamera" onchange="reloadPhotos()"><option value="">모든 카메라</option></select>
           <select id="photoFolder" onchange="reloadPhotos()"><option value="">모든 폴더</option></select>
           <span class="photo-sort-group">
@@ -4256,7 +4294,7 @@
                     <b>🏷 폴더 키워드 · 태그 노출 규칙</b>
                     <span class="photo-auto-count" id="photoHiddenRulesCount"></span>
                   </div>
-                  <p class="photo-hidden-rules-hint">사진이 들어 있는 <b>폴더 이름</b>(파일 이름 제외)에 키워드가 있으면, 그 키워드를 사용자 태그로 붙이고 키워드마다 고른 동작을 적용합니다. <b>우선순위 낮춤</b>은 숨기지 않고 랜덤·추천·하루씩 보기 대표 사진에서 뒤로 밀며, <b>숨김</b>은 목록에서 숨기고, <b>태그만</b>은 태그만 붙입니다. 민감 사진(🔒)과는 별개입니다.</p>
+                  <p class="photo-hidden-rules-hint">사진이 들어 있는 <b>폴더 이름</b>(파일 이름 제외)에 키워드가 있으면, 그 키워드를 사용자 태그로 붙이고 키워드마다 고른 동작을 적용합니다. <b>우선순위 낮춤</b>은 숨기지 않고 랜덤·추천·주차별 보기 대표 사진에서 뒤로 밀며, <b>숨김</b>은 목록에서 숨기고, <b>태그만</b>은 태그만 붙입니다. 민감 사진(🔒)과는 별개입니다.</p>
                   <div class="photo-hidden-rules-bar">
                     <input type="text" id="photoHiddenRulesInput" placeholder="키워드1, 키워드2 (쉼표로 여러 개)" onkeydown="if(event.key==='Enter'){event.preventDefault(); addHiddenRules(true);}">
                     <input type="text" id="photoHiddenRulesTag" placeholder="붙일 태그 (선택 · 비우면 키워드 그대로)">
@@ -6653,6 +6691,11 @@
   const dayState = { date: null, note: '', summary: null, photoPage: 1, posts: [], postShown: 0, showHidden: false, dayHidden: null };
   const DAY_POSTS_PAGE = 5;   // 그날 쓴 글은 5개씩 보여 주고, 남은 글은 '더 보기'로 펼칩니다
 
+  // 📆 오늘: 클라이언트 로컬 기준 오늘 날짜(YYYY-MM-DD)의 하루 보기를 바로 엽니다 (오늘 사진이 0장이면 빈 상태 카드)
+  function openTodayPhotos() {
+    openDayPage(formatYmd(new Date()));
+  }
+
   async function openDayPage(date, push = true) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '')) return;
     dayState.date = date;
@@ -8001,7 +8044,7 @@
   }
 
   // ---------------- Photos 탭 ----------------
-  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], items: {}, total: 0, rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, personTag: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null, viewerFaces: null, viewerTagSources: {}, liked: {}, disliked: {}, enhance: null, enhanceMode: 'auto', showHidden: false, dayLinkDates: null };
+  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], items: {}, total: 0, rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, personTag: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null, viewerFaces: null, viewerTagSources: {}, liked: {}, disliked: {}, enhance: null, enhanceMode: 'auto', showHidden: false, dayLinkDates: null, dayMonth: '', perRow: 0 };
 
   // 사진은 두 곳에 그립니다. 사진 탭(#tab-photos)은 보기(전체·하루씩·폴더·태그·지도),
   // 설정 탭의 🛠 사진 관리 카드(#settingsPhotoManageGroup)는 정리(같은 사진·비슷한 사진·휴지통)와 민감 사진만 보기. 지금 보이는 쪽에만 그립니다
@@ -8567,6 +8610,8 @@
     const year = document.getElementById('photoYear').value;
     // 하루씩 보기와 상단 연도 선택은 하나의 진실 — #photoYear 4자리 연도를 photoState.dayYear 에도 바로 반영합니다
     photoState.dayYear = /^\d{4}$/.test(year || '') ? year : '';
+    // 하루씩 보기에서 상단 연도를 고르면 달 필터는 풀어 두고(그 해 전체), 아래 달 필터로 다시 골라 달 수 있습니다
+    if (photoState.mode === 'days') photoState.dayMonth = '';
     const daysSel = document.getElementById('photoDaysYear');
     if (daysSel && (photoState.dayYear === '' || Array.from(daysSel.options || []).some((o) => o.value === photoState.dayYear))) {
       daysSel.value = photoState.dayYear;
@@ -8577,6 +8622,40 @@
     month.disabled = !months.length;
     if (!months.length) month.value = '';
     if (reload) reloadPhotos();
+  }
+
+  // 상단 월 필터(#photoMonth): 하루씩 보기에서는 고른 달(YYYY-MM)로 달력 달을 바꿉니다
+  function onPhotoMonthChange() {
+    if (photoState.mode === 'days') {
+      const y = /^\d{4}$/.test(photoState.dayYear || '') ? photoState.dayYear : '';
+      const monthEl = document.getElementById('photoMonth');
+      const m = monthEl && /^(0[1-9]|1[0-2])$/.test(monthEl.value || '') ? monthEl.value : '';
+      photoState.dayMonth = (y && m) ? `${y}-${m}` : '';
+    }
+    reloadPhotos();
+  }
+
+  // ---- 사진 보기 한 줄 개수: 자동(photo-cols-auto) · 3개씩(photo-cols-3) · 4개씩(photo-cols-4) ----
+  // body 클래스로 CSS 열 수를 정하고, 고른 값은 localStorage 에 기억해 다음에도 그 열 수로 봅니다.
+  function applyPhotoCols(value) {
+    const v = (value === '3' || value === '4') ? value : '';
+    const body = document.body;
+    if (body) {
+      body.classList.toggle('photo-cols-auto', v === '');
+      body.classList.toggle('photo-cols-3', v === '3');
+      body.classList.toggle('photo-cols-4', v === '4');
+    }
+    photoState.perRow = v ? Number(v) : 0;
+    const sel = document.getElementById('photoCols');
+    if (sel && sel.value !== v) sel.value = v;
+    try {
+      if (v) localStorage.setItem('photoGridCols', v); else localStorage.removeItem('photoGridCols');
+    } catch (e) { /* 저장 못 해도 지금 화면에는 적용 */ }
+  }
+
+  function onPhotoColsChange() {
+    const el = document.getElementById('photoCols');
+    applyPhotoCols(el ? el.value : '');
   }
 
   // ---- 모바일 사진 탭: 필터 접기/펼치기 · 한 줄 액션 바 ----
@@ -8693,19 +8772,29 @@
     const sortSel = document.getElementById('photoSort');
     if (sortSel) {
       if (mode === 'days') {
+        const topYearEl = document.getElementById('photoYear');
+        const topMonthEl = document.getElementById('photoMonth');
+        const topYear = topYearEl && /^\d{4}$/.test(topYearEl.value || '') ? topYearEl.value : '';
+        const topMonth = topMonthEl && /^(0[1-9]|1[0-2])$/.test(topMonthEl.value || '') ? topMonthEl.value : '';
         if (!wasDays) {
           photoState.sortBeforeDays = sortSel.value;
           sortSel.value = 'taken_asc';
+          const now = new Date();
+          const curYm = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+          if (topYear || topMonth) {
+            // 사용자가 이미 고른 연도·월 필터를 존중합니다 (이번 달로 덮어쓰지 않음)
+            photoState.dayYear = topYear || curYm.slice(0, 4);
+            photoState.dayMonth = topMonth ? `${photoState.dayYear}-${topMonth}` : '';
+          } else {
+            // 기본: 이번 달(클라이언트 로컬 기준 YYYY-MM)만 보여 줍니다
+            photoState.dayYear = curYm.slice(0, 4);
+            photoState.dayMonth = curYm;
+          }
         }
         // 상단 연도 선택(#photoYear)과 하루씩 보기의 연도(dayYear)를 맞춥니다
-        const topYearEl = document.getElementById('photoYear');
-        if (topYearEl) {
-          const topYear = /^\d{4}$/.test(topYearEl.value || '') ? topYearEl.value : '';
-          if (photoState.dayYear !== topYear) {
-            photoState.dayYear = topYear;
-            const daysSel = document.getElementById('photoDaysYear');
-            if (daysSel && Array.from(daysSel.options || []).some((o) => o.value === topYear)) daysSel.value = topYear;
-          }
+        const daysSel = document.getElementById('photoDaysYear');
+        if (daysSel && photoState.dayYear && Array.from(daysSel.options || []).some((o) => o.value === photoState.dayYear)) {
+          daysSel.value = photoState.dayYear;
         }
       } else if (wasDays) {
         if (!keepSort && photoState.sortBeforeDays !== undefined) sortSel.value = photoState.sortBeforeDays;
@@ -8732,6 +8821,7 @@
     photoState.dir = null;
     photoState.personTag = null;
     photoState.dayYear = '';   // 하루씩 보기의 연도 선택도 초기화
+    photoState.dayMonth = '';  // 하루씩 보기의 달 선택도 초기화 (다시 들어가면 이번 달 기본)
     const daysYearSel = document.getElementById('photoDaysYear');
     if (daysYearSel) daysYearSel.value = '';
     renderDirChip();
@@ -9301,6 +9391,8 @@
         // 기본은 오래된 날짜부터(1월 → 12월, 아래로 스크롤할수록 최신). 정렬에서 '최신 촬영순'을 고른 때만 최신 주가 위
         const daySort = photoDaysSort();
         const dayYear = /^\d{4}$/.test(photoState.dayYear || '') ? photoState.dayYear : '';
+        // 하루씩 보기 기본은 이번 달 — photoState.dayMonth(YYYY-MM)가 있으면 그 달만 불러옵니다
+        const dayMonth = /^\d{4}-(0[1-9]|1[0-2])$/.test(photoState.dayMonth || '') ? photoState.dayMonth : '';
         // 상단 #photoYear 의 4자리 연도도 fallback 으로 반영해 어느 연도 드롭다운에서 2026을 골라도 year=2026 이 나갑니다
         const topYearEl = document.getElementById('photoYear');
         const topYear = topYearEl && /^\d{4}$/.test(topYearEl.value || '') ? topYearEl.value : '';
@@ -9308,16 +9400,24 @@
         const extra = { page: photoState.page, per_page: per, sort: daySort };
         if (dayYear) extra.year = dayYear;
         if (!extra.year && photoState.dayYear) extra.year = photoState.dayYear;
+        if (dayMonth) {
+          extra.month = dayMonth;   // YYYY-MM — 서버가 그 달의 날짜만 돌려줍니다
+          if (!extra.year) extra.year = dayMonth.slice(0, 4);
+        }
         const data = await readApiJson(await fetch(`/api/photos/days?${photoParams(extra)}`));
         if (photoState.reloadPending) return;
         if (reset) await refreshDayLinkDates(dayYear);
         if (reset) {
           photoState.dayPending = null;
           photoState.dayLastMonth = null;
-          results.innerHTML = `<div class="photo-days-toolbar"><p style="color:#64748b;font-size:13px;margin:0;">사진이 있는 날 ${data.total.toLocaleString()}일 — 날마다 대표 사진 한 장 (좋아요 → 인물 사진 → 선명한 사진 순). 누르면 그날 하루를 봅니다</p><label class="photo-days-year">연도 <select id="photoDaysYear" onchange="onPhotoDaysYearChange(this.value)">${photoDaysYearOptionsHtml(data.years, dayYear)}</select></label></div>${photoDaysHeadHtml()}<div class="photo-days" id="photoDays"></div>`;
+          results.innerHTML = `<div class="photo-days-toolbar"><p style="color:#64748b;font-size:13px;margin:0;">${photoDaysMonthLabel(dayMonth, dayYear)} · 사진이 있는 날 ${data.total.toLocaleString()}일 — 날마다 대표 사진 한 장 (좋아요 → 인물 사진 → 선명한 사진 순). 누르면 그날 하루를 봅니다</p><div class="photo-days-controls">${photoDaysMonthNavHtml(dayYear, dayMonth)}<label class="photo-days-year">연도 <select id="photoDaysYear" onchange="onPhotoDaysYearChange(this.value)">${photoDaysYearOptionsHtml(data.years, dayYear)}</select></label></div></div>${photoDaysHeadHtml()}<div class="photo-days" id="photoDays"></div>`;
           updatePhotoMobileCount();
         }
         hasMore = data.page * data.per_page < data.total;
+        if (reset && !Number(data.total)) {
+          const daysBox = document.getElementById('photoDays');
+          if (daysBox) daysBox.innerHTML = photoDaysEmptyHtml(dayYear, dayMonth);
+        }
         appendPhotoDays(data.days, !hasMore);
       }
       if (photoState.reloadPending) return;
@@ -9357,10 +9457,11 @@
 
   function photoDaysYearOptionsHtml(years, selected) {
     const sel = selected ? String(selected) : '';
-    const list = Array.isArray(years) ? years : [];
+    const list = Array.isArray(years) ? years.map(String) : [];
+    // 고른 해에 사진이 없어 서버 years 목록에 없더라도 선택값이 드롭다운에 보이게 앞에 넣습니다
+    if (sel && !list.includes(sel)) list.unshift(sel);
     let html = '<option value="">전체</option>';
-    list.forEach((y) => {
-      const v = String(y);
+    list.forEach((v) => {
       html += `<option value="${v}"${v === sel ? ' selected' : ''}>${v}년</option>`;
     });
     return html;
@@ -9368,12 +9469,85 @@
 
   function onPhotoDaysYearChange(value) {
     photoState.dayYear = /^\d{4}$/.test(value || '') ? value : '';
+    // 연도를 바꿔도 고른 달(예: 12월)은 그 해의 같은 달로 유지하고, '전체'를 고르면 달 필터도 풀어 모든 해를 봅니다
+    if (!photoState.dayYear) {
+      photoState.dayMonth = '';
+    } else if (/^\d{4}-\d{2}$/.test(photoState.dayMonth || '')) {
+      photoState.dayMonth = photoState.dayYear + photoState.dayMonth.slice(4);
+    }
     // 상단 연도 선택(#photoYear)도 같은 값으로 맞춥니다 (해당 연도 옵션이 있을 때)
     const topSel = document.getElementById('photoYear');
     if (topSel && (photoState.dayYear === '' || Array.from(topSel.options || []).some((o) => o.value === photoState.dayYear))) {
       topSel.value = photoState.dayYear;
     }
     reloadPhotos();   // page=1 로 맞추고 그 해의 하루씩 보기를 다시 불러옵니다 (1월이 맨 위)
+  }
+
+  // ---- 하루씩 보기: 기본 이번 달 · 달 이동 ----
+  // 하루씩 보기를 열면 이번 달(클라이언트 로컬 YYYY-MM)만 보여 주고,
+  // ◀ 이전 달 · 다음 달 ▶(미래 달은 비활성) · 전체(월 필터 해제)로 달을 옮겨 봅니다.
+  function photoDaysNowYm() {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  }
+
+  function photoDaysShiftYm(ym, delta) {
+    if (!/^\d{4}-\d{2}$/.test(ym || '')) return '';
+    const d = new Date(Number(ym.slice(0, 4)), Number(ym.slice(5, 7)) - 1 + delta, 1);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  }
+
+  function photoDaysMonthLabel(dayMonth, dayYear) {
+    if (/^\d{4}-\d{2}$/.test(dayMonth || '')) {
+      return `${Number(dayMonth.slice(0, 4))}년 ${Number(dayMonth.slice(5, 7))}월`;
+    }
+    if (/^\d{4}$/.test(dayYear || '')) return `${dayYear}년 전체`;
+    return '전체 기간';
+  }
+
+  function photoDaysMonthNavHtml(dayYear, dayMonth) {
+    const cur = photoDaysNowYm();
+    const dm = /^\d{4}-\d{2}$/.test(dayMonth || '') ? dayMonth : '';
+    const prevOn = !!dm;   // 전체(월 필터 해제)일 땐 화살표를 쓰지 않습니다
+    const nextOn = !!dm && photoDaysShiftYm(dm, 1) <= cur;
+    return `<div class="photo-days-monthnav" role="group" aria-label="달 이동">` +
+      `<button type="button" class="photo-days-monthbtn" id="photoDaysPrevMonth" onclick="shiftPhotoDaysMonth(-1)"${prevOn ? '' : ' disabled'}>◀ 이전 달</button>` +
+      `<span class="photo-days-monthlabel" id="photoDaysMonthLabel">${photoDaysMonthLabel(dm, dayYear)}</span>` +
+      `<button type="button" class="photo-days-monthbtn" id="photoDaysNextMonth" onclick="shiftPhotoDaysMonth(1)"${nextOn ? '' : ' disabled'}>다음 달 ▶</button>` +
+      `<button type="button" class="photo-days-monthall${dm ? '' : ' active'}" id="photoDaysMonthAll" onclick="togglePhotoDaysMonthAll()" aria-pressed="${dm ? 'false' : 'true'}" title="이 해의 모든 달 보기 (다시 누르면 월 보기)">전체</button>` +
+      `</div>`;
+  }
+
+  function photoDaysEmptyHtml(dayYear, dayMonth) {
+    const label = photoDaysMonthLabel(dayMonth, dayYear);
+    return `<div class="photo-days-empty" role="status">` +
+      `<div class="photo-days-empty-icon" aria-hidden="true">📅</div>` +
+      `<b class="photo-days-empty-title">${label}에는 사진이 없어요</b>` +
+      `<span class="photo-days-empty-msg">◀ 이전 달 · 다음 달 ▶로 다른 달을 보거나 ‘전체’로 이 해의 모든 날을 볼 수 있어요.</span>` +
+      `</div>`;
+  }
+
+  function shiftPhotoDaysMonth(delta) {
+    const cur = photoDaysNowYm();
+    const dm = /^\d{4}-\d{2}$/.test(photoState.dayMonth || '') ? photoState.dayMonth : '';
+    if (!dm) return;
+    const target = photoDaysShiftYm(dm, delta);
+    if (!target || target > cur) return;   // 미래 달은 보여 주지 않습니다
+    photoState.dayMonth = target;
+    photoState.dayYear = target.slice(0, 4);
+    reloadPhotos();
+  }
+
+  function togglePhotoDaysMonthAll() {
+    if (/^\d{4}-\d{2}$/.test(photoState.dayMonth || '')) {
+      photoState.dayMonth = '';   // 전체: 고른 해의 모든 달
+    } else {
+      const cur = photoDaysNowYm();
+      const y = /^\d{4}$/.test(photoState.dayYear || '') ? photoState.dayYear : cur.slice(0, 4);
+      photoState.dayYear = y;
+      photoState.dayMonth = (y === cur.slice(0, 4)) ? cur : `${y}-12`;
+    }
+    reloadPhotos();
   }
 
   // 하루씩 보기 정렬: 기본은 오래된 날짜부터(taken_asc, 1월 → 12월).
@@ -14513,6 +14687,8 @@
   window.addEventListener('resize', () => { layoutPhotoModeExtras(); syncPhotoFiltersUI(); });
   document.getElementById('photoFilters')?.addEventListener('input', updatePhotoFilterBadge);
   document.getElementById('photoFilters')?.addEventListener('change', updatePhotoFilterBadge);
+  // 사진 보기 한 줄 개수(자동/3개씩/4개씩) — 지난번에 고른 값을 그대로 되살립니다
+  try { applyPhotoCols(localStorage.getItem('photoGridCols') || ''); } catch (e) { applyPhotoCols(''); }
   layoutPhotoModeExtras();
   syncPhotoFiltersUI();
 
