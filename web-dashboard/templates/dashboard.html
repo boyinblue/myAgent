@@ -90,10 +90,27 @@
     .user-tag.active { background: #dcfce7; color: #166534; }
     .user-tag.inactive { background: #fee2e2; color: #991b1b; }
     .user-tag.env { background: #e0e7ff; color: #3730a3; }
+    /* 🔒 로그인 실패 누적 계정 잠금 배지 · 🔓 잠금 해제 버튼 */
+    .user-tag.locked { background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; }
+    .user-row-actions button.unlock { color: #92400e; border-color: #fcd34d; background: #fffbeb; font-weight: 700; }
     .user-row-meta { margin-top: 4px; font-size: 12px; color: #94a3b8; }
     .user-row-actions { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
     .user-row-actions button { padding: 6px 10px; font-size: 12.5px; border: 1px solid #cbd5e1; background: #f8fafc; color: #334155; border-radius: 8px; cursor: pointer; }
     .user-row-actions button.danger { color: #b91c1c; border-color: #fecaca; background: #fef2f2; }
+    /* Settings 탭: 🛠️ config.json 편집 (관리자 전용) */
+    .config-editor { display: flex; flex-direction: column; gap: 10px; }
+    .config-editor-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .config-editor-meta { flex: 1 1 220px; min-width: 0; font-size: 12px; color: #64748b; word-break: break-all; }
+    .config-editor-reveal { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: #475569; white-space: nowrap; }
+    .config-editor-bar button { padding: 6px 10px; font-size: 12px; }
+    .config-editor-bar button.config-editor-save { background: #4f46e5; color: #fff; border-color: #4f46e5; font-weight: 700; }
+    .config-editor-text { width: 100%; box-sizing: border-box; min-height: 340px; padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 10px;
+      background: #0f172a; color: #e2e8f0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.5; resize: vertical; white-space: pre; tab-size: 2; }
+    .config-editor-status { min-height: 18px; font-size: 12px; color: #475569; white-space: pre-wrap; word-break: break-word; }
+    .config-editor-status.ok { color: #166534; }
+    .config-editor-status.error { color: #b91c1c; }
+    .config-editor-hint { margin: 0; font-size: 11.5px; color: #94a3b8; line-height: 1.5; }
+    .config-editor-hint code { background: #f1f5f9; border-radius: 4px; padding: 0 4px; color: #475569; }
     .user-row-actions button:disabled { opacity: 0.45; cursor: default; }
     .user-pw-form { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
     .user-pw-form input[type="password"] { flex: 1 1 160px; padding: 7px 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; }
@@ -3519,6 +3536,31 @@
               </div>
             </article>
 
+            <!-- 🛠️ config.json 편집 (관리자 전용 · wide) -->
+            <article class="settings-card settings-card-wide" id="settingsCardConfigFile">
+              <header class="settings-card-head">
+                <span class="settings-card-icon" aria-hidden="true">🛠️</span>
+                <div class="settings-card-title">
+                  <h3>🛠️ config.json 편집</h3>
+                  <p>운영 중인 config.json 을 웹에서 직접 고칩니다. 저장 전 config.json.bak 백업·JSON 검사를 거치며, 민감 값(token·secret·password·key)은 기본으로 가려서 보여 줍니다.</p>
+                </div>
+              </header>
+              <div class="settings-card-body">
+                <div class="config-editor" id="configEditorPanel">
+                  <div class="config-editor-bar">
+                    <span class="config-editor-meta" id="configEditorMeta">불러오는 중…</span>
+                    <label class="config-editor-reveal" for="configEditorReveal"><input type="checkbox" id="configEditorReveal" onchange="onConfigRevealChange()"> 🔒 민감 값 표시</label>
+                    <button type="button" id="configEditorReloadBtn" class="sub-btn" onclick="loadConfigFile(true)">🔄 불러오기</button>
+                    <button type="button" id="configEditorCheckBtn" class="sub-btn" onclick="checkConfigJson()">✅ JSON 검사</button>
+                    <button type="button" id="configEditorSaveBtn" class="config-editor-save" onclick="saveConfigFile()">💾 저장</button>
+                  </div>
+                  <textarea id="configEditorText" class="config-editor-text" spellcheck="false" autocomplete="off" autocapitalize="none" aria-label="config.json 내용"></textarea>
+                  <div id="configEditorStatus" class="config-editor-status" role="status" aria-live="polite"></div>
+                  <p class="config-editor-hint">비밀 값은 <code>"***REDACTED***"</code> 로 보입니다 — 그대로 저장하면 기존 값이 유지됩니다. 값을 바꾸려면 직접 입력하거나 ‘🔒 민감 값 표시’를 켜세요. 저장 전에 <code>config.json.bak</code> 으로 백업합니다.</p>
+                </div>
+              </div>
+            </article>
+
             <!-- 👥 사용자 계정 관리 -->
             <article class="settings-card settings-card-wide" id="settingsCardUserAdmin">
               <header class="settings-card-head">
@@ -4182,6 +4224,7 @@
       if (window.storageOverflowPanel) window.storageOverflowPanel.open();
       if (document.getElementById('settingsFaceLocalBadge')) loadFaceLocalStatus();
       if (document.getElementById('userAdminPanel')) loadUsers();
+      if (document.getElementById('configEditorText') && !configEditorLoaded) loadConfigFile();   // 🛠️ config.json 편집 (관리자 전용)
       // 🛠 사진 관리 카드(관리자 전용): 예전 사진 관리 페이지에 들어갈 때 불러오던 관리 데이터를 설정 탭 진입 시 불러옵니다
       if (document.getElementById('settingsPhotoManageGroup')) {
         photoState.adminStaleRender = false;   // 아래 setPhotoMode 가 항상 새로 그립니다
@@ -4384,6 +4427,13 @@
       const sourceTag = isEnv
         ? '<span class="user-tag env">환경변수 (로컬 미저장)</span>'
         : '<span class="user-tag">DB</span>';
+      const failedCount = Number(u.failed_login_count || 0);
+      const locked = !!u.is_locked;
+      const lockedUntilText = locked && u.locked_until
+        ? new Date(Number(u.locked_until) * 1000).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', hour12: false }) : '';
+      const lockedTag = locked
+        ? `<span class="user-tag locked" title="잠금 해제 예정: ${escapeHtml(u.locked_until_iso || lockedUntilText)} KST">🔒 잠김 · ${escapeHtml(lockedUntilText)} 해제</span>` : '';
+      const failedNote = locked ? '' : (failedCount > 0 ? ` · 연속 로그인 실패 ${failedCount}회` : '');
       let actions;
       let pwForm = '';
       let photoTags = '';
@@ -4394,7 +4444,8 @@
       } else {
         const id = Number(u.id);
         const nextRole = u.role === 'admin' ? 'user' : 'admin';
-        actions = `<button type="button" onclick="toggleUserRole(${id}, '${nextRole}')">${nextRole === 'admin' ? '관리자로' : '일반으로'}</button>`
+        actions = (locked ? `<button type="button" class="unlock" onclick="unlockUserAccount(${id})" title="연속 로그인 실패 횟수와 잠금을 풉니다">🔓 잠금 해제</button>` : '')
+          + `<button type="button" onclick="toggleUserRole(${id}, '${nextRole}')">${nextRole === 'admin' ? '관리자로' : '일반으로'}</button>`
           + `<button type="button" onclick="toggleUserActive(${id}, ${u.is_active ? 'false' : 'true'})">${u.is_active ? '비활성으로' : '활성으로'}</button>`
           + `<button type="button" onclick="showUserPasswordForm(${id})">비밀번호 변경</button>`
           + `<button type="button" class="danger" onclick="deleteUserAccount(${id})">삭제</button>`;
@@ -4422,8 +4473,8 @@
       return `<div class="user-row" data-user-id="${isEnv ? 'env' : Number(u.id)}">
         <div class="user-row-main"><b>${escapeHtml(u.username)}</b>${name}
           <span class="user-tag ${u.role === 'admin' ? 'role-admin' : ''}">${roleLabel}</span>
-          <span class="user-tag ${u.is_active ? 'active' : 'inactive'}">${activeLabel}</span>${sourceTag}</div>
-        <div class="user-row-meta">${last}</div>
+          <span class="user-tag ${u.is_active ? 'active' : 'inactive'}">${activeLabel}</span>${sourceTag}${lockedTag}</div>
+        <div class="user-row-meta">${last}${failedNote}</div>
         ${photoTags}
         <div class="user-row-actions">${actions}</div>${pwForm}
       </div>`;
@@ -4444,6 +4495,19 @@
       setUserAdminNote(e.message, true);
       await loadUsers();
       return false;
+    }
+  }
+  // 🔓 관리자 수동 잠금 해제 — 연속 로그인 실패 횟수와 잠금 시각을 초기화합니다
+  async function unlockUserAccount(id) {
+    try {
+      const { resp, data } = await adminSend(`/api/admin/users/${Number(id)}/unlock`, {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' },
+        '계정 잠금을 해제하려면 관리자 로그인이 필요합니다.');
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      setUserAdminNote(`${data.user && data.user.username ? data.user.username : '계정'} 의 잠금을 풀었습니다.`);
+      await loadUsers();
+    } catch (e) {
+      setUserAdminNote(e.message, true);
     }
   }
   function toggleUserRole(id, role) {
@@ -4541,6 +4605,103 @@
       submit.disabled = false;
     }
   });
+
+  // ---------------- 🛠️ config.json 편집 (관리자 전용 · Settings 탭) ----------------
+  // GET 기본은 민감 값(token·secret·password·key)이 "***REDACTED***" 로 가려져 옵니다.
+  // 그대로 저장하면 서버가 기존 원본 값을 보존하고, 저장 전 config.json.bak 백업 + 원자적 교체를 합니다.
+  let configEditorLoaded = false;
+  let configEditorLoading = false;
+  let configEditorDirty = false;
+
+  async function loadConfigFile(force = false) {
+    const ta = document.getElementById('configEditorText');
+    if (!ta || configEditorLoading) return;
+    if (force && configEditorDirty) {
+      if (!confirm('편집 중인 내용이 있습니다. 서버의 config.json 을 다시 불러오면 편집한 내용이 사라집니다. 계속할까요?')) return;
+    }
+    configEditorLoading = true;
+    const status = document.getElementById('configEditorStatus');
+    const meta = document.getElementById('configEditorMeta');
+    const reveal = !!document.getElementById('configEditorReveal')?.checked;
+    try {
+      const resp = await fetch(`/api/admin/config-file${reveal ? '?reveal=1' : ''}`, { cache: 'no-store' });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      ta.value = JSON.stringify(data.data || {}, null, 2);
+      configEditorLoaded = true;
+      configEditorDirty = false;
+      if (meta) meta.textContent = `${data.path} · 수정 ${data.modified_at ? data.modified_at : '-'}${data.masked ? ' · 민감 값 가림' : ' · 민감 값 표시 중'}`;
+      if (status) { status.textContent = ''; status.classList.remove('error', 'ok'); }
+    } catch (e) {
+      if (status) { status.textContent = `config.json 을 불러오지 못했습니다: ${e.message}`; status.classList.remove('ok'); status.classList.add('error'); }
+    } finally {
+      configEditorLoading = false;
+    }
+  }
+
+  function checkConfigJson(showOk = true) {
+    const ta = document.getElementById('configEditorText');
+    const status = document.getElementById('configEditorStatus');
+    if (!ta || !status) return null;
+    let parsed;
+    try {
+      parsed = JSON.parse(ta.value);
+    } catch (e) {
+      status.textContent = `❌ JSON 문법 오류: ${e.message}`;
+      status.classList.remove('ok'); status.classList.add('error');
+      return null;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      status.textContent = '❌ 최상위는 JSON 객체({ ... })여야 합니다.';
+      status.classList.remove('ok'); status.classList.add('error');
+      return null;
+    }
+    if (showOk) { status.textContent = '✅ JSON 문법이 올바릅니다.'; status.classList.remove('error'); status.classList.add('ok'); }
+    return parsed;
+  }
+
+  function onConfigRevealChange() {
+    // 🔒 민감 값 표시 토글: 서버에서 다시 불러옵니다 (편집 중이면 확인 후)
+    if (configEditorDirty && !confirm('민감 값 표시를 바꾸면 서버에서 다시 불러옵니다. 편집 중인 내용이 사라집니다. 계속할까요?')) {
+      const cb = document.getElementById('configEditorReveal');
+      if (cb) cb.checked = !cb.checked;
+      return;
+    }
+    loadConfigFile(false);
+  }
+
+  async function saveConfigFile() {
+    const ta = document.getElementById('configEditorText');
+    const status = document.getElementById('configEditorStatus');
+    const saveBtn = document.getElementById('configEditorSaveBtn');
+    if (!ta || !status) return;
+    if (!checkConfigJson(false)) return;
+    if (!confirm('이 내용으로 config.json 을 저장할까요?\n\n· 저장 전 config.json.bak 로 백업합니다\n· 저장 즉시 일부 화면 설정에 반영됩니다')) return;
+    if (saveBtn) saveBtn.disabled = true;
+    status.textContent = '저장하는 중…';
+    status.classList.remove('error', 'ok');
+    try {
+      const reveal = !!document.getElementById('configEditorReveal')?.checked;
+      const resp = await fetch('/api/admin/config-file', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: ta.value, reveal: reveal }),
+      });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      ta.value = JSON.stringify(data.data || {}, null, 2);
+      configEditorDirty = false;
+      status.textContent = `✅ 저장했습니다. (백업: ${data.backup_path || 'config.json.bak'})`;
+      status.classList.remove('error'); status.classList.add('ok');
+      const meta = document.getElementById('configEditorMeta');
+      if (meta && data.path) meta.textContent = `${data.path} · 수정 ${data.modified_at ? data.modified_at : '방금'}${data.masked ? ' · 민감 값 가림' : ' · 민감 값 표시 중'}`;
+    } catch (e) {
+      status.textContent = `❌ 저장하지 못했습니다: ${e.message}`;
+      status.classList.remove('ok'); status.classList.add('error');
+    } finally {
+      if (saveBtn) saveBtn.disabled = false;
+    }
+  }
+  document.getElementById('configEditorText')?.addEventListener('input', () => { configEditorDirty = true; });
 
   // ---------------- 📊 Gemini API 사용 히스토리 (관리자 전용 · Settings 탭) ----------------
   let geminiUsageLoaded = false;

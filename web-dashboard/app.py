@@ -12,10 +12,11 @@ import sqlite3
 import io
 import hmac
 import ipaddress
+import math
 import threading
 import time
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from flask import Flask, render_template, request, jsonify, redirect, url_for, session, g
 from pathlib import Path
 from contextlib import redirect_stdout
@@ -644,6 +645,7 @@ def sensitive_seconds_left() -> int:
 
 
 import users  # 사용자 계정 저장소 (credentials/users.db · 비밀번호는 단방향 해시만)
+import config_editor  # Settings 탭 🛠️ config.json 편집 (관리자 전용 · 민감 값 마스킹)
 
 
 def current_allowed_tags():
@@ -789,6 +791,95 @@ def reset_auth_login_rate_limit():
         _auth_login_locked_until.clear()
 
 
+def clear_auth_login_limits(username):
+    """한 계정에 대한 로그인 시도 제한 메모리(IP+아이디)를 지웁니다 (관리자 수동 잠금 해제 시)."""
+    uname = str(username or '').strip().lower()
+    if not uname:
+        return 0
+    removed = 0
+    with _auth_login_lock:
+        for store in (_auth_login_failures, _auth_login_locked_until):
+            for key in [k for k in store if k.endswith(':' + uname)]:
+                store.pop(key, None)
+                removed += 1
+    with _admin_login_lock:
+        for store in (_admin_login_failures, _admin_login_locked_until):
+            for key in [k for k in store if k.startswith('admin:' + uname + ':')]:
+                store.pop(key, None)
+                removed += 1
+    return removed
+
+
+def _account_locked_response(state):
+    """로그인 실패 누적으로 잠긴 계정 — 423 Locked (비밀번호가 맞아도 거절)."""
+    remaining = max(1, int(state.get('remaining_seconds') or 1))
+    minutes = max(1, int(math.ceil(remaining / 60)))
+    message = f'로그인 실패가 누적되어 계정이 일시 잠겼습니다. {minutes}분 후 다시 시도해 주세요.'
+    response = jsonify({'error': message, 'code': 'account_locked',
+                        'locked_until': state.get('locked_until'), 'retry_after': remaining})
+    response.status_code = 423
+    response.headers['Retry-After'] = str(remaining)
+    return response
+
+
+def login_lockout_message(username, ip, failed_count, locked_until, lock_seconds):
+    """계정 잠금 텔레그램 리포트 문구 — 비밀번호는 절대 포함하지 않습니다."""
+    kst = timezone(timedelta(hours=9))
+    try:
+        unlocked = datetime.fromtimestamp(float(locked_until), tz=kst).strftime('%Y-%m-%d %H:%M:%S')
+    except (TypeError, ValueError, OverflowError, OSError):
+        unlocked = '-'
+    minutes = max(1, int(math.ceil(float(lock_seconds or 0) / 60)))
+    return (
+        '🔒 로그인 실패 누적 — 계정 일시 잠금\n'
+        f'· 계정: {username}\n'
+        f'· 요청 IP: {ip}\n'
+        f'· 연속 실패: {int(failed_count or 0)}회\n'
+        f'· 잠금 해제 예정: {unlocked} KST (약 {minutes}분 후)\n'
+        '※ 비밀번호는 기록하지 않습니다.'
+    )
+
+
+def _dispatch_login_lockout_alert(text):
+    """텔레그램 발송 (짧은 타임아웃 3초 · 실패해도 계정 잠금은 그대로 유지)."""
+    try:
+        external_access.send_telegram(text, timeout=3)
+    except Exception:
+        pass
+
+
+def notify_login_lockout(result, ip=None):
+    """잠금 시작을 텔레그램으로 즉시 알립니다 — 로그인 응답 지연을 막으려고 백그라운드 스레드로 보냅니다."""
+    try:
+        text = login_lockout_message(result.get('username'), ip or _client_ip(), result.get('failed_count'),
+                                     result.get('locked_until'), users.lockout_seconds())
+    except Exception:
+        return None
+    thread = threading.Thread(target=_dispatch_login_lockout_alert, args=(text,),
+                              name='login-lockout-alert', daemon=True)
+    thread.start()
+    return thread
+
+
+def _invalidate_config_caches():
+    """config.json 저장 뒤 관련 캐시를 안전하게 비웁니다 (실패해도 저장 결과에는 영향 없음)."""
+    try:
+        mod = sys.modules.get('office') or __import__('office')
+        fn = getattr(mod, 'invalidate_disk_cache', None)
+        if callable(fn):
+            fn()
+    except Exception:
+        pass
+    try:
+        mod = sys.modules.get('photos') or __import__('photos')
+        for name in ('_facets_cache', '_tags_cache', '_tag_weights_cache', '_mount_cache', '_similar_cache'):
+            cache = getattr(mod, name, None)
+            if isinstance(cache, dict):
+                cache.clear()
+    except Exception:
+        pass
+
+
 def _apply_login_session(user):
     """로그인에 성공한 사용자로 세션을 채웁니다. 비밀번호·해시는 세션에 넣지 않습니다."""
     token = session.get('token')
@@ -823,10 +914,14 @@ def api_auth_login():
     key = f"{_client_ip()}:{username}"
     if denied := _auth_login_limited(key):
         return denied
-    user = users.authenticate(username, password)
-    if denied := _auth_login_result(key, bool(user)):
+    result = users.authenticate_ex(username, password)
+    if result.get('status') == 'locked':
+        return _account_locked_response(result)   # 잠금 중에는 비밀번호가 맞아도 423
+    if result.get('locked_now'):
+        notify_login_lockout(result)   # 5회째 실패로 잠금 시작 → 텔레그램 즉시 리포트 (비동기)
+    if denied := _auth_login_result(key, result.get('status') == 'ok'):
         return denied
-    _apply_login_session(user)
+    _apply_login_session(result['user'])
     session.pop('sensitive_until', None)
     return jsonify({'success': True, 'user': session_user()})
 
@@ -855,16 +950,28 @@ def api_admin_login():
         return denied
     if not _admin_users_enabled():
         return jsonify({'error': 'Admin password not configured'}), 503
-    matched = {'user': None}
+    # 계정이 잠겨 있으면 비밀번호가 맞아도 423 (IP 시도 제한 실패 횟수에 포함하지 않음)
+    lock = users.lock_state(username)
+    if lock and lock.get('status') == 'locked':
+        return _account_locked_response(lock)
+    matched = {'user': None, 'locked': None}
 
     def matches():
-        found = users.authenticate(username, supplied)
-        if found and found.get('role') == 'admin':
-            matched['user'] = found
+        result = users.authenticate_ex(username, supplied)
+        if result.get('status') == 'locked':
+            matched['locked'] = result
+            return False
+        if result.get('status') == 'ok' and result['user'].get('role') == 'admin':
+            matched['user'] = result['user']
             return True
+        if result.get('locked_now'):
+            notify_login_lockout(result)
         return False
 
-    if denied := _password_denied(f'admin:{username}', matches, ADMIN_INVALID_MESSAGE):
+    denied = _password_denied(f'admin:{username}', matches, ADMIN_INVALID_MESSAGE)
+    if matched['locked']:
+        return _account_locked_response(matched['locked'])
+    if denied:
         return denied
     _apply_login_session(matched['user'])
     session.pop('sensitive_until', None)
@@ -905,6 +1012,11 @@ def api_admin_users_list():
             'updated_at': None,
             'last_login_at': None,
             'allowed_tags': [],
+            'failed_login_count': 0,
+            'locked_until': None,
+            'locked_until_iso': None,
+            'is_locked': False,
+            'lock_remaining_seconds': 0,
             'source': 'env',
             'readonly_password': True,
         })
@@ -968,6 +1080,18 @@ def api_admin_users_photo_tags(user_id):
     return jsonify({'ok': True, 'user': updated})
 
 
+@app.route('/api/admin/users/<int:user_id>/unlock', methods=['POST'])
+def api_admin_users_unlock(user_id):
+    """🔓 계정 잠금 해제 (관리자 전용) — 연속 로그인 실패 횟수와 잠금 시각을 초기화합니다."""
+    if denied := require_admin():
+        return denied
+    unlocked = users.unlock_user(user_id)
+    if unlocked is None:
+        return jsonify({'error': '계정을 찾을 수 없습니다.'}), 404
+    clear_auth_login_limits(unlocked['username'])
+    return jsonify({'ok': True, 'user': unlocked})
+
+
 @app.route('/api/admin/users/<int:user_id>', methods=['DELETE'])
 def api_admin_users_delete(user_id):
     if denied := require_admin():
@@ -980,6 +1104,41 @@ def api_admin_users_delete(user_id):
     if not deleted:
         return jsonify({'error': '계정을 찾을 수 없습니다.'}), 404
     return jsonify({'ok': True})
+
+
+@app.route('/api/admin/config-file', methods=['GET'])
+def api_admin_config_file_get():
+    """🛠️ config.json 편집 (관리자 전용). 기본은 민감 값(token·secret·password·key)을 가려서, ?reveal=1 이면 원본을 돌려줍니다."""
+    if denied := require_admin():
+        return denied
+    reveal = request.args.get('reveal') == '1'
+    try:
+        return jsonify(config_editor.config_view(reveal=reveal))
+    except config_editor.ConfigEditError as exc:
+        return jsonify({'error': str(exc), 'code': exc.code}), exc.status
+
+
+@app.route('/api/admin/config-file', methods=['PUT'])
+def api_admin_config_file_put():
+    """🛠️ config.json 저장 (관리자 전용). JSON 검증 후 마스킹 센티널은 기존 원본 값을 보존하고, .bak 백업 뒤 원자적으로 저장합니다."""
+    if denied := require_admin():
+        return denied
+    raw = request.get_json(silent=True)
+    if not isinstance(raw, dict):
+        return jsonify({'error': '요청 본문이 JSON 객체가 아닙니다.', 'code': 'invalid_json'}), 400
+    reveal = bool(raw.get('reveal'))
+    try:
+        if isinstance(raw.get('text'), str):
+            incoming = config_editor.parse_config_text(raw['text'])
+        elif 'data' in raw:
+            incoming = raw['data']
+        else:
+            incoming = raw   # 본문 자체가 설정 JSON
+        config_editor.save_config(incoming)
+    except config_editor.ConfigEditError as exc:
+        return jsonify({'error': str(exc), 'code': exc.code}), exc.status
+    _invalidate_config_caches()
+    return jsonify(config_editor.config_view(reveal=reveal))
 
 
 @app.route('/api/admin/gemini-usage')
