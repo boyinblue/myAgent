@@ -437,6 +437,7 @@ CREATE TABLE IF NOT EXISTS photo_faces (
     cluster_id INTEGER,
     source TEXT DEFAULT 'auto',     -- auto | manual
     ignored INTEGER NOT NULL DEFAULT 0,   -- 1이면 얼굴 아님(무시) — 클러스터·인물 목록·통계에서 제외, 행은 남겨 재스캔에 다시 나오지 않게 함
+    cluster_excluded INTEGER NOT NULL DEFAULT 0,   -- 1이면 사용자가 이 얼굴을 그룹에서 제외 — 자동 묶기·다시 스캔에서도 다시 묶지 않음
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -620,6 +621,8 @@ def migrate(conn):
         conn.execute("ALTER TABLE photo_faces ADD COLUMN ignored INTEGER NOT NULL DEFAULT 0")
     if face_cols and "source" not in face_cols:
         conn.execute("ALTER TABLE photo_faces ADD COLUMN source TEXT DEFAULT 'auto'")
+    if face_cols and "cluster_excluded" not in face_cols:
+        conn.execute("ALTER TABLE photo_faces ADD COLUMN cluster_excluded INTEGER NOT NULL DEFAULT 0")
     if face_cols and "updated_at" not in face_cols:
         conn.execute("ALTER TABLE photo_faces ADD COLUMN updated_at TEXT")
         conn.execute("UPDATE photo_faces SET updated_at = COALESCE(created_at, ?) WHERE updated_at IS NULL",

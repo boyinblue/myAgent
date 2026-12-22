@@ -379,7 +379,7 @@ class FaceModalTemplateTest(unittest.TestCase):
             self.assertIn(needle, modal, f"모달에 {needle!r} 가 없습니다")
         for needle in ("function facePreviewUnassign()", "function facePreviewMove()",
                        "function facePreviewIgnore()", "async function facePreviewAction(",
-                       "facePreviewAction('unassign'", "facePreviewAction('move'",
+                       "facePreviewAction('exclude'", "facePreviewAction('move'",
                        "facePreviewAction('ignore'", "`/api/faces/${fid}/${kind}`",
                        "renderFacePreviewPeopleSelect()", "loadFacePreviewPeople()",
                        "loadFaceClusters()", "loadFacePeople()"):

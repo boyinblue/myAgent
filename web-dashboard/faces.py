@@ -1696,6 +1696,31 @@ def api_faces_ignore(face_id):
     return jsonify({"ok": True, "success": True, **res})
 
 
+@bp.route("/api/faces/<int:face_id>/exclude", methods=["POST"])
+def api_faces_exclude(face_id):
+    """얼굴 하나를 지금 붙은 그룹·사람에서 제외합니다 (관리자 전용).
+    person_id=NULL, cluster_id=NULL, ignored=0, cluster_excluded=1 — 미분류가 되지만 자동 묶기·다시 스캔에서도
+    다시 같은 그룹으로 묶이지 않습니다. 그룹 카운트·face 태그는 즉시 다시 맞춰집니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    conn, _ = _db_busy()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        res = _retry_locked(conn, lambda: pf.exclude_face_from_group(conn, face_id))
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except sqlite3.OperationalError as exc:
+        return _db_busy_response(exc)
+    finally:
+        conn.close()
+    _invalidate()
+    return jsonify({"ok": True, "success": True, **res})
+
+
 @bp.route("/api/faces/people/<int:person_id>", methods=["DELETE"])
 def api_faces_person_delete(person_id):
     """사람을 지웁니다. 얼굴 임베딩은 남겨(person_id=NULL) 다시 묶을 수 있게 합니다."""

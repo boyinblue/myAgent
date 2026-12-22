@@ -834,6 +834,10 @@ def store_detected_faces(conn, sha256, faces, auto_match_threshold=AUTO_MATCH_TH
     ignored_boxes = [(float(r[0]), float(r[1]), float(r[2]), float(r[3])) for r in conn.execute(
         "SELECT bbox_x, bbox_y, bbox_w, bbox_h FROM photo_faces "
         "WHERE sha256 = ? AND COALESCE(ignored, 0) = 1", (sha256,))]
+    # 사용자가 그룹에서 제외한 얼굴(cluster_excluded=1)도 같은 자리를 다시 검출해도 되살리지 않고 그대로 둡니다
+    excluded_boxes = [(float(r[0]), float(r[1]), float(r[2]), float(r[3])) for r in conn.execute(
+        "SELECT bbox_x, bbox_y, bbox_w, bbox_h FROM photo_faces "
+        "WHERE sha256 = ? AND COALESCE(cluster_excluded, 0) = 1 AND COALESCE(ignored, 0) = 0", (sha256,))]
     people_vecs = _load_people_embeddings(conn)
     prepared = []
     for face in faces or []:
@@ -842,6 +846,8 @@ def store_detected_faces(conn, sha256, faces, auto_match_threshold=AUTO_MATCH_TH
         x, y, w, h = _extract_bbox(face)
         if any(_bbox_iou((x, y, w, h), box) >= IGNORED_FACE_IOU for box in ignored_boxes):
             continue   # 사용자가 '얼굴 아님'으로 지운 자리 — 다시 넣지 않습니다
+        if any(_bbox_iou((x, y, w, h), box) >= IGNORED_FACE_IOU for box in excluded_boxes):
+            continue   # 사용자가 그룹에서 제외한 얼굴 자리 — 다시 넣지 않습니다
         try:
             score = float(face.get("score") or 0.0)
         except (TypeError, ValueError):
@@ -862,7 +868,8 @@ def store_detected_faces(conn, sha256, faces, auto_match_threshold=AUTO_MATCH_TH
 
     def write():
         removed = conn.execute("DELETE FROM photo_faces WHERE sha256 = ? AND source = 'auto' "
-                               "AND COALESCE(ignored, 0) = 0", (sha256,)).rowcount
+                               "AND COALESCE(ignored, 0) = 0 AND COALESCE(cluster_excluded, 0) = 0",
+                               (sha256,)).rowcount
         for x, y, w, h, score, blob, person_id in prepared:
             conn.execute(
                 """INSERT INTO photo_faces (sha256, bbox_x, bbox_y, bbox_w, bbox_h, score, embedding,
@@ -968,6 +975,7 @@ def cluster_unassigned_faces(conn, threshold=CLUSTER_THRESHOLD):
     rows = conn.execute(
         """SELECT id, score, embedding FROM photo_faces
            WHERE person_id IS NULL AND embedding IS NOT NULL AND COALESCE(ignored, 0) = 0
+             AND COALESCE(cluster_excluded, 0) = 0
            ORDER BY COALESCE(score, 0) DESC, id ASC""").fetchall()
     clusters = _cluster_numpy(rows, threshold)
     if clusters is None:
@@ -981,7 +989,8 @@ def cluster_unassigned_faces(conn, threshold=CLUSTER_THRESHOLD):
 
     def write():
         conn.execute("UPDATE photo_faces SET cluster_id = NULL "
-                     "WHERE person_id IS NULL AND cluster_id IS NOT NULL AND COALESCE(ignored, 0) = 0")
+                     "WHERE person_id IS NULL AND cluster_id IS NOT NULL AND COALESCE(ignored, 0) = 0 "
+                     "AND COALESCE(cluster_excluded, 0) = 0")
         for i in range(0, len(updates), 500):
             conn.executemany("UPDATE photo_faces SET cluster_id = ?, updated_at = ? WHERE id = ?",
                              updates[i:i + 500])
@@ -1007,8 +1016,8 @@ def assign_cluster_to_person(conn, cluster_id, name, tag_photos=True):
     pid, created = _get_or_create_person(conn, clean)
     now = pix.now_iso()
     conn.execute(
-        "UPDATE photo_faces SET person_id = ?, cluster_id = NULL, source = 'manual', updated_at = ? "
-        "WHERE cluster_id = ? AND COALESCE(ignored, 0) = 0", (pid, now, cid))
+        "UPDATE photo_faces SET person_id = ?, cluster_id = NULL, cluster_excluded = 0, source = 'manual', "
+        "updated_at = ? WHERE cluster_id = ? AND COALESCE(ignored, 0) = 0", (pid, now, cid))
     shas = sorted({r[1] for r in rows})
     if tag_photos:
         for sha in shas:
@@ -1041,7 +1050,8 @@ def assign_faces_to_person(conn, face_ids, name, tag_photos=True):
     pid, created = _get_or_create_person(conn, clean)
     now = pix.now_iso()
     conn.executemany(
-        "UPDATE photo_faces SET person_id = ?, cluster_id = NULL, source = 'manual', updated_at = ? WHERE id = ?",
+        "UPDATE photo_faces SET person_id = ?, cluster_id = NULL, cluster_excluded = 0, source = 'manual', "
+        "updated_at = ? WHERE id = ?",
         [(pid, now, int(r[0])) for r in rows])
     shas = sorted({r[1] for r in rows})
     if tag_photos:
@@ -1087,8 +1097,8 @@ def delete_person(conn, person_id):
     old = row[0]
     shas = [r[0] for r in conn.execute("SELECT DISTINCT sha256 FROM photo_faces WHERE person_id = ?", (pid,))]
     cur = conn.execute(
-        "UPDATE photo_faces SET person_id = NULL, cluster_id = NULL, updated_at = ? WHERE person_id = ?",
-        (pix.now_iso(), pid))
+        "UPDATE photo_faces SET person_id = NULL, cluster_id = NULL, cluster_excluded = 0, updated_at = ? "
+        "WHERE person_id = ?", (pix.now_iso(), pid))
     unlinked = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0
     conn.execute("DELETE FROM people WHERE id = ?", (pid,))
     for sha in shas:
@@ -1159,8 +1169,8 @@ def unassign_face(conn, face_id):
     fid, sha, prev_person, prev_cluster, _ignored = _face_by_id(conn, face_id)
     now = pix.now_iso()
     conn.execute(
-        "UPDATE photo_faces SET person_id = NULL, cluster_id = NULL, ignored = 0, updated_at = ? WHERE id = ?",
-        (now, fid))
+        "UPDATE photo_faces SET person_id = NULL, cluster_id = NULL, ignored = 0, cluster_excluded = 0, "
+        "updated_at = ? WHERE id = ?", (now, fid))
     _refresh_face_tags(conn, sha)
     conn.commit()
     return {"face_id": fid, "sha256": sha, "person_id": None, "cluster_id": None, "ignored": 0,
@@ -1181,8 +1191,8 @@ def move_face_to_person(conn, face_id, person_id):
         raise LookupError("옮길 사람을 찾을 수 없습니다")
     now = pix.now_iso()
     conn.execute(
-        "UPDATE photo_faces SET person_id = ?, cluster_id = NULL, ignored = 0, source = 'manual', "
-        "updated_at = ? WHERE id = ?", (pid, now, fid))
+        "UPDATE photo_faces SET person_id = ?, cluster_id = NULL, ignored = 0, cluster_excluded = 0, "
+        "source = 'manual', updated_at = ? WHERE id = ?", (pid, now, fid))
     _refresh_face_tags(conn, sha)
     conn.commit()
     return {"face_id": fid, "sha256": sha, "person_id": pid, "person_name": prow[1],
@@ -1196,12 +1206,38 @@ def ignore_face(conn, face_id):
     fid, sha, prev_person, prev_cluster, _ignored = _face_by_id(conn, face_id)
     now = pix.now_iso()
     conn.execute(
-        "UPDATE photo_faces SET person_id = NULL, cluster_id = NULL, ignored = 1, updated_at = ? WHERE id = ?",
-        (now, fid))
+        "UPDATE photo_faces SET person_id = NULL, cluster_id = NULL, ignored = 1, cluster_excluded = 0, "
+        "updated_at = ? WHERE id = ?", (now, fid))
     _refresh_face_tags(conn, sha)
     conn.commit()
     return {"face_id": fid, "sha256": sha, "ignored": 1, "person_id": None, "cluster_id": None,
             "previous_person_id": prev_person, "previous_cluster_id": prev_cluster}
+
+
+def exclude_face_from_group(conn, face_id):
+    """이 얼굴을 지금 붙은 그룹(cluster_id) 또는 사람(person_id)에서 떼어 '그룹 제외'로 표시합니다.
+    person_id·cluster_id NULL, ignored=0, cluster_excluded=1 — 미분류 상태로 남지만 자동 묶기
+    (cluster_unassigned_faces)와 다시 스캔(store_detected_faces)에서도 다시 같은 그룹으로 묶지 않습니다.
+    얼굴 자체('얼굴 아님' 무시)는 아니라서 통계·미분류 개수에는 그대로 남습니다.
+    그 사진의 source='face' 태그도 다시 맞춥니다."""
+    try:
+        fid = int(face_id)
+    except (TypeError, ValueError):
+        raise ValueError("face_id 가 올바르지 않습니다")
+    row = conn.execute(
+        "SELECT id, sha256, person_id, cluster_id, COALESCE(ignored, 0) FROM photo_faces WHERE id = ?",
+        (fid,)).fetchone()
+    if row is None:
+        raise LookupError("해당 얼굴이 없습니다")
+    sha, prev_person, prev_cluster = row[1], row[2], row[3]
+    now = pix.now_iso()
+    conn.execute(
+        "UPDATE photo_faces SET person_id = NULL, cluster_id = NULL, ignored = 0, cluster_excluded = 1, "
+        "updated_at = ? WHERE id = ?", (now, fid))
+    _refresh_face_tags(conn, sha)
+    conn.commit()
+    return {"face_id": fid, "sha256": sha, "person_id": None, "cluster_id": None, "ignored": 0,
+            "cluster_excluded": 1, "previous_person_id": prev_person, "previous_cluster_id": prev_cluster}
 
 
 # ---------------------------------------------------------------- llm-dashboard 얼굴 검출 호출

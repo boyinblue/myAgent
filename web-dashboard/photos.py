@@ -179,7 +179,7 @@ SCHEMA_REQUIRED_COLUMNS = {
     "photo_flags": ("rotation", "liked", "disliked", "view_count", "click_count", "hidden", "low_priority", "user_title"),
     "photo_ai": ("hints", "comment", "location"),
     "hidden_folder_rules": ("action",),
-    "photo_faces": ("ignored", "source", "updated_at"),
+    "photo_faces": ("ignored", "source", "updated_at", "cluster_excluded"),
 }
 
 
