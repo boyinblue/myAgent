@@ -214,19 +214,19 @@ class OfficeFaceTestBase(unittest.TestCase):
 
 
 class FaceEmployeeDefinitionTest(OfficeFaceTestBase):
-    def test_staff_has_nine_including_face_with_complete_profile(self):
-        self.assertEqual(len(office.STAFF), 9)
-        self.assertEqual([row[0] for row in office.STAFF][-1], "face")
+    def test_staff_has_ten_including_face_with_complete_profile(self):
+        # 9번째 Face 뒤에 10번째로 보안관(guard)이 추가됐습니다
+        self.assertEqual(len(office.STAFF), 10)
+        self.assertEqual([row[0] for row in office.STAFF][-2:], ["face", "guard"])
         self.assertIn("face", office.CALLS)
         self.assertIn("face", office.THINK_PHOTO)
         self.assertIn("face", office.PROFILES)
 
         data = self.get_office()
-        self.assertEqual(len(data["staff"]), 9)
+        self.assertEqual(len(data["staff"]), 10)
         keys = [s["key"] for s in data["staff"]]
         self.assertEqual(keys, [row[0] for row in office.STAFF])
-        self.assertEqual(keys[-1], "face")
-        face = data["staff"][-1]
+        face = data["staff"][keys.index("face")]
         self.assertEqual(face["name"], "Face")
         self.assertEqual(face["role"], "인물 라벨링")
         profile = face["profile"]
@@ -988,20 +988,22 @@ class FaceOfficeJsTest(unittest.TestCase):
         rows = [float(x) for x in re.search(r"const ROWS = \[([^\]]+)\]", self.js).group(1).split(",")]
         return columns, rows
 
-    def test_nine_desks_fit_without_overlap_in_five_column_grid(self):
+    def test_ten_desks_fit_without_overlap_in_five_column_grid(self):
         columns, rows = self.columns_rows()
         self.assertEqual(len(columns), 5)
         self.assertEqual(len(rows), 2)
         keys = [row[0] for row in office.STAFF]
-        self.assertEqual(len(keys), 9)
+        self.assertEqual(len(keys), 10)
         self.assertLessEqual(len(keys), len(columns) * len(rows))
         positions = [(columns[i % len(columns)], rows[i // len(columns)]) for i in range(len(keys))]
         self.assertEqual(len(set(positions)), len(keys), "두 직원이 같은 자리에 앉으면 안 됩니다")
         gaps = [b - a for a, b in zip(columns, columns[1:])]
         self.assertGreaterEqual(min(gaps), 2.3, "보이지 않는 누르기 상자(폭 2.3)가 겹치지 않아야 합니다")
-        # Face 는 마지막 자리(둘째 줄 네 번째 칸)에 앉습니다
+        # Face 는 둘째 줄 네 번째 칸, 보안관(guard)은 빈 마지막 칸(둘째 줄 다섯 번째)에 앉습니다
         face_x, face_z = positions[keys.index("face")]
         self.assertEqual((face_x, face_z), (columns[3], rows[1]))
+        guard_x, guard_z = positions[keys.index("guard")]
+        self.assertEqual((guard_x, guard_z), (columns[4], rows[1]))
 
     def test_looks_and_profile_colors_match(self):
         for key, *_ in office.STAFF:

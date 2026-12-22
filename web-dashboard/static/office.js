@@ -27,6 +27,7 @@ const LOOKS = {
   echo: { shirt: '#ca8a04', hair: '#4c1d95', skin: '#f6d3b3', style: 'bun', icons: ['💬', '✉️'] },
   scribe: { shirt: '#be123c', hair: '#713f12', skin: '#e8b48a', style: 'long', icons: ['🎙️', '📝'] },
   face: { shirt: '#ec4899', hair: '#78350f', skin: '#f6d3b3', style: 'bun', icons: ['🙂', '👥', '🏷️'] },
+  guard: { shirt: '#0f766e', hair: '#1f2937', skin: '#f2c9a5', style: 'short', icons: ['🛡️', '🚨', '🔒'] },
 };
 const FALLBACK_LOOK = { shirt: '#64748b', hair: '#111827', skin: '#f2c9a5', style: 'short', icons: ['⚙️'] };
 
@@ -82,6 +83,8 @@ function sizeText(bytes) {
 }
 
 function statusText(s) {
+  // 보안관이 대기(알림·자동 차단 모두 꺼짐) 상태면 '퇴근'이 아니라 대기 문구를 그대로 보여 줍니다
+  if (s.guard_status && s.guard_status.level === 'idle' && s.state === 'off') return s.detail || '대기';
   if (s.state === 'working') return `작업 중${s.detail ? ` · ${s.detail}` : ''}`;
   if (s.state === 'sleeping') return `취침 중 · ${Math.max(1, Math.ceil(s.leave_in / 60))}분 안에 일이 없으면 퇴근`;
   if (s.state === 'paused') return `일시 정지 · ${s.detail}`;
@@ -95,7 +98,7 @@ function renderStaff(staff) {
   const focused = activeEl?.dataset?.call && inList ? { attr: 'call', key: activeEl.dataset.call }
     : activeEl?.dataset?.report && inList ? { attr: 'report', key: activeEl.dataset.report } : null;   // 5초마다 다시 그려도 키보드 초점 유지 (출근 현황 칩의 초점은 renderAttendance 가 따로 유지)
   staffList.innerHTML = staff.map((s) => `<li title="${escapeHtml(statusText(s))}">
-      <span class="office-dot ${escapeHtml(s.state)}"></span>
+      <span class="office-dot ${escapeHtml(s.state)}${s.guard_status && s.guard_status.level === 'alert' ? ' alert' : ''}"></span>
       <span class="office-staff-info" role="button" tabindex="0" data-report="${escapeHtml(s.key)}" title="${escapeHtml(s.name)} 업무 보고 보기"><b>${escapeHtml(s.name)}</b> ${escapeHtml(s.role)}<span class="st">${escapeHtml(statusText(s))}</span></span>
       ${(s.state === 'working' || !window.dashboardAdminAuthenticated) ? '' : `<button type="button" data-call="${escapeHtml(s.key)}">부르기</button>`}</li>`).join('');
   if (focused) staffList.querySelector(`[data-${focused.attr}="${CSS.escape(focused.key)}"]`)?.focus();
@@ -116,10 +119,10 @@ function renderAttendance(staff) {
     + `${working ? '<i class="office-att-live" aria-hidden="true"></i>' : ''}작업 중 ${working}명</span>`;
   attendance.innerHTML = summaryChip + staff.map((s) => {
     const stateLabel = REPORT_LABELS[s.state] || s.state;
-    return `<button type="button" class="office-att-chip ${escapeHtml(s.state)}" data-report="${escapeHtml(s.key)}" `
+    return `<button type="button" class="office-att-chip ${escapeHtml(s.state)}${s.guard_status && s.guard_status.level === 'alert' ? ' guard-alert' : ''}" data-report="${escapeHtml(s.key)}" `
       + `title="${escapeHtml(s.name)} · ${escapeHtml(statusText(s))}" `
       + `aria-label="${escapeHtml(s.name)} ${escapeHtml(stateLabel)} — 업무 보고 보기">`
-      + `<span class="office-dot ${escapeHtml(s.state)}"></span>${escapeHtml(s.name)}</button>`;
+      + `<span class="office-dot ${escapeHtml(s.state)}${s.guard_status && s.guard_status.level === 'alert' ? ' alert' : ''}"></span>${escapeHtml(s.name)}</button>`;
   }).join('');
   if (focusedKey) attendance.querySelector(`[data-report="${CSS.escape(focusedKey)}"]`)?.focus({ preventScroll: true });
 }
@@ -333,6 +336,7 @@ const REPORT_WHY_NOT = {
   working: '지금 작업 중이라 부를 필요가 없습니다.',
   porter: '아이폰 앱에서 사진을 보내면 일을 시작합니다. 직접 부를 수는 없습니다.',
   echo: '텔레그램으로 말을 걸면 일을 시작합니다. 직접 부를 수는 없습니다.',
+  guard: '보안관은 외부 접속을 자동으로 감시합니다. 설정 → 🌐 외부 접속 알림에서 바꿀 수 있습니다.',
 };
 
 const REPORT_STYLE = `
@@ -423,6 +427,23 @@ const REPORT_STYLE = `
 .office-face-scanline { margin: 8px 0 0; font-size: 12px; color: #475569; line-height: 1.45; word-break: keep-all; overflow-wrap: anywhere; }
 .office-face-scanline.running { color: #9d174d; font-weight: 600; }
 .office-face-workers { margin: 6px 0 0; font-size: 12px; color: #475569; font-variant-numeric: tabular-nums; word-break: keep-all; }
+.office-guard-line { margin: 0 0 8px; }
+.office-guard-badge { display: inline-flex; align-items: center; gap: 5px; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 800; }
+.office-guard-badge::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.office-guard-badge.alert { background: #fee2e2; color: #b91c1c; }
+.office-guard-badge.watching { background: #dcfce7; color: #166534; }
+.office-guard-badge.idle { background: #e2e8f0; color: #475569; }
+.office-guard-sub { margin: 8px 0 0; font-size: 12px; color: #475569; line-height: 1.45; word-break: keep-all; }
+.office-guard-admin { margin-top: 12px; }
+.office-guard-bans { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.office-guard-ban { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 7px 9px; border: 1px solid #e2e8f0; border-radius: 8px; background: #f8fafc; font-size: 12px; }
+.office-guard-ip { font-weight: 700; color: #0f172a; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.office-guard-tag { padding: 1px 7px; border-radius: 999px; font-size: 10px; font-weight: 700; }
+.office-guard-tag.auto { background: #fee2e2; color: #b91c1c; }
+.office-guard-tag.manual { background: #e0e7ff; color: #3730a3; }
+.office-guard-tag.event { background: #fef3c7; color: #92400e; }
+.office-guard-reason { flex: 1 1 100px; min-width: 0; color: #334155; overflow-wrap: anywhere; }
+.office-guard-meta { color: #64748b; white-space: nowrap; }
 .office-face-bar { position: relative; height: 8px; margin-top: 6px; border-radius: 999px; background: #fce7f3; overflow: hidden; }
 .office-face-bar i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #f472b6, #ec4899); transition: width 0.6s ease; }
 .office-face-bar.indeterminate i { width: 40%; animation: officeIndeterminate 1.4s ease-in-out infinite; }
@@ -435,6 +456,7 @@ const REPORT_STYLE = `
 .office-face-overall-sub .office-face-done { color: #15803d; font-weight: 700; }
 .office-face-batch-tag { display: inline-block; margin-right: 5px; padding: 1px 6px; border-radius: 999px; background: #fce7f3; color: #9d174d; font-size: 10px; font-weight: 700; line-height: 1.5; vertical-align: 1px; }
 .office-report-foot .office-face-link { flex: 1 1 100%; border-color: #f9a8d4; background: #fdf2f8; color: #9d174d; }
+.office-report-foot .office-guard-link { flex: 1 1 100%; border-color: #99f6e4; background: #f0fdfa; color: #0f766e; }
 .office-report-foot { margin-top: 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .office-report-hint { flex: 1 1 100%; margin: 0; font-size: 12px; color: #64748b; }
 .office-report-foot button { flex: 1 1 auto; min-width: 0; padding: 10px 14px; border-radius: 10px; font-size: 14px; font-weight: 700; cursor: pointer; border: 1px solid #cbd5e1; background: #fff; color: #334155; }
@@ -705,6 +727,91 @@ function cloudWorkHtml(s) {
     </section>`;
 }
 
+// 보안관 팝업: 네트워크 보안 현황 — 활성 차단·최근 24시간 시도/차단 건수, 알림·자동 차단 상태,
+// (관리자) 최근 차단 IP 최대 5건. 외부 IP·사유·경로는 서버가 관리자에게만 내려줍니다.
+function guardWorkHtml(s) {
+  const g = s.guard_status || {};
+  const c = g.counts || {};
+  const level = g.level || 'idle';
+  const label = g.label || '대기';
+  const activeBans = Number(c.active_bans) || 0;
+  const autoBans = Number(c.auto_bans) || 0;
+  const manualBans = Number(c.manual_bans) || 0;
+  const recent1h = Number(c.recent_1h_blocked) || 0;
+  const attempts = Number(c.attempts_24h) || 0;
+  const autoBlocked = Number(c.auto_blocked_24h) || 0;
+  const blocked = Number(c.blocked_24h) || 0;
+  const blocked24 = autoBlocked + blocked;
+  const alertNote = g.alert_enabled
+    ? `켜짐${g.alert_interval_seconds ? ` · ${Number(g.alert_interval_seconds)}초 주기` : ''}${g.alert_running ? ' · 발송 데몬 가동 중' : ' · 발송 데몬 꺼짐'}`
+    : '꺼짐';
+  const blockNote = g.auto_block_enabled ? `켜짐 · ${Number(g.auto_block_hours) || 24}시간 차단` : '꺼짐';
+  const lastBlocked = g.last_blocked_at ? whenText(g.last_blocked_at) : '';
+  const flagRows = [
+    ['외부 접속 알림', alertNote],
+    ['자동 차단', blockNote],
+    ['마지막 차단', lastBlocked || '기록 없음'],
+  ];
+  const admin = g.is_admin && g.admin ? g.admin : null;
+  let adminBody = '<p class="office-report-empty">최근 차단 IP·사유는 관리자에게만 표시됩니다.</p>';
+  if (admin) {
+    const bans = Array.isArray(admin.recent_bans) ? admin.recent_bans : [];
+    const events = Array.isArray(admin.recent_blocked) ? admin.recent_blocked : [];
+    const items = [];
+    const seen = new Set();
+    for (const b of bans) {
+      if (items.length >= 5) break;
+      const key = String(b.target || '');
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      const src = b.source === 'auto' ? 'auto' : 'manual';
+      const until = b.permanent ? '영구' : (b.expires_at ? `${whenText(b.expires_at)}까지` : '');
+      items.push({
+        ip: key, source: src, tag: src === 'auto' ? '자동' : '수동',
+        reason: b.reason || '',
+        meta: until + ((Number(b.hit_count) || 0) > 0 ? ` · 재시도 ${Number(b.hit_count)}회` : ''),
+      });
+    }
+    for (const e of events) {
+      if (items.length >= 5) break;
+      const key = String(e.ip || '');
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      items.push({
+        ip: key, source: 'event', tag: e.outcome_label || '차단',
+        reason: e.path ? `요청 경로 ${e.path}` : '', meta: whenText(e.ts) || '',
+      });
+    }
+    if (items.length) {
+      adminBody = `<ul class="office-guard-bans">${items.map((it) => `<li class="office-guard-ban ${escapeHtml(it.source)}">
+        <span class="office-guard-ip">${escapeHtml(it.ip)}</span>
+        <span class="office-guard-tag ${escapeHtml(it.source)}">${escapeHtml(it.tag)}</span>
+        <span class="office-guard-reason">${escapeHtml(it.reason)}</span>
+        <span class="office-guard-meta">${escapeHtml(it.meta)}</span>
+      </li>`).join('')}</ul>`;
+    } else {
+      adminBody = '<p class="office-report-empty">최근 차단된 IP 가 없습니다.</p>';
+    }
+  }
+  return `<section class="office-report-section">
+      <h4 class="office-report-label">네트워크 보안 현황</h4>
+      <p class="office-guard-line"><span class="office-guard-badge ${escapeHtml(level)}">${escapeHtml(label)}</span></p>
+      <dl class="office-face-stats">
+        <div><dt>활성 차단</dt><dd>${activeBans.toLocaleString()}건</dd></div>
+        <div><dt>최근 24h 시도</dt><dd>${attempts.toLocaleString()}건</dd></div>
+        <div><dt>최근 24h 차단</dt><dd>${blocked24.toLocaleString()}건</dd></div>
+      </dl>
+      <p class="office-guard-sub">자동 ${autoBans.toLocaleString()} · 수동 ${manualBans.toLocaleString()} · 최근 1시간 차단 ${recent1h.toLocaleString()}건 · 자동 차단 ${autoBlocked.toLocaleString()} · 차단됨 ${blocked.toLocaleString()}</p>
+      <dl class="office-report-meta">
+        ${flagRows.map(([k, v]) => `<div><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`).join('')}
+      </dl>
+      <div class="office-guard-admin">
+        <h4 class="office-report-label">최근 차단 IP (최대 5건)</h4>
+        ${adminBody}
+      </div>
+    </section>`;
+}
+
 function openStaffReport(key) {
   const staff = lastStaff.find((s) => s.key === key);
   if (!staff) { toast('직원 정보를 아직 불러오지 못했습니다.'); return; }
@@ -718,6 +825,7 @@ function openStaffReport(key) {
       if (ev.target === reportEl) { closeStaffReport(); return; }
       if (ev.target.closest('[data-report-close]')) { closeStaffReport(); return; }
       if (ev.target.closest('[data-open-face-labeling]')) { closeStaffReport(); openFaceLabeling(); return; }
+      if (ev.target.closest('[data-open-ext-alert]')) { closeStaffReport(); openExternalAlertSettings(); return; }
       const uploadsBtn = ev.target.closest('[data-report-uploads]');
       if (uploadsBtn) { uploadsBtn.disabled = true; toggleUploads(uploadsBtn.dataset.reportUploads === '1'); return; }
       const holdBtn = ev.target.closest('[data-report-hold]');
@@ -750,6 +858,12 @@ function closeStaffReport() {
 // 페이스 팝업의 '👥 인물 라벨링 열기': 설정 탭 사진 관리 카드의 인물 라벨링 상자를 펼쳐 보여 줍니다
 function openFaceLabeling() {
   if (typeof window.openFaceLabelingPage === 'function') { window.openFaceLabelingPage(); return; }
+  if (typeof window.switchTab === 'function') window.switchTab('settings');
+}
+
+// 보안관 팝업의 '⚙️ 외부 접속·차단 설정 열기': 설정 탭의 🌐 외부 접속 알림 카드 상세를 바로 엽니다 (관리자 전용)
+function openExternalAlertSettings() {
+  if (typeof window.openExternalAlertSettingsPage === 'function') { window.openExternalAlertSettingsPage(); return; }
   if (typeof window.switchTab === 'function') window.switchTab('settings');
 }
 
@@ -797,8 +911,11 @@ function renderStaffReport() {
   const faceSection = (s.key === 'face' || s.face_stats) ? faceWorkHtml(s) : '';
   const reelSection = (s.key === 'reel' || s.reel_progress) ? reelWorkHtml(s) : '';
   const cloudSection = s.disk_backup ? cloudWorkHtml(s) : '';
+  const guardSection = s.guard_status ? guardWorkHtml(s) : '';
   const faceLink = (s.key === 'face' && window.dashboardAdminAuthenticated)
     ? '<button type="button" class="office-face-link" data-open-face-labeling>👥 인물 라벨링 열기</button>' : '';
+  const extAlertLink = (s.key === 'guard' && window.dashboardAdminAuthenticated)
+    ? '<button type="button" class="office-guard-link" data-open-ext-alert>⚙️ 외부 접속·차단 설정 열기</button>' : '';
   const html = `<div class="office-report" role="dialog" aria-modal="true" aria-labelledby="officeReportTitle">
     <button type="button" class="office-report-close" data-report-close aria-label="닫기">✕</button>
     ${profileHtml}
@@ -815,6 +932,7 @@ function renderStaffReport() {
     ${faceSection}
     ${reelSection}
     ${cloudSection}
+    ${guardSection}
     <section class="office-report-section">
       <h4 class="office-report-label">최근 전달 내역</h4>
       ${handoffsHtml}
@@ -823,7 +941,7 @@ function renderStaffReport() {
       ${canCall
         ? `<button type="button" class="office-report-call" data-report-call="${escapeHtml(s.key)}">${s.hold && s.state !== 'off' ? '▶ 다시 일하기' : '부르기 (출근시키기)'}</button>${holdButtons}<button type="button" data-report-close>닫기</button>`
         : `${whyNot ? `<p class="office-report-hint">${escapeHtml(whyNot)}</p>` : ''}${holdButtons}<button type="button" data-report-close>닫기</button>`}
-      ${faceLink}
+      ${faceLink}${extAlertLink}
     </footer>
   </div>`;
   if (html === lastReportHtml) return;   // 내용이 그대로면 다시 그리지 않아 깜빡임·애니메이션 끊김을 막습니다

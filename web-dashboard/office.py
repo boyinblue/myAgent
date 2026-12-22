@@ -31,12 +31,15 @@ from pathlib import Path
 
 from flask import Blueprint, jsonify, request
 
+import access_log
 import backup
 import crawl_runner
 import disk_backup
 import disks
 import drive_backup
+import external_access
 import faces
+import ip_block
 import photo_ai
 import photo_faces
 import photo_index as pix
@@ -60,6 +63,11 @@ VIDEO_COMPAT_DIR = pix.PROJECT_ROOT / ".runtime" / "video_compat"
 bp = Blueprint("office", __name__)
 _auth = {"is_authenticated": lambda: False, "is_admin": lambda: False}
 ADMIN_REQUIRED_MESSAGE = "관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요."
+GUARD_LEVEL_LABELS = {"alert": "경계", "watching": "감시 중", "idle": "대기"}
+GUARD_ALERT_WINDOW_SECONDS = 3600       # 최근 1시간 안에 자동 차단·차단 발생 → 경계
+GUARD_LOOKBACK_SECONDS = 24 * 3600      # 최근 24시간 시도·차단 집계
+GUARD_RECENT_LIMIT = 5                   # 팝업에 보여 줄 최근 차단 IP 최대 건수
+GUARD_CALL_MESSAGE = "보안관은 외부 접속을 자동으로 감시합니다. 설정 → 🌐 외부 접속 알림에서 알림·자동 차단을 바꿀 수 있습니다."
 
 
 def _admin_required():
@@ -807,6 +815,192 @@ def _face(conn):
     return False, finished or 0.0, _face_summary(conn)
 
 
+def _iso_epoch(value):
+    """epoch 초 → 로컬 시간대 ISO 문자열 (값이 없으면 None)."""
+    try:
+        ts = float(value)
+    except (TypeError, ValueError):
+        return None
+    if ts <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _guard_snapshot(now=None):
+    """보안관(네트워크 보안) 현황 스냅샷 — ip_block · access_log · external_access 의 읽기 함수만 재사용합니다.
+
+    - level: alert(경계 — 최근 1시간 내 자동 차단·차단 발생) | watching(감시 중 — 활성 차단 or 감시 가동) |
+             idle(대기 — 외부 접속 알림·자동 차단 모두 꺼짐)
+    - detail: 모든 로그인 사용자에게 보여 줄 요약 (외부 IP 주소 없음)
+    - admin_detail · recent_bans · recent_blocked · last_blocked_ip: 관리자에게만 노출 (IP·사유·경로)
+    파일이 없거나 읽기 함수가 실패해도 예외 없이 안전한 기본값을 돌려줍니다.
+    """
+    now = time.time() if now is None else float(now)
+    try:
+        ip_cfg = ip_block.load_config()
+    except Exception:
+        ip_cfg = dict(ip_block.DEFAULTS)
+    try:
+        ext_cfg = external_access.load_config()
+    except Exception:
+        ext_cfg = dict(external_access.DEFAULTS)
+    try:
+        bans = ip_block.list_bans(now=now) or []
+    except Exception:
+        bans = []
+    try:
+        events = access_log.load_events(now=now) or []
+    except Exception:
+        events = []
+    try:
+        alert_running = bool(external_access.is_flusher_running())
+    except Exception:
+        alert_running = False
+
+    cutoff_24h = now - GUARD_LOOKBACK_SECONDS
+    cutoff_1h = now - GUARD_ALERT_WINDOW_SECONDS
+    recent_24h = [e for e in events if float(e.get("ts") or 0) >= cutoff_24h]
+    auto_blocked_24h = sum(1 for e in recent_24h if e.get("outcome") == "auto_blocked")
+    blocked_24h = sum(1 for e in recent_24h if e.get("outcome") == "blocked")
+    recent_1h_blocked = sum(1 for e in events
+                            if float(e.get("ts") or 0) >= cutoff_1h
+                            and e.get("outcome") in ("auto_blocked", "blocked"))
+    blocked_events = sorted([e for e in events if e.get("outcome") in ("auto_blocked", "blocked")],
+                            key=lambda e: float(e.get("ts") or 0), reverse=True)
+    last_blocked = blocked_events[0] if blocked_events else None
+    last_event_ts = max((float(e.get("ts") or 0) for e in events), default=0.0) or None
+    last_blocked_ts = (float(last_blocked.get("ts") or 0) or None) if last_blocked else None
+    last_blocked_ip = (last_blocked.get("ip") if last_blocked else None) or None
+
+    auto_block_enabled = bool(ip_cfg.get("auto_block_enabled", True))
+    alert_enabled = bool(ext_cfg.get("enabled", True))
+    active_bans = len(bans)
+    auto_bans = sum(1 for b in bans if (b.get("source") or "") == "auto")
+    manual_bans = sum(1 for b in bans if (b.get("source") or "") == "manual")
+
+    if recent_1h_blocked > 0:
+        level = "alert"
+    elif active_bans > 0 or auto_block_enabled or alert_enabled:
+        level = "watching"
+    else:
+        level = "idle"
+    label = GUARD_LEVEL_LABELS[level]
+    if level == "alert":
+        detail = f"경계 · 최근 1시간 차단 {recent_1h_blocked}건"
+        if active_bans:
+            detail += f" · 활성 차단 {active_bans}건"
+    elif level == "watching":
+        detail = f"감시 중 · 활성 차단 {active_bans}건 · 최근 24시간 시도 {len(recent_24h)}건"
+    else:
+        detail = "대기 · 외부 접속 알림·자동 차단 꺼짐"
+    admin_detail = detail
+    if level == "alert" and last_blocked_ip:
+        admin_detail += f" · 최근 IP {last_blocked_ip}"
+
+    recent_bans = []
+    for entry in bans[:GUARD_RECENT_LIMIT]:
+        expires_at = entry.get("expires_at")
+        remaining = None if expires_at is None else max(0, int(expires_at - now))
+        recent_bans.append({
+            "target": entry.get("target"),
+            "source": entry.get("source") or "manual",
+            "reason": entry.get("reason") or "",
+            "created_at": _iso_epoch(entry.get("created_at")),
+            "expires_at": _iso_epoch(expires_at) if expires_at is not None else None,
+            "permanent": expires_at is None,
+            "remaining_seconds": remaining,
+            "hit_count": int(entry.get("hit_count") or 0),
+        })
+    recent_blocked = []
+    for event in blocked_events[:GUARD_RECENT_LIMIT]:
+        recent_blocked.append({
+            "ip": event.get("ip"),
+            "outcome": event.get("outcome"),
+            "outcome_label": access_log.OUTCOME_LABELS.get(event.get("outcome"), event.get("outcome")),
+            "ts": _iso_epoch(event.get("ts")),
+            "path": event.get("path"),
+            "status_code": event.get("status_code"),
+        })
+
+    try:
+        alert_interval = int(ext_cfg.get("interval_seconds") or external_access.DEFAULTS["interval_seconds"])
+    except (TypeError, ValueError):
+        alert_interval = int(external_access.DEFAULTS["interval_seconds"])
+    try:
+        auto_block_hours = int(ip_cfg.get("auto_block_hours") or ip_block.DEFAULTS["auto_block_hours"])
+    except (TypeError, ValueError):
+        auto_block_hours = int(ip_block.DEFAULTS["auto_block_hours"])
+    return {
+        "level": level, "label": label, "detail": detail, "admin_detail": admin_detail,
+        "counts": {
+            "active_bans": active_bans, "auto_bans": auto_bans, "manual_bans": manual_bans,
+            "recent_1h_blocked": recent_1h_blocked, "attempts_24h": len(recent_24h),
+            "auto_blocked_24h": auto_blocked_24h, "blocked_24h": blocked_24h,
+        },
+        "alert_enabled": alert_enabled, "alert_running": alert_running,
+        "alert_interval_seconds": alert_interval,
+        "alert_mode": ext_cfg.get("mode") or external_access.DEFAULTS["mode"],
+        "auto_block_enabled": auto_block_enabled, "auto_block_hours": auto_block_hours,
+        "notify_on_block": bool(ip_cfg.get("notify_on_block", True)),
+        "last_event_at": _iso_epoch(last_event_ts), "last_blocked_at": _iso_epoch(last_blocked_ts),
+        "last_blocked_ip": last_blocked_ip,
+        "last_event_ts": last_event_ts, "last_blocked_ts": last_blocked_ts,
+        "recent_bans": recent_bans, "recent_blocked": recent_blocked,
+    }
+
+
+def _guard_probe(snap):
+    """(busy, last_active, detail) — 경계·감시 중이면 작업 중, 모두 꺼져 대기면 퇴근(대기)으로 보입니다."""
+    busy = snap["level"] != "idle"
+    last = float(snap.get("last_blocked_ts") or 0.0) if busy else 0.0
+    return busy, last, snap["detail"]
+
+
+def _guard(conn):
+    return _guard_probe(_guard_snapshot())
+
+
+def _guard_status_view(snap, admin=False):
+    """직원 목록·팝업에 내려줄 보안관 상태. admin=True 일 때만 외부 IP·차단 사유·경로를 붙입니다."""
+    view = {
+        "level": snap["level"], "label": snap["label"],
+        "counts": dict(snap["counts"]),
+        "alert_enabled": snap["alert_enabled"], "alert_running": snap["alert_running"],
+        "alert_interval_seconds": snap["alert_interval_seconds"], "alert_mode": snap["alert_mode"],
+        "auto_block_enabled": snap["auto_block_enabled"], "auto_block_hours": snap["auto_block_hours"],
+        "notify_on_block": snap["notify_on_block"],
+        "last_event_at": snap["last_event_at"], "last_blocked_at": snap["last_blocked_at"],
+        "is_admin": bool(admin),
+    }
+    if admin:
+        view["admin"] = {
+            "recent_bans": [dict(b) for b in snap["recent_bans"]],
+            "recent_blocked": [dict(e) for e in snap["recent_blocked"]],
+            "last_blocked_ip": snap["last_blocked_ip"],
+        }
+    return view
+
+
+def _office_view(data, admin):
+    """캐시된 사무실 상태의 요청자별 사본 — 보안관의 외부 IP·차단 상세는 관리자에게만 붙입니다."""
+    if not admin:
+        return data
+    out = dict(data)
+    staff = []
+    for entry in data.get("staff") or []:
+        item = dict(entry)
+        if item.get("key") == "guard":
+            snap = _guard_snapshot()
+            item["guard_status"] = _guard_status_view(snap, admin=True)
+            item["detail"] = snap["admin_detail"]
+        staff.append(item)
+    out["staff"] = staff
+    return out
+
+
 def _face_photo(conn):
     """Face 가 지금 살펴보는 사진 id (생각 말풍선). 얼굴이 검출된 최신 사진 중
     민감·숨김 사진은 _pixel_photo 와 똑같이 알려주지 않습니다."""
@@ -836,6 +1030,7 @@ STAFF = [
     ("cloud", "Cloud", "Drive·SD카드 백업", _cloud),
     ("echo", "Echo", "텔레그램 응대", _echo),
     ("face", "Face", "인물 라벨링", _face),
+    ("guard", "보안관", "네트워크 보안", _guard),
 ]
 
 # 직원별 프로필 카드 (업무 보고 팝업 맨 위). 색은 3D 사무실의 옷 색(office.js LOOKS.shirt)과 맞춥니다.
@@ -893,6 +1088,12 @@ PROFILES = {
         "bio": "사진 속 얼굴을 찾아 비슷한 사람끼리 묶어 둡니다. 이름을 붙여 주시면 앞으로는 알아서 챙겨요.",
         "hours": "인물 사진 도착 시 자동 · 호출 가능", "skills": ["얼굴 검출", "자동 묶기", "인물 라벨링"],
         "color": "#ec4899",
+    },
+    "guard": {
+        "avatar": "🛡️", "role": "네트워크 보안관", "dept": "외부 접속 감시 · 차단",
+        "bio": "돌아오는 문서 창구는 하나지만 네트워크 문은 여럿. 수상한 발길(.env·/wp-admin …)은 바로 막아 세우고 기록을 남깁니다.",
+        "hours": "상시 감시 · 스캔 경로 자동 차단", "skills": ["외부 접속 감시", "스캔 경로 자동 차단", "IP 블랙리스트"],
+        "color": "#0f766e",
     },
 }
 
@@ -968,9 +1169,13 @@ def _collect():
     try:
         for key, name, role, probe in STAFF:
             transfers, recent = [], []
+            guard_snap = None
             try:
                 if key == "porter":
                     busy, last, detail, transfers, recent = _porter_flow(conn)
+                elif key == "guard":
+                    guard_snap = _guard_snapshot()
+                    busy, last, detail = _guard_probe(guard_snap)
                 else:
                     busy, last, detail = probe(conn)
             except Exception as exc:  # 한 서비스의 기록이 깨져도 나머지는 보여줍니다
@@ -1018,6 +1223,8 @@ def _collect():
                 entry["reel_progress"] = _reel_progress_base(conn)
             if key == "cloud":    # 클라우드: SD카드 백업 결과 (팝업 카드)
                 entry["disk_backup"] = _disk_backup_view()
+            if key == "guard":    # 보안관: 네트워크 보안 현황 (외부 IP 상세는 api_office 가 관리자에게만 붙임)
+                entry["guard_status"] = _guard_status_view(guard_snap or _guard_snapshot(), admin=False)
             staff.append(entry)
         handoffs = _handoffs_view(conn)
     finally:
@@ -1037,7 +1244,8 @@ def api_office():
         if fresh or _cache["data"] is None or time.time() - _cache["at"] > CACHE_SECONDS:
             _cache["data"] = _collect()
             _cache["at"] = time.time()
-        return jsonify(_cache["data"])
+        data = _cache["data"]
+    return jsonify(_office_view(data, bool(_auth["is_admin"]())))
 
 
 # ---------------------------------------------------------------- 자리를 눌러 출근시키기: (시작했나?, 안내)
@@ -1106,6 +1314,10 @@ def _call_face(conn):
         return False, f"얼굴 스캔을 시작하지 못했습니다: {type(exc).__name__}: {exc}"
 
 
+def _call_guard(conn):
+    return False, GUARD_CALL_MESSAGE
+
+
 # 직원 -> (부르는 함수, 관리자만). 자리를 눌러 일을 시작하는 것은 열람이 아니므로 모두 관리자만 할 수 있습니다.
 CALLS = {
     "crawler": (_call_crawler, True),
@@ -1117,6 +1329,7 @@ CALLS = {
     "echo": (_call_echo, True),
     "scribe": (_call_scribe, True),
     "face": (_call_face, True),
+    "guard": (_call_guard, True),
 }
 
 
