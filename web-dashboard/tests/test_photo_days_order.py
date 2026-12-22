@@ -9,8 +9,8 @@
   어느 쪽이든 한 주 안의 순서는 일→토 그대로입니다.
 - 하루씩 보기에 들어가면 정렬 드롭다운을 '오래된 촬영순'(taken_asc)으로 바꾸고,
   나올 때는 원래 정렬로 되돌려 일반 사진 목록의 기본 정렬(최신 촬영순)은 그대로입니다.
-- 사진이 없는 요일은 .photo-day-empty 빈 칸으로 채워, 모든 사진이 요일 머리글 아래
-  실제 요일 칸에 정확히 놓입니다.
+- 사진이 없는 요일은 .photo-day-empty 칸에 날짜와 '사진 없음'을 표시해 채우고, 모든 사진이
+  요일 머리글 아래 실제 요일 칸에 정확히 놓입니다.
 - 페이지가 주 중간에서 끊겨도 열린 주(is-open)를 다음 페이지와 이어 붙여 정렬이 깨지지 않습니다.
 - 좁은 화면(max-width: 600px)에서도 7칸(일~토)을 유지합니다.
 - JS 구문 검사는 esprima 로, 실제 주 묶음·빈 칸 배치는 quickjs 가 있으면 그 JS 를 그대로 실행해 확인합니다.
@@ -127,7 +127,9 @@ class PhotoDaysTemplateTest(unittest.TestCase):
         self.assertIn("for (let wd = 0; wd < 7; wd++) {", PHOTO_DAYS_JS)
         self.assertIn("byWeekday.set(photoDayWeekday(d.date), d)", PHOTO_DAYS_JS)
         self.assertIn("byWeekday.get(wd)", PHOTO_DAYS_JS)
-        self.assertIn("'<div class=\"photo-day-empty\" aria-hidden=\"true\"></div>'", PHOTO_DAYS_JS)
+        self.assertIn("photoDayEmptyCell(weekStart, wd)", PHOTO_DAYS_JS)
+        self.assertIn('class="photo-day-empty" onclick="openDayPage(', PHOTO_DAYS_JS)
+        self.assertIn("사진 없음", PHOTO_DAYS_JS)
         self.assertIn(".photo-day-empty { aspect-ratio: 1;", TEMPLATE)
         # 한 주 안에서 날짜 순서를 다시 정렬하지 않고 요일 칸 번호로만 배치합니다
         self.assertNotIn(".sort(", PHOTO_DAYS_JS)

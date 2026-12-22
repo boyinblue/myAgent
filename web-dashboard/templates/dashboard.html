@@ -291,7 +291,8 @@
     .photo-trash-table { width: 100%; border-collapse: collapse; font-size: 13px; }
     .photo-trash-table th, .photo-trash-table td { border-bottom: 1px solid #e2e8f0; padding: 6px 8px; text-align: left; }
     /* 하루씩 보기: 일→토 달력형 7칸 그리드. 요일 머리글은 위에 고정(sticky)되고,
-       사진이 없는 날은 .photo-day-empty 빈 칸으로 자리를 채워 모든 사진을 실제 요일 칸에 맞춥니다. */
+       사진이 없는 날은 .photo-day-empty 칸에 날짜와 '사진 없음'을 표시해 자리를 채워 모든 사진을 실제 요일 칸에 맞춥니다.
+       (누르면 그 날짜의 하루 보기로 이동) */
     .photo-days-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
     .photo-days-toolbar p { margin: 0; }
     .photo-days-year { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; color: #475569; white-space: nowrap; flex: none; }
@@ -306,7 +307,13 @@
     .photo-days-week-block:first-child { margin-top: 0; }
     .photo-days-month { font-weight: 700; font-size: 15px; color: #1e293b; margin: 8px 0 4px; }
     .photo-days-week { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; }
-    .photo-day-empty { aspect-ratio: 1; border-radius: 8px; background: #f8fafc; }
+    .photo-day-empty { aspect-ratio: 1; position: relative; box-sizing: border-box; border-radius: 8px; background: #f8fafc; border: 1px dashed #e2e8f0; cursor: pointer;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; padding: 4px; text-align: center; overflow: hidden; }
+    .photo-day-empty:hover { background: #f1f5f9; border-color: #cbd5e1; }
+    .photo-day-empty-date { font-size: 12px; font-weight: 700; color: #475569; line-height: 1.2; }
+    .photo-day-empty-date.sun { color: #dc2626; }
+    .photo-day-empty-date.sat { color: #2563eb; }
+    .photo-day-empty-msg { font-size: 11px; color: #94a3b8; line-height: 1.2; }
     .photo-day-cell { position: relative; aspect-ratio: 1; border-radius: 8px; overflow: hidden; background: #f1f5f9; cursor: pointer; }
     .photo-day-cell img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform 0.2s; }
     .photo-day-cell:hover img { transform: scale(1.04); }
@@ -329,6 +336,9 @@
       .photo-days-month { font-size: 14px; margin: 6px 0 3px; }
       .photo-day-cell, .photo-day-empty { border-radius: 6px; }
       .photo-day-date { font-size: 10px; padding: 9px 3px 3px; }
+      .photo-day-empty { padding: 1px; gap: 1px; }
+      .photo-day-empty-date { font-size: 10px; }
+      .photo-day-empty-msg { font-size: 8px; letter-spacing: -0.3px; white-space: nowrap; }
       .photo-day-wd { display: none; }
       .photo-day-count { top: 2px; right: 2px; font-size: 10px; padding: 0 4px; }
       .photo-day-video { top: 2px; left: 2px; }
@@ -824,6 +834,12 @@
     .day-summary-busy { color: #4f46e5; margin: 0 0 8px; }
     .day-note-text { white-space: pre-wrap; line-height: 1.6; word-break: break-word; margin: 0 0 8px; }
     .day-note-empty { color: #64748b; margin: 0 0 8px; }
+    /* 날짜 페이지 '그날의 사진' 빈 상태: 날짜와 안내 문구를 담은 컴팩트 카드 */
+    .day-photo-empty { grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; padding: 12px 14px; border: 1px dashed #cbd5e1; border-radius: 10px; background: #f8fafc; text-align: left; }
+    .day-photo-empty-icon { flex: none; width: 34px; height: 34px; border-radius: 50%; background: #e2e8f0; display: inline-flex; align-items: center; justify-content: center; font-size: 17px; line-height: 1; }
+    .day-photo-empty-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .day-photo-empty-date { font-size: 15px; font-weight: 700; color: #1e293b; line-height: 1.25; }
+    .day-photo-empty-msg { font-size: 13px; color: #64748b; line-height: 1.35; word-break: keep-all; }
     .day-note-edit textarea { width: 100%; box-sizing: border-box; min-height: 160px; font: inherit; padding: 8px; border: 1px solid #cbd5e1; border-radius: 8px; }
     .day-post { display: flex; gap: 10px; padding: 8px 0; border-top: 1px solid #f1f5f9; align-items: center; }
     .day-post:first-child { border-top: none; }
@@ -2679,6 +2695,10 @@
       .photo-day-section > .day-hidden-bar,
       .photo-day-section > .photo-more,
       .photo-day-section > .day-note-empty { margin-left: 12px; margin-right: 12px; }
+      .photo-day-section .day-photo-empty { margin: 0 12px; padding: 10px 12px; gap: 8px; }
+      .day-photo-empty-icon { width: 30px; height: 30px; font-size: 15px; }
+      .day-photo-empty-date { font-size: 14px; }
+      .day-photo-empty-msg { font-size: 12px; }
       /* 모바일 '선택' 모드 버튼: 켜면 '취소'로 바꿔 보여줍니다 (JS가 문구·aria-pressed 갱신) */
       #photoMainPanel .photo-mobile-bar #photoPickBtn { min-width: 44px; }
 
@@ -7244,6 +7264,29 @@
     }
   }
 
+  // 날짜 페이지 빈 상태 문구용 짧은 한국어 날짜: '12월 22일 (화)'
+  function photoDayLabelKorean(date) {
+    const d = new Date(`${date}T00:00:00`);
+    if (isNaN(d.getTime())) return String(date || '');
+    return `${d.getMonth() + 1}월 ${d.getDate()}일 (${WEEKDAYS[d.getDay()]})`;
+  }
+
+  // '그날의 사진'이 0장일 때: 썰렁한 한 줄 대신 날짜와 안내를 담은 컴팩트 카드를 보여 줍니다
+  function dayPhotoEmptyHtml(date, hiddenN) {
+    const hiddenOnly = hiddenN > 0 && !dayState.showHidden;
+    const icon = hiddenOnly ? '🙈' : '📷';
+    const msg = hiddenOnly
+      ? `숨김 사진 ${hiddenN.toLocaleString()}장이 있습니다 — '숨김 보기'로 볼 수 있습니다.`
+      : '이 날에는 사진이 없어요';
+    return `<div class="day-photo-empty" role="status" data-date="${date}">
+      <span class="day-photo-empty-icon" aria-hidden="true">${icon}</span>
+      <span class="day-photo-empty-body">
+        <span class="day-photo-empty-date">${photoDayLabelKorean(date)}</span>
+        <span class="day-photo-empty-msg">${msg}</span>
+      </span>
+    </div>`;
+  }
+
   async function renderDayPhotos(reset) {
     const date = dayState.date;
     const grid = document.getElementById('dayPhotos');
@@ -7266,10 +7309,7 @@
       document.getElementById('dayPhotoCount').textContent = data.total ? `${data.total.toLocaleString()}장${suffix}` : '';
       if (reset && !data.items.length) {
         const hiddenN = photoState.admin && dayState.dayHidden ? Number(dayState.dayHidden.hidden_count || 0) : 0;
-        const emptyText = hiddenN > 0 && !dayState.showHidden
-          ? `🙈 숨김 사진 ${hiddenN.toLocaleString()}장이 있습니다 — '숨김 보기'로 볼 수 있습니다.`
-          : '이 날 찍은 사진이 없습니다.';
-        grid.innerHTML = `<p class="day-note-empty" style="grid-column:1/-1;">${emptyText}</p>`;
+        grid.innerHTML = dayPhotoEmptyHtml(date, hiddenN);
       }
       grid.insertAdjacentHTML('beforeend', data.items.map((it) => photoCell(it)).join(''));
       observePhotoImpressions(grid);
@@ -9359,6 +9399,21 @@
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
   }
 
+  // 빈 요일 칸의 실제 날짜(YYYY-MM-DD): 그 주 일요일(weekStart) + 요일 번호
+  function photoDayDateAt(weekStart, wd) {
+    const d = new Date(`${weekStart}T00:00:00`);
+    d.setDate(d.getDate() + wd);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  // 사진이 없는 요일 칸에도 날짜와 '사진 없음'을 보여 주고, 누르면 그 날의 하루 보기로 이동합니다
+  function photoDayEmptyCell(weekStart, wd) {
+    const date = photoDayDateAt(weekStart, wd);
+    return `<div class="photo-day-empty" onclick="openDayPage('${date}')" title="${date} · 사진 없음" data-date="${date}">
+      <span class="photo-day-empty-date${wd === 0 ? ' sun' : wd === 6 ? ' sat' : ''}">${Number(date.slice(8, 10))}일<span class="photo-day-wd"> (${WEEKDAYS[wd]})</span></span>
+      <span class="photo-day-empty-msg">사진 없음</span></div>`;
+  }
+
   function photoDayCell(d, wd) {
     const hasBlogLink = !!(photoState.dayLinkDates && photoState.dayLinkDates.has(d.date));
     return `<div class="photo-day-cell" onclick="openDayPage('${d.date}')" title="${d.date} · ${d.count.toLocaleString()}장" data-date="${d.date}" data-cover-id="${Number(d.cover) || ''}">
@@ -9370,14 +9425,14 @@
   }
 
   // 한 주(일→토, 7칸) HTML. days 가 어떤 순서로 오든 실제 요일 칸(0=일…6=토)에 놓고,
-  // 사진이 없는 요일은 빈 칸(.photo-day-empty)으로 채워 칸이 밀리지 않게 합니다.
+  // 사진이 없는 요일은 날짜·'사진 없음'이 적힌 칸(.photo-day-empty)으로 채워 칸이 밀리지 않게 합니다.
   function photoDayWeekBlockHtml(weekStart, days, monthKey, open) {
     const byWeekday = new Map();
     days.forEach((d) => byWeekday.set(photoDayWeekday(d.date), d));
     let cells = '';
     for (let wd = 0; wd < 7; wd++) {
       const d = byWeekday.get(wd);
-      cells += d ? photoDayCell(d, wd) : '<div class="photo-day-empty" aria-hidden="true"></div>';
+      cells += d ? photoDayCell(d, wd) : photoDayEmptyCell(weekStart, wd);
     }
     const head = monthKey
       ? `<div class="photo-days-month">${Number(monthKey.slice(0, 4))}년 ${Number(monthKey.slice(5, 7))}월</div>` : '';
