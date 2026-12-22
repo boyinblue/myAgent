@@ -133,6 +133,7 @@ import crawl_runner  # 로컬 크롤러 실행/상태 조회
 import disks  # 사진 디스크 상태·Disk 수명
 import external_access  # 🌐 외부 접속 시도 감지 → 텔레그램 요약 알림
 import ip_block  # 🛡️ 스캔 경로 자동 차단 · IP/CIDR 블랙리스트
+import security_headers  # 🔒 HTTP 보안 헤더 · Server 버전 숨김
 import pi_metrics  # Health Check 🌡️ 라즈베리파이 온도·쓰로틀 이력
 import gemini_status  # Gemini 한도 도달 기록
 import llm_health  # LLM 서버 마지막 성공·끊김 기록 (Health Check)
@@ -426,6 +427,10 @@ def is_authenticated() -> bool:
         return True
     return bool(session_user())
 
+
+# 🔒 HTTP 보안 헤더(X-Content-Type-Options · X-Frame-Options · CSP · HSTS 등)를 모든 응답에 붙입니다.
+#    before_request 가 403·401 로 막은 응답과 오류 응답에도 after_request 가 그대로 적용됩니다.
+security_headers.register_security_headers(app)
 
 # 🛡️ 스캔 경로 자동 차단·IP/CIDR 블랙리스트 — 로그인 관문(_require_login)보다 먼저 등록해
 #    차단 대상·스캔 경로 요청은 어느 경로든(로그인 화면 포함) 바로 403 으로 막습니다.
@@ -2763,4 +2768,6 @@ if __name__ == '__main__':
     print(f"[*] startup auto-crawl check: {auto_trigger_crawl_if_due()}")
 
     start_external_access_flusher()
+    # 🔒 개발 서버 응답의 Server 헤더에서 버전(Werkzeug/x.y.z Python/x.y)을 숨깁니다
+    security_headers.harden_wsgi_server()
     app.run(host='127.0.0.1', port=5000, debug=True)

@@ -50,6 +50,10 @@ if __name__ == '__main__':
     import app as dashboard_app
     from ngrok_manager import generate_access_token
 
+    # 🔒 Werkzeug 개발 서버 응답의 Server 헤더에서 버전(Werkzeug/x.y.z Python/x.y)을 숨깁니다
+    from security_headers import harden_wsgi_server
+    harden_wsgi_server()
+
     # 🌐 외부 접속 시도 → 1분 주기 텔레그램 요약 알림 데몬 스레드
     dashboard_app.start_external_access_flusher()
 
