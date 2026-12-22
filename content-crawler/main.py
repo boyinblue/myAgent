@@ -41,6 +41,7 @@ from crawlers.github_pages import GitHubPagesCrawler
 from image_store import ImageStore
 from archive_manager import ArchiveManager
 from event_date_extractor import EventDateExtractor
+from utils.kakao_notifier import KakaoNotifier
 from utils.telegram_notifier import TelegramNotifier
 from utils.error_collector import ErrorCollector
 from scheduler import DailyDigestScheduler
@@ -623,6 +624,15 @@ def notify_if_cookie_expired(posts: List[Dict]) -> None:
                 notifier.send_message(message)
         except Exception as e:
             print(f"[!] 쿠키 만료 알림 실패: {e}")
+        notify_kakao("send_message", message)
+
+
+def notify_kakao(method: str, *args) -> None:
+    """카카오톡으로도 알립니다. 설정이 없으면 아무 일도 하지 않고, 실패해도 크롤링에 영향을 주지 않습니다."""
+    try:
+        getattr(KakaoNotifier(), method)(*args)
+    except Exception as e:
+        print(f"[!] 카카오톡 알림 실패: {type(e).__name__}")
 
 
 def crawl_naver_url_lists(config: Dict, args, archive_mgr=None, project_root: str = "") -> List[Dict]:
@@ -1274,6 +1284,7 @@ def main():
             notifier.send_errors(error_collector.errors)
         else:
             print("[!] 텔레그램이 설정되지 않아 에러를 전송할 수 없습니다.")
+        notify_kakao("send_errors", error_collector.errors)
     elif error_collector.has_errors() and args.no_error_report:
         print("[i] 에러 리포팅이 비활성화되어 있으므로 텔레그램으로 전송하지 않습니다.")
 
@@ -1293,3 +1304,4 @@ if __name__ == "__main__":
         print(f"[!] 예기치 않은 오류 발생: {e}")
     finally:
         record_run_finished(_ok)
+        notify_kakao("keep_alive")   # 매일 크롤링 때 로그인 만료가 가까우면 연장

@@ -85,6 +85,32 @@
 - 이메일 에이전트: `python email-agent/main.py`
 - 웹 대시보드: 텔레그램 봇에게 "웹 대시보드 시작" 또는 `python web-dashboard/start.py`
 
+## 카카오톡 알림 (선택)
+
+실패·경고 알림을 텔레그램과 함께 카카오톡 "나와의 채팅"으로도 받습니다. 설정하지 않으면 꺼져 있고,
+텔레그램 알림은 카카오톡 설정과 관계없이 그대로 갑니다.
+
+- **보내는 알림**: Drive·사진 디스크 자동 백업 실패, 크롤링 에러 요약, 네이버 로그인 쿠키 만료
+- **제한**: 한 통에 200자까지라 긴 내용은 줄입니다. 전체 내용은 텔레그램에서 확인합니다.
+
+준비 ([카카오 개발자 사이트](https://developers.kakao.com)에서 본인 계정으로):
+
+1. 앱을 만들고 [카카오 로그인]을 켭니다.
+2. [카카오 로그인] > [동의항목]에서 "카카오톡 메시지 전송"(`talk_message`)을 사용하도록 설정합니다.
+3. [앱] > [플랫폼 키] > [REST API 키]에서 리다이렉트 URI `http://localhost:8899/kakao`를 등록합니다.
+   다른 주소를 등록했다면 `.env`의 `KAKAO_REDIRECT_URI`에 똑같이 적습니다.
+4. 같은 화면의 REST API 키와 클라이언트 시크릿을 루트 `.env`의 `KAKAO_REST_API_KEY`, `KAKAO_CLIENT_SECRET`에 넣습니다.
+5. 로그인하고 시험 메시지를 보냅니다.
+
+```bash
+python tools/kakao_login.py
+python tools/kakao_login.py --test
+```
+
+토큰은 git에서 제외된 `credentials/kakao/token.json`에 저장합니다. 로그인은 약 두 달 유효하며, 만료 한 달 전부터
+매일 크롤링이 끝날 때 자동으로 연장합니다. 만료되면 카카오톡 알림만 꺼지고 텔레그램으로 한 번 알려 줍니다.
+상태는 `python tools/kakao_login.py --status`로 확인합니다. 끄려면 `credentials/kakao/token.json`을 지웁니다.
+
 ## Gemini 소스 편집 CLI
 
 `GEMINI_API_KEY`를 루트 `.env`에 설정한 뒤 다음 명령으로 실행합니다.

@@ -170,20 +170,28 @@ def run(force=False):
 
 
 def notify_failure(message):
+    import html
+    text = f"⚠️ <b>사진 디스크 백업 실패</b>\n{html.escape(message[:500])}"
+    sys.path.insert(0, str(ROOT / "content-crawler"))
     try:
-        import html
-        sys.path.insert(0, str(ROOT / "content-crawler"))
+        from utils.secrets import load_environment
         from utils.telegram_notifier import TelegramNotifier
-        TelegramNotifier().send_message(f"⚠️ <b>사진 디스크 백업 실패</b>\n{html.escape(message[:500])}")
+        load_environment()   # systemd 타이머로 실행하면 .env 가 아직 읽히지 않은 상태
+        TelegramNotifier().send_message(text)
     except Exception as exc:
         say(f"[!] 텔레그램 알림 실패: {type(exc).__name__}")
+    try:
+        from utils.kakao_notifier import KakaoNotifier
+        KakaoNotifier().send_message(text)   # 설정이 없으면 아무 일도 하지 않음
+    except Exception as exc:
+        say(f"[!] 카카오톡 알림 실패: {type(exc).__name__}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dry-run", action="store_true", help="아무것도 바꾸지 않고 확인만")
     parser.add_argument("--force", action="store_true", help="지워진 파일이 많아도 백업")
-    parser.add_argument("--auto", action="store_true", help="자동 실행용: 실패하면 텔레그램으로 알림")
+    parser.add_argument("--auto", action="store_true", help="자동 실행용: 실패하면 텔레그램(설정 시 카카오톡도)으로 알림")
     args = parser.parse_args()
     try:
         import fcntl

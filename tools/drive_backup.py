@@ -973,13 +973,21 @@ def current_status():
 
 def notify_failure(message):
     """자동 백업이 조용히 계속 실패하지 않게 텔레그램으로 알립니다."""
+    import html
+    text = f"⚠️ <b>Drive 백업 실패</b>\n{html.escape(message[:500])}"
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "content-crawler"))
     try:
-        import html
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "content-crawler"))
+        from utils.secrets import load_environment
         from utils.telegram_notifier import TelegramNotifier
-        TelegramNotifier().send_message(f"⚠️ <b>Drive 백업 실패</b>\n{html.escape(message[:500])}")
+        load_environment()   # systemd 타이머로 실행하면 .env 가 아직 읽히지 않은 상태
+        TelegramNotifier().send_message(text)
     except Exception as exc:
         say(f"[!] 텔레그램 알림 실패: {type(exc).__name__}")
+    try:
+        from utils.kakao_notifier import KakaoNotifier
+        KakaoNotifier().send_message(text)   # 설정이 없으면 아무 일도 하지 않음
+    except Exception as exc:
+        say(f"[!] 카카오톡 알림 실패: {type(exc).__name__}")
 
 
 def main():
@@ -987,7 +995,7 @@ def main():
     sub = parser.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("backup")
     p.add_argument("--force", action="store_true", help="파일이나 글 수가 크게 줄었어도 백업")
-    p.add_argument("--auto", action="store_true", help="자동 실행용: 아이폰 사진을 받는 중이면 기다리고, 실패하면 텔레그램으로 알림")
+    p.add_argument("--auto", action="store_true", help="자동 실행용: 아이폰 사진을 받는 중이면 기다리고, 실패하면 텔레그램(설정 시 카카오톡도)으로 알림")
     p = sub.add_parser("points")
     p.add_argument("--refresh", action="store_true")
     for name in ("preview", "restore"):
