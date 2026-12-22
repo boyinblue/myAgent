@@ -458,6 +458,21 @@ CREATE TABLE IF NOT EXISTS gemini_usage_log (
     error TEXT DEFAULT ''
 );
 
+-- 사진별 상세 히스토리 (🕒 이 사진의 기록): 언제 등록됐고, 언제 돌렸고, 어떤 모델이 AI 분석·얼굴 인식을 했고,
+-- 이름·태그·민감·숨김·촬영일이 언제 어떻게 바뀌었는지 한 장마다 시간순으로 쌓습니다.
+-- actor: 관리자 | 스캔 | iPhone 업로드 | AI | 자동 등 · model: AI 모델/얼굴 엔진 (예: gemma3:4b, PC GPU · buffalo_l)
+-- created_at: epoch 초 (실수). 지나간 사진의 옛 기록을 억지로 채우지 않고 앞으로 일어나는 일만 남깁니다.
+CREATE TABLE IF NOT EXISTS photo_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    photo_id INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    actor TEXT,
+    model TEXT,
+    detail TEXT,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_photo_history_photo_id ON photo_history(photo_id, created_at DESC);
+
 CREATE INDEX IF NOT EXISTS idx_photo_auto_log_created ON photo_auto_log(created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_gemini_usage_created ON gemini_usage_log(created_at);
 CREATE INDEX IF NOT EXISTS idx_gemini_usage_feature ON gemini_usage_log(feature);
@@ -496,8 +511,81 @@ SCHEMA_INDEXES = (
     "idx_photo_tags_tag", "idx_photo_tags_tag_sha", "idx_photo_tags_tag_sha_src", "idx_photo_tags_sha_cover",
     "idx_photo_flags_cov", "idx_photo_links_sha", "idx_photo_trash_batch", "idx_photo_trash_sha",
     "idx_photo_files_photo", "idx_photo_files_live_cov", "idx_photos_phash", "idx_photos_taken",
-    "idx_similar_b", "idx_photo_ai_caption",
+    "idx_similar_b", "idx_photo_ai_caption", "idx_photo_history_photo_id",
 )
+
+# ---------------------------------------------------------------- 사진별 상세 히스토리 (photo_history)
+# event_type → (화면에 보여 줄 이름, 아이콘)
+PHOTO_HISTORY_LABELS = {
+    "registered": ("등록", "📥"),
+    "scanned": ("스캔", "🔎"),
+    "rotated": ("회전", "🔄"),
+    "date_changed": ("촬영일 수정", "📅"),
+    "memo_updated": ("메모·제목 수정", "✏️"),
+    "tag_updated": ("태그 수정", "🏷"),
+    "auto_tagged": ("태그 자동 부여", "🏷"),
+    "sensitive_changed": ("민감 설정", "🔒"),
+    "hidden_changed": ("숨김 설정", "🙈"),
+    "ai_analyzed": ("AI 분석", "🤖"),
+    "face_scanned": ("얼굴 인식", "👥"),
+    "face_labeled": ("인물 이름 지정", "🪪"),
+    "face_excluded": ("인물 제외", "🚫"),
+    "day_linked": ("블로그 연결", "🔗"),
+}
+
+
+def record_photo_history(conn, photo_id, event_type, *, actor=None, model=None, detail=None, created_at=None):
+    """사진 한 장의 이력 한 건을 photo_history 에 남깁니다.
+
+    커밋은 부르는 쪽에서 합니다 (그 작업이 들어가는 같은 트랜잭션에 기록이 함께 남도록).
+    이력 기록이 실패해도 본 작업(등록·회전·저장)을 깨뜨리지 않도록 예외를 삼키고 False 를 돌려줍니다.
+    """
+    try:
+        if photo_id is None:
+            return False
+        ts = time.time() if created_at is None else float(created_at)
+        conn.execute(
+            "INSERT INTO photo_history (photo_id, event_type, actor, model, detail, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (int(photo_id), str(event_type), actor, model, detail, ts))
+        return True
+    except Exception:
+        return False
+
+
+def record_photo_history_by_sha(conn, sha256, event_type, *, actor=None, model=None, detail=None):
+    """sha256 으로 photos.id 를 찾아 이력을 남깁니다 (AI 분석·얼굴처럼 sha256 기준으로 동작하는 곳용)."""
+    try:
+        row = conn.execute("SELECT id FROM photos WHERE sha256 = ? ORDER BY id LIMIT 1", (sha256,)).fetchone()
+        if row is None:
+            return False
+        return record_photo_history(conn, row[0], event_type, actor=actor, model=model, detail=detail)
+    except Exception:
+        return False
+
+
+def list_photo_history(conn, photo_id, limit=200):
+    """사진 한 장의 이력 목록 (최신순). 화면용 이름·아이콘·시각 문자열을 함께 돌려줍니다."""
+    try:
+        rows = conn.execute(
+            "SELECT id, event_type, actor, model, detail, created_at FROM photo_history "
+            "WHERE photo_id = ? ORDER BY created_at DESC, id DESC LIMIT ?", (photo_id, int(limit))).fetchall()
+    except sqlite3.Error:
+        return []
+    out = []
+    for r in rows:
+        event_type = r["event_type"]
+        label, icon = PHOTO_HISTORY_LABELS.get(event_type, (event_type, "•"))
+        try:
+            ts = float(r["created_at"])
+        except (TypeError, ValueError):
+            ts = 0.0
+        out.append({
+            "id": r["id"], "event_type": event_type, "label": label, "icon": icon,
+            "actor": r["actor"], "model": r["model"], "detail": r["detail"], "ts": ts,
+            "ts_text": datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else "",
+        })
+    return out
 
 PROMOTED_EXIF = {
     "DateTimeOriginal", "DateTimeDigitized", "DateTime", "OffsetTimeOriginal", "Make", "Model",
@@ -608,7 +696,7 @@ def migrate(conn):
     # 예전 SCHEMA 로 만들어진 DB 를 만나도 여기서 한 번 더 확인합니다 (기존 DB 도 손대지 않고 그대로 쓰게).
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     if not {'photo_auto_log', 'day_summaries', 'sensitive_review_dismissed', 'auto_unmarked_dismissed',
-            'people', 'photo_faces', 'gemini_usage_log', 'hidden_folder_rules'} <= tables:
+            'people', 'photo_faces', 'gemini_usage_log', 'hidden_folder_rules', 'photo_history'} <= tables:
         conn.executescript(SCHEMA)
     # 예전 hidden_folder_rules 테이블에는 동작(action) 컬럼이 없으므로 기본값 'hide' 로 추가합니다.
     rule_cols = {r[1] for r in conn.execute("PRAGMA table_info(hidden_folder_rules)")}
@@ -732,7 +820,7 @@ def _init_schema(conn):
 SCHEMA_REQUIRED_TABLES = ("media", "photos", "photo_files", "photo_flags", "photo_similar_pairs", "photo_trash",
                           "photo_ai", "photo_tags", "photo_links", "day_tags", "day_summaries", "photo_auto_log",
                           "hidden_folder_rules", "sensitive_review_dismissed", "auto_unmarked_dismissed",
-                          "people", "photo_faces", "gemini_usage_log")
+                          "people", "photo_faces", "gemini_usage_log", "photo_history")
 
 
 def connect(db_path):
@@ -2581,11 +2669,12 @@ def purge_missing_photo_files(conn, file_ids=None, batch_size=None):
     return {"deleted_files": files, "deleted_photos": deleted_photos, "deleted_extras": extras}
 
 
-def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None):
+def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None, actor=None):
     """파일 하나를 photos·photo_files 에 반영합니다 (스캔과 아이폰 업로드 접수에서 함께 씁니다).
 
     prev: 이 경로의 이전 photo_files 기록 (size_bytes, modified_at, photo_id) 또는 None.
     stats: scan_medium 이 모으는 결과 딕셔너리 (없으면 이 파일 결과만 새로 담습니다).
+    actor: 새로 등록한 주체를 photo_history 에 남길 이름 (없으면 '스캔').
     반환: photos.id. 파일을 읽지 못해 반영하지 못했으면 None.
     """
     stats = stats if stats is not None else defaultdict(int)
@@ -2631,6 +2720,7 @@ def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None):
         stats["errors"] += 1
         return None
     row = conn.execute("SELECT id FROM photos WHERE sha256 = ?", (digest,)).fetchone()
+    new_photo = row is None
     if row:
         photo_id = row["id"]
         stats["duplicate_content"] += 1
@@ -2649,6 +2739,7 @@ def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None):
             if row is None:
                 raise
             photo_id = row["id"]
+            new_photo = False
             stats["duplicate_content"] += 1
         else:
             photo_id = cur.lastrowid
@@ -2659,6 +2750,8 @@ def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None):
             until = cfg.get("sensitive_until_year")
             if until and is_old_photo(meta.get("taken_at"), [(rel, mtime)], until):
                 mark_sensitive(conn, [digest])
+                record_photo_history(conn, photo_id, "sensitive_changed", actor="자동",
+                                     detail=f"민감 지정 ({until}년까지 찍은 사진)")
                 record_auto_log(conn, "old_mark_sensitive", target=f"{m['name']}:{rel}",
                                 photo_id=photo_id, sha256=digest,
                                 detail=f"{until}년까지 찍은 사진이라 민감 지정")
@@ -2672,9 +2765,16 @@ def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None):
                changed_at=excluded.changed_at, missing=0, last_seen_at=excluded.last_seen_at""",
         (photo_id, media_id, rel, path.name, ext, st.st_size, mtime, ctime, ts, ts),
     )
+    # photo_history — 새 사진은 '등록', 이미 아는 사진이 새 위치에서 발견되면 '스캔' 으로 남깁니다.
+    # (지나간 사진의 옛 기록은 억지로 지어 넣지 않고 앞으로 일어나는 일만 기록합니다)
+    if new_photo:
+        record_photo_history(conn, photo_id, "registered", actor=actor or "스캔", detail=f"{m['name']}:{rel}")
+    elif prev is None:
+        record_photo_history(conn, photo_id, "scanned", actor=actor or "스캔", detail=f"새 위치에서 발견: {m['name']}:{rel}")
     # 파일 이름·폴더 경로에 포켓몬고 흔적이 있으면 '포켓몬고' 태그를 자동으로 붙입니다 (이미 있으면 그대로)
     if pokemon_go_path_evidence([rel]) and ensure_pokemon_go_tag(conn, digest):
         stats["pokemon_tagged"] = stats.get("pokemon_tagged", 0) + 1
+        record_photo_history(conn, photo_id, "auto_tagged", actor="스캔", detail=f"#{POKEMON_GO_TAG} (파일 경로 근거)")
     if filled:   # 자동으로 EXIF 촬영일을 쓴 사실을 사진 id·sha256 과 함께 남깁니다 (아래 커밋에 같이)
         record_auto_log(conn, "exif_fill", target=f"{m['name']}:{rel}", photo_id=photo_id, sha256=digest,
                         detail=f"파일명 시각 기록 ({filled['taken_at']}, date_source={filled.get('date_source', DATE_SOURCE_FILENAME)})")
@@ -2693,7 +2793,7 @@ def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None):
     return photo_id
 
 
-def index_file_retry(conn, cfg, m, root, media_id, path, prev=None, stats=None, *, delays=None, sleep_fn=None):
+def index_file_retry(conn, cfg, m, root, media_id, path, prev=None, stats=None, *, delays=None, sleep_fn=None, actor=None):
     """index_file 을 실행하다 SQLite 잠김(database is locked/busy)이 나면 이 파일의 변경만 되돌리고
     잠깐 쉬었다 다시 시도합니다 (DB_LOCK_RETRY_DELAYS). 다른 작업(AI 분석·얼굴·대시보드)이 쓰기 잠금을
     busy_timeout 보다 오래 잡아도 스캔 전체가 멈추지 않게 합니다.
@@ -2706,7 +2806,9 @@ def index_file_retry(conn, cfg, m, root, media_id, path, prev=None, stats=None, 
     for attempt in range(len(delays) + 1):
         before = dict(stats)
         try:
-            return index_file(conn, cfg, m, root, media_id, path, prev=prev, stats=stats)
+            if actor is None:
+                return index_file(conn, cfg, m, root, media_id, path, prev=prev, stats=stats)
+            return index_file(conn, cfg, m, root, media_id, path, prev=prev, stats=stats, actor=actor)
         except sqlite3.OperationalError as exc:
             try:
                 if conn.in_transaction:
@@ -2926,16 +3028,31 @@ PHOTO_DAY_SQL = ("COALESCE(substr(p.taken_at, 1, 10), (SELECT MIN(file_day(f3.re
                  "FROM photo_files f3 WHERE f3.photo_id = p.id AND f3.missing = 0))")
 
 
-def apply_day_tags(conn, date=None):
-    """day_tags 의 태그를 그날 사진에 사람이 붙인 태그로 넣습니다 (이미 있으면 그대로). 넣은 수를 돌려줍니다."""
+def apply_day_tags(conn, date=None, actor=None):
+    """day_tags 의 태그를 그날 사진에 사람이 붙인 태그로 넣습니다 (이미 있으면 그대로). 넣은 수를 돌려줍니다.
+    새로 붙는 태그는 사진별 히스토리(photo_history)에도 tag_updated 로 남깁니다."""
     where, params = ("WHERE d.date = ?", [date]) if date else ("WHERE 1", [])  # upsert 앞 SELECT 에는 WHERE 가 필요
+    try:
+        newly_tagged = conn.execute(
+            f"""SELECT p.id AS photo_id, d.tag AS tag FROM day_tags d JOIN photos p ON {PHOTO_DAY_SQL} = d.date {where}
+                AND NOT EXISTS (SELECT 1 FROM photo_tags pt
+                                WHERE pt.sha256 = p.sha256 AND pt.tag = d.tag AND pt.source = 'user')""",
+            params).fetchall()
+    except sqlite3.Error:
+        newly_tagged = []
     before = conn.total_changes
     conn.execute(
         f"""INSERT INTO photo_tags (sha256, tag, source)
             SELECT p.sha256, d.tag, 'user' FROM day_tags d JOIN photos p ON {PHOTO_DAY_SQL} = d.date {where}
             ON CONFLICT(sha256, tag) DO UPDATE SET source = 'user'""", params)
     conn.commit()
-    return conn.total_changes - before
+    changed = conn.total_changes - before
+    if newly_tagged:
+        for r in newly_tagged:
+            record_photo_history(conn, r["photo_id"], "tag_updated", actor=actor or "그날 태그",
+                                 detail=f"#{r['tag']} (그날 태그)")
+        conn.commit()
+    return changed
 
 
 # ---------------------------------------------------------------- 🎮 포켓몬고 태그
@@ -3357,6 +3474,12 @@ def apply_hidden_folder_rules(conn, *, keyword=None, dry_run=False):
                 result["deprioritized"] += 1
                 changed = True
             if changed:
+                if not tag_ok:
+                    record_photo_history(conn, f["photo_id"], "auto_tagged", actor="자동",
+                                         detail=f"#{tag} (폴더 규칙: {rule['keyword']})")
+                if action == "hide" and not hidden_ok:
+                    record_photo_history(conn, f["photo_id"], "hidden_changed", actor="자동",
+                                         detail=f"숨김 (폴더 규칙: {rule['keyword']})")
                 target = f"{f['media']}:{f['rel_path']}" if f["media"] else f["rel_path"]
                 log_entries.append((log_action, f["photo_id"], sha, target,
                                     detail_tpl.format(keyword=rule["keyword"])))

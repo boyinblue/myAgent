@@ -172,7 +172,7 @@ def _handle_os_error(exc):
 SCHEMA_REQUIRED_TABLES = ("media", "photos", "photo_files", "photo_flags", "photo_similar_pairs", "photo_trash",
                           "photo_ai", "photo_tags", "photo_links", "day_tags", "day_summaries", "photo_auto_log",
                           "hidden_folder_rules", "sensitive_review_dismissed", "auto_unmarked_dismissed",
-                          "people", "photo_faces", "gemini_usage_log")
+                          "people", "photo_faces", "gemini_usage_log", "photo_history")
 SCHEMA_REQUIRED_COLUMNS = {
     "photos": ("phash_variants", "sharpness", "clipped_ratio", "brightness", "media_type", "duration",
                "video_codec", "subtitle", "subtitle_model", "subtitle_error", "subtitle_at"),
@@ -1612,6 +1612,35 @@ def api_photo_detail(photo_id):
         conn.close()
 
 
+def _history_ids_for_shas(conn, shas):
+    """sha256 목록에 해당하는 photos.id 목록 (🕒 사진별 히스토리 기록용)."""
+    out = []
+    for chunk in _chunks(list(dict.fromkeys(s for s in shas if s))):
+        out += [r[0] for r in conn.execute(
+            f"SELECT id FROM photos WHERE sha256 IN ({','.join('?' * len(chunk))})", chunk)]
+    return out
+
+
+@bp.route("/api/photos/<int:photo_id>/history")
+def api_photo_history(photo_id):
+    """🕒 이 사진의 기록 — 사진 한 장의 상세 히스토리 (최신순).
+    상세보기와 같은 열람 권한을 적용합니다: 로그인 필요 · 민감 사진은 show_sensitive=1(관리자)일 때만 ·
+    숨김 사진은 관리자만 · 비관리자 허용 사진 태그(allowed_tags)가 붙은 사진만."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"error": "not found"}), 404
+    try:
+        row = _get_visible_photo(conn, photo_id)
+        if row is None:
+            return jsonify({"error": "not found"}), 404
+        events = pix.list_photo_history(conn, photo_id)
+        return jsonify({"photo_id": photo_id, "events": events, "count": len(events)})
+    finally:
+        conn.close()
+
+
 @bp.route("/api/photos/<int:photo_id>/analyze", methods=["POST"])
 def api_photo_analyze(photo_id):
     """이 사진을 지금 분석 (관리자). 수십 초 걸릴 수 있습니다.
@@ -1888,12 +1917,19 @@ def api_photo_sensitive():
                    JOIN media m ON m.id = f.media_id WHERE m.name = ? AND f.rel_path LIKE ? ESCAPE '\\'""",
                 (media_name, esc + "/%"))]
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        target_ids = _history_ids_for_shas(conn, shas)
 
         def write_sensitive():
             conn.executemany(
                 """INSERT INTO photo_flags (sha256, sensitive, updated_at) VALUES (?, ?, ?)
                    ON CONFLICT(sha256) DO UPDATE SET sensitive = excluded.sensitive, updated_at = excluded.updated_at""",
                 [(s, sensitive, now) for s in shas])
+            for pid in target_ids:
+                if body.get("folder"):
+                    detail = f"{'민감 지정' if sensitive else '민감 해제'} (폴더: {body.get('folder')})"
+                else:
+                    detail = "민감 지정" if sensitive else "민감 해제"
+                pix.record_photo_history(conn, pid, "sensitive_changed", actor="관리자", detail=detail)
             conn.commit()
 
         with_db_retry(conn, write_sensitive, immediate=True)
@@ -1965,6 +2001,7 @@ def api_photo_hidden():
         else:
             return jsonify({"error": "ids 또는 day 를 지정하세요"}), 400
         shas = list(dict.fromkeys(shas))
+        target_ids = _history_ids_for_shas(conn, shas)
 
         def write_hidden():
             if hidden:
@@ -1972,6 +2009,12 @@ def api_photo_hidden():
                 count = len(shas)
             else:
                 count = pix.unmark_hidden(conn, shas)
+            for pid in target_ids:
+                if day:
+                    detail = f"{'숨김 지정' if hidden else '숨김 해제'} (그날 전체: {day})"
+                else:
+                    detail = "숨김 지정" if hidden else "숨김 해제"
+                pix.record_photo_history(conn, pid, "hidden_changed", actor="관리자", detail=detail)
             conn.commit()
             return count
 
@@ -2877,12 +2920,15 @@ def api_photo_rotate(photo_id):
         if row is None:
             return jsonify({"error": "not found"}), 404
         rotation = ((row["rotation"] or 0) + degrees) % 360
+        label = "오른쪽 90°" if degrees == 90 else ("왼쪽 90°" if degrees == -90 else "180°")
+        detail = f"{label} 회전 ({row['rotation'] or 0}° → {rotation}°)"
 
         def write_rotation():
             conn.execute(
                 """INSERT INTO photo_flags (sha256, rotation, updated_at) VALUES (?, ?, ?)
                    ON CONFLICT(sha256) DO UPDATE SET rotation = excluded.rotation, updated_at = excluded.updated_at""",
                 (row["sha256"], rotation, datetime.now(timezone.utc).isoformat(timespec="seconds")))
+            pix.record_photo_history(conn, photo_id, "rotated", actor="관리자", detail=detail)
             conn.commit()
 
         with_db_retry(conn, write_rotation, immediate=True)
@@ -3226,6 +3272,12 @@ def api_photo_notes(photo_id):
         if row is None:
             return jsonify({"error": "not found"}), 404
         sha, now = row["sha256"], datetime.now(timezone.utc).isoformat(timespec="seconds")
+        old_flag = conn.execute("SELECT note FROM photo_flags WHERE sha256 = ?", (sha,)).fetchone()
+        old_note = ((old_flag["note"] if old_flag else None) or "").strip()
+        old_tags = [r[0] for r in conn.execute(
+            "SELECT tag FROM photo_tags WHERE sha256 = ? AND source = 'user' ORDER BY rowid", (sha,))]
+        added_tags = [t for t in tags if t not in old_tags]
+        removed_tags = [t for t in old_tags if t not in tags]
 
         def write_notes():
             conn.execute(
@@ -3239,6 +3291,21 @@ def api_photo_notes(photo_id):
             conn.execute("DELETE FROM photo_links WHERE sha256 = ?", (sha,))
             conn.executemany("INSERT INTO photo_links (sha256, url, title, created_at) VALUES (?, ?, ?, ?)",
                              [(sha, u, t, now) for u, t in links])
+            # 🕒 이 사진의 기록 — 메모(설명)·태그 변경
+            if note != old_note:
+                if note:
+                    snippet = note[:60] + ("…" if len(note) > 60 else "")
+                    memo_detail = f"설명 {'수정' if old_note else '추가'}: {snippet}"
+                else:
+                    memo_detail = "설명 지움"
+                pix.record_photo_history(conn, photo_id, "memo_updated", actor="관리자", detail=memo_detail)
+            if added_tags or removed_tags:
+                parts = []
+                if added_tags:
+                    parts.append("추가 " + " ".join(f"#{t}" for t in added_tags))
+                if removed_tags:
+                    parts.append("삭제 " + " ".join(f"#{t}" for t in removed_tags))
+                pix.record_photo_history(conn, photo_id, "tag_updated", actor="관리자", detail=" · ".join(parts))
             conn.commit()
 
         with_db_retry(conn, write_notes, immediate=True)
@@ -3288,6 +3355,17 @@ def api_photo_title(photo_id):
         if row is None:
             return jsonify({"error": "not found"}), 404
         sha, now = row["sha256"], datetime.now(timezone.utc).isoformat(timespec="seconds")
+        old_title_row = conn.execute("SELECT user_title FROM photo_flags WHERE sha256 = ?", (sha,)).fetchone()
+        old_title = ((old_title_row["user_title"] if old_title_row else None) or "").strip()
+        if old_title != (user_title or ""):
+            if user_title:
+                title_detail = f"제목: {user_title[:80]}" + ("…" if len(user_title) > 80 else "")
+                if old_title:
+                    title_detail += f" (이전: {old_title[:40]})"
+            else:
+                title_detail = "제목 지움 (기본 제목으로)"
+        else:
+            title_detail = None
 
         def write_title():
             conn.execute(
@@ -3295,6 +3373,8 @@ def api_photo_title(photo_id):
                    ON CONFLICT(sha256) DO UPDATE SET user_title = excluded.user_title,
                                                       updated_at = excluded.updated_at""",
                 (sha, user_title, now))
+            if title_detail:
+                pix.record_photo_history(conn, photo_id, "memo_updated", actor="관리자", detail=title_detail)
             conn.commit()
 
         with_db_retry(conn, write_title, immediate=True)
@@ -3363,8 +3443,13 @@ def api_photo_taken_at(photo_id):
         row = _get_visible_photo(conn, photo_id, allow_sensitive=True)
         if row is None:
             return jsonify({"error": "not found"}), 404
+        old_taken_at = row["taken_at"]
+
         def write_taken_at():
             conn.execute("UPDATE photos SET taken_at = ? WHERE id = ?", (taken_at, photo_id))
+            if (old_taken_at or None) != (taken_at or None):
+                detail = f"{(old_taken_at or '없음')} → {(taken_at or '없음')}"
+                pix.record_photo_history(conn, photo_id, "date_changed", actor="관리자", detail=detail)
             conn.commit()
 
         with_db_retry(conn, write_taken_at, immediate=True)
@@ -3425,12 +3510,21 @@ def api_photo_bulk_tags():
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
         shas = _visible_shas(conn, ids)
+        target_ids = _history_ids_for_shas(conn, shas)
 
         def write_bulk_tags():
             conn.executemany("""INSERT INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'user')
                                 ON CONFLICT(sha256, tag) DO UPDATE SET source = 'user'""",
                              [(s, t) for s in shas for t in add])
             conn.executemany("DELETE FROM photo_tags WHERE sha256 = ? AND tag = ?", [(s, t) for s in shas for t in remove])
+            parts = []
+            if add:
+                parts.append("추가 " + " ".join(f"#{t}" for t in add))
+            if remove:
+                parts.append("삭제 " + " ".join(f"#{t}" for t in remove))
+            detail = " · ".join(parts)
+            for pid in target_ids:
+                pix.record_photo_history(conn, pid, "tag_updated", actor="관리자", detail=detail)
             conn.commit()
 
         with_db_retry(conn, write_bulk_tags, immediate=True)
@@ -3708,7 +3802,7 @@ def api_photo_day_tags(day):
 
             with_db_retry(conn, write_day_tags, immediate=True)
             _invalidate_caches()
-            applied = with_db_retry(conn, lambda: pix.apply_day_tags(conn, day))
+            applied = with_db_retry(conn, lambda: pix.apply_day_tags(conn, day, actor="관리자"))
         tags = [r[0] for r in conn.execute("SELECT tag FROM day_tags WHERE date = ? ORDER BY rowid", (day,))]
         photos = conn.execute(f"SELECT COUNT(*) FROM photos p WHERE {pix.PHOTO_DAY_SQL} = ? AND {_visibility_clause()}", (day,)).fetchone()[0]
         return jsonify({"date": day, "tags": tags, "photos": photos, "applied": applied})

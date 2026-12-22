@@ -906,6 +906,18 @@ def store_detected_faces(conn, sha256, faces, auto_match_threshold=AUTO_MATCH_TH
             "auto_removed": removed}
 
 
+def _record_face_scan_history(conn, sha256, stored, matched, engine):
+    """🕒 이 사진의 기록 — 얼굴 인식 스캔 1장: 검출된 얼굴 수와 엔진/모델(PC GPU · buffalo_l / Pi CPU · buffalo_l).
+    이력 기록이 실패해도 얼굴 저장 결과는 그대로 돌려줍니다."""
+    try:
+        detail = f"얼굴 {int(stored or 0)}개 검출" + (f" · 자동 일치 {int(matched or 0)}" if matched else "")
+        pix.record_photo_history_by_sha(conn, sha256, "face_scanned", actor="자동",
+                                        model=face_history_model(engine), detail=detail)
+        conn.commit()
+    except Exception:
+        pass
+
+
 def _cluster_python(rows, threshold):
     """순수 파이썬 군집 (numpy 가 없을 때). 돌려줌: [{"members": [face_id...]}...]"""
     clusters = []   # [{"members": [face_id...], "sum": [float...]}]
@@ -1043,6 +1055,10 @@ def assign_cluster_to_person(conn, cluster_id, name, tag_photos=True):
     if tag_photos:
         for sha in shas:
             _refresh_face_tags(conn, sha)
+    # 🕒 이 사진의 기록 — 인물 이름 지정
+    for sha in shas:
+        pix.record_photo_history_by_sha(conn, sha, "face_labeled", actor="관리자",
+                                        detail=f"'{clean}' 이름 지정")
     conn.commit()
     return {"person_id": pid, "name": clean, "created": created, "updated": len(rows), "photo_count": len(shas)}
 
@@ -1078,6 +1094,9 @@ def assign_faces_to_person(conn, face_ids, name, tag_photos=True):
     if tag_photos:
         for sha in shas:
             _refresh_face_tags(conn, sha)
+    for sha in shas:
+        pix.record_photo_history_by_sha(conn, sha, "face_labeled", actor="관리자",
+                                        detail=f"'{clean}' 이름 지정")
     conn.commit()
     return {"person_id": pid, "name": clean, "created": created, "updated": len(rows), "photo_count": len(shas)}
 
@@ -1188,14 +1207,27 @@ def _face_by_id(conn, face_id):
 def unassign_face(conn, face_id):
     """이 얼굴을 지금 붙은 사람·그룹에서 떼어 미분류로 돌립니다 (person_id·cluster_id NULL, ignored=0)."""
     fid, sha, prev_person, prev_cluster, _ignored = _face_by_id(conn, face_id)
+    prev_name = _person_name(conn, prev_person)
     now = pix.now_iso()
     conn.execute(
         "UPDATE photo_faces SET person_id = NULL, cluster_id = NULL, ignored = 0, cluster_excluded = 0, "
         "updated_at = ? WHERE id = ?", (now, fid))
     _refresh_face_tags(conn, sha)
+    detail = f"'{prev_name}' 이름 해제 (미분류로)" if prev_name else "그룹에서 빼 미분류로"
+    pix.record_photo_history_by_sha(conn, sha, "face_excluded", actor="관리자", detail=detail)
     conn.commit()
     return {"face_id": fid, "sha256": sha, "person_id": None, "cluster_id": None, "ignored": 0,
             "previous_person_id": prev_person, "previous_cluster_id": prev_cluster}
+
+
+def _person_name(conn, person_id):
+    if person_id is None:
+        return None
+    try:
+        row = conn.execute("SELECT name FROM people WHERE id = ?", (int(person_id),)).fetchone()
+    except Exception:
+        return None
+    return row[0] if row else None
 
 
 def move_face_to_person(conn, face_id, person_id):
@@ -1210,11 +1242,14 @@ def move_face_to_person(conn, face_id, person_id):
     prow = conn.execute("SELECT id, name FROM people WHERE id = ?", (pid,)).fetchone()
     if prow is None:
         raise LookupError("옮길 사람을 찾을 수 없습니다")
+    prev_name = _person_name(conn, prev_person)
     now = pix.now_iso()
     conn.execute(
         "UPDATE photo_faces SET person_id = ?, cluster_id = NULL, ignored = 0, cluster_excluded = 0, "
         "source = 'manual', updated_at = ? WHERE id = ?", (pid, now, fid))
     _refresh_face_tags(conn, sha)
+    detail = f"'{prev_name}' → '{prow[1]}' 이름 이동" if prev_name else f"'{prow[1]}' 이름 지정"
+    pix.record_photo_history_by_sha(conn, sha, "face_labeled", actor="관리자", detail=detail)
     conn.commit()
     return {"face_id": fid, "sha256": sha, "person_id": pid, "person_name": prow[1],
             "cluster_id": None, "ignored": 0, "previous_person_id": prev_person,
@@ -1230,6 +1265,7 @@ def ignore_face(conn, face_id):
         "UPDATE photo_faces SET person_id = NULL, cluster_id = NULL, ignored = 1, cluster_excluded = 0, "
         "updated_at = ? WHERE id = ?", (now, fid))
     _refresh_face_tags(conn, sha)
+    pix.record_photo_history_by_sha(conn, sha, "face_excluded", actor="관리자", detail="얼굴 아님(무시)")
     conn.commit()
     return {"face_id": fid, "sha256": sha, "ignored": 1, "person_id": None, "cluster_id": None,
             "previous_person_id": prev_person, "previous_cluster_id": prev_cluster}
@@ -1256,6 +1292,9 @@ def exclude_face_from_group(conn, face_id):
         "UPDATE photo_faces SET person_id = NULL, cluster_id = NULL, ignored = 0, cluster_excluded = 1, "
         "updated_at = ? WHERE id = ?", (now, fid))
     _refresh_face_tags(conn, sha)
+    prev_name = _person_name(conn, prev_person)
+    detail = f"그룹에서 제외 ('{prev_name}')" if prev_name else "그룹에서 제외"
+    pix.record_photo_history_by_sha(conn, sha, "face_excluded", actor="관리자", detail=detail)
     conn.commit()
     return {"face_id": fid, "sha256": sha, "person_id": None, "cluster_id": None, "ignored": 0,
             "cluster_excluded": 1, "previous_person_id": prev_person, "previous_cluster_id": prev_cluster}
@@ -1631,6 +1670,15 @@ def _engine_label(engine):
     return "PC GPU"
 
 
+def face_history_model(engine):
+    """photo_history.model 에 남길 얼굴 인식 엔진·모델 이름 (예: PC GPU · buffalo_l, Pi CPU · buffalo_l)."""
+    if engine == LOCAL_ENGINE:
+        return f"Pi CPU · {LOCAL_MODEL_NAME}"
+    if engine == PARALLEL_ENGINE:
+        return f"PC GPU + Pi CPU · {LOCAL_MODEL_NAME}"
+    return f"PC GPU · {LOCAL_MODEL_NAME}"
+
+
 def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
                max_side=FACE_MAX_SIDE, auto_match_threshold=AUTO_MATCH_THRESHOLD, log=print,
                detect_fn=None, progress=None, concurrency=None, should_stop=None,
@@ -1694,11 +1742,13 @@ def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
     token = ai_cfg.get("token") or None
     streak = 0
 
-    def apply_success(r, result):
+    def apply_success(r, result, engine=None):
         """메인 스레드: 검출 결과를 DB 에 저장하고 zero_face 상태를 맞춥니다."""
         nonlocal streak
         faces = (result or {}).get("faces") or []
         res = store_detected_faces(conn, r["sha256"], faces, auto_match_threshold=auto_match_threshold)
+        _record_face_scan_history(conn, r["sha256"], res.get("stored"), res.get("matched"),
+                                  engine or stats["engine"] or engine_mode)
         stats["scanned"] += 1
         stats["faces"] += res["stored"]
         stats["matched"] += res["matched"]
@@ -1856,7 +1906,7 @@ def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
                     else:
                         stats["engine"] = (result.get("engine") if isinstance(result, dict) else None) \
                             or REMOTE_ENGINE
-                apply_success(r, result)
+                apply_success(r, result, stats["engine"] or engine_mode)
                 if engine_mode == LOCAL_ENGINE:
                     sleep_s = float(settings.get("local_sleep_seconds") or 0.0)
                     if sleep_s > 0:
@@ -2095,7 +2145,7 @@ def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
                 eng = outcome.get("engine") or REMOTE_ENGINE
                 key = "local" if eng == LOCAL_ENGINE else "remote"
                 stats["workers"][key] = int(stats["workers"].get(key) or 0) + 1
-                apply_success(r, outcome.get("result"))
+                apply_success(r, outcome.get("result"), eng)
                 done_count += 1
                 if done_count % 20 == 0:
                     el = time.time() - t0
@@ -2251,7 +2301,7 @@ def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
                             break
                         continue
                     stats["engine"] = outcome.get("engine") or REMOTE_ENGINE
-                    apply_success(r, outcome["result"])
+                    apply_success(r, outcome["result"], stats["engine"])
                     if n % 20 == 0:
                         el = time.time() - t0
                         log(f"[*] {n}/{len(rows)} ({_engine_label(stats['engine'])}, {el / n:.1f}초/장): "
@@ -2334,6 +2384,7 @@ def rescan_photo(conn, pcfg, ai_cfg, photo_id, max_side=FACE_MAX_SIDE,
                 raise
     faces = (result or {}).get("faces") or []
     res = store_detected_faces(conn, row["sha256"], faces, auto_match_threshold=auto_match_threshold)
+    _record_face_scan_history(conn, row["sha256"], res.get("stored"), res.get("matched"), engine)
     # 얼굴이 없다고 기록해 둔 상태(zero_face)도 새 결과에 맞춥니다
     state = _load_scan_state()
     zero_face = state.setdefault("zero_face", {})

@@ -18,6 +18,7 @@
 """
 
 import copy
+import sqlite3
 import sys
 import threading
 from datetime import datetime
@@ -31,6 +32,7 @@ if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
 import post_day_linker as pdl  # noqa: E402
+import photo_index as pix  # noqa: E402
 
 ADMIN_REQUIRED_MESSAGE = "관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요."
 
@@ -319,7 +321,28 @@ def api_day_link_manual_add():
     item = pdl.add_manual_day_link(paths["photo_db"], paths["archive_db"], valid, post_id)
     if item is None:
         return jsonify({"error": "글을 찾을 수 없습니다"}), 404
+    _record_day_linked(paths["photo_db"], valid, item)
     return jsonify({"success": True, "day": valid, "post_id": post_id, "item": item})
+
+
+def _record_day_linked(photo_db, day, item):
+    """날짜에 블로그 글이 수동 연결되면 그날 사진들의 🕒 이력(photo_history)에 day_linked 를 남깁니다.
+    이력 기록 실패는 연결 응답을 막지 않습니다."""
+    try:
+        title = (item or {}).get("title") or (item or {}).get("post_title") or ""
+        conn = sqlite3.connect(str(photo_db), timeout=5)
+        conn.row_factory = sqlite3.Row
+        try:
+            ids = [r[0] for r in conn.execute(
+                f"SELECT p.id FROM photos p WHERE {pix.PHOTO_DAY_SQL} = ?", (day,))]
+            detail = f"블로그 글 연결: {title[:80]}" if title else "블로그 글 수동 연결"
+            for pid in ids:
+                pix.record_photo_history(conn, pid, "day_linked", actor="관리자", detail=detail)
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        pass
 
 
 @bp.route("/api/day-links/<day>")

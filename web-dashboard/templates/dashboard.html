@@ -995,6 +995,20 @@
     .photo-tag.user { background: #dcfce7; color: #166534; }
     .photo-tag.user:hover { background: #bbf7d0; }
     .photo-notes { border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; font-size: 13px; }
+    /* 🕒 이 사진의 기록 — 타임라인 */
+    .photo-history { border: 1px solid #e2e8f0; border-radius: 8px; padding: 6px 10px; margin-bottom: 10px; font-size: 12.5px; }
+    .photo-history > summary { cursor: pointer; font-weight: 600; color: #334155; }
+    .photo-history-list { margin-top: 6px; }
+    .photo-history-empty { color: #64748b; margin: 4px 0; }
+    .photo-history-timeline { list-style: none; margin: 0; padding: 0 0 0 12px; border-left: 2px solid #e2e8f0; }
+    .photo-history-item { position: relative; padding: 4px 0 6px 12px; line-height: 1.45; word-break: break-word; }
+    .photo-history-item::before { content: ''; position: absolute; left: -19px; top: 8px; width: 8px; height: 8px; border-radius: 50%; background: #94a3b8; }
+    .photo-history-item .ph-when { display: block; color: #64748b; font-size: 11px; font-variant-numeric: tabular-nums; }
+    .photo-history-item .ph-icon { margin-right: 4px; }
+    .photo-history-item .ph-label { color: #0f172a; }
+    .photo-history-item .ph-model { display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 6px; background: #eef2ff; color: #4338ca; font-size: 11px; }
+    .photo-history-item .ph-detail { margin-left: 6px; color: #475569; }
+    .photo-history-item .ph-actor { margin-left: 6px; color: #94a3b8; font-size: 11px; }
     .photo-notes p { margin: 0 0 6px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
     .photo-notes .photo-notes-empty { color: #64748b; }
     .photo-notes ul { margin: 0 0 6px; padding-left: 18px; }
@@ -10876,6 +10890,7 @@
       return;
     }
     applyPhotoTitleUpdate(id, data);
+    if (typeof refreshViewerHistory === 'function') refreshViewerHistory(id);
   }
 
   // 저장 성공: 뷰어 제목·photoState.items·목록 카드 제목/alt/title 만 즉시 바꿉니다 (전체 재로딩 없음)
@@ -11193,9 +11208,52 @@
       ${row('선명도', d.sharpness != null ? `${Math.round(d.sharpness)} (노출 클리핑 ${((d.clipped_ratio || 0) * 100).toFixed(1)}%, 밝기 ${d.brightness})` : null)}${row('SHA-256', d.sha256)}${row('pHash', d.phash)}${row('해석 오류', d.error)}
       <dt>파일 위치 (${d.files.length})</dt>${d.files.map((f) => `<dd>${escapeHtml(f.media + ':' + f.rel_path)}${f.missing ? ' (사라짐)' : (f.media_connected === false ? ' (매체 연결 끊김)' : (f.exists === false ? ' (파일 없음)' : ''))}</dd>`).join('')}
     </dl>
-    <details style="margin-top:10px;"><summary>EXIF 전체 (${Object.keys(d.exif || {}).length})</summary><pre style="white-space:pre-wrap;font-size:11px;">${escapeHtml(JSON.stringify(d.exif, null, 1))}</pre></details>`;
+    <details style="margin-top:10px;"><summary>EXIF 전체 (${Object.keys(d.exif || {}).length})</summary><pre style="white-space:pre-wrap;font-size:11px;">${escapeHtml(JSON.stringify(d.exif, null, 1))}</pre></details>
+    <details style="margin-top:10px;" class="photo-history" id="photoHistoryBox" ontoggle="if(this.open) loadViewerHistory(${d.id})"><summary>🕒 이 사진의 기록</summary><div class="photo-history-list" id="photoHistoryList"><p class="photo-history-empty">불러오는 중…</p></div></details>`;
     updateViewerNav();
     loadViewerFaces(id, token);
+    loadViewerHistory(id);
+  }
+
+  // 🕒 이 사진의 기록 — 등록·회전·촬영일/메모/제목/태그 수정·민감/숨김·AI 분석(모델)·얼굴 인식·인물 이름을 시간순으로 보여 줍니다
+  function photoHistoryItemHtml(ev) {
+    const when = escapeHtml(ev.ts_text || '');
+    const icon = escapeHtml(ev.icon || '•');
+    const label = escapeHtml(ev.label || ev.event_type || '');
+    const detail = ev.detail ? `<span class="ph-detail">${escapeHtml(ev.detail)}</span>` : '';
+    const model = ev.model ? `<span class="ph-model">${escapeHtml(ev.model)}</span>` : '';
+    const actor = ev.actor ? `<span class="ph-actor">${escapeHtml(ev.actor)}</span>` : '';
+    return `<li class="photo-history-item" data-event="${escapeHtml(ev.event_type || '')}"><span class="ph-when">${when}</span><span class="ph-icon">${icon}</span><span class="ph-body"><b class="ph-label">${label}</b>${model}${detail}${actor}</span></li>`;
+  }
+
+  function renderViewerHistory(data) {
+    const box = document.getElementById('photoHistoryList');
+    if (!box) return;
+    const events = (data && data.events) || [];
+    if (!events.length) { box.innerHTML = '<p class="photo-history-empty">아직 기록된 이력이 없어요.</p>'; return; }
+    box.innerHTML = `<ol class="photo-history-timeline">${events.map(photoHistoryItemHtml).join('')}</ol>`;
+  }
+
+  async function loadViewerHistory(id) {
+    const box = document.getElementById('photoHistoryList');
+    if (!box || photoState.viewerId !== id) return;
+    try {
+      const sens = photoSensitiveOn() ? '?show_sensitive=1' : '';
+      const data = await readApiJson(await fetch(`/api/photos/${id}/history${sens}`));
+      if (photoState.viewerId !== id) return;
+      if (data.error) {
+        box.innerHTML = `<p class="photo-history-empty">${escapeHtml(data.error)}</p>`;
+        return;
+      }
+      renderViewerHistory(data);
+    } catch (e) {
+      box.innerHTML = `<p class="photo-history-empty">기록을 불러오지 못했습니다: ${escapeHtml(e.message)}</p>`;
+    }
+  }
+
+  function refreshViewerHistory(id) {
+    const box = document.getElementById('photoHistoryBox');
+    if (box && box.open && photoState.viewerId === id) loadViewerHistory(id);
   }
 
   // 촬영일: 보기 창에서 바로 고치거나 지웁니다. 사진 index DB만 바뀌고 원본 파일의 EXIF는 그대로입니다
@@ -11276,6 +11334,7 @@
     if (dd) dd.outerHTML = takenAtDdHtml(id);
     const dayBox = document.getElementById('photoViewerDay');
     if (dayBox) dayBox.innerHTML = photoViewerDayBtnHtml(data.day);
+    if (typeof refreshViewerHistory === 'function') refreshViewerHistory(id);
     refreshAfterBulk();  // 지금 보는 목록·달력·개수 다시 불러오기
   }
 
@@ -11375,6 +11434,7 @@
     photoState.viewerNotes = { id: n.id, note: data.note, user_tags: data.user_tags, links: data.links };
     photoState.tags = null;
     document.getElementById('photoNotesBox').outerHTML = photoNotesHtml(photoState.viewerNotes);
+    if (typeof refreshViewerHistory === 'function') refreshViewerHistory(n.id);
     // AI 태그와 겹친 태그는 내 태그로 옮겨졌으니 AI 칸에서 뺍니다
     if (photoState.viewerAi && photoState.viewerAi.tags) {
       photoState.viewerAi.tags = photoState.viewerAi.tags.filter((t) => !data.user_tags.includes(t));
@@ -11490,6 +11550,7 @@
         photoState.viewerAi = { ...data.ai, tags: (data.ai.tags || []).filter((t) => !mine.includes(t)) };
       }
       redrawPhotoAi(id);
+      if (typeof refreshViewerHistory === 'function') refreshViewerHistory(id);
       if (data.error && comment) askPhotoAi(id, engine, comment);   // 쓴 의견이 사라지지 않게
     }
     if (data.error) alert(`AI 분석 실패: ${isAdminRequiredError(data) ? '관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.' : data.error}`);
@@ -11816,6 +11877,7 @@
       syncSensitiveBtn(c.querySelector('.photo-sensitive-btn'), on);
     });
     if (viewed && document.getElementById('photoViewer').style.display !== 'none') syncViewerSensitive(on);
+    if (typeof refreshViewerHistory === 'function') refreshViewerHistory(id);
   }
 
   // 🔒 버튼의 겉모습(켜짐·이름표·누름 상태)을 상태에 맞춥니다
@@ -11889,6 +11951,7 @@
     });
     if (viewed && document.getElementById('photoViewer').style.display !== 'none') syncViewerHidden(on);
     if (onDay) loadDayHiddenStatus();
+    if (typeof refreshViewerHistory === 'function') refreshViewerHistory(id);
   }
 
   function syncViewerHidden(on) {
@@ -11954,6 +12017,7 @@
     const bust = `&v=${Date.now()}`;
     document.querySelectorAll(`.photo-cell[data-id="${id}"] img`).forEach((img) => { img.src = photoImgUrl(id, 's', data.rotation) + bust; });
     document.querySelectorAll(`.photo-day-cell[data-cover-id="${id}"] img`).forEach((img) => { img.src = photoImgUrl(id, 's', data.rotation) + bust; });
+    if (typeof refreshViewerHistory === 'function') refreshViewerHistory(id);
   }
 
   // ---- 정리 (관리자): 파일은 매체 안 .photo_trash/ 로 옮겨지고 정리함에서 되돌릴 수 있습니다.

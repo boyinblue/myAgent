@@ -1063,6 +1063,21 @@ def _save_result_body(conn, sha256, model, result=None, error=None, photo_id=Non
                 pid, target = _photo_ref(conn, sha256, photo_id)
                 pix.record_auto_log(conn, "auto_mark_sensitive", target=target, photo_id=pid, sha256=sha256,
                                     detail="AI 분석에서 나체로 보인다고 나와 민감 지정")
+                pix.record_photo_history(conn, pid, "sensitive_changed", actor="AI", model=model,
+                                         detail="AI 분석에서 나체로 보인다고 나와 민감 지정")
+        # 🕒 이 사진의 기록 — 어떤 모델이 분석했는지(model 필수)와 함께 붙은 AI 태그를 남깁니다
+        hist_pid, _ = _photo_ref(conn, sha256, photo_id)
+        if hist_pid:
+            detail = "설명·태그 갱신"
+            if tags:
+                detail += f" · 태그 {len(tags)}개"
+            caption = str(result.get("caption") or "").strip()
+            if caption:
+                detail += " · " + (caption[:60] + ("…" if len(caption) > 60 else ""))
+            pix.record_photo_history(conn, hist_pid, "ai_analyzed", actor="AI", model=model, detail=detail)
+            if tags:
+                pix.record_photo_history(conn, hist_pid, "auto_tagged", actor="AI", model=model,
+                                         detail=" ".join(f"#{t}" for t in tags[:10]))
     conn.commit()
 
 

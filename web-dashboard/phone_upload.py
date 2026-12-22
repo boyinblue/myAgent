@@ -412,7 +412,7 @@ def _index_saved(conn, root, rel):
     prev_row = conn.execute("SELECT size_bytes, modified_at, photo_id FROM photo_files WHERE media_id = ? AND rel_path = ?",
                             (media_id, rel)).fetchone()
     prev = tuple(prev_row) if prev_row else None
-    photo_id = pix.index_file(conn, cfg, m, root, media_id, root / rel, prev=prev)
+    photo_id = pix.index_file(conn, cfg, m, root, media_id, root / rel, prev=prev, actor="iPhone 업로드")
     if photo_id is None:
         raise RuntimeError("파일을 읽지 못해 인덱싱하지 못했습니다")
     return photo_id
