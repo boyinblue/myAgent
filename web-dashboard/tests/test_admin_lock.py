@@ -42,6 +42,10 @@ ADMIN_ERROR = "관리자 로그인이 필요합니다. 로그인한 뒤 다시 �
 LOGIN_ENDPOINTS = {"/api/auth/login", "/api/auth/logout", "/api/admin/login", "/api/admin/logout"}
 # 열람하면 자동으로 쌓이는 읽기 부수효과(노출·클릭 수) — 사용자가 누르는 '작업'이 아니므로 유지
 READ_SIDE_EFFECT_ENDPOINTS = {"/api/photos/impressions", "/api/photos/<int:photo_id>/click"}
+# 사진 다운로드(ZIP) — 서버 상태를 바꾸지 않고 볼 수 있는 사진 원본을 내려받는 읽기 작업입니다.
+# GET /api/photos/<photo_id>/download 와 같은 사진 가시성 검사(_get_visible_photo: 민감·숨김·allowed_tags)를
+# 그대로 거치므로 로그인한 사용자 누구나 쓸 수 있습니다 (비로그인은 로그인 관문이 401).
+PHOTO_DOWNLOAD_ENDPOINTS = {"/api/photos/download-zip"}
 # 로그인한 사용자 누구나 등록할 수 있는 사용자 의견(2026-12-20 VOC → GitHub 이슈 자동 생성 요청)
 # — 설정 변경(PUT /api/voc/config)·재등록(POST /api/voc/<voc_id>/retry)은 관리자 전용으로 남습니다.
 USER_ALLOWED_ENDPOINTS = {"/api/voc"}
@@ -157,6 +161,8 @@ class AdminLockTest(unittest.TestCase):
                 continue
             if rule in USER_ALLOWED_ENDPOINTS:
                 continue   # /api/voc 의 POST 만 로그인 사용자 허용 (PUT·retry 는 아래에서 계속 검사)
+            if rule in PHOTO_DOWNLOAD_ENDPOINTS:
+                continue   # 사진 ZIP 다운로드 — 볼 수 있는 사진 원본을 내려받는 읽기 작업 (GET download 와 같은 권한)
             if rule.startswith("/api/phone/"):
                 continue   # 아이폰 앱 전용 기기 토큰 인증 체계
             if rule in VOICE_UPLOAD_ENDPOINTS:
@@ -176,7 +182,7 @@ class AdminLockTest(unittest.TestCase):
         """요청에서 특히 꼽은 대상들이 빠짐없이 잠겼는지 이름으로 한 번 더 확인합니다."""
         locked = {rule for rule, _ in self.mutating_rules() if rule not in LOGIN_ENDPOINTS
                   and rule not in READ_SIDE_EFFECT_ENDPOINTS and rule not in USER_ALLOWED_ENDPOINTS
-                  and rule not in VOICE_UPLOAD_ENDPOINTS
+                  and rule not in VOICE_UPLOAD_ENDPOINTS and rule not in PHOTO_DOWNLOAD_ENDPOINTS
                   and not rule.startswith("/api/phone/")}
         for must in (
             "/api/day-notes/<day>",
@@ -263,7 +269,23 @@ class AdminLockTest(unittest.TestCase):
         resp = self.call("post", f"/api/photos/{self.photo_id}/click")
         self.assertNotEqual(resp.status_code, 403)
 
-    def test_phone_upload_keeps_its_own_device_token_auth(self):
+    def test_photo_download_zip_is_a_read_available_to_logged_in_non_admin(self):
+        """POST /api/photos/download-zip 은 변경이 아니라 읽기(사진 원본 내려받기) — 로그인한 비관리자도 쓸 수 있습니다."""
+        self.make_admin(False)
+        resp = self.call("post", "/api/photos/download-zip", json={"ids": [self.photo_id]})
+        self.assertNotEqual(resp.status_code, 403)
+        self.assertNotEqual((resp.get_json(silent=True) or {}).get("code"), "admin_required")
+        # 로그인하지 않으면 로그인 관문이 401 login_required 로 막습니다
+        with self.client.session_transaction() as sess:
+            sess.clear()
+        resp = self.call("post", "/api/photos/download-zip", json={"ids": [self.photo_id]})
+        self.assertEqual(resp.status_code, 401)
+        self.assertEqual((resp.get_json() or {}).get("code"), "login_required")
+
+    def test_photo_download_zip_is_listed_as_download_exception(self):
+        self.assertIn("/api/photos/download-zip", {rule for rule, _ in self.mutating_rules()})
+        self.assertIn("/api/photos/download-zip", PHOTO_DOWNLOAD_ENDPOINTS)
+
         self.make_admin(False)
         with mock.patch.dict(os.environ, {"PHONE_UPLOAD_TOKEN": "0123456789abcdef-token"}):
             resp = self.call("post", "/api/phone/known", json={})

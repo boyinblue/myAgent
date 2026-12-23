@@ -36,6 +36,7 @@ PROTECTED_PATHS = [
     "/api/photos/1/image",
     "/api/photos/1/image?size=l",
     "/api/photos/1/video",
+    "/api/photos/1/download",
     "/api/faces/crop/1",
     "/api/office",
     "/api/voice/list",
@@ -90,7 +91,7 @@ class LoginGateTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 401)
 
     def test_post_requests_without_login_are_blocked(self):
-        for path in ("/api/photos/1/like", "/api/trigger-crawl", "/api/chat", "/api/office/call"):
+        for path in ("/api/photos/1/like", "/api/photos/download-zip", "/api/trigger-crawl", "/api/chat", "/api/office/call"):
             with self.subTest(path=path):
                 self.assertEqual(self.client.post(path, json={}, environ_base=LAN).status_code, 401)
 
@@ -151,6 +152,7 @@ class LoginGateTest(unittest.TestCase):
             "/api/photos/5/image?size=l",                   # 큰 사진
             "/api/photos/5",
             "/api/photos/5/video",
+            "/api/photos/5/download",
             "/api/stats",
             "/dashboard",
         ]

@@ -13,17 +13,20 @@
 
 import io
 import json
+import mimetypes
 import os
 import re
 import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from flask import Blueprint, Response, has_request_context, jsonify, request, send_file
 
@@ -2028,6 +2031,173 @@ def api_photo_image(photo_id):
         return resp
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------- 사진 내려받기 (원본 파일 · 여러 장 ZIP)
+# 로그인한 사람 누구나 볼 수 있는 사진은 내려받을 수 있습니다 (열람과 같은 권한).
+# 민감(관리자 show_sensitive=1) · 숨김(관리자) · allowed_tags · 원본 매체 연결 여부는 _get_visible_photo 와
+# _source_path 가 그대로 검사하고, 경로 탈출(..)은 _source_path 의 root in path.parents 가 막습니다.
+
+PHOTO_ZIP_MAX = 50          # 한 번에 ZIP 으로 내려받을 수 있는 최대 장수
+PHOTO_ZIP_CHUNK = 256 * 1024
+
+
+def _download_content_disposition(filename):
+    """attachment 헤더 — ASCII filename(호환용) + RFC 5987 UTF-8 filename* (한글·공백 파일명 그대로)."""
+    name = re.sub(r"[\x00-\x1f\x7f]", "", str(filename or "")).replace("\\", "/").rsplit("/", 1)[-1].strip() or "download"
+    ext = os.path.splitext(name)[1].encode("ascii", "ignore").decode("ascii")
+    # ASCII 이름은 그대로, 한글 등 비ASCII 이름은 호환용 이름을 photo.<확장자> 로 (진짜 이름은 filename* 에 들어갑니다)
+    ascii_name = name if name.isascii() else "photo" + (ext or ".bin")
+    ascii_name = re.sub(r'[\\"\r\n]', "_", ascii_name).strip() or "photo"
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name, safe='')}"
+
+
+def _download_mimetype(src, row):
+    mime = PLAYABLE_VIDEO.get(src.suffix.lower())
+    if mime:
+        return mime
+    return mimetypes.guess_type(src.name)[0] or row["mime_type"] or "application/octet-stream"
+
+
+def _unique_zip_name(name, used):
+    """ZIP 안에 들어갈 파일 이름 — 폴더 경로를 뺀 파일 이름만 쓰고, 같은 이름이 이미 있으면 ' (2)', ' (3)' 을 붙입니다."""
+    base = re.sub(r"[\x00-\x1f\x7f]", "", str(name or "")).replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if base in ("", ".", ".."):
+        base = "photo"
+    stem, ext = os.path.splitext(base)
+    candidate, n = base, 2
+    while candidate.lower() in used:
+        candidate = f"{stem} ({n}){ext}"
+        n += 1
+    used.add(candidate.lower())
+    return candidate
+
+
+def _download_zip_ids(body):
+    try:
+        ids = list(dict.fromkeys(int(i) for i in (body.get("ids") or [])))
+    except (TypeError, ValueError):
+        raise ValueError("ids 는 사진 id 목록이어야 합니다")
+    if not ids:
+        raise ValueError("내려받을 사진을 선택하세요")
+    if len(ids) > PHOTO_ZIP_MAX:
+        raise ValueError(f"한 번에 {PHOTO_ZIP_MAX}장까지 내려받을 수 있습니다")
+    return ids
+
+
+@bp.route("/api/photos/<int:photo_id>/download")
+def api_photo_download(photo_id):
+    """사진·동영상의 원본 파일을 내려받습니다 (Content-Disposition: attachment).
+    볼 수 없는 사진(민감·숨김·허용 태그 밖)은 404, 원본이 있는 매체가 꺼져 있으면 404 입니다."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"error": "not found"}), 404
+    try:
+        row = _get_visible_photo(conn, photo_id)
+        if row is None:
+            return jsonify({"error": "not found"}), 404
+        src = _source_path(conn, cfg, photo_id)
+        if src is None:
+            return jsonify({"error": "원본이 있는 매체가 연결되어 있지 않습니다"}), 404
+        try:
+            resp = send_file(src, mimetype=_download_mimetype(src, row), conditional=True)
+        except OSError:
+            return jsonify({"error": "원본 파일을 읽지 못했습니다"}), 404
+        resp.headers["Content-Disposition"] = _download_content_disposition(src.name)
+        resp.headers["Cache-Control"] = "no-store" if (row["sensitive"] or row["hidden"]) else "private, max-age=3600"
+        return resp
+    finally:
+        conn.close()
+
+
+def _sweep_photo_zip_dir(zip_dir, max_age=3600):
+    """요청이 도중에 끊겨 디스크에 남은 오래된 임시 ZIP 을 정리합니다."""
+    try:
+        cutoff = time.time() - max_age
+        for p in zip_dir.iterdir():
+            if p.suffix == ".zip" and p.stat().st_mtime < cutoff:
+                p.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+@bp.route("/api/photos/download-zip", methods=["POST"])
+def api_photo_download_zip():
+    """고른 사진 여러 장을 원본 파일 그대로 ZIP 으로 내려받습니다 (최대 50장, ZIP_STORED — 압축은 하지 않아 CPU 를 덜 씁니다).
+    body: {ids: [...]}  · 관리자는 민감 사진을 함께 받을 때 ?show_sensitive=1 을 붙입니다.
+    볼 수 없는 사진(민감·숨김·허용 태그 밖·원본 없음)은 조용히 빼고, 받을 수 있는 사진이 하나도 없으면 404 입니다."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    body = _json_object()
+    try:
+        ids = _download_zip_ids(body)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"error": "not found"}), 404
+    tmp_name, keep_tmp = None, False
+    try:
+        entries, used = [], set()
+        for pid in ids:
+            row = _get_visible_photo(conn, pid)
+            if row is None:
+                continue
+            src = _source_path(conn, cfg, pid)
+            if src is None:
+                continue
+            entries.append((src, _unique_zip_name(src.name, used)))
+        if not entries:
+            return jsonify({"error": "내려받을 수 있는 원본 파일이 없습니다"}), 404
+        zip_dir = PROJECT_ROOT / ".runtime" / "photo_zip"
+        zip_dir.mkdir(parents=True, exist_ok=True)
+        _sweep_photo_zip_dir(zip_dir)
+        fd, tmp_name = tempfile.mkstemp(prefix="photos-", suffix=".zip", dir=str(zip_dir))
+        os.close(fd)
+        added = 0
+        with zipfile.ZipFile(tmp_name, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
+            for src, arcname in entries:
+                try:
+                    zf.write(src, arcname)
+                    added += 1
+                except OSError:
+                    continue   # 쓰는 사이 사라진 파일은 건너뜁니다
+        if not added:
+            return jsonify({"error": "내려받을 수 있는 원본 파일이 없습니다"}), 404
+        size = os.path.getsize(tmp_name)
+        zip_name = f"photos-{datetime.now().strftime('%Y%m%d-%H%M%S')}.zip"
+
+        def generate():
+            try:
+                with open(tmp_name, "rb") as fh:
+                    while True:
+                        chunk = fh.read(PHOTO_ZIP_CHUNK)
+                        if not chunk:
+                            break
+                        yield chunk
+            finally:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+
+        resp = Response(generate(), mimetype="application/zip")
+        resp.headers["Content-Length"] = str(size)
+        resp.headers["Content-Disposition"] = _download_content_disposition(zip_name)
+        resp.headers["Cache-Control"] = "no-store"
+        resp.headers["X-Photo-Count"] = str(added)
+        resp.headers["X-Photo-Skipped"] = str(len(ids) - added)
+        keep_tmp = True
+        return resp
+    finally:
+        conn.close()
+        if tmp_name and not keep_tmp:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
 
 
 @bp.route("/api/photos/sensitive", methods=["POST"])
