@@ -4,6 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#667eea">
+  <meta name="csrf-token" content="{{ csrf_token }}">
   <title>아카이브 대시보드</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop stop-color='%232c7be5'/%3E%3Cstop offset='1' stop-color='%2300a78e'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='%230f172a'/%3E%3Cpath d='M16 19c0-3.3 2.7-6 6-6h11c1.8 0 3.6.8 4.7 2.2l1.2 1.5c.8 1 2 1.5 3.3 1.5H48c3.3 0 6 2.7 6 6v19c0 3.3-2.7 6-6 6H22c-3.3 0-6-2.7-6-6V19z' fill='url(%23g)'/%3E%3Cpath d='M24 27h22M24 35h16' stroke='white' stroke-width='4' stroke-linecap='round'/%3E%3C/svg%3E">
   <style>
@@ -5077,6 +5078,12 @@
     }
   }
 
+  // CSRF 토큰 — 로그인·로그아웃 POST 에 X-CSRF-Token 헤더로 보냅니다 (서버가 세션 토큰과 대조).
+  function csrfToken() {
+    const meta = document.querySelector('meta[name="csrf-token"]');
+    return meta ? (meta.getAttribute('content') || '') : '';
+  }
+
   // 로그아웃: 서버 세션을 비우고 첫 페이지(로그인 창)로 돌아갑니다. 입력해 둔 비밀번호도 즉시 지웁니다.
   async function logoutSession() {
     ['adminLoginPw', 'adminPasswordConfirm'].forEach((id) => {
@@ -5084,7 +5091,11 @@
       if (el) el.value = '';
     });
     try {
-      await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin', cache: 'no-store' });
+      const csrf = csrfToken();
+      await fetch('/api/auth/logout', {
+        method: 'POST', credentials: 'same-origin', cache: 'no-store',
+        headers: csrf ? { 'X-CSRF-Token': csrf } : {}
+      });
     } catch (e) {}
     window.dashboardAdminAuthenticated = false;
     photoState.admin = false;
@@ -5190,8 +5201,11 @@
     error.style.display = 'none';
     submit.disabled = true;
     try {
+      const csrf = csrfToken();
       const resp = await fetch(PASSWORD_KINDS.admin.url, {
-        method: 'POST', headers: {'Content-Type': 'application/json'},
+        method: 'POST',
+        headers: Object.assign({ 'Content-Type': 'application/json' },
+          csrf ? { 'X-CSRF-Token': csrf } : {}),
         body: JSON.stringify({ username: username, password: password })
       });
       const data = await readApiJson(resp);

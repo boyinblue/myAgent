@@ -137,6 +137,7 @@ import crawl_runner  # 로컬 크롤러 실행/상태 조회
 import disks  # 사진 디스크 상태·Disk 수명
 import external_access  # 🌐 외부 접속 시도 감지 → 텔레그램 요약 알림
 import ip_block  # 🛡️ 스캔 경로 자동 차단 · IP/CIDR 블랙리스트
+import csrf  # 🛡️ CSRF 방어 — 상태 변경 요청 출처 검증 · 로그인 CSRF 토큰
 import security_headers  # 🔒 HTTP 보안 헤더 · Server 버전 숨김
 import pi_metrics  # Health Check 🌡️ 라즈베리파이 온도·쓰로틀 이력
 import gemini_status  # Gemini 한도 도달 기록
@@ -440,6 +441,12 @@ security_headers.register_security_headers(app)
 #    차단 대상·스캔 경로 요청은 어느 경로든(로그인 화면 포함) 바로 403 으로 막습니다.
 #    (is_admin 은 아래에서 정의되므로 호출 시점에 찾도록 람다로 넘깁니다.)
 ip_block.register_ip_block(app, lambda: is_authenticated(), lambda: is_admin())
+
+
+# 🛡️ CSRF 방어 — 상태 변경 요청(POST·PUT·PATCH·DELETE)의 출처(Origin·Referer·Sec-Fetch-Site)를
+#    검사하고, 로그인·로그아웃은 세션에 묶인 CSRF 토큰(X-CSRF-Token)까지 확인합니다.
+#    기기 토큰(Bearer)으로 인증하는 아이폰 앱 업로드 경로는 검사하지 않습니다.
+csrf.register_csrf(app)
 
 
 # ---- 로그인 관문 ----
@@ -904,9 +911,14 @@ def _invalidate_config_caches():
 def _apply_login_session(user):
     """로그인에 성공한 사용자로 세션을 채웁니다. 비밀번호·해시는 세션에 넣지 않습니다."""
     token = session.get('token')
+    # CSRF 토큰은 로그인 전후로 유지합니다 — 로그인 화면·대시보드가 들고 있던 토큰이
+    # 세션을 바꾸는 순간에도 그대로 통해야 합니다 (관리자 로그인 뒤 화면을 새로 그리지 않을 때).
+    csrf_token = session.get(csrf.CSRF_SESSION_KEY)
     session.clear()
     if token:
         session['token'] = token
+    if csrf_token:
+        session[csrf.CSRF_SESSION_KEY] = csrf_token
     # 브라우저를 닫거나 서비스가 재시작돼도(같은 SECRET_KEY) 로그인이 유지되도록 영속 세션으로
     session.permanent = True
     session['authenticated'] = True
@@ -927,6 +939,9 @@ def _apply_login_session(user):
 @app.route('/api/auth/login', methods=['POST'])
 def api_auth_login():
     """첫 페이지 로그인 창 — 아이디·비밀번호 로그인."""
+    # CSRF 방어: 브라우저 <form> 이 보낼 수 있는 form-urlencoded·multipart·text/plain 본문은 받지 않습니다.
+    if not request.is_json:
+        return jsonify({'error': 'JSON 형식의 요청만 허용됩니다.', 'code': 'json_required'}), 415
     body = request.get_json(silent=True) or {}
     username = str(body.get('username', '')).strip().lower()
     password = str(body.get('password', ''))
@@ -966,6 +981,8 @@ def api_auth_me():
 def api_admin_login():
     if not is_authenticated():
         return jsonify({'error': 'Unauthorized'}), 403
+    if not request.is_json:
+        return jsonify({'error': 'JSON 형식의 요청만 허용됩니다.', 'code': 'json_required'}), 415
     body = request.get_json(silent=True) or {}
     username = str(body.get('username') or session.get('username') or users.env_admin_username()).strip().lower()
     supplied = str(body.get('password', ''))
@@ -1786,7 +1803,8 @@ def index():
             return render_auth_error(reason)
 
     if not session_user():
-        return render_template('login.html')
+        # 로그인 폼 CSRF 토큰 — 세션에 묶어 페이지의 <meta name="csrf-token"> 로 넘깁니다.
+        return render_template('login.html', csrf_token=csrf.get_csrf_token())
 
     return redirect(url_for('dashboard'))
 
@@ -1802,6 +1820,7 @@ def dashboard():
         server_git=BOOT_GIT_INFO,
         current_user=session_user(),
         is_admin_user=is_admin(),
+        csrf_token=csrf.get_csrf_token(),
     )
 
 

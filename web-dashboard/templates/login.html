@@ -4,6 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#667eea">
+  <meta name="csrf-token" content="{{ csrf_token }}">
   <title>로그인 · 아카이브 대시보드</title>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -124,6 +125,9 @@
       const pwEl = document.getElementById('loginPassword');
       const errorEl = document.getElementById('loginError');
       const submitBtn = document.getElementById('loginSubmit');
+      // CSRF 토큰 — 로그인 POST 에 X-CSRF-Token 헤더로 함께 보냅니다 (서버가 세션 토큰과 대조).
+      const csrfMeta = document.querySelector('meta[name="csrf-token"]');
+      const csrfToken = csrfMeta ? (csrfMeta.getAttribute('content') || '') : '';
 
       function showError(message) {
         errorEl.textContent = message;
@@ -150,7 +154,8 @@
         try {
           const resp = await fetch('/api/auth/login', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: Object.assign({ 'Content-Type': 'application/json' },
+              csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
             body: JSON.stringify({ username: username, password: password }),
             cache: 'no-store',
             credentials: 'same-origin'
