@@ -870,9 +870,7 @@
       .face-preview-actions { margin-top: 0; }
     }
     @media (max-width: 640px) {
-      .photo-faces-grid { grid-template-columns: 1fr 1fr; max-height: 60vh; }
       .face-group-grid { grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 8px; padding: 10px; }
-      .photo-faces-thumb { width: 38px; height: 38px; }
       .photo-faces-person .photo-faces-thumb { width: 32px; height: 32px; }
     }
     @media (max-width: 640px) {
@@ -3029,6 +3027,18 @@
       #tab-settings .backup-config-grid { grid-template-columns: 1fr; }
       #tab-settings .backup-config-grid input, #tab-settings .backup-config-grid select { font-size: 16px; }   /* iOS 는 16px 미만 입력칸에 포커스하면 화면을 확대합니다 */
       .hide-candidates-panel { margin: 0 10px 12px; padding: 10px 12px; }
+      /* 📱 인물 라벨링: 미분류 얼굴 그룹 카드를 한 줄에 한 장씩 크게 — 썸네일·입력칸·버튼을 손가락으로 누르기 좋게 키웁니다 */
+      .photo-faces-grid { grid-template-columns: 1fr; max-height: 60vh; gap: 10px; }
+      .photo-faces-card { padding: 10px; gap: 8px; }
+      .photo-faces-thumbs { gap: 6px; }
+      .photo-faces-thumb { width: 56px; height: 56px; border-radius: 10px; }
+      .photo-faces-thumb-exclude { font-size: 11px; padding: 2px 6px; }
+      .photo-faces-count { font-size: 13px; }
+      .photo-faces-full-btn { font-size: 12px; padding: 6px 10px; }
+      .photo-faces-assign { gap: 6px; }
+      .photo-faces-assign input { font-size: 16px; padding: 8px 10px; }   /* iOS 는 16px 미만 입력칸에 포커스하면 화면을 확대합니다 */
+      .photo-faces-assign button { font-size: 14px; padding: 8px 14px; }
+      .photo-faces-nolabel { font-size: 13px; padding: 7px 12px; align-self: flex-start; }
     }
 
     /* 아주 좁은 화면(≤360px): 사진 탭 액션 바의 '☑ 선택'은 아이콘만 보이게 해서 장수 표시까지 한 줄에 유지 */
@@ -13837,26 +13847,19 @@
   }
 
   async function assignFaceCluster(clusterId) {
-    const card = document.querySelector(`.photo-faces-card[data-cluster="${Number(clusterId)}"]`);
+    const cid = Number(clusterId);
+    const card = document.querySelector(`.photo-faces-card[data-cluster="${cid}"]`);
     if (!card) return;
     const input = card.querySelector('input');
     const name = ((input && input.value) || '').trim();
     if (!name) { alert('이름을 입력하세요.'); if (input) input.focus(); return; }
-    const btn = card.querySelector('button');
-    if (btn) btn.disabled = true;
-    try {
-      const { resp, data } = await adminSend('/api/faces/assign', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ cluster_id: Number(clusterId), name }),
-      }, '얼굴에 이름을 붙이려면 관리자 로그인이 필요합니다.');
-      if (!resp.ok) throw new Error(data.error || resp.status);
-      await Promise.all([loadFaceStatus(), loadFaceClusters(), loadFacePeople()]);
-      loadPhotoFacets();
-      if (photoState.initialized) reloadPhotos();
-    } catch (e) {
-      alert('❌ ' + e.message);
-      if (btn) btn.disabled = false;
-    }
+    const btn = card.querySelector('.photo-faces-assign button');
+    if (btn && btn.disabled) return;
+    if (input) input.disabled = true;
+    const ok = await sendFaceChange(btn, '/api/faces/assign', 'POST', { cluster_id: cid, name },
+      '얼굴에 이름을 붙이려면 관리자 로그인이 필요합니다.',
+      (data) => faceApplyClusterAssign(cid, data));
+    if (!ok && input) input.disabled = false;
   }
 
   function facePersonCardHtml(p) {
@@ -14148,6 +14151,84 @@
     faceApplyStatDelta({ people_count: 1 });
   }
 
+  // ✏️ 미분류 얼굴 그룹 → 이름 지정(라벨링): 그 카드 한 장만 치우고 새 인물 카드(또는 기존 인물 장수)와 숫자를 제자리에서 맞춥니다
+  function faceApplyClusterAssign(cid, data) {
+    const id = Number(cid);
+    const list = faceState.clusters || [];
+    const idx = list.findIndex((c) => Number(c.cluster_id) === id);
+    const cluster = idx >= 0 ? list.splice(idx, 1)[0] : null;
+    const moved = Number(data && data.updated != null ? data.updated : (cluster ? cluster.face_count : 0)) || 0;
+    const photos = Number(data && data.photo_count != null ? data.photo_count : faceClusterPhotoCount(cluster)) || 0;
+    const pid = Number(data && data.person_id) || 0;
+    const created = !!(data && data.created);
+    const card = document.querySelector(`#photoFaceClusters .photo-faces-card[data-cluster="${id}"]`);
+    faceRemoveCardInPlace(card, () => faceSyncEmpty('photoFaceClusters'));
+    faceUpdateClusterMeta();
+    faceApplyStatDelta({ cluster_count: -1, unassigned_count: -moved, labeled_count: moved, people_count: created ? 1 : 0 });
+    if (!pid) return;
+    if (created) {
+      // 새 인물: 사진 수 순서 자리에 사람 카드 한 장을 끼워 넣습니다
+      const sampleIds = (cluster && cluster.sample_face_ids) || [];
+      const person = {
+        id: pid, person_id: pid, name: (data && data.name) || '', count: photos, photo_count: photos,
+        face_count: Number(data && data.person_face_count != null ? data.person_face_count : moved) || moved,
+        sample_face_id: sampleIds.length ? Number(sampleIds[0]) : null, sample_face_ids: sampleIds,
+      };
+      faceState.people = faceState.people || [];
+      if (!faceState.people.some((p) => Number(p.id) === pid)) faceState.people.push(person);
+      faceInsertPersonCard(person);
+      return;
+    }
+    // 기존 인물에 합쳐짐: 그 사람 카드의 장수(사진·얼굴)만 제자리에서 맞춥니다 (카드가 없으면 건너뜀)
+    const old = facePersonInfo(pid);
+    const oldFace = old && old.face_count != null ? Number(old.face_count) : 0;
+    const oldPhoto = old ? Number(old.photo_count != null ? old.photo_count : (old.count || 0)) : 0;
+    faceSetPersonCount(pid,
+      Number(data && data.person_face_count != null ? data.person_face_count : oldFace + moved) || 0,
+      Number(data && data.person_photo_count != null ? data.person_photo_count : oldPhoto + photos) || 0);
+  }
+
+  // 사람 카드(등록된 사람 · 숨긴 사람 · 라벨링 안 하는 사람)의 장수와 캐시를 제자리에서 맞춥니다
+  function faceSetPersonCount(pid, faceCount, photoCount) {
+    const id = Number(pid);
+    const faces = Number(faceCount) || 0;
+    const photos = Number(photoCount) || 0;
+    const person = [...(faceState.people || []), ...(faceState.hiddenPeople || []), ...(faceState.noLabelPeople || [])]
+      .find((p) => Number(p.id) === id);
+    if (person) {
+      person.face_count = faces;
+      person.photo_count = photos;
+      person.count = photos;
+    }
+    const card = document.querySelector(`.photo-faces-person[data-person="${id}"]`);
+    if (!card) return;
+    const countEl = card.querySelector('.photo-faces-person-count');
+    if (countEl) countEl.textContent = `${photos.toLocaleString()}장`;
+    const fullBtn = card.querySelector('.mini');
+    if (fullBtn && String(fullBtn.textContent || '').indexOf('전체 보기') === 0) {
+      fullBtn.textContent = `전체 보기 (${photos.toLocaleString()}장)`;
+    }
+  }
+
+  // 미분류 그룹 카드의 장수(사진·얼굴)를 제자리에서 맞춥니다
+  function faceSetClusterCount(clusterId, faceCount, photoCount) {
+    const id = Number(clusterId);
+    const faces = Number(faceCount) || 0;
+    const photos = Number(photoCount) || 0;
+    const cluster = (faceState.clusters || []).find((c) => Number(c.cluster_id) === id);
+    if (cluster) {
+      cluster.face_count = faces;
+      cluster.photo_count = photos;
+      cluster.count = photos;
+    }
+    const card = document.querySelector(`.photo-faces-card[data-cluster="${id}"]`);
+    if (!card) return;
+    const countEl = card.querySelector('.photo-faces-count');
+    if (countEl) countEl.textContent = `${photos.toLocaleString()}장${faces && faces !== photos ? ` · 얼굴 ${faces.toLocaleString()}개` : ''}`;
+    const fullBtn = card.querySelector('.photo-faces-full-btn');
+    if (fullBtn) fullBtn.textContent = `전체 보기 (${photos.toLocaleString()}장)`;
+  }
+
   // 얼굴 변경 API 호출 공통: 누른 버튼만 잠그고, 성공하면 onDone(data) 로 그 자리에서 반영합니다 (목록 전체 리로드 없음)
   async function sendFaceChange(btn, url, method, body, why, onDone) {
     if (btn) btn.disabled = true;
@@ -14265,7 +14346,7 @@
   // 얼굴 썸네일을 누르면 같은 그룹(또는 사람)의 얼굴을 ←/→ 로 넘겨 보며 큰 크롭과
   // 원본 사진(얼굴 bbox 박스 표시)을 오갑니다. '사진 뷰어에서 열기' 로 기존 뷰어에 이어집니다.
   const facePreview = {
-    kind: null, groupId: null, faces: [], index: 0, mode: 'crop',
+    kind: null, groupId: null, faces: [], total: 0, index: 0, mode: 'crop',
     token: 0, loading: false, pendingFaceId: null, people: [], busy: false, selectFaceId: null,
   };
 
@@ -14343,6 +14424,7 @@
     facePreview.kind = kind;
     facePreview.groupId = gid;
     facePreview.faces = [];
+    facePreview.total = 0;
     facePreview.index = 0;
     facePreview.mode = 'crop';
     facePreview.loading = true;
@@ -14364,6 +14446,7 @@
         if (token !== facePreview.token) return;
         facePreview.loading = false;
         facePreview.faces = Array.isArray(data.faces) ? data.faces : [];
+        facePreview.total = Number(data.total != null ? data.total : facePreview.faces.length) || 0;
         let idx = facePreview.faces.findIndex((f) => Number(f.face_id) === fid);
         if (idx < 0) idx = 0;
         facePreview.index = idx;
@@ -14388,6 +14471,7 @@
     if (modal) modal.style.display = 'none';
     facePreview.token++;
     facePreview.faces = [];
+    facePreview.total = 0;
     facePreview.loading = false;
     facePreview.busy = false;
     facePreview.people = [];
@@ -14554,6 +14638,10 @@
         body: JSON.stringify(payload || {}),
       }, '얼굴을 정정하려면 관리자 로그인이 필요합니다.');
       if (!resp.ok) throw new Error(data.error || resp.status);
+      // 모달 안: 지금 얼굴만 빼고 다음 얼굴로 넘깁니다
+      const pKind = facePreview.kind;
+      const pGid = Number(facePreview.groupId);
+      const wasComplete = facePreview.total > 0 && facePreview.faces.length >= facePreview.total;
       const remaining = facePreview.faces.filter((f) => Number(f.face_id) !== fid);
       facePreview.faces = remaining;
       facePreview.busy = false;
@@ -14564,16 +14652,87 @@
       } else {
         closeFacePreview();
       }
-      await Promise.all([loadFaceStatus(), loadFaceClusters(), loadFacePeople()]);
-      if (kind === 'unassign' || kind === 'exclude' || kind === 'ignore' || kind === 'move') reloadFaceGroupIfOpen();
-      loadPhotoFacets();
-      if (photoState.initialized) reloadPhotos();
+      if (wasComplete) {
+        // 그룹 전체 얼굴을 받아 둔 경우: 목록 전체 리로드 없이 그룹 카드·숫자만 제자리에서 맞춥니다
+        facePreview.total = remaining.length;
+        faceApplyPreviewAction(pKind, pGid, face, remaining, kind, data || {});
+      } else {
+        // 큰 그룹(500개 초과) 등으로 남은 장수를 셀 수 없을 때만 기존처럼 새로 불러옵니다
+        await Promise.all([loadFaceStatus(), loadFaceClusters(), loadFacePeople()]);
+        if (kind === 'unassign' || kind === 'exclude' || kind === 'ignore' || kind === 'move') reloadFaceGroupIfOpen();
+        loadPhotoFacets();
+        if (photoState.initialized) reloadPhotos();
+      }
     } catch (e) {
       facePreview.busy = false;
       updateFacePreviewControls();
       facePreviewStatus(e.message || '실패했습니다.', true);
       alert('❌ ' + e.message);
     }
+  }
+
+  // 모달 안 개별 정정(무시·제외·이동)도 목록 전체를 다시 그리지 않고 그 그룹 카드의 장수·상태 숫자만 제자리에서 맞춥니다.
+  // (미리보기가 그룹 전체 얼굴을 받아 둔 경우에만 부릅니다 — 남은 얼굴 수로 사진·얼굴 수를 정확히 셉니다)
+  function faceApplyPreviewAction(pKind, pGid, face, remaining, action, data) {
+    const gid = Number(pGid);
+    const faceCount = remaining.length;
+    const photoCount = new Set(remaining.map((f) => Number(f.photo_id))).size;
+    if (pKind === 'cluster') {
+      const delta = {};
+      if (action === 'ignore') { delta.face_count = -1; delta.unassigned_count = -1; }
+      else if (action === 'move') { delta.unassigned_count = -1; delta.labeled_count = 1; }
+      if (!faceCount) {
+        // 마지막 얼굴까지 빠져 그룹이 사라짐
+        const list = faceState.clusters || [];
+        const idx = list.findIndex((c) => Number(c.cluster_id) === gid);
+        if (idx >= 0) list.splice(idx, 1);
+        const card = document.querySelector(`#photoFaceClusters .photo-faces-card[data-cluster="${gid}"]`);
+        faceRemoveCardInPlace(card, () => faceSyncEmpty('photoFaceClusters'));
+        faceUpdateClusterMeta();
+        delta.cluster_count = -1;
+      } else {
+        faceSetClusterCount(gid, faceCount, photoCount);
+      }
+      faceApplyStatDelta(delta);
+    } else if (pKind === 'person') {
+      const delta = {};
+      if (action === 'exclude') { delta.labeled_count = -1; delta.unassigned_count = 1; }
+      else if (action === 'ignore') { delta.face_count = -1; delta.labeled_count = -1; }
+      faceSetPersonCount(gid, faceCount, photoCount);
+      if (Object.keys(delta).length) faceApplyStatDelta(delta);
+    }
+    // 다른 사람으로 옮겼으면 옮겨 간 사람의 장수도 응답의 실제 합계로 맞춥니다
+    if (action === 'move' && data && data.person_id != null && Number(data.person_id) !== gid) {
+      const target = Number(data.person_id);
+      const known = facePersonInfo(target);
+      const hasTotals = data.person_face_count != null || data.person_photo_count != null;
+      if (hasTotals || (known && known.face_count != null)) {
+        faceSetPersonCount(target,
+          Number(data.person_face_count != null ? data.person_face_count : Number(known.face_count || 0) + 1) || 0,
+          Number(data.person_photo_count != null ? data.person_photo_count : Number(known.count || known.photo_count || 0) + 1) || 0);
+      }
+    }
+    // '전체 보기' 모달이 이 그룹을 보고 있으면 그 목록에서도 같은 얼굴을 제자리에서 뺍니다
+    faceRemoveFaceFromGroupModal(pKind, gid, face);
+  }
+
+  function faceRemoveFaceFromGroupModal(pKind, gid, face) {
+    const modal = document.getElementById('faceGroupModal');
+    if (!modal || modal.style.display === 'none') return;
+    if (faceGroup.kind !== pKind || Number(faceGroup.id) !== Number(gid)) return;
+    const fid = Number(face && face.face_id);
+    const before = faceGroup.faces.length;
+    const complete = faceGroup.total > 0 && before >= faceGroup.total;
+    faceGroup.faces = faceGroup.faces.filter((f) => Number(f.face_id) !== fid);
+    if (faceGroup.faces.length === before) return;
+    faceGroup.total = Math.max(0, faceGroup.total - 1);
+    if (complete) {
+      faceGroup.photoCount = new Set(faceGroup.faces.map((f) => Number(f.photo_id))).size;
+    } else if (face && face.photo_id != null
+        && !faceGroup.faces.some((f) => Number(f.photo_id) === Number(face.photo_id))) {
+      faceGroup.photoCount = Math.max(0, faceGroup.photoCount - 1);
+    }
+    renderFaceGroupModal();
   }
 
   function facePreviewUnassign() {

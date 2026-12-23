@@ -1092,7 +1092,17 @@ def assign_cluster_to_person(conn, cluster_id, name, tag_photos=True):
         pix.record_photo_history_by_sha(conn, sha, "face_labeled", actor="관리자",
                                         detail=f"'{clean}' 이름 지정")
     conn.commit()
-    return {"person_id": pid, "name": clean, "created": created, "updated": len(rows), "photo_count": len(shas)}
+    person_faces, person_photos = _person_totals(conn, pid)
+    return {"person_id": pid, "name": clean, "created": created, "updated": len(rows), "photo_count": len(shas),
+            "person_face_count": person_faces, "person_photo_count": person_photos}
+
+
+def _person_totals(conn, person_id):
+    """사람 하나의 지금 얼굴 수·사진 수(무시한 얼굴 제외) — 제자리 갱신이 사람 카드 장수를 맞출 때 씁니다."""
+    row = conn.execute(
+        "SELECT COUNT(*), COUNT(DISTINCT sha256) FROM photo_faces WHERE person_id = ? AND COALESCE(ignored, 0) = 0",
+        (int(person_id),)).fetchone()
+    return int(row[0] or 0), int(row[1] or 0)
 
 
 def assign_faces_to_person(conn, face_ids, name, tag_photos=True):
@@ -1129,7 +1139,9 @@ def assign_faces_to_person(conn, face_ids, name, tag_photos=True):
         pix.record_photo_history_by_sha(conn, sha, "face_labeled", actor="관리자",
                                         detail=f"'{clean}' 이름 지정")
     conn.commit()
-    return {"person_id": pid, "name": clean, "created": created, "updated": len(rows), "photo_count": len(shas)}
+    person_faces, person_photos = _person_totals(conn, pid)
+    return {"person_id": pid, "name": clean, "created": created, "updated": len(rows), "photo_count": len(shas),
+            "person_face_count": person_faces, "person_photo_count": person_photos}
 
 
 def _person_row(conn, person_id):
@@ -1363,9 +1375,11 @@ def move_face_to_person(conn, face_id, person_id):
     detail = f"'{prev_name}' → '{prow[1]}' 이름 이동" if prev_name else f"'{prow[1]}' 이름 지정"
     pix.record_photo_history_by_sha(conn, sha, "face_labeled", actor="관리자", detail=detail)
     conn.commit()
+    person_faces, person_photos = _person_totals(conn, pid)
     return {"face_id": fid, "sha256": sha, "person_id": pid, "person_name": prow[1],
             "cluster_id": None, "ignored": 0, "previous_person_id": prev_person,
-            "previous_cluster_id": prev_cluster}
+            "previous_cluster_id": prev_cluster,
+            "person_face_count": person_faces, "person_photo_count": person_photos}
 
 
 def ignore_face(conn, face_id):
