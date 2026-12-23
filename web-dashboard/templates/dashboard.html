@@ -454,7 +454,10 @@
     .photo-viewer-dislike.on { background: #fee2e2 !important; border-color: #ef4444 !important; color: #b91c1c !important; box-shadow: 0 0 0 2px rgba(239,68,68,0.22); }
     /* 사진 선택: 클릭 = 그 사진만 (다시 클릭하면 해제), Ctrl+클릭·왼쪽 위 동그라미 = 추가/해제, Shift+클릭·Shift+방향키 = 범위. .cursor 는 키보드 커서가 있는 사진 */
     .photo-cell { user-select: none; -webkit-user-select: none; scroll-margin: 12px 0 84px; }
+    /* 데스크톱: 방향키 커서를 8px 간격 그리드 안에서 또렷하게 보여 줍니다 */
     .photo-cell.cursor { box-shadow: 0 0 0 6px #0f172a; }
+    /* 터치 기기: 무경계(1px 간격) 그리드 밖으로 커서 링이 삐져나오지 않게 그림자를 끕니다 (클래스는 마지막으로 본 사진을 가리키도록 유지) */
+    @media (hover: none) { .photo-cell.cursor { box-shadow: none; } }
     .photo-cell .photo-check { position: absolute; top: 4px; left: 4px; width: 24px; height: 24px; border-radius: 50%; padding: 0;
       border: 2px solid #fff; background: rgba(15,23,42,0.35); color: transparent; font-size: 14px; line-height: 20px; cursor: pointer;
       display: none; z-index: 2; box-shadow: 0 1px 3px rgba(0,0,0,0.4); }
@@ -495,13 +498,10 @@
     .photo-taken-at-hint { flex-basis: 100%; margin: 0; font-size: 11px; color: #64748b; }
     .day-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-bottom: 10px; font-size: 13px; }
     .day-tags input { flex: 1; min-width: 200px; padding: 4px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font: inherit; }
-    /* 날짜 페이지 🙈 숨김 사진 안내줄: 그날 전체 숨김 · 숨김 사진 N장 · 숨김 보기 · 전체 숨김 해제 (🔒 민감 사진과 별개) */
+    /* 날짜 페이지 🙈 숨김 사진 안내줄: 그날 전체 숨김 · 숨김 사진 N장 · 숨김 보기 · 전체 숨김 해제 (🔒 민감 사진과 별개)
+       안의 버튼은 다른 날짜 페이지 버튼과 같은 컴팩트 필(.day-btn)을 씁니다 */
     .day-hidden-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 10px; padding: 8px 10px; background: #eef2ff; border: 1px solid #c7d2fe; border-radius: 8px; font-size: 13px; color: #3730a3; }
     .day-hidden-bar .day-hidden-info { font-weight: 600; }
-    .day-hidden-bar button { font-size: 12px; padding: 4px 9px; border-radius: 6px; border: 1px solid #c7d2fe; background: #fff; color: #3730a3; cursor: pointer; }
-    .day-hidden-bar button:hover { background: #e0e7ff; }
-    .day-hidden-bar button.day-hidden-primary { background: #4f46e5; border-color: #4f46e5; color: #fff; }
-    .day-hidden-bar button.day-hidden-primary:hover { background: #4338ca; }
     .photo-chip { display: inline-flex; align-items: center; gap: 6px; background: #eef2ff; color: #3730a3; border-radius: 14px; padding: 3px 10px; font-size: 12px; }
     .photo-chip button { border: none; background: none; cursor: pointer; color: #3730a3; padding: 0; }
     .photo-folder-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px; }
@@ -2816,7 +2816,6 @@
       .day-picker { margin: 0 2px; }
       .day-title-btn { padding: 2px 3px; }
       .day-hidden-bar { font-size: 12px; gap: 4px; padding: 6px 8px; }
-      .day-hidden-bar button { padding: 4px 7px; font-size: 11px; }
       .photo-cell .photo-hidden-badge { font-size: 10px; padding: 0 4px; }
 
       /* 사진 탭: 여백을 줄이고 제목·요약 카드를 슬림하게 */
@@ -2846,6 +2845,8 @@
       body.photo-cols-auto #tab-day .photo-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
       .photo-grid.home-photos { gap: 4px; }
       .photo-cell { border: none; border-radius: 0; box-shadow: none; }
+      /* 모바일 무경계 그리드에서는 키보드 커서의 바깥 6px 링도 숨깁니다 — 선택된 칸의 inset 파란 링 규칙보다 먼저 두어 선택 표시가 이기게 합니다 */
+      .photo-cell.cursor { box-shadow: none; }
       .home-photos .photo-cell { border-radius: 6px; }   /* 대시보드 'N년 전 오늘' 카드는 기존 모서리 유지 */
       #tab-photos #photoResults .photo-result-count { display: none; }   /* 장수는 위 액션 바에 이미 보입니다 */
       /* 선택된 사진은 테두리 없는 그리드에서도 선명하게: 안쪽 파란 링 + 반투명 오버레이 + 살짝 축소 + ✓ 배지 */
@@ -7843,13 +7844,13 @@
     // 숨김/숨김 해제는 상태별 단일 버튼: 숨김 사진이 있으면 '전체 숨김 해제' 하나만, 없으면 '그날 전체 숨김' 하나만 보입니다
     if (admin && hidden > 0) {
       parts.push(`<span class="day-hidden-info">🙈 숨김 사진 ${hidden.toLocaleString()}장</span>`);
-      parts.push(`<button type="button" onclick="toggleDayHiddenView()" aria-pressed="${viewing}">${viewing ? '숨김 숨기기' : '숨김 보기'}</button>`);
-      parts.push('<button type="button" onclick="unhideWholeDay()" title="이 날 숨김 사진을 모두 다시 보이게 합니다">👁 전체 숨김 해제</button>');
+      parts.push(`<button type="button" class="day-btn" onclick="toggleDayHiddenView()" aria-pressed="${viewing}">${viewing ? '숨김 숨기기' : '숨김 보기'}</button>`);
+      parts.push('<button type="button" class="day-btn" onclick="unhideWholeDay()" title="이 날 숨김 사진을 모두 다시 보이게 합니다">👁 전체 숨김 해제</button>');
     } else if (admin && viewing) {
       parts.push(`<span class="day-hidden-info">🙈 숨김 사진 ${hidden.toLocaleString()}장</span>`);
-      parts.push(`<button type="button" onclick="toggleDayHiddenView()" aria-pressed="${viewing}">${viewing ? '숨김 숨기기' : '숨김 보기'}</button>`);
+      parts.push(`<button type="button" class="day-btn" onclick="toggleDayHiddenView()" aria-pressed="${viewing}">${viewing ? '숨김 숨기기' : '숨김 보기'}</button>`);
     } else if (visible > 0) {
-      parts.push('<button type="button" class="day-hidden-primary" onclick="hideWholeDay()" title="이 날 사진을 모두 숨김 사진으로 처리합니다 (민감 사진과 별개)">🙈 그날 전체 숨김</button>');
+      parts.push('<button type="button" class="day-btn" onclick="hideWholeDay()" title="이 날 사진을 모두 숨김 사진으로 처리합니다 (민감 사진과 별개)">🙈 그날 전체 숨김</button>');
     }
     bar.innerHTML = parts.join('');
     bar.style.display = parts.length ? '' : 'none';
@@ -10176,7 +10177,7 @@
     const touch = photoInputIsTouch(ev);
     photoState.lastClickTouch = touch;
     if (ev.shiftKey || ev.ctrlKey || ev.metaKey || (touch && (photoState.selected.size || document.body.classList.contains('photo-pick')))) togglePhotoSelected(id, el, ev);
-    else if (touch) { trackPhotoClick(id); openPhotoViewer(id); }
+    else if (touch) { setPhotoCursor(el); trackPhotoClick(id); openPhotoViewer(id); }
     else if (ev.detail > 1) return;   // 더블클릭의 두 번째 클릭
     else if (!photoState.selected.has(id)) selectOnlyPhoto(el);
     else if (photoState.selected.size === 1) clearPhotoSelection();
@@ -10200,6 +10201,14 @@
     el.classList.add('cursor');
     // 동그라미 버튼에 포커스가 남아 있으면 Enter 가 크게 보기 대신 그 버튼을 다시 누릅니다
     if (document.activeElement?.closest('.photo-cell')) document.activeElement.blur();
+  }
+
+  // 사진 상세보기를 열거나 이전·다음으로 넘어갔을 때, 커서(.cursor)도 지금 보는 사진 칸으로 옮깁니다.
+  // 현재 화면 목록에 없는 사진(다른 날짜의 이웃 등)이면 남아 있던 커서를 지워 엉뚱한 칸에 남지 않게 합니다
+  function movePhotoCursorToId(id) {
+    const n = Number(id);
+    const cell = (n && document.querySelector(`.tab-panel.active .photo-cell[data-id="${n}"]`)) || null;
+    setPhotoCursor(cell);
   }
 
   // 목록을 새로 열면 맨 윗줄 맨 왼쪽 사진에 커서만 둡니다 (선택은 하지 않음). 바로 방향키·Enter·Shift+방향키를 쓸 수 있습니다
@@ -11499,6 +11508,7 @@
     const viewer = document.getElementById('photoViewer');
     const info = document.getElementById('photoViewerInfo');
     photoState.viewerId = id;
+    movePhotoCursorToId(id);   // 탭·이전/다음·바로 보기 어느 경로로 열어도 커서가 지금 보는 사진 칸으로 따라갑니다
     const token = photoState.viewerToken = (photoState.viewerToken || 0) + 1;
     clearPhotoFaceOverlay();
     loadViewerNeighbors(id, token);   // 이전/다음은 촬영 시간순 이웃으로 (화면 목록 순서가 아니어도 시간이 이어지게)
@@ -15211,6 +15221,7 @@
   }
 
   function closePhotoViewer() {
+    const lastViewed = photoState.viewerId;
     resetViewerZoom();
     clearPhotoFaceOverlay();
     document.getElementById('photoViewer').style.display = 'none';
@@ -15222,6 +15233,7 @@
     photoState.enhance = null;
     closePhotoOverlays();   // 뷰어 위에 떠 있던 사진 메뉴·툴팁도 함께 닫습니다
     clearStrayPhotoSelectionOnViewerClose();
+    if (lastViewed != null) movePhotoCursorToId(lastViewed);   // 마지막으로 보던 사진 칸에 커서를 남깁니다
     updateViewerNav();
   }
 
