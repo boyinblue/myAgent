@@ -8102,7 +8102,7 @@
         <a class="discover-thumb" href="${url}" target="_blank" tabindex="-1" aria-hidden="true">${renderPostThumbnail(post.representative_image, post.title)}</a>
         <a class="discover-title" href="${url}" target="_blank" title="${title}">${title}</a>
         <span class="discover-meta">${escapeHtml(post.platform || '')}</span>
-        <div class="post-actions"><button class="post-hide-btn" onclick="togglePostHide(${Number(post.id) || 0}, this)" title="이 글 숨기기">🚫 숨김</button></div>
+        {% if is_admin_user %}<div class="post-actions"><button class="post-hide-btn" onclick="togglePostHide(${Number(post.id) || 0}, this)" title="이 글 숨기기">🚫 숨김</button></div>{% endif %}
       </li>`;
   }
 
@@ -8229,13 +8229,13 @@
           <span class="discover-meta">
             ${escapeHtml(post.platform || '')} · ${formatDate(post.published_date || post.created_at)}
           </span>
-          <div class="post-actions">
+          {% if is_admin_user %}<div class="post-actions">
             <button class="post-hide-btn"
                     onclick="togglePostHide(${Number(post.id) || 0}, this)"
                     title="이 추천 글 숨기기">
               🚫 숨김
             </button>
-          </div>
+          </div>{% endif %}
         </div>
       </li>
     `;
@@ -8265,9 +8265,9 @@
               📅 ${formatDate(post.published_date)} | 💾 ${formatDate(post.created_at)}
             </div>
             ${post.summary ? `<div class="post-summary">${escapeHtml(truncate(post.summary, 200))}</div>` : ''}
-            <div class="post-actions">
+            {% if is_admin_user %}<div class="post-actions">
               <button class="post-hide-btn" onclick="togglePostHide(${post.id}, this)" title="포스트 숨기기/표시하기">${hiddenPostsMode ? '↩ 표시' : '🚫 숨김'}</button>
-            </div>
+            </div>{% endif %}
           </div>
         </div>
       </div>
@@ -8365,6 +8365,7 @@
     }
   }
 
+  /*{% if is_admin_user %}*/  // (관리자 전용 — 글 숨김/표시. 일반 사용자 HTML 에는 버튼과 함수가 내려가지 않습니다)
   async function togglePostHide(postId, buttonEl, retryAfterLogin = false) {
     const unhide = hiddenPostsMode && !buttonEl.closest('.discover-item');  // '숨김 글 보기'에서 다시 표시하는 경우
     if (!unhide && !retryAfterLogin) {
@@ -8386,43 +8387,46 @@
         }
         return;
       }
-      if (data.success) {
-        const discoverItem = buttonEl.closest('.discover-item');
+      // 실패(403·404·500 등)는 화면을 바꾸지 않고 알립니다 — 성공(resp.ok · data.success)일 때만 숨김을 반영합니다
+      if (!resp.ok || !data.success) {
+        alert('오류: ' + (data.error || ('HTTP ' + resp.status)));
+        return;
+      }
+      const discoverItem = buttonEl.closest('.discover-item');
 
-        if (discoverItem && data.is_hidden) {
-          const inRandomList = document.getElementById('randomList').contains(discoverItem);
-          const homeList = discoverItem.closest('.home-posts');
-          discoverItem.remove();
-          if (homeList) updateHomePosts(homeList);
-          if (inRandomList) await loadRandomPosts(false, 1);
-          return;
-        }
+      if (discoverItem && data.is_hidden) {
+        const inRandomList = document.getElementById('randomList').contains(discoverItem);
+        const homeList = discoverItem.closest('.home-posts');
+        discoverItem.remove();
+        if (homeList) updateHomePosts(homeList);
+        if (inRandomList) await loadRandomPosts(false, 1);
+        return;
+      }
 
-        if (hiddenPostsMode && !data.is_hidden) {
-          const hiddenPostItem = document.getElementById(`post-${postId}`);
-          if (hiddenPostItem) hiddenPostItem.remove();
-          loadPosts(currentPage);
-          return;
-        }
+      if (hiddenPostsMode && !data.is_hidden) {
+        const hiddenPostItem = document.getElementById(`post-${postId}`);
+        if (hiddenPostItem) hiddenPostItem.remove();
+        loadPosts(currentPage);
+        return;
+      }
 
-        const postItem = document.getElementById(`post-${postId}`);
-        if (postItem) {
-          postItem.style.opacity = '0.5';
-          postItem.style.textDecoration = 'line-through';
-          buttonEl.textContent = data.is_hidden ? '✓ 숨김됨' : '🚫 숨김';
-          buttonEl.disabled = true;
-          setTimeout(() => {
-            postItem.style.transition = 'opacity 0.3s';
-            postItem.style.opacity = '0.3';
-          }, 300);
-        }
-      } else {
-        alert(`오류: ${data.error || '실패'}`);
+      const postItem = document.getElementById(`post-${postId}`);
+      if (postItem) {
+        postItem.style.opacity = '0.5';
+        postItem.style.textDecoration = 'line-through';
+        buttonEl.textContent = data.is_hidden ? '✓ 숨김됨' : '🚫 숨김';
+        buttonEl.disabled = true;
+        setTimeout(() => {
+          postItem.style.transition = 'opacity 0.3s';
+          postItem.style.opacity = '0.3';
+        }, 300);
       }
     } catch (e) {
       alert(`요청 실패: ${e.message}`);
     }
   }
+
+  /*{% endif %}*/
 
   // ---- 🧹 비추억 글 후보 찾기: 직접 숨긴 글(착장 등)을 예시로 AI가 비슷한 글을 찾아 미리 보여 주고, 고른 글만 숨깁니다 (관리자) ----
   let hideCandidates = [];
@@ -8817,7 +8821,10 @@
     clearTimeout(photoState.sensitiveTimer);
     window.dashboardAdminAuthenticated = photoState.admin;
     window._adminStatusLoaded = true;   // 첫 상태 확인이 끝났는지 (로드 직후 Settings 클릭 레이스 방지)
-    document.getElementById('homeHealthRefresh').style.display = photoState.admin ? '' : 'none';
+    // 이 버튼이 있는 카드는 관리자 화면에만 렌더됩니다 — 일반 사용자 화면에는 요소가 없으므로 반드시 널 체크합니다
+    // (없는데 .style 을 읽으면 예외가 나서 initPhotos 의 사진 목록 불러오기가 통째로 멈춥니다)
+    const healthRefreshBtn = document.getElementById('homeHealthRefresh');
+    if (healthRefreshBtn) healthRefreshBtn.style.display = photoState.admin ? '' : 'none';
     syncDailyMemoryAdminBtn();
     const adminBar = document.getElementById('photoAdminBar');
     if (adminBar) adminBar.style.display = photoState.admin ? 'inline-flex' : 'none';
@@ -8899,7 +8906,14 @@
   async function initPhotos() {
     if (photoState.initialized) return;
     photoState.initialized = true;
-    await refreshPhotoAdmin();
+    try {
+      await refreshPhotoAdmin();
+    } catch (e) {
+      // 관리자 상태 확인이 실패해도 사진 목록은 불러옵니다 (일반 사용자 화면 사진이 0장으로 멈추지 않게)
+      photoState.admin = false;
+      window.dashboardAdminAuthenticated = false;
+      console.error('관리자 상태 확인 실패:', e);
+    }
     // 연도·카메라 같은 선택지(facets)는 전체 표를 훑는 무거운 집계입니다.
     // 사진 목록과 나란히 보내고, 목록이 먼저 뜨면 선택지는 이어서 채웁니다.
     loadPhotoFacets();
