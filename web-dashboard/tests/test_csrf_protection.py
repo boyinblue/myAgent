@@ -282,6 +282,24 @@ class CsrfProtectionTest(unittest.TestCase):
         self.assertEqual(ok.status_code, 200)
         self.assertFalse(self.request("get", "/api/auth/me").get_json()["authenticated"])
 
+    def test_expired_admin_session_keeps_csrf_token(self):
+        # 관리자 무활동 만료로 role=admin 세션을 통째로 비워도 CSRF 토큰은 남아야,
+        # 로그인 창으로 돌아갔을 때 토큰이 새로 바뀌지 않고 그대로 로그인할 수 있습니다.
+        token = self.login_page_token()
+        self.assertEqual(self.login(token, username="boss", password="boss-pw-123").status_code, 200)
+        with self.client.session_transaction() as sess:
+            sess["admin_last_active"] = time.time() - (dashboard_app.ADMIN_TIMEOUT_SECONDS + 60)
+        # 다음 요청에서 관리자 무활동 만료가 적용돼 세션이 비워집니다
+        self.assertFalse(self.request("get", "/api/auth/me").get_json()["authenticated"])
+        with self.client.session_transaction() as sess:
+            self.assertFalse(sess.get("authenticated"))
+            self.assertEqual(sess.get(csrf.CSRF_SESSION_KEY), token)
+        # 로그인 화면으로 돌아가 같은 토큰으로 다시 브라우저 로그인
+        page = self.request("get", "/")
+        self.assertEqual(extract_meta_token(page.get_data(as_text=True)), token)
+        again = self.login(token)
+        self.assertEqual(again.status_code, 200, again.get_data(as_text=True)[:200])
+
     # ---- 6. 일반 상태 변경 API 의 출처 검증 (토큰 없이도 Origin 은 검사) ----
 
     def test_state_changing_api_rejects_cross_origin(self):

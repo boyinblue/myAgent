@@ -539,7 +539,12 @@ def _clear_expired_admin_session(now=None) -> bool:
     session.pop('admin_last_active', None)
     session.pop('sensitive_until', None)
     if session.get('role') == 'admin':
+        # 세션을 통째로 비워도 CSRF 토큰은 남깁니다 — 열려 있는 화면이 들고 있는 토큰으로
+        # 다시 로그인할 수 있게 합니다 (토큰은 인증 정보가 아닌 무작위 대조값입니다).
+        csrf_token = session.get(csrf.CSRF_SESSION_KEY)
         session.clear()
+        if csrf_token:
+            session[csrf.CSRF_SESSION_KEY] = csrf_token
     return True
 
 
