@@ -2343,6 +2343,8 @@
     .history-canvas line.leader { stroke-width: 1.5; }
     .history-canvas .dot { stroke: #fff; stroke-width: 2; }
     .history-canvas .birth { fill: #fff; stroke-width: 3; }
+    .history-canvas .lane-end { stroke: var(--bg-surface); stroke-width: 2; }
+    .history-end-label { position: absolute; transform: translateY(-50%); padding: 1px 7px; border: 1px solid currentColor; border-radius: 999px; background: var(--bg-surface); box-shadow: var(--shadow-sm); font-size: 11px; font-weight: 700; line-height: 1.5; font-variant-numeric: tabular-nums; white-space: nowrap; pointer-events: none; }
     .history-card { position: absolute; right: 0; max-width: 620px; display: flex; gap: 12px; padding: 8px; border: 1px solid var(--border); border-left: 4px solid var(--c); border-radius: 8px; background: var(--bg-surface); overflow: hidden; transition: box-shadow 0.4s; }
     .history-card.flash { box-shadow: 0 0 0 3px var(--c); }
     .history-card .history-photo { flex: 0 0 160px; height: 100%; padding: 0; border-radius: 6px; overflow: hidden; background: var(--bg-inset); }
@@ -2382,6 +2384,7 @@
     .history-pick-grid img { width: 100%; height: 100%; object-fit: cover; display: block; }
     .history-person-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding-left: 10px; border-left: 4px solid var(--c); }
     .history-person-row.new { border-left-style: dashed; }
+    .history-person-row.car { grid-template-columns: 1.1fr 1fr 1fr; }
 
     /* Settings 탭: Drive 백업·복원 (static/backup.js) */
     .backup-panel { margin: 0 30px 24px; padding: 16px; border: 1px solid var(--border-subtle); border-radius: var(--radius-card); background: var(--bg-surface); font-size: 14px; color: var(--text); }
@@ -2862,6 +2865,9 @@
       .history-date button { padding: 2px 0; }
       .history-who span { display: block; }
       .history-copy p { -webkit-line-clamp: 1; }
+      .history-end-label { font-size: 10px; padding: 0 5px; }
+      .history-person-row.car { grid-template-columns: 1fr 1fr; }
+      .history-person-row.car label:first-child { grid-column: 1 / -1; }
       .home-side { order: 1; }
       .home-photos .photo-cap span { white-space: normal; }   /* 좁은 칸: 날짜와 시간을 두 줄로 */
       .office-stage { aspect-ratio: 4 / 3; }

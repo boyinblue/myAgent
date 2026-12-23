@@ -32,7 +32,7 @@ HISTORY_TABLES = ("history_people", "history_events", "history_event_people", "h
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS history_people (
-    id INTEGER PRIMARY KEY, name TEXT NOT NULL, birth TEXT, color TEXT NOT NULL,
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL, birth TEXT, end_date TEXT, color TEXT NOT NULL,
     kind TEXT NOT NULL DEFAULT 'person');
 CREATE TABLE IF NOT EXISTS history_events (
     id INTEGER PRIMARY KEY, date TEXT NOT NULL, title TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
@@ -108,12 +108,16 @@ def _connect():
 
 
 def _migrate_kind(conn):
-    """kind 열이 없는 예전 DB 에 열을 더하고, 인물로 들어가 있던 '자동차' 선을 자동차로 옮깁니다.
+    """예전 DB 에 없는 열(kind, end_date)을 더하고, 인물로 들어가 있던 '자동차' 선을 자동차로 옮깁니다.
+    end_date 는 자동차의 말소일(아직 말소되지 않았으면 NULL)입니다.
     바꿀 것이 없으면 UPDATE 문을 실행하지 않아 읽기 요청이 쓰기 잠금을 잡지 않습니다."""
     columns = {r[1] for r in conn.execute("PRAGMA table_info(history_people)")}
     changed = False
     if "kind" not in columns:
         conn.execute("ALTER TABLE history_people ADD COLUMN kind TEXT NOT NULL DEFAULT 'person'")
+        changed = True
+    if "end_date" not in columns:
+        conn.execute("ALTER TABLE history_people ADD COLUMN end_date TEXT")
         changed = True
     if conn.execute("SELECT 1 FROM history_people WHERE name = ? AND kind = 'person' LIMIT 1", (CAR_LANE[0],)).fetchone():
         cur = conn.execute("UPDATE history_people SET kind = 'car' WHERE name = ? AND kind = 'person'", (CAR_LANE[0],))
@@ -148,6 +152,34 @@ def parse_date(value):
     return day.isoformat()[:(4, 7, 10)[len(parts) - 1]]
 
 
+def _end_label(kind):
+    """같은 종료일 열을 자동차는 말소일, 사람은 기일로 부릅니다."""
+    return "말소일" if kind == "car" else "기일"
+
+
+def parse_end_date(value, kind="car"):
+    """자동차 말소일은 '2025-03-15' 처럼 연-월-일까지 적습니다. 빈 값이면 None(운행 중)."""
+    if value is None or str(value).strip() == "":
+        return None
+    if isinstance(value, (bool, int, float, list, dict)):
+        raise BadInput(f"{_end_label(kind)}은 2025-03-15처럼 연-월-일까지 적어 주세요.")
+    try:
+        day = parse_date(value)
+    except BadInput:
+        raise BadInput(f"{_end_label(kind)}은 없는 날짜이거나 2025-03-15처럼 연-월-일까지 적어 주세요.")
+    if len(day) != 10:
+        raise BadInput(f"{_end_label(kind)}은 2025-03-15처럼 연-월-일까지 적어 주세요.")
+    return day
+
+
+def _check_end_after_start(start, end, kind):
+    if not start or not end:
+        return
+    y, m, d = (start.split("-") + ["01", "01"])[:3]
+    if f"{y}-{m}-{d}" > end:
+        raise BadInput(f"{_end_label(kind)}은 {'출고일' if kind == 'car' else '생일'}보다 앞설 수 없습니다.")
+
+
 def _text(value, limit, label, required=False):
     text = str(value or "").strip()
     if required and not text:
@@ -174,7 +206,7 @@ def _kind(value, default):
 
 
 def _people(conn):
-    return [dict(r) for r in conn.execute("SELECT id, name, birth, color, kind FROM history_people ORDER BY id")]
+    return [dict(r) for r in conn.execute("SELECT id, name, birth, end_date, color, kind FROM history_people ORDER BY id")]
 
 
 def _snapshot(conn):
@@ -269,6 +301,8 @@ def api_history_person_new():
     birth = parse_date(body["birth"]) if body.get("birth") else None
     color = _color(body["color"]) if body.get("color") else None
     kind = _kind(body.get("kind"), "person")
+    end_date = parse_end_date(body.get("end_date"), kind) if "end_date" in body else None
+    _check_end_after_start(birth, end_date, kind)
     conn = _connect()
     try:
         if conn.execute("SELECT 1 FROM history_people WHERE name = ?", (name,)).fetchone():
@@ -278,8 +312,8 @@ def api_history_person_new():
             color = next((c for c in PALETTE if c not in used), PALETTE[len(used) % len(PALETTE)])
 
         def add_person():
-            pid = conn.execute("INSERT INTO history_people (name, birth, color, kind) VALUES (?, ?, ?, ?)",
-                               (name, birth, color, kind)).lastrowid
+            pid = conn.execute("INSERT INTO history_people (name, birth, end_date, color, kind) VALUES (?, ?, ?, ?, ?)",
+                               (name, birth, end_date, color, kind)).lastrowid
             conn.commit()
             return pid
 
@@ -291,21 +325,34 @@ def api_history_person_new():
 
 @bp.route("/api/history/people", methods=["PUT"])
 def api_history_people():
-    """이름·생일·색(·종류) 고치기. body: {people: [{id, name, birth, color?, kind?}]}
-    color·kind 를 보내지 않으면 지금 것을 그대로 둡니다."""
+    """이름·생일·색(·종류·말소일) 고치기. body: {people: [{id, name, birth, color?, kind?, end_date?}]}
+    color·kind 를 보내지 않으면 지금 것을 그대로 두고, end_date 는 열을 보내면 null 로 비울 수 있습니다."""
     body = request.get_json(silent=True)
     items = body.get("people") if isinstance(body, dict) else None
     if not isinstance(items, list) or not all(isinstance(p, dict) for p in items):
         raise BadInput("잘못된 요청입니다.")
-    rows = [(_text(p.get("name"), NAME_MAX, "이름", required=True),
-             parse_date(p["birth"]) if p.get("birth") else None,
-             _color(p["color"]) if p.get("color") else None,
-             _kind(p.get("kind"), None), p.get("id")) for p in items]
     conn = _connect()
     try:
+        current = {r["id"]: dict(r) for r in conn.execute("SELECT id, birth, end_date, kind FROM history_people")}
+        rows = []
+        for p in items:
+            pid = p.get("id")
+            known = current.get(pid, {})
+            name = _text(p.get("name"), NAME_MAX, "이름", required=True)
+            birth = parse_date(p["birth"]) if p.get("birth") else None
+            kind = _kind(p.get("kind"), known.get("kind"))
+            has_end = "end_date" in p
+            end_date = parse_end_date(p.get("end_date"), kind) if has_end else known.get("end_date")
+            _check_end_after_start(birth, end_date, kind or "person")
+            rows.append((name, birth, 1 if has_end else 0, end_date,
+                         _color(p["color"]) if p.get("color") else None,
+                         _kind(p.get("kind"), None), pid))
+
         def save_people():
             conn.executemany(
-                "UPDATE history_people SET name = ?, birth = ?, color = COALESCE(?, color), kind = COALESCE(?, kind) WHERE id = ?",
+                "UPDATE history_people SET name = ?, birth = ?, "
+                "end_date = CASE WHEN ? THEN ? ELSE end_date END, "
+                "color = COALESCE(?, color), kind = COALESCE(?, kind) WHERE id = ?",
                 rows)
             conn.commit()
 

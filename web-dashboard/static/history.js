@@ -113,18 +113,26 @@
 
     // 시각 → 세로 위치
     const now = new Date();
+    const END_LABEL_H = 24;   // 말소한 자동차의 오른쪽 이름표가 차지하는 높이
+    const HAD_END = (p) => p.end_date && (!p.birth || yearOf(p.end_date) >= yearOf(p.birth));
+    const rank = (a) => (a.event ? 1 : a.end ? 2 : 0);
     const anchors = [
       ...lanes.filter((p) => p.birth).map((p) => ({ t: yearOf(p.birth), birth: p.id })),
       ...shown.map((e) => ({ t: yearOf(e.date), event: e })),
-    ].sort((a, b) => a.t - b.t || (a.event ? 1 : 0) - (b.event ? 1 : 0));
+      // 말소일이 있는 자동차는 그날 선이 끝나고 '말소 · 날짜' 이름표를 붙입니다
+      ...lanes.filter(HAD_END).map((p) => ({ t: yearOf(p.end_date), end: p.id })),
+    ].sort((a, b) => a.t - b.t || rank(a) - rank(b));
     let y = headH + cardH / 2;
     let prev = null;
-    let lastCard = -Infinity;
+    let floor = -Infinity;   // 오른쪽(카드·말소 이름표) 칸에서 이미 쓴 맨 아래
     for (const a of anchors) {
       if (prev) y += Math.min(MAX_GAP, (a.t - prev.t) * PX_PER_YEAR);
       if (a.event) {
-        y = Math.max(y, lastCard + cardH + 14);
-        lastCard = y;
+        y = Math.max(y, floor + 14 + cardH / 2);
+        floor = y + cardH / 2;
+      } else if (a.end) {
+        y = Math.max(y, floor + 10 + END_LABEL_H / 2);
+        floor = y + END_LABEL_H / 2;
       }
       a.y = y;
       prev = a;
@@ -149,14 +157,22 @@
     }
     svg.push(`<text class="tick now" x="${small ? 34 : 44}" y="${end.y + 4}">오늘</text>`);
 
+    const endLabels = [];
     for (const p of lanes) {
       const x = laneX.get(p.id);
       const start = anchors.find((a) => a.birth === p.id);
+      const stop = anchors.find((a) => a.end === p.id);
       const top = start ? start.y : headH;
+      const bottom = stop ? stop.y : end.y;
       svg.push(`<text class="lane" x="${x}" y="18" fill="${p.color}">${escapeHtml(shortName(p.name, p.kind))}</text>
-        <line class="lane${start ? '' : ' unknown'}" x1="${x}" x2="${x}" y1="${top}" y2="${end.y}" stroke="${p.color}"/>
-        <circle cx="${x}" cy="${end.y}" r="3" fill="${p.color}"/>`);
+        <line class="lane${start ? '' : ' unknown'}" x1="${x}" x2="${x}" y1="${top}" y2="${bottom}" stroke="${p.color}"/>`
+        + (stop ? '' : `\n        <circle cx="${x}" cy="${end.y}" r="3" fill="${p.color}"/>`));
       if (start) svg.push(`<circle class="birth" cx="${x}" cy="${top}" r="6" stroke="${p.color}"><title>${escapeHtml(p.name)} ${p.kind === 'car' ? '출고' : '태어남'} ${dateLabel(p.birth)}</title></circle>`);
+      if (stop) {
+        // 선의 끝: 마름모 마커와 '말소 · YYYY-MM-DD' 이름표 (운행을 마친 자동차)
+        svg.push(`<rect class="lane-end" x="${x - 5}" y="${stop.y - 5}" width="10" height="10" rx="2" fill="${p.color}" transform="rotate(45 ${x} ${stop.y})"><title>${escapeHtml(p.name)} 말소 ${dateLabel(p.end_date)}</title></rect>`);
+        endLabels.push(`<span class="history-end-label" style="left:${x + 10}px;top:${stop.y}px;color:${p.color}">말소 · ${escapeHtml(p.end_date)}</span>`);
+      }
     }
 
     const person = new Map(people.map((p) => [p.id, p]));
@@ -178,7 +194,7 @@
     const empty = shown.length ? '' : `<div class="history-empty" style="left:${cardX}px">
       <p>아직 등록된 시점이 없습니다.</p><p>태어난 날, 결혼, 입학, 이사처럼 남기고 싶은 시점을 등록해 보세요.<br>Photos 탭에서 사진을 크게 열고 "📍 History에 등록"을 눌러도 됩니다.</p>
       <button type="button" data-new>＋ 시점 등록</button></div>`;
-    box.innerHTML = `<div class="history-canvas" style="height:${height}px"><svg width="${cardX}" height="${height}" aria-hidden="true">${svg.join('')}</svg>${cards.join('')}${empty}</div>`;
+    box.innerHTML = `<div class="history-canvas" style="height:${height}px"><svg width="${cardX}" height="${height}" aria-hidden="true">${svg.join('')}</svg>${cards.join('')}${endLabels.join('')}${empty}</div>`;
   }
 
   function reveal(eventId) {
@@ -322,17 +338,19 @@
 
   // 자동차 설정: 인물 설정과 같은 모양으로, kind === 'car' 인 선만 고칩니다
   async function openCars() {
-    if (typeof ensureAdmin === 'function' && !(await ensureAdmin('자동차 이름·출고일을 고치려면 관리자 로그인이 필요합니다.'))) return;
+    if (typeof ensureAdmin === 'function' && !(await ensureAdmin('자동차 이름·출고일·말소일을 고치려면 관리자 로그인이 필요합니다.'))) return;
     if (!(await loadIfNeeded())) return;
     state.modalMode = 'cars';
     const cars = state.data.people.filter((p) => (p.kind || 'person') === 'car');
-    openModal(`<h3>자동차 설정</h3><p class="home-empty">출고·구입일을 넣으면 선이 그때부터 시작하고, 시점마다 연식·경과가 나옵니다.</p>
-      ${cars.map((p) => `<div class="history-person-row" data-id="${p.id}" style="--c:${p.color}">
+    openModal(`<h3>자동차 설정</h3><p class="home-empty">출고·구입일을 넣으면 선이 그때부터 시작하고, 시점마다 연식·경과가 나옵니다. 말소일을 넣으면 그날 선이 끝나고, 비워 두면 운행 중으로 표시합니다.</p>
+      ${cars.map((p) => `<div class="history-person-row car" data-id="${p.id}" style="--c:${p.color}">
         <label>차종·이름 <input name="name" required maxlength="20" autocomplete="off" value="${escapeHtml(p.name)}"></label>
-        <label>출고일 <input name="birth" autocomplete="off" placeholder="2023-05-01" value="${escapeHtml(p.birth || '')}"></label></div>`).join('')}
-      <div class="history-person-row new" style="--c:#94a3b8">
+        <label>출고일 <input name="birth" autocomplete="off" placeholder="2023-05-01" value="${escapeHtml(p.birth || '')}"></label>
+        <label>말소일 <input name="end_date" autocomplete="off" placeholder="비워 두면 운행 중" value="${escapeHtml(p.end_date || '')}"></label></div>`).join('')}
+      <div class="history-person-row new car" style="--c:#94a3b8">
         <label>＋ 자동차 추가 <input name="name" maxlength="20" autocomplete="off" placeholder="예: GLC220d, 아반떼"></label>
-        <label>출고일 <input name="birth" autocomplete="off" placeholder="비워도 됩니다"></label></div>
+        <label>출고일 <input name="birth" autocomplete="off" placeholder="비워도 됩니다"></label>
+        <label>말소일 <input name="end_date" autocomplete="off" placeholder="비워도 됩니다"></label></div>
       <p class="history-error" role="alert"></p>
       <div class="history-buttons"><button type="button" class="sub" data-close>취소</button><button type="submit">저장</button></div>`);
   }
@@ -340,7 +358,12 @@
   // 인물 설정·자동차 설정 저장: 고친 줄은 PUT, 새 줄은 kind 를 붙여 POST
   async function saveLanes(kind) {
     const rows = [...modal.querySelectorAll('.history-person-row')];
-    const collect = (r) => ({ name: r.querySelector('[name=name]').value.trim(), birth: r.querySelector('[name=birth]').value.trim() || null });
+    const collect = (r) => {
+      const item = { name: r.querySelector('[name=name]').value.trim(), birth: r.querySelector('[name=birth]').value.trim() || null };
+      const end = r.querySelector('[name=end_date]');   // 자동차 줄에만 있는 말소일 (비우면 null 로 지웁니다)
+      if (end) item.end_date = end.value.trim() || null;
+      return item;
+    };
     const existing = rows.filter((r) => r.dataset.id).map((r) => ({ id: Number(r.dataset.id), ...collect(r), kind }));
     const added = rows.filter((r) => !r.dataset.id).map(collect).filter((p) => p.name);
     state.data = await api('/people', 'PUT', { people: existing });

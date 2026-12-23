@@ -173,12 +173,12 @@ class HistoryCarLaneTest(unittest.TestCase):
         people = data["people"]
         self.assertEqual([p["name"] for p in people], ["박세진", "와이프", "선우", "서준", "자동차"])
         # 기존 행 1~4 는 이름·생일·색이 그대로이고 kind 는 person 입니다
-        self.assertEqual(people[0], {"id": 1, "name": "박세진", "birth": "1983-04-09", "color": "#2563eb", "kind": "person"})
-        self.assertEqual(people[1], {"id": 2, "name": "와이프", "birth": "1986-12-14", "color": "#db2777", "kind": "person"})
-        self.assertEqual(people[2], {"id": 3, "name": "선우", "birth": "2017-09-07", "color": "#16a34a", "kind": "person"})
-        self.assertEqual(people[3], {"id": 4, "name": "서준", "birth": "2021-07-07", "color": "#ea580c", "kind": "person"})
+        self.assertEqual(people[0], {"id": 1, "name": "박세진", "birth": "1983-04-09", "end_date": None, "color": "#2563eb", "kind": "person"})
+        self.assertEqual(people[1], {"id": 2, "name": "와이프", "birth": "1986-12-14", "end_date": None, "color": "#db2777", "kind": "person"})
+        self.assertEqual(people[2], {"id": 3, "name": "선우", "birth": "2017-09-07", "end_date": None, "color": "#16a34a", "kind": "person"})
+        self.assertEqual(people[3], {"id": 4, "name": "서준", "birth": "2021-07-07", "end_date": None, "color": "#ea580c", "kind": "person"})
         # 새 자동차 선은 빈 출고일, 지정된 색, kind car
-        self.assertEqual(people[4], {"id": 5, "name": "자동차", "birth": None, "color": "#0891b2", "kind": "car"})
+        self.assertEqual(people[4], {"id": 5, "name": "자동차", "birth": None, "end_date": None, "color": "#0891b2", "kind": "car"})
         # 기존 시점은 그대로 남습니다
         self.assertEqual(len(data["events"]), 1)
         self.assertEqual(data["events"][0]["title"], "선우 태어남")
@@ -198,9 +198,9 @@ class HistoryCarLaneTest(unittest.TestCase):
         people = data["people"]
         self.assertEqual([p["name"] for p in people], ["박세진", "와이프", "선우", "서준", "자동차"])
         self.assertEqual([p["kind"] for p in people], ["person", "person", "person", "person", "car"])
-        self.assertEqual(people[0], {"id": 1, "name": "박세진", "birth": "1983-04-09", "color": "#2563eb", "kind": "person"})
+        self.assertEqual(people[0], {"id": 1, "name": "박세진", "birth": "1983-04-09", "end_date": None, "color": "#2563eb", "kind": "person"})
         # 4b815eb 에서 인물 자리에 들어갔던 '자동차'가 car 로 옮겨집니다
-        self.assertEqual(people[4], {"id": 5, "name": "자동차", "birth": None, "color": "#0891b2", "kind": "car"})
+        self.assertEqual(people[4], {"id": 5, "name": "자동차", "birth": None, "end_date": None, "color": "#0891b2", "kind": "car"})
         # 기존 시점은 그대로 남고, 이름이 다시 생기지 않습니다
         self.assertEqual(len(data["events"]), 1)
         self.assertEqual(data["events"][0]["people"], [3])
