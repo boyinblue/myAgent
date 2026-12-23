@@ -441,8 +441,12 @@ csrf.register_csrf(app)
 # ---- 로그인 관문 ----
 # 로그인하지 않은 요청은 아래 예외를 빼고 전부 막습니다 (페이지·사진·API·정적 파일 모두).
 LOGIN_REQUIRED_MESSAGE = '로그인이 필요합니다.'
-# 로그인 화면과 로그인 API
-LOGIN_PUBLIC_PATHS = frozenset({'/', '/api/auth/login', '/api/auth/logout', '/api/auth/me'})
+# 로그인 화면과 로그인 API — 로그인 전 화면(login.html)이 읽어야 하는 테마 자산 2개만 예외입니다.
+#   /static/theme.css · /static/theme.js (디자인 토큰·다크 모드 토글). 다른 /static/* 파일은 로그인 뒤에만 열립니다.
+LOGIN_PUBLIC_PATHS = frozenset({
+    '/', '/api/auth/login', '/api/auth/logout', '/api/auth/me',
+    '/static/theme.css', '/static/theme.js',
+})
 # 스스로 인증을 검사하는 경로: 아이폰 앱 업로드(Bearer 기기 토큰), Pi 내부 전용 요청
 SELF_AUTH_PREFIXES = ('/api/phone/',)
 SELF_AUTH_ROUTES = frozenset({('POST', '/api/voice/upload'), ('POST', '/internal/faces/auto-scan')})
@@ -1494,9 +1498,9 @@ AUTH_ERROR_PAGES = {
         'icon': '🔒',
         'title': '아카이브 대시보드',
         'lead': '외부 접속은 보안 토큰이 필요해요.',
-        'accent': '#667eea',
-        'accent_soft': '#eef0ff',
-        'accent_ring': 'rgba(102, 126, 234, 0.18)',
+        'accent': '#2563eb',
+        'accent_soft': '#eff6ff',
+        'accent_ring': 'rgba(37, 99, 235, 0.16)',
     },
     'expired': {
         'icon': '⏳',

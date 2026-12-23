@@ -97,13 +97,14 @@ class DayPageCssTest(unittest.TestCase):
         self.assertIn("background: #fff;", rule)
         self.assertIn("color: #334155;", rule)
         self.assertRegex(rule, r"border: 1px solid #[0-9a-f]{6};")
-        # 전역 button 의 큰 그라데이션을 날짜 페이지에서만 덮어씁니다
-        self.assertIn("linear-gradient", _rule(STYLE, "button {"))
+        # 전역 button 은 새 미니멀 블루 토큰을 쓰고, 날짜 페이지 컴팩트 필이 그 배경을 덮어씁니다
+        self.assertIn("background: var(--accent-solid);", _rule(STYLE, "button {"))
+        self.assertIn("background: var(--accent-solid);", _rule(STYLE, "\n    button {"))
         self.assertNotIn("gradient", rule)
         hover = _rule(STYLE, "#tab-day .day-btn:hover {")
         self.assertIn("background: #f1f5f9;", hover)
         primary = _rule(STYLE, "#tab-day .day-btn.day-btn-primary {")
-        self.assertIn("background: #4f46e5;", primary)
+        self.assertIn("background: var(--accent-solid);", primary)
         self.assertIn("color: #fff;", primary)
         icon = _rule(STYLE, "#tab-day .day-btn.day-btn-icon {")
         self.assertIn("width: 30px;", icon)

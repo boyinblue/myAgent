@@ -4,10 +4,41 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="robots" content="noindex, nofollow">
-  <meta name="theme-color" content="#667eea">
+  <meta name="theme-color" content="#f6f7f9">
   <title>{{ title }} · myAgent</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop stop-color='%232c7be5'/%3E%3Cstop offset='1' stop-color='%2300a78e'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='%230f172a'/%3E%3Cpath d='M16 19c0-3.3 2.7-6 6-6h11c1.8 0 3.6.8 4.7 2.2l1.2 1.5c.8 1 2 1.5 3.3 1.5H48c3.3 0 6 2.7 6 6v19c0 3.3-2.7 6-6 6H22c-3.3 0-6-2.7-6-6V19z' fill='url(%23g)'/%3E%3Cpath d='M24 27h22M24 35h16' stroke='white' stroke-width='4' stroke-linecap='round'/%3E%3C/svg%3E">
   <style>
+    /* 이 페이지는 자체 완결형(외부 스타일·스크립트 없음)이라 /static/theme.css 와 같은 디자인 토큰을 인라인으로 둡니다.
+       토글 스크립트가 없으므로 prefers-color-scheme 으로 라이트/다크를 자동으로 따라갑니다. */
+    :root {
+      color-scheme: light;
+      --bg-page: #f6f7f9;
+      --bg-surface: #ffffff;
+      --bg-subtle: #f3f4f6;
+      --border: #e5e7eb;
+      --border-strong: #d1d5db;
+      --text: #111827;
+      --text-muted: #6b7280;
+      --text-subtle: #9ca3af;
+      --shadow-md: 0 4px 16px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+      --shadow-lg: 0 20px 50px rgba(15, 23, 42, 0.10);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        color-scheme: dark;
+        --bg-page: #0d1117;
+        --bg-surface: #161b22;
+        --bg-subtle: #21262d;
+        --border: #30363d;
+        --border-strong: #484f58;
+        --text: #e6edf3;
+        --text-muted: #8b949e;
+        --text-subtle: #6e7681;
+        --shadow-md: 0 6px 20px rgba(0, 0, 0, 0.45);
+        --shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.55);
+      }
+    }
+
     *, *::before, *::after {
       margin: 0;
       padding: 0;
@@ -27,14 +58,15 @@
       justify-content: center;
       padding: 24px 20px;
       padding-bottom: max(24px, env(safe-area-inset-bottom));
-      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-      color: #1e293b;
+      background: var(--bg-page);
+      color: var(--text);
       -webkit-font-smoothing: antialiased;
       position: relative;
       overflow: hidden;
+      transition: background 0.2s ease, color 0.2s ease;
     }
 
-    /* 부드러운 빛 번짐 장식 (이미지 없이 CSS만) */
+    /* 은은한 빛 번짐 장식 (사유별 강조색을 아주 옅게) */
     body::before,
     body::after {
       content: '';
@@ -44,19 +76,19 @@
     }
 
     body::before {
-      width: 320px;
-      height: 320px;
-      top: -120px;
-      right: -100px;
-      background: radial-gradient(circle, rgba(255, 255, 255, 0.30) 0%, rgba(255, 255, 255, 0) 70%);
+      width: 340px;
+      height: 340px;
+      top: -140px;
+      right: -120px;
+      background: radial-gradient(circle, var(--accent-soft) 0%, rgba(255, 255, 255, 0) 70%);
     }
 
     body::after {
-      width: 400px;
-      height: 400px;
-      bottom: -170px;
-      left: -150px;
-      background: radial-gradient(circle, rgba(56, 189, 248, 0.30) 0%, rgba(56, 189, 248, 0) 70%);
+      width: 420px;
+      height: 420px;
+      bottom: -190px;
+      left: -170px;
+      background: radial-gradient(circle, var(--accent-ring) 0%, rgba(255, 255, 255, 0) 70%);
     }
 
     .card {
@@ -64,12 +96,12 @@
       z-index: 1;
       width: 100%;
       max-width: 420px;
-      background: rgba(255, 255, 255, 0.97);
-      border: 1px solid rgba(255, 255, 255, 0.55);
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
       border-radius: 20px;
       padding: 36px 28px 28px;
       text-align: center;
-      box-shadow: 0 24px 60px rgba(30, 20, 70, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.7);
+      box-shadow: var(--shadow-lg), var(--shadow-md);
     }
 
     .icon-badge {
@@ -91,7 +123,7 @@
       font-weight: 700;
       letter-spacing: 0.16em;
       text-transform: uppercase;
-      color: #94a3b8;
+      color: var(--text-subtle);
       margin-bottom: 8px;
     }
 
@@ -100,7 +132,7 @@
       line-height: 1.35;
       font-weight: 800;
       letter-spacing: -0.02em;
-      color: #1e293b;
+      color: var(--text);
       word-break: keep-all;
     }
 
@@ -115,7 +147,7 @@
     .message p {
       font-size: 15px;
       line-height: 1.7;
-      color: #475569;
+      color: var(--text-muted);
       word-break: keep-all;
     }
 
@@ -140,8 +172,9 @@
       margin: 22px auto 0;
       padding: 8px 12px;
       border-radius: 12px;
-      background: #f1f5f9;
-      color: #64748b;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
       font-size: 12px;
       font-weight: 600;
       line-height: 1.45;
@@ -152,7 +185,7 @@
     .footnote {
       margin-top: 16px;
       font-size: 11.5px;
-      color: #94a3b8;
+      color: var(--text-subtle);
     }
 
     @media (max-width: 380px) {
@@ -163,6 +196,16 @@
       h1 {
         font-size: 21px;
       }
+    }
+
+    /* 다크 모드에서는 사유별 강조색을 어두운 카드 위에서도 또렷한 밝기로 바꿉니다 */
+    @media (prefers-color-scheme: dark) {
+      /* body 의 인라인 style="--accent: ..." 보다 우선하도록 !important 가 필요합니다 */
+      body.reason-missing { --accent: #60a5fa !important; --accent-soft: rgba(96, 165, 250, 0.16) !important; --accent-ring: rgba(96, 165, 250, 0.18) !important; }
+      body.reason-expired { --accent: #fbbf24 !important; --accent-soft: rgba(251, 191, 36, 0.16) !important; --accent-ring: rgba(251, 191, 36, 0.18) !important; }
+      body.reason-used { --accent: #fb7185 !important; --accent-soft: rgba(251, 113, 133, 0.16) !important; --accent-ring: rgba(251, 113, 133, 0.18) !important; }
+      body.reason-invalid { --accent: #94a3b8 !important; --accent-soft: rgba(148, 163, 184, 0.16) !important; --accent-ring: rgba(148, 163, 184, 0.18) !important; }
+      body::before, body::after { opacity: 0.6; }
     }
 
     @media (prefers-reduced-motion: no-preference) {

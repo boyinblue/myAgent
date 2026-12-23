@@ -112,6 +112,8 @@ class PhotoDaysTemplateTest(unittest.TestCase):
         self.assertRegex(TEMPLATE, r"\.photo-days-head \{ position: sticky; top: 0;.*?grid-template-columns: repeat\(7, minmax\(0, 1fr\)\)")
         self.assertIn(".photo-days-weekday.sun { color: #dc2626; }", TEMPLATE)
         self.assertIn(".photo-days-weekday.sat { color: #2563eb; }", TEMPLATE)
+        # 다크 모드에서도 일·토 색이 보이도록 테마 오버라이드가 있습니다
+        self.assertIn('[data-theme="dark"] .photo-days-weekday.sun', (WEB_DASHBOARD_DIR / "static" / "theme.css").read_text(encoding="utf-8"))
 
     def test_mobile_keeps_seven_weekday_columns(self):
         # 예전 모바일 4칸 규칙은 요일 정렬을 깨므로 없어야 합니다

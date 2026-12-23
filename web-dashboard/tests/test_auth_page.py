@@ -176,7 +176,9 @@ class AuthErrorPageTest(unittest.TestCase):
         self.assertNotIn('http://', html.replace('http://www.w3.org/2000/svg', ''))
         self.assertNotIn('https://', html)
         self.assertIn('border-radius: 20px', html)
-        self.assertIn('#667eea', html)
+        # 새 미니멀 테마 토큰 (옛 보라 #667eea → #764ba2 그라데이션 제거) + invalid 사유 강조색
+        self.assertIn('--bg-page: #f6f7f9;', html)
+        self.assertIn('--accent: #64748b;', html)
 
     def test_each_reason_has_its_own_title(self):
         titles = {key: page['title'] for key, page in dashboard_app.AUTH_ERROR_PAGES.items()}

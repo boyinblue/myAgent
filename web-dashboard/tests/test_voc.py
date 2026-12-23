@@ -547,7 +547,8 @@ class VocTemplateAndJsTest(unittest.TestCase):
             self.assertIn(needle, TEMPLATE, f"템플릿에 {needle} 가 없습니다")
 
     def test_all_html_ids_are_unique(self):
-        markup = TEMPLATE[:TEMPLATE.index("<script")]
+        # 본문 마크업 끝은 메인 인라인 스크립트 앞입니다 (head 의 theme.js <script src> 는 본문 밖이므로 건너뜁니다)
+        markup = TEMPLATE[:TEMPLATE.index("<script>\n")]
         ids = re.findall(r'\bid="([^"]+)"', markup)
         duplicates = sorted({value for value in ids if ids.count(value) > 1})
         self.assertEqual(duplicates, [], f"중복 id: {duplicates}")

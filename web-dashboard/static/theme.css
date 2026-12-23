@@ -1,0 +1,315 @@
+/* =========================================================
+   myAgent 아카이브 대시보드 — 미니멀 라이트 · 다크 테마
+   ---------------------------------------------------------
+   · 라이트 : 애플 포토 · 노션 · 리니어 느낌의 오프화이트 캔버스(#f6f7f9),
+              순백 카드(#ffffff), 1px 헤어라인(#e5e7eb), 슬레이트 텍스트, 절제된 블루(#2563eb)
+   · 다크   : 사진 감상에 좋은 갤러리형 다크(GitHub Dark 계열) — 캔버스 #0d1117,
+              카드 #161b22, 서브 서피스 #21262d, 보더 #30363d, 텍스트 #e6edf3 / #8b949e, 포인트 #60a5fa
+   · 이 파일은 dashboard.html 의 인라인 <style> 뒤에, login.html 에서는 기본 스타일시트로 불러옵니다.
+     (auth_error.html 은 자체 완결형이라 같은 토큰을 인라인으로 따로 갖습니다.)
+   ========================================================= */
+
+:root {
+  color-scheme: light;
+
+  /* 캔버스 · 서피스 */
+  --bg-page: #f6f7f9;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f3f4f6;
+  --bg-inset: #eceef2;
+  --bg-elevated: #ffffff;
+  --bg-inverse: #0f172a;
+  --header-bg: rgba(255, 255, 255, 0.82);
+
+  /* 보더 */
+  --border: #e5e7eb;
+  --border-strong: #d1d5db;
+  --border-subtle: var(--border);
+
+  /* 텍스트 */
+  --text: #111827;
+  --text-strong: var(--text);
+  --text-muted: #6b7280;
+  --text-subtle: #9ca3af;
+  --text-on-inverse: #f8fafc;
+
+  /* 포인트 (블루 · 슬레이트) */
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-solid: #2563eb;
+  --accent-solid-hover: #1d4ed8;
+  --accent-soft: #eff6ff;
+  --accent-soft-hover: #dbeafe;
+  --accent-border: #bfdbfe;
+  --on-accent: #ffffff;
+
+  /* 상태색 */
+  --danger: #dc2626;
+  --danger-solid: #dc2626;
+  --danger-soft: #fef2f2;
+  --danger-border: #fecaca;
+  --success: #16a34a;
+  --success-solid: #16a34a;
+  --success-soft: #f0fdf4;
+  --success-text: #15803d;
+  --success-border: #bbf7d0;
+  --warning: #d97706;
+  --warning-solid: #d97706;
+  --warning-soft: #fffbeb;
+  --warning-text: #b45309;
+  --warning-border: #fde68a;
+
+  /* 모양 · 그림자 */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 16px;
+  --radius-pill: 999px;
+  --radius-card: 12px;
+  --radius-btn: 10px;
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-md: 0 4px 16px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.05), 0 1px 3px rgba(15, 23, 42, 0.04);
+  --shadow-pop: 0 12px 32px rgba(15, 23, 42, 0.12);
+
+  /* 아카이브 토큰 별칭 (기존 변수명 호환) */
+  --surface: var(--bg-surface);
+  --surface-muted: var(--bg-subtle);
+  --brand: var(--accent);
+  --brand-2: var(--accent-hover);
+  --bg-gradient: var(--accent-solid);
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg-page: #0d1117;
+  --bg-surface: #161b22;
+  --bg-subtle: #1c2128;
+  --bg-inset: #21262d;
+  --bg-elevated: #1c2128;
+  --bg-inverse: #21262d;
+  --header-bg: rgba(13, 17, 23, 0.82);
+
+  --border: #30363d;
+  --border-strong: #484f58;
+
+  --text: #e6edf3;
+  --text-muted: #8b949e;
+  --text-subtle: #6e7681;
+  --text-on-inverse: #e6edf3;
+
+  --accent: #60a5fa;
+  --accent-hover: #93c5fd;
+  --accent-solid: #1f6feb;
+  --accent-solid-hover: #388bfd;
+  --accent-soft: rgba(96, 165, 250, 0.14);
+  --accent-soft-hover: rgba(96, 165, 250, 0.22);
+  --accent-border: rgba(96, 165, 250, 0.38);
+  --on-accent: #ffffff;
+
+  --danger: #f87171;
+  --danger-solid: #dc2626;
+  --danger-soft: rgba(248, 113, 113, 0.14);
+  --danger-border: rgba(248, 113, 113, 0.42);
+  --success: #34d399;
+  --success-solid: #16a34a;
+  --success-soft: rgba(52, 211, 153, 0.14);
+  --success-text: #34d399;
+  --success-border: rgba(52, 211, 153, 0.4);
+  --warning: #fbbf24;
+  --warning-solid: #d97706;
+  --warning-soft: rgba(251, 191, 36, 0.14);
+  --warning-text: #fbbf24;
+  --warning-border: rgba(251, 191, 36, 0.42);
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-md: 0 6px 20px rgba(0, 0, 0, 0.45);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-pop: 0 16px 40px rgba(0, 0, 0, 0.55);
+}
+
+/* =========================================================
+   다크 모드 — 인라인 <style> 이 테스트 계약 때문에 리터럴 색을 유지하는 규칙
+   (날짜 페이지 컴팩트 필 · 빈 날짜 칸 · 사진 칸 등)을 테마 토큰으로 덮습니다.
+   [data-theme="dark"] 접두사로 특이도를 올려 인라인 규칙보다 우선하게 합니다.
+   ========================================================= */
+
+[data-theme="dark"] #tab-day .day-btn {
+  background: var(--bg-surface);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+[data-theme="dark"] #tab-day .day-btn:hover {
+  background: var(--bg-inset);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+[data-theme="dark"] .day-kind-written { background: var(--success-soft); color: var(--success-text); }
+[data-theme="dark"] .day-kind-link { background: var(--accent-soft); color: var(--accent); }
+
+[data-theme="dark"] .day-photo-empty {
+  background: var(--bg-subtle);
+  border-color: var(--border-strong);
+}
+[data-theme="dark"] .day-photo-empty-date { color: var(--text); }
+[data-theme="dark"] .day-photo-empty-msg { color: var(--text-muted); }
+
+[data-theme="dark"] .photo-day-empty {
+  background: var(--bg-subtle);
+  border-color: var(--border);
+}
+[data-theme="dark"] .photo-day-empty:hover {
+  background: var(--bg-inset);
+  border-color: var(--border-strong);
+}
+[data-theme="dark"] .photo-day-empty-date.sun { color: var(--danger); }
+[data-theme="dark"] .photo-day-empty-date.sat { color: var(--accent); }
+[data-theme="dark"] .photo-days-weekday.sun { color: var(--danger); }
+[data-theme="dark"] .photo-days-weekday.sat { color: var(--accent); }
+
+[data-theme="dark"] .photo-cell { background: var(--bg-inset); }
+[data-theme="dark"] .photo-cell.cursor { box-shadow: 0 0 0 6px #e6edf3; }
+[data-theme="dark"] .photo-cell.selected { outline-color: var(--accent); }
+[data-theme="dark"] .day-photo-select-all[aria-pressed="true"] {
+  background: var(--accent-solid);
+  border-color: var(--accent-solid);
+  color: #fff;
+}
+[data-theme="dark"] .photo-mode { background: var(--bg-inset); color: var(--text); }
+[data-theme="dark"] .photo-mode.active { background: var(--accent-solid); color: #fff; }
+
+@media (max-width: 768px) {
+  [data-theme="dark"] .photo-cell.selected { outline: none; box-shadow: inset 0 0 0 3px var(--accent); }
+  [data-theme="dark"] .photo-cell.cursor { box-shadow: none; }
+}
+@media (hover: none) {
+  [data-theme="dark"] .photo-cell.cursor { box-shadow: none; }
+}
+
+/* 사무실 출근 현황 칩 (밝은 파스텔 배경이 남아 있던 규칙) */
+[data-theme="dark"] .office-att-chip.working {
+  background: var(--success-soft);
+  border-color: var(--success-border);
+  color: var(--success-text);
+}
+[data-theme="dark"] .office-att-chip.sleeping {
+  background: var(--warning-soft);
+  border-color: var(--warning-border);
+  color: var(--warning-text);
+}
+
+/* 사진 선택 막대 — 다크에서도 떠 있는 바가 페이지와 구분되게 */
+[data-theme="dark"] .photo-sel-bar { background: #1c2128; border: 1px solid var(--border-strong); }
+[data-theme="dark"] .photo-sel-bar button { background: #2d333b; border-color: var(--border-strong); }
+[data-theme="dark"] .photo-sel-bar button:hover { background: #373e47; }
+
+/* 사진 감상 화면은 갤러리처럼 완전한 검정에 가깝게 */
+[data-theme="dark"] .photo-viewer-image,
+[data-theme="dark"] .face-preview-body,
+[data-theme="dark"] .daily-memory-player { background: #000; }
+
+/* 작은 호버 하이라이트 */
+[data-theme="dark"] .photo-tag.user:hover { background: var(--success-soft); }
+[data-theme="dark"] .photo-tag.face:hover { background: var(--warning-soft); }
+
+/* =========================================================
+   office.js 가 동적으로 넣는 직원 업무 보고 팝업 — 다크 오버라이드
+   (office.js 가 <style> 을 나중에 붙이므로 [data-theme="dark"] 로 특이도를 올립니다)
+   ========================================================= */
+
+[data-theme="dark"] .office-report { background: var(--bg-surface); color: var(--text); box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55); }
+[data-theme="dark"] .office-report-close { border-color: var(--border); background: var(--bg-subtle); color: var(--text-muted); }
+[data-theme="dark"] .office-report-close:hover { background: var(--bg-inset); }
+[data-theme="dark"] .office-report-title small { color: var(--text-muted); }
+[data-theme="dark"] .office-report-badge.working { background: var(--success-soft); color: var(--success-text); }
+[data-theme="dark"] .office-report-badge.sleeping,
+[data-theme="dark"] .office-report-badge.paused { background: var(--warning-soft); color: var(--warning-text); }
+[data-theme="dark"] .office-report-badge.off { background: var(--bg-inset); color: var(--text-muted); }
+[data-theme="dark"] .office-profile { background: var(--bg-subtle); border-color: var(--border); }
+[data-theme="dark"] .office-profile-sub,
+[data-theme="dark"] .office-profile-sub b { color: var(--text-muted); }
+[data-theme="dark"] .office-profile-bio { color: var(--text-muted); }
+[data-theme="dark"] .office-profile-skills li { background: var(--bg-surface); border-color: var(--border); color: var(--text-muted); }
+[data-theme="dark"] .office-report-label { color: var(--text-subtle); }
+[data-theme="dark"] .office-report-doing { background: var(--bg-inset); }
+[data-theme="dark"] .office-report-meta div,
+[data-theme="dark"] .office-face-stats div,
+[data-theme="dark"] .office-guard-ban,
+[data-theme="dark"] .office-face-overall { background: var(--bg-subtle); border-color: var(--border); }
+[data-theme="dark"] .office-report-meta dt,
+[data-theme="dark"] .office-face-stats dt { color: var(--text-muted); }
+[data-theme="dark"] .office-report-meta dd,
+[data-theme="dark"] .office-face-stats dd,
+[data-theme="dark"] .office-transfer-count,
+[data-theme="dark"] .office-transfer-title,
+[data-theme="dark"] .office-guard-ip { color: var(--text); }
+[data-theme="dark"] .office-report-photo img,
+[data-theme="dark"] .office-report-handoffs img,
+[data-theme="dark"] .office-recent-icon { background: var(--bg-inset); border-color: var(--border); }
+[data-theme="dark"] .office-report-photo figcaption,
+[data-theme="dark"] .office-report-handoffs li,
+[data-theme="dark"] .office-transfer-sub,
+[data-theme="dark"] .office-face-scanline,
+[data-theme="dark"] .office-face-workers,
+[data-theme="dark"] .office-guard-sub,
+[data-theme="dark"] .office-face-overall-sub,
+[data-theme="dark"] .office-face-overall-head,
+[data-theme="dark"] .office-guard-reason { color: var(--text-muted); }
+[data-theme="dark"] .office-transfer { background: var(--accent-soft); border-color: var(--accent-border); }
+[data-theme="dark"] .office-transfer.wifi { background: var(--success-soft); border-color: var(--success-border); }
+[data-theme="dark"] .office-transfer-bar,
+[data-theme="dark"] .office-transfer.wifi .office-transfer-bar { background: var(--bg-inset); }
+[data-theme="dark"] .office-transfer-pct { color: var(--accent); }
+[data-theme="dark"] .office-transfer.wifi .office-transfer-pct { color: var(--success-text); }
+[data-theme="dark"] .office-transfer-file,
+[data-theme="dark"] .office-report-handoffs .at,
+[data-theme="dark"] .office-recent-text small,
+[data-theme="dark"] .office-report-hint,
+[data-theme="dark"] .office-report-empty,
+[data-theme="dark"] .office-guard-meta { color: var(--text-subtle); }
+[data-theme="dark"] .office-report-handoffs li { border-color: var(--border); }
+[data-theme="dark"] .office-guard-badge.idle { background: var(--bg-inset); color: var(--text-muted); }
+[data-theme="dark"] .office-guard-badge.alert,
+[data-theme="dark"] .office-guard-tag.auto { background: var(--danger-soft); color: var(--danger); }
+[data-theme="dark"] .office-guard-badge.watching { background: var(--success-soft); color: var(--success-text); }
+[data-theme="dark"] .office-guard-tag.manual { background: var(--accent-soft); color: var(--accent); }
+[data-theme="dark"] .office-guard-tag.event { background: var(--warning-soft); color: var(--warning-text); }
+[data-theme="dark"] .office-face-bar { background: var(--bg-inset); }
+[data-theme="dark"] .office-face-batch-tag { background: var(--bg-inset); color: #f472b6; }
+[data-theme="dark"] .office-face-overall-title,
+[data-theme="dark"] .office-face-overall-pct,
+[data-theme="dark"] .office-face-scanline.running { color: #f472b6; }
+[data-theme="dark"] .office-face-overall-sub .office-face-done { color: var(--success-text); }
+[data-theme="dark"] .office-report-foot button { background: var(--bg-surface); color: var(--text); border-color: var(--border-strong); }
+[data-theme="dark"] .office-report-foot .office-report-call { background: var(--accent-solid); border-color: var(--accent-solid); color: #fff; }
+[data-theme="dark"] .office-report-foot .office-report-call:hover { background: var(--accent-solid-hover); }
+[data-theme="dark"] .office-report-foot .office-face-link { border-color: #f9a8d4; background: rgba(244, 114, 182, 0.12); color: #f9a8d4; }
+[data-theme="dark"] .office-report-foot .office-guard-link { border-color: #5eead4; background: rgba(45, 212, 191, 0.12); color: #5eead4; }
+
+/* =========================================================
+   로그인 화면 공통 컴포넌트 (login.html 이 이 파일을 불러옵니다)
+   ========================================================= */
+
+.auth-toggle {
+  position: fixed;
+  top: max(16px, env(safe-area-inset-top));
+  right: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  font-size: 16px;
+  line-height: 1;
+  color: var(--text);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  box-shadow: var(--shadow-sm);
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.auth-toggle:hover { background: var(--bg-subtle); border-color: var(--border-strong); }
+.auth-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
