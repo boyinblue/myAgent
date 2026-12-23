@@ -1991,6 +1991,23 @@ def _thumb_without_source(sha256, size_key, rotation, dest):
     return None
 
 
+def _preview_source_for(src):
+    """썸네일·상세 미리보기에 쓸 원본 경로.
+
+    RAW(.arw .cr2 .cr3 .nef .dng .orf .rw2)는 같은 폴더의 짝 JPG(.jpg/.jpeg, 대소문자 무시)가 있으면
+    그것을 쓰고, 없으면 pix.make_thumbnail 이 RAW 의 내장 미리보기 JPEG 을 메모리에서 읽어 만듭니다.
+    권한(민감·숨김·허용 태그·원본 매체 확인)은 부르기 전에 _get_visible_photo·_source_path 가 그대로 검사합니다.
+    """
+    try:
+        if Path(src).suffix.lower() in pix.RAW_EXTENSIONS:
+            pair = pix.raw_preview.find_paired_jpeg(src)
+            if pair is not None:
+                return pair
+    except Exception:
+        pass
+    return src
+
+
 @bp.route("/api/photos/<int:photo_id>/image")
 def api_photo_image(photo_id):
     """썸네일(size=s) 또는 크게 보기(size=l). 처음 요청 때 만들어 .runtime/photo_thumbs 에 보관."""
@@ -2027,7 +2044,7 @@ def api_photo_image(photo_id):
                     return resp
             else:
                 try:
-                    pix.make_thumbnail(src, cache, size_key, rotation)
+                    pix.make_thumbnail(_preview_source_for(src), cache, size_key, rotation)
                 except Exception as exc:
                     return jsonify({"error": f"이미지를 열 수 없습니다: {type(exc).__name__}"}), 415
         try:

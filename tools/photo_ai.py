@@ -690,7 +690,7 @@ def prepare_image(src, max_side, rotation=0):
     if Path(src).suffix.lower() in pix.VIDEO_EXTENSIONS:
         opened = pix.video_frame(src, max_side)
     else:
-        opened = Image.open(src)
+        opened = pix.open_image_for_read(src)   # RAW 는 짝 JPG 또는 내장 미리보기 JPEG
     with opened as img:
         img.draft("RGB", (max_side, max_side))
         img = ImageOps.exif_transpose(img)

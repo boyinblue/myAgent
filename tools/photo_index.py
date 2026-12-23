@@ -38,6 +38,10 @@
                                                       # (이미 촬영일이 있는 사진은 덮어쓰지 않음)
     python tools/photo_index.py backfill-pokemon-tags [--dry-run] [--limit N]
                                                       # 파일 경로·AI 분석 결과에 포켓몬고 흔적이 있는 사진에 '포켓몬고' 태그 붙이기
+    python tools/photo_index.py reprocess-raw [--dry-run] [--limit N]
+                                                      # 오류로 남은 RAW 사진을 짝 JPG(없으면 내장 미리보기로 생성)·
+                                                      # 내장 미리보기로 다시 해석하고, 새로 만든 짝 JPG 도 인덱싱
+                                                      # (RAW 는 짝 JPG 가 없으면 인덱싱 때 자동 생성: tools/raw_preview.py)
     python tools/photo_index.py mark-old [--apply]    # 설정한 해(sensitive_until_year)까지의 사진을 모두 민감 사진으로
     python tools/photo_index.py hide-rules list       # 폴더 키워드 자동 숨김 규칙 목록 (로컬 DB 전용)
     python tools/photo_index.py hide-rules add <키워드> [--tag <태그>]
@@ -50,6 +54,7 @@ photo_auto_log 표와 logs/photo_auto.log 에 남습니다 (대시보드 🛠 �
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import posixpath
@@ -70,6 +75,7 @@ from pathlib import Path
 
 import disks
 import photo_date_tags as pdt
+import raw_preview
 import staff_hold
 
 try:   # 살짝 잘린 사진 파일도 열 수 있게 (기본 Pillow 는 OSError: image file is truncated)
@@ -185,10 +191,10 @@ def scan_running():
 
 DEFAULT_EXTENSIONS = [
     ".jpg", ".jpeg", ".png", ".heic", ".heif", ".gif", ".webp", ".bmp", ".tif", ".tiff",
-    ".dng", ".cr2", ".nef", ".arw", ".orf", ".rw2",
+    ".dng", ".cr2", ".cr3", ".nef", ".arw", ".orf", ".rw2",
     ".mp4", ".mov", ".m4v", ".3gp", ".avi", ".mkv", ".mts", ".m2ts", ".wmv", ".mpg", ".mpeg", ".webm",
 ]
-RAW_EXTENSIONS = {".dng", ".cr2", ".nef", ".arw", ".orf", ".rw2"}
+RAW_EXTENSIONS = set(raw_preview.RAW_EXTENSIONS)
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".3gp", ".avi", ".mkv", ".mts", ".m2ts", ".wmv", ".mpg", ".mpeg", ".webm"}
 SIMILAR_MAX_DISTANCE = 10
 DEFAULT_EXCLUDES = ["$RECYCLE.BIN", "System Volume Information", ".Trash-1000", ".Trashes", "lost+found"]
@@ -1120,8 +1126,8 @@ def image_quality(img, np):
     return round(float(sum(top) / len(top)), 2), round(clipped, 4), round(brightness, 1)
 
 
-def analyze_image(path, ext):
-    """파일에서 읽을 수 있는 이미지 정보를 dict로. 실패하면 error에 사유."""
+def _analyze_image_source(source):
+    """Pillow 로 열 수 있는 이미지(경로 또는 파일 같은 객체)에서 정보를 읽어 dict 로. 실패하면 error 에 사유."""
     from PIL import Image, ExifTags
     import numpy as np
     try:
@@ -1131,11 +1137,8 @@ def analyze_image(path, ext):
         pass
 
     r = {}
-    if ext in RAW_EXTENSIONS:
-        r["error"] = "RAW 파일: 해시만 저장 (이미지 해석 미지원)"
-        return r
     try:
-        with Image.open(path) as img:
+        with Image.open(source) as img:
             r["format"] = img.format
             r["mime_type"] = Image.MIME.get(img.format) if img.format else None
             r["width"], r["height"] = img.size
@@ -1222,6 +1225,85 @@ def analyze_image(path, ext):
     except Exception as exc:
         r["error"] = f"{type(exc).__name__}: {exc}"[:300]
     return r
+
+
+def analyze_image(path, ext):
+    """파일에서 읽을 수 있는 이미지 정보를 dict로. 실패하면 error에 사유.
+
+    RAW 파일(.arw .cr2 .cr3 .nef .dng .orf .rw2)은 같은 폴더의 짝 JPG(.jpg/.jpeg, 대소문자 무시)를 쓰고,
+    없으면 내장 미리보기 JPEG 을 `{stem}.jpg` 로 만들어 그 JPG 를 분석합니다. 원본 RAW 는 건드리지 않습니다.
+    """
+    if ext in RAW_EXTENSIONS:
+        return analyze_raw_image(path, ext)
+    return _analyze_image_source(path)
+
+
+def analyze_raw_image(path, ext):
+    """RAW 파일을 짝 JPG(없으면 내장 미리보기로 자동 생성)에서 분석합니다.
+
+    짝 JPG 를 만들지 못하거나 읽을 수 없으면 내장 미리보기 JPEG 을 메모리에서 바로 읽어 분석하고,
+    그것도 안 되면 error 를 돌려줍니다 (해시만 저장).
+    """
+    path = Path(path)
+    pair = raw_preview.find_paired_jpeg(path)
+    pair_error = None
+    if pair is None:
+        try:
+            pair = raw_preview.ensure_paired_jpeg(path)
+        except raw_preview.RawPreviewError as exc:
+            return {"error": f"RAW 파일: 내장 미리보기를 찾지 못했습니다 ({exc})"[:300]}
+        except Exception as exc:   # 폴더 쓰기 권한 등 — 짝 JPG 는 못 만들어도 메모리에서 읽어 봅니다
+            pair_error = f"{type(exc).__name__}: {exc}"
+    if pair is not None:
+        meta = _analyze_image_source(pair)
+        if not meta.get("error"):
+            return _raw_meta_identity(meta, ext)
+        pair_error = meta.get("error") or pair_error
+    try:
+        blob = raw_preview.extract_preview_jpeg(path, with_exif=True)
+        meta = _analyze_image_source(io.BytesIO(blob))
+        if not meta.get("error"):
+            return _raw_meta_identity(meta, ext)
+        pair_error = meta.get("error") or pair_error
+    except Exception as exc:
+        pair_error = pair_error or f"{type(exc).__name__}: {exc}"
+    detail = f" ({pair_error})" if pair_error else ""
+    return {"error": f"RAW 파일: 미리보기를 읽지 못했습니다{detail}"[:300]}
+
+
+def _raw_meta_identity(meta, ext):
+    """미리보기 JPG 에서 읽은 정보에 RAW 파일 자체의 형식 표기를 되돌립니다 (예: ARW)."""
+    out = dict(meta)
+    out["format"] = (ext or "").lstrip(".").upper() or "RAW"
+    return out
+
+
+def open_image_for_read(src):
+    """PIL Image 열기 — RAW 파일은 같은 폴더의 짝 JPG, 없으면 내장 미리보기 JPEG 을 씁니다."""
+    from PIL import Image
+    if Path(src).suffix.lower() in RAW_EXTENSIONS:
+        return raw_preview.open_preview_image(src)
+    return Image.open(src)
+
+
+def _photo_is_raw_error(conn, photo_id):
+    """예전 버전에서 'RAW 파일: 해시만 저장' 오류로만 남은 사진인지."""
+    got = conn.execute("SELECT error FROM photos WHERE id = ?", (photo_id,)).fetchone()
+    return bool(got is not None and (got["error"] or "").startswith("RAW 파일"))
+
+
+def _apply_photo_analysis(conn, photo_id, meta, ts=None):
+    """analyze_image 결과(meta)로 기존 photos 행을 갱신합니다. 오류가 없으면 이전 error 도 지웁니다."""
+    existing = conn.execute("SELECT taken_at FROM photos WHERE id = ?", (photo_id,)).fetchone()
+    data = {col: meta[col] for col in PHOTO_COLUMNS if col in meta}
+    if not meta.get("error"):
+        data["error"] = None
+    if data.get("taken_at") is None and existing is not None and existing["taken_at"]:
+        data.pop("taken_at", None)   # 새 분석에 촬영일이 없으면 기존에 채워 둔 값을 유지
+    if not data:
+        return
+    sets = ", ".join(f"{c} = ?" for c in data) + ", analyzed_at = ?"
+    conn.execute(f"UPDATE photos SET {sets} WHERE id = ?", list(data.values()) + [ts or now_iso(), photo_id])
 
 
 # 파일 이름의 날짜·시각: 20190823_212041 · 2019-08-01-15-07-42 · "2024-05-10 14-30-22" · 2024-05-10T14:30:22
@@ -3093,10 +3175,12 @@ def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None, actor=
     ctime = datetime.fromtimestamp(st.st_ctime, timezone.utc).isoformat(timespec="seconds")
     ts = now_iso()
     if prev and prev[0] == st.st_size and prev[1] == mtime and prev[2]:
-        conn.execute("UPDATE photo_files SET last_seen_at = ?, missing = 0 WHERE media_id = ? AND rel_path = ?",
-                     (ts, media_id, rel))
-        stats["unchanged"] += 1
-        return prev[2]
+        # 예전 버전에서 'RAW 파일: 해시만 저장' 오류로만 남은 RAW 는 짝 JPG(없으면 생성)·내장 미리보기로 다시 해석합니다
+        if not (ext in RAW_EXTENSIONS and _photo_is_raw_error(conn, prev[2])):
+            conn.execute("UPDATE photo_files SET last_seen_at = ?, missing = 0 WHERE media_id = ? AND rel_path = ?",
+                         (ts, media_id, rel))
+            stats["unchanged"] += 1
+            return prev[2]
     conn.commit()  # 해시·분석(큰 동영상은 수십 초) 동안 쓰기 잠금을 잡지 않게 → 대시보드의 좋아요·정리가 막히지 않음
     # 촬영일(EXIF)이 없는데 파일 이름에 시각이 있으면 원본에 그 시각을 먼저 써 넣고 해시합니다
     # (픽셀은 그대로라 다시 분석할 필요 없이 analyze_image 가 촬영일을 읽어 갑니다)
@@ -3121,12 +3205,20 @@ def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None, actor=
                             detail=f"파일명 시각 기록 ({filled['taken_at']}, date_source={filled.get('date_source', DATE_SOURCE_FILENAME)}) — 파일을 다시 읽지 못해 DB 반영은 못함")
         stats["errors"] += 1
         return None
-    row = conn.execute("SELECT id FROM photos WHERE sha256 = ?", (digest,)).fetchone()
+    row = conn.execute("SELECT id, error FROM photos WHERE sha256 = ?", (digest,)).fetchone()
     new_photo = row is None
     auto_date = None   # 파일명·폴더명에서 자동 추정한 촬영일 (photo_history date_changed 로 남김)
     if row:
         photo_id = row["id"]
         stats["duplicate_content"] += 1
+        # RAW 미리보기 지원 전에 오류로만 남은 RAW 행은 짝 JPG(없으면 내장 미리보기로 자동 생성)에서 다시 해석합니다
+        if ext in RAW_EXTENSIONS and (row["error"] or "").startswith("RAW 파일"):
+            meta = analyze_image(path, ext)
+            _apply_photo_analysis(conn, photo_id, meta, ts)
+            if meta.get("error"):
+                stats["analyze_errors"] += 1
+            else:
+                stats["raw_reanalyzed"] += 1
         # 이미 아는 사진의 촬영일이 비어 있으면 이 경로의 파일명 → 폴더명 순으로 채워 봅니다 (있는 값은 절대 덮어쓰지 않음)
         got = conn.execute("SELECT taken_at FROM photos WHERE id = ?", (photo_id,)).fetchone()
         if got is not None and not (got["taken_at"] or "").strip():
@@ -4343,7 +4435,7 @@ def make_thumbnail(src, dest, size_key, rotation=0):
     if Path(src).suffix.lower() in VIDEO_EXTENSIONS:
         opened = video_frame(src, target)
     else:
-        opened = Image.open(src)
+        opened = open_image_for_read(src)
     with opened as img:
         img.draft("RGB", (target, target))  # JPEG 은 축소 디코딩
         img = ImageOps.exif_transpose(img)
@@ -4649,6 +4741,76 @@ def cmd_purge_trash(conn, cfg, days, yes):
     print(f"[+] {done}개 완전히 삭제 (연결 안 된 매체 {len(rows) - done}개는 건너뜀)")
 
 
+def cmd_reprocess_raw(conn, cfg, dry_run=False, limit=0):
+    """오류로만 남은 RAW 사진을 짝 JPG(없으면 내장 미리보기에서 생성)·내장 미리보기로 다시 해석합니다.
+
+    - 기존 짝 JPG(.jpg/.jpeg)는 덮어쓰지 않습니다.
+    - 새로 만든 짝 JPG 는 일반 사진처럼 바로 인덱싱해 대시보드에 정상 사진으로 보이게 합니다.
+    - 원본 RAW 파일은 읽기만 합니다.
+    """
+    rows = conn.execute(
+        """SELECT p.id AS photo_id, p.sha256, p.taken_at, p.error,
+                  f.media_id, f.rel_path, f.file_name, f.extension, m.name AS media_name
+           FROM photos p JOIN photo_files f ON f.photo_id = p.id AND f.missing = 0
+           JOIN media m ON m.id = f.media_id
+           WHERE p.error IS NOT NULL AND p.error != ''
+           ORDER BY f.rel_path""").fetchall()
+    targets = []
+    for r in rows:
+        ext = (r["extension"] or os.path.splitext(r["rel_path"])[1]).lower()
+        if ext in RAW_EXTENSIONS:
+            targets.append(r)
+    if limit:
+        targets = targets[:limit]
+    print(f"[*] 다시 해석할 RAW 오류 사진 {len(targets)}장")
+    if not targets:
+        return 0
+    roots = _connected_roots(cfg)
+    by_name = {m.get("name"): m for m in cfg["media"]}
+    done = failed = no_source = created_pairs = indexed_pairs = 0
+    for r in targets:
+        root = roots.get(r["media_name"])
+        if root is None:
+            no_source += 1
+            continue
+        path = root / r["rel_path"]
+        if not path.is_file():
+            no_source += 1
+            continue
+        ext = path.suffix.lower()
+        pair_before = raw_preview.find_paired_jpeg(path)
+        if dry_run:
+            note = f"기존 짝 JPG 사용: {pair_before.name}" if pair_before else "짝 JPG 없음 (내장 미리보기로 생성 예정)"
+            print(f"  {r['media_name']}:{r['rel_path']} — {note}")
+            continue
+        meta = analyze_image(path, ext)
+        _apply_photo_analysis(conn, r["photo_id"], meta, now_iso())
+        conn.commit()
+        if meta.get("error"):
+            failed += 1
+            print(f"[!] {r['media_name']}:{r['rel_path']} — {meta['error']}")
+            continue
+        done += 1
+        if pair_before is None:
+            pair_after = raw_preview.find_paired_jpeg(path)
+            if pair_after is not None:
+                created_pairs += 1
+                m = by_name.get(r["media_name"])
+                if m is not None:
+                    try:
+                        new_id = index_file_retry(conn, cfg, m, root, r["media_id"], pair_after, prev=None)
+                        if new_id is not None:
+                            indexed_pairs += 1
+                    except Exception as exc:
+                        print(f"[!] 짝 JPG 인덱싱 실패 {pair_after.name}: {type(exc).__name__}: {exc}")
+        print(f"[+] {r['media_name']}:{r['rel_path']} — {meta.get('width')}x{meta.get('height')}, "
+              f"{meta.get('taken_at') or '촬영일 없음'}, {meta.get('camera_model') or '-'}")
+    conn.commit()
+    print(f"[+] 완료: 다시 해석 {done}, 실패 {failed}, 매체 없음 {no_source}, "
+          f"새 짝 JPG {created_pairs}장, 새 짝 JPG 인덱싱 {indexed_pairs}장")
+    return done
+
+
 # ---------------------------------------------------------------- 조회
 
 def cmd_media(conn, cfg):
@@ -4897,6 +5059,10 @@ def main():
                           help="비어 있는 촬영일을 파일 이름 앞자리 YYMMDD(230615_…)나 밀리초 이름(img_20230324180337012)의 날짜만(YYYY-MM-DD)으로 채우기")
     p_yy.add_argument("--dry-run", action="store_true", help="채울 사진만 보여 주고 DB 는 그대로")
     p_yy.add_argument("--limit", type=int, default=0, help="최대 처리 수 (테스트용)")
+    p_raw = sub.add_parser("reprocess-raw",
+                           help="오류로 남은 RAW 사진을 짝 JPG(없으면 내장 미리보기로 생성)로 다시 해석")
+    p_raw.add_argument("--dry-run", action="store_true", help="생성·갱신 없이 대상만 확인")
+    p_raw.add_argument("--limit", type=int, default=0, help="최대 처리 수 (테스트용)")
     p_pk = sub.add_parser("backfill-pokemon-tags",
                           help="파일 경로·AI 분석 결과에 포켓몬고 흔적이 있는 사진에 '포켓몬고' 태그 붙이기")
     p_pk.add_argument("--dry-run", action="store_true", help="붙일 사진만 보여 주고 DB 는 그대로")
@@ -4933,9 +5099,9 @@ def main():
             print(f"[i] 동영상 변환이 이미 실행 중이라 건너뜁니다 ({TRANSCODE_LOCK})")
             return 0
         print(f"[*] {datetime.now().isoformat(timespec='seconds')} {args.cmd} 시작", flush=True)
-    elif args.cmd in ("scan", "rehash", "quality", "pairs", "thumbs") or (args.cmd in ("fill-exif-dates", "backfill-unix-dates", "backfill-yymmdd-dates") and not args.dry_run):
+    elif args.cmd in ("scan", "rehash", "quality", "pairs", "thumbs") or (args.cmd in ("fill-exif-dates", "backfill-unix-dates", "backfill-yymmdd-dates", "reprocess-raw") and not args.dry_run):
         lock = acquire_scan_lock({"fill-exif-dates": "fill-exif", "backfill-unix-dates": "unix-dates",
-                                  "backfill-yymmdd-dates": "yymmdd-dates"}.get(args.cmd, args.cmd))
+                                  "backfill-yymmdd-dates": "yymmdd-dates", "reprocess-raw": "raw"}.get(args.cmd, args.cmd))
         if lock is None:
             print(f"[i] 다른 사진 스캔이 실행 중이라 건너뜁니다 ({SCAN_LOCK})")
             return 0
@@ -4987,6 +5153,8 @@ def main():
         cmd_backfill_unix_dates(conn, args.dry_run, args.limit)
     elif args.cmd == "backfill-yymmdd-dates":
         cmd_backfill_yymmdd_dates(conn, args.dry_run, args.limit)
+    elif args.cmd == "reprocess-raw":
+        cmd_reprocess_raw(conn, cfg, args.dry_run, args.limit)
     elif args.cmd == "backfill-pokemon-tags":
         cmd_backfill_pokemon_tags(conn, args.dry_run, args.limit)
     elif args.cmd == "thumbs":
