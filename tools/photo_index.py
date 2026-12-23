@@ -69,6 +69,7 @@ from fractions import Fraction
 from pathlib import Path
 
 import disks
+import photo_date_tags as pdt
 import staff_hold
 
 try:   # 살짝 잘린 사진 파일도 열 수 있게 (기본 Pillow 는 OSError: image file is truncated)
@@ -399,6 +400,19 @@ CREATE TABLE IF NOT EXISTS hidden_folder_rules (
     created_at TEXT NOT NULL
 );
 
+-- 📅 양력 기념일 자동 태그 규칙 (tools/photo_date_tags.py · 관리자 전용 · 이 기기의 로컬 DB 에만 저장, Git 에 올리지 않음).
+-- 사진의 촬영일(photos.taken_at)의 월·일(MM-DD)이 맞으면 tag 를 photo_tags(source='date_auto')로 붙입니다.
+-- 기본값은 공용 양력 기념일 11개이고, 가족 생일 같은 개인 날짜는 대시보드에서 자유롭게 추가·삭제·토글합니다.
+CREATE TABLE IF NOT EXISTS date_tag_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    month INTEGER NOT NULL,             -- 1~12
+    day INTEGER NOT NULL,               -- 1~31 (달력에 있는 날짜만)
+    tag TEXT NOT NULL,                  -- 붙일 태그 (다른 태그와 같게 소문자로 보관)
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    UNIQUE(month, day, tag)
+);
+
 -- 민감 해제 추천에서 '유지(추천 제외)'를 고른 사진. 민감 표시(photo_flags.sensitive = 1)는 그대로 두고
 -- 관리자 추천 목록(non_people_sensitive)에서만 뺍니다. 사진 내용(sha256) 기준.
 CREATE TABLE IF NOT EXISTS sensitive_review_dismissed (
@@ -509,6 +523,7 @@ PERF_INDEXES = """
 -- 태그별 보기(표지·내 태그 여부)·사진 요약의 태그 조회까지 인덱스만으로 읽는 커버링 인덱스
 CREATE INDEX IF NOT EXISTS idx_photo_tags_tag_sha_src ON photo_tags(tag, sha256, source);
 CREATE INDEX IF NOT EXISTS idx_photo_tags_sha_cover ON photo_tags(sha256, tag, source);
+CREATE INDEX IF NOT EXISTS idx_date_tag_rules_md ON date_tag_rules(month, day);
 -- 표시(민감·숨김·좋아요·우선순위) 확인을 행 조회 없이 인덱스만으로 (disliked 는 예전 DB 에서 빠질 수 있어 넣지 않음)
 CREATE INDEX IF NOT EXISTS idx_photo_flags_cov ON photo_flags(sha256, sensitive, hidden, liked, low_priority);
 -- 살아 있는 파일(missing = 0)·매체 확인을 행 조회 없이 인덱스만으로
@@ -524,6 +539,7 @@ SCHEMA_INDEXES = (
     "idx_photo_flags_cov", "idx_photo_links_sha", "idx_photo_trash_batch", "idx_photo_trash_sha",
     "idx_photo_files_photo", "idx_photo_files_live_cov", "idx_photos_phash", "idx_photos_taken",
     "idx_similar_b", "idx_photo_ai_caption", "idx_photo_history_photo_id", "idx_photo_history_sha256",
+    "idx_date_tag_rules_md",
 )
 
 # ---------------------------------------------------------------- 사진별 상세 히스토리 (photo_history)
@@ -738,8 +754,13 @@ def migrate(conn):
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     if not {'photo_auto_log', 'day_summaries', 'sensitive_review_dismissed', 'auto_unmarked_dismissed',
             'people', 'photo_faces', 'gemini_usage_log', 'hidden_folder_rules', 'photo_history',
-            'photo_person_hidden'} <= tables:
+            'photo_person_hidden', 'date_tag_rules'} <= tables:
         conn.executescript(SCHEMA)
+    # 📅 기념일 자동 태그 규칙 표가 없으면 만들고, 한 번도 쓴 적이 없을 때만 기본 양력 기념일 11개를 넣습니다.
+    try:
+        pdt.ensure_date_tag_rules(conn)
+    except sqlite3.Error:
+        pass
     people_cols = {r[1] for r in conn.execute("PRAGMA table_info(people)")}
     for col in ("hidden", "no_label"):
         if people_cols and col not in people_cols:
@@ -884,7 +905,8 @@ def _init_schema(conn):
 SCHEMA_REQUIRED_TABLES = ("media", "photos", "photo_files", "photo_flags", "photo_similar_pairs", "photo_trash",
                           "photo_ai", "photo_tags", "photo_links", "day_tags", "day_summaries", "photo_auto_log",
                           "hidden_folder_rules", "sensitive_review_dismissed", "auto_unmarked_dismissed",
-                          "people", "photo_faces", "gemini_usage_log", "photo_history", "photo_person_hidden")
+                          "people", "photo_faces", "gemini_usage_log", "photo_history", "photo_person_hidden",
+                          "date_tag_rules")
 
 
 def connect(db_path):
@@ -2123,6 +2145,10 @@ def sync_exif_change(conn, row, new_sha, size, mtime, ctime, taken_at):
                     WHERE id = ?""", (new_photo_id, size, mtime, ctime, ts, fid))
     if action == "merged":
         _drop_photo_if_unreferenced(conn, old_photo_id)   # 합친 뒤 남은 옛 사진 행 정리 (파일 행을 옮긴 뒤에)
+    try:   # 📅 양력 기념일 자동 태그: 촬영일이 바뀐 사진에 맞게 source='date_auto' 태그를 맞춥니다
+        pdt.sync_photo_date_tags(conn, new_photo_id, taken_at, new_sha, actor="자동")
+    except Exception as exc:
+        print(f"[!] 기념일 자동 태그를 건너뜁니다: {type(exc).__name__}: {exc}", flush=True)
     conn.commit()
     return {"photos": action, "pairs_dirty": pairs_dirty}
 
@@ -2298,6 +2324,10 @@ def backfill_unix_filename_dates(conn, dry_run=False, limit=0, now=None):
         record_auto_log(conn, "exif_fill", target=f"{item['media']}:{item['rel_path']}",
                         photo_id=item["photo_id"], sha256=item["sha256"],
                         detail=f"파일명 유닉스 타임스탬프 기록 ({item['taken_at']}, date_source={DATE_SOURCE_FILENAME_UNIX})")
+        try:   # 📅 양력 기념일 자동 태그
+            pdt.sync_photo_date_tags(conn, item["photo_id"], item["taken_at"], item["sha256"], actor="자동")
+        except Exception:
+            pass
     conn.commit()
     return {"candidates": len(items), "updated": updated, "items": items}
 
@@ -2373,6 +2403,10 @@ def backfill_yymmdd_filename_dates(conn, dry_run=False, limit=0, now=None):
                         photo_id=item["photo_id"], sha256=item["sha256"],
                         detail=f"파일명 {'날짜' if item['date_source'] == DATE_SOURCE_FILENAME_MS else 'YYMMDD 날짜'} 기록 "
                                f"({item['taken_at']}, date_source={item['date_source']})")
+        try:   # 📅 양력 기념일 자동 태그
+            pdt.sync_photo_date_tags(conn, item["photo_id"], item["taken_at"], item["sha256"], actor="자동")
+        except Exception:
+            pass
     conn.commit()
     return {"candidates": len(items), "updated": updated, "items": items}
 
@@ -3083,6 +3117,18 @@ def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None, actor=
                          (filled["taken_at"], photo_id))
         elif carry_flags(conn, prev[2], photo_id):
             stats["flags_carried"] += 1
+    # 📅 양력 기념일 자동 태그: 새 사진이나 촬영일이 채워진 사진의 촬영일(MM-DD)에 맞는 규칙 태그를 붙입니다.
+    # 기존 태그·다른 표시는 건드리지 않고, 실패해도 사진 인덱싱 자체는 끝까지 마칩니다.
+    if new_photo or filled:
+        try:
+            got = conn.execute("SELECT sha256, taken_at FROM photos WHERE id = ?", (photo_id,)).fetchone()
+            if got is not None:
+                res = pdt.sync_photo_date_tags(conn, photo_id, got["taken_at"], got["sha256"],
+                                               actor=actor or "스캔")
+                if res["added"]:
+                    stats["date_tagged"] = stats.get("date_tagged", 0) + len(res["added"])
+        except Exception as exc:
+            print(f"[!] 기념일 자동 태그를 건너뜁니다: {type(exc).__name__}: {exc}", flush=True)
     conn.commit()
     stats["processed"] += 1
     return photo_id

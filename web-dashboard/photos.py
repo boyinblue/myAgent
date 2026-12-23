@@ -36,6 +36,7 @@ import photo_faces as pf
 import photo_share
 import photo_stt
 import photo_dedupe
+import photo_date_tags as pdt
 import photo_index as pix
 
 try:   # 살짝 잘린 사진 파일도 열 수 있게 (기본 Pillow 는 OSError: image file is truncated)
@@ -177,7 +178,8 @@ def _handle_os_error(exc):
 SCHEMA_REQUIRED_TABLES = ("media", "photos", "photo_files", "photo_flags", "photo_similar_pairs", "photo_trash",
                           "photo_ai", "photo_tags", "photo_links", "day_tags", "day_summaries", "photo_auto_log",
                           "hidden_folder_rules", "sensitive_review_dismissed", "auto_unmarked_dismissed",
-                          "people", "photo_faces", "gemini_usage_log", "photo_history", "photo_person_hidden")
+                          "people", "photo_faces", "gemini_usage_log", "photo_history", "photo_person_hidden",
+                          "date_tag_rules")
 SCHEMA_REQUIRED_COLUMNS = {
     "photos": ("phash_variants", "sharpness", "clipped_ratio", "brightness", "media_type", "duration",
                "video_codec", "subtitle", "subtitle_model", "subtitle_error", "subtitle_at"),
@@ -2552,6 +2554,141 @@ def api_photo_hidden_rules_apply():
         conn.close()
 
 
+# ---------------------------------------------------------------- 📅 양력 기념일 자동 태그 (관리자 전용 · 로컬 DB 전용)
+# 촬영일(photos.taken_at)의 월·일(MM-DD)이 규칙과 맞으면 photo_tags(source='date_auto') 로 태그를 붙입니다.
+# 규칙은 Pi 의 로컬 photo_index.db 의 date_tag_rules 에만 저장됩니다 (tools/photo_date_tags.py).
+
+def _date_tag_rules_payload(conn):
+    data = pdt.list_date_tag_rules(conn)
+    data.update(ok=True, success=True)
+    return data
+
+
+@bp.route("/api/photos/date-tags")
+def api_photo_date_tags():
+    """📅 양력 기념일 자동 태그 규칙 목록 + 규칙별 부여 장수 (관리자 전용 — 비관리자·비로그인 403 admin_required)."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        return jsonify(_date_tag_rules_payload(conn))
+    except sqlite3.OperationalError as exc:
+        return _db_busy_response(exc)
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/date-tags", methods=["POST"])
+def api_photo_date_tags_add():
+    """📅 기념일 규칙 추가 (관리자 전용). body: {month, day, tag}
+    달력에 없는 날짜(02-30 · 13-01 등)나 중복 규칙은 400. 새 규칙은 켜진 상태로 저장됩니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = _json_object()
+    if not isinstance(body, dict):
+        return jsonify({"error": "잘못된 요청입니다"}), 400
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        month, day, tag = body.get("month"), body.get("day"), body.get("tag")
+        try:
+            rule = with_db_retry(conn, lambda: pdt.add_date_tag_rule(conn, month, day, tag), immediate=True)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        payload = _date_tag_rules_payload(conn)
+        payload.update(rule=rule)
+        return jsonify(payload)
+    except sqlite3.OperationalError as exc:
+        return _db_busy_response(exc)
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/date-tags/<int:rule_id>", methods=["PATCH"])
+def api_photo_date_tags_update(rule_id):
+    """📅 기념일 규칙 켜기/끄기 (관리자 전용). body: {enabled: true|false}
+    끄면 그 규칙이 자동으로 붙였던 source='date_auto' 태그만 빼고(사람이 붙인 태그는 그대로),
+    켜면 그 규칙을 지금 사진들에 바로 적용합니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = _json_object()
+    if not isinstance(body, dict) or "enabled" not in body:
+        return jsonify({"error": "enabled (true/false) 값을 보내 주세요"}), 400
+    if not isinstance(body.get("enabled"), bool):
+        return jsonify({"error": "enabled 는 true 또는 false 여야 합니다"}), 400
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        res = with_db_retry(conn, lambda: pdt.set_date_tag_rule_enabled(conn, rule_id, body["enabled"]), immediate=True)
+        if res is None:
+            return jsonify({"error": "규칙을 찾을 수 없습니다"}), 404
+        _invalidate_caches()
+        payload = _date_tag_rules_payload(conn)
+        payload.update(res)
+        return jsonify(payload)
+    except sqlite3.OperationalError as exc:
+        return _db_busy_response(exc)
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/date-tags/<int:rule_id>", methods=["DELETE"])
+def api_photo_date_tags_delete(rule_id):
+    """📅 기념일 규칙 삭제 (관리자 전용). 그 규칙이 자동으로 붙였던 source='date_auto' 태그만 함께 뺍니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        res = with_db_retry(conn, lambda: pdt.delete_date_tag_rule(conn, rule_id), immediate=True)
+        if res is None:
+            return jsonify({"error": "규칙을 찾을 수 없습니다"}), 404
+        _invalidate_caches()
+        payload = _date_tag_rules_payload(conn)
+        payload.update(res)
+        return jsonify(payload)
+    except sqlite3.OperationalError as exc:
+        return _db_busy_response(exc)
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/date-tags/apply", methods=["POST"])
+def api_photo_date_tags_apply():
+    """📅 켜진 기념일 규칙을 인덱싱된 사진 전체에 일괄 적용 (관리자 전용).
+    body: {dry_run?: true} — dry_run 이면 DB 를 바꾸지 않고 숫자만 돌려줍니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = _json_object()
+    if not isinstance(body, dict):
+        return jsonify({"error": "잘못된 요청입니다"}), 400
+    dry_run = bool(body.get("dry_run"))
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        res = with_db_retry(conn, lambda: pdt.apply_date_tags(conn, dry_run=dry_run), immediate=not dry_run)
+        if not dry_run:
+            _invalidate_caches()
+        out = {"ok": True, "success": True, "dry_run": dry_run}
+        out.update(res)
+        return jsonify(out)
+    except sqlite3.OperationalError as exc:
+        return _db_busy_response(exc)
+    finally:
+        conn.close()
+
+
 @bp.route("/api/photos/day-hidden-count")
 def api_photo_day_hidden_count():
     """그날 하루 보기 화면용: 보이는 사진 수(visible_count)와, 관리자에게만 숨김 사진 수(hidden_count).
@@ -3778,6 +3915,11 @@ def api_photo_taken_at(photo_id):
             if (old_taken_at or None) != (taken_at or None):
                 detail = f"{(old_taken_at or '없음')} → {(taken_at or '없음')}"
                 pix.record_photo_history(conn, photo_id, "date_changed", actor="관리자", detail=detail)
+            # 📅 기념일 자동 태그: 새 촬영일(MM-DD)에 맞는 date_auto 태그를 붙이고, 지난 날짜의 date_auto 태그는 뺍니다
+            try:
+                pdt.sync_photo_date_tags(conn, photo_id, taken_at, row["sha256"], actor="관리자")
+            except Exception:
+                pass
             conn.commit()
 
         with_db_retry(conn, write_taken_at, immediate=True)
@@ -4035,6 +4177,10 @@ def api_photo_date_candidates_apply():
                     continue
                 detail = f"{DATE_CANDIDATE_HISTORY_PREFIX} ({source}: {it['date']})"
                 pix.record_photo_history(conn, pid, "date_changed", actor="관리자", detail=detail)
+                try:   # 📅 기념일 자동 태그: 채운 촬영일(MM-DD)에 맞는 date_auto 태그를 붙입니다
+                    pdt.sync_photo_date_tags(conn, pid, it["date"], row["sha256"], actor="관리자")
+                except Exception:
+                    pass
                 applied.append({"photo_id": pid, "taken_at": it["date"], "source": source,
                                 "detail": detail})
             conn.commit()
