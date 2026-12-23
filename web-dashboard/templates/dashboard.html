@@ -472,6 +472,12 @@
     .photo-sel-bar button { background: #1e293b; color: #fff; border: 1px solid #334155; border-radius: 8px; padding: 5px 10px; font-size: 13px; cursor: pointer; }
     .photo-sel-bar button:hover { background: #334155; }
     .photo-sel-bar button.danger { background: #b91c1c; border-color: #b91c1c; }
+    .photo-sel-bar button:disabled { opacity: 0.55; cursor: default; }
+    /* 사진 내려받기·내보내기 안내 (하단 잠깐 떠오르는 토스트) */
+    .photo-toast { position: fixed; left: 50%; bottom: 84px; transform: translateX(-50%) translateY(8px); z-index: 1500; max-width: calc(100vw - 32px);
+      padding: 9px 14px; border-radius: 999px; background: rgba(15, 23, 42, 0.92); color: #fff; font-size: 13px; font-weight: 600;
+      box-shadow: 0 6px 18px rgba(15, 23, 42, 0.35); opacity: 0; pointer-events: none; transition: opacity 0.18s, transform 0.18s; }
+    .photo-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
     .photo-viewer-info button:not(.photo-tag) { padding: 6px 12px; font-size: 13px; }
     .photo-taken-at { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     .photo-taken-at-value.empty { color: #94a3b8; }
@@ -997,6 +1003,9 @@
     .photo-viewer-info .photo-viewer-actions button { display: inline-flex; align-items: center; justify-content: center; width: 38px; height: 36px; padding: 0; font-size: 18px; line-height: 1;
       background: #fff; color: #0f172a; border: 1px solid #cbd5e1; }
     .photo-viewer-info .photo-viewer-actions button:hover { background: #f1f5f9; }
+    /* 내려받기·내보내기: 아이콘만 있는 다른 버튼과 달리 글자 라벨이 보이는 컴팩트 필 (텔레그램 ✈️ 버튼과 구분) */
+    .photo-viewer-info .photo-viewer-actions button.photo-viewer-pill { width: auto; padding: 0 10px; gap: 4px; font-size: 13px; font-weight: 600; white-space: nowrap; }
+    .photo-viewer-info .photo-viewer-actions button.photo-viewer-pill:disabled { opacity: 0.55; cursor: default; }
     .photo-viewer-info .photo-viewer-actions button.danger { border-color: #dc2626; }
     .photo-viewer-info .photo-viewer-actions button.danger:hover { background: #fef2f2; }
     /* 사진 상세보기의 민감·숨김 단일 토글: 켜져 있는 상태(is-on)를 테두리·배경으로 구분합니다 */
@@ -3436,9 +3445,11 @@
       <button type="button" onclick="bulkLikeSelected()" title="고른 사진 모두 좋아요">👍 좋아요</button>
       <button type="button" onclick="bulkDislikeSelected()" title="고른 사진 모두 비추천">👎 비추천</button>
       <button type="button" onclick="bulkTagSelected()" title="고른 사진에 태그 붙이기·떼기">🏷 태그</button>
+      <button type="button" id="photoSelDownload" onclick="downloadSelectedPhotos()" title="고른 사진 내려받기 — 1장은 원본 파일, 여러 장은 ZIP">⬇️ 다운로드</button>
+      <button type="button" id="photoSelExport" onclick="exportSelectedPhotos()" title="스마트폰 공유 시트로 내보내기 (최대 10장)" style="display:none;">📤 내보내기</button>
       {% if is_admin_user %}
       <span id="photoSelAdmin" style="display:contents;">
-        <button type="button" onclick="shareSelectedPhotos()">📤 보내기</button>
+        <button type="button" onclick="shareSelectedPhotos()" title="텔레그램으로 보내기 (관리자)">✈️ 텔레그램</button>
         <button type="button" onclick="markSelectedPhotos(true)">🔒 민감</button>
         <button type="button" onclick="markSelectedPhotos(false)">민감 해제</button>
         <button type="button" onclick="markSelectedHidden(true)" title="숨김 사진으로 지정 (민감 사진과 별개)">🙈 숨김</button>
@@ -10517,7 +10528,9 @@
     }
     items.push({ icon: '👍', text: allPhotosLiked(ids) ? '좋아요 취소' : '좋아요', run: bulkLikeSelected },
       { icon: '👎', text: allPhotosDisliked(ids) ? '비추천 취소' : '비추천', run: bulkDislikeSelected },
-      { icon: '🏷', text: '태그 붙이기·떼기', run: bulkTagSelected });
+      { icon: '🏷', text: '태그 붙이기·떼기', run: bulkTagSelected }, '-',
+      { icon: '⬇️', text: one ? '원본 다운로드' : `${ids.length.toLocaleString()}장 ZIP 다운로드`, run: () => downloadPhotos(ids) });
+    if (photoShareFilesSupported()) items.push({ icon: '📤', text: one ? '스마트폰으로 내보내기' : `${ids.length.toLocaleString()}장 내보내기`, run: () => exportPhotos(ids) });
     if (one) {
       items.push('-', { icon: '📁', text: '이 폴더 사진 보기', run: () => withPhotoDetail(id, (d) => {
         const f = photoMainFile(d);
@@ -10534,7 +10547,7 @@
         await openPhotoViewer(id);   // 의견 입력칸과 결과는 크게 보기의 AI 칸에 있습니다
         if (photoState.viewerDetail?.id === id) askPhotoAi(id, 'gemini');
       } });
-      if (!one || !sensitive) items.push({ icon: '📤', text: '텔레그램으로 보내기', run: shareSelectedPhotos });
+      if (!one || !sensitive) items.push({ icon: '✈️', text: '텔레그램으로 보내기', run: shareSelectedPhotos });
       if (one) {
         items.push({ icon: '⟲', text: '왼쪽으로 90° 돌리기', run: () => rotatePhoto(id, -90) },
           { icon: '⟳', text: '오른쪽으로 90° 돌리기', run: () => rotatePhoto(id, 90) },
@@ -10598,6 +10611,8 @@
     document.getElementById('photoSelCount').textContent = `${n.toLocaleString()}장 선택`;
     const selAdmin = document.getElementById('photoSelAdmin');
     if (selAdmin) selAdmin.style.display = photoState.admin ? 'contents' : 'none';
+    const selExport = document.getElementById('photoSelExport');
+    if (selExport) selExport.style.display = photoShareFilesSupported() ? '' : 'none';
     updateDayPhotoSelectAllBtn();
   }
 
@@ -11505,6 +11520,10 @@
     const folderBtn = liveFile
       ? `<button type="button" data-key="${encodeURIComponent(liveFile.media_id + ':' + photoDirOf(liveFile.rel_path))}" data-label="${encodeURIComponent(folderLabel(liveFile.media, photoDirOf(liveFile.rel_path)))}" onclick="openPhotoFolderEl(this)" aria-label="이 폴더 사진" data-tip="이 폴더 사진" data-tip-sub="${escapeHtml(folderLabel(liveFile.media, photoDirOf(liveFile.rel_path)))}">📁</button>` : '';
     const dateBtn = `<span id="photoViewerDay" style="display:contents;">${photoViewerDayBtnHtml(shotDate)}</span>`;
+    // 모든 로그인 사용자: 원본 파일 내려받기 · 스마트폰 공유 시트로 내보내기 (공유 시트를 지원하는 기기에서만 보입니다)
+    const downloadBtn = `<button type="button" id="photoViewerDownload" class="photo-viewer-pill" onclick="downloadViewerPhoto(${d.id}, this)" aria-label="원본 다운로드" data-tip="⬇️ 원본 다운로드" data-tip-sub="${d.media_type === 'video' ? '동영상 원본 파일을 그대로 내려받습니다' : '원본 사진 파일을 그대로 내려받습니다'}">⬇️ 다운로드</button>`;
+    const exportBtn = photoShareFilesSupported()
+      ? `<button type="button" id="photoViewerExport" class="photo-viewer-pill" onclick="exportViewerPhoto(${d.id})" aria-label="스마트폰으로 내보내기" data-tip="📤 내보내기" data-tip-sub="공유 시트에서 사진에 저장 · AirDrop · 카카오톡 · 메시지로 보냅니다">📤 내보내기</button>` : '';
     // 동영상은 대표 장면(미리보기 이미지)을 복사합니다
     const copyName = d.media_type === 'video' ? '대표 장면 복사' : '이미지 복사';
     const copyBtn = `<button type="button" onclick="copyPhotoImage(this, ${d.id})" aria-label="${copyName}" data-tip="${copyName}" data-tip-sub="채팅·문서·글에 바로 붙여넣을 수 있습니다">${copySvg()}</button>`;
@@ -11531,7 +11550,7 @@
         + iconBtn('📂', '폴더 이동', "viewerFileAction(this, 'move')", '같은 저장장치 안의 다른 폴더로 옮깁니다') : '')
       + (hasFile ? iconBtn('🗑', '삭제', "viewerFileAction(this, 'delete')", '파일을 정리함으로 옮깁니다 (되돌릴 수 있음)', 'danger') : '');
     const actions = `<div class="photo-viewer-actions">
-        <button type="button" id="photoViewerLike" class="photo-viewer-like${d.liked ? ' on' : ''}" onclick="toggleLike(${d.id})" aria-label="좋아요" data-tip="좋아요" aria-pressed="${d.liked ? 'true' : 'false'}">👍</button><button type="button" id="photoViewerDislike" class="photo-viewer-dislike${d.disliked ? ' on' : ''}" onclick="toggleDislike(${d.id})" aria-label="비추천" data-tip="비추천" aria-pressed="${d.disliked ? 'true' : 'false'}">👎</button>${adminVoteBtns}${copyBtn}${folderBtn}${dateBtn}<button type="button" id="photoViewerShare" onclick="openPhotoShare([${d.id}])" aria-label="텔레그램으로 보내기" data-tip="텔레그램으로 보내기"${d.sensitive ? ' style="display:none;"' : ''}>📤</button><button type="button" id="photoViewerHistory" onclick="closePhotoViewer(); historyTab.add({ date: '${shotDate || ''}', photo: { id: ${d.id}, rotation: ${d.rotation || 0} } })" aria-label="History에 등록" data-tip="History에 등록" data-tip-sub="이 사진을 대표사진으로 가족 연표에 등록"${d.sensitive ? ' style="display:none;"' : ''}>📍</button>${adminBtns}</div>`;
+        <button type="button" id="photoViewerLike" class="photo-viewer-like${d.liked ? ' on' : ''}" onclick="toggleLike(${d.id})" aria-label="좋아요" data-tip="좋아요" aria-pressed="${d.liked ? 'true' : 'false'}">👍</button><button type="button" id="photoViewerDislike" class="photo-viewer-dislike${d.disliked ? ' on' : ''}" onclick="toggleDislike(${d.id})" aria-label="비추천" data-tip="비추천" aria-pressed="${d.disliked ? 'true' : 'false'}">👎</button>${adminVoteBtns}${copyBtn}${folderBtn}${dateBtn}${downloadBtn}${exportBtn}<button type="button" id="photoViewerShare" onclick="openPhotoShare([${d.id}])" aria-label="텔레그램으로 보내기" data-tip="✈️ 텔레그램으로 보내기"${d.sensitive ? ' style="display:none;"' : ''}>✈️</button><button type="button" id="photoViewerHistory" onclick="closePhotoViewer(); historyTab.add({ date: '${shotDate || ''}', photo: { id: ${d.id}, rotation: ${d.rotation || 0} } })" aria-label="History에 등록" data-tip="History에 등록" data-tip-sub="이 사진을 대표사진으로 가족 연표에 등록"${d.sensitive ? ' style="display:none;"' : ''}>📍</button>${adminBtns}</div>`;
     photoState.liked = photoState.liked || {};
     photoState.liked[d.id] = !!d.liked;
     photoState.disliked = photoState.disliked || {};
@@ -15375,6 +15394,174 @@
     photoState.tags = null;
     if (document.getElementById('tab-day').classList.contains('active')) { renderDayPhotos(true); loadDayHiddenStatus(); }
     else { reloadPhotos(); }
+  }
+
+  // ---- 사진 내려받기 · 스마트폰 내보내기(공유 시트) ----
+  // 모든 로그인 사용자가 볼 수 있는 사진만 내려받습니다 — 민감·숨김·허용 태그 제한은 서버가 다시 검사합니다
+  // (원본 매체가 꺼져 있거나 볼 수 없는 사진이면 404). 텔레그램 보내기(✈️, 관리자)와는 별개 기능입니다.
+  const PHOTO_SHARE_FILE_MAX = 10;   // 스마트폰 공유 시트로 한 번에 내보낼 수 있는 최대 장수
+
+  function photoDownloadUrl(id) {
+    return `/api/photos/${id}/download${photoSensitiveOn() ? '?show_sensitive=1' : ''}`;
+  }
+
+  // 스마트폰(iOS Safari · Android Chrome)이 파일 공유 시트(navigator.share({files}))를 지원하는지
+  function photoShareFilesSupported() {
+    try {
+      if (typeof navigator === 'undefined' || !navigator.share || !navigator.canShare) return false;
+      const probe = new File(['probe'], 'probe.txt', { type: 'text/plain' });
+      return !!navigator.canShare({ files: [probe] });
+    } catch (e) { return false; }
+  }
+
+  // 하단에 잠깐 떠오르는 안내 (알림창 대신)
+  function showPhotoToast(msg, ms = 2200) {
+    let el = document.getElementById('photoToast');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'photoToast';
+      el.className = 'photo-toast';
+      el.setAttribute('role', 'status');
+      el.setAttribute('aria-live', 'polite');
+      document.body.appendChild(el);
+    }
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(showPhotoToast._t);
+    showPhotoToast._t = setTimeout(() => el.classList.remove('show'), ms);
+  }
+
+  // 서버가 준 Content-Disposition 에서 파일 이름을 꺼냅니다 (RFC 5987 filename* 우선, 없으면 filename)
+  function photoFilenameFromDisposition(header, fallback) {
+    if (header) {
+      const star = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(header);
+      if (star) { try { return decodeURIComponent(star[1].trim().replace(/^"|"$/g, '')); } catch (e) {} }
+      const plain = /filename\s*=\s*"?([^";]+)"?/i.exec(header);
+      if (plain && plain[1].trim()) return plain[1].trim();
+    }
+    return fallback;
+  }
+
+  function triggerPhotoBlobDownload(blob, name) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  }
+
+  // 고른 사진 내려받기: 1장은 원본 파일, 2장 이상은 ZIP (최대 50장, 진행 중 버튼 비활성 + 토스트)
+  async function downloadPhotos(ids, btn) {
+    ids = [...new Set(ids || [])].map(Number).filter((n) => Number.isFinite(n));
+    if (!ids.length) { alert('내려받을 사진을 먼저 선택하세요.'); return; }
+    const sens = photoSensitiveOn() ? '?show_sensitive=1' : '';
+    if (ids.length === 1) {
+      // 먼저 HEAD 로 받을 수 있는지 확인(볼 수 없는 사진·원본 매체 꺼짐은 404)한 뒤
+      // Content-Disposition: attachment 응답을 링크로 열어 브라우저가 페이지를 떠나지 않고 원본(큰 동영상도)을 바로 저장합니다
+      const url = `/api/photos/${ids[0]}/download${sens}`;
+      if (btn) btn.disabled = true;
+      try {
+        const head = await fetch(url, { method: 'HEAD' });
+        if (!head.ok) {
+          let msg = String(head.status);
+          try { msg = (await (await fetch(url)).json()).error || msg; } catch (e) {}
+          throw new Error(msg);
+        }
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = photoFilenameFromDisposition(head.headers.get('Content-Disposition'), '');
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        showPhotoToast('⬇️ 원본 파일을 내려받는 중…');
+      } catch (e) {
+        alert('❌ 다운로드 실패: ' + ((e && e.message) || e));
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+      return;
+    }
+    if (ids.length > 50) { alert('한 번에 50장까지 내려받을 수 있습니다.\n선택을 줄여 다시 시도해 주세요.'); return; }
+    if (btn) btn.disabled = true;
+    showPhotoToast(`⬇️ ${ids.length}장을 ZIP으로 만드는 중…`, 60000);
+    try {
+      const resp = await fetch(`/api/photos/download-zip${sens}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids }),
+      });
+      if (!resp.ok) {
+        let msg = String(resp.status);
+        try { msg = (await resp.json()).error || msg; } catch (e) {}
+        throw new Error(msg);
+      }
+      const blob = await resp.blob();
+      const name = photoFilenameFromDisposition(resp.headers.get('Content-Disposition'), `photos-${ids.length}.zip`);
+      triggerPhotoBlobDownload(blob, name);
+      showPhotoToast(`⬇️ ${ids.length}장 다운로드 완료`);
+    } catch (e) {
+      alert('❌ 다운로드 실패: ' + ((e && e.message) || e));
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function downloadSelectedPhotos() {
+    downloadPhotos([...photoState.selected], document.getElementById('photoSelDownload'));
+  }
+
+  function downloadViewerPhoto(id, btn) {
+    downloadPhotos([id], btn);
+  }
+
+  // 스마트폰 공유 시트로 내보내기 — iOS Safari · Android Chrome 의 navigator.share({files})
+  // 지원하지 않으면 다운로드로 안내하고, 사용자가 공유 시트를 닫은 AbortError 는 조용히 무시합니다.
+  async function exportPhotos(ids) {
+    ids = [...new Set(ids || [])].map(Number).filter((n) => Number.isFinite(n));
+    if (!ids.length) { alert('내보낼 사진을 먼저 선택하세요.'); return; }
+    if (!photoShareFilesSupported()) {
+      alert('이 브라우저는 스마트폰 공유 시트 내보내기를 지원하지 않습니다.\n⬇️ 다운로드로 받아 주세요.');
+      return;
+    }
+    if (ids.length > PHOTO_SHARE_FILE_MAX) {
+      alert(`스마트폰 공유 시트는 한 번에 ${PHOTO_SHARE_FILE_MAX}장까지 내보낼 수 있습니다.\n고른 ${ids.length}장은 ⬇️ 다운로드(ZIP)로 받아 주세요.`);
+      return;
+    }
+    showPhotoToast(`📤 ${ids.length}장을 내보내는 중…`, 60000);
+    try {
+      const files = [];
+      for (const id of ids) {
+        const resp = await fetch(photoDownloadUrl(id));
+        if (!resp.ok) {
+          let msg = String(resp.status);
+          try { msg = (await resp.json()).error || msg; } catch (e) {}
+          throw new Error(msg);
+        }
+        const blob = await resp.blob();
+        const name = photoFilenameFromDisposition(resp.headers.get('Content-Disposition'), `photo_${id}.jpg`);
+        files.push(new File([blob], name, { type: blob.type || 'application/octet-stream' }));
+      }
+      if (!navigator.canShare({ files })) {
+        alert('이 사진들은 이 기기의 공유 시트로 보낼 수 없습니다.\n⬇️ 다운로드로 받아 주세요.');
+        return;
+      }
+      await navigator.share({ files });
+      showPhotoToast('📤 공유 시트로 내보냈어요');
+    } catch (e) {
+      if (e && e.name === 'AbortError') return;   // 사용자가 공유 시트를 닫음 — 조용히 무시
+      alert('❌ 내보내기 실패: ' + ((e && e.message) || e) + '\n⬇️ 다운로드로 받아 주세요.');
+    }
+  }
+
+  function exportSelectedPhotos() {
+    exportPhotos([...photoState.selected]);
+  }
+
+  function exportViewerPhoto(id) {
+    exportPhotos([id]);
   }
 
   // ---- 텔레그램으로 보내기 (관리자): 봇에게 /start 를 보낸 사람·단톡방만 받을 수 있습니다
