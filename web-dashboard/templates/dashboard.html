@@ -767,6 +767,13 @@
     .photo-faces-assign button:disabled { opacity: 0.5; cursor: not-allowed; }
     .photo-faces-nolabel { font-size: 11px; padding: 3px 8px; background: #fff; color: #64748b; border: 1px solid #cbd5e1; border-radius: 6px; cursor: pointer; }
     .photo-faces-nolabel:disabled { opacity: 0.5; cursor: not-allowed; }
+    /* 인물 라벨링 제자리 제거: 누른 카드 한 장만 부드럽게 사라지고 목록·스크롤은 그대로 */
+    .photo-faces-card, .photo-faces-person { transition: opacity .16s ease, transform .16s ease; }
+    .photo-faces-card.face-card-leaving, .photo-faces-person.face-card-leaving { opacity: 0; transform: scale(.96); pointer-events: none; }
+    .photo-faces-person button.mini:disabled { opacity: 0.5; cursor: not-allowed; }
+    @media (prefers-reduced-motion: reduce) {
+      .photo-faces-card, .photo-faces-person { transition: none; }
+    }
     .photo-faces-aside { margin-top: 8px; font-size: 12px; color: #475569; }
     .photo-faces-aside summary { cursor: pointer; padding: 4px 0; }
     .photo-faces-people { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -13808,6 +13815,14 @@
     }
   }
 
+  function faceClusterEmptyHtml() {
+    const st = faceState.status;
+    if (st && !st.error && Number(st.face_count || 0) === 0) {
+      return '<p class="photo-faces-empty">아직 스캔된 얼굴이 없어요. 위의 🔍 얼굴 스캔을 눌러 얼굴을 먼저 찾아 주세요.</p>';
+    }
+    return '<p class="photo-faces-empty">이름 없는 얼굴 그룹이 없습니다. 🔄 자동 묶기를 누르면 비슷한 얼굴끼리 묶습니다.</p>';
+  }
+
   function renderFaceClusters() {
     const el = document.getElementById('photoFaceClusters');
     const meta = document.getElementById('photoFaceClustersMeta');
@@ -13815,12 +13830,7 @@
     const list = faceState.clusters || [];
     if (meta) meta.textContent = list.length ? `${list.length}개 그룹` : '';
     if (!list.length) {
-      const st = faceState.status;
-      if (st && !st.error && Number(st.face_count || 0) === 0) {
-        el.innerHTML = '<p class="photo-faces-empty">아직 스캔된 얼굴이 없어요. 위의 🔍 얼굴 스캔을 눌러 얼굴을 먼저 찾아 주세요.</p>';
-      } else {
-        el.innerHTML = '<p class="photo-faces-empty">이름 없는 얼굴 그룹이 없습니다. 🔄 자동 묶기를 누르면 비슷한 얼굴끼리 묶습니다.</p>';
-      }
+      el.innerHTML = faceClusterEmptyHtml();
       return;
     }
     el.innerHTML = list.map(faceClusterCardHtml).join('');
@@ -13896,39 +13906,262 @@
     renderFaceAside('photoFaceNoLabel', faceState.noLabelPeople || [], 'setFacePersonNoLabel', '↩ 되돌리기');
     if (meta) meta.textContent = list.length ? `${list.length}명` : '';
     if (!list.length) {
-      el.innerHTML = '<p class="photo-faces-empty">아직 등록된 사람이 없습니다. 위 미분류 얼굴 그룹에 이름을 붙여 보세요.</p>';
+      el.innerHTML = facePeopleEmptyHtml();
       return;
     }
     el.innerHTML = list.map(facePersonCardHtml).join('');
   }
 
+  function facePeopleEmptyHtml() {
+    return '<p class="photo-faces-empty">아직 등록된 사람이 없습니다. 위 미분류 얼굴 그룹에 이름을 붙여 보세요.</p>';
+  }
+
   // 숨긴 사람 · 라벨링 안 하는 사람: 접어 두고 되돌리기 버튼만 냅니다
+  function faceAsideItemHtml(p, action, label) {
+    const pid = Number(p.id);
+    const count = Number(p.count != null ? p.count : (p.photo_count || 0));
+    return `<div class="photo-faces-person" data-person="${pid}">${faceThumbsHtml(p.sample_face_ids, 1, 'person', pid)}
+      <b>${escapeHtml(p.name || '')}</b><span class="photo-faces-person-count">${count.toLocaleString()}장</span>
+      <button type="button" class="mini" onclick="${action}(this, ${pid}, false)">${label}</button></div>`;
+  }
+
   function renderFaceAside(id, list, action, label) {
     const box = document.getElementById(`${id}Box`);
     if (!box) return;
     box.hidden = !list.length;
-    document.getElementById(`${id}Count`).textContent = `${list.length}명`;
-    document.getElementById(id).innerHTML = list.map((p) => {
-      const pid = Number(p.id);
-      return `<div class="photo-faces-person" data-person="${pid}">${faceThumbsHtml(p.sample_face_ids, 1, 'person', pid)}
-        <b>${escapeHtml(p.name || '')}</b><span class="photo-faces-person-count">${Number(p.count || 0).toLocaleString()}장</span>
-        <button type="button" class="mini" onclick="${action}(this, ${pid}, false)">${label}</button></div>`;
-    }).join('');
+    const countEl = document.getElementById(`${id}Count`);
+    if (countEl) countEl.textContent = `${list.length}명`;
+    const el = document.getElementById(id);
+    if (el) el.innerHTML = list.map((p) => faceAsideItemHtml(p, action, label)).join('');
   }
 
-  async function sendFaceChange(btn, url, method, body, why) {
-    btn.disabled = true;
+  // ---- 제자리(in-place) 갱신: 라벨링 안 함 · 숨기기는 그 카드 한 장만 옮기고 숫자만 맞춥니다 ----
+  // 목록 전체를 다시 불러오면(loadFace*) '불러오는 중…' 으로 비었다가 다시 그려져 스크롤이 튀고
+  // 다른 카드들의 얼굴 사진까지 다시 로드됩니다. 그래서 카드 한 장만 부드럽게 빼고 캐시·숫자만 고칩니다.
+  const FACE_CARD_LEAVE_MS = 160;
+
+  const FACE_ASIDE_CFG = {
+    photoFaceHidden: { key: 'hiddenPeople', action: 'setFacePersonHidden', label: '👁 숨김 해제' },
+    photoFaceNoLabel: { key: 'noLabelPeople', action: 'setFacePersonNoLabel', label: '↩ 되돌리기' },
+  };
+
+  function faceRemoveCardInPlace(el, done) {
+    if (!el || !el.parentNode) { if (done) done(); return; }
+    if (el.classList) el.classList.add('face-card-leaving');
+    setTimeout(() => {
+      if (el.parentNode) el.parentNode.removeChild(el);
+      if (done) done();
+    }, FACE_CARD_LEAVE_MS);
+  }
+
+  // 카드가 하나도 남지 않았을 때만 빈 상태 안내로 바꿉니다 (남은 카드가 있으면 innerHTML 을 건드리지 않음)
+  function faceSyncEmpty(containerId) {
+    const el = document.getElementById(containerId);
+    if (!el) return;
+    if (containerId === 'photoFaceClusters') {
+      if ((faceState.clusters || []).length || el.querySelector('.photo-faces-card')) return;
+      el.innerHTML = faceClusterEmptyHtml();
+    } else if (containerId === 'photoFacePeople') {
+      if ((faceState.people || []).length || el.querySelector('.photo-faces-person')) return;
+      el.innerHTML = facePeopleEmptyHtml();
+    }
+  }
+
+  function faceUpdateClusterMeta() {
+    const meta = document.getElementById('photoFaceClustersMeta');
+    if (meta) meta.textContent = (faceState.clusters || []).length ? `${faceState.clusters.length}개 그룹` : '';
+  }
+
+  function faceUpdatePeopleMeta() {
+    const meta = document.getElementById('photoFacePeopleMeta');
+    if (meta) meta.textContent = (faceState.people || []).length ? `${faceState.people.length}명` : '';
+  }
+
+  function faceUpdateAside(id) {
+    const cfg = FACE_ASIDE_CFG[id];
+    if (!cfg) return;
+    const list = faceState[cfg.key] || [];
+    const countEl = document.getElementById(`${id}Count`);
+    if (countEl) countEl.textContent = `${list.length}명`;
+    const box = document.getElementById(`${id}Box`);
+    if (box) box.hidden = !list.length;
+  }
+
+  // 한 사람을 '숨긴 사람' · '라벨링 안 하는 사람' 접이식 목록에 한 줄만 덧붙입니다 (목록 전체를 다시 그리지 않음)
+  function faceAppendAsideItem(id, person) {
+    const cfg = FACE_ASIDE_CFG[id];
+    if (!cfg) return;
+    const el = document.getElementById(id);
+    const pid = Number(person.id);
+    if (el && !el.querySelector(`.photo-faces-person[data-person="${pid}"]`)) {
+      el.insertAdjacentHTML('beforeend', faceAsideItemHtml(person, cfg.action, cfg.label));
+    }
+    faceUpdateAside(id);
+  }
+
+  // 상태 막대 숫자(얼굴 · 분류함 · 미분류 그룹 · 등록 인물)에 ±만큼 반영하고 글자만 다시 씁니다
+  function faceApplyStatDelta(delta) {
+    const st = faceState.status;
+    if (!st || st.error) return;
+    Object.keys(delta || {}).forEach((k) => {
+      st[k] = Math.max(0, Number(st[k] || 0) + Number(delta[k] || 0));
+    });
+    renderFaceStatus();
+  }
+
+  function faceClusterPhotoCount(c) {
+    return Number(c && c.photo_count != null ? c.photo_count : (c && c.count != null ? c.count : 0)) || 0;
+  }
+
+  function faceSortClusters(list) {
+    return list.sort((a, b) => (faceClusterPhotoCount(b) - faceClusterPhotoCount(a))
+      || (Number(b.face_count || 0) - Number(a.face_count || 0))
+      || (Number(a.cluster_id) - Number(b.cluster_id)));
+  }
+
+  function faceSortPeople(list) {
+    return list.sort((a, b) => (faceClusterPhotoCount(b) - faceClusterPhotoCount(a))
+      || (Number(b.face_count || 0) - Number(a.face_count || 0))
+      || String(a.name || '').localeCompare(String(b.name || '')));
+  }
+
+  // 되돌리기로 다시 살아난 그룹 카드 한 장을 순서 자리에 끼워 넣습니다
+  function faceInsertClusterCard(cluster) {
+    const el = document.getElementById('photoFaceClusters');
+    if (!el) return;
+    const sorted = faceSortClusters(faceState.clusters || []);
+    const pos = sorted.findIndex((c) => Number(c.cluster_id) === Number(cluster.cluster_id));
+    const empty = el.querySelector('.photo-faces-empty');
+    if (empty) empty.remove();
+    const cards = [...el.querySelectorAll('.photo-faces-card')];
+    const html = faceClusterCardHtml(cluster);
+    if (pos >= 0 && cards[pos]) cards[pos].insertAdjacentHTML('beforebegin', html);
+    else el.insertAdjacentHTML('beforeend', html);
+    faceUpdateClusterMeta();
+  }
+
+  // 되돌리기로 등록된 사람 목록에 돌아온 카드 한 장을 순서 자리에 끼워 넣습니다
+  function faceInsertPersonCard(person) {
+    const el = document.getElementById('photoFacePeople');
+    if (!el) return;
+    const sorted = faceSortPeople(faceState.people || []);
+    const pos = sorted.findIndex((p) => Number(p.id) === Number(person.id));
+    const empty = el.querySelector('.photo-faces-empty');
+    if (empty) empty.remove();
+    const cards = [...el.querySelectorAll('.photo-faces-person')];
+    const html = facePersonCardHtml(person);
+    if (pos >= 0 && cards[pos]) cards[pos].insertAdjacentHTML('beforebegin', html);
+    else el.insertAdjacentHTML('beforeend', html);
+    faceUpdatePeopleMeta();
+  }
+
+  // 🚷 미분류 얼굴 그룹 → 라벨링 안 함: 그 카드만 치우고 미분류 그룹·얼굴 숫자와 '라벨링 안 하는 사람' 목록만 맞춥니다
+  function faceApplyClusterNoLabel(cid, data) {
+    const id = Number(cid);
+    const list = faceState.clusters || [];
+    const idx = list.findIndex((c) => Number(c.cluster_id) === id);
+    const cluster = idx >= 0 ? list.splice(idx, 1)[0] : null;
+    const moved = Number(data && data.updated != null ? data.updated : (cluster ? cluster.face_count : 0)) || 0;
+    const pid = Number(data && data.person_id) || 0;
+    const photos = Number(data && data.photo_count != null ? data.photo_count : faceClusterPhotoCount(cluster)) || 0;
+    const card = document.querySelector(`#photoFaceClusters .photo-faces-card[data-cluster="${id}"]`);
+    faceRemoveCardInPlace(card, () => faceSyncEmpty('photoFaceClusters'));
+    faceUpdateClusterMeta();
+    faceApplyStatDelta({ cluster_count: -1, unassigned_count: -moved, labeled_count: moved });
+    if (pid) {
+      const person = {
+        id: pid, person_id: pid, name: `라벨링 안 함 #${pid}`, count: photos, photo_count: photos,
+        face_count: moved, sample_face_ids: (cluster && cluster.sample_face_ids) || [],
+      };
+      faceState.noLabelPeople = faceState.noLabelPeople || [];
+      if (!faceState.noLabelPeople.some((p) => Number(p.id) === pid)) faceState.noLabelPeople.push(person);
+      faceAppendAsideItem('photoFaceNoLabel', person);
+    }
+  }
+
+  // 🚷 등록된 사람 → 라벨링 안 함 / 되돌리기: 그 카드만 옮기고 숫자·캐시를 제자리에서 맞춥니다
+  function faceApplyPersonNoLabel(pid, noLabel, data) {
+    const id = Number(pid);
+    if (noLabel) {
+      const people = faceState.people || [];
+      const idx = people.findIndex((p) => Number(p.id) === id);
+      const person = idx >= 0 ? people.splice(idx, 1)[0] : facePersonInfo(id);
+      const card = document.querySelector(`#photoFacePeople .photo-faces-person[data-person="${id}"]`);
+      faceRemoveCardInPlace(card, () => faceSyncEmpty('photoFacePeople'));
+      faceState.noLabelPeople = faceState.noLabelPeople || [];
+      if (!faceState.noLabelPeople.some((p) => Number(p.id) === id)) faceState.noLabelPeople.push(person);
+      faceAppendAsideItem('photoFaceNoLabel', person);
+      faceUpdatePeopleMeta();
+      faceApplyStatDelta({ people_count: -1 });
+      return;
+    }
+    // 되돌리기: '라벨링 안 하는 사람' 에서 원래 자리로 (이름 없이 제외했던 그룹은 미분류 그룹으로, 실제 사람은 등록된 사람으로)
+    const noLabelList = faceState.noLabelPeople || [];
+    const nidx = noLabelList.findIndex((p) => Number(p.id) === id);
+    const person = nidx >= 0 ? noLabelList.splice(nidx, 1)[0] : facePersonInfo(id);
+    const asideCard = document.querySelector(`#photoFaceNoLabel .photo-faces-person[data-person="${id}"]`);
+    faceRemoveCardInPlace(asideCard, () => faceUpdateAside('photoFaceNoLabel'));
+    const newCid = data && data.cluster_id != null ? Number(data.cluster_id) : 0;
+    if (newCid) {
+      // 이름 없이 제외했던 그룹은 되돌리면 미분류 얼굴 그룹으로 돌아옵니다
+      const faces = Number(person.face_count != null ? person.face_count : (data.photo_count || 0)) || 0;
+      const photos = Number(data.photo_count != null ? data.photo_count : faceClusterPhotoCount(person)) || 0;
+      const cluster = { cluster_id: newCid, count: photos, photo_count: photos, face_count: faces,
+        sample_face_ids: person.sample_face_ids || [] };
+      faceState.clusters = faceState.clusters || [];
+      faceState.clusters.push(cluster);
+      faceInsertClusterCard(cluster);
+      faceApplyStatDelta({ cluster_count: 1, unassigned_count: faces, labeled_count: -faces });
+    } else {
+      faceState.people = faceState.people || [];
+      faceState.people.push(person);
+      faceInsertPersonCard(person);
+      faceApplyStatDelta({ people_count: 1 });
+    }
+  }
+
+  // 🙈 사람 숨기기 / 숨김 해제도 같은 방식으로 접이식 목록과 등록된 사람 사이를 옮깁니다
+  function faceApplyPersonHidden(pid, hidden, data) {
+    const id = Number(pid);
+    if (hidden) {
+      const people = faceState.people || [];
+      const idx = people.findIndex((p) => Number(p.id) === id);
+      const person = idx >= 0 ? people.splice(idx, 1)[0] : facePersonInfo(id);
+      const card = document.querySelector(`#photoFacePeople .photo-faces-person[data-person="${id}"]`);
+      faceRemoveCardInPlace(card, () => faceSyncEmpty('photoFacePeople'));
+      faceState.hiddenPeople = faceState.hiddenPeople || [];
+      if (!faceState.hiddenPeople.some((p) => Number(p.id) === id)) faceState.hiddenPeople.push(person);
+      faceAppendAsideItem('photoFaceHidden', person);
+      faceUpdatePeopleMeta();
+      faceApplyStatDelta({ people_count: -1 });
+      return;
+    }
+    const hiddenList = faceState.hiddenPeople || [];
+    const idx = hiddenList.findIndex((p) => Number(p.id) === id);
+    const person = idx >= 0 ? hiddenList.splice(idx, 1)[0] : facePersonInfo(id);
+    const asideCard = document.querySelector(`#photoFaceHidden .photo-faces-person[data-person="${id}"]`);
+    faceRemoveCardInPlace(asideCard, () => faceUpdateAside('photoFaceHidden'));
+    faceState.people = faceState.people || [];
+    faceState.people.push(person);
+    faceInsertPersonCard(person);
+    faceUpdatePeopleMeta();
+    faceApplyStatDelta({ people_count: 1 });
+  }
+
+  // 얼굴 변경 API 호출 공통: 누른 버튼만 잠그고, 성공하면 onDone(data) 로 그 자리에서 반영합니다 (목록 전체 리로드 없음)
+  async function sendFaceChange(btn, url, method, body, why, onDone) {
+    if (btn) btn.disabled = true;
     try {
       const { resp, data } = await adminSend(url, {
         method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
       }, why);
       if (!resp.ok) throw new Error(data.error || resp.status);
-      await Promise.all([loadFaceStatus(), loadFaceClusters(), loadFacePeople()]);
-      loadPhotoFacets();
-      if (photoState.initialized) reloadPhotos();
+      if (onDone) onDone(data || {});
+      return true;
     } catch (e) {
+      if (btn) btn.disabled = false;
       alert('❌ ' + e.message);
-      btn.disabled = false;
+      return false;
     }
   }
 
@@ -13942,17 +14175,20 @@
     const n = Number(p.count || 0).toLocaleString();
     if (hidden && !confirm(`'${p.name}' 님과 이 사람이 나온 사진 ${n}장을 숨길까요?\n\n다른 사람과 함께 찍은 사진도 같이 숨겨지고, 앞으로 이 사람으로 인식되는 새 사진도 숨겨집니다.\n'🙈 숨긴 사람'에서 되돌릴 수 있습니다.`)) return;
     if (!hidden && !confirm(`'${p.name}' 님의 숨김을 해제할까요?\n이 사람 때문에 숨겨진 사진이 다시 보입니다. 직접 숨긴 사진은 그대로 둡니다.`)) return;
-    sendFaceChange(btn, `/api/faces/people/${pid}`, 'PATCH', { hidden }, '사람을 숨기려면 관리자 로그인이 필요합니다.');
+    sendFaceChange(btn, `/api/faces/people/${pid}`, 'PATCH', { hidden }, '사람을 숨기려면 관리자 로그인이 필요합니다.',
+      (data) => faceApplyPersonHidden(pid, hidden, data));
   }
 
   function setFacePersonNoLabel(btn, pid, noLabel) {
     const p = facePersonInfo(pid);
     if (noLabel && !confirm(`'${p.name}' 님을 라벨링하지 않을까요?\n\n사진에서 이름 태그를 떼고 앞으로도 붙이지 않습니다. 사진은 그대로 보입니다.\n'🚷 라벨링 안 하는 사람'에서 되돌릴 수 있습니다.`)) return;
-    sendFaceChange(btn, `/api/faces/people/${pid}`, 'PATCH', { no_label: noLabel }, '라벨링 설정을 바꾸려면 관리자 로그인이 필요합니다.');
+    sendFaceChange(btn, `/api/faces/people/${pid}`, 'PATCH', { no_label: noLabel }, '라벨링 설정을 바꾸려면 관리자 로그인이 필요합니다.',
+      (data) => faceApplyPersonNoLabel(pid, noLabel, data));
   }
 
   function excludeFaceCluster(btn, cid) {
-    sendFaceChange(btn, `/api/faces/clusters/${cid}/no-label`, 'POST', {}, '라벨링에서 빼려면 관리자 로그인이 필요합니다.');
+    sendFaceChange(btn, `/api/faces/clusters/${cid}/no-label`, 'POST', {}, '라벨링에서 빼려면 관리자 로그인이 필요합니다.',
+      (data) => faceApplyClusterNoLabel(cid, data));
   }
 
   function openFacePersonPhotos(name) {
