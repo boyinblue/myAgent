@@ -238,10 +238,10 @@ class ParallelScanTest(_ParallelScanBase):
         engine = self.use_local_engine(FakeLocalEngine(barrier=barrier))
         real_store = pf.store_detected_faces
 
-        def spy_store(conn_, sha, faces_, auto_match_threshold=pf.AUTO_MATCH_THRESHOLD):
+        def spy_store(conn_, sha, faces_, auto_match_threshold=pf.AUTO_MATCH_THRESHOLD, rotation=0):
             store_idents.append(threading.get_ident())
             store_shas.append(sha)
-            return real_store(conn_, sha, faces_, auto_match_threshold=auto_match_threshold)
+            return real_store(conn_, sha, faces_, auto_match_threshold=auto_match_threshold, rotation=rotation)
 
         with mock.patch.object(pf, "store_detected_faces", side_effect=spy_store):
             res, logs, events = self.scan(detect_fn=detect_fn, concurrency=1)

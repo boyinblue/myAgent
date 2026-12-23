@@ -12453,6 +12453,10 @@
     } else {
       showViewerImage(id, data.rotation);
     }
+    // 뷰어의 얼굴 호버 박스는 서버가 함께 돌려 저장한 새 bbox 로 다시 받아 옵니다 (예전 박스가 남지 않게)
+    if (viewerOpen && viewed && viewed.media_type !== 'video' && photoState.admin) {
+      loadViewerFaces(id, photoState.viewerToken);
+    }
     // 목록 카드·하루짌 보기 날짜 카드의 그 사진 썸네일만 즉시 바꿉니다 (전체 재로딩 없음)
     const bust = `&v=${Date.now()}`;
     document.querySelectorAll(`.photo-cell[data-id="${id}"] img`).forEach((img) => { img.src = photoImgUrl(id, 's', data.rotation) + bust; });

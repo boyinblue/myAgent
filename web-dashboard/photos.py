@@ -32,6 +32,7 @@ from flask import Blueprint, Response, has_request_context, jsonify, request, se
 
 import photo_ai
 import photo_burst
+import photo_faces as pf
 import photo_share
 import photo_stt
 import photo_dedupe
@@ -3233,7 +3234,10 @@ def api_photo_rotate(photo_id):
                 """INSERT INTO photo_flags (sha256, rotation, updated_at) VALUES (?, ?, ?)
                    ON CONFLICT(sha256) DO UPDATE SET rotation = excluded.rotation, updated_at = excluded.updated_at""",
                 (row["sha256"], rotation, datetime.now(timezone.utc).isoformat(timespec="seconds")))
-            pix.record_photo_history(conn, photo_id, "rotated", actor="관리자", detail=detail)
+            # 얼굴 박스(photo_faces.bbox)는 검출 당시 보이던 방향 기준이므로 사진과 같은 방향으로 함께 돌립니다
+            rotated_faces = pf.rotate_face_boxes(conn, row["sha256"], degrees)
+            note = detail + (f" · 얼굴 박스 {rotated_faces}개 함께 회전" if rotated_faces else "")
+            pix.record_photo_history(conn, photo_id, "rotated", actor="관리자", detail=note)
             conn.commit()
 
         with_db_retry(conn, write_rotation, immediate=True)

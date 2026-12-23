@@ -786,6 +786,59 @@ def _extract_bbox(face):
     return x, y, w, h
 
 
+def rotate_bbox_cw(x, y, w, h, degrees):
+    """정규화 bbox (x, y, w, h) 를 사진을 시계 방향으로 degrees 만큼 돌렸을 때의 좌표로 옮깁니다.
+
+    대시보드 보기 회전(photo_flags.rotation)과 같은 방향(시계)입니다: rotation 이 k 이면
+    prepare_image/make_thumbnail 이 img.rotate(-k) 로 시계 방향 k° 돌립니다.
+      90°  (시계):  (1 - y - h, x, h, w)
+      180°:        (1 - x - w, 1 - y - h, w, h)
+      270° (반시계 90°): (y, 1 - x - w, h, w)
+    """
+    deg = int(degrees) % 360
+    if deg == 0:
+        nx, ny, nw, nh = x, y, w, h
+    elif deg == 90:
+        nx, ny, nw, nh = 1.0 - y - h, x, h, w
+    elif deg == 180:
+        nx, ny, nw, nh = 1.0 - x - w, 1.0 - y - h, w, h
+    elif deg == 270:
+        nx, ny, nw, nh = y, 1.0 - x - w, h, w
+    else:
+        raise ValueError("degrees 는 90° 단위여야 합니다: %r" % (degrees,))
+    # 소수 오차·테두리 넘침을 정리하고 photo_faces 저장 정밀도(소수 6자리)에 맞춥니다
+    nx = round(min(max(nx, 0.0), 1.0), 6)
+    ny = round(min(max(ny, 0.0), 1.0), 6)
+    nw = round(min(max(nw, 0.0), 1.0 - nx), 6)
+    nh = round(min(max(nh, 0.0), 1.0 - ny), 6)
+    return nx, ny, nw, nh
+
+
+def rotate_face_boxes(conn, sha256, degrees):
+    """사진(sha256)을 시계 방향 degrees 만큼 더 돌릴 때 그 사진의 photo_faces bbox 를 함께 돌립니다.
+
+    photo_faces 의 bbox 는 검출 당시 사진이 보이던 방향(EXIF 회전 + 그때의 보기 회전) 기준
+    정규화 좌표입니다. 사진을 돌릴 때 bbox 도 같이 돌려야 뷰어의 얼굴 박스, 얼굴 크롭,
+    다시 스캔 때 ignored/cluster_excluded 박스와의 IoU 비교가 모두 같은 방향을 봅니다.
+    무시(ignored)·제외(cluster_excluded) 얼굴도 자리를 지켜야 하므로 모두 돌립니다.
+    트랜잭션 커밋은 부르는 쪽이 합니다. 돌린 얼굴 수를 돌려줍니다.
+    """
+    deg = int(degrees) % 360
+    if deg == 0:
+        return 0
+    rows = conn.execute(
+        "SELECT id, bbox_x, bbox_y, bbox_w, bbox_h FROM photo_faces WHERE sha256 = ?", (sha256,)).fetchall()
+    if not rows:
+        return 0
+    now = pix.now_iso()
+    for r in rows:
+        nx, ny, nw, nh = rotate_bbox_cw(float(r[1]), float(r[2]), float(r[3]), float(r[4]), deg)
+        conn.execute(
+            "UPDATE photo_faces SET bbox_x = ?, bbox_y = ?, bbox_w = ?, bbox_h = ?, updated_at = ? WHERE id = ?",
+            (nx, ny, nw, nh, now, int(r[0])))
+    return len(rows)
+
+
 def _bbox_iou(a, b):
     """두 정규화 bbox (x, y, w, h) 의 IoU (0..1)."""
     ax, ay, aw, ah = a
@@ -868,8 +921,10 @@ def _get_or_create_person(conn, name):
     return int(cur.lastrowid), True
 
 
-def store_detected_faces(conn, sha256, faces, auto_match_threshold=AUTO_MATCH_THRESHOLD):
+def store_detected_faces(conn, sha256, faces, auto_match_threshold=AUTO_MATCH_THRESHOLD, rotation=0):
     """한 사진(sha256)의 얼굴 검출 결과를 photo_faces 에 저장합니다.
+    rotation: 검출에 쓴 보기 회전(photo_ai.prepare_image 에 넘긴 시계 방향 각도). 저장 시점의
+    photo_flags.rotation 과 다르면(검출 중에 사진을 돌린 경우) bbox 를 그 차이만큼 돌려 저장합니다.
 
     - 이 사진에 있던 source='auto' 얼굴은 새 결과로 바꿉니다. 사람이 직접 붙인 source='manual' 얼굴은 그대로 둡니다.
     - 각 얼굴을 이미 이름 붙인 사람들의 모든 임베딩과 비교해, 가장 닮은 사람과의 코사인 유사도가
@@ -893,11 +948,17 @@ def store_detected_faces(conn, sha256, faces, auto_match_threshold=AUTO_MATCH_TH
         "SELECT bbox_x, bbox_y, bbox_w, bbox_h FROM photo_faces "
         "WHERE sha256 = ? AND COALESCE(cluster_excluded, 0) = 1 AND COALESCE(ignored, 0) = 0", (sha256,))]
     people_vecs = _load_people_embeddings(conn)
+    # 검출에 쓴 회전과 지금 보기 회전이 다르면(검출 도중 사진을 돌린 경우) bbox 를 지금 방향으로 돌립니다
+    rot_row = conn.execute("SELECT COALESCE(rotation, 0) FROM photo_flags WHERE sha256 = ?", (sha256,)).fetchone()
+    current_rotation = int(rot_row[0] or 0) if rot_row else 0
+    rotation_delta = (current_rotation - int(rotation or 0)) % 360
     prepared = []
     for face in faces or []:
         if not isinstance(face, dict):
             continue
         x, y, w, h = _extract_bbox(face)
+        if rotation_delta:
+            x, y, w, h = rotate_bbox_cw(x, y, w, h, rotation_delta)
         if any(_bbox_iou((x, y, w, h), box) >= IGNORED_FACE_IOU for box in ignored_boxes):
             continue   # 사용자가 '얼굴 아님'으로 지운 자리 — 다시 넣지 않습니다
         if any(_bbox_iou((x, y, w, h), box) >= IGNORED_FACE_IOU for box in excluded_boxes):
@@ -1872,7 +1933,8 @@ def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
         """메인 스레드: 검출 결과를 DB 에 저장하고 zero_face 상태를 맞춥니다."""
         nonlocal streak
         faces = (result or {}).get("faces") or []
-        res = store_detected_faces(conn, r["sha256"], faces, auto_match_threshold=auto_match_threshold)
+        res = store_detected_faces(conn, r["sha256"], faces, auto_match_threshold=auto_match_threshold,
+                                   rotation=int(r["rotation"] or 0))
         _record_face_scan_history(conn, r["sha256"], res.get("stored"), res.get("matched"),
                                   engine or stats["engine"] or engine_mode)
         stats["scanned"] += 1
@@ -2509,7 +2571,8 @@ def rescan_photo(conn, pcfg, ai_cfg, photo_id, max_side=FACE_MAX_SIDE,
             else:
                 raise
     faces = (result or {}).get("faces") or []
-    res = store_detected_faces(conn, row["sha256"], faces, auto_match_threshold=auto_match_threshold)
+    res = store_detected_faces(conn, row["sha256"], faces, auto_match_threshold=auto_match_threshold,
+                               rotation=int(row["rotation"] or 0))
     _record_face_scan_history(conn, row["sha256"], res.get("stored"), res.get("matched"), engine)
     # 얼굴이 없다고 기록해 둔 상태(zero_face)도 새 결과에 맞춥니다
     state = _load_scan_state()

@@ -132,9 +132,9 @@ class ScanFacesParallelTest(_Base):
 
         real_store = pf.store_detected_faces
 
-        def spy_store(c, sha, faces, auto_match_threshold=pf.AUTO_MATCH_THRESHOLD):
+        def spy_store(c, sha, faces, auto_match_threshold=pf.AUTO_MATCH_THRESHOLD, rotation=0):
             store_idents.append(threading.get_ident())
-            return real_store(c, sha, faces, auto_match_threshold=auto_match_threshold)
+            return real_store(c, sha, faces, auto_match_threshold=auto_match_threshold, rotation=rotation)
 
         def progress(ev):
             progress_idents.append(threading.get_ident())
@@ -204,9 +204,9 @@ class ScanFacesParallelTest(_Base):
 
         real_store = pf.store_detected_faces
 
-        def spy_store(c, sha, faces, auto_match_threshold=pf.AUTO_MATCH_THRESHOLD):
+        def spy_store(c, sha, faces, auto_match_threshold=pf.AUTO_MATCH_THRESHOLD, rotation=0):
             store_idents.append(threading.get_ident())
-            return real_store(c, sha, faces, auto_match_threshold=auto_match_threshold)
+            return real_store(c, sha, faces, auto_match_threshold=auto_match_threshold, rotation=rotation)
 
         conn = pix.connect(self.db_path)
         conn.execute("PRAGMA busy_timeout = 60000")
