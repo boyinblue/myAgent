@@ -1165,6 +1165,8 @@ _UNIX_NAME_SEC = re.compile(r"(?<!\d)(1\d{9})(?!\d)")
 DATE_SOURCE_FILENAME = "filename"
 DATE_SOURCE_FILENAME_UNIX = "filename_unix"
 DATE_SOURCE_FILENAME_YYMMDD = "filename_yymmdd"
+DATE_SOURCE_FILENAME_MS = "filename_ms"
+DATE_ONLY_SOURCES = (DATE_SOURCE_FILENAME_MS, DATE_SOURCE_FILENAME_YYMMDD)   # 시각 없이 날짜만 쓰는 출처 — 원본 EXIF 에는 쓰지 않습니다
 _ISO6709 = re.compile(r"^([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)?")
 
 
@@ -1233,6 +1235,36 @@ def yymmdd_filename_date(name, now=None):
     if day > _yymmdd_ref_date(now) + timedelta(days=1):
         return None
     return day.isoformat()
+
+
+# 밀리초까지 붙은 이름: img_20230324180337012.jpg · 20201023144626975.jpg · KakaoTalk_20160425_104122847.jpg
+# 이 시각은 찍은 때가 아니라 편집·저장·전송한 때입니다. EXIF 가 남은 같은 형식 25장과 견주면 시각은 모두 3시간 이상
+# 늦었고 날짜는 23장이 같았습니다. 그래서 시각은 버리고 날짜만 촬영일로 씁니다.
+_NAME_DATETIME_MS = re.compile(r"(?<!\d)((?:19|20)\d{2})(\d{2})(\d{2})[-_]?(\d{2})(\d{2})(\d{2})\d{3}(?!\d)")
+
+
+def ms_filename_date(name, now=None):
+    """밀리초까지 붙은 파일 이름(YYYYMMDDHHMMSSmmm)의 날짜(YYYY-MM-DD). 시각은 돌려주지 않습니다.
+    달력·시계에 없는 값이거나 현재 날짜+1일보다 뒤(미래)면 None — 긴 숫자 ID 오인식을 막습니다."""
+    m = _NAME_DATETIME_MS.search(str(name or "").rsplit("/", 1)[-1].rsplit("\\", 1)[-1])
+    if not m:
+        return None
+    try:
+        day = datetime(*map(int, m.groups())).date()
+    except ValueError:
+        return None
+    if day > _yymmdd_ref_date(now) + timedelta(days=1):
+        return None
+    return day.isoformat()
+
+
+def date_only_from_filename(name, now=None):
+    """날짜만 믿을 수 있는 파일 이름의 (날짜, date_source). 밀리초 이름 → 앞자리 YYMMDD 순. 없으면 (None, None)."""
+    day = ms_filename_date(name, now=now)
+    if day:
+        return day, DATE_SOURCE_FILENAME_MS
+    day = yymmdd_filename_date(name, now=now)
+    return (day, DATE_SOURCE_FILENAME_YYMMDD) if day else (None, None)
 
 
 # ---------------------------------------------------------------- 촬영일 후보 추출 (AI 텍스트·파일명·폴더명)
@@ -1394,7 +1426,7 @@ def pick_date_candidate(source_texts, now=None):
 def filename_datetime_with_source(name, now=None):
     """파일 이름의 날짜·시각과 그 출처(date_source).
     우선순위: 이름의 날짜+시각(_NAME_DATETIME) → 'filename', 유닉스 타임스탬프 → 'filename_unix',
-    앞자리 YYMMDD(날짜만, 시각 없음) → 'filename_yymmdd'."""
+    밀리초까지 붙은 이름(날짜만) → 'filename_ms', 앞자리 YYMMDD(날짜만, 시각 없음) → 'filename_yymmdd'."""
     text = str(name or "")
     m = _NAME_DATETIME.search(text)
     if m:
@@ -1405,10 +1437,7 @@ def filename_datetime_with_source(name, now=None):
     value = unix_filename_datetime(text, now=now)
     if value:
         return value, DATE_SOURCE_FILENAME_UNIX
-    value = yymmdd_filename_date(text, now=now)
-    if value:
-        return value, DATE_SOURCE_FILENAME_YYMMDD
-    return None, None
+    return date_only_from_filename(text, now=now)
 
 
 def _name_datetime(name, now=None):
@@ -2052,11 +2081,11 @@ def sync_exif_change(conn, row, new_sha, size, mtime, ctime, taken_at):
 def _fill_exif_before_hash(path, ext, db_taken_at=None):
     """스캔 중 새 파일·바뀐 파일: 촬영일(EXIF)이 없고 이름에 시각이 있으면(날짜·시각 또는 카카오톡 등
     유닉스 타임스탬프) 그 시각을 EXIF 로 씁니다. 채웠으면 write_datetime_original 결과(+date_source), 아니면 None.
-    YYMMDD(230615_…)처럼 날짜만 있는 이름은 시각이 없으므로 원본 EXIF 를 고치지 않습니다."""
+    YYMMDD(230615_…)·밀리초 이름처럼 날짜만 쓰는 이름은 원본 EXIF 를 고치지 않습니다."""
     name_dt, date_source = filename_datetime_with_source(path.name)
     if not name_dt:
         return None
-    if date_source == DATE_SOURCE_FILENAME_YYMMDD:
+    if date_source in DATE_ONLY_SOURCES:
         return None         # 날짜만 있는 이름 — 시간을 지어 EXIF 에 쓰지 않고 DB taken_at 만 날짜로 채웁니다
     if db_taken_at and db_taken_at[:19] != name_dt:
         return None         # DB 에 다른 촬영일이 있으면(사람이 고친 값 등) 파일을 건드리지 않습니다
@@ -2094,8 +2123,8 @@ def fill_exif_file(conn, roots, file_id, dry_run=False):
     name_dt, date_source = filename_datetime_with_source(name)
     if not name_dt:
         return {**out, "status": "skipped", "reason": "파일 이름에 날짜·시각이 없습니다"}
-    if date_source == DATE_SOURCE_FILENAME_YYMMDD:
-        return {**out, "status": "skipped", "reason": "파일 이름에 날짜만 있어 EXIF 시각을 쓸 수 없습니다"}
+    if date_source in DATE_ONLY_SOURCES:
+        return {**out, "status": "skipped", "reason": "파일 이름에서 날짜만 쓸 수 있어 EXIF 시각을 쓸 수 없습니다"}
     if row["taken_at"]:
         return {**out, "status": "skipped", "reason": "이미 촬영일이 있습니다"}
     root = roots.get(row["media"])
@@ -2252,12 +2281,12 @@ def cmd_backfill_unix_dates(conn, dry_run=False, limit=0, now=None):
 
 def backfill_yymmdd_filename_dates(conn, dry_run=False, limit=0, now=None):
     """DB 에 촬영일(taken_at)이 비어 있는 사진 가운데 파일 이름 앞자리가 YYMMDD
-    (`230615_어쩌고 저쩌고.jpg` · `230615-x.png`)인 것의 taken_at 을 날짜만(YYYY-MM-DD) 채웁니다.
+    (`230615_어쩌고 저쩌고.jpg` · `230615-x.png`)이거나 밀리초까지 붙은 이름(`img_20230324180337012.jpg`)인 것의 taken_at 을 날짜만(YYYY-MM-DD) 채웁니다.
 
     - 이미 촬영일이 있는 사진(taken_at IS NOT NULL)은 절대 덮어쓰지 않습니다.
-    - 이름에 시각이 없으므로 00:00:00 같은 시간을 지어 붙이지 않고 날짜만 넣습니다.
+    - 이름에 시각이 없거나 찍은 시각이 아니므로(밀리초 이름은 저장한 때) 00:00:00 같은 시간을 지어 붙이지 않고 날짜만 넣습니다.
     - 원본 파일·EXIF 는 건드리지 않고 DB 의 photos.taken_at 만 채웁니다.
-    - 처리한 사진은 photo_auto_log(action='exif_fill')에 date_source=filename_yymmdd 로 기록합니다.
+    - 처리한 사진은 photo_auto_log(action='exif_fill')에 date_source=filename_yymmdd · filename_ms 로 기록합니다.
     반환: {"candidates": 후보 수, "updated": 채운 수, "items": [...]}
     """
     rows = conn.execute(
@@ -2272,13 +2301,13 @@ def backfill_yymmdd_filename_dates(conn, dry_run=False, limit=0, now=None):
         if photo_id in seen:
             continue
         name = r["file_name"] or str(r["rel_path"] or "").rsplit("/", 1)[-1]
-        day = yymmdd_filename_date(name, now=now)
+        day, date_source = date_only_from_filename(name, now=now)
         if not day:
             continue
         seen.add(photo_id)
         items.append({"photo_id": photo_id, "sha256": r["sha256"], "media": r["media"],
                       "rel_path": r["rel_path"], "taken_at": day,
-                      "date_source": DATE_SOURCE_FILENAME_YYMMDD})
+                      "date_source": date_source})
         if limit and len(items) >= limit:
             break
     if dry_run:
@@ -2293,29 +2322,30 @@ def backfill_yymmdd_filename_dates(conn, dry_run=False, limit=0, now=None):
         updated += 1
         record_auto_log(conn, "exif_fill", target=f"{item['media']}:{item['rel_path']}",
                         photo_id=item["photo_id"], sha256=item["sha256"],
-                        detail=f"파일명 YYMMDD 날짜 기록 ({item['taken_at']}, date_source={DATE_SOURCE_FILENAME_YYMMDD})")
+                        detail=f"파일명 {'날짜' if item['date_source'] == DATE_SOURCE_FILENAME_MS else 'YYMMDD 날짜'} 기록 "
+                               f"({item['taken_at']}, date_source={item['date_source']})")
     conn.commit()
     return {"candidates": len(items), "updated": updated, "items": items}
 
 
 def backfill_yymmdd_after_scan(conn):
-    """스캔이 끝난 뒤 자동으로: 촬영일이 빈 사진 중 파일 이름이 YYMMDD(230615_…)로 시작하는 것의 taken_at 을
+    """스캔이 끝난 뒤 자동으로: 촬영일이 빈 사진 중 파일 이름이 YYMMDD(230615_…)로 시작하거나 밀리초까지 붙은 것의 taken_at 을
     날짜만(YYYY-MM-DD) 채웁니다. 실패해도(잠김 등) 스캔은 성공으로 두고 경고만 남깁니다.
     채운 수를 돌려줍니다 (실패 시 0)."""
     try:
         res = with_db_retry(conn, lambda: backfill_yymmdd_filename_dates(conn))
     except sqlite3.Error as exc:
-        print(f"[!] YYMMDD 파일명 날짜 채우기 실패 — 다음 스캔에서 다시 시도합니다: {exc}", flush=True)
+        print(f"[!] 파일명 날짜(YYMMDD·밀리초) 채우기 실패 — 다음 스캔에서 다시 시도합니다: {exc}", flush=True)
         return 0
     if res["updated"]:
-        print(f"[+] 파일 이름 YYMMDD 로 촬영일 날짜만 {res['updated']:,}장 채움", flush=True)
+        print(f"[+] 파일 이름(YYMMDD·밀리초)으로 촬영일 날짜만 {res['updated']:,}장 채움", flush=True)
     return res["updated"]
 
 
 def cmd_backfill_yymmdd_dates(conn, dry_run=False, limit=0, now=None):
-    """`backfill-yymmdd-dates` — taken_at 이 비어 있는 YYMMDD(230615_…) 파일 이름 사진의 촬영일을 날짜만 채웁니다."""
+    """`backfill-yymmdd-dates` — taken_at 이 비어 있는 YYMMDD(230615_…)·밀리초 파일 이름 사진의 촬영일을 날짜만 채웁니다."""
     res = backfill_yymmdd_filename_dates(conn, dry_run=dry_run, limit=limit, now=now)
-    print(f"[*] 파일 이름 YYMMDD 날짜 후보 {res['candidates']:,}장" + (" — 미리보기" if dry_run else ""))
+    print(f"[*] 파일 이름 날짜(YYMMDD·밀리초) 후보 {res['candidates']:,}장" + (" — 미리보기" if dry_run else ""))
     for item in res["items"][:20]:
         print(f"  [{'planned' if dry_run else 'filled'}] {item['media']}:{item['rel_path']} → {item['taken_at']}")
     if res["candidates"] > 20:
@@ -2488,7 +2518,7 @@ def name_day(name):
     value = unix_filename_datetime(name)
     if value:
         return value[:10]
-    return yymmdd_filename_date(name)
+    return date_only_from_filename(name)[0]
 
 
 def folder_year_month(folder):
@@ -2562,7 +2592,7 @@ def is_old_photo(taken_at, files, until_year):
         unix_dt = unix_filename_datetime(name)
         if unix_dt:
             years.append(int(unix_dt[:4]))
-        yy_day = yymmdd_filename_date(name)
+        yy_day = date_only_from_filename(name)[0]
         if yy_day:
             years.append(int(yy_day[:4]))
         years += [2000 + int(y) for y in _YEAR_FOLDER.findall(rel)]
@@ -2900,9 +2930,9 @@ def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None, actor=
     else:
         meta = analyze_video(path, ext) if ext in VIDEO_EXTENSIONS else analyze_image(path, ext)
         if not meta.get("taken_at"):
-            # EXIF 촬영일이 비어 있으면 파일 이름의 유닉스 타임스탬프(카카오톡 등, KST) → 앞자리 YYMMDD 날짜(시간 없이) 순으로 채웁니다.
+            # EXIF 촬영일이 비어 있으면 파일 이름의 유닉스 타임스탬프(카카오톡 등, KST) → 밀리초 이름·앞자리 YYMMDD 날짜(시간 없이) 순으로 채웁니다.
             # (EXIF 를 쓸 수 없는 형식이거나 EXIF 쓰기를 건너뛴 경우에도 taken_at 이 비지 않게)
-            meta["taken_at"] = unix_filename_datetime(path.name) or yymmdd_filename_date(path.name)
+            meta["taken_at"] = unix_filename_datetime(path.name) or date_only_from_filename(path.name)[0]
         cols = ["sha256", "size_bytes", "first_indexed_at", "analyzed_at"] + [c for c in PHOTO_COLUMNS if c in meta]
         vals = [digest, st.st_size, ts, ts] + [meta[c] for c in PHOTO_COLUMNS if c in meta]
         try:
@@ -4563,7 +4593,7 @@ def main():
     p_unix.add_argument("--dry-run", action="store_true", help="채울 사진만 보여 주고 DB 는 그대로")
     p_unix.add_argument("--limit", type=int, default=0, help="최대 처리 수 (테스트용)")
     p_yy = sub.add_parser("backfill-yymmdd-dates",
-                          help="비어 있는 촬영일을 파일 이름 앞자리 YYMMDD(230615_…)의 날짜만(YYYY-MM-DD)으로 채우기")
+                          help="비어 있는 촬영일을 파일 이름 앞자리 YYMMDD(230615_…)나 밀리초 이름(img_20230324180337012)의 날짜만(YYYY-MM-DD)으로 채우기")
     p_yy.add_argument("--dry-run", action="store_true", help="채울 사진만 보여 주고 DB 는 그대로")
     p_yy.add_argument("--limit", type=int, default=0, help="최대 처리 수 (테스트용)")
     p_pk = sub.add_parser("backfill-pokemon-tags",
@@ -4623,7 +4653,7 @@ def main():
         if changed:
             compute_similar_pairs(conn)
         backfill_unix_after_scan(conn)  # 촬영일이 빈 카카오톡 등 유닉스 타임스탬프 이름 사진 (날짜 태그보다 먼저)
-        backfill_yymmdd_after_scan(conn)  # 촬영일이 빈 YYMMDD(230615_…) 앞자리 이름 사진 — 날짜만 (유닉스 타임스탬프 다음)
+        backfill_yymmdd_after_scan(conn)  # 촬영일이 빈 YYMMDD(230615_…) 앞자리·밀리초 이름 사진 — 날짜만 (유닉스 타임스탬프 다음)
         apply_day_tags(conn)  # 날짜 태그를 새로 들어온 그날 사진에도 붙임
         cmd_thumbs(conn, cfg, quiet=True)  # 새 사진의 미리보기를 미리 만들어 둠
         for w in bulk_date_warnings(conn):

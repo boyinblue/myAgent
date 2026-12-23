@@ -56,6 +56,28 @@ class YymmddFilenameDateTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(pix.yymmdd_filename_date(name, now=NOW), "2023-06-15")
 
+    def test_millisecond_names_give_date_only(self):
+        for name, day in (("img_20230324180337012.jpg", "2023-03-24"), ("20201023144626975.jpg", "2020-10-23"),
+                          ("a/b/KakaoTalk_20160425_104122847.jpg", "2016-04-25"),
+                          ("KakaoTalk_20221105_153012345_01.jpg", "2022-11-05")):
+            with self.subTest(name=name):
+                self.assertEqual(pix.filename_datetime_with_source(name, now=NOW), (day, "filename_ms"))
+                self.assertEqual(pix.name_day(name), day)
+        for name in ("img_20231324180337012.jpg", "img_20230230180337012.jpg", "img_20230324250337012.jpg",
+                     "img_20300101120000000.jpg", "img_202303241803370123.jpg", "img_120230324180337012.jpg"):
+            with self.subTest(name=name):
+                self.assertIsNone(pix.ms_filename_date(name, now=NOW))
+        # 초까지만 있는 이름은 지금처럼 시각까지 읽습니다
+        self.assertEqual(pix.filename_datetime_with_source("20190823_212041.jpg", now=NOW),
+                         ("2019-08-23T21:20:41", "filename"))
+
+    def test_millisecond_name_never_writes_exif(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _jpeg(Path(tmp) / "img_20230324180337012.jpg")
+            before = path.read_bytes()
+            self.assertIsNone(pix._fill_exif_before_hash(path, ".jpg"))
+            self.assertEqual(path.read_bytes(), before)
+
     def test_returns_date_only_without_time(self):
         value = pix.yymmdd_filename_date("230615_foo.jpg", now=NOW)
         self.assertEqual(value, "2023-06-15")
@@ -205,6 +227,17 @@ class YymmddExifAndBackfillTest(unittest.TestCase):
 
         again = pix.backfill_yymmdd_filename_dates(self.conn, now=NOW)
         self.assertEqual((again["candidates"], again["updated"]), (0, 0))   # 멱등
+
+    def test_backfill_fills_millisecond_names_with_date_only(self):
+        """img_20230324180337012.jpg — 이름의 시각은 저장한 때라 날짜만 채웁니다."""
+        img_id, _ = self._add_photo("img_20230324180337012.jpg", taken_at=None)
+        kakao_id, _ = self._add_photo("KakaoTalk_20160425_104122847.jpg", taken_at=None)
+        kept_id, _ = self._add_photo("img_20230404143041903.jpg", taken_at="2023-04-04T09:20:00")
+        res = pix.backfill_yymmdd_filename_dates(self.conn, now=NOW)
+        self.assertEqual((res["candidates"], res["updated"]), (2, 2))
+        self.assertEqual({i["date_source"] for i in res["items"]}, {"filename_ms"})
+        self.assertEqual([self._taken_at(i) for i in (img_id, kakao_id, kept_id)],
+                         ["2023-03-24", "2016-04-25", "2023-04-04T09:20:00"])
 
     def test_backfill_limit(self):
         ids = [self._add_photo(f"{name}.jpg", taken_at=None)[0] for name in ("230615_a", "230616_b")]
