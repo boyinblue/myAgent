@@ -1,0 +1,12 @@
+{% extends "homepage/base.html" %}
+{% block content %}
+<pre>{{ notice or '공지사항이 없습니다.' }}</pre>
+<br>
+{% if imported %}
+<pre class="gray">{{ imported | hp_date }} 복원
+옛 게시글이 들어 있던 데이터베이스가 남아 있지 않아,
+게시판에 남은 첨부파일로 글을 되살렸습니다.</pre>
+{% else %}
+<pre class="gray">원본 디스크가 연결되어 있지 않아 옛 자료를 불러오지 못했습니다.</pre>
+{% endif %}
+{% endblock %}

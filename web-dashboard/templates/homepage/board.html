@@ -1,0 +1,42 @@
+{% extends "homepage/base.html" %}
+{% macro img(name, alt='') %}<img src="{{ url_for('homepage.skin_image', name=skin ~ '/' ~ name) }}" alt="{{ alt }}">{% endmacro %}
+{% macro to(n) %}{{ url_for('homepage.board_list', board=board, page=n, keyword=keyword or none) }}{% endmacro %}
+{% block content %}
+{% set pictures = skin == 'pictures2' %}
+<table class="list">
+  <tr>
+    {% macro head(name, alt, width='', cls='') %}<th class="{{ cls }}" style="background-image:url({{ url_for('homepage.skin_image', name=skin ~ '/top_bg.gif') if not pictures else url_for('homepage.skin_image', name=skin ~ '/head_bg.gif') }});{% if width %}width:{{ width }}px{% endif %}">{{ img('images/head_' ~ name ~ '.gif', alt) }}</th>{% endmacro %}
+    {{ head('no', '번호', 45) }}
+    {% if pictures %}{{ head('img', '사진', 62) }}{% endif %}
+    {{ head('subject', '제목') }}
+    {{ head('name', '이름', 70, 'hide-small') }}
+    {{ head('date', '날짜', 84) }}
+    {{ head('hit', '조회', 42, 'hide-small') }}
+  </tr>
+  {% for row in rows %}
+  <tr>
+    <td>{{ row.number }}</td>
+    {% if pictures %}<td>{% if row.thumb %}<a href="{{ url_for('homepage.view', post_id=row.id) }}"><img class="thumb" loading="lazy" alt="" src="{{ url_for('homepage.file', file_id=row.thumb) }}"></a>{% endif %}</td>{% endif %}
+    <td class="subject"><a href="{{ url_for('homepage.view', post_id=row.id) }}">{{ row.subject }}</a>{% if row.comments %} [{{ row.comments }}]{% endif %}</td>
+    <td class="hide-small">{{ row.name }}</td>
+    <td>{{ row.reg_date | hp_date }}</td>
+    <td class="hide-small">{{ row.hit }}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="{{ 6 if pictures else 5 }}">{{ '검색 결과가 없습니다.' if keyword else '남아 있는 글이 없습니다.' }}</td></tr>
+  {% endfor %}
+</table>
+<div class="bar">
+  <a href="{{ url_for('homepage.board_list', board=board) }}">{{ img('images/btn_list.gif', '목록') }}</a>
+  <span>
+    {% if page > 1 %}<a href="{{ to(page - 1) }}">{{ img('before.gif', '이전') }}</a>{% endif %}
+    {% for n in range(1, pages + 1) %}{% if n == page %}<b>{{ n }}</b>{% else %}<a href="{{ to(n) }}">[{{ n }}]</a>{% endif %} {% endfor %}
+    {% if page < pages %}<a href="{{ to(page + 1) }}">{{ img('next.gif', '다음') }}</a>{% endif %}
+  </span>
+  <span>{% if admin %}<a href="{{ url_for('homepage.write', board=board) }}">{{ img('images/btn_write.gif', '글쓰기') }}</a>{% endif %}</span>
+</div>
+<form method="get" class="right" style="display:block">
+  <input name="keyword" value="{{ keyword }}" size="14" aria-label="검색어">
+  <button class="plain">{{ img('images/btn_serch.gif', '검색') }}</button>
+</form>
+{% endblock %}

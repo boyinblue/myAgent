@@ -1,0 +1,18 @@
+{% extends "homepage/base.html" %}
+{% block content %}
+<form method="get">Keyword to search <input name="keyword" aria-label="키워드"> <button>Search</button></form><hr>
+<table class="rows">
+  <tr><th>Keyword</th><th>Title</th><th>URL</th><th></th></tr>
+  {% for r in rows %}
+  <tr><td>{{ r.keyword }}</td><td>{{ r.title }}</td><td style="overflow-wrap:anywhere"><a href="{{ r.url }}" target="_blank" rel="noopener noreferrer">{{ r.url }}</a></td>
+    <td><form method="post"><input type="hidden" name="keyword" value="{{ r.keyword }}"><button class="plain" name="delete" value="1">[Delete]</button></form></td></tr>
+  {% endfor %}
+</table><hr>
+<form method="post">
+  <table>
+    <tr><td>Keyword</td><td><input name="keyword" maxlength="50" required aria-label="새 키워드"></td></tr>
+    <tr><td>Title</td><td><input name="title" maxlength="200" required aria-label="제목"></td></tr>
+    <tr><td>URL</td><td><input name="url" type="url" maxlength="2000" required aria-label="URL"></td></tr>
+  </table><button>Create</button>
+</form>
+{% endblock %}

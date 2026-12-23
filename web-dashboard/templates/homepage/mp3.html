@@ -1,0 +1,7 @@
+{% extends "homepage/base.html" %}
+{% block content %}
+<b>MP3 File List</b> ({{ total }})<br><br>
+{% for folder, names in groups.items() %}
+<details><summary>{{ folder }} ({{ names | length }})</summary><div class="memo" style="padding:4px 14px">{{ names | join('\n') }}</div></details>
+{% endfor %}
+{% endblock %}

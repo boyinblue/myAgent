@@ -1,0 +1,8 @@
+{% extends "homepage/base.html" %}
+{% block content %}
+<table class="rows" style="background:#fef">
+  <tr><td><a href="{{ url_for('homepage.mp3_list') }}">MP3 list</a></td><td>2005년 12월에 갱신된 MP3 목록입니다. (파일은 남아 있지 않습니다)</td></tr>
+  <tr><td><a href="{{ url_for('homepage.links') }}">Link</a></td><td>Quick link with keyword</td></tr>
+  <tr><td><a href="{{ url_for('homepage.colorref') }}">Color reference</a></td><td>여러가지 다양한 색상에 대한 테이블을 제공합니다.</td></tr>
+</table>
+{% endblock %}

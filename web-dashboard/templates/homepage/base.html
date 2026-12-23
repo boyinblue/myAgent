@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Phoenix never dies!</title>
+<style>
+/* 2005년 style.css 의 색과 글꼴 */
+body, td, th, input, textarea, button { font: 8pt/1.5 verdana, 굴림, gulim, sans-serif; color: #222; }
+body { margin: 8px; background: #fff; }
+a { color: #222; text-decoration: none; }
+a:hover { text-decoration: underline; }
+img { border: 0; vertical-align: middle; }
+table { border-collapse: collapse; }
+input, textarea { border: 1px solid #ccc; background: #fff; color: #302404; box-sizing: border-box; max-width: 100%; }
+form { margin: 0; display: inline; }
+.plain { border: 0; background: none; padding: 0; cursor: pointer; }
+.plain:hover { text-decoration: underline; }
+#site { width: 800px; max-width: 100%; }
+nav { text-align: center; line-height: 1.8; }
+nav .on { font-weight: bold; }
+#body { display: flex; gap: 10px; margin-top: 14px; min-height: 420px; }
+#frame { flex: 1; min-width: 0; }
+#display { width: 130px; text-align: center; line-height: 1.9; }
+#foot { text-align: center; margin-top: 16px; }
+pre, .memo { font: 9pt/1.6 verdana, 굴림, gulim, sans-serif; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+.wide { width: 100%; }
+.right { text-align: right; } .center { text-align: center; }
+.gray { color: #888; }
+/* 게시판 */
+.list { width: 100%; table-layout: fixed; }
+.list th { height: 31px; padding: 0; background: repeat-x left bottom; }
+.list td { height: 27px; padding: 0 3px; text-align: center; border-bottom: 1px solid #f3f3f3; color: #999; }
+.list tr:hover td { background-color: #f3f3f3; }
+.list .subject { text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.list .subject a { color: #404040; font-size: 9pt; }
+.thumb { width: 50px; height: 60px; object-fit: cover; border: 1px solid #afafaf; padding: 2px; }
+.info { width: 100%; table-layout: fixed; }
+.info th { width: 90px; background: #f0f0f0; color: #565656; font-size: 9pt; height: 25px; }
+.info th, .info td { border-top: 1px solid #ececec; border-bottom: 1px solid #ececec; }
+.info td { padding: 0 8px; overflow-wrap: anywhere; }
+.photo { max-width: 100%; height: auto; }
+.rows { width: 100%; } .rows td, .rows th { padding: 4px; border-bottom: 1px solid #ebebeb; text-align: left; vertical-align: top; }
+.bar { display: flex; justify-content: space-between; align-items: center; margin: 8px 0; }
+@media (max-width: 640px) {
+  body, td, th, input, textarea, button { font-size: 13px; }
+  .list .subject a, pre, .memo, .info th { font-size: 14px; }
+  input, textarea { font-size: 16px; }
+  #body { flex-direction: column; } #display { width: auto; }
+  nav a { display: inline-block; padding: 4px 2px; }
+  .hide-small { display: none; }
+}
+</style>
+</head>
+<body>
+<div id="site">
+<nav>
+  [Public]
+  <a href="{{ url_for('homepage.main') }}">Notice</a>
+  {%- for id, (name, private, _) in boards.items() if not private %} | <a href="{{ url_for('homepage.board_list', board=id) }}"{% if id == board %} class="on"{% endif %}>{{ name }}</a>{% endfor %}
+  | <a href="{{ url_for('homepage.notes', kind='guest') }}">Guest</a>
+  {% if admin %}<br>
+  [Private]
+  {% for id in ['diary', 'calendar', 'images'] %}<a href="{{ url_for('homepage.board_list', board=id) }}"{% if id == board %} class="on"{% endif %}>{{ boards[id][0] }}</a> | {% endfor -%}
+  <a href="{{ url_for('homepage.notes', kind='memo') }}">Memo</a> |
+  <a href="{{ url_for('homepage.board_list', board='etc') }}"{% if board == 'etc' %} class="on"{% endif %}>Memo(Long)</a> |
+  <a href="{{ url_for('homepage.etc') }}">Etc</a> |
+  <a href="{{ url_for('homepage.links') }}">Link</a>
+  {% endif %}
+</nav>
+<div id="body">
+  <main id="frame">{% block content %}{% endblock %}</main>
+  <aside id="display">
+    ID : {{ user }}<br>
+    <a href="/dashboard">[Dashboard]</a><br>
+    Counter : {{ counter }}
+  </aside>
+</div>
+<div id="foot">Phoenix never dies! · 2005</div>
+</div>
+</body>
+</html>

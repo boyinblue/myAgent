@@ -1,0 +1,34 @@
+{% extends "homepage/base.html" %}
+{% macro img(name, alt='') %}<img src="{{ url_for('homepage.skin_image', name=skin ~ '/' ~ name) }}" alt="{{ alt }}">{% endmacro %}
+{% block content %}
+<table class="info">
+  <tr><th>제목</th><td>{{ post.subject }}</td></tr>
+  <tr><th>작성자</th><td>{{ post.name }}</td></tr>
+  <tr><th>작성일</th><td>{{ post.reg_date | hp_date(true) }} · 조회 {{ hit }}</td></tr>
+  {% for f in files %}
+  <tr><th>첨부파일 #{{ loop.index }}</th><td>
+    {% if f.locked %}{{ f.name }} ({{ f.size | hp_size }}) <span class="gray">관리자만 받을 수 있습니다</span>
+    {% else %}<a href="{{ url_for('homepage.file', file_id=f.id, download=1) }}">{{ f.name }} ({{ f.size | hp_size }})</a>{% endif %}
+    <span class="gray">Download : {{ f.down }}</span></td></tr>
+  {% endfor %}
+</table>
+<div class="memo" style="padding:14px 10px">{% if post.memo %}{{ post.memo }}{% elif post.restored %}<span class="gray">(본문은 남아 있지 않습니다)</span>{% endif %}</div>
+{% for f in files if f.image %}<p class="center"><img class="photo" src="{{ url_for('homepage.file', file_id=f.id) }}" alt="{{ f.name }}"></p>{% endfor %}
+<table class="rows">
+  {% for c in comments %}
+  <tr><td style="width:90px"><b>{{ c.name }}</b></td><td class="memo">{{ c.memo }}</td>
+    <td style="width:76px" class="gray">{{ c.reg_date | hp_date }}</td>
+    {% if admin %}<td style="width:20px"><form method="post" action="{{ url_for('homepage.delete_comment', comment_id=c.id) }}"><button class="plain" aria-label="댓글 삭제">x</button></form></td>{% endif %}</tr>
+  {% endfor %}
+</table>
+<form method="post" action="{{ url_for('homepage.add_comment', post_id=post.id) }}" style="display:block; margin-top:8px">
+  <textarea class="wide" name="memo" rows="3" maxlength="2000" required aria-label="댓글"></textarea>
+  <div class="right"><button class="plain">[Comment]</button></div>
+</form>
+<div class="bar">
+  <a href="{{ url_for('homepage.board_list', board=board) }}">{{ img('images/btn_list.gif', '목록') }}</a>
+  {% if admin %}<form method="post" action="{{ url_for('homepage.delete_post', post_id=post.id) }}" onsubmit="return confirm('이 글을 삭제할까요?')"><button class="plain">{{ img('images/btn_del.gif', '삭제') }}</button></form>{% endif %}
+</div>
+{% if newer %}<div>▲ <a href="{{ url_for('homepage.view', post_id=newer.id) }}">{{ newer.subject }}</a></div>{% endif %}
+{% if older %}<div>▼ <a href="{{ url_for('homepage.view', post_id=older.id) }}">{{ older.subject }}</a></div>{% endif %}
+{% endblock %}

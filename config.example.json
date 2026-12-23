@@ -206,5 +206,8 @@
     "token": "",
     "labels": ["voc"]
   },
+  "homepage": {
+    "path": "/mnt/mypassport/Homepage"
+  },
   "log_level": "INFO"
 }

@@ -67,6 +67,7 @@ myAgent/
 | `static/iphone_usb.js` | Settings 탭 iPhone USB 자동 복사 화면 (Porter 상태도 이 상태 JSON 을 읽습니다) |
 | `mails.py` | 메일 탭 API (`/api/mails`, 관리자 전용). Data 디스크 `Mails` 폴더의 `.eml` 을 읽기 전용으로 색인·검색 |
 | `static/mails.js`·`mails.css` | 메일 탭 화면 |
+| `homepage.py`·`templates/homepage/` | `/homepage` 옛 제로보드 홈페이지 복원 |
 | `start.log` | 백그라운드 실행 시 시작 메시지, 서버 로그 및 오류 기록 |
 | `python.exe` | 일반 Python 실행 파일. 콘솔 창 표시 |
 | `pythonw.exe` | 콘솔 창 없이 Python 프로그램 실행 |
@@ -190,6 +191,18 @@ Data 디스크의 `Mails` 폴더(하위 폴더 포함)에 있는 `.eml` 을 폴�
 - 내용이 똑같은 파일이 여러 폴더에 있으면 "모든 폴더" 목록에는 한 번만 나옵니다.
 - 본문 HTML 은 스크립트·폼을 걷어 내고 스크립트가 막힌 iframe 에 보여 줍니다. 외부 이미지는 발신자가 열람을 알 수 있어
   **이미지 표시** 를 눌러야 불러옵니다.
+
+## 옛 홈페이지 (`/homepage`)
+
+2005~2006년에 제로보드로 운영하던 홈페이지를 `homepage.py`가 옛 스킨 이미지로 다시 보여줍니다. 대시보드 로그인이 필요합니다.
+
+- **집 LAN 전용**: `https://192.168.0.21/homepage`처럼 내부 주소로만 열립니다. 외부 IP나 외부 도메인(duckdns·ngrok)으로 접속하면 관리자여도 404입니다.
+- **원본**: `/mnt/mypassport/Homepage` (`config.json`의 `homepage.path`로 변경). 읽기만 하고, 디스크가 꺼져 있으면 첫 화면이 몇 초 늦습니다.
+- **글**: 원본에 MySQL 덤프가 없어 첨부파일마다 글을 하나씩 만들었습니다. 제목은 파일 이름, 날짜는 파일 시각(복사하며 9시간 밀린 것은 보정)입니다.
+- **권한**: 옛 메뉴의 `[Private]`(Diary·Calendar·Images·Memo·Etc·Link)와 글쓰기·삭제는 관리자만, 방명록과 댓글은 로그인한 사람 누구나 됩니다.
+  2005년의 `.exe`·`.zip` 같은 파일은 관리자만 내려받습니다.
+- **저장**: 새 글은 `data/homepage.db`, 새 첨부파일은 `data/homepage_files/`. Drive 백업에는 들어가지 않습니다.
+- 옛 PHP는 SQL 인젝션과 웹 파일 편집기가 있어 실행하지 않습니다. 디렉터리 탐색·파일 편집·회원 가입은 옮기지 않았습니다.
 
 ## 사진 선택과 키보드
 

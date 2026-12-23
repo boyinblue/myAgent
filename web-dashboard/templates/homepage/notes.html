@@ -1,0 +1,16 @@
+{% extends "homepage/base.html" %}
+{% block content %}
+<form method="post" style="display:block">
+  {{ '방명록을 남겨주세요~!' if kind == 'guest' else 'Memo를 남겨주십시오~~!' }}<br>
+  {% if kind == 'guest' %}ID : {{ user }}<br>{% endif %}
+  <textarea class="wide" name="memo" rows="5" maxlength="5000" required aria-label="내용"></textarea>
+  <div class="right"><button class="plain">[Write]</button></div>
+</form>
+<table class="rows">
+  <tr><th>No</th>{% if kind == 'guest' %}<th>ID</th>{% endif %}<th>Time</th><th>Comment</th><th></th></tr>
+  {% for r in rows %}
+  <tr><td>{{ r.id }}</td>{% if kind == 'guest' %}<td>{{ r.name }}</td>{% endif %}<td>{{ r.reg_date | hp_date }}</td><td class="memo">{{ r.memo }}</td>
+    <td>{% if admin %}<form method="post" action="{{ url_for('homepage.delete_note', kind=kind, row_id=r.id) }}"><button class="plain">[Delete]</button></form>{% endif %}</td></tr>
+  {% endfor %}
+</table>
+{% endblock %}

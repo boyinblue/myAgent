@@ -17,7 +17,7 @@ import threading
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from flask import Flask, render_template, request, jsonify, redirect, url_for, session, g
+from flask import Flask, render_template, request, jsonify, redirect, url_for, session, g, abort
 from pathlib import Path
 from contextlib import redirect_stdout
 
@@ -373,18 +373,20 @@ def _header_values(*names):
 
 
 def is_local_mode() -> bool:
-    """DASHBOARD_LOCAL_MODE=1 일 때, 토큰 없이 허용할 '집 LAN' 요청인지 이중 검증합니다.
+    """DASHBOARD_LOCAL_MODE=1 일 때, 토큰 없이 허용할 '집 LAN' 요청인지 (is_lan_request 참고)."""
+    return os.getenv('DASHBOARD_LOCAL_MODE', '0').strip() == '1' and is_lan_request()
 
-    1. DASHBOARD_LOCAL_MODE=1 이고 연결이 라즈베리파이 자신(127.0.0.1·::1)에서 와야 합니다.
+
+def is_lan_request() -> bool:
+    """'집 LAN' 에서 온 요청인지 접속 IP 와 접속 주소(Host)로 이중 검증합니다.
+
+    1. 연결이 라즈베리파이 자신(127.0.0.1·::1)에서 와야 합니다.
     2. 프록시 헤더가 없으면 127.0.0.1:5000 에 직접 붙은 요청이라 True.
     3. 프록시 헤더가 있으면 Apache 같은 로컬 리버스 프록시를 거친 요청입니다.
        - X-Forwarded-For 의 마지막 IP(프록시가 직접 본 실제 클라이언트)가 루프백·사설 IP 여야 하고,
        - Host·X-Forwarded-Host 의 모든 값이 localhost·*.local·루프백/사설 IP 여야 합니다.
-       - ngrok·공인 IP·외부 도메인이 하나라도 보이면 False (토큰 인증 필요).
+       - ngrok·공인 IP·외부 도메인이 하나라도 보이면 False.
     """
-    if os.getenv('DASHBOARD_LOCAL_MODE', '0').strip() != '1':
-        return False
-
     remote_addr = (request.remote_addr or '').strip()
     if remote_addr not in {'127.0.0.1', '::1'}:
         return False
@@ -488,6 +490,9 @@ def _login_required_response():
     path = request.path or ''
     if path.startswith('/api/') or path.startswith('/internal/'):
         return jsonify({'error': LOGIN_REQUIRED_MESSAGE, 'code': 'login_required'}), 401
+    if request.method == 'GET' and (path == '/homepage' or path.startswith('/homepage/')):
+        # 주소로 바로 들어오는 옛 홈페이지는 로그인한 뒤 그 페이지로 돌려보냅니다
+        return redirect(url_for('index', next=request.full_path.rstrip('?')))
     return redirect(url_for('index'))
 
 
@@ -496,6 +501,8 @@ def _require_login():
     """로그인하지 않았으면 로그인 화면·로그인 API·자체 인증 경로 말고는 아무것도 보여 주지 않습니다."""
     g.device_widget = False
     path = request.path or ''
+    if (request.blueprint == 'homepage' or path == '/homepage' or path.startswith('/homepage/')) and not is_lan_request():
+        abort(404)      # 옛 홈페이지는 집 LAN 전용 — 밖에서는 로그인했어도 없는 페이지로 보입니다
     if path in LOGIN_PUBLIC_PATHS:
         return None
     if path.startswith(SELF_AUTH_PREFIXES) or (request.method, path) in SELF_AUTH_ROUTES:
@@ -718,6 +725,8 @@ from life_logs_api import register_life_log_routes  # 📋 날짜별 로그·몸
 register_life_log_routes(app, is_authenticated, is_admin)
 from mails import register_mail_routes  # 📧 메일 탭 API — Data 디스크의 Mails 폴더 (관리자 전용)
 register_mail_routes(app, is_authenticated, is_admin)
+from homepage import register_homepage_routes  # 🏠 /homepage — 대학 때 제로보드 홈페이지 복원
+register_homepage_routes(app, is_admin, session_user)
 from external_access import register_external_access  # 🌐 외부 접속 알림 기록·관리자 설정 API
 register_external_access(app, is_authenticated, is_admin)
 import access_log  # 🕘 외부 접속 시도 이력 조회·비우기 API (관리자 전용)

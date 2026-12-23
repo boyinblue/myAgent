@@ -40,5 +40,9 @@ crawler_output.log
 # iPhone USB sync runtime data (dashboard-managed device registry · live status · recent runs)
 /data/iphone_usb_*
 
+# Restored university homepage: posts, guestbook, memo (/homepage)
+/data/homepage.db*
+/data/homepage_files/
+
 # Python virtual environment
 .venv
