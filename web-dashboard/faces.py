@@ -179,7 +179,14 @@ def _scan_log(msg):
 
 
 def _execute_scan(limit, only_people, redo, progress, log):
-    """배경 스레드에서 실제 얼굴 스캔을 실행합니다 (테스트에서는 이 함수를 바꿔 끼웁니다)."""
+    """배경 스레드에서 실제 얼굴 스캔을 실행합니다 (테스트에서는 이 함수를 바꿔 끼웁니다).
+
+    시작할 때의 엔진(_scan_state["engine"])이 Pi 로컬 CPU(local_cpu)면 이번 스캔은 원격(PC)을 시도하지 않고
+    local_only 로 실행합니다 — PC 가 꺼져/절전 중일 때 깨우거나 타임아웃을 기다리지 않고 바로 로컬에서 끝까지 돕니다.
+    """
+    with _SCAN_LOCK:
+        initial_engine = _scan_state.get("engine")
+    local_only = initial_engine == pf.LOCAL_ENGINE
     conn, cfg = _db()
     if conn is None:
         raise RuntimeError("photo index DB가 없습니다")
@@ -190,7 +197,8 @@ def _execute_scan(limit, only_people, redo, progress, log):
             pass
         ai_cfg = photo_ai.load_ai_config()
         return pf.scan_faces(conn, cfg, ai_cfg, limit=limit, only_people=only_people, redo=redo,
-                             log=log, progress=progress, should_stop=lambda: staff_hold.held("face"))
+                             log=log, progress=progress, should_stop=lambda: staff_hold.held("face"),
+                             local_only=local_only)
     finally:
         conn.close()
 
@@ -1359,6 +1367,9 @@ def _clean_photo_ids(photo_ids):
 def auto_trigger_face_scan(source=AUTO_SCAN_SOURCE, photo_ids=None, reason="", app=None,
                            limit=None, only_people=True):
     """Pixel 이 사람 사진 분석을 마치면 Face 를 자동으로 출근시킵니다 (스레드는 여기 한곳에서만 시작).
+
+    PC(llm-dashboard)가 꺼져 있어도 Wake-on-LAN 으로 깨우지 않습니다 — 짧게 프로브만 해 보고
+    연결되지 않으면 그대로 Pi 로컬 CPU(local_only)로 스캔합니다. PC 가 켜져 있으면 기존대로 PC GPU + Pi CPU 병렬.
 
     건너뛰는 경우(모두 예외 없이 결과 dict 로 돌려줍니다):
       - DASHBOARD_FACE_AUTO_SCAN=0 · TESTING · 단위 테스트 실행 중 → reason="disabled"

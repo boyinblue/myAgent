@@ -70,8 +70,7 @@ class AutoDispatchTestBase(unittest.TestCase):
         for name in (office.AUTO_DISPATCH_ENV, office.AUTO_DISPATCH_INTERVAL_ENV, office.AUTO_DISPATCH_DELAY_ENV,
                      office.SCRIBE_AUTO_START_ENV, office.SCRIBE_AUTO_COOLDOWN_ENV,
                      office.PIXEL_AUTO_START_ENV, office.PIXEL_AUTO_COOLDOWN_ENV,
-                     faces_api.AUTO_SCAN_ENV, faces_api.AUTO_SCAN_COOLDOWN_ENV, faces_api.AUTO_SCAN_CONTINUOUS_ENV,
-                     office.FACE_AUTO_WAKE_ENV, office.FACE_WAKE_COOLDOWN_ENV):
+                     faces_api.AUTO_SCAN_ENV, faces_api.AUTO_SCAN_COOLDOWN_ENV, faces_api.AUTO_SCAN_CONTINUOUS_ENV):
             os.environ.pop(name, None)
 
         self.stt_locked = False
@@ -391,40 +390,29 @@ class AutoDispatchTickTest(AutoDispatchTestBase):
         reach.assert_called_once()
         stt_start.assert_not_called()
 
-    def test_face_wakes_pc_when_engine_unreachable_with_backlog(self):
+    def test_face_engine_unreachable_never_sends_wol(self):
+        # 얼굴 인식은 PC 가 꺼져 있어도 WoL 을 보내지 않습니다 (로컬 CPU 폴백이 없으면 조용히 건너뜀).
         self.add_photo("d" * 64, person=True)
         unreachable = {"reachable": False, "available": False, "loaded": False, "error": "연결하지 못했습니다"}
         with mock.patch.object(pf, "remote_engine_status", return_value=unreachable), \
-             mock.patch.object(office.wol, "wake_now") as wake:
+             mock.patch.object(office.wol, "wake_now") as wake, \
+             mock.patch.object(office.wol, "send_magic_packet") as send:
             res = office.run_auto_dispatch_tick()
-            self.assertEqual(res["face"]["reason"], "engine_unreachable")
-            self.assertEqual(res["face"]["wake"], {"sent": True, "reason": "sent"})
-            wake.assert_called_once()
+        self.assertEqual(res["face"]["reason"], "engine_unreachable")
+        self.assertNotIn("wake", res["face"])
+        wake.assert_not_called()
+        send.assert_not_called()
 
-            # 30분 안에는 다시 보내지 않음 (얼굴 스캔 쿨다운도 풀어 둔 상태로 확인)
-            faces_api.reset_auto_scan_state()
-            res = office.run_auto_dispatch_tick()
-            self.assertEqual(res["face"]["wake"]["reason"], "cooldown")
-            wake.assert_called_once()
-
-    def test_face_wake_skipped_when_disabled_or_unconfigured_or_no_backlog(self):
+    def test_face_dispatch_without_backlog_never_sends_wol(self):
         unreachable = {"reachable": False, "available": False, "loaded": False, "error": "x"}
         with mock.patch.object(pf, "remote_engine_status", return_value=unreachable), \
-             mock.patch.object(office.wol, "wake_now") as wake:
-            res = office.run_auto_dispatch_tick()                     # 대기 사진 없음 → 깨우지 않음
-            self.assertEqual(res["face"]["reason"], "no_work")
-            self.assertNotIn("wake", res["face"])
-
-            self.add_photo("e" * 64, person=True)
-            with mock.patch.dict(os.environ, {office.FACE_AUTO_WAKE_ENV: "0"}):
-                res = office.run_auto_dispatch_tick()
-            self.assertEqual(res["face"]["wake"]["reason"], "disabled")
-
-            faces_api.reset_auto_scan_state()
-            with mock.patch.object(office.wol, "load_wol_config", return_value=dict(WOL_CFG, mac="")):
-                res = office.run_auto_dispatch_tick()
-            self.assertEqual(res["face"]["wake"]["reason"], "not_configured")
-            wake.assert_not_called()
+             mock.patch.object(office.wol, "wake_now") as wake, \
+             mock.patch.object(office.wol, "send_magic_packet") as send:
+            res = office.run_auto_dispatch_tick()
+        self.assertEqual(res["face"]["reason"], "no_work")
+        self.assertNotIn("wake", res["face"])
+        wake.assert_not_called()
+        send.assert_not_called()
 
     def test_opt_out_envs_disable_dispatch(self):
         self.add_photo("a" * 64, person=True)

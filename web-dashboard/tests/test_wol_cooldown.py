@@ -32,6 +32,7 @@ for _p in (WEB_DASHBOARD_DIR, WEB_DASHBOARD_DIR.parent / "tools"):
 import faces as faces_api  # noqa: E402
 import office  # noqa: E402
 import photo_ai  # noqa: E402
+import photo_faces as pf  # noqa: E402
 import photo_index as pix  # noqa: E402
 import wol  # noqa: E402
 
@@ -316,26 +317,35 @@ class OfficeAutoDispatchCooldownTest(CooldownTestBase):
         self.env = mock.patch.dict(os.environ, {}, clear=False)
         self.env.start()
         self.addCleanup(self.env.stop)
-        for name in (office.FACE_AUTO_WAKE_ENV, office.FACE_WAKE_COOLDOWN_ENV, office.AUTO_DISPATCH_ENV):
+        for name in (office.AUTO_DISPATCH_ENV,):
             os.environ.pop(name, None)
 
     def _db(self):
         return pix.connect(self.db_path), {"media": [], "db_path": self.db_path}
 
-    def test_wake_pc_for_face_skips_during_failure_cooldown_then_sends_after_expiry(self):
-        wol.record_wol_failure(now=WALL_START)
-        with mock.patch.object(office.wol, "load_wol_config", return_value=dict(WOL_CFG)), \
-             mock.patch.object(office.wol, "wake_now", return_value={"mac": MAC}) as wake:
-            res = office._wake_pc_for_face()
-            self.assertEqual(res["sent"], False)
-            self.assertEqual(res["reason"], "cooldown")
-            self.assertEqual(res["retry_after"], 1800)
-            wake.assert_not_called()
-            # 30분이 지나면 다시 보냅니다
-            self.clock.wall = WALL_START + 1801
-            res2 = office._wake_pc_for_face()
-            self.assertEqual(res2, {"sent": True, "reason": "sent"})
-            wake.assert_called_once()
+    def test_face_dispatch_never_sends_wol_even_without_cooldown(self):
+        # 얼굴 인식(Face) 자동 출근은 WoL 로 PC 를 깨우지 않습니다 — 쿨다운과 무관하게 항상 0회.
+        self.assertFalse(hasattr(office, "_wake_pc_for_face"))
+        self.assertFalse(hasattr(office, "FACE_AUTO_WAKE_ENV"))
+        unreachable = {"reachable": False, "available": False, "loaded": False, "error": "x"}
+        with mock.patch.object(office, "photos") as photos_mod, \
+             mock.patch.object(office, "_is_locked", return_value=False), \
+             mock.patch.object(office, "_running_under_test_runner", return_value=False), \
+             mock.patch.object(office, "_medium_connected", return_value=True), \
+             mock.patch.object(faces_api, "_running_under_test_runner", return_value=False), \
+             mock.patch.object(office, "_pending_person_photo_rows", return_value=[{"id": 1}]), \
+             mock.patch.object(faces_api, "auto_trigger_face_scan",
+                               return_value={"started": False, "reason": "engine_unreachable", "message": "x"}), \
+             mock.patch.object(office.wol, "load_wol_config", return_value=dict(WOL_CFG)), \
+             mock.patch.object(pf, "remote_engine_status", return_value=unreachable), \
+             mock.patch.object(office.wol, "wake_now") as wake, \
+             mock.patch.object(wol, "send_magic_packet") as send:
+            photos_mod._db.side_effect = self._db
+            res = office._auto_dispatch_face()
+        self.assertEqual(res["reason"], "engine_unreachable")
+        self.assertNotIn("wake", res)
+        wake.assert_not_called()
+        send.assert_not_called()
 
     def test_pixel_auto_dispatch_skips_during_cooldown_and_clears_when_online(self):
         wol.record_wol_failure(now=WALL_START)

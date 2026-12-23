@@ -594,7 +594,13 @@ def _record_disconnect(source, error):
         pass
 
 
-def _request(cfg, method, path, source=None, **kw):
+def _request(cfg, method, path, source=None, allow_wol=None, **kw):
+    """LLM Dashboard 에 요청을 보냅니다.
+
+    연결이 끊기면(PC 잠듦·재시작) 기본으로 Wake-on-LAN 으로 깨워 한 번 더 보내지만,
+    얼굴 인식(/faces/* · source="faces") 경로는 절대 PC 를 깨우지 않습니다(allow_wol 기본 False).
+    PC 가 꺼져 있으면 얼굴 인식은 WoL 없이 Pi 로컬 CPU 로 처리합니다. allow_wol=True/False 로 명시할 수도 있습니다.
+    """
     import requests
     if not cfg.get("base_url"):
         raise LLMError("photo_ai.base_url 이 설정되지 않았습니다. config.json 의 photo_ai.base_url "
@@ -603,6 +609,9 @@ def _request(cfg, method, path, source=None, **kw):
     if not cfg["token"]:
         raise LLMError(".env 에 LLM_DASHBOARD_TOKEN 이 없습니다 (LLM Dashboard 관리자 탭에서 발급)", fatal=True)
     src = source or _source_from_path(path)
+    if allow_wol is None:
+        # 얼굴 인식 경로는 WoL 금지 — PC 가 꺼져 있으면 로컬 CPU 로만 처리합니다.
+        allow_wol = not (src == "faces" or str(path).startswith("/faces/"))
     started = time.monotonic()
     url = cfg["base_url"] + path
     headers = {"Authorization": f"Bearer {cfg['token']}"}
@@ -612,7 +621,7 @@ def _request(cfg, method, path, source=None, **kw):
         # PC(LLM)가 잠들었거나 연결이 끊긴 경우: MAC 이 설정돼 있으면 깨워서 한 번 더 보냅니다.
         # (토큰이 거부된 401/403 은 응답을 받은 뒤의 일이라 여기서 WoL 을 보내지 않습니다)
         try:
-            woken = _is_connection_failure(exc) and wake_llm_pc(cfg)
+            woken = bool(allow_wol) and _is_connection_failure(exc) and wake_llm_pc(cfg)
         except Exception as wol_exc:   # WoL 전송 실패로 본래의 연결 오류를 가리지 않습니다
             print(f"[!] Wake-on-LAN 오류: {wol_exc}", flush=True)
             woken = False

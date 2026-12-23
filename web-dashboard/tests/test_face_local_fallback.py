@@ -746,12 +746,13 @@ class FaceApiLocalTests(_EnvBase):
         self.assertIn("양보", state["last_message"])
         chain.assert_not_called()
 
-    def test_office_dispatch_starts_face_with_local_fallback_and_still_wakes_pc(self):
+    def test_office_dispatch_starts_face_with_local_fallback_without_wol(self):
         office.reset_auto_dispatch_state()
         self.addCleanup(office.reset_auto_dispatch_state)
         with mock.patch.object(office, "_pending_person_photo_rows", return_value=[{"id": 1}]), \
                 mock.patch.object(faces_api, "_running_under_test_runner", return_value=False), \
-                mock.patch.object(office, "_wake_pc_for_face", return_value={"sent": True, "reason": "sent"}) as wake, \
+                mock.patch.object(office.wol, "wake_now") as wake, \
+                mock.patch.object(office.wol, "send_magic_packet") as send, \
                 mock.patch.object(faces_api, "auto_trigger_face_scan", return_value={
                     "started": True, "reason": "started", "engine": "local_cpu",
                     "message": "PC가 꺼져 있어 Pi 로컬 CPU 폴백으로 인물 사진 얼굴 스캔을 자동으로 시작했습니다."}):
@@ -759,8 +760,9 @@ class FaceApiLocalTests(_EnvBase):
         self.assertTrue(out["started"])
         self.assertEqual(out["reason"], "started")
         self.assertEqual(out["engine"], "local_cpu")
-        self.assertEqual(out["wake"], {"sent": True, "reason": "sent"})
-        wake.assert_called_once()
+        self.assertNotIn("wake", out)   # 얼굴 인식은 PC 가 꺼져 있어도 WoL 로 깨우지 않습니다
+        wake.assert_not_called()
+        send.assert_not_called()
 
     def wait_scan_finished(self, timeout=3.0):
         deadline = time.time() + timeout

@@ -73,7 +73,8 @@ FACE_MAX_SIDE = 1280          # 검출에 보낼 사진의 긴 변(px) — 충�
 FACE_RESCAN_TIMEOUT = 45      # 대시보드 '인물 다시 분석' 단일 사진 요청 제한(초) — 모델 첫 로드도 1분 안에 응답
 FACE_SCAN_STATE = pix.PROJECT_ROOT / ".runtime" / "photo_faces_scanned.json"
 NAME_MAX_LEN = 40
-SCAN_DETECT_TIMEOUT = 300      # 얼굴 검출 원격 요청 제한(초) — 모델 첫 로드까지 여유
+SCAN_DETECT_TIMEOUT = 60       # 얼굴 검출 원격 요청 읽기 제한(초) — 모델 첫 로드도 이 안에 끝나고, PC 절전 뒤엔 빨리 로컬로 전환
+FACE_CONNECT_TIMEOUT = 3.0     # PC 꺼짐·절전 시 TCP 연결은 3초만 기다려 원격 워커를 빨리 내림 (WoL 은 보내지 않음)
 DEFAULT_SCAN_CONCURRENCY = 2   # Pi 이미지 준비 + 원격 검출을 동시에 처리할 사진 수 (1 = 예전처럼 직렬)
 MAX_SCAN_CONCURRENCY = 8       # Pi·PC 가 감당할 수 있는 상한
 SCAN_CONCURRENCY_ENV = "PHOTO_FACES_CONCURRENCY"
@@ -1520,6 +1521,15 @@ def faces_status_url(base_url):
     return base + "/api/faces/status"
 
 
+def _requests_timeout(timeout, connect_timeout=FACE_CONNECT_TIMEOUT):
+    """requests 용 (연결, 읽기) 타임아웃 — 연결은 짧게(PC 꺼짐·절전 시 빨리 실패), 읽기는 timeout(초).
+    이미 (연결, 읽기) 튜플을 주면 그대로 돌려줍니다."""
+    if isinstance(timeout, (tuple, list)) and len(timeout) == 2:
+        return (max(float(timeout[0]), 0.1), max(float(timeout[1]), 1.0))
+    read = max(float(timeout), 1.0)
+    return (min(float(connect_timeout), read), read)
+
+
 def detect_faces_remote(image_bytes, base_url, timeout=120, token=None, min_score=FACE_MIN_SCORE):
     """llm-dashboard 의 POST /v1/faces/detect 를 불러 얼굴 검출 결과 dict 를 돌려줍니다.
 
@@ -1527,12 +1537,15 @@ def detect_faces_remote(image_bytes, base_url, timeout=120, token=None, min_scor
              "faces": [{"bbox", "norm_bbox", "score", "embedding": [512 floats], "age", "gender"}, ...]}
     연결 실패·토큰 거부·엔진(InsightFace) 없음은 FaceRemoteError(fatal=True),
     그 밖의 요청 오류는 FaceRemoteError(fatal=False).
+    얼굴 인식 경로는 Wake-on-LAN 을 보내지 않습니다 — PC 가 꺼져/절전 중이면 연결 타임아웃(기본 3초)으로
+    빨리 실패해 로컬 CPU 폴백으로 전환합니다.
     """
     url = faces_detect_url(base_url)
     try:
         import requests
     except ImportError:   # requests 는 이미 쓰고 있지만, 없으면 표준 라이브러리로
-        return _detect_faces_urllib(image_bytes, url, timeout, token, min_score)
+        urllib_timeout = timeout[1] if isinstance(timeout, (tuple, list)) and len(timeout) == 2 else timeout
+        return _detect_faces_urllib(image_bytes, url, urllib_timeout, token, min_score)
     headers = {"Content-Type": "application/json"}
     tok = _token(token)
     if tok:
@@ -1540,7 +1553,7 @@ def detect_faces_remote(image_bytes, base_url, timeout=120, token=None, min_scor
     payload = {"image_base64": base64.b64encode(image_bytes).decode("ascii"), "min_score": float(min_score)}
     started = time.monotonic()
     try:
-        resp = requests.post(url, json=payload, headers=headers, timeout=timeout)
+        resp = requests.post(url, json=payload, headers=headers, timeout=_requests_timeout(timeout))
     except requests.RequestException as exc:
         llm_health.record_disconnect("faces", f"{type(exc).__name__}: {exc}")
         raise FaceRemoteError(f"LLM Dashboard 에 연결하지 못했습니다 ({url}): {type(exc).__name__}", fatal=True)

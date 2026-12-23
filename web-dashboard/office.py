@@ -1783,13 +1783,12 @@ PIXEL_AUTO_COOLDOWN_ENV = "DASHBOARD_PIXEL_AUTO_COOLDOWN"
 PIXEL_AUTO_COOLDOWN_SECONDS = 60           # 이미지 분석 자동 시작 뒤 같은 점검이 반복되지 않게
 PIXEL_REACHABLE_TIMEOUT = 1.5              # llm-dashboard PC가 잠들어 있으면 빨리 포기
 FACE_DISPATCH_LIMIT = 200                  # 자동 출근 시 한 번에 스캔할 최대 사진 수
-FACE_AUTO_WAKE_ENV = "DASHBOARD_FACE_AUTO_WAKE"
-FACE_WAKE_COOLDOWN_ENV = "DASHBOARD_FACE_WAKE_COOLDOWN"
-FACE_WAKE_COOLDOWN_SECONDS = 1800          # 얼굴 엔진 PC 를 깨우는 매직 패킷은 30분에 한 번만
+# 얼굴 인식(Face)은 PC 가 꺼져 있어도 Wake-on-LAN 으로 깨우지 않습니다 — Pi 로컬 CPU 로만 실행합니다.
+# (photo_ai 이미지 분석·음성 인식의 WoL 경로는 그대로 유지합니다.)
 
 _auto_dispatch_tick_lock = threading.Lock()   # 틱 점검 중복 실행 방지
 _auto_dispatch_state = {"last_tick_at": 0.0, "last_scribe_started_at": 0.0, "last_pixel_started_at": 0.0,
-                        "last_face_wake_at": 0.0, "last_dispatched": None}
+                        "last_dispatched": None}
 DISPATCH_ORDER = ("face", "scribe", "pixel")   # 기본 순서 — 마지막으로 깨운 직원 다음부터 돌면서 한 명만 새로 깨움
 _watcher_lock = threading.Lock()
 _watcher_thread = None
@@ -1880,56 +1879,7 @@ def reset_auto_dispatch_state():
     """테스트용: 자동 출근 워처의 쿨다운·마지막 점검 기록을 처음으로 되돌립니다."""
     with _auto_dispatch_tick_lock:
         _auto_dispatch_state.update({"last_tick_at": 0.0, "last_scribe_started_at": 0.0,
-                                     "last_pixel_started_at": 0.0, "last_face_wake_at": 0.0,
-                                     "last_dispatched": None})
-
-
-def face_auto_wake_enabled():
-    """대기 인물 사진이 있는데 얼굴 엔진 PC 가 꺼져 있으면 깨울지. DASHBOARD_FACE_AUTO_WAKE=0 이면 끔."""
-    return _env_flag_enabled(FACE_AUTO_WAKE_ENV, True)
-
-
-def face_wake_cooldown():
-    return _env_float(FACE_WAKE_COOLDOWN_ENV, FACE_WAKE_COOLDOWN_SECONDS, 0.0)
-
-
-def _wake_pc_for_face():
-    """얼굴 엔진(llm-dashboard PC)에 연결되지 않을 때 Wake-on-LAN 매직 패킷을 한 번 보냅니다.
-
-    기다리지 않습니다 — PC 가 켜지면 다음 점검(쿨다운 뒤)에서 Face 가 출근합니다.
-    깨우기 실패 쿨다운(.runtime/wol_cooldown.json, 기본 30분) 중에는 다시 패킷을 보내지 않습니다.
-    돌려줌: {"sent": bool, "reason": "sent"|"disabled"|"not_configured"|"cooldown"|"error", ...}
-    """
-    if not face_auto_wake_enabled():
-        return {"sent": False, "reason": "disabled"}
-    try:
-        cfg = wol.load_wol_config()
-    except Exception as exc:
-        return {"sent": False, "reason": "error", "message": f"{type(exc).__name__}: {exc}"}
-    if not wol.is_configured(cfg):
-        return {"sent": False, "reason": "not_configured"}
-    now = time.time()
-    # 깨우기 실패 쿨다운 (photo_ai 등 다른 자동 경로의 실패까지 함께 봅니다)
-    try:
-        failure_remaining = float(wol.failure_cooldown_remaining(now=now) or 0.0)
-    except Exception:
-        failure_remaining = 0.0
-    if failure_remaining > 0:
-        return {"sent": False, "reason": "cooldown", "retry_after": max(1, int(failure_remaining))}
-    last = float(_auto_dispatch_state.get("last_face_wake_at") or 0.0)
-    cooldown = face_wake_cooldown()
-    if last and cooldown > 0 and now - last < cooldown:
-        return {"sent": False, "reason": "cooldown", "retry_after": max(1, int(cooldown - (now - last)))}
-    try:
-        res = wol.wake_now(cfg=cfg, ignore_cooldown=False)
-    except Exception as exc:
-        return {"sent": False, "reason": "error", "message": f"{type(exc).__name__}: {exc}"}
-    if isinstance(res, dict) and res.get("skipped"):
-        return {"sent": False, "reason": "cooldown",
-                "retry_after": max(1, int(res.get("cooldown_remaining") or 0))}
-    _auto_dispatch_state["last_face_wake_at"] = now
-    print("[*] 얼굴 스캔 대기 사진이 있어 PC(llm-dashboard)를 Wake-on-LAN 으로 깨웠습니다", flush=True)
-    return {"sent": True, "reason": "sent"}
+                                     "last_pixel_started_at": 0.0, "last_dispatched": None})
 
 
 def _pending_person_photo_rows(conn):
@@ -1989,10 +1939,7 @@ def _auto_dispatch_face(app=None):
         out["engine"] = res.get("engine")
     if res.get("retry_after") is not None:
         out["retry_after"] = res.get("retry_after")
-    if out["reason"] == "engine_unreachable" or (out.get("started") and res.get("engine") == photo_faces.LOCAL_ENGINE):
-        # PC 가 꺼져 있으면 깨워 둡니다 — 로컬 CPU 폴백으로 스캔하더라도 WoL 시도는 유지해 PC 가 켜지면 원격으로 복귀합니다.
-        # 얼굴 스캔 쿨다운(기본 1분) 뒤 다음 점검에서 출근합니다.
-        out["wake"] = _wake_pc_for_face()
+    # 얼굴 인식은 PC 가 꺼져 있으면 깨우지 않습니다 — Pi 로컬 CPU 로만 처리하도록 두고 WoL 은 보내지 않습니다.
     return out
 
 
