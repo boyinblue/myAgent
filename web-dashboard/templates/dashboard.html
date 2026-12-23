@@ -1091,6 +1091,13 @@
     .photo-history-item .ph-model { display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 6px; background: var(--accent-soft); color: var(--accent); font-size: 11px; }
     .photo-history-item .ph-detail { margin-left: 6px; color: var(--text-muted); }
     .photo-history-item .ph-actor { margin-left: 6px; color: var(--text-subtle); font-size: 11px; }
+    /* 이동·이름 변경 이력 — 옛 경로는 줄긋고 새 경로를 강조해 보여 줍니다 */
+    .photo-history-item[data-event="moved"]::before { background: #6366f1; }
+    .photo-history-item[data-event="renamed"]::before { background: #d97706; }
+    .photo-history-item .ph-move { display: inline; }
+    .photo-history-item .ph-move .ph-from { color: var(--text-muted); text-decoration: line-through; text-decoration-thickness: 1px; }
+    .photo-history-item .ph-move .ph-arrow { color: var(--accent); font-weight: 600; }
+    .photo-history-item .ph-move .ph-to { color: var(--text); font-weight: 600; }
     .photo-notes p { margin: 0 0 6px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
     .photo-notes .photo-notes-empty { color: var(--text-muted); }
     .photo-notes ul { margin: 0 0 6px; padding-left: 18px; }
@@ -11729,11 +11736,22 @@
   }
 
   // 🕒 이 사진의 기록 — 등록·회전·촬영일/메모/제목/태그 수정·민감/숨김·AI 분석(모델)·얼굴 인식·인물 이름을 시간순으로 보여 줍니다
+  // 이동·이름 변경 이력의 '이전 경로 → 새 경로' 는 두 부분을 나눠 보여 줍니다 (옛 경로는 줄긋고 새 경로 강조)
+  function photoHistoryDetailHtml(ev) {
+    const text = String(ev.detail || '');
+    if (text && (ev.event_type === 'moved' || ev.event_type === 'renamed') && text.includes(' → ')) {
+      const cut = text.indexOf(' → ');
+      const from = text.slice(0, cut), to = text.slice(cut + 3);
+      return `<span class="ph-detail ph-move"><span class="ph-from">${escapeHtml(from)}</span><span class="ph-arrow"> → </span><span class="ph-to">${escapeHtml(to)}</span></span>`;
+    }
+    return text ? `<span class="ph-detail">${escapeHtml(text)}</span>` : '';
+  }
+
   function photoHistoryItemHtml(ev) {
     const when = escapeHtml(ev.ts_text || '');
     const icon = escapeHtml(ev.icon || '•');
     const label = escapeHtml(ev.label || ev.event_type || '');
-    const detail = ev.detail ? `<span class="ph-detail">${escapeHtml(ev.detail)}</span>` : '';
+    const detail = photoHistoryDetailHtml(ev);
     const model = ev.model ? `<span class="ph-model">${escapeHtml(ev.model)}</span>` : '';
     const actor = ev.actor ? `<span class="ph-actor">${escapeHtml(ev.actor)}</span>` : '';
     return `<li class="photo-history-item" data-event="${escapeHtml(ev.event_type || '')}"><span class="ph-when">${when}</span><span class="ph-icon">${icon}</span><span class="ph-body"><b class="ph-label">${label}</b>${model}${detail}${actor}</span></li>`;

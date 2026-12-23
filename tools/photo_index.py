@@ -475,6 +475,7 @@ CREATE TABLE IF NOT EXISTS gemini_usage_log (
 CREATE TABLE IF NOT EXISTS photo_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     photo_id INTEGER NOT NULL,
+    sha256 TEXT,                        -- 사진 내용(sha256). photo_id 가 갈라져도 같은 사진의 기록을 잇습니다
     event_type TEXT NOT NULL,
     actor TEXT,
     model TEXT,
@@ -482,6 +483,7 @@ CREATE TABLE IF NOT EXISTS photo_history (
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_photo_history_photo_id ON photo_history(photo_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_photo_history_sha256 ON photo_history(sha256);
 
 CREATE INDEX IF NOT EXISTS idx_photo_auto_log_created ON photo_auto_log(created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_gemini_usage_created ON gemini_usage_log(created_at);
@@ -521,7 +523,7 @@ SCHEMA_INDEXES = (
     "idx_photo_tags_tag", "idx_photo_tags_tag_sha", "idx_photo_tags_tag_sha_src", "idx_photo_tags_sha_cover",
     "idx_photo_flags_cov", "idx_photo_links_sha", "idx_photo_trash_batch", "idx_photo_trash_sha",
     "idx_photo_files_photo", "idx_photo_files_live_cov", "idx_photos_phash", "idx_photos_taken",
-    "idx_similar_b", "idx_photo_ai_caption", "idx_photo_history_photo_id",
+    "idx_similar_b", "idx_photo_ai_caption", "idx_photo_history_photo_id", "idx_photo_history_sha256",
 )
 
 # ---------------------------------------------------------------- 사진별 상세 히스토리 (photo_history)
@@ -529,6 +531,8 @@ SCHEMA_INDEXES = (
 PHOTO_HISTORY_LABELS = {
     "registered": ("등록", "📥"),
     "scanned": ("스캔", "🔎"),
+    "moved": ("이동", "📁"),
+    "renamed": ("이름 변경", "✏️"),
     "rotated": ("회전", "🔄"),
     "date_changed": ("촬영일 수정", "📅"),
     "memo_updated": ("메모·제목 수정", "✏️"),
@@ -544,9 +548,12 @@ PHOTO_HISTORY_LABELS = {
 }
 
 
-def record_photo_history(conn, photo_id, event_type, *, actor=None, model=None, detail=None, created_at=None):
+def record_photo_history(conn, photo_id, event_type, *, actor=None, model=None, detail=None, created_at=None,
+                         sha256=None):
     """사진 한 장의 이력 한 건을 photo_history 에 남깁니다.
 
+    sha256: 사진 내용(해시). 안 넘기면 photo_id 로 photos.sha256 을 찾아 함께 저장합니다
+            (나중에 photo_id 가 바뀌어도 같은 사진의 기록을 sha256 으로 이어 볼 수 있게).
     커밋은 부르는 쪽에서 합니다 (그 작업이 들어가는 같은 트랜잭션에 기록이 함께 남도록).
     이력 기록이 실패해도 본 작업(등록·회전·저장)을 깨뜨리지 않도록 예외를 삼키고 False 를 돌려줍니다.
     """
@@ -554,10 +561,16 @@ def record_photo_history(conn, photo_id, event_type, *, actor=None, model=None, 
         if photo_id is None:
             return False
         ts = time.time() if created_at is None else float(created_at)
+        if sha256 is None:
+            try:
+                got = conn.execute("SELECT sha256 FROM photos WHERE id = ?", (int(photo_id),)).fetchone()
+                sha256 = got[0] if got else None
+            except sqlite3.Error:
+                sha256 = None
         conn.execute(
-            "INSERT INTO photo_history (photo_id, event_type, actor, model, detail, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (int(photo_id), str(event_type), actor, model, detail, ts))
+            "INSERT INTO photo_history (photo_id, sha256, event_type, actor, model, detail, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (int(photo_id), sha256, str(event_type), actor, model, detail, ts))
         return True
     except Exception:
         return False
@@ -569,19 +582,37 @@ def record_photo_history_by_sha(conn, sha256, event_type, *, actor=None, model=N
         row = conn.execute("SELECT id FROM photos WHERE sha256 = ? ORDER BY id LIMIT 1", (sha256,)).fetchone()
         if row is None:
             return False
-        return record_photo_history(conn, row[0], event_type, actor=actor, model=model, detail=detail)
+        return record_photo_history(conn, row[0], event_type, actor=actor, model=model, detail=detail,
+                                    sha256=sha256)
     except Exception:
         return False
 
 
-def list_photo_history(conn, photo_id, limit=200):
-    """사진 한 장의 이력 목록 (최신순). 화면용 이름·아이콘·시각 문자열을 함께 돌려줍니다."""
+def list_photo_history(conn, photo_id, limit=200, *, sha256=None):
+    """사진 한 장의 이력 목록 (최신순). 화면용 이름·아이콘·시각 문자열을 함께 돌려줍니다.
+
+    photo_id 가 같은 기록뿐 아니라 같은 내용(sha256)의 기록도 함께 보여 줍니다
+    (예전에 photo_id 가 갈라졌거나 DB 를 다시 만들었어도 같은 사진의 이력이 끊기지 않게).
+    """
+    if sha256 is None:
+        try:
+            got = conn.execute("SELECT sha256 FROM photos WHERE id = ?", (int(photo_id),)).fetchone()
+            sha256 = got[0] if got else None
+        except (sqlite3.Error, TypeError, ValueError):
+            sha256 = None
     try:
         rows = conn.execute(
             "SELECT id, event_type, actor, model, detail, created_at FROM photo_history "
-            "WHERE photo_id = ? ORDER BY created_at DESC, id DESC LIMIT ?", (photo_id, int(limit))).fetchall()
+            "WHERE photo_id = ? OR (sha256 IS NOT NULL AND sha256 = ?) "
+            "ORDER BY created_at DESC, id DESC LIMIT ?", (photo_id, sha256, int(limit))).fetchall()
     except sqlite3.Error:
-        return []
+        # sha256 컬럼이 없는 아주 예전 DB — photo_id 기준으로만 보여 줍니다
+        try:
+            rows = conn.execute(
+                "SELECT id, event_type, actor, model, detail, created_at FROM photo_history "
+                "WHERE photo_id = ? ORDER BY created_at DESC, id DESC LIMIT ?", (photo_id, int(limit))).fetchall()
+        except sqlite3.Error:
+            return []
     out = []
     for r in rows:
         event_type = r["event_type"]
@@ -730,6 +761,12 @@ def migrate(conn):
         conn.execute("ALTER TABLE photo_faces ADD COLUMN updated_at TEXT")
         conn.execute("UPDATE photo_faces SET updated_at = COALESCE(created_at, ?) WHERE updated_at IS NULL",
                      (now_iso(),))
+    # 예전 photo_history 테이블에는 사진 내용(sha256) 컬럼이 없으므로 보탭니다.
+    # 기존 행은 photo_id 로 photos 와 조인해 sha256 을 한 번 채워 둡니다 (이미 컬럼이 있으면 건드리지 않음).
+    hist_cols = {r[1] for r in conn.execute("PRAGMA table_info(photo_history)")}
+    if hist_cols and "sha256" not in hist_cols:
+        conn.execute("ALTER TABLE photo_history ADD COLUMN sha256 TEXT")
+        backfill_photo_history_sha256(conn)
     # 예전 DB 에 빠진 인덱스(커버링 인덱스 포함)를 만듭니다. 새 컬럼이 없는 표가 있을 수 있으니
     # 컬럼을 모두 보탠 뒤에 PERF_INDEXES 를 실행합니다.
     index_names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
@@ -737,6 +774,18 @@ def migrate(conn):
         conn.executescript(SCHEMA)
         conn.executescript(PERF_INDEXES)
     conn.commit()
+
+
+def backfill_photo_history_sha256(conn):
+    """photo_history.sha256 이 비어 있는 행을 photo_id 로 photos 와 조인해 채웁니다.
+    채울 수 있는 행(같은 photo_id 의 photos 행이 남아 있는 행)만 고칩니다. 커밋은 부르는 쪽에서."""
+    try:
+        cur = conn.execute(
+            "UPDATE photo_history SET sha256 = (SELECT p.sha256 FROM photos p WHERE p.id = photo_history.photo_id) "
+            "WHERE sha256 IS NULL AND EXISTS (SELECT 1 FROM photos p WHERE p.id = photo_history.photo_id)")
+        return cur.rowcount
+    except sqlite3.Error:
+        return 0
 
 
 # ---------------------------------------------------------------- SQLite 연결·락 대응 공용 설정
@@ -2872,12 +2921,28 @@ def purge_missing_photo_files(conn, file_ids=None, batch_size=None):
     return {"deleted_files": files, "deleted_photos": deleted_photos, "deleted_extras": extras}
 
 
-def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None, actor=None):
+def _take_move_candidate(conn, photo_id, sha256, move_candidates):
+    """이번 스캔에서 사라진 경로 중 같은 sha256 의 이동/이름 변경 후보 중 아직 안 쓰인 photo_files 행 하나.
+
+    후보 행이 DB 에 그대로(같은 rel_path·photo_id 로) 남아 있을 때만 돌려줍니다.
+    이미 다른 새 경로가 가져갔으면(rel_path 가 바뀌었으면) 건너뜁니다 — 재시도·롤백 뒤에도 안전합니다."""
+    for cand in (move_candidates.get(sha256) or ()):
+        row = conn.execute("SELECT id, rel_path, photo_id FROM photo_files WHERE id = ?", (cand["id"],)).fetchone()
+        if row is None or row["photo_id"] != photo_id or row["rel_path"] != cand["rel_path"]:
+            continue
+        return row
+    return None
+
+
+def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None, actor=None, move_candidates=None):
     """파일 하나를 photos·photo_files 에 반영합니다 (스캔과 아이폰 업로드 접수에서 함께 씁니다).
 
     prev: 이 경로의 이전 photo_files 기록 (size_bytes, modified_at, photo_id) 또는 None.
     stats: scan_medium 이 모으는 결과 딕셔너리 (없으면 이 파일 결과만 새로 담습니다).
     actor: 새로 등록한 주체를 photo_history 에 남길 이름 (없으면 '스캔').
+    move_candidates: scan_medium 이 넘기는 {sha256: [이번 스캔에서 사라진 photo_files 행, ...]}. 이 중 같은
+        내용(sha256)의 파일이 새 경로에서 발견되면 새 행을 만들지 않고 그 행의 경로만 옮기고
+        photo_history 에 moved(폴더 변경·둘 다 변경) / renamed(파일명만 변경) 를 남깁니다.
     반환: photos.id. 파일을 읽지 못해 반영하지 못했으면 None.
     """
     stats = stats if stats is not None else defaultdict(int)
@@ -2959,21 +3024,48 @@ def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None, actor=
                                 photo_id=photo_id, sha256=digest,
                                 detail=f"{until}년까지 찍은 사진이라 민감 지정")
                 stats["marked_sensitive"] += 1
-    conn.execute(
-        """INSERT INTO photo_files (photo_id, media_id, rel_path, file_name, extension, size_bytes,
-               modified_at, changed_at, missing, first_seen_at, last_seen_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-           ON CONFLICT(media_id, rel_path) DO UPDATE SET photo_id=excluded.photo_id,
-               size_bytes=excluded.size_bytes, modified_at=excluded.modified_at,
-               changed_at=excluded.changed_at, missing=0, last_seen_at=excluded.last_seen_at""",
-        (photo_id, media_id, rel, path.name, ext, st.st_size, mtime, ctime, ts, ts),
-    )
-    # photo_history — 새 사진은 '등록', 이미 아는 사진이 새 위치에서 발견되면 '스캔' 으로 남깁니다.
+    # 이동·이름 변경 감지 — 이번 스캔에서 사라진 옛 경로 중 같은 내용(sha256)의 행이 있으면
+    # 새 photo_files 행을 만들지 않고 그 행의 경로만 옮깁니다 (photo_id·first_seen_at·다른 기록 유지).
+    # 같은 내용이 옛 경로에도 그대로 살아 있는 진짜 복사본이면 옛 경로가 사라진 목록에 없으므로 해당 없음.
+    moved = None
+    if not new_photo and prev is None and move_candidates:
+        cand = _take_move_candidate(conn, photo_id, digest, move_candidates)
+        if cand is not None:
+            old_rel = cand["rel_path"]
+            try:
+                conn.execute(
+                    "UPDATE photo_files SET rel_path = ?, file_name = ?, extension = ?, size_bytes = ?, "
+                    "modified_at = ?, changed_at = ?, missing = 0, last_seen_at = ? WHERE id = ?",
+                    (rel, path.name, ext, st.st_size, mtime, ctime, ts, cand["id"]))
+            except sqlite3.IntegrityError:
+                moved = None   # 새 경로 행이 다른 데서 먼저 생겼음 — 아래 일반 추가 경로로
+            else:
+                old_dir, _, old_name = old_rel.rpartition("/")
+                new_dir, _, new_name = rel.rpartition("/")
+                event_type = "renamed" if (old_dir == new_dir and old_name != new_name) else "moved"
+                moved = {"event_type": event_type, "detail": f"{m['name']}:{old_rel} → {rel}"}
+                stats[event_type] += 1
+    if moved is None:
+        conn.execute(
+            """INSERT INTO photo_files (photo_id, media_id, rel_path, file_name, extension, size_bytes,
+                   modified_at, changed_at, missing, first_seen_at, last_seen_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+               ON CONFLICT(media_id, rel_path) DO UPDATE SET photo_id=excluded.photo_id,
+                   size_bytes=excluded.size_bytes, modified_at=excluded.modified_at,
+                   changed_at=excluded.changed_at, missing=0, last_seen_at=excluded.last_seen_at""",
+            (photo_id, media_id, rel, path.name, ext, st.st_size, mtime, ctime, ts, ts),
+        )
+    # photo_history — 새 사진은 '등록', 이동/이름 변경은 moved/renamed, 이미 아는 사진이 새 위치에서 발견되면 '스캔'
     # (지나간 사진의 옛 기록은 억지로 지어 넣지 않고 앞으로 일어나는 일만 기록합니다)
     if new_photo:
-        record_photo_history(conn, photo_id, "registered", actor=actor or "스캔", detail=f"{m['name']}:{rel}")
+        record_photo_history(conn, photo_id, "registered", actor=actor or "스캔", detail=f"{m['name']}:{rel}",
+                             sha256=digest)
+    elif moved:
+        record_photo_history(conn, photo_id, moved["event_type"], actor=actor or "스캔", detail=moved["detail"],
+                             sha256=digest)
     elif prev is None:
-        record_photo_history(conn, photo_id, "scanned", actor=actor or "스캔", detail=f"새 위치에서 발견: {m['name']}:{rel}")
+        record_photo_history(conn, photo_id, "scanned", actor=actor or "스캔",
+                             detail=f"새 위치에서 발견: {m['name']}:{rel}", sha256=digest)
     # 파일 이름·폴더 경로에 포켓몬고 흔적이 있으면 '포켓몬고' 태그를 자동으로 붙입니다 (이미 있으면 그대로)
     if pokemon_go_path_evidence([rel]) and ensure_pokemon_go_tag(conn, digest):
         stats["pokemon_tagged"] = stats.get("pokemon_tagged", 0) + 1
@@ -2996,7 +3088,8 @@ def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None, actor=
     return photo_id
 
 
-def index_file_retry(conn, cfg, m, root, media_id, path, prev=None, stats=None, *, delays=None, sleep_fn=None, actor=None):
+def index_file_retry(conn, cfg, m, root, media_id, path, prev=None, stats=None, *, delays=None, sleep_fn=None,
+                     actor=None, move_candidates=None):
     """index_file 을 실행하다 SQLite 잠김(database is locked/busy)이 나면 이 파일의 변경만 되돌리고
     잠깐 쉬었다 다시 시도합니다 (DB_LOCK_RETRY_DELAYS). 다른 작업(AI 분석·얼굴·대시보드)이 쓰기 잠금을
     busy_timeout 보다 오래 잡아도 스캔 전체가 멈추지 않게 합니다.
@@ -3009,9 +3102,12 @@ def index_file_retry(conn, cfg, m, root, media_id, path, prev=None, stats=None, 
     for attempt in range(len(delays) + 1):
         before = dict(stats)
         try:
-            if actor is None:
-                return index_file(conn, cfg, m, root, media_id, path, prev=prev, stats=stats)
-            return index_file(conn, cfg, m, root, media_id, path, prev=prev, stats=stats, actor=actor)
+            extra = {}
+            if actor is not None:
+                extra["actor"] = actor
+            if move_candidates is not None:
+                extra["move_candidates"] = move_candidates
+            return index_file(conn, cfg, m, root, media_id, path, prev=prev, stats=stats, **extra)
         except sqlite3.OperationalError as exc:
             try:
                 if conn.in_transaction:
@@ -3025,6 +3121,28 @@ def index_file_retry(conn, cfg, m, root, media_id, path, prev=None, stats=None, 
             print(f"[!] {Path(path).name}: DB 잠김 — {delays[attempt]}초 뒤 다시 시도 ({attempt + 1}/{len(delays)})",
                   flush=True)
             sleeper(delays[attempt])
+
+
+def _move_candidates(conn, media_id, rels):
+    """이번 스캔에서 사라진 경로(rels) 중 이동·이름 변경 후보가 될 photo_files 행을 sha256 별로 모읍니다.
+
+    같은 내용(sha256)의 옛 행이 사라졌고 새 경로에서 같은 내용이 나타나면 index_file 이 그 옛 행의 경로만
+    옮기고 moved/renamed 를 기록합니다. 반환: {sha256: [ {id, rel_path, photo_id}, ... ]} (rel_path 순).
+    """
+    out = {}
+    rels = list(rels)
+    for i in range(0, len(rels), 400):
+        chunk = rels[i:i + 400]
+        marks = ",".join("?" * len(chunk))
+        for r in conn.execute(
+                f"SELECT f.id, f.rel_path, f.photo_id, p.sha256 AS sha256 FROM photo_files f "
+                f"JOIN photos p ON p.id = f.photo_id "
+                f"WHERE f.media_id = ? AND f.rel_path IN ({marks})", [media_id, *chunk]):
+            out.setdefault(r["sha256"], []).append({"id": r["id"], "rel_path": r["rel_path"],
+                                                    "photo_id": r["photo_id"]})
+    for items in out.values():
+        items.sort(key=lambda x: x["rel_path"])
+    return out
 
 
 def scan_medium(conn, m, cfg, limit=0, force=False):
@@ -3061,21 +3179,16 @@ def scan_medium(conn, m, cfg, limit=0, force=False):
     walk_errors = []   # 폴더를 열지 못한 오류 (이때는 사진이 사라진 것인지 못 본 것인지 알 수 없음)
     stats = defaultdict(int)
     t0 = time.time()
-    for n, (path, ext) in enumerate(iter_files(root, excludes, cfg["extensions"], walk_errors), 1):
-        if limit and stats["processed"] >= limit:
-            break
-        rel = str(path.relative_to(root))
-        seen.add(rel)
-        if index_file_retry(conn, cfg, m, root, media_id, path, prev=known.get(rel), stats=stats) is None:
-            continue
-        if n % 200 == 0:
-            conn.commit()
-            rate = n / max(time.time() - t0, 1e-6)
-            print(f"[*] {n}개 확인 ({rate:.1f}/초) — 새 사진 {stats['new_photos']}, 같은 내용 {stats['duplicate_content']}, "
-                  f"변경없음 {stats['unchanged']}, 오류 {stats['errors']}", flush=True)
-
+    # 이동·이름 변경 감지용 — 파일을 처리하기 전에 이번 스캔에서 보이는 파일 목록과 사라진 경로를 먼저
+    # 계산합니다. 사라진 옛 경로 중 같은 내용(sha256)이 새 경로에서 나타나면 index_file 이 새 행을 만들지
+    # 않고 그 옛 행의 경로만 옮기며 moved/renamed 를 남깁니다 (진짜 복사본은 옛 경로가 살아 있어 해당 없음).
+    files = None
+    in_trash = hidden = cleared = None
+    move_candidates = {}
     if not limit:
-        gone = [rel for rel in known if rel not in seen]
+        files = list(iter_files(root, excludes, cfg["extensions"], walk_errors))
+        present = {str(path.relative_to(root)) for path, _ in files}
+        gone = [rel for rel in known if rel not in present]
         # .photo_trash 에서 되돌리기를 기다리는 파일은 restore_batch 가 photo_files 행을 되살리므로 남겨 둡니다
         held = {r[0] for r in conn.execute(
             "SELECT rel_path FROM photo_trash WHERE media_id = ? AND restored_at IS NULL AND purged_at IS NULL",
@@ -3086,6 +3199,24 @@ def scan_medium(conn, m, cfg, limit=0, force=False):
                   and ("" in walk_errors or any(rel.startswith(d + os.sep) for d in walk_errors))]
         hidden_set = set(hidden)
         cleared = [rel for rel in gone if rel not in held and rel not in hidden_set]
+        move_candidates = _move_candidates(conn, media_id, cleared)
+    iterator = files if files is not None else iter_files(root, excludes, cfg["extensions"], walk_errors)
+    for n, (path, ext) in enumerate(iterator, 1):
+        if limit and stats["processed"] >= limit:
+            break
+        rel = str(path.relative_to(root))
+        seen.add(rel)
+        if index_file_retry(conn, cfg, m, root, media_id, path, prev=known.get(rel), stats=stats,
+                            move_candidates=move_candidates or None) is None:
+            continue
+        if n % 200 == 0:
+            conn.commit()
+            rate = n / max(time.time() - t0, 1e-6)
+            print(f"[*] {n}개 확인 ({rate:.1f}/초) — 새 사진 {stats['new_photos']}, 같은 내용 {stats['duplicate_content']}, "
+                  f"이동 {stats['moved']}, 이름 변경 {stats['renamed']}, 변경없음 {stats['unchanged']}, "
+                  f"오류 {stats['errors']}", flush=True)
+
+    if not limit:
         newly = 0
         for rel in in_trash + hidden:
             newly += conn.execute("UPDATE photo_files SET missing = 1 WHERE media_id = ? AND rel_path = ? AND missing = 0",
@@ -3835,8 +3966,8 @@ def rename_file(conn, cfg, file_id, new_name):
     """파일 이름 바꾸기 (같은 폴더 안). 확장자는 원래대로 유지합니다 (안 쓰면 붙여 줌).
     성공하면 새 상대 경로, 실패하면 ValueError(사유)."""
     row = conn.execute(
-        """SELECT f.id, f.media_id, f.rel_path, f.size_bytes, f.extension, m.name AS media FROM photo_files f
-           JOIN media m ON m.id = f.media_id WHERE f.id = ? AND f.missing = 0""", (file_id,)).fetchone()
+        """SELECT f.id, f.photo_id, f.media_id, f.rel_path, f.size_bytes, f.extension, m.name AS media
+           FROM photo_files f JOIN media m ON m.id = f.media_id WHERE f.id = ? AND f.missing = 0""", (file_id,)).fetchone()
     if row is None:
         raise ValueError("파일을 찾을 수 없습니다")
     name = " ".join(str(new_name or "").split()).strip(". ")
@@ -3869,6 +4000,8 @@ def rename_file(conn, cfg, file_id, new_name):
     def record_rename():
         conn.execute("UPDATE photo_files SET rel_path = ?, file_name = ?, changed_at = ? WHERE id = ?",
                      (new_rel, name, now_iso(), file_id))
+        record_photo_history(conn, row["photo_id"], "renamed", actor="관리자",
+                             detail=f"{row['media']}:{row['rel_path']} → {new_rel}")
         conn.commit()
 
     with_db_retry(conn, record_rename, immediate=True)
@@ -3879,7 +4012,8 @@ def move_file(conn, cfg, file_id, new_dir):
     """파일을 같은 매체의 다른 폴더로 옮깁니다 (이름은 그대로). new_dir: 매체 루트 기준 폴더 ("" 이면 최상위).
     폴더가 없으면 만듭니다. 옮긴 뒤 원래 폴더가 비면 지웁니다. 성공하면 새 상대 경로, 실패하면 ValueError(사유)."""
     row = conn.execute(
-        """SELECT f.id, f.media_id, f.rel_path, f.size_bytes FROM photo_files f
+        """SELECT f.id, f.photo_id, f.media_id, f.rel_path, f.size_bytes, m.name AS media
+           FROM photo_files f JOIN media m ON m.id = f.media_id
            WHERE f.id = ? AND f.missing = 0""", (file_id,)).fetchone()
     if row is None:
         raise ValueError("파일을 찾을 수 없습니다")
@@ -3913,6 +4047,8 @@ def move_file(conn, cfg, file_id, new_dir):
     def record_move_path():
         conn.execute("UPDATE photo_files SET rel_path = ?, changed_at = ? WHERE id = ?",
                      (new_rel, now_iso(), file_id))
+        record_photo_history(conn, row["photo_id"], "moved", actor="관리자",
+                             detail=f"{row['media']}:{row['rel_path']} → {new_rel}")
         conn.commit()
 
     with_db_retry(conn, record_move_path, immediate=True)

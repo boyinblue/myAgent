@@ -186,6 +186,7 @@ SCHEMA_REQUIRED_COLUMNS = {
     "hidden_folder_rules": ("action",),
     "photo_faces": ("ignored", "source", "updated_at", "cluster_excluded"),
     "people": ("hidden", "no_label"),
+    "photo_history": ("sha256",),
 }
 
 
@@ -1782,8 +1783,8 @@ def api_photo_history(photo_id):
         row = _get_visible_photo(conn, photo_id)
         if row is None:
             return jsonify({"error": "not found"}), 404
-        events = pix.list_photo_history(conn, photo_id)
-        return jsonify({"photo_id": photo_id, "events": events, "count": len(events)})
+        events = pix.list_photo_history(conn, photo_id, sha256=row["sha256"])
+        return jsonify({"photo_id": photo_id, "sha256": row["sha256"], "events": events, "count": len(events)})
     finally:
         conn.close()
 
