@@ -114,7 +114,25 @@
   <main class="card">
     <div class="logo" aria-hidden="true">🔐</div>
     <h1>아카이브 대시보드</h1>
-    <p class="lead">아이디와 비밀번호를 입력해 주세요.</p>
+    <p class="lead" id="loginLead">{% if remembered_accounts %}기억된 계정으로 바로 로그인하거나, 다른 계정으로 로그인해 주세요.{% else %}아이디와 비밀번호를 입력해 주세요.{% endif %}</p>
+    {% if remembered_accounts %}
+    <section id="rememberedSection" class="remembered" aria-label="이 브라우저에 기억된 계정">
+      <div class="remembered-title">기억된 계정</div>
+      <div class="remembered-list" id="rememberedList">
+        {% for acc in remembered_accounts %}
+        <div class="remembered-item" role="button" tabindex="0" data-username="{{ acc.username }}" aria-label="{{ acc.display_name or acc.username }} 계정으로 로그인">
+          <span class="remembered-avatar" aria-hidden="true">{{ (acc.display_name or acc.username)[:1]|upper }}</span>
+          <span class="remembered-text">
+            <span class="remembered-name">{{ acc.display_name or acc.username }}</span>
+            <span class="remembered-username">@{{ acc.username }}</span>
+          </span>
+          <button type="button" class="remembered-remove" data-remove="{{ acc.username }}" aria-label="{{ acc.username }} 이 브라우저에서 제거" title="이 브라우저에서 제거">×</button>
+        </div>
+        {% endfor %}
+      </div>
+      <div class="remembered-divider"><span>또는 다른 계정으로 로그인</span></div>
+    </section>
+    {% endif %}
     <form id="loginForm" autocomplete="off" novalidate>
       <label for="loginUsername">아이디</label>
       <input type="text" id="loginUsername" name="username" autocomplete="username"
@@ -136,6 +154,11 @@
       // CSRF 토큰 — 로그인 POST 에 X-CSRF-Token 헤더로 함께 보냅니다 (서버가 세션 토큰과 대조).
       const csrfMeta = document.querySelector('meta[name="csrf-token"]');
       const csrfToken = csrfMeta ? (csrfMeta.getAttribute('content') || '') : '';
+      const leadEl = document.getElementById('loginLead');
+      const rememberedSection = document.getElementById('rememberedSection');
+      const rememberedList = document.getElementById('rememberedList');
+      // 로그인 뒤 돌아갈 내부 경로 (서버가 정제해 넘겨준 값)
+      const nextUrl = {{ (next_url or '')|tojson }};
 
       function showError(message) {
         errorEl.textContent = message;
@@ -186,7 +209,7 @@
             return;
           }
           pwEl.value = '';
-          location.replace('/');
+          location.replace(nextUrl || '/');
         } catch (e) {
           pwEl.value = '';
           showError('서버에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요.');
@@ -194,6 +217,86 @@
           submitBtn.disabled = false;
         }
       });
+
+      // ── 기억된 계정 1클릭 로그인 (기기 토큰 30일 · 비밀번호 생략) ──
+      function authHeaders() {
+        return Object.assign({ 'Content-Type': 'application/json' },
+          csrfToken ? { 'X-CSRF-Token': csrfToken } : {});
+      }
+      function hideRememberedIfEmpty() {
+        if (!rememberedList || !rememberedSection) return;
+        if (rememberedList.querySelectorAll('.remembered-item').length === 0) {
+          rememberedSection.style.display = 'none';
+          if (leadEl) leadEl.textContent = '아이디와 비밀번호를 입력해 주세요.';
+        }
+      }
+      async function quickLogin(item) {
+        const username = item.getAttribute('data-username');
+        if (!username || item.classList.contains('busy')) return;
+        clearError();
+        item.classList.add('busy');
+        try {
+          const resp = await fetch('/api/auth/quick-login', {
+            method: 'POST',
+            headers: authHeaders(),
+            body: JSON.stringify({ username: username, next: nextUrl }),
+            cache: 'no-store',
+            credentials: 'same-origin'
+          });
+          let data = {};
+          try { data = await resp.json(); } catch (e) { data = {}; }
+          if (!resp.ok) {
+            item.classList.remove('busy');
+            showError(data.error || ('로그인하지 못했습니다 (HTTP ' + resp.status + ').'));
+            return;
+          }
+          location.replace((data && data.next) || nextUrl || '/');
+        } catch (e) {
+          item.classList.remove('busy');
+          showError('서버에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요.');
+        }
+      }
+      async function forgetAccount(btn, item) {
+        const username = btn.getAttribute('data-remove');
+        if (!username || !item) return;
+        btn.disabled = true;
+        try {
+          const resp = await fetch('/api/auth/quick-login/forget', {
+            method: 'POST',
+            headers: authHeaders(),
+            body: JSON.stringify({ username: username }),
+            cache: 'no-store',
+            credentials: 'same-origin'
+          });
+          if (!resp.ok) { btn.disabled = false; return; }
+          item.remove();
+          hideRememberedIfEmpty();
+        } catch (e) {
+          btn.disabled = false;
+        }
+      }
+      if (rememberedList) {
+        rememberedList.querySelectorAll('.remembered-item').forEach((item) => {
+          item.addEventListener('click', (event) => {
+            if (event.target.closest('.remembered-remove')) return;
+            quickLogin(item);
+          });
+          item.addEventListener('keydown', (event) => {
+            if (event.target.closest('.remembered-remove')) return;
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault();
+              quickLogin(item);
+            }
+          });
+        });
+        rememberedList.querySelectorAll('.remembered-remove').forEach((btn) => {
+          btn.addEventListener('click', (event) => {
+            event.stopPropagation();
+            event.preventDefault();
+            forgetAccount(btn, btn.closest('.remembered-item'));
+          });
+        });
+      }
     })();
   </script>
 </body>

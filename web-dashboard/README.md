@@ -252,6 +252,18 @@ Settings 탭 **⚙️ 백업 드라이브 설정**(관리자 전용, `GET/PUT /a
 
 ## 로그인과 민감 사진 잠금
 
+### 🔑 기억된 계정 1클릭 로그인 (비관리자 · 기기 토큰 30일)
+
+일반 사용자가 아이디·비밀번호로 로그인하면 이 브라우저에 `myagent_device` 쿠키(`HttpOnly · SameSite=Lax · 30일`; 운영 HTTPS 는 Apache 가 `Secure` 추가)를 발급합니다.
+쿠키에는 불투명 랜덤 토큰만 넣고, `credentials/users.db` 의 `device_login_tokens` 표에는 **SHA-256 해시(`token_hash`)만** `(token_hash, user_id)` 복합 키로 저장합니다(한 브라우저에서 여러 일반 계정을 기억).
+로그아웃해도 이 쿠키는 유지되고, 로그인 화면(`/`)에 이 브라우저에서 로그인한 적 있는 일반 계정(이니셜 아바타 · 표시 이름 · `@username` · `×`)이 나옵니다.
+
+- 카드 클릭 → `POST /api/auth/quick-login` `{username}`: 비밀번호 없이 세션 발급 + `last_used_at`·`expires_at` 30일 연장 + `next` 반환.
+- `×` 클릭 → `POST /api/auth/quick-login/forget` `{username}`: 그 브라우저의 `(token_hash, user_id)` 레코드만 삭제, 남은 계정이 0개면 쿠키도 삭제.
+- **관리자 제외**: `role == 'admin'` · `.env` 관리자 계정은 토큰을 발급·등록하지 않고 목록에 나오지 않으며, 1클릭 로그인 요청은 403 `admin_not_allowed` 입니다.
+- 만료 · 비활성 · 삭제된 계정, 로그인 실패로 잠긴 계정, **비밀번호가 바뀐 계정**(`password_fingerprint` 불일치)은 목록에서 빠지고 1클릭 로그인도 거부됩니다.
+- 두 API 모두 기존 CSRF 규칙(`X-CSRF-Token` 필수 · 출처 검증 · JSON 외 415)을 따릅니다(`csrf.py` `TOKEN_REQUIRED_PATHS`).
+
 오른쪽 위 `🔑 로그인`에 관리자 비밀번호(`.env`의 `DASHBOARD_ADMIN_PASSWORD`)를 넣으면 관리자 권한을 받습니다.
 민감 사진은 관리자(`is_admin`)이면 2차 비밀번호 없이 볼 수 있습니다 — 민감 사진 보기·필터·지정·해제·검토는 모두 관리자 로그인만 확인합니다.
 관리자가 아니면 민감 사진은 목록·상세·이미지 어디에도 나오지 않고, `sensitive_only=1`·`has=sensitive` 요청은 403 `admin_required` 로 막힙니다.

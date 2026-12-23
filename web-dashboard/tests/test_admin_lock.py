@@ -8,6 +8,7 @@
 
 예외(일부러 잠그지 않은 것):
   - POST /api/auth/login, POST /api/auth/logout, POST /api/admin/login, POST /api/admin/logout : 로그인 자체
+  - POST /api/auth/quick-login, POST /api/auth/quick-login/forget : 비관리자 기기 토큰 1클릭 로그인·잊기 (비밀번호 로그인과 같은 공개 인증 경로, CSRF 보호)
   - POST /api/photos/impressions, POST /api/photos/<id>/click : 열람하며 자동으로 쌓는 노출·클릭 수
   - /api/phone/... : 아이폰 앱 전용 기기 토큰 인증 체계
   - POST /api/voice/upload : 아이폰 앱 음성 업로드 — 기기 토큰(PHONE_UPLOAD_TOKEN) 또는 로그인 사용자 허용 (삭제는 관리자 전용)
@@ -39,7 +40,8 @@ DAY = "2026-12-18"
 ADMIN_ERROR = "관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요."
 
 # 로그인 자체 — 관리자가 아니어도 불러야 합니다
-LOGIN_ENDPOINTS = {"/api/auth/login", "/api/auth/logout", "/api/admin/login", "/api/admin/logout"}
+LOGIN_ENDPOINTS = {"/api/auth/login", "/api/auth/logout", "/api/admin/login", "/api/admin/logout",
+                   "/api/auth/quick-login", "/api/auth/quick-login/forget"}
 # 열람하면 자동으로 쌓이는 읽기 부수효과(노출·클릭 수) — 사용자가 누르는 '작업'이 아니므로 유지
 READ_SIDE_EFFECT_ENDPOINTS = {"/api/photos/impressions", "/api/photos/<int:photo_id>/click"}
 # 사진 다운로드(ZIP) — 서버 상태를 바꾸지 않고 볼 수 있는 사진 원본을 내려받는 읽기 작업입니다.

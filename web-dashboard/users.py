@@ -10,11 +10,13 @@
   딕셔너리에는 password_hash 가 절대 포함되지 않습니다.
 """
 
+import hashlib
 import hmac
 import json
 import math
 import os
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -39,6 +41,17 @@ MAX_FAILED_LOGINS = 5
 LOCKOUT_SECONDS = 900
 _UNSET = object()
 
+# 🔑 1클릭 로그인(이 브라우저에 기억된 일반 계정) — 브라우저당 불투명 기기 토큰 1개, 30일.
+#   · 쿠키에는 원본 토큰만, DB 에는 SHA-256 해시(token_hash)만 저장합니다.
+#   · 한 브라우저에서 여러 일반 사용자가 번갈아 쓸 수 있게 (token_hash, user_id) 복합 키로 쌓습니다.
+#   · 관리자(role == 'admin' · 환경변수 관리자)는 절대 발급·등록·노출하지 않습니다.
+#   · 비밀번호가 바뀌면 password_fingerprint 가 어긋나 기존 토큰이 자동 무효화됩니다.
+DEVICE_COOKIE_NAME = 'myagent_device'
+DEVICE_TOKEN_TTL_DAYS = 30
+DEVICE_TOKEN_TTL_SECONDS = DEVICE_TOKEN_TTL_DAYS * 24 * 60 * 60
+MAX_DEVICE_USER_AGENT_LENGTH = 200
+_DEVICE_TOKEN_RE = re.compile(r'^[A-Za-z0-9_-]{20,128}$')
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -55,6 +68,22 @@ CREATE TABLE IF NOT EXISTS users (
     locked_until REAL
 )
 """
+
+_DEVICE_TOKENS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS device_login_tokens (
+    token_hash TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT NOT NULL,
+    expires_at REAL NOT NULL,
+    user_agent TEXT NOT NULL DEFAULT '',
+    password_fingerprint TEXT NOT NULL,
+    PRIMARY KEY (token_hash, user_id)
+)
+"""
+_DEVICE_TOKENS_INDEX = (
+    'CREATE INDEX IF NOT EXISTS idx_device_login_tokens_user ON device_login_tokens(user_id)'
+)
 
 _db_lock = threading.Lock()
 
@@ -147,6 +176,9 @@ def _connect(db_path: Path, create: bool = True):
                 conn.execute("ALTER TABLE users ADD COLUMN failed_login_count INTEGER NOT NULL DEFAULT 0")
             if 'locked_until' not in cols:
                 conn.execute("ALTER TABLE users ADD COLUMN locked_until REAL")
+            # 1클릭 로그인 기기 토큰 표 (기존 users.db 에는 자동 생성)
+            conn.execute(_DEVICE_TOKENS_SCHEMA)
+            conn.execute(_DEVICE_TOKENS_INDEX)
             conn.commit()
         except sqlite3.Error:
             conn.close()
@@ -432,6 +464,8 @@ def update_user(user_id, display_name=None, role=None, is_active=None, password=
             if new_password_hash is not None:
                 updates.append('password_hash = ?')
                 values.append(new_password_hash)
+                # 비밀번호가 바뀌면 기존 기기 토큰은 즉시 무효 (지문 불일치 + 행 정리)
+                conn.execute('DELETE FROM device_login_tokens WHERE user_id = ?', (int(user_id),))
             if new_allowed_json is not None:
                 updates.append('allowed_tags = ?')
                 values.append(new_allowed_json)
@@ -458,6 +492,7 @@ def delete_user(user_id, acting_username=None, db_path=None) -> bool:
                 if _active_admin_count(conn, exclude_id=row['id']) == 0 and not env_admin_configured():
                     raise ValueError('마지막 관리자 계정은 삭제할 수 없습니다.')
             conn.execute('DELETE FROM users WHERE id = ?', (int(user_id),))
+            conn.execute('DELETE FROM device_login_tokens WHERE user_id = ?', (int(user_id),))
             conn.commit()
         finally:
             conn.close()
@@ -660,3 +695,277 @@ def authenticate(username, password, db_path=None):
     if result.get('status') == 'ok':
         return result['user']
     return None
+
+
+# ── 🔑 1클릭 로그인 기기 토큰 ──────────────────────────────────────────
+
+def new_device_token() -> str:
+    """브라우저에 심을 불투명 랜덤 기기 토큰 (256비트, URL-safe)."""
+    return secrets.token_urlsafe(32)
+
+
+def valid_device_token_format(token) -> bool:
+    return isinstance(token, str) and bool(_DEVICE_TOKEN_RE.match(token.strip()))
+
+
+def hash_device_token(token) -> str:
+    """DB 에 저장하는 기기 토큰 지문 — 원본 토큰은 절대 저장하지 않습니다."""
+    return hashlib.sha256(str(token).strip().encode('utf-8')).hexdigest()
+
+
+def _password_fingerprint(password_hash) -> str:
+    """비밀번호 해시의 지문(버전) — 비밀번호가 바뀌면 해시(솔트 포함)가 바뀌어 어긋납니다."""
+    return hashlib.sha256(('myagent-pw:' + str(password_hash or '')).encode('utf-8')).hexdigest()
+
+
+def _is_env_admin_username(username) -> bool:
+    return bool(env_admin_configured()) and str(username or '').strip().lower() == _env_admin_username()
+
+
+def _valid_device_rows(conn, token_hash, now):
+    """이 기기 토큰에 유효하게 연결된 일반 계정 행 — 만료·비활성·삭제·잠금·비번 변경·관리자는 뺍니다."""
+    rows = conn.execute(
+        'SELECT t.expires_at, t.last_used_at, t.password_fingerprint, t.user_id AS uid, '
+        'u.username, u.display_name, u.role, u.is_active, u.password_hash, u.locked_until '
+        'FROM device_login_tokens t JOIN users u ON u.id = t.user_id '
+        'WHERE t.token_hash = ? AND t.expires_at > ? '
+        'ORDER BY t.last_used_at DESC, t.user_id ASC', (token_hash, now)
+    ).fetchall()
+    out = []
+    for row in rows:
+        if (row['role'] or 'user') == 'admin':
+            continue
+        if _is_env_admin_username(row['username']):
+            continue
+        if int(row['is_active'] or 0) != 1:
+            continue
+        locked_until = _as_float(row['locked_until'])
+        if locked_until is not None and locked_until > now:
+            continue
+        if not hmac.compare_digest(str(row['password_fingerprint']), _password_fingerprint(row['password_hash'])):
+            continue
+        out.append(row)
+    return out
+
+
+def register_device_login(token, user_id, user_agent='', db_path=None, now=None) -> bool:
+    """비밀번호 로그인에 성공한 일반 사용자를 이 브라우저의 기기 토큰에 등록(upsert).
+
+    같은 (token_hash, user_id) 가 있으면 만료 30일·last_used_at·비밀번호 지문을 갱신합니다.
+    관리자(role == 'admin' · 환경변수 관리자) · 비활성 계정은 절대 등록하지 않습니다 → False.
+    """
+    if not valid_device_token_format(token) or user_id is None:
+        return False
+    now = time.time() if now is None else float(now)
+    token_hash = hash_device_token(token)
+    user_agent_text = str(user_agent or '')[:MAX_DEVICE_USER_AGENT_LENGTH]
+    path = resolve_db_path(db_path)
+    with _db_lock:
+        conn = _connect(path, create=True)
+        try:
+            row = conn.execute(
+                'SELECT id, username, password_hash, role, is_active FROM users WHERE id = ?', (int(user_id),)
+            ).fetchone()
+            if row is None or (row['role'] or 'user') == 'admin':
+                return False
+            if _is_env_admin_username(row['username']) or int(row['is_active'] or 0) != 1:
+                return False
+            now_iso = _now_iso()
+            expires_at = now + DEVICE_TOKEN_TTL_SECONDS
+            conn.execute('DELETE FROM device_login_tokens WHERE expires_at <= ?', (now,))
+            conn.execute(
+                'INSERT INTO device_login_tokens '
+                '(token_hash, user_id, created_at, last_used_at, expires_at, user_agent, password_fingerprint) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?) '
+                'ON CONFLICT(token_hash, user_id) DO UPDATE SET '
+                'last_used_at = excluded.last_used_at, expires_at = excluded.expires_at, '
+                'user_agent = excluded.user_agent, password_fingerprint = excluded.password_fingerprint',
+                (token_hash, int(row['id']), now_iso, now_iso, expires_at, user_agent_text,
+                 _password_fingerprint(row['password_hash']))
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return True
+
+
+def list_device_accounts(token, db_path=None, now=None) -> list:
+    """이 브라우저의 기기 토큰으로 1클릭 로그인할 수 있는 일반 계정 목록.
+    돌려주는 항목은 username · display_name 만 (해시·비밀번호·관리자 없음)."""
+    if not valid_device_token_format(token):
+        return []
+    now = time.time() if now is None else float(now)
+    path = resolve_db_path(db_path)
+    if not path.exists():
+        return []
+    token_hash = hash_device_token(token)
+    try:
+        with _db_lock:
+            conn = _connect(path, create=False)
+            if conn is None:
+                return []
+            try:
+                rows = _valid_device_rows(conn, token_hash, now)
+            finally:
+                conn.close()
+    except sqlite3.Error:
+        return []
+    return [{'username': row['username'], 'display_name': row['display_name'] or ''} for row in rows]
+
+
+def verify_device_login(token, username=None, user_id=None, db_path=None, now=None) -> dict:
+    """기기 토큰으로 1클릭 로그인할 계정 확인.
+
+    반환:
+      {'status': 'ok', 'user': {...}}   — 유효 (만료 전 · 활성 · 일반 계정 · 잠금 아님 · 비밀번호 지문 일치)
+      {'status': 'admin'}               — 관리자(role == 'admin' · 환경변수 관리자) → 절대 거부
+      {'status': 'locked', ...}         — 로그인 실패 누적으로 잠긴 계정
+      {'status': 'invalid'}             — 토큰 없음·만료·삭제·비활성·비밀번호 변경 등
+    """
+    now = time.time() if now is None else float(now)
+    uname = str(username or '').strip().lower()
+    uid = None
+    if user_id not in (None, ''):
+        try:
+            uid = int(user_id)
+        except (TypeError, ValueError):
+            return {'status': 'invalid'}
+    if not uname and uid is None:
+        return {'status': 'invalid'}
+    if uname and _is_env_admin_username(uname):
+        return {'status': 'admin'}
+    if not valid_device_token_format(token):
+        return {'status': 'invalid'}
+    path = resolve_db_path(db_path)
+    if not path.exists():
+        return {'status': 'invalid'}
+    token_hash = hash_device_token(token)
+    try:
+        with _db_lock:
+            conn = _connect(path, create=False)
+            if conn is None:
+                return {'status': 'invalid'}
+            try:
+                select_cols = ('id, username, display_name, password_hash, role, is_active, locked_until '
+                               'FROM users WHERE ')
+                if uname:
+                    row = conn.execute('SELECT ' + select_cols + 'username = ?', (uname,)).fetchone()
+                else:
+                    row = conn.execute('SELECT ' + select_cols + 'id = ?', (uid,)).fetchone()
+                if row is None:
+                    return {'status': 'invalid'}
+                if (row['role'] or 'user') == 'admin' or _is_env_admin_username(row['username']):
+                    return {'status': 'admin'}
+                if int(row['is_active'] or 0) != 1:
+                    return {'status': 'invalid'}
+                locked_until = _as_float(row['locked_until'])
+                if locked_until is not None and locked_until > now:
+                    return {
+                        'status': 'locked',
+                        'username': row['username'],
+                        'locked_until': locked_until,
+                        'remaining_seconds': max(1, int(math.ceil(locked_until - now))),
+                    }
+                record = conn.execute(
+                    'SELECT expires_at, password_fingerprint FROM device_login_tokens '
+                    'WHERE token_hash = ? AND user_id = ?', (token_hash, int(row['id']))
+                ).fetchone()
+                if record is None or float(record['expires_at'] or 0) <= now:
+                    return {'status': 'invalid'}
+                if not hmac.compare_digest(str(record['password_fingerprint']),
+                                           _password_fingerprint(row['password_hash'])):
+                    return {'status': 'invalid'}
+                user = {
+                    'id': row['id'],
+                    'username': row['username'],
+                    'display_name': row['display_name'] or '',
+                    'role': 'user',
+                    'source': 'db',
+                }
+                return {'status': 'ok', 'user': user}
+            finally:
+                conn.close()
+    except sqlite3.Error:
+        return {'status': 'invalid'}
+
+
+def touch_device_login(token, user_id, db_path=None, now=None) -> bool:
+    """1클릭 로그인 성공 시 last_used_at 갱신 + 만료 30일 연장."""
+    if not valid_device_token_format(token) or user_id is None:
+        return False
+    now = time.time() if now is None else float(now)
+    path = resolve_db_path(db_path)
+    if not path.exists():
+        return False
+    token_hash = hash_device_token(token)
+    try:
+        with _db_lock:
+            conn = _connect(path, create=False)
+            if conn is None:
+                return False
+            try:
+                cur = conn.execute(
+                    'UPDATE device_login_tokens SET last_used_at = ?, expires_at = ? '
+                    'WHERE token_hash = ? AND user_id = ?',
+                    (_now_iso(), now + DEVICE_TOKEN_TTL_SECONDS, token_hash, int(user_id))
+                )
+                conn.commit()
+                return cur.rowcount > 0
+            finally:
+                conn.close()
+    except sqlite3.Error:
+        return False
+
+
+def forget_device_account(token, username=None, user_id=None, db_path=None, now=None) -> int:
+    """이 브라우저에서 한 계정만 잊기 — 그 (token_hash, user_id) 레코드만 삭제합니다.
+    남은 유효 계정 수를 돌려줍니다 (0이면 남은 행도 정리 — 호출부가 쿠키를 지웁니다)."""
+    if not valid_device_token_format(token):
+        return 0
+    now = time.time() if now is None else float(now)
+    uname = str(username or '').strip().lower()
+    uid = None
+    if user_id not in (None, ''):
+        try:
+            uid = int(user_id)
+        except (TypeError, ValueError):
+            return 0
+    if not uname and uid is None:
+        return 0
+    path = resolve_db_path(db_path)
+    if not path.exists():
+        return 0
+    token_hash = hash_device_token(token)
+    try:
+        with _db_lock:
+            conn = _connect(path, create=False)
+            if conn is None:
+                return 0
+            try:
+                if uid is None:
+                    row = conn.execute('SELECT id FROM users WHERE username = ?', (uname,)).fetchone()
+                    if row is not None:
+                        uid = int(row['id'])
+                    else:
+                        # 이미 사라진 계정 — 같은 아이디로 남은 토큰 행이 있으면 정리
+                        conn.execute(
+                            'DELETE FROM device_login_tokens WHERE token_hash = ? AND user_id IN '
+                            '(SELECT id FROM users WHERE username = ?)', (token_hash, uname)
+                        )
+                        conn.commit()
+                        uid = None
+                if uid is not None:
+                    conn.execute(
+                        'DELETE FROM device_login_tokens WHERE token_hash = ? AND user_id = ?',
+                        (token_hash, int(uid))
+                    )
+                    conn.commit()
+                remaining = len(_valid_device_rows(conn, token_hash, now))
+                if remaining == 0:
+                    conn.execute('DELETE FROM device_login_tokens WHERE token_hash = ?', (token_hash,))
+                    conn.commit()
+                return remaining
+            finally:
+                conn.close()
+    except sqlite3.Error:
+        return 0

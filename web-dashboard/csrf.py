@@ -16,7 +16,7 @@
      기존 자동화·테스트 호환을 위해서입니다.
    - 세션 쿠키가 아니라 기기 토큰(Bearer)이나 내부 인증을 쓰는 경로는 검사에서 뺍니다.
 
-2. CSRF 토큰 — 로그인 · 로그아웃 (세션을 만들거나 끄는 요청)
+2. CSRF 토큰 — 로그인 · 로그아웃 · 1클릭 로그인/잊기 (세션을 만들거나 끄는 요청)
    - 로그인 화면(`/`) · 대시보드(`/dashboard`)를 그릴 때 세션에 묶인 무작위 토큰을 만들어
      HTML 의 `<meta name="csrf-token">` 로 내려보냅니다 (`get_csrf_token`).
    - 페이지 스크립트는 그 값을 `X-CSRF-Token` 헤더로 보냅니다 (login.html · dashboard.html).
@@ -49,9 +49,12 @@ SELF_AUTH_ROUTES = frozenset({
 })
 
 # 로그인 CSRF 토큰을 반드시 검사하는 인증 변경 경로
+#   quick-login · quick-login/forget: 이 브라우저에 기억된 일반 계정의 1클릭 로그인 / 잊기
 TOKEN_REQUIRED_PATHS = frozenset({
     "/api/auth/login",
     "/api/auth/logout",
+    "/api/auth/quick-login",
+    "/api/auth/quick-login/forget",
     "/api/admin/login",
     "/api/admin/logout",
 })

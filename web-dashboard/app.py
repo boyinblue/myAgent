@@ -445,6 +445,7 @@ LOGIN_REQUIRED_MESSAGE = '로그인이 필요합니다.'
 #   /static/theme.css · /static/theme.js (디자인 토큰·다크 모드 토글). 다른 /static/* 파일은 로그인 뒤에만 열립니다.
 LOGIN_PUBLIC_PATHS = frozenset({
     '/', '/api/auth/login', '/api/auth/logout', '/api/auth/me',
+    '/api/auth/quick-login', '/api/auth/quick-login/forget',
     '/static/theme.css', '/static/theme.js',
 })
 # 스스로 인증을 검사하는 경로: 아이폰 앱 업로드(Bearer 기기 토큰), Pi 내부 전용 요청
@@ -934,6 +935,49 @@ def _apply_login_session(user):
         session.pop('admin_last_active', None)
 
 
+def _safe_next_url(value) -> str:
+    """로그인 뒤 돌아갈 같은 사이트 내부 경로만 허용합니다 (//evil · /\\evil 같은 열린 리다이렉트 차단)."""
+    text = str(value or '').strip()
+    if not text or len(text) > 500 or not text.startswith('/'):
+        return ''
+    if text.startswith('//') or '\\' in text or any(ord(ch) < 32 for ch in text):
+        return ''
+    return text
+
+
+def _device_cookie_value() -> str:
+    """이 브라우저의 myagent_device 쿠키 값 (형식이 맞을 때만, 아니면 빈 문자열)."""
+    token = request.cookies.get(users.DEVICE_COOKIE_NAME, '')
+    return token.strip() if users.valid_device_token_format(token) else ''
+
+
+def _set_device_cookie(response, token):
+    """myagent_device 쿠키 — HttpOnly · SameSite=Lax · 30일. HTTPS 에서는 Apache 가 Secure 를 붙입니다
+    (세션 쿠키와 같은 방식 — 로컬 http 테스트 호환)."""
+    response.set_cookie(
+        users.DEVICE_COOKIE_NAME, token,
+        max_age=users.DEVICE_TOKEN_TTL_SECONDS,
+        httponly=True, samesite='Lax', path='/',
+    )
+    return response
+
+
+def _remember_device_for_login(response, user):
+    """일반 사용자 비밀번호 로그인 성공 시 이 브라우저를 30일 기기 토큰으로 기억합니다.
+
+    · myagent_device 쿠키가 없으면 새로 발급, 있으면 그대로 재사용하며 (token_hash, user_id) 를 upsert.
+    · 관리자(.env 관리자 · role == 'admin')는 절대 기기 토큰을 발급·등록하지 않습니다.
+    """
+    if not user or user.get('role') == 'admin' or user.get('source') == 'env' or user.get('id') is None:
+        return response
+    token = _device_cookie_value() or users.new_device_token()
+    if not users.register_device_login(token, user.get('id'), user_agent=request.headers.get('User-Agent', '')):
+        return response
+    if token != request.cookies.get(users.DEVICE_COOKIE_NAME):
+        _set_device_cookie(response, token)
+    return response
+
+
 @app.route('/api/auth/login', methods=['POST'])
 def api_auth_login():
     """첫 페이지 로그인 창 — 아이디·비밀번호 로그인."""
@@ -959,14 +1003,72 @@ def api_auth_login():
         return denied
     _apply_login_session(result['user'])
     session.pop('sensitive_until', None)
-    return jsonify({'success': True, 'user': session_user()})
+    response = jsonify({'success': True, 'user': session_user()})
+    # 일반 사용자만 이 브라우저 기기 토큰에 기억합니다 (관리자는 제외).
+    _remember_device_for_login(response, result['user'])
+    return response
 
 
 @app.route('/api/auth/logout', methods=['POST'])
 def api_auth_logout():
-    """완전 로그아웃 — 세션을 비웁니다 (비밀번호는 저장된 적이 없음)."""
+    """로그아웃 — 세션만 비웁니다. 1클릭 로그인용 myagent_device 쿠키·토큰은 유지해서
+    로그아웃 뒤에도 기억된 계정으로 다시 들어가거나 다른 계정으로 바꿀 수 있게 합니다."""
     session.clear()
     return jsonify({'ok': True})
+
+
+@app.route('/api/auth/quick-login', methods=['POST'])
+def api_auth_quick_login():
+    """이 브라우저에 기억된 일반 계정으로 비밀번호 없이 1클릭 로그인 (기기 토큰 30일).
+
+    · CSRF: csrf.py 가 X-CSRF-Token · Sec-Fetch-Site/Origin 을 검사합니다(브라우저 신호가 있는 POST).
+    · JSON 외 본문은 415. admin(role == 'admin' · 환경변수 관리자)은 무조건 403 거부.
+    """
+    if not request.is_json:
+        return jsonify({'error': 'JSON 형식의 요청만 허용됩니다.', 'code': 'json_required'}), 415
+    body = request.get_json(silent=True) or {}
+    username = str(body.get('username') or '').strip().lower()
+    user_id = body.get('user_id')
+    next_url = _safe_next_url(body.get('next') or request.args.get('next'))
+    if not username and user_id in (None, ''):
+        return jsonify({'error': '로그인할 계정을 지정해 주세요.', 'code': 'quick_login_invalid'}), 400
+    token = _device_cookie_value()
+    result = users.verify_device_login(token, username=username or None, user_id=user_id)
+    if result.get('status') == 'admin':
+        return jsonify({'error': '관리자 계정은 1클릭 로그인을 사용할 수 없습니다.',
+                        'code': 'admin_not_allowed'}), 403
+    if result.get('status') == 'locked':
+        return _account_locked_response(result)
+    if result.get('status') != 'ok':
+        return jsonify({'error': '기기 로그인이 만료되었거나 사용할 수 없습니다. 비밀번호로 다시 로그인해 주세요.',
+                        'code': 'quick_login_denied'}), 401
+    user = result['user']
+    if user.get('role') == 'admin' or user.get('source') == 'env':
+        return jsonify({'error': '관리자 계정은 1클릭 로그인을 사용할 수 없습니다.',
+                        'code': 'admin_not_allowed'}), 403
+    _apply_login_session(user)
+    session.pop('sensitive_until', None)
+    users.touch_device_login(token, user['id'])
+    return jsonify({'success': True, 'user': session_user(), 'next': next_url or '/'})
+
+
+@app.route('/api/auth/quick-login/forget', methods=['POST'])
+def api_auth_quick_login_forget():
+    """이 브라우저에서 기억된 계정 하나만 잊습니다 — 그 (token_hash, user_id) 레코드만 삭제.
+    남은 계정이 0개면 myagent_device 쿠키도 지웁니다."""
+    if not request.is_json:
+        return jsonify({'error': 'JSON 형식의 요청만 허용됩니다.', 'code': 'json_required'}), 415
+    body = request.get_json(silent=True) or {}
+    username = str(body.get('username') or '').strip().lower()
+    user_id = body.get('user_id')
+    if not username and user_id in (None, ''):
+        return jsonify({'error': '잊을 계정을 지정해 주세요.', 'code': 'quick_login_invalid'}), 400
+    token = _device_cookie_value()
+    remaining = users.forget_device_account(token, username=username or None, user_id=user_id) if token else 0
+    response = jsonify({'ok': True, 'remaining': remaining})
+    if remaining == 0:
+        response.delete_cookie(users.DEVICE_COOKIE_NAME, path='/')
+    return response
 
 
 @app.route('/api/auth/me')
@@ -1796,7 +1898,15 @@ def index():
 
     if not session_user():
         # 로그인 폼 CSRF 토큰 — 세션에 묶어 페이지의 <meta name="csrf-token"> 로 넘깁니다.
-        return render_template('login.html', csrf_token=csrf.get_csrf_token())
+        # 이 브라우저의 기기 토큰(myagent_device)으로 1클릭 로그인할 수 있는 일반 계정 목록
+        # (username · display_name 만 — 관리자·해시·민감 정보는 절대 내려가지 않습니다).
+        remembered = users.list_device_accounts(request.cookies.get(users.DEVICE_COOKIE_NAME))
+        return render_template(
+            'login.html',
+            csrf_token=csrf.get_csrf_token(),
+            remembered_accounts=remembered,
+            next_url=_safe_next_url(request.args.get('next')),
+        )
 
     return redirect(url_for('dashboard'))
 
