@@ -3223,34 +3223,46 @@
         </div>
       </div>
       {% if is_admin_user %}
-      <!-- 📋 날짜별 로그 · 몸무게 · 운동 · 꼬몽과의 대화 (관리자 전용 — 일반 사용자 HTML 에는 내려가지 않습니다) -->
-      <div class="day-section life-logs-section" id="lifeLogsSection">
-        <h3>📋 오늘의 로그 · 몸무게 · 운동 · 대화 <span class="count" id="lifeLogsDate"></span></h3>
-        <div class="life-logs-grid">
-          <div class="life-log-card">
+      <!-- 📋 날짜별 로그 · 몸무게 · 운동 · 꼬몽과의 대화 (관리자 전용 — 일반 사용자 HTML 에는 내려가지 않습니다)
+           기본은 한 줄 헤더(📋 오늘의 로그) + ＋ 버튼만. 기록이 있는 항목만 보이고, 입력 폼은 ＋ 를 눌러 고른 항목 하나만 엽니다. -->
+      <div class="day-section life-logs-section is-empty" id="lifeLogsSection">
+        <h3 class="life-logs-head">
+          <span class="life-logs-head-title">📋 오늘의 로그 <span class="count" id="lifeLogsDate"></span></span>
+          <button type="button" class="life-logs-add-btn" id="lifeLogsAddBtn" onclick="toggleLifeLogMenu()" aria-haspopup="true" aria-expanded="false" aria-controls="lifeLogsAddMenu" title="기록 추가" aria-label="몸무게·운동·날짜별 로그 추가">＋</button>
+        </h3>
+        <div class="life-logs-add-menu" id="lifeLogsAddMenu" role="menu" hidden>
+          <button type="button" role="menuitem" class="life-log-add-choice" data-kind="weight" onclick="chooseLifeLogForm('weight')">⚖️ 몸무게</button>
+          <button type="button" role="menuitem" class="life-log-add-choice" data-kind="workout" onclick="chooseLifeLogForm('workout')">🏃 운동</button>
+          <button type="button" role="menuitem" class="life-log-add-choice" data-kind="daily" onclick="chooseLifeLogForm('daily')">🗒 날짜별 로그</button>
+        </div>
+        <p class="life-log-error" id="lifeLogError" role="status" hidden></p>
+        <div class="life-logs-grid" id="lifeLogsGrid" hidden>
+          <div class="life-log-card" id="lifeWeightCard" data-kind="weight" hidden>
             <h4>⚖️ 몸무게</h4>
-            <div class="life-log-form">
+            <div class="life-log-form" id="lifeWeightForm" hidden>
               <input type="number" id="lifeWeightKg" step="0.1" min="1" max="500" inputmode="decimal" placeholder="kg" aria-label="몸무게(kg)">
               <input type="text" id="lifeWeightMemo" class="life-grow" maxlength="200" placeholder="메모 (선택)" aria-label="몸무게 메모">
               <button type="button" id="lifeWeightSave" onclick="saveLifeWeight()">저장</button>
+              <button type="button" class="life-log-cancel" onclick="closeLifeLogForm()">취소</button>
             </div>
             <ul class="life-log-list" id="lifeWeightList"></ul>
           </div>
-          <div class="life-log-card">
+          <div class="life-log-card" id="lifeWorkoutCard" data-kind="workout" hidden>
             <h4>🏃 운동</h4>
-            <div class="life-log-form">
+            <div class="life-log-form" id="lifeWorkoutForm" hidden>
               <input type="text" id="lifeWorkoutKind" class="life-grow" maxlength="60" placeholder="종목 (예: 트레드밀)" aria-label="운동 종목">
               <input type="number" id="lifeWorkoutMin" step="1" min="0" inputmode="decimal" placeholder="분" aria-label="운동 시간(분)">
               <input type="number" id="lifeWorkoutKm" step="0.1" min="0" inputmode="decimal" placeholder="km" aria-label="거리(km)">
               <input type="number" id="lifeWorkoutKcal" step="1" min="0" inputmode="numeric" placeholder="kcal" aria-label="칼로리">
               <input type="text" id="lifeWorkoutDetail" class="life-grow" maxlength="300" placeholder="상세/메모 (경사 12% · 5km/h …)" aria-label="운동 상세·메모">
               <button type="button" id="lifeWorkoutSave" onclick="saveLifeWorkout()">저장</button>
+              <button type="button" class="life-log-cancel" onclick="closeLifeLogForm()">취소</button>
             </div>
             <ul class="life-log-list" id="lifeWorkoutList"></ul>
           </div>
-          <div class="life-log-card life-log-card--wide">
+          <div class="life-log-card life-log-card--wide" id="lifeDailyCard" data-kind="daily" hidden>
             <h4>🗒 날짜별 로그</h4>
-            <div class="life-log-form">
+            <div class="life-log-form" id="lifeDailyForm" hidden>
               <input type="time" id="lifeDailyTime" aria-label="시각">
               <select id="lifeDailyCategory" aria-label="카테고리">
                 <option value="general">일상</option>
@@ -3263,10 +3275,11 @@
               </select>
               <input type="text" id="lifeDailyContent" class="life-grow" maxlength="2000" placeholder="한 줄 기록" aria-label="로그 내용" onkeydown="if(event.key==='Enter'){event.preventDefault(); saveLifeDaily();}">
               <button type="button" id="lifeDailySave" onclick="saveLifeDaily()">추가</button>
+              <button type="button" class="life-log-cancel" onclick="closeLifeLogForm()">취소</button>
             </div>
             <ul class="life-log-list" id="lifeDailyList"></ul>
           </div>
-          <div class="life-log-card life-log-card--wide life-chat-card">
+          <div class="life-log-card life-log-card--wide life-chat-card" id="lifeChatCard" data-kind="chat" hidden>
             <h4>💬 꼬몽과의 대화</h4>
             <div id="lifeChatBox"></div>
           </div>
@@ -15450,6 +15463,18 @@
 <style>
   .life-logs-section h3 { margin-bottom: 10px; }
   .life-logs-section h3 .count { white-space: nowrap; flex: none; }
+  .life-logs-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .life-logs-head-title { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+  .life-logs-add-btn { flex: none; width: 30px; height: 30px; padding: 0; border: 1px solid #c7d2fe; border-radius: 50%; background: #eef2ff; color: #4338ca;
+    font-size: 18px; font-weight: 700; line-height: 1; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+  .life-logs-add-btn:hover { background: #e0e7ff; }
+  .life-logs-add-btn[aria-expanded="true"] { background: #4f46e5; border-color: #4f46e5; color: #fff; }
+  .life-logs-add-menu { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; margin: -2px 0 10px; }
+  .life-log-add-choice { padding: 6px 12px; border: 1px solid #cbd5e1; border-radius: 999px; background: #fff; color: #334155; font-size: 13px; font-weight: 600; cursor: pointer; }
+  .life-log-add-choice:hover { background: #eef2ff; border-color: #c7d2fe; color: #3730a3; }
+  .life-log-error { margin: 4px 0 8px; color: #b91c1c; font-size: 12px; }
+  .life-logs-section.is-empty .life-logs-head { margin-bottom: 0; }
+  .life-log-card[hidden], .life-log-form[hidden], .life-logs-grid[hidden], .life-logs-add-menu[hidden], .life-log-error[hidden] { display: none !important; }
   .life-logs-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
   .life-log-card { border: 1px solid #e2e8f0; border-radius: 10px; padding: 10px 12px; background: #f8fafc; min-width: 0; box-sizing: border-box; }
   .life-log-card--wide { grid-column: 1 / -1; }
@@ -15464,6 +15489,8 @@
   .life-log-form button { flex: none; padding: 6px 12px; border: 0; border-radius: 7px; background: #4f46e5; color: #fff; font-size: 13px; font-weight: 600; cursor: pointer; }
   .life-log-form button:hover { background: #4338ca; }
   .life-log-form button:disabled { opacity: 0.55; cursor: default; }
+  .life-log-form button.life-log-cancel { background: #fff; color: #475569; border: 1px solid #cbd5e1; }
+  .life-log-form button.life-log-cancel:hover { background: #f1f5f9; }
   .life-log-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; max-height: 190px; overflow-y: auto; }
   .life-log-item { display: flex; align-items: flex-start; gap: 6px; padding: 6px 8px; background: #fff; border: 1px solid #e2e8f0; border-radius: 7px; font-size: 13px; line-height: 1.45; }
   .life-log-item-main { flex: 1; min-width: 0; word-break: break-word; white-space: pre-wrap; }
@@ -15482,12 +15509,14 @@
   }
   @media (max-width: 560px) {
     .life-log-card { padding: 10px; }
+    .life-logs-add-menu { justify-content: flex-start; }
     .life-log-form input, .life-log-form select { font-size: 16px; padding: 7px 8px; }
     .life-log-form input[type="number"] { flex: 1 1 64px; width: 64px; }
     .life-log-form input[type="time"] { flex: 1 1 110px; width: auto; }
     .life-log-form select { flex: 1 1 96px; width: auto; }
     .life-log-form input.life-grow { flex: 1 1 100%; }
-    .life-log-form button { flex: 1 1 100%; padding: 9px 12px; font-size: 14px; }
+    .life-log-form button { flex: 1 1 auto; padding: 9px 12px; font-size: 14px; }
+    .life-log-form button.life-log-cancel { flex: 0 0 auto; padding: 9px 14px; }
   }
 </style>
 <script src="{{ url_for('static', filename='life_logs.js') }}"></script>

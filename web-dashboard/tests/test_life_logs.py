@@ -37,6 +37,11 @@ import life_logs as store  # noqa: E402  (tools/life_logs.py)
 import life_logs_api as ll_api  # noqa: E402
 from _login_helper import assert_login_required, login_viewer, logout  # noqa: E402
 
+try:
+    import quickjs  # noqa: E402
+except Exception:  # pragma: no cover
+    quickjs = None
+
 TEMPLATE = (WEB_DASHBOARD_DIR / "templates" / "dashboard.html").read_text(encoding="utf-8")
 LIFE_LOGS_JS = (WEB_DASHBOARD_DIR / "static" / "life_logs.js").read_text(encoding="utf-8")
 DAY = "2026-12-23"
@@ -408,13 +413,19 @@ class LifeLogsUiTest(unittest.TestCase):
     """관리자 HTML 에만 카드·스타일·스크립트가 내려가는지 · JS 구문 · 배선 확인."""
 
     ADMIN_NEEDLES = (
-        'id="lifeLogsSection"', "📋 오늘의 로그 · 몸무게 · 운동 · 대화",
+        'id="lifeLogsSection"', "📋 오늘의 로그",
+        'id="lifeLogsAddBtn"', 'onclick="toggleLifeLogMenu()"', 'id="lifeLogsAddMenu"',
+        "chooseLifeLogForm('weight')", "chooseLifeLogForm('workout')", "chooseLifeLogForm('daily')",
+        'onclick="closeLifeLogForm()"', 'id="lifeLogError"', 'id="lifeLogsGrid"',
+        'id="lifeWeightCard"', 'id="lifeWeightForm"', 'id="lifeWorkoutCard"', 'id="lifeWorkoutForm"',
+        'id="lifeDailyCard"', 'id="lifeDailyForm"', 'id="lifeChatCard"',
         'id="lifeWeightKg"', 'id="lifeWeightMemo"', 'onclick="saveLifeWeight()"',
         'id="lifeWorkoutKind"', 'id="lifeWorkoutMin"', 'id="lifeWorkoutKm"', 'id="lifeWorkoutDetail"',
         'onclick="saveLifeWorkout()"',
         'id="lifeDailyTime"', 'id="lifeDailyCategory"', 'id="lifeDailyContent"', 'onclick="saveLifeDaily()"',
         'id="lifeChatBox"', 'id="lifeWeightList"', 'id="lifeWorkoutList"', 'id="lifeDailyList"',
         "loadLifeLogs(date)", "/static/life_logs.js", ".life-log-card", ".life-log-form", ".life-chat-badge",
+        ".life-logs-add-btn", ".life-logs-add-menu", ".life-log-add-choice", ".life-log-cancel",
         "@media (max-width: 560px)",
     )
 
@@ -436,6 +447,12 @@ class LifeLogsUiTest(unittest.TestCase):
             "if(event.key==='Enter'){event.preventDefault(); saveLifeDaily();}",
             "<input type=\"number\" id=\"lifeWeightKg\" step=\"0.1\"",
             "<input type=\"time\" id=\"lifeDailyTime\"",
+            # 기본은 한 줄 헤더 + ＋ 버튼만: 모든 카드·입력 폼·그리드가 hidden 으로 시작합니다
+            'id="lifeLogsGrid" hidden', 'id="lifeWeightCard" data-kind="weight" hidden',
+            'id="lifeWeightForm" hidden', 'id="lifeWorkoutForm" hidden', 'id="lifeDailyForm" hidden',
+            'id="lifeChatCard" data-kind="chat" hidden', 'id="lifeLogsAddMenu" role="menu" hidden',
+            ".life-logs-section.is-empty .life-logs-head { margin-bottom: 0; }",
+            ".life-log-card[hidden], .life-log-form[hidden], .life-logs-grid[hidden], .life-logs-add-menu[hidden], .life-log-error[hidden] { display: none !important; }",
         ):
             self.assertIn(needle, TEMPLATE, needle)
 
@@ -445,10 +462,16 @@ class LifeLogsUiTest(unittest.TestCase):
             "'/api/life-logs/workout'", "'/api/life-logs/daily'", "'/api/life-logs/' + segment",
             "window.loadLifeLogs", "window.saveLifeWeight", "window.saveLifeWorkout",
             "window.saveLifeDaily", "window.deleteLifeLog",
-            "아직 기록된 대화가 없어요.", "민감 항목 제외됨", "불러오지 못했습니다",
+            "window.toggleLifeLogMenu", "window.chooseLifeLogForm", "window.closeLifeLogForm",
+            "applyVisibility", "hasRecords", "state.form = null;", "e.key !== 'Escape'",
+            "민감 항목 제외됨", "불러오지 못했습니다",
             "authResync: false", "Content-Type", "encodeURIComponent(target)",
         ):
             self.assertIn(needle, LIFE_LOGS_JS, needle)
+        # 기록이 없을 때 보여 주던 빈 안내 문구는 더 이상 쓰지 않습니다
+        for gone in ("아직 기록된 대화가 없어요.", "아직 기록된 몸무게가 없습니다.", "아직 기록된 운동이 없습니다.",
+                     "아직 오늘의 로그가 없습니다.", "불러오는 중..."):
+            self.assertNotIn(gone, LIFE_LOGS_JS, gone)
 
     def test_static_js_syntax_esprima(self):
         import esprima
@@ -615,6 +638,247 @@ class LifeLogsToolsTest(unittest.TestCase):
 
         r = self.cli("chat-put", "--day", DAY, "--summary", "")
         self.assertEqual(r.returncode, 1)
+
+
+class LifeLogsSlimUiBehaviorTest(unittest.TestCase):
+    """한 줄 헤더 + ＋ 버튼으로 추가하는 '그날의 기록' 초슬림 UI 동작 (quickjs)."""
+
+    ELEMENT_IDS = (
+        ['lifeLogsSection', 'lifeLogsDate', 'lifeLogsAddBtn', 'lifeLogsAddMenu', 'lifeLogError', 'lifeLogsGrid',
+         'lifeWeightCard', 'lifeWeightForm', 'lifeWeightList', 'lifeWeightKg', 'lifeWeightMemo', 'lifeWeightSave',
+         'lifeWorkoutCard', 'lifeWorkoutForm', 'lifeWorkoutList', 'lifeWorkoutKind', 'lifeWorkoutMin',
+         'lifeWorkoutKm', 'lifeWorkoutKcal', 'lifeWorkoutDetail', 'lifeWorkoutSave',
+         'lifeDailyCard', 'lifeDailyForm', 'lifeDailyList', 'lifeDailyTime', 'lifeDailyCategory',
+         'lifeDailyContent', 'lifeDailySave', 'lifeChatCard', 'lifeChatBox']
+    )
+
+    HARNESS = r"""
+function __mkClassList() {
+  var s = new Set();
+  return {
+    add: function (c) { s.add(c); },
+    remove: function (c) { s.delete(c); },
+    contains: function (c) { return s.has(c); },
+    toggle: function (c, force) {
+      if (force === undefined) { if (s.has(c)) { s.delete(c); return false; } s.add(c); return true; }
+      if (force) s.add(c); else s.delete(c);
+      return !!force;
+    }
+  };
+}
+var __els = {};
+function __mkEl(id) {
+  return {
+    id: id, hidden: false, innerHTML: '', textContent: '', value: '', disabled: false,
+    tagName: (id === 'lifeDailyCategory') ? 'SELECT' : 'INPUT', attrs: {}, style: {},
+    classList: __mkClassList(), _listeners: {},
+    setAttribute: function (k, v) { this.attrs[k] = String(v); },
+    getAttribute: function (k) { return this.attrs[k] === undefined ? null : this.attrs[k]; },
+    addEventListener: function (t, fn) { (this._listeners[t] = this._listeners[t] || []).push(fn); },
+    focus: function () { __focused = id; },
+    scrollIntoView: function () {},
+    closest: function () { return null; }
+  };
+}
+var __docListeners = {};
+var document = {
+  getElementById: function (id) { return __els[id] || null; },
+  addEventListener: function (t, fn) { (__docListeners[t] = __docListeners[t] || []).push(fn); }
+};
+var window = {};
+var __focused = null;
+var __apiData = { day: '2026-12-23', daily: [], weights: [], workouts: [], chat: null };
+var __sent = [];
+var __alerts = [];
+function alert(m) { __alerts.push(String(m)); }
+function confirm() { return true; }
+function fetch(url) { __fetched = url; return Promise.resolve({ ok: true, status: 200 }); }
+function readApiJson(resp) { return Promise.resolve(__apiData); }
+function adminSend(url, opts) {
+  __sent.push({ url: url, opts: opts });
+  return Promise.resolve({ resp: { ok: true, status: 200 }, data: { success: true, item: { id: 1 } } });
+}
+function __resetUi() {
+  __els = {};
+  __els.lifeLogsSection = __mkEl('lifeLogsSection');
+  __els.lifeLogsSection.classList.add('is-empty');
+  __els.lifeLogsDate = __mkEl('lifeLogsDate');
+  __els.lifeLogsAddBtn = __mkEl('lifeLogsAddBtn');
+  __els.lifeLogsAddBtn.setAttribute('aria-expanded', 'false');
+  __els.lifeLogsAddMenu = __mkEl('lifeLogsAddMenu'); __els.lifeLogsAddMenu.hidden = true;
+  __els.lifeLogError = __mkEl('lifeLogError'); __els.lifeLogError.hidden = true;
+  __els.lifeLogsGrid = __mkEl('lifeLogsGrid'); __els.lifeLogsGrid.hidden = true;
+  ['lifeWeightCard', 'lifeWeightForm', 'lifeWeightList', 'lifeWeightKg', 'lifeWeightMemo', 'lifeWeightSave',
+   'lifeWorkoutCard', 'lifeWorkoutForm', 'lifeWorkoutList', 'lifeWorkoutKind', 'lifeWorkoutMin',
+   'lifeWorkoutKm', 'lifeWorkoutKcal', 'lifeWorkoutDetail', 'lifeWorkoutSave',
+   'lifeDailyCard', 'lifeDailyForm', 'lifeDailyList', 'lifeDailyTime', 'lifeDailyCategory',
+   'lifeDailyContent', 'lifeDailySave', 'lifeChatCard', 'lifeChatBox'].forEach(function (id) {
+    __els[id] = __mkEl(id);
+  });
+  ['lifeWeightCard', 'lifeWeightForm', 'lifeWorkoutCard', 'lifeWorkoutForm',
+   'lifeDailyCard', 'lifeDailyForm', 'lifeChatCard'].forEach(function (id) { __els[id].hidden = true; });
+  __els.lifeDailyTime.value = '08:00';
+  __els.lifeDailyCategory.value = 'general';
+  __apiData = { day: '2026-12-23', daily: [], weights: [], workouts: [], chat: null };
+  __sent = []; __alerts = []; __focused = null;
+  __done = false; __error = null;
+}
+var __done = false;
+var __error = null;
+"""
+
+    def setUp(self):
+        if quickjs is None:
+            self.skipTest("quickjs 없음")
+        self.ctx = quickjs.Context()
+        self.ctx.eval(self.HARNESS)
+        # life_logs.js 는 로드되면서 bindEnter 로 입력칸에 키 이벤트를 붙입니다
+        self.ctx.eval("__resetUi();")
+        self.ctx.eval(LIFE_LOGS_JS)
+
+    def ev(self, code):
+        return self.ctx.eval(code)
+
+    def _run(self, expr):
+        self.ctx.eval("__done = false; __error = null; " + expr + ".then(function(){ __done = true; }, function(e){ __error = String(e); });")
+        for _ in range(200):
+            if not self.ctx.execute_pending_job():
+                break
+        self.assertIsNone(self.ctx.eval("__error"))
+        self.assertTrue(self.ctx.eval("__done"))
+
+    def _load(self, data_js):
+        self.ctx.eval(f"__apiData = {data_js};")
+        self._run("window.loadLifeLogs('2026-12-23')")
+
+    def _press_escape(self):
+        self.ctx.eval("var __prevented = 0; (__docListeners['keydown'] || []).forEach(function (fn) { fn({ key: 'Escape', preventDefault: function () { __prevented += 1; } }); });")
+
+    # ---- 기본 상태: 기록이 없으면 한 줄 헤더 + ＋ 버튼만 ----
+
+    def test_empty_day_shows_only_header_and_plus_button(self):
+        self._load("{ day: '2026-12-23', daily: [], weights: [], workouts: [], chat: null }")
+        for card in ("lifeWeightCard", "lifeWorkoutCard", "lifeDailyCard", "lifeChatCard"):
+            self.assertEqual(self.ev(f"__els.{card}.hidden"), True, card)
+        for form in ("lifeWeightForm", "lifeWorkoutForm", "lifeDailyForm"):
+            self.assertEqual(self.ev(f"__els.{form}.hidden"), True, form)
+        self.assertEqual(self.ev("__els.lifeLogsGrid.hidden"), True)
+        self.assertEqual(self.ev("__els.lifeLogsSection.classList.contains('is-empty')"), True)
+        self.assertEqual(self.ev("__els.lifeLogsAddMenu.hidden"), True)
+        self.assertEqual(self.ev("__els.lifeLogError.hidden"), True)
+        # 빈 안내 문구를 그리지 않습니다
+        for box in ("lifeWeightList", "lifeWorkoutList", "lifeDailyList", "lifeChatBox"):
+            self.assertEqual(self.ev(f"__els.{box}.innerHTML"), "", box)
+        self.assertEqual(self.ev("__els.lifeLogsDate.textContent"), "2026-12-23")
+
+    def test_only_recorded_items_are_shown(self):
+        self._load("{ day: '2026-12-23', daily: [], weights: [{id: 3, weight_kg: 83.6, measured_at: '07:30'}], workouts: [], chat: null }")
+        self.assertEqual(self.ev("__els.lifeWeightCard.hidden"), False)
+        self.assertEqual(self.ev("__els.lifeWorkoutCard.hidden"), True)
+        self.assertEqual(self.ev("__els.lifeDailyCard.hidden"), True)
+        self.assertEqual(self.ev("__els.lifeChatCard.hidden"), True)
+        self.assertEqual(self.ev("__els.lifeLogsGrid.hidden"), False)
+        self.assertEqual(self.ev("__els.lifeLogsSection.classList.contains('is-empty')"), False)
+        self.assertIn("83.6 kg", self.ev("__els.lifeWeightList.innerHTML"))
+        # 기록이 있어도 입력 폼은 기본으로 접혀 있습니다
+        self.assertEqual(self.ev("__els.lifeWeightForm.hidden"), True)
+
+    def test_chat_card_shown_only_when_chat_exists(self):
+        self._load("{ day: '2026-12-23', daily: [], weights: [], workouts: [], chat: { summary: '오늘 대화 요약', highlights: ['배포'], updated_at: '2026-12-23T22:00:00' } }")
+        self.assertEqual(self.ev("__els.lifeChatCard.hidden"), False)
+        self.assertEqual(self.ev("__els.lifeWeightCard.hidden"), True)
+        self.assertIn("오늘 대화 요약", self.ev("__els.lifeChatBox.innerHTML"))
+
+    # ---- ＋ 버튼 → 항목 고르기 → 입력 폼 하나만 ----
+
+    def test_plus_button_toggles_menu(self):
+        self._load("{ day: '2026-12-23', daily: [], weights: [], workouts: [], chat: null }")
+        self.ev("window.toggleLifeLogMenu();")
+        self.assertEqual(self.ev("__els.lifeLogsAddMenu.hidden"), False)
+        self.assertEqual(self.ev("__els.lifeLogsAddBtn.attrs['aria-expanded']"), "true")
+        self.ev("window.toggleLifeLogMenu();")
+        self.assertEqual(self.ev("__els.lifeLogsAddMenu.hidden"), True)
+        self.assertEqual(self.ev("__els.lifeLogsAddBtn.attrs['aria-expanded']"), "false")
+
+    def test_choose_form_shows_only_that_form_and_cancel_closes_it(self):
+        self._load("{ day: '2026-12-23', daily: [], weights: [], workouts: [], chat: null }")
+        self.ev("window.toggleLifeLogMenu(); window.chooseLifeLogForm('workout');")
+        self.assertEqual(self.ev("__els.lifeLogsAddMenu.hidden"), True)
+        self.assertEqual(self.ev("__els.lifeLogsAddBtn.attrs['aria-expanded']"), "false")
+        self.assertEqual(self.ev("__els.lifeWorkoutCard.hidden"), False)
+        self.assertEqual(self.ev("__els.lifeWorkoutForm.hidden"), False)
+        self.assertEqual(self.ev("__els.lifeWeightForm.hidden"), True)
+        self.assertEqual(self.ev("__els.lifeDailyForm.hidden"), True)
+        self.assertEqual(self.ev("__els.lifeLogsGrid.hidden"), False)
+        self.assertEqual(self.ev("__focused"), "lifeWorkoutKind")
+        # 다른 항목을 고르면 그 폼만 엽니다
+        self.ev("window.chooseLifeLogForm('daily');")
+        self.assertEqual(self.ev("__els.lifeWorkoutForm.hidden"), True)
+        self.assertEqual(self.ev("__els.lifeWorkoutCard.hidden"), True)
+        self.assertEqual(self.ev("__els.lifeDailyForm.hidden"), False)
+        # 취소하면 폼이 접히고, 기록이 없으면 카드도 사라집니다
+        self.ev("__els.lifeDailyContent.value = '쓰다 만 내용'; window.closeLifeLogForm();")
+        self.assertEqual(self.ev("__els.lifeDailyForm.hidden"), True)
+        self.assertEqual(self.ev("__els.lifeDailyCard.hidden"), True)
+        self.assertEqual(self.ev("__els.lifeLogsGrid.hidden"), True)
+        self.assertEqual(self.ev("__els.lifeDailyContent.value"), "")
+
+    def test_closing_form_keeps_card_when_item_has_records(self):
+        self._load("{ day: '2026-12-23', daily: [], weights: [{id: 1, weight_kg: 80}], workouts: [], chat: null }")
+        self.ev("window.chooseLifeLogForm('weight');")
+        self.assertEqual(self.ev("__els.lifeWeightForm.hidden"), False)
+        self.ev("window.closeLifeLogForm();")
+        self.assertEqual(self.ev("__els.lifeWeightForm.hidden"), True)
+        self.assertEqual(self.ev("__els.lifeWeightCard.hidden"), False)
+
+    def test_escape_closes_menu_then_form(self):
+        self._load("{ day: '2026-12-23', daily: [], weights: [], workouts: [], chat: null }")
+        self.ev("window.toggleLifeLogMenu();")
+        self._press_escape()
+        self.assertEqual(self.ev("__els.lifeLogsAddMenu.hidden"), True)
+        self.ev("window.chooseLifeLogForm('weight');")
+        self._press_escape()
+        self.assertEqual(self.ev("__els.lifeWeightForm.hidden"), True)
+        self.assertEqual(self.ev("__els.lifeWeightCard.hidden"), True)
+
+    # ---- 저장하면 폼이 자동으로 접히고 방금 저장한 항목이 보입니다 ----
+
+    def test_save_weight_collapses_form_and_reveals_item(self):
+        self._load("{ day: '2026-12-23', daily: [], weights: [], workouts: [], chat: null }")
+        self.ev("window.chooseLifeLogForm('weight'); __els.lifeWeightKg.value = '83.6'; __els.lifeWeightMemo.value = '아침 공복';")
+        # 저장 후 다시 불러온 데이터에는 방금 넣은 몸무게가 있습니다
+        self.ev("__apiData = { day: '2026-12-23', daily: [], weights: [{id: 9, weight_kg: 83.6, memo: '아침 공복'}], workouts: [], chat: null };")
+        self._run("window.saveLifeWeight()")
+        self.assertEqual(self.ev("__sent.length"), 1)
+        self.assertEqual(self.ev("__sent[0].url"), "/api/life-logs/weight")
+        payload = json.loads(self.ev("__sent[0].opts.body"))
+        self.assertEqual((payload["day"], payload["weight_kg"], payload["memo"]), ("2026-12-23", 83.6, "아침 공복"))
+        self.assertEqual(self.ev("__els.lifeWeightForm.hidden"), True)
+        self.assertEqual(self.ev("__els.lifeWeightCard.hidden"), False)
+        self.assertIn("83.6 kg", self.ev("__els.lifeWeightList.innerHTML"))
+        self.assertEqual(self.ev("__els.lifeWeightKg.value"), "")
+
+    def test_save_daily_collapses_form_and_reveals_item(self):
+        self._load("{ day: '2026-12-23', daily: [], weights: [], workouts: [], chat: null }")
+        self.ev("window.chooseLifeLogForm('daily'); __els.lifeDailyContent.value = '점심 트레드밀 32분';")
+        self.ev("__apiData = { day: '2026-12-23', daily: [{id: 5, content: '점심 트레드밀 32분', logged_at: '12:40', category: 'health'}], weights: [], workouts: [], chat: null };")
+        self._run("window.saveLifeDaily()")
+        self.assertEqual(self.ev("__sent[0].url"), "/api/life-logs/daily")
+        self.assertEqual(self.ev("__els.lifeDailyForm.hidden"), True)
+        self.assertEqual(self.ev("__els.lifeDailyCard.hidden"), False)
+        self.assertIn("점심 트레드밀 32분", self.ev("__els.lifeDailyList.innerHTML"))
+
+    def test_failed_load_shows_compact_error_without_empty_cards(self):
+        self.ev("__apiData = { error: '서버 오류' }; __els.lifeLogsSection.classList.add('is-empty');")
+        self.ev("var __okResp = true;")
+        # 응답 ok=false 인 경우
+        self.ctx.eval("function fetchBad() { return Promise.resolve({ ok: false, status: 500 }); }")
+        self.ctx.eval("fetch = fetchBad;")
+        self._run("window.loadLifeLogs('2026-12-23')")
+        self.assertEqual(self.ev("__els.lifeLogError.hidden"), False)
+        self.assertIn("서버 오류", self.ev("__els.lifeLogError.textContent"))
+        self.assertEqual(self.ev("__els.lifeWeightCard.hidden"), True)
+        self.assertEqual(self.ev("__els.lifeLogsGrid.hidden"), True)
 
 
 if __name__ == "__main__":
