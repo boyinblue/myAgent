@@ -947,10 +947,11 @@
     /* 🏷 그날 태그 줄: 태그 칩 옆 '✏️ 고치기/태그 붙이기' 버튼도 같은 컴팩트 필 */
     .day-tags { gap: 6px; margin-bottom: 10px; font-size: 13px; }
     .day-tags .photo-tag { padding: 3px 9px; }
-    /* 📰 그날의 글: 그날 쓴 글(작성)과 연결된 블로그 글(링크)을 한 카드에서 구분 배지로 보여 줍니다 */
+    /* 🔗 그날의 링크: 그날 쓴 글(작성)·연결된 블로그 글(링크)·주고받은 이메일(메일)을 한 카드에서 구분 배지로 보여 줍니다 */
     .day-kind-badge { display: inline-block; flex: none; font-size: 10.5px; font-weight: 700; line-height: 1.5; padding: 0 6px; border-radius: 999px; white-space: nowrap; vertical-align: 1px; }
     .day-kind-written { background: #dcfce7; color: #166534; }
     .day-kind-link { background: #e0e7ff; color: #3730a3; }
+    .day-kind-mail { background: #fef3c7; color: #92400e; }
     .day-post-empty { margin: 2px 0 0; }
     .day-post-empty[hidden] { display: none; }
     .diary-draft-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; background: var(--warning-soft); border: 1px solid var(--warning-border); color: var(--warning-text); border-radius: 8px; padding: 6px 10px; margin-bottom: 8px; font-size: 13px; }
@@ -3297,7 +3298,7 @@
     </section>
 
     <!-- 날짜 페이지: 달력에서 날짜를 누르면 그날의 사진·기록·글을 한 페이지에 보여줍니다
-         배치 순서: 사진 → 기록/요약 → 오늘의 로그 → 그날의 글 -->
+         배치 순서: 사진 → 기록/요약 → 오늘의 로그 → 그날의 링크 -->
     <section class="tab-panel" id="tab-day">
       <div class="day-header">
         <button type="button" class="day-btn" onclick="backToCalendar()">← 달력</button>
@@ -3393,9 +3394,9 @@
         </div>
       </div>
       {% endif %}
-      <!-- 📰 그날의 글: 그날 쓴 글 + 이 날에 연결된 블로그 글(pHash 자동 매칭·수동 연결)을 한 카드로 통합 -->
+      <!-- 🔗 그날의 링크: 그날 쓴 글 + 이 날에 연결된 블로그 글(pHash 자동 매칭·수동 연결) + 그날 이메일(관리자 전용)을 한 카드로 통합 -->
       <div class="day-section" id="dayBlogLinksSection">
-        <h3>📰 그날의 글 <span class="count" id="dayPostCount"></span><span class="count" id="dayLinkCount"></span>
+        <h3>🔗 그날의 링크 <span class="count" id="dayPostCount"></span><span class="count" id="dayLinkCount"></span>
           {% if is_admin_user %}<button type="button" class="day-link-add-toggle day-btn" id="dayLinkAddToggle" onclick="toggleDayLinkSearch()" aria-expanded="false" aria-controls="dayLinkSearchPanel" title="키워드로 블로그 글·컨텐츠를 찾아 이 날에 연결">+ 글 링크 추가</button>{% endif %}</h3>
         {% if is_admin_user %}
         <div class="day-link-search" id="dayLinkSearchPanel" style="display:none;">
@@ -3409,7 +3410,11 @@
         <div id="dayPosts"></div>
         <div class="photo-more"><button type="button" id="dayPostMore" class="day-btn" style="display:none;" onclick="showMoreDayPosts()">더 보기</button></div>
         <div id="dayBlogLinks"></div>
-        <p class="day-note-empty day-post-empty" id="dayPostEmpty" hidden>이 날의 글이 없습니다.</p>
+        {% if is_admin_user %}
+        <div id="dayMails"></div>
+        <div class="photo-more"><button type="button" id="dayMailMore" class="day-btn" style="display:none;" onclick="showAllDayMails()">메일 더 보기</button></div>
+        {% endif %}
+        <p class="day-note-empty day-post-empty" id="dayPostEmpty" hidden>이 날의 링크가 없습니다.</p>
       </div>
     </section>
 
@@ -7035,7 +7040,8 @@
 
   // ---------------- 날짜 페이지 ----------------
   const dayState = { date: null, note: '', summary: null, photoPage: 1, posts: [], postShown: 0, links: [],
-    postsLoaded: false, linksLoaded: false, postsError: false, linksError: false, showHidden: false, dayHidden: null };
+    postsLoaded: false, linksLoaded: false, postsError: false, linksError: false, showHidden: false, dayHidden: null,
+    mails: [], mailsLoading: false, mailsError: false, mailsAll: false, mailToken: 0 };
   const DAY_POSTS_PAGE = 5;   // 그날 쓴 글은 5개씩 보여 주고, 남은 글은 '더 보기'로 펼칩니다
 
   // 📆 오늘: 클라이언트 로컬 기준 오늘 날짜(YYYY-MM-DD)의 하루 보기를 바로 엽니다 (오늘 사진이 0장이면 빈 상태 카드)
@@ -7066,6 +7072,7 @@
     loadDayTags();
     loadDayPosts();
     loadDayLinks();
+    loadDayMails();
     loadDayHiddenStatus();
     /*{% if is_admin_user %}*/if (typeof loadLifeLogs === 'function') loadLifeLogs(date);/*{% endif %}*/   // 📋 관리자 전용: 날짜별 로그·몸무게·운동·대화
     renderDayPhotos(true);
@@ -7431,7 +7438,7 @@
     return String(title || '').replace(/\s+/g, ' ').trim().toLowerCase();
   }
 
-  // 📰 그날의 글 통합: 그날 쓴 글(posts)과 이 날 연결된 블로그 글(links)에서 URL·제목이 겹치면 한 번만 보여 줍니다
+  // 🔗 그날의 링크 통합: 그날 쓴 글(posts)과 이 날 연결된 블로그 글(links)에서 URL·제목이 겹치면 한 번만 보여 줍니다
   function splitDayLinkItems(posts, links) {
     const seenUrls = new Set();
     const seenTitles = new Set();
@@ -7464,7 +7471,8 @@
     if (linksBox && !dayState.linksError) {
       linksBox.innerHTML = extraLinks.map(dayLinkHtml).join('');
     }
-    const total = posts.length + extraLinks.length;
+    renderDayMails();
+    const total = posts.length + extraLinks.length + (dayState.mails || []).length;
     const count = document.getElementById('dayPostCount');
     if (count) count.textContent = total ? `${total.toLocaleString()}개` : '';
     const linkCount = document.getElementById('dayLinkCount');
@@ -7473,13 +7481,14 @@
     updateDayEmptyState();
   }
 
-  // 두 목록을 모두 불러온 뒤 둘 다 비어 있을 때만 빈 문구 한 줄을 보여 줍니다
+  // 글·연결 글·메일을 모두 불러온 뒤 전부 비어 있을 때만 빈 문구 한 줄을 보여 줍니다
   function updateDayEmptyState() {
     const empty = document.getElementById('dayPostEmpty');
     if (!empty) return;
-    const ready = !!(dayState.postsLoaded && dayState.linksLoaded);
-    const hasAny = (dayState.posts || []).length > 0 || splitDayLinkItems(dayState.posts || [], dayState.links || []).length > 0;
-    const err = !!(dayState.postsError || dayState.linksError);
+    const ready = !!(dayState.postsLoaded && dayState.linksLoaded && !dayState.mailsLoading);
+    const hasAny = (dayState.posts || []).length > 0 || splitDayLinkItems(dayState.posts || [], dayState.links || []).length > 0
+      || (dayState.mails || []).length > 0;
+    const err = !!(dayState.postsError || dayState.linksError || dayState.mailsError);
     const show = ready && !hasAny && !err;
     empty.hidden = !show;
     empty.style.display = show ? '' : 'none';
@@ -7569,6 +7578,75 @@
       dayState.linksLoaded = true;
       dayState.linksError = true;
       box.innerHTML = '<p class="day-note-empty">연결된 글을 불러오지 못했습니다.</p>';
+      updateDayEmptyState();
+    }
+  }
+
+  // ---------------- 📧 그날의 이메일 (관리자 전용 — 비관리자 화면에는 #dayMails 가 없습니다) ----------------
+  function dayMailHtml(m) {
+    const who = m.folder === '보낸메일함' ? `→ ${m.to_text}` : (m.from_name || m.from_addr || '(보낸 사람 없음)');
+    const meta = [String(m.date || '').slice(11), who].filter(Boolean).map(escapeHtml);
+    if (m.attachments) meta.push(`📎 ${Number(m.attachments)}`);
+    return `<div class="day-linked-post">
+      <div class="day-linked-main"><a href="#mails" data-mail-id="${escapeHtml(m.id)}" onclick="window.mailsTab.show(this.dataset.mailId); return false;">${escapeHtml(m.subject || '(제목 없음)')}</a>
+        <div class="day-linked-meta"><span class="day-kind-badge day-kind-mail">메일</span> ${meta.join(' · ')}</div>
+      </div>
+    </div>`;
+  }
+
+  function renderDayMails() {
+    const box = document.getElementById('dayMails');
+    const more = document.getElementById('dayMailMore');
+    if (!box || !more || dayState.mailsError) return;
+    const mails = dayState.mails || [];
+    const shown = dayState.mailsAll ? mails : mails.slice(0, DAY_POSTS_PAGE);
+    box.innerHTML = shown.map(dayMailHtml).join('');
+    const rest = mails.length - shown.length;
+    more.style.display = rest ? '' : 'none';
+    more.textContent = `메일 더 보기 (${rest.toLocaleString()}개 더)`;
+  }
+
+  function showAllDayMails() {
+    dayState.mailsAll = true;
+    renderDayMails();
+  }
+
+  // 관리자에서 내려왔을 때도 불러, 받는 중이던 응답까지 버리고 개인 메일을 화면에서 치웁니다
+  function clearDayMails() {
+    dayState.mailToken += 1;
+    dayState.mails = [];
+    dayState.mailsAll = false;
+    dayState.mailsError = false;
+    dayState.mailsLoading = false;
+    renderDayCombined();
+  }
+
+  async function loadDayMails() {
+    const box = document.getElementById('dayMails');
+    if (!box) return;
+    clearDayMails();
+    const token = dayState.mailToken;
+    dayState.mailsLoading = true;
+    updateDayEmptyState();
+    try {
+      const mails = [];
+      for (let page = 1, pages = 1; page <= pages; page += 1) {
+        const resp = await fetch(`/api/mails?${new URLSearchParams({ date: dayState.date, page })}`);
+        const data = await readApiJson(resp);
+        if (token !== dayState.mailToken) return;
+        if (resp.status === 403) break;   // 관리자 시간이 끝난 화면: 날짜만 넘기는데 로그인 창을 띄우지 않습니다
+        if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+        mails.push(...data.mails);
+        pages = data.pages;
+      }
+      dayState.mails = mails.reverse();   // 하루 안에서는 이른 시각부터
+      dayState.mailsLoading = false;
+      renderDayCombined();
+    } catch (e) {
+      if (token !== dayState.mailToken) return;
+      dayState.mailsLoading = false;
+      dayState.mailsError = true;
+      box.innerHTML = '<p class="day-note-empty">이메일을 불러오지 못했습니다.</p>';
       updateDayEmptyState();
     }
   }
@@ -8894,6 +8972,7 @@
     resetMissingHasFilter();   // 🔌 로컬에 없는 파일(Disconnected) 조건도 같이 풉니다
     photoState.adminStaleRender = true;
     if (window.mailsTab) window.mailsTab.clear();   // 📧 개인 메일도 화면에 남기지 않습니다
+    clearDayMails();
     closePhotoViewer();
     closeServiceLog();
     if (hiddenPostsMode) {

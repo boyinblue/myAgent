@@ -106,6 +106,9 @@ class MailsTest(unittest.TestCase):
         self.assertEqual(self._list(folder="받은메일함")["total"], 2)
         self.assertEqual(self._list(year="2008")["total"], 1)
         self.assertEqual(self._list(attach="1")["total"], 1)
+        self.assertEqual([m["subject"] for m in self._list(date="2009-07-07")["mails"]], ["점심 100% 먹자"])   # 복사본은 한 번만
+        for empty in ("2009-07-08", "2009-07", "", "%"):
+            self.assertEqual(self._list(date=empty)["total"], 0, empty)
         self.assertEqual(self._list(q="교육 김보라")["total"], 1)
         self.assertEqual(self._list(q="그림.svg")["total"], 1)
         self.assertEqual(self._list(q="100%")["total"], 1)

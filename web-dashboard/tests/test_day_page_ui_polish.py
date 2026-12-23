@@ -7,12 +7,12 @@
    - 전역 `button`(보라 그라데이션 12px 24px)을 날짜 페이지에서만 덮어씀
    - 보라 강조(`day-btn-primary`)는 저장 확정 버튼에만 (고치기·요약 생성·태그 붙이기·+ 글 링크 추가·전체·＋ 모두 중립)
    - 날짜 이동 버튼(← 달력·‹ 전날·다음날 ›)도 같은 day-btn 클래스
-2) `📰 그날의 글` 통합 카드
+2) `🔗 그날의 링크` 통합 카드
    - `그날 쓴 글` + `이 날의 블로그 글`을 한 카드로 합치고 헤더 우측에 `+ 글 링크 추가`(관리자 전용)
    - 중복 URL·제목은 한 번만 (`splitDayLinkItems`), 구분 배지 `작성` / `링크`
-   - 둘 다 없으면 빈 문구 딱 한 줄 (`이 날의 글이 없습니다.`, `#dayPostEmpty`)
+   - 둘 다 없으면 빈 문구 딱 한 줄 (`이 날의 링크가 없습니다.`, `#dayPostEmpty`)
    - 기존 id/핸들러/비관리자 격리 보존
-3) 섹션 배치 순서: 사진 → 기록/요약 → 오늘의 로그(관리자) → 그날의 글
+3) 섹션 배치 순서: 사진 → 기록/요약 → 오늘의 로그(관리자) → 그날의 링크
 4) 모바일 날짜 선택기: 투명한 `<input type="date" id="dayPicker">`를 날짜 라벨 위에 직접 겹쳐(pointer-events: auto)
    손가락 탭 한 번으로 네이티브 날짜 선택기가 열리게 함 · `dayPickerTap` 은 데스크톱(pointer: fine)에서만 showPicker()
 
@@ -146,12 +146,12 @@ class DayPageMarkupTest(unittest.TestCase):
             self.assertIn("day-btn", m.group(0), f"#{elem_id} 에 day-btn 클래스가 없습니다")
 
     def test_merged_posts_card_markup_and_admin_isolation(self):
-        # 통합 카드: 📰 그날의 글 하나 안에 쓴 글·연결 글·추가 버튼·빈 문구가 모두 있습니다
+        # 통합 카드: 🔗 그날의 링크 하나 안에 쓴 글·연결 글·추가 버튼·빈 문구가 모두 있습니다
         start = self.admin_tab.index('id="dayBlogLinksSection"')
         card = self.admin_tab[start:]
-        for needle in ("📰 그날의 글", 'id="dayPostCount"', 'id="dayLinkCount"', 'id="dayPosts"',
+        for needle in ("🔗 그날의 링크", 'id="dayPostCount"', 'id="dayLinkCount"', 'id="dayPosts"',
                        'id="dayPostMore"', 'id="dayBlogLinks"', 'id="dayPostEmpty"',
-                       "이 날의 글이 없습니다.", 'id="dayLinkAddToggle"', "+ 글 링크 추가",
+                       "이 날의 링크가 없습니다.", 'id="dayLinkAddToggle"', "+ 글 링크 추가",
                        'id="dayLinkSearchPanel"', 'id="dayLinkQuery"', 'id="dayLinkSearchResults"',
                        'onclick="searchDayLinkPosts()"'):
             self.assertIn(needle, card, f"통합 카드에 {needle!r} 가 없습니다")
@@ -161,9 +161,10 @@ class DayPageMarkupTest(unittest.TestCase):
         self.assertNotIn("이 날의 블로그 글 <span", self.admin_tab)
         # 비관리자: 같은 통합 카드·빈 문구는 보이지만 추가 버튼·검색 패널은 내려가지 않습니다
         self.assertIn('id="dayBlogLinksSection"', self.non_admin_tab)
-        self.assertIn("📰 그날의 글", self.non_admin_tab)
-        self.assertIn("이 날의 글이 없습니다.", self.non_admin_tab)
-        for hidden in ('id="dayLinkAddToggle"', "+ 글 링크 추가", 'id="dayLinkSearchPanel"', 'id="dayLinkQuery"'):
+        self.assertIn("🔗 그날의 링크", self.non_admin_tab)
+        self.assertIn("이 날의 링크가 없습니다.", self.non_admin_tab)
+        for hidden in ('id="dayLinkAddToggle"', "+ 글 링크 추가", 'id="dayLinkSearchPanel"', 'id="dayLinkQuery"',
+                       'id="dayMails"', 'id="dayMailMore"'):
             self.assertNotIn(hidden, self.non_admin_tab, f"비관리자 HTML 에 {hidden!r} 가 샜습니다")
 
     def test_section_order_photos_first_then_record_logs_posts(self):
@@ -175,7 +176,7 @@ class DayPageMarkupTest(unittest.TestCase):
         self.assertLess(pos('id="lifeLogsSection"'), pos('id="dayBlogLinksSection"'))
         # 기록 → 요약 순서는 유지
         self.assertLess(pos('id="dayNote"'), pos('id="daySummary"'))
-        # 비관리자: 사진 → 기록/요약 → 그날의 글 (오늘의 로그 카드 없음)
+        # 비관리자: 사진 → 기록/요약 → 그날의 링크 (오늘의 로그 카드 없음)
         self.assertNotIn('id="lifeLogsSection"', self.non_admin_tab)
         self.assertLess(self.non_admin_tab.index('id="dayPhotoSection"'), self.non_admin_tab.index('class="day-notes-grid"'))
         self.assertLess(self.non_admin_tab.index('class="day-notes-grid"'), self.non_admin_tab.index('id="dayBlogLinksSection"'))
@@ -283,6 +284,7 @@ var dayState = { posts: [], postShown: 0, links: [], postsLoaded: true, linksLoa
             _fn("dayNormUrl"), _fn("dayNormTitle"), _fn("splitDayLinkItems"),
             _fn("dayPostHtml"), _fn("dayLinkSafeUrl"), _fn("dayLinkHtml"),
             _fn("updateDayPostMore"), _fn("updateDayEmptyState"), _fn("renderDayCombined"),
+            "var DAY_POSTS_PAGE = 5;", _fn("dayMailHtml"), _fn("renderDayMails"), _fn("showAllDayMails"), _fn("clearDayMails"),
         ]))
 
     def test_split_day_link_items_dedupes_by_url_or_title(self):
@@ -333,6 +335,30 @@ var dayState = { posts: [], postShown: 0, links: [], postsLoaded: true, linksLoa
         # 불러오기 오류가 있으면 빈 문구를 띄우지 않음
         self.ctx.eval("dayState.posts = []; dayState.links = []; dayState.postsError = true; updateDayEmptyState();")
         self.assertEqual(self.ctx.eval("__el('dayPostEmpty').hidden"), True)
+
+    def test_mails_are_listed_counted_and_cleared(self):
+        self.ctx.eval("""
+          dayState.mailToken = 0;
+          dayState.mails = [];
+          for (var i = 0; i < 7; i++) dayState.mails.push({ id: 'm' + i, subject: '<b>점심</b>', date: '2009-07-07 15:49',
+            folder: i ? '받은메일함' : '보낸메일함', from_name: '김보라', to_text: '이순신', attachments: 1 });
+          renderDayCombined();
+        """)
+        html = self.ctx.eval("__el('dayMails').innerHTML")
+        self.assertEqual(html.count('data-mail-id='), 5)
+        self.assertIn("&lt;b&gt;점심", html)
+        self.assertIn("15:49 · → 이순신 · 📎 1", html)
+        self.assertIn("15:49 · 김보라", html)
+        self.assertEqual(self.ctx.eval("__el('dayPostCount').textContent"), "7개")
+        self.assertEqual(self.ctx.eval("__el('dayPostEmpty').hidden"), True)
+        self.assertIn("2개 더", self.ctx.eval("__el('dayMailMore').textContent"))
+        self.ctx.eval("showAllDayMails();")
+        self.assertEqual(self.ctx.eval("__el('dayMails').innerHTML").count('data-mail-id='), 7)
+        # 관리자에서 내려오면 메일이 화면과 상태에서 모두 사라집니다
+        self.ctx.eval("clearDayMails();")
+        self.assertEqual(self.ctx.eval("__el('dayMails').innerHTML"), "")
+        self.assertEqual(self.ctx.eval("dayState.mails.length"), 0)
+        self.assertEqual(self.ctx.eval("__el('dayPostEmpty').hidden"), False)
 
 
 if __name__ == "__main__":

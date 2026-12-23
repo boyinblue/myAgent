@@ -170,5 +170,12 @@
   window.addEventListener('resize', fitFrame);
   $('mailContent').innerHTML = EMPTY_READER;
 
-  window.mailsTab = { open: () => load(state.page, { keepScroll: true }), clear };
+  // 날짜 페이지의 메일 링크: 메일 탭으로 옮겨 그 메일을 바로 엽니다 (브라우저 뒤로 가기로 날짜 페이지에 돌아옵니다)
+  function show(id) {
+    switchTab('mails');
+    window.scrollTo(0, 0);
+    read(id);
+  }
+
+  window.mailsTab = { show, open: () => load(state.page, { keepScroll: true }), clear };
 })();

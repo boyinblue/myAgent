@@ -2,7 +2,7 @@
 """📧 메일 탭 API — Data 디스크의 Mails 폴더에 모아 둔 .eml 을 읽기 전용으로 보여 줍니다 (관리자 전용).
 
 라우트
-  GET /api/mails?q=&folder=&year=&attach=1&page=   목록 + 폴더·연도별 개수 + 색인 상태
+  GET /api/mails?q=&folder=&year=&date=&attach=1&page=   목록 + 폴더·연도별 개수 + 색인 상태 (date=YYYY-MM-DD: 날짜 페이지용)
   GET /api/mails/<id>?images=1                     본문·첨부 목록 (images=1 이면 외부 이미지 허용)
   GET /api/mails/<id>/part/<n>[?inline=1]          첨부 내려받기 / 본문 안 이미지
 
@@ -471,6 +471,9 @@ def _where(args):
     if re.fullmatch(r"\d{4}", args.get("year", "")):
         clauses.append("date LIKE ?")
         params.append(args["year"] + "-%")
+    if "date" in args:
+        clauses.append("substr(date, 1, 10) = ?")   # 이상한 값이면 전체 대신 0통이 나옵니다
+        params.append(args["date"])
     if args.get("attach") == "1":
         clauses.append("attachments > 0")
     return (" WHERE " + " AND ".join(clauses)) if clauses else "", params
