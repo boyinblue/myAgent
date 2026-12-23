@@ -1338,6 +1338,106 @@ def date_only_from_filename(name, now=None):
     return (day, DATE_SOURCE_FILENAME_YYMMDD) if day else (None, None)
 
 
+# ---------------------------------------------------------------- 파일명·폴더명 자동 날짜 추정
+# EXIF 촬영일(taken_at)이 비어 있는 사진의 촬영일을 파일명 → 폴더명(안쪽부터) 순으로 추정합니다.
+#  · YYYYMMDD · YYYY-MM-DD / YYYY.MM.DD / YYYY_MM_DD · YYMMDD(2000+YY)
+#  · 앞뒤가 숫자인 숫자열(7~8자리 이상 ID)·미래 날짜·달력에 없는 날짜·2000-01-01 미만은 제외
+#  · 이미 EXIF 촬영일이 있는 사진은 절대 덮어쓰지 않습니다 (index_file 에서 taken_at 이 빈 경우에만 부름)
+AUTO_DATE_MIN = datetime(2000, 1, 1).date()
+_AUTO_DATE_TZ = timezone(timedelta(hours=9))
+_AUTO_DATE_COMPACT_RE = re.compile(r"(?<!\d)(20\d{2})(\d{2})(\d{2})(?!\d)")            # 20261220
+_AUTO_DATE_SEP_RE = re.compile(r"(?<!\d)(20\d{2})([._-])(\d{2})\2(\d{2})(?!\d)")   # 2023-09-22 · 2021_05_23
+_AUTO_DATE_YYMMDD_START_RE = re.compile(r"^\s*(\d{2})(\d{2})(\d{2})(?=[\s_\-~.(]|$)")  # 050117~050201 · 080211-15
+_AUTO_DATE_YYMMDD_TOKEN_RE = re.compile(r"(?<!\d)(\d{2})(\d{2})(\d{2})(?!\d)")
+_AUTO_DATE_ALPHA_PREFIX_RE = re.compile(r"^[A-Za-z]{2,4}$")
+
+
+def _auto_date_ref_day(now=None):
+    """자동 추정이 허용하는 마지막 날짜 (오늘, KST). now 는 datetime/date/None."""
+    if now is None:
+        return datetime.now(_AUTO_DATE_TZ).date()
+    if isinstance(now, datetime):
+        if now.tzinfo is not None:
+            now = now.astimezone(_AUTO_DATE_TZ)
+        return now.date()
+    return now
+
+
+def _auto_date_valid(year, month, day, now=None):
+    """2000-01-01 ~ 오늘(+1일 여유) 사이의 달력 날짜면 YYYY-MM-DD, 아니면 None."""
+    try:
+        value = datetime(int(year), int(month), int(day)).date()
+    except (TypeError, ValueError):
+        return None
+    if value < AUTO_DATE_MIN or value > _auto_date_ref_day(now) + timedelta(days=1):
+        return None
+    return value.isoformat()
+
+
+def auto_date_from_name(name, now=None):
+    """파일명·폴더명 한 조각에서 촬영일로 확실한 날짜(YYYY-MM-DD)만 뽑습니다. 없으면 None.
+
+    - YYYY-MM-DD · YYYY.MM.DD · YYYY_MM_DD · YYYYMMDD (앞뒤가 숫자가 아닌 것만)
+    - 앞자리 YYMMDD (뒤가 구분자 또는 끝: 050117~050201·080211-15 는 시작일)
+    - 'Me_041227'처럼 2~4자 영문 접두어 + 구분자 뒤의 YYMMDD (숫자 ID 뒤 6자리 851439459_120807 은 제외)
+    - 달력에 없는 날짜·미래 날짜·2000-01-01 미만은 버립니다.
+    """
+    text = str(name or "")
+    if not text.strip():
+        return None
+    for m in _AUTO_DATE_SEP_RE.finditer(text):
+        day = _auto_date_valid(m.group(1), m.group(3), m.group(4), now)
+        if day:
+            return day
+    for m in _AUTO_DATE_COMPACT_RE.finditer(text):
+        day = _auto_date_valid(m.group(1), m.group(2), m.group(3), now)
+        if day:
+            return day
+    m = _AUTO_DATE_YYMMDD_START_RE.match(text)
+    if m:
+        day = _auto_date_valid(2000 + int(m.group(1)), m.group(2), m.group(3), now)
+        if day:
+            return day
+    for m in _AUTO_DATE_YYMMDD_TOKEN_RE.finditer(text):
+        if m.start() == 0:
+            continue                      # 맨 앞은 위에서 이미 봤습니다
+        prev_ch = text[m.start() - 1]
+        if prev_ch not in "_-~.( ":
+            continue                      # 숫자열에 붙은 6자리(예: 851439459)·글자에 붙은 숫자는 제외
+        prefix = text[:m.start() - 1].strip()
+        if not _AUTO_DATE_ALPHA_PREFIX_RE.match(prefix):
+            continue                      # 숫자 ID·긴 낱말 뒤의 6자리는 날짜로 보지 않습니다 (Me_041227 만 허용)
+        day = _auto_date_valid(2000 + int(m.group(1)), m.group(2), m.group(3), now)
+        if day:
+            return day
+    return None
+
+
+def estimate_taken_at_from_path(file_name, rel_path="", now=None):
+    """EXIF 촬영일이 비어 있는 사진의 촬영일을 파일명 → 폴더명(안쪽 폴더부터 역순) 순으로 추정합니다. 없으면 None.
+    반환: {"taken_at", "source": "filename"|"folder", "matched", "detail"} — detail 은 photo_history 에 남길 문구.
+    """
+    name = str(file_name or "")
+    rel = str(rel_path or "").replace("\\", "/")
+    if not name and rel:
+        name = rel.rsplit("/", 1)[-1]
+    when, date_source = filename_datetime_with_source(name, now=now)
+    if when:
+        return {"taken_at": when, "source": "filename", "matched": name, "date_source": date_source,
+                "detail": f"파일명에서 촬영일 자동 추정 ({name} → {when})"}
+    day = auto_date_from_name(name, now=now)
+    if day:
+        return {"taken_at": day, "source": "filename", "matched": name,
+                "detail": f"파일명에서 촬영일 자동 추정 ({name} → {day})"}
+    dirname = rel.rsplit("/", 1)[0] if "/" in rel else ""
+    for seg in reversed([p for p in dirname.split("/") if p]):
+        day = auto_date_from_name(seg, now=now)
+        if day:
+            return {"taken_at": day, "source": "folder", "matched": seg,
+                    "detail": f"폴더명에서 촬영일 자동 추정 ({seg} → {day})"}
+    return None
+
+
 # ---------------------------------------------------------------- 촬영일 후보 추출 (AI 텍스트·파일명·폴더명)
 # EXIF 촬영일(taken_at)이 없는 사진의 이미 저장된 글(photo_ai.text_in_image · photo_ai.caption)과
 # 파일 이름·폴더 이름에서 날짜 후보만 뽑습니다. 원본 파일·EXIF 는 건드리지 않고, 새 모델도 부르지 않습니다.
@@ -3023,15 +3123,30 @@ def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None, actor=
         return None
     row = conn.execute("SELECT id FROM photos WHERE sha256 = ?", (digest,)).fetchone()
     new_photo = row is None
+    auto_date = None   # 파일명·폴더명에서 자동 추정한 촬영일 (photo_history date_changed 로 남김)
     if row:
         photo_id = row["id"]
         stats["duplicate_content"] += 1
+        # 이미 아는 사진의 촬영일이 비어 있으면 이 경로의 파일명 → 폴더명 순으로 채워 봅니다 (있는 값은 절대 덮어쓰지 않음)
+        got = conn.execute("SELECT taken_at FROM photos WHERE id = ?", (photo_id,)).fetchone()
+        if got is not None and not (got["taken_at"] or "").strip():
+            est = estimate_taken_at_from_path(path.name, rel)
+            if est:
+                cur = conn.execute(
+                    "UPDATE photos SET taken_at = ? WHERE id = ? AND (taken_at IS NULL OR TRIM(taken_at) = '')",
+                    (est["taken_at"], photo_id))
+                if cur.rowcount:
+                    auto_date = est
     else:
         meta = analyze_video(path, ext) if ext in VIDEO_EXTENSIONS else analyze_image(path, ext)
         if not meta.get("taken_at"):
-            # EXIF 촬영일이 비어 있으면 파일 이름의 유닉스 타임스탬프(카카오톡 등, KST) → 밀리초 이름·앞자리 YYMMDD 날짜(시간 없이) 순으로 채웁니다.
+            # EXIF 촬영일이 비어 있으면 파일명의 유닉스 타임스탬프(카카오톡 등, KST) → 밀리초 이름·앞자리 YYMMDD 날짜(시간 없이) →
+            # 그 밖의 파일명 날짜(YYYYMMDD·YYYY-MM-DD·YYMMDD) → 폴더명(안쪽부터) 순으로 채웁니다.
             # (EXIF 를 쓸 수 없는 형식이거나 EXIF 쓰기를 건너뛴 경우에도 taken_at 이 비지 않게)
-            meta["taken_at"] = unix_filename_datetime(path.name) or date_only_from_filename(path.name)[0]
+            est = estimate_taken_at_from_path(path.name, rel)
+            if est:
+                meta["taken_at"] = est["taken_at"]
+                auto_date = est
         cols = ["sha256", "size_bytes", "first_indexed_at", "analyzed_at"] + [c for c in PHOTO_COLUMNS if c in meta]
         vals = [digest, st.st_size, ts, ts] + [meta[c] for c in PHOTO_COLUMNS if c in meta]
         try:
@@ -3100,6 +3215,10 @@ def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None, actor=
     elif prev is None:
         record_photo_history(conn, photo_id, "scanned", actor=actor or "스캔",
                              detail=f"새 위치에서 발견: {m['name']}:{rel}", sha256=digest)
+    if auto_date:   # 파일명·폴더명에서 자동 추정한 촬영일 — actor='scanner' 로 남깁니다
+        record_photo_history(conn, photo_id, "date_changed", actor="scanner",
+                             detail=auto_date["detail"], sha256=digest)
+        stats["date_estimated"] = stats.get("date_estimated", 0) + 1
     # 파일 이름·폴더 경로에 포켓몬고 흔적이 있으면 '포켓몬고' 태그를 자동으로 붙입니다 (이미 있으면 그대로)
     if pokemon_go_path_evidence([rel]) and ensure_pokemon_go_tag(conn, digest):
         stats["pokemon_tagged"] = stats.get("pokemon_tagged", 0) + 1
@@ -3119,7 +3238,7 @@ def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None, actor=
             stats["flags_carried"] += 1
     # 📅 양력 기념일 자동 태그: 새 사진이나 촬영일이 채워진 사진의 촬영일(MM-DD)에 맞는 규칙 태그를 붙입니다.
     # 기존 태그·다른 표시는 건드리지 않고, 실패해도 사진 인덱싱 자체는 끝까지 마칩니다.
-    if new_photo or filled:
+    if new_photo or filled or auto_date:
         try:
             got = conn.execute("SELECT sha256, taken_at FROM photos WHERE id = ?", (photo_id,)).fetchone()
             if got is not None:
