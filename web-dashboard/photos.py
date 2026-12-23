@@ -3565,6 +3565,15 @@ def _clean_links(raw):
     return out
 
 
+def _sync_no_label_tag(conn, shas, added=(), removed=()):
+    """'라벨링금지' 태그가 새로 붙거나 떼진 사진의 얼굴 상태를 맞춥니다 (tools/photo_faces.py).
+    태그가 붙으면 이름 없는 얼굴을 미분류 그룹에서 빼고, 떼지면 그대로 둬서 다음 묶기·스캔에 다시 들어오게 합니다."""
+    if not any(pf.is_no_label_tag(t) for t in list(added or []) + list(removed or [])):
+        return
+    for sha in shas or []:
+        pf.sync_photo_label_tag(conn, sha)
+
+
 @bp.route("/api/photos/<int:photo_id>/notes", methods=["PUT"])
 def api_photo_notes(photo_id):
     """설명·태그·관련 링크 저장 (관리자). body: {note, tags: [..], links: [{url, title}]}.
@@ -3606,6 +3615,7 @@ def api_photo_notes(photo_id):
             conn.execute(f"DELETE FROM photo_tags WHERE sha256 = ? AND (source = 'user' OR tag IN ({','.join('?' * len(tags))}))",
                          (sha, *tags))
             conn.executemany("INSERT INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'user')", [(sha, t) for t in tags])
+            _sync_no_label_tag(conn, [sha], added_tags, removed_tags)
             conn.execute("DELETE FROM photo_links WHERE sha256 = ?", (sha,))
             conn.executemany("INSERT INTO photo_links (sha256, url, title, created_at) VALUES (?, ?, ?, ?)",
                              [(sha, u, t, now) for u, t in links])
@@ -4094,6 +4104,7 @@ def api_photo_bulk_tags():
                                 ON CONFLICT(sha256, tag) DO UPDATE SET source = 'user'""",
                              [(s, t) for s in shas for t in add])
             conn.executemany("DELETE FROM photo_tags WHERE sha256 = ? AND tag = ?", [(s, t) for s in shas for t in remove])
+            _sync_no_label_tag(conn, shas, add, remove)
             parts = []
             if add:
                 parts.append("추가 " + " ".join(f"#{t}" for t in add))

@@ -68,6 +68,7 @@ FACE_MIN_SCORE = 0.5          # llm-dashboard 얼굴 검출 기본 최소 점수
 AUTO_MATCH_THRESHOLD = 0.50   # 이미 이름 붙인 사람과 이 이상 닮으면 자동으로 같은 사람
 CLUSTER_THRESHOLD = 0.45      # 이름 없는 얼굴끼리 이 이상 닮으면 같은 그룹
 NO_LABEL_PREFIX = "라벨링 안 함 #"   # 이름 없이 제외한 얼굴 그룹의 표시용 사람 이름
+NO_LABEL_TAG = "라벨링금지"         # 이 태그가 붙은 사진은 얼굴·인물 라벨링 대상에서 뺍니다 (사진 단위)
 IGNORED_FACE_IOU = 0.5        # 다시 검출된 얼굴이 무시한 얼굴과 이만큼 겹치면 다시 저장하지 않음 (재스캔 부활 방지)
 FACE_MAX_SIDE = 1280          # 검출에 보낼 사진의 긴 변(px) — 충분히 크고 전송이 가볍게
 FACE_RESCAN_TIMEOUT = 45      # 대시보드 '인물 다시 분석' 단일 사진 요청 제한(초) — 모델 첫 로드도 1분 안에 응답
@@ -854,12 +855,37 @@ def _bbox_iou(a, b):
     return inter / union if union > 0.0 else 0.0
 
 
+def normalize_tag(tag):
+    """photo_tags 에 저장되는 태그 모양(앞 #·공백 정리·소문자)으로 맞춥니다 (web-dashboard.photos._clean_tags 와 같은 규칙)."""
+    return " ".join(str(tag or "").strip().lstrip("#").split()).lower()
+
+
+def is_no_label_tag(tag):
+    """이 태그가 사진 단위 '라벨링금지' 표시인지 (공백·# 정규화 후 정확히 '라벨링금지')."""
+    return normalize_tag(tag) == NO_LABEL_TAG
+
+
+def no_label_sql(alias):
+    """alias(사진 sha256 컬럼을 가진 표)에 '라벨링금지' 태그가 없는 조건 — 얼굴 라벨링 쿼리 공통 필터."""
+    return (f"NOT EXISTS (SELECT 1 FROM photo_tags nlt WHERE nlt.sha256 = {alias}.sha256 "
+            f"AND nlt.tag = '{NO_LABEL_TAG}')")
+
+
+def photo_has_no_label_tag(conn, sha256):
+    """이 사진(sha256)에 '라벨링금지' 태그가 붙어 있나."""
+    return conn.execute(
+        "SELECT 1 FROM photo_tags WHERE sha256 = ? AND tag = ? LIMIT 1",
+        (sha256, NO_LABEL_TAG)).fetchone() is not None
+
+
 def _load_people_embeddings(conn):
-    """이름이 붙은 얼굴들의 임베딩을 사람별로 모읍니다 {person_id: [vec, ...]}."""
+    """이름이 붙은 얼굴들의 임베딩을 사람별로 모읍니다 {person_id: [vec, ...]}.
+    '라벨링금지' 태그가 붙은 사진의 얼굴은 자동 일치·인물 추천 후보에서 뺍니다."""
     out = {}
     for row in conn.execute(
             "SELECT person_id, embedding FROM photo_faces "
-            "WHERE person_id IS NOT NULL AND embedding IS NOT NULL AND COALESCE(ignored, 0) = 0"):
+            "WHERE person_id IS NOT NULL AND embedding IS NOT NULL AND COALESCE(ignored, 0) = 0 "
+            f"AND {no_label_sql('photo_faces')}"):
         pid = int(row[0])
         vec = normalize_vec(unpack_embedding(row[1]))
         if vec:
@@ -937,6 +963,9 @@ def store_detected_faces(conn, sha256, faces, auto_match_threshold=AUTO_MATCH_TH
     """
     if isinstance(faces, dict):
         faces = faces.get("faces") or []
+    if photo_has_no_label_tag(conn, sha256):
+        # '라벨링금지' 태그가 붙은 사진은 얼굴을 저장하지 않습니다 (기존 photo_faces 도 그대로 둡니다)
+        return {"stored": 0, "matched": 0, "auto_removed": 0, "blocked": True}
     now = pix.now_iso()
     # 무시한(ignored=1) 얼굴은 지우지 않고 남깁니다 — 다시 스캔해도 같은 오검출이 되살아나지 않게
     #   같은 위치(bbox IoU >= IGNORED_FACE_IOU)의 검출은 건너뜁니다.
@@ -1101,10 +1130,10 @@ def cluster_unassigned_faces(conn, threshold=CLUSTER_THRESHOLD):
     now = pix.now_iso()
     # 읽기와 무거운 군집 계산(순수 파이썬)은 쓰기 트랜잭션 밖에서 먼저 합니다.
     rows = conn.execute(
-        """SELECT id, score, embedding FROM photo_faces
-           WHERE person_id IS NULL AND embedding IS NOT NULL AND COALESCE(ignored, 0) = 0
-             AND COALESCE(cluster_excluded, 0) = 0
-           ORDER BY COALESCE(score, 0) DESC, id ASC""").fetchall()
+        f"""SELECT pf.id, pf.score, pf.embedding FROM photo_faces pf
+           WHERE pf.person_id IS NULL AND pf.embedding IS NOT NULL AND COALESCE(pf.ignored, 0) = 0
+             AND COALESCE(pf.cluster_excluded, 0) = 0 AND {no_label_sql('pf')}
+           ORDER BY COALESCE(pf.score, 0) DESC, pf.id ASC""").fetchall()
     clusters = _cluster_numpy(rows, threshold)
     if clusters is None:
         clusters = _cluster_python(rows, threshold)
@@ -1137,15 +1166,22 @@ def assign_cluster_to_person(conn, cluster_id, name, tag_photos=True):
     except (TypeError, ValueError):
         raise ValueError("cluster_id 가 올바르지 않습니다")
     clean = _clean_name(name)
-    rows = conn.execute("SELECT id, sha256 FROM photo_faces WHERE cluster_id = ? AND COALESCE(ignored, 0) = 0",
-                        (cid,)).fetchall()
+    rows = conn.execute(
+        "SELECT id, sha256 FROM photo_faces WHERE cluster_id = ? AND COALESCE(ignored, 0) = 0 "
+        f"AND {no_label_sql('photo_faces')}", (cid,)).fetchall()
     if not rows:
+        any_row = conn.execute(
+            "SELECT 1 FROM photo_faces WHERE cluster_id = ? AND COALESCE(ignored, 0) = 0 LIMIT 1",
+            (cid,)).fetchone()
+        if any_row is not None:
+            raise ValueError(f"'{NO_LABEL_TAG}' 태그가 붙은 사진뿐이라 이름을 붙일 수 없습니다")
         raise LookupError("해당 얼굴 그룹이 없습니다")
     pid, created = _get_or_create_person(conn, clean)
     now = pix.now_iso()
     conn.execute(
         "UPDATE photo_faces SET person_id = ?, cluster_id = NULL, cluster_excluded = 0, source = 'manual', "
-        "updated_at = ? WHERE cluster_id = ? AND COALESCE(ignored, 0) = 0", (pid, now, cid))
+        "updated_at = ? WHERE cluster_id = ? AND COALESCE(ignored, 0) = 0 "
+        f"AND {no_label_sql('photo_faces')}", (pid, now, cid))
     shas = sorted({r[1] for r in rows})
     for sha in shas:
         _refresh_face_tags(conn, sha) if tag_photos else _sync_person_hidden(conn, sha)
@@ -1162,7 +1198,8 @@ def assign_cluster_to_person(conn, cluster_id, name, tag_photos=True):
 def _person_totals(conn, person_id):
     """사람 하나의 지금 얼굴 수·사진 수(무시한 얼굴 제외) — 제자리 갱신이 사람 카드 장수를 맞출 때 씁니다."""
     row = conn.execute(
-        "SELECT COUNT(*), COUNT(DISTINCT sha256) FROM photo_faces WHERE person_id = ? AND COALESCE(ignored, 0) = 0",
+        "SELECT COUNT(*), COUNT(DISTINCT sha256) FROM photo_faces WHERE person_id = ? "
+        f"AND COALESCE(ignored, 0) = 0 AND {no_label_sql('photo_faces')}",
         (int(person_id),)).fetchone()
     return int(row[0] or 0), int(row[1] or 0)
 
@@ -1185,8 +1222,18 @@ def assign_faces_to_person(conn, face_ids, name, tag_photos=True):
         chunk = ids[start:start + 500]
         rows += conn.execute(
             f"SELECT id, sha256 FROM photo_faces WHERE id IN ({','.join('?' * len(chunk))}) "
-            "AND COALESCE(ignored, 0) = 0", chunk).fetchall()
+            f"AND COALESCE(ignored, 0) = 0 AND {no_label_sql('photo_faces')}", chunk).fetchall()
     if not rows:
+        any_row = None
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            any_row = conn.execute(
+                f"SELECT 1 FROM photo_faces WHERE id IN ({','.join('?' * len(chunk))}) "
+                "AND COALESCE(ignored, 0) = 0 LIMIT 1", chunk).fetchone()
+            if any_row is not None:
+                break
+        if any_row is not None:
+            raise ValueError(f"'{NO_LABEL_TAG}' 태그가 붙은 사진의 얼굴은 라벨링할 수 없습니다")
         raise LookupError("해당 얼굴이 없습니다")
     pid, created = _get_or_create_person(conn, clean)
     now = pix.now_iso()
@@ -1245,7 +1292,7 @@ def exclude_cluster_from_labeling(conn, cluster_id):
     except (TypeError, ValueError):
         raise ValueError("cluster_id 가 올바르지 않습니다")
     rows = conn.execute("SELECT id, sha256 FROM photo_faces WHERE cluster_id = ? AND person_id IS NULL "
-                        "AND COALESCE(ignored, 0) = 0", (cid,)).fetchall()
+                        f"AND COALESCE(ignored, 0) = 0 AND {no_label_sql('photo_faces')}", (cid,)).fetchall()
     if not rows:
         raise LookupError("해당 얼굴 그룹이 없습니다")
     now = pix.now_iso()
@@ -1281,6 +1328,63 @@ def set_person_no_label(conn, person_id, no_label):
         _refresh_face_tags(conn, sha)
     conn.commit()
     return {"person_id": pid, "no_label": bool(no_label), "cluster_id": cluster_id, "photo_count": len(shas)}
+
+
+def photo_face_counts(conn, sha256):
+    """이 사진의 라벨링 대상 얼굴 수 (무시 제외) — (전체, 이름 붙은 얼굴, 이름 없는 얼굴)."""
+    row = conn.execute(
+        "SELECT COUNT(*), SUM(CASE WHEN person_id IS NOT NULL THEN 1 ELSE 0 END) "
+        "FROM photo_faces WHERE sha256 = ? AND COALESCE(ignored, 0) = 0", (sha256,)).fetchone()
+    total = int(row[0] or 0)
+    labeled = int(row[1] or 0)
+    return total, labeled, max(0, total - labeled)
+
+
+def sync_photo_label_tag(conn, sha256):
+    """사진에 '라벨링금지' 태그가 붙으면 아직 이름 없는 얼굴(cluster_id 있는 미분류 얼굴)을 즉시 미분류 그룹에서 뺍니다.
+    이름이 붙은 얼굴(person_id)은 그대로 두고, 얼굴 행은 지우지 않습니다. 태그가 없으면 막는 것도 없습니다
+    (태그를 떼면 쿼리 필터가 풀려 다음 묶기·스캔에서 다시 대상이 됩니다). 돌려줌: {"blocked", "cleared"}."""
+    if not photo_has_no_label_tag(conn, sha256):
+        return {"blocked": False, "cleared": 0}
+    cleared = conn.execute(
+        "UPDATE photo_faces SET cluster_id = NULL, updated_at = ? "
+        "WHERE sha256 = ? AND person_id IS NULL AND COALESCE(ignored, 0) = 0 AND cluster_id IS NOT NULL",
+        (pix.now_iso(), sha256)).rowcount
+    return {"blocked": True, "cleared": int(cleared or 0)}
+
+
+def block_photo_labeling(conn, sha256, actor="관리자"):
+    """🚫 이 사진 라벨링 안 함 — 이 사진에 '라벨링금지' 태그(source='user')를 붙이고
+    이름 없는 얼굴을 미분류 그룹에서 뺍니다. 다른 사진의 얼굴·그룹은 건드리지 않습니다.
+    커밋까지 하고 돌려줌: {"tag", "blocked", "cleared", "face_count", "labeled_count", "unassigned_count"}. """
+    now = pix.now_iso()
+    conn.execute(
+        "INSERT INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'user') "
+        "ON CONFLICT(sha256, tag) DO UPDATE SET source = 'user'",
+        (sha256, NO_LABEL_TAG))
+    cleared = conn.execute(
+        "UPDATE photo_faces SET cluster_id = NULL, updated_at = ? "
+        "WHERE sha256 = ? AND person_id IS NULL AND COALESCE(ignored, 0) = 0 AND cluster_id IS NOT NULL",
+        (now, sha256)).rowcount
+    pix.record_photo_history_by_sha(conn, sha256, "face_excluded", actor=actor,
+                                    detail=f"이 사진 라벨링 안 함 (#{NO_LABEL_TAG})")
+    conn.commit()
+    face_count, labeled, unassigned = photo_face_counts(conn, sha256)
+    return {"tag": NO_LABEL_TAG, "blocked": True, "cleared": int(cleared or 0),
+            "face_count": face_count, "labeled_count": labeled, "unassigned_count": unassigned}
+
+
+def unblock_photo_labeling(conn, sha256, actor="관리자"):
+    """'라벨링금지' 태그를 뗍니다 — 이제 이 사진의 얼굴이 다시 라벨링 대상(다음 묶기·스캔·조회)에 들어옵니다."""
+    removed = conn.execute("DELETE FROM photo_tags WHERE sha256 = ? AND tag = ?",
+                           (sha256, NO_LABEL_TAG)).rowcount
+    if removed:
+        pix.record_photo_history_by_sha(conn, sha256, "face_excluded", actor=actor,
+                                        detail=f"라벨링금지 해제 (#{NO_LABEL_TAG})")
+    conn.commit()
+    face_count, labeled, unassigned = photo_face_counts(conn, sha256)
+    return {"tag": NO_LABEL_TAG, "blocked": False, "tag_removed": bool(removed),
+            "face_count": face_count, "labeled_count": labeled, "unassigned_count": unassigned}
 
 
 def rename_person(conn, person_id, new_name):
@@ -1361,8 +1465,8 @@ def merge_people(conn, from_id, to_id):
 
 
 def face_stats(conn):
-    """대시보드 상태 막대에 쓸 숫자 (무시한 얼굴 ignored=1 은 모든 개수에서 제외)."""
-    vis = "COALESCE(ignored, 0) = 0"
+    """대시보드 상태 막대에 쓸 숫자 (무시한 얼굴 ignored=1 · '라벨링금지' 태그가 붙은 사진의 얼굴은 모든 개수에서 제외)."""
+    vis = f"COALESCE(ignored, 0) = 0 AND {no_label_sql('photo_faces')}"
     face_count = conn.execute(f"SELECT COUNT(*) FROM photo_faces WHERE {vis}").fetchone()[0]
     labeled = conn.execute(
         f"SELECT COUNT(*) FROM photo_faces WHERE {vis} AND person_id IS NOT NULL").fetchone()[0]
@@ -1419,6 +1523,8 @@ def _person_name(conn, person_id):
 def move_face_to_person(conn, face_id, person_id):
     """이 얼굴 하나를 이미 있는 사람(person_id)으로 옮깁니다 (cluster_id NULL, source='manual', ignored=0)."""
     fid, sha, prev_person, prev_cluster, _ignored = _face_by_id(conn, face_id)
+    if photo_has_no_label_tag(conn, sha):
+        raise ValueError(f"'{NO_LABEL_TAG}' 태그가 붙은 사진의 얼굴은 라벨링할 수 없습니다")
     try:
         pid = int(person_id)
     except (TypeError, ValueError):
@@ -1776,7 +1882,8 @@ def scan_candidates(conn, only_people=False):
              AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
              AND NOT EXISTS (SELECT 1 FROM photo_faces pf WHERE pf.sha256 = p.sha256)
              AND NOT EXISTS (SELECT 1 FROM photo_flags fls WHERE fls.sha256 = p.sha256 AND fls.sensitive = 1)
-           ORDER BY p.taken_at IS NULL, p.taken_at DESC, p.id DESC""").fetchall()
+             AND NOT EXISTS (SELECT 1 FROM photo_tags nlt WHERE nlt.sha256 = p.sha256 AND nlt.tag = ?)
+           ORDER BY p.taken_at IS NULL, p.taken_at DESC, p.id DESC""", (NO_LABEL_TAG,)).fetchall()
     if only_people:
         people = _people_shas(conn, [r[1] for r in rows])
         rows = [r for r in rows if r[1] in people]
@@ -1806,8 +1913,9 @@ def scan_scope_count(conn):
            WHERE p.error IS NULL
              AND COALESCE(p.media_type, 'image') = 'image'
              AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
-             AND NOT EXISTS (SELECT 1 FROM photo_flags fls WHERE fls.sha256 = p.sha256 AND fls.sensitive = 1)"""
-    ).fetchone()
+             AND NOT EXISTS (SELECT 1 FROM photo_flags fls WHERE fls.sha256 = p.sha256 AND fls.sensitive = 1)
+             AND NOT EXISTS (SELECT 1 FROM photo_tags nlt WHERE nlt.sha256 = p.sha256 AND nlt.tag = ?)""",
+        (NO_LABEL_TAG,)).fetchone()
     return int(row[0] if row else 0)
 
 
@@ -2557,6 +2665,8 @@ def rescan_photo(conn, pcfg, ai_cfg, photo_id, max_side=FACE_MAX_SIDE,
         raise LookupError("사진을 찾을 수 없습니다")
     if row["media_type"] != "image":
         raise ValueError("동영상은 얼굴 스캔 대상이 아닙니다")
+    if photo_has_no_label_tag(conn, row["sha256"]):
+        raise ValueError(f"'{NO_LABEL_TAG}' 태그가 붙은 사진은 얼굴 라벨링 대상이 아닙니다. 태그를 빼고 다시 시도해 주세요")
     roots = pix._connected_roots(pcfg)
     src = pix._find_source(conn, roots, photo_id)
     if src is None:

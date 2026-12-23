@@ -782,7 +782,7 @@
     .photo-faces-nolabel:disabled { opacity: 0.5; cursor: not-allowed; }
     /* 인물 라벨링 제자리 제거: 누른 카드 한 장만 부드럽게 사라지고 목록·스크롤은 그대로 */
     .photo-faces-card, .photo-faces-person { transition: opacity .16s ease, transform .16s ease; }
-    .photo-faces-card.face-card-leaving, .photo-faces-person.face-card-leaving { opacity: 0; transform: scale(.96); pointer-events: none; }
+    .photo-faces-card.face-card-leaving, .photo-faces-person.face-card-leaving, .face-group-item.face-card-leaving { opacity: 0; transform: scale(.96); pointer-events: none; }
     .photo-faces-person button.mini:disabled { opacity: 0.5; cursor: not-allowed; }
     @media (prefers-reduced-motion: reduce) {
       .photo-faces-card, .photo-faces-person { transition: none; }
@@ -821,6 +821,8 @@
     .face-group-exclude { font-size: 11px; padding: 3px 6px; border: 1px solid var(--danger-border); background: var(--danger-soft); color: var(--danger); border-radius: 6px; cursor: pointer; font-weight: 600; font-family: inherit; }
     .face-group-exclude:hover { background: var(--danger-soft); }
     .face-group-exclude:disabled { opacity: 0.45; cursor: not-allowed; }
+    .face-group-nolabel { font-size: 11px; padding: 3px 6px; border: 1px solid var(--warning-border); background: var(--warning-soft); color: var(--warning-text); border-radius: 6px; cursor: pointer; font-weight: 600; font-family: inherit; }
+    .face-group-nolabel:disabled { opacity: 0.45; cursor: not-allowed; }
     .face-group-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--border); }
     .face-group-foot button { font-size: 12px; padding: 5px 10px; border: 1px solid var(--border-strong); background: var(--bg-surface); color: var(--text); border-radius: 6px; cursor: pointer; }
     .face-group-foot button#faceGroupMoreBtn { background: var(--accent-solid); border-color: var(--accent); color: #fff; font-weight: 600; }
@@ -868,6 +870,8 @@
     .face-preview-correct button:disabled { opacity: 0.45; cursor: not-allowed; }
     .face-preview-correct button.face-preview-ignore { color: #fecaca; border-color: rgba(248,113,113,0.4); }
     .face-preview-correct button.face-preview-ignore:hover { background: rgba(127,29,29,0.65); }
+    .face-preview-correct button.face-preview-photo-nolabel { color: #fde68a; border-color: rgba(253,224,71,0.4); }
+    .face-preview-correct button.face-preview-photo-nolabel:hover { background: rgba(120,53,15,0.6); }
     .face-preview-move-row { display: flex; gap: 6px; }
     .face-preview-move-row select { flex: 1 1 auto; min-width: 0; font: inherit; font-size: 12px; padding: 6px 8px; border-radius: 8px; border: 1px solid rgba(148,163,184,0.35); background: var(--bg-inverse); color: #e2e8f0; }
     .face-preview-move-row button { flex: none; }
@@ -3566,6 +3570,7 @@
               <button type="button" id="facePreviewMoveBtn" onclick="facePreviewMove()">이동</button>
             </div>
             <button type="button" id="facePreviewIgnoreBtn" class="face-preview-ignore" onclick="facePreviewIgnore()" title="얼굴이 아니라고 무시합니다. 목록·통계에서 빠지고 다시 스캔해도 같은 자리는 나타나지 않습니다">🚫 얼굴 아님 (무시)</button>
+            {% if is_admin_user %}<button type="button" id="facePreviewPhotoNoLabelBtn" class="face-preview-photo-nolabel" onclick="facePreviewPhotoNoLabel()" title="이 사진 전체를 라벨링 대상에서 뺍니다. 사진에 '라벨링금지' 태그가 붙고 이 사진의 얼굴이 그룹·인물 목록에서 빠집니다">🚫 이 사진 라벨링 안 함</button>{% endif %}
             <span class="face-preview-status" id="facePreviewStatus" role="status" aria-live="polite"></span>
           </div>
           <div class="face-preview-actions">
@@ -14767,10 +14772,12 @@
     const assigned = !!(face && (face.person_id != null || face.cluster_id != null));
     const unassignBtn = document.getElementById('facePreviewUnassignBtn');
     const ignoreBtn = document.getElementById('facePreviewIgnoreBtn');
+    const photoNoBtn = document.getElementById('facePreviewPhotoNoLabelBtn');
     const moveSel = document.getElementById('facePreviewMovePerson');
     const moveBtn = document.getElementById('facePreviewMoveBtn');
     if (unassignBtn) unassignBtn.disabled = disabled || !assigned;
     if (ignoreBtn) ignoreBtn.disabled = disabled || !face;
+    if (photoNoBtn) photoNoBtn.disabled = disabled || !face || !face.photo_id;
     if (moveSel) moveSel.disabled = disabled || !(facePreview.people || []).length;
     if (moveBtn) moveBtn.disabled = disabled || !moveSel || !moveSel.value;
   }
@@ -14901,6 +14908,120 @@
     renderFaceGroupModal();
   }
 
+  // 🚫 이 사진 라벨링 안 함: 사진에 '라벨링금지' 태그가 붙고, 이 사진의 얼굴을 그룹 카드 · 얼굴 확대 모달 ·
+  // 그룹 전체 보기 모달 · 상태 숫자에서 목록 전체 리로드 없이 제자리에서 뺍니다 (다른 사진은 그대로).
+  function faceApplyPhotoNoLabel(photoId, kind, gid, data) {
+    const pid = Number(photoId);
+    const groupId = Number(gid);
+    const info = data || {};
+    if (info.stats && faceState.status && !faceState.status.error) {
+      ['face_count', 'labeled_count', 'unassigned_count', 'people_count', 'cluster_count'].forEach((k) => {
+        if (info.stats[k] != null) faceState.status[k] = Number(info.stats[k]) || 0;
+      });
+      renderFaceStatus();
+    }
+    // 1) 왼쪽 카드: 미분류 그룹이 비면 카드 제거, 남으면 장수만 제자리에서 맞춥니다
+    if (kind === 'cluster' && groupId) {
+      const faces = Number(info.cluster_face_count != null ? info.cluster_face_count : -1);
+      if (faces === 0) {
+        const list = faceState.clusters || [];
+        const idx = list.findIndex((c) => Number(c.cluster_id) === groupId);
+        if (idx >= 0) list.splice(idx, 1);
+        const card = document.querySelector(`#photoFaceClusters .photo-faces-card[data-cluster="${groupId}"]`);
+        faceRemoveCardInPlace(card, () => faceSyncEmpty('photoFaceClusters'));
+        faceUpdateClusterMeta();
+      } else if (faces > 0) {
+        faceSetClusterCount(groupId, faces, Number(info.cluster_photo_count) || 0);
+      }
+    } else if (kind === 'person' && groupId) {
+      if (info.person_face_count != null) {
+        faceSetPersonCount(groupId, Number(info.person_face_count) || 0, Number(info.person_photo_count) || 0);
+      }
+    }
+    // 2) 얼굴 확대·원본 보기 모달: 이 사진의 얼굴을 모두 빼고 다음 얼굴로 (남은 얼굴이 없으면 닫기)
+    if (facePreview && facePreview.kind === kind && Number(facePreview.groupId) === groupId
+        && (facePreview.faces || []).length) {
+      const before = facePreview.faces.length;
+      const kept = facePreview.faces.filter((f) => Number(f.photo_id) !== pid);
+      if (kept.length !== before) {
+        facePreview.faces = kept;
+        facePreview.total = Math.max(0, Number(facePreview.total || 0) - (before - kept.length));
+        facePreview.busy = false;
+        if (kept.length) {
+          if (facePreview.index >= kept.length) facePreview.index = 0;
+          renderFacePreview();
+        } else {
+          closeFacePreview();
+        }
+      }
+    }
+    // 3) 얼굴 그룹 전체 보기 모달: 이 사진 카드들만 페이드로 빼고 남은 개수만 맞춥니다
+    const gmodal = document.getElementById('faceGroupModal');
+    if (gmodal && gmodal.style.display !== 'none' && faceGroup.kind === kind && Number(faceGroup.id) === groupId) {
+      const before = faceGroup.faces.length;
+      faceGroup.faces = faceGroup.faces.filter((f) => Number(f.photo_id) !== pid);
+      const gone = before - faceGroup.faces.length;
+      if (gone > 0) {
+        faceGroup.total = Math.max(0, Number(faceGroup.total || 0) - gone);
+        if (kind === 'cluster' && info.cluster_photo_count != null) faceGroup.photoCount = Number(info.cluster_photo_count) || 0;
+        if (kind === 'person' && info.person_photo_count != null) faceGroup.photoCount = Number(info.person_photo_count) || 0;
+        const items = document.querySelectorAll(`#faceGroupGrid .face-group-item[data-photo="${pid}"]`);
+        for (let i = 0; i < (items ? items.length : 0); i++) faceRemoveCardInPlace(items[i]);
+        faceGroupUpdateMeta();
+        if (!faceGroup.faces.length) setTimeout(() => renderFaceGroupModal(), FACE_CARD_LEAVE_MS);
+      }
+    }
+  }
+
+  async function blockFaceGroupPhoto(btn, photoId) {
+    const pid = Number(photoId);
+    if (!pid || !faceGroup.kind || !faceGroup.id) return;
+    const kind = faceGroup.kind;
+    const gid = Number(faceGroup.id);
+    if (!confirm('이 사진을 라벨링에서 뺄까요?\n\n사진에 \'라벨링금지\' 태그가 붙고, 이 사진의 얼굴이 그룹·인물 목록에서 빠집니다. 다른 사진은 그대로입니다.')) return;
+    if (btn) btn.disabled = true;
+    try {
+      const { resp, data } = await adminSend(`/api/faces/photo/${pid}/no-label`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind, group_id: gid }),
+      }, '라벨링에서 빼려면 관리자 로그인이 필요합니다.');
+      if (!resp.ok) throw new Error(data.error || resp.status);
+      faceApplyPhotoNoLabel(pid, kind, gid, data || {});
+      const status = document.getElementById('faceGroupStatus');
+      if (status) status.textContent = '이 사진을 라벨링에서 뺐어요.';
+    } catch (e) {
+      if (btn) btn.disabled = false;
+      alert('❌ ' + e.message);
+    }
+  }
+
+  async function facePreviewPhotoNoLabel() {
+    const face = facePreview.faces[facePreview.index];
+    if (!face || !face.photo_id || facePreview.busy) return;
+    const pid = Number(face.photo_id);
+    if (!confirm('이 사진을 라벨링에서 뺄까요?\n\n사진에 \'라벨링금지\' 태그가 붙고, 이 사진의 얼굴이 그룹·인물 목록에서 빠집니다. 다른 사진은 그대로입니다.')) return;
+    const kind = facePreview.kind;
+    const gid = Number(facePreview.groupId);
+    facePreview.busy = true;
+    updateFacePreviewControls();
+    facePreviewStatus('처리 중…');
+    try {
+      const { resp, data } = await adminSend(`/api/faces/photo/${pid}/no-label`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind, group_id: gid }),
+      }, '라벨링에서 빼려면 관리자 로그인이 필요합니다.');
+      if (!resp.ok) throw new Error(data.error || resp.status);
+      faceApplyPhotoNoLabel(pid, kind, gid, data || {});
+      const modal = document.getElementById('facePreviewModal');
+      if (modal && modal.style.display !== 'none') facePreviewStatus('이 사진을 라벨링에서 뺐어요.');
+    } catch (e) {
+      facePreview.busy = false;
+      updateFacePreviewControls();
+      facePreviewStatus(e.message || '실패했습니다.', true);
+      alert('❌ ' + (e && e.message ? e.message : e));
+    }
+  }
+
   function facePreviewUnassign() {
     // '이 그룹에서 빼기' 는 자동 묶기·다시 스캔에서도 다시 같은 그룹으로 묶이지 않도록 '그룹 제외'(exclude) 로 처리합니다
     facePreviewAction('exclude', {}, '이 그룹에서 제외했어요. 이제 미분류입니다.');
@@ -14937,21 +15058,35 @@
 
   function faceGroupItemHtml(f) {
     const fid = Number(f.face_id);
+    const pid = f.photo_id != null ? Number(f.photo_id) : 0;
     const when = facePreviewTakenText(f);
-    const file = f.file_name || f.filename || (f.photo_id ? `#${f.photo_id}` : '');
+    const file = f.file_name || f.filename || (pid ? `#${pid}` : '');
     const cap = [when, file].filter(Boolean).join(' · ');
-    return `<div class="face-group-item" data-face="${fid}">
+    const nolabelBtn = pid
+      ? `\n      <button type="button" class="face-group-nolabel" data-photo="${pid}" onclick="blockFaceGroupPhoto(this, ${pid})" title="이 사진 전체를 라벨링 대상에서 뺍니다. 사진에 '라벨링금지' 태그가 붙고 이 사진의 얼굴이 그룹·인물 목록에서 빠집니다" aria-label="사진 ${pid} 라벨링 안 함">🚫 이 사진 라벨링 안 함</button>`
+      : '';
+    return `<div class="face-group-item" data-face="${fid}" data-photo="${pid}">
       <button type="button" class="face-group-thumb" onclick="openFacePreview(${fid}, '${faceGroup.kind}', ${Number(faceGroup.id)})" title="눌러서 얼굴 확대·원본 보기" aria-label="얼굴 ${fid} 확대 보기"><img src="${faceCropUrl(fid)}" alt="" loading="lazy" onerror="this.parentElement.textContent='👤'"></button>
       <span class="face-group-cap" title="${escapeHtml(cap)}">${escapeHtml(cap)}</span>
-      <button type="button" class="face-group-exclude" onclick="excludeFaceFromGroup(${fid}, '${faceGroup.kind}', ${Number(faceGroup.id)})" title="이 얼굴을 이 그룹에서 제외합니다" aria-label="얼굴 ${fid} 이 그룹에서 제외">✕ 제외</button>
+      <button type="button" class="face-group-exclude" onclick="excludeFaceFromGroup(${fid}, '${faceGroup.kind}', ${Number(faceGroup.id)})" title="이 얼굴을 이 그룹에서 제외합니다" aria-label="얼굴 ${fid} 이 그룹에서 제외">✕ 제외</button>${nolabelBtn}
     </div>`;
+  }
+
+  // 얼굴 그룹 전체 보기 모달의 남은 얼굴·사진 수 한 줄만 다시 씁니다 (목록 innerHTML 은 건드리지 않음)
+  function faceGroupUpdateMeta() {
+    const meta = document.getElementById('faceGroupMeta');
+    const more = document.getElementById('faceGroupMoreBtn');
+    if (meta) {
+      const pics = faceGroup.photoCount ? ` · 사진 ${faceGroup.photoCount.toLocaleString()}장` : '';
+      meta.textContent = (faceGroup.loading && !faceGroup.faces.length) ? ''
+        : `얼굴 ${faceGroup.faces.length.toLocaleString()} / ${faceGroup.total.toLocaleString()}개${pics}`;
+    }
+    if (more) more.style.display = faceGroup.faces.length < faceGroup.total ? '' : 'none';
   }
 
   function renderFaceGroupModal() {
     const title = document.getElementById('faceGroupTitle');
     const grid = document.getElementById('faceGroupGrid');
-    const meta = document.getElementById('faceGroupMeta');
-    const more = document.getElementById('faceGroupMoreBtn');
     if (title) title.textContent = faceGroup.label || (faceGroup.kind === 'person' ? '등록 인물 전체 보기' : '미분류 그룹 전체 보기');
     if (grid) {
       if (!faceGroup.faces.length) {
@@ -14967,12 +15102,7 @@
         grid.insertAdjacentHTML('beforeend', faceGroup.faces.filter((f) => !drawn.has(Number(f.face_id))).map(faceGroupItemHtml).join(''));
       }
     }
-    if (meta) {
-      const pics = faceGroup.photoCount ? ` · 사진 ${faceGroup.photoCount.toLocaleString()}장` : '';
-      meta.textContent = (faceGroup.loading && !faceGroup.faces.length) ? ''
-        : `얼굴 ${faceGroup.faces.length.toLocaleString()} / ${faceGroup.total.toLocaleString()}개${pics}`;
-    }
-    if (more) more.style.display = faceGroup.faces.length < faceGroup.total ? '' : 'none';
+    faceGroupUpdateMeta();
   }
 
   async function loadFaceGroupPage(offset = 0) {
