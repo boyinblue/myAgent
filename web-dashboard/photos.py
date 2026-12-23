@@ -122,6 +122,10 @@ ROTATION_SQL = "COALESCE((SELECT fl.rotation FROM photo_flags fl WHERE fl.sha256
 SIMILAR_FILTER_DISTANCE = 6   # '비슷한 사진 있음' 필터 기준 (비슷한 사진 화면의 기본값과 같음)
 # 최근 업데이트: 파일이 외장하드에 들어오거나 옮겨지거나 이름이 바뀐 때 (파일 ctime) 가 최근인 것부터
 UPDATED_SQL = ("(SELECT MAX(fu.changed_at) FROM photo_files fu WHERE fu.photo_id = p.id AND fu.missing = 0) DESC, p.id DESC")
+# 파일명순 정렬 기준: 사진의 대표 파일 이름 — 목록이 파일 이름으로 보여 주는 것과 같이 살아 있는 파일 중 id 가 가장 작은 행
+# (살아 있는 파일이 없으면 missing 행, 파일 행이 아예 없으면 빈 문자열)
+FILE_NAME_SQL = ("COALESCE((SELECT COALESCE(f.file_name, f.rel_path) FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0 ORDER BY f.id LIMIT 1), "
+                 "(SELECT COALESCE(f.file_name, f.rel_path) FROM photo_files f WHERE f.photo_id = p.id ORDER BY f.id LIMIT 1), '')")
 LIKED_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.liked = 1)"
 DISLIKED_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.disliked = 1)"
 LOW_PRIORITY_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.low_priority = 1)"
@@ -1161,6 +1165,9 @@ def api_photos():
         seed = request.args.get("seed", 0, type=int) & 0xFFFFFFFF
         order = {
             "taken_asc": "p.taken_at IS NULL, p.taken_at ASC, p.id",
+            # 파일명순(오름·내림) — 대소문자 무시(LOWER), 같은 이름이면 id 로 순서를 고정해 페이지네이션이 흔들리지 않게 합니다
+            "name_asc": f"LOWER({FILE_NAME_SQL}) ASC, p.id ASC",
+            "name_desc": f"LOWER({FILE_NAME_SQL}) DESC, p.id DESC",
             "size_desc": "p.size_bytes DESC",
             "updated": UPDATED_SQL,
             # 무작위 순서에서도 우선순위 낮춤 사진은 일반 사진 뒤로 밀립니다 (섞기는 그 안에서).

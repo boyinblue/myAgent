@@ -957,6 +957,7 @@
     .day-photo-select-all:hover { background: var(--bg-inset); }
     .day-photo-select-all[aria-pressed="true"] { background: #2563eb; border-color: #2563eb; color: #fff; }
     .day-photo-select-all:disabled { opacity: 0.45; cursor: default; }
+    .day-photo-sort { font-size: 12px; padding: 2px 6px; border: 1px solid var(--border-strong); border-radius: 999px; background: var(--bg-surface); color: var(--text); cursor: pointer; }
     #tab-day .day-btn.day-photo-select-all[aria-pressed="true"] { background: var(--accent-solid); border-color: var(--accent); color: #fff; }
     #tab-day .day-btn.day-photo-select-all[aria-pressed="true"]:hover { background: var(--accent-solid); border-color: var(--accent); }
     /* 날짜 페이지: '그날의 기록' 옆에 '그날의 요약(AI)' — 넓으면 나란히, 좁으면 아래로 */
@@ -3337,6 +3338,7 @@
       <div class="day-section photo-day-section" id="dayPhotoSection">
         <h3>📷 그날의 사진 <span class="count" id="dayPhotoCount"></span>
           <span class="day-photo-head-actions">
+            <select id="dayPhotoSort" class="day-photo-sort" onchange="onDayPhotoSortChange(this.value)" title="그날 사진 정렬" aria-label="그날 사진 정렬"><option value="taken_asc">촬영순</option><option value="name_asc">파일명순</option><option value="name_desc">파일명 역순</option></select>
             <button type="button" class="day-photo-select-all day-btn" id="dayPhotoSelectAllBtn" onclick="toggleDayPhotosSelection()" title="이 날 사진 전체 선택/해제" aria-pressed="false">전체</button>
             {% if is_admin_user %}<button type="button" class="photo-lock" onclick="togglePhotoSensitive()">🔒</button>{% endif %}
           </span></h3>
@@ -3488,7 +3490,7 @@
           <select id="photoFolder" onchange="reloadPhotos()"><option value="">모든 폴더</option></select>
           <span class="photo-sort-group">
             <select id="photoSort" onchange="reloadPhotos()">
-              <option value="random">🔀 섞어서</option><option value="weight">⭐ 선호순</option><option value="updated">🆕 최근 업데이트순</option><option value="">최신 촬영순</option><option value="taken_asc">오래된 촬영순</option><option value="size_desc">큰 파일순</option>
+              <option value="random">🔀 섞어서</option><option value="weight">⭐ 선호순</option><option value="updated">🆕 최근 업데이트순</option><option value="">최신 촬영순</option><option value="taken_asc">오래된 촬영순</option><option value="size_desc">큰 파일순</option><option value="name_asc">파일명순 (ㄱ→ㅎ / A→Z)</option><option value="name_desc">파일명 역순 (ㅎ→ㄱ / Z→A)</option>
             </select>
             <button type="button" onclick="reshufflePhotos()" title="다른 순서로 섞기">🔀</button>
           </span>
@@ -7099,7 +7101,7 @@
   }
 
   // ---------------- 날짜 페이지 ----------------
-  const dayState = { date: null, note: '', summary: null, photoPage: 1, posts: [], postShown: 0, links: [],
+  const dayState = { date: null, note: '', summary: null, photoPage: 1, photoSort: 'taken_asc', posts: [], postShown: 0, links: [],
     postsLoaded: false, linksLoaded: false, postsError: false, linksError: false, showHidden: false, dayHidden: null,
     mails: [], mailsLoading: false, mailsError: false, mailsAll: false, mailToken: 0 };
   const DAY_POSTS_PAGE = 5;   // 그날 쓴 글은 5개씩 보여 주고, 남은 글은 '더 보기'로 펼칩니다
@@ -7135,6 +7137,11 @@
     loadDayMails();
     loadDayHiddenStatus();
     /*{% if is_admin_user %}*/if (typeof loadLifeLogs === 'function') loadLifeLogs(date);/*{% endif %}*/   // 📋 관리자 전용: 날짜별 로그·몸무게·운동·대화
+    // 사진 탭에서 고른 파일명순 정렬은 날짜 페이지에도 이어서 그날 사진을 같은 순서로 보여 줍니다
+    const topSortSel = document.getElementById('photoSort');
+    const topSort = topSortSel ? topSortSel.value : '';
+    if (topSort === 'name_asc' || topSort === 'name_desc') dayState.photoSort = topSort;
+    syncDayPhotoSortSelect();
     renderDayPhotos(true);
   }
 
@@ -8004,6 +8011,17 @@
     </div>`;
   }
 
+  // 그날의 사진 정렬: 기본은 촬영순(taken_asc), 날짜 페이지의 #dayPhotoSort 에서 파일명순(name_asc · name_desc)도 고를 수 있습니다
+  function syncDayPhotoSortSelect() {
+    const el = document.getElementById('dayPhotoSort');
+    if (el) el.value = dayState.photoSort || 'taken_asc';
+  }
+
+  function onDayPhotoSortChange(value) {
+    dayState.photoSort = (value === 'name_asc' || value === 'name_desc') ? value : 'taken_asc';
+    renderDayPhotos(true);
+  }
+
   async function renderDayPhotos(reset) {
     const date = dayState.date;
     const grid = document.getElementById('dayPhotos');
@@ -8013,7 +8031,9 @@
     document.getElementById('dayPhotoError')?.remove();
     if (reset) { dayState.photoPage = 1; grid.innerHTML = ''; more.style.display = 'none'; document.getElementById('dayPhotoCount').textContent = ''; clearPhotoSelection(); }
     const PER = 120;
-    const q = new URLSearchParams({ from: date, to: date, sort: 'taken_asc', page: dayState.photoPage, per_page: PER });
+    // 기본은 촬영순, 파일명순·파일명 역순을 고른 때만 그 순서 (그 밖의 값·값 없음은 촬영순)
+    const daySort = (dayState.photoSort === 'name_asc' || dayState.photoSort === 'name_desc') ? dayState.photoSort : 'taken_asc';
+    const q = new URLSearchParams({ from: date, to: date, sort: daySort, page: dayState.photoPage, per_page: PER });
     if (photoSensitiveOn()) q.set('show_sensitive', '1');
     // 관리자가 '숨김 보기'를 켰을 때만 숨김 사진까지 함께 (민감 사진과는 무관)
     if (photoState.admin && dayState.showHidden) q.set('show_hidden', '1');
