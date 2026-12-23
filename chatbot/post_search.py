@@ -2,11 +2,7 @@
 Post search functionality for the chatbot
 """
 import sqlite3
-import os
-import json
-import re
 from pathlib import Path
-from typing import List, Dict, Optional
 
 PROJECT_ROOT = Path(__file__).parent.parent
 DB_PATH = PROJECT_ROOT / 'archive' / 'archive_index.db'

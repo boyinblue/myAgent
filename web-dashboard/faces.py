@@ -431,15 +431,6 @@ def _scan_engine_error(engine):
     return None
 
 
-def _scan_engine_block(engine):
-    """얼굴 스캔을 시작할 수 없는 엔진 상태면 503 응답을 돌려줍니다."""
-    err = _scan_engine_error(engine)
-    if not err:
-        return None
-    code, message = err
-    return jsonify({"error": message, "code": code, "remote_engine": engine}), 503
-
-
 def register_face_routes(app, is_authenticated, is_admin):
     _auth["is_authenticated"] = is_authenticated
     _auth["is_admin"] = is_admin
@@ -1319,12 +1310,6 @@ def _epoch_to_iso(ts):
     if value <= 0:
         return None
     return datetime.fromtimestamp(value).astimezone().isoformat(timespec="seconds")
-
-
-def get_auto_scan_state():
-    """자동 출근 기록의 복사본."""
-    with _AUTO_LOCK:
-        return dict(_auto_scan_state)
 
 
 def auto_scan_status(app=None):

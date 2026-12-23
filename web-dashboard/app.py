@@ -222,17 +222,6 @@ def _current_git_info(force: bool = False) -> dict:
 BOOT_GIT_INFO = _read_git_info()   # 이 프로세스가 시작할 때의 커밋 (배포 확인 기준)
 
 
-def _parse_iso_datetime(iso_str: str) -> datetime | None:
-    value = (iso_str or '').strip()
-    if not value:
-        return None
-    value = value.replace('Z', '+00:00')
-    try:
-        return datetime.fromisoformat(value)
-    except ValueError:
-        return None
-
-
 def _load_startup_crawl_policy() -> tuple[bool, int]:
     """시작 시 자동 크롤링 정책을 config/env에서 로드합니다."""
     enabled = os.getenv('CRAWL_AUTO_TRIGGER_ON_STARTUP', '1').strip() not in {'0', 'false', 'False'}
@@ -1497,12 +1486,6 @@ def validate_token_detail(token):
     except Exception as e:
         print(f"[!] 토큰 검증 실패: {e}")
         return False, 'invalid'
-
-
-def validate_token(token):
-    """토큰 유효성 검증 (성공 여부만 필요할 때)"""
-    ok, _reason = validate_token_detail(token)
-    return ok
 
 
 # 브라우저로 대시보드에 들어올 때 토큰 문제로 403이 나면 보여 줄 안내 카드 (사유별 문구·색)

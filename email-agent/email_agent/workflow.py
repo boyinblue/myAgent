@@ -1,5 +1,5 @@
 from collections import defaultdict
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List
 
 from .models import MessageRecord, SenderSummary
 from .parsing import build_actions

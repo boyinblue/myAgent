@@ -5,7 +5,7 @@
 import os
 import sqlite3
 import html
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import List, Dict, Optional
 import schedule
 import time

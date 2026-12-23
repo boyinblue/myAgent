@@ -18,7 +18,6 @@ import re
 import sqlite3
 import threading
 import time
-from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 

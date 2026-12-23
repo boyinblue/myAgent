@@ -41,7 +41,6 @@ import shutil
 import sys
 import tempfile
 import threading
-import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -96,11 +95,6 @@ def disk_usage(path):
 
 
 # ---------------------------------------------------------------- 저장 파일 (원자적 JSON)
-
-def _default_store():
-    return {"settings": copy.deepcopy(DEFAULT_SETTINGS), "items": [],
-            "last_migrate_at": None, "last_error": None}
-
 
 def _normalize_settings(raw):
     raw = raw if isinstance(raw, dict) else {}

@@ -725,20 +725,6 @@ def start_sampler(app=None, store=None, immediate=True):
         return thread
 
 
-def stop_sampler(timeout=2.0):
-    """샘플러 스레드를 멈춥니다 (종료·테스트용)."""
-    global _sampler_thread, _sampler_stop_event
-    with _sampler_lock:
-        thread, event = _sampler_thread, _sampler_stop_event
-        _sampler_thread = None
-        _sampler_stop_event = None
-    if event is not None:
-        event.set()
-    if thread is not None and thread is not threading.current_thread():
-        thread.join(timeout)
-    return thread is None or not thread.is_alive()
-
-
 # ---------------------------------------------------------------- 라우트
 
 @bp.route("/api/health/pi-metrics")

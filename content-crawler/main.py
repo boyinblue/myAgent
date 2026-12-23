@@ -12,11 +12,10 @@
 import json
 import os
 import sys
-import io
 import platform
 import argparse
 from urllib.parse import urlparse
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import List, Dict
 
 # 환경 변수 로드
@@ -172,10 +171,6 @@ def attach_image_stores(config: Dict, archive_mgr, secret_mgr=None) -> None:
             mgr.image_store = ImageStore(mgr.archive_root, delay=delay)
 
 
-def get_secret_archive_manager():
-    return _SECRET_ARCHIVE_MGR
-
-
 def _is_non_post_url(url: str) -> bool:
     """카테고리/태그 페이지 등 실제 게시물이 아닌 URL인지 판별합니다."""
     import re
@@ -190,20 +185,6 @@ def _is_non_post_url(url: str) -> bool:
     if 'blog.naver.com' in url and not re.search(r'/\d{6,}', url):
         return True
     return False
-
-
-def save_metadata(posts, output_file):
-    """포스트 메타데이터를 JSON으로 저장합니다."""
-    data = {
-        "last_updated": datetime.now(timezone.utc).isoformat(),
-        "total_posts": len(posts),
-        "posts": posts,
-    }
-
-    with open(output_file, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-
-    print(f"[+] 메타데이터 저장: {output_file} ({len(posts)}개)")
 
 
 def parse_url(url: str, archive_mgr=None):

@@ -913,18 +913,6 @@ def api_photo_facets():
         conn.close()
 
 
-def _db_signature(db_path):
-    """(더 이상 캐시 키로 쓰지 않음 — 예전 호출 호환용) DB 파일과 WAL/SHM 의 mtime·크기."""
-    sig = []
-    for suffix in ("", "-wal", "-shm"):
-        try:
-            st = os.stat(str(db_path) + suffix)
-            sig.append((st.st_mtime_ns, st.st_size))
-        except OSError:
-            sig.append(None)
-    return tuple(sig)
-
-
 def _invalidate_facets():
     """사진 index DB 를 바꿔서 집계 숫자가 달라졌을 때 부릅니다."""
     with _facets_lock:

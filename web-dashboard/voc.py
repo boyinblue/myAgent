@@ -216,13 +216,6 @@ def resolve_token(cfg=None):
     return "", "none"
 
 
-def reset_gh_cache():
-    """gh 사용 가능 여부 캐시를 지웁니다 (테스트·진단용)."""
-    with _gh_cache_lock:
-        _gh_cache["at"] = 0.0
-        _gh_cache["ok"] = False
-
-
 def gh_available(force=False):
     """`gh` CLI 가 설치돼 있고 로그인돼 있는지 (짧게 캐시)."""
     if shutil.which("gh") is None:

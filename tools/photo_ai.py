@@ -487,12 +487,6 @@ def _raw_has_person(parsed):
     return False
 
 
-def _user_has_person_tag(conn, sha256):
-    """사람이 직접 붙인 태그(source='user')에 사람 사진을 가리키는 말이 있는지."""
-    return _has_person_tag([r[0] for r in conn.execute(
-        "SELECT tag FROM photo_tags WHERE sha256 = ? AND source = 'user'", (sha256,))])
-
-
 WOL_COOLDOWN = wol.COOLDOWN_SECONDS   # 연결 끊김이 잇따라도 매직 패킷은 이 간격을 두고 다시 보냅니다
 
 

@@ -228,11 +228,6 @@ def search_random_posts(count: int = 3) -> str:
         return f"[ERROR] 랜덤 포스트 조회 중 오류 발생: {e}"
 
 
-def search_archive(keyword: str, limit: int = 10) -> str:
-    """하위 호환용 alias"""
-    return search_posts(keyword, limit)
-
-
 if __name__ == "__main__":
     import sys
     if len(sys.argv) < 2:

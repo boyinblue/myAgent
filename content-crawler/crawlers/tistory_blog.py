@@ -2,15 +2,11 @@
 # 파일 인코딩: UTF-8
 """티스토리 블로그 RSS 크롤러"""
 
-from os import link
 from bs4 import BeautifulSoup
 import feedparser
 import re
 import requests
 from typing import Dict, List, Optional
-import time
-from datetime import datetime
-import archive_manager
 
 class TistoryBlogCrawler:
     """간단한 티스토리 블로그 RSS 크롤러"""

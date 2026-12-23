@@ -88,11 +88,6 @@ def validate_posts() -> str:
         return f"[ERROR] 검사 중 오류 발생: {e}"
 
 
-def validate_archive() -> str:
-    """하위 호환용 alias"""
-    return validate_posts()
-
-
 if __name__ == "__main__":
     result = validate_posts()
     print(result)

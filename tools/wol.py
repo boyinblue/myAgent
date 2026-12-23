@@ -111,11 +111,6 @@ def failure_cooldown_remaining(now=None):
     return remaining if remaining > 0 else 0.0
 
 
-def load_wol_failure(path=None):
-    """기록된 마지막 깨우기 실패 상태(없거나 깨지면 빈 dict)."""
-    return _read_failure_state(path)
-
-
 def record_wol_failure(*, now=None, wait_seconds=None, mac=None, reason=None, path=None):
     """깨우기 실패 시각을 .runtime/wol_cooldown.json 에 기록합니다 (실패해도 예외를 올리지 않음)."""
     current = time.time() if now is None else float(now)

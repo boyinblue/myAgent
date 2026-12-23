@@ -37,11 +37,10 @@ import shutil
 import subprocess
 import sys
 import threading
-import time
 import wave
 from array import array
 from collections import defaultdict
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from flask import Blueprint, jsonify, request, send_file
@@ -146,10 +145,6 @@ def _now_kst(now=None):
 
 def _today_str(now=None):
     return _now_kst(now).strftime("%Y-%m-%d")
-
-
-def _iso(now=None):
-    return _now_kst(now).isoformat(timespec="seconds")
 
 
 def _parse_iso(value):

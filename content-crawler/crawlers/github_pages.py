@@ -5,11 +5,9 @@
 import requests
 from bs4 import BeautifulSoup
 from typing import List, Dict, Optional
-from datetime import datetime
 import time
 import re
 from urllib.parse import urlparse
-import archive_manager
 
 
 class GitHubPagesCrawler:
