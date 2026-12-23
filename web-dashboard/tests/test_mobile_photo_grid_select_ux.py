@@ -199,6 +199,10 @@ class PhotoSelectionJsBehaviorTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.js_functions = "\n".join([
+            "var photoInput = { type: '', at: 0 };",
+            _extract_fn("photoNow"),
+            _extract_fn("photoTouchCapable"),
+            _extract_fn("photoInputIsTouch"),
             _extract_selection_block(),
             _extract_fn("updatePhotoSelBar"),
             _extract_fn("updateDayPhotoSelectAllBtn"),
@@ -398,9 +402,13 @@ def _harness_html():
     )
     js = "\n".join([
         "var photoState = { selected: new Set(), cursor: null, anchor: null, selBase: new Set(), lastClickTouch: false, dragClickSuppress: 0, admin: false };",
+        "var photoInput = { type: '', at: 0 };",
         "function trackPhotoClick(id) {}",
         "function openPhotoViewer(id) { (window.__opened = window.__opened || []).push(id); }",
         "function onPhotoDblClick() {}",
+        _extract_fn("photoNow"),
+        _extract_fn("photoTouchCapable"),
+        _extract_fn("photoInputIsTouch"),
         _extract_selection_block(),
         _extract_fn("updatePhotoSelBar"),
         _extract_fn("updateDayPhotoSelectAllBtn"),

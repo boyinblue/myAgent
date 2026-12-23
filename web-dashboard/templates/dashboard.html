@@ -10010,6 +10010,37 @@
     return '<svg class="copy-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></svg>';
   }
 
+  // ---- 클릭이 터치인지 판별 (iOS Safari 의 click pointerType 오보고 대응) ----
+  // iOS Safari 18.2+ 는 click 을 PointerEvent 로 보내면서 손가락 탭의 pointerType 을 'mouse' 로 잘못 적습니다
+  // (WebKit bug 282988 — 수정됐다가 되돌아가 iOS 26 에도 그대로). 그 값만 믿으면 모바일 탭이 데스크톱 클릭으로 처리되어
+  // 썸네일이 '1장 선택' 으로 골라지고, 상세보기를 닫고 돌아오면 하단 선택 막대(#photoSelBar)가 남습니다.
+  // pointerdown 은 입력 종류를 정확히('touch') 보내므로 바로 앞에 일어난 입력을 기억해 두고 click 을 판별합니다.
+  const photoInput = { type: '', at: 0 };
+  function photoNow() {
+    return (window.performance && performance.now) ? performance.now() : Date.now();
+  }
+  document.addEventListener('pointerdown', (ev) => {
+    photoInput.type = ev.pointerType || '';
+    photoInput.at = photoNow();
+  }, true);
+  document.addEventListener('touchstart', () => {
+    photoInput.type = 'touch';
+    photoInput.at = photoNow();
+  }, { capture: true, passive: true });
+
+  function photoTouchCapable() {
+    try { return !!(window.matchMedia && window.matchMedia('(hover: none), (pointer: coarse)').matches); } catch (e) { return false; }
+  }
+
+  // 이 click(또는 contextmenu)이 손가락 터치에서 온 것인지. 1.2초 안의 pointerdown/touchstart 를 우선합니다
+  function photoInputIsTouch(ev) {
+    const recent = photoInput.at && (photoNow() - photoInput.at) < 1200;
+    if (recent && photoInput.type) return photoInput.type === 'touch';
+    const pt = ev && ev.pointerType;
+    if (pt) return pt === 'touch';
+    return photoTouchCapable();
+  }
+
   // 마우스: 클릭 = 그 사진만 선택(커서), 고른 사진을 다시 클릭 = 해제, Ctrl+클릭 = 추가/해제, Shift+클릭 = 범위, 더블클릭·Enter = 크게 보기.
   // 터치: 키보드가 없으므로 한 번 누르면 바로 크게 보고, 동그라미로 고르기 시작한 뒤에는 누를 때마다 선택/해제
   function onPhotoClick(id, el, ev) {
@@ -10019,7 +10050,7 @@
       if (now < photoState.dragClickSuppress) { photoState.dragClickSuppress = 0; return; }
       photoState.dragClickSuppress = 0;
     }
-    const touch = ev.pointerType ? ev.pointerType === 'touch' : matchMedia('(hover: none)').matches;
+    const touch = photoInputIsTouch(ev);
     photoState.lastClickTouch = touch;
     if (ev.shiftKey || ev.ctrlKey || ev.metaKey || (touch && (photoState.selected.size || document.body.classList.contains('photo-pick')))) togglePhotoSelected(id, el, ev);
     else if (touch) { trackPhotoClick(id); openPhotoViewer(id); }
@@ -10356,7 +10387,7 @@
   // 고르지 않은 사진에서 누르면 그 사진만 고르고, 고른 사진에서 누르면 고른 사진 모두에 적용합니다
   function onPhotoContextMenu(ev) {
     const cell = ev.target.closest?.('.photo-cell[data-id]');
-    if (!cell || ev.pointerType === 'touch') return;   // 터치로 길게 누르면 브라우저 메뉴 그대로
+    if (!cell || photoInputIsTouch(ev)) return;   // 터치로 길게 누르면 브라우저 메뉴 그대로 (iOS 의 잘못된 pointerType 도 touch 로 판별)
     ev.preventDefault();
     hidePhotoTip();
     const id = Number(cell.dataset.id);
@@ -10417,7 +10448,7 @@
   function onViewerContextMenu(ev) {
     const area = ev.target.closest?.('.photo-viewer-image');
     const d = photoState.viewerDetail;
-    if (!area || ev.pointerType === 'touch' || area.classList.contains('video') || ev.target.closest('.photo-zoom-ctl, .photo-viewer-nav')) return;
+    if (!area || photoInputIsTouch(ev) || area.classList.contains('video') || ev.target.closest('.photo-zoom-ctl, .photo-viewer-nav')) return;
     if (!photoState.admin || !d || d.id !== viewerZoom.id || d.sensitive) return;
     ev.preventDefault();
     openPhotoMenu({ x: ev.clientX, y: ev.clientY }, [
@@ -15059,7 +15090,18 @@
     photoState.viewerNav = null;
     photoState.enhance = null;
     closePhotoOverlays();   // 뷰어 위에 떠 있던 사진 메뉴·툴팁도 함께 닫습니다
+    clearStrayPhotoSelectionOnViewerClose();
     updateViewerNav();
+  }
+
+  // 터치 기기에서 상세보기를 닫고 돌아올 때: 명시적 선택 모드(photo-pick)로 고른 게 아니면 남아 있는 선택을 풉니다
+  // (상세 사진을 보는 사이 만들어진 '1장 선택' 과 하단 선택 막대 #photoSelBar 가 잔류하지 않게)
+  function clearStrayPhotoSelectionOnViewerClose() {
+    if (!photoState.selected.size) return false;
+    if (document.body.classList.contains('photo-pick')) return false;
+    if (!photoTouchCapable()) return false;
+    clearPhotoSelection();
+    return true;
   }
 
   function formatDuration(sec) {
