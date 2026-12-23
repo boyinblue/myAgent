@@ -379,12 +379,13 @@ HDD인 MyPassport는 접근할 때만 저절로 켜지고, 10분 동안 안 쓰�
 
 ```bash
 sudo scripts/linux/disk-power/install.sh   # 처음 한 번 (/etc/fstab 원본은 /etc/fstab.before-disk-power 에 보관)
-sudo scripts/linux/disk-power/share.sh     # 처음 한 번 (/etc/samba/smb.conf 원본은 smb.conf.before-disk-power 에 보관)
+sudo scripts/linux/disk-power/share.sh     # 선택: 공유 맨 위 쓰기 대신 절전 우선 (/etc/samba/smb.conf 원본은 smb.conf.before-disk-power 에 보관)
 ```
 
 - Dashboard 탭의 디스크 목록에서 관리자가 **켜기**, **끄기**(MyPassport만, 쓰면 다시 켜짐), **분리**(디스크를 뽑을 때, 켜기를 누르거나 재부팅할 때까지 꺼짐)를 할 수 있습니다. 작업 중이거나 열린 파일이 있으면 거절합니다.
 - USB 전원을 끊는 것은 아닙니다.
-- 윈도우는 네트워크 드라이브의 용량을 계속 물어보므로, MyPassport 공유는 디스크가 아니라 `/srv/mypassport-share`를 가리킵니다. 그 안에는 디스크의 각 폴더로 가는 링크가 있어 PC에서 보는 경로는 그대로이고, 폴더를 열 때 디스크가 켜집니다. 링크는 디스크가 켜질 때마다 맞춥니다. 공유 맨 위에는 새 폴더나 파일을 만들 수 없으니(서버의 `/mnt/mypassport`에서 만듦) 기존 폴더 안에 넣으세요. 공유 맨 위의 용량은 마지막으로 켜졌을 때의 값입니다.
+- MyPassport 공유는 2026-12-24부터 `/mnt/mypassport`를 직접 가리킵니다. 공유 맨 위에도 폴더·파일을 만들 수 있지만, 윈도우가 용량을 계속 물어보므로 PC가 연결돼 있는 동안에는 디스크가 거의 꺼지지 않습니다. `myAgent_backup`은 실수로 지우지 않게 `veto files`로 숨깁니다.
+- 절전을 우선하려면 `share.sh`를 다시 실행합니다. 공유가 디스크 각 폴더로 가는 링크만 있는 `/srv/mypassport-share`를 가리켜 폴더를 열 때만 디스크가 켜지는 대신, 공유 맨 위에는 쓸 수 없습니다.
 - 꺼져 있는 동안 용량은 마지막으로 켜졌을 때의 값입니다. 같은 사진이 SSD에도 있으면 SSD의 파일을 씁니다.
 - 매일 스캔은 꺼져 있는 MyPassport를 7일에 한 번만 켭니다(`photo_index.media`의 `scan_every_days`). 바로 하려면 `python tools/photo_index.py scan --media MyPassport`.
 
