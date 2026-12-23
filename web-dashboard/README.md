@@ -65,6 +65,8 @@ myAgent/
 | `static/history.js` | History 탭 화면 (연표 그래프, 시점 등록 창) |
 | `iphone_usb.py` | Settings 탭 📱 iPhone USB 자동 복사 API (`/api/iphone-usb/*`, 관리자 전용). UDID 별 별칭·하위 폴더·자동 복사 설정, 진행 상태, 수동 복사 |
 | `static/iphone_usb.js` | Settings 탭 iPhone USB 자동 복사 화면 (Porter 상태도 이 상태 JSON 을 읽습니다) |
+| `mails.py` | 메일 탭 API (`/api/mails`, 관리자 전용). Data 디스크 `Mails` 폴더의 `.eml` 을 읽기 전용으로 색인·검색 |
+| `static/mails.js`·`mails.css` | 메일 탭 화면 |
 | `start.log` | 백그라운드 실행 시 시작 메시지, 서버 로그 및 오류 기록 |
 | `python.exe` | 일반 Python 실행 파일. 콘솔 창 표시 |
 | `pythonw.exe` | 콘솔 창 없이 Python 프로그램 실행 |
@@ -177,6 +179,16 @@ Settings 탭 **⚙️ 백업 드라이브 설정**(관리자 전용, `GET/PUT /a
 `＋ 시점 등록`이나 사진 크게 보기의 `📍 History에 등록`으로 넣습니다. 날짜는 `2015`, `2015-03`처럼 아는 데까지만 적어도 됩니다.
 이름과 생일은 `인물 설정`에서 고칩니다. `photo_index.db`의 `history_people`·`history_events`·`history_event_people`에 저장합니다.
 시점이 몰린 때는 간격을 벌리고 긴 공백은 줄이므로 연도 눈금 간격은 일정하지 않습니다.
+
+## 메일 탭 (관리자 전용)
+
+Data 디스크의 `Mails` 폴더(하위 폴더 포함)에 있는 `.eml` 을 폴더·연도·첨부 여부로 거르고, 제목·사람·본문·첨부 이름으로 검색합니다.
+다른 폴더를 쓰려면 `config.json` 에 `"mails": {"path": "/경로"}` 를 넣습니다. 원본 메일은 고치거나 지우지 않습니다.
+
+- 탭을 열면 새로 생기거나 바뀐 메일만 읽어 `.runtime/mails.db` 에 색인합니다(본문 포함, 본인만 읽기 권한). 지워도 다시 만듭니다.
+- 내용이 똑같은 파일이 여러 폴더에 있으면 "모든 폴더" 목록에는 한 번만 나옵니다.
+- 본문 HTML 은 스크립트·폼을 걷어 내고 스크립트가 막힌 iframe 에 보여 줍니다. 외부 이미지는 발신자가 열람을 알 수 있어
+  **이미지 표시** 를 눌러야 불러옵니다.
 
 ## 사진 선택과 키보드
 

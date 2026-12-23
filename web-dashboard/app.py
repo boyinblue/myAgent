@@ -716,6 +716,8 @@ from day_links import register_day_link_routes  # 📝 블로그 사진 ↔ 로�
 register_day_link_routes(app, is_authenticated, is_admin)
 from life_logs_api import register_life_log_routes  # 📋 날짜별 로그·몸무게·운동·꼬몽 대화 히스토리 API (관리자 전용)
 register_life_log_routes(app, is_authenticated, is_admin)
+from mails import register_mail_routes  # 📧 메일 탭 API — Data 디스크의 Mails 폴더 (관리자 전용)
+register_mail_routes(app, is_authenticated, is_admin)
 from external_access import register_external_access  # 🌐 외부 접속 알림 기록·관리자 설정 API
 register_external_access(app, is_authenticated, is_admin)
 import access_log  # 🕘 외부 접속 시도 이력 조회·비우기 API (관리자 전용)

@@ -1,0 +1,54 @@
+/* 📧 메일 탭 (관리자 화면에만 로드됩니다) */
+/* 메일 버튼이 하나 늘어나므로 상단 메뉴를 6칸 + 설정으로 (모바일은 원래 가로 스크롤) */
+.primary-tabs { grid-template-columns: repeat(6, minmax(0, 1fr)) auto; }
+
+.mail-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 30px; }
+.mail-bar input[type="search"] { flex: 1 1 240px; min-width: 0; padding: 9px 12px; border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--bg-surface); color: var(--text); font: inherit; font-size: 13.5px; }
+.mail-bar label { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; color: var(--text-muted); white-space: nowrap; }
+.mail-status { padding: 0 30px 8px; font-size: 12.5px; color: var(--text-muted); }
+.mail-status.is-warning { color: var(--warning-text); }
+
+.mail-layout { display: grid; grid-template-columns: minmax(260px, 360px) minmax(0, 1fr); gap: 14px; padding: 0 30px 30px; align-items: start; }
+.mail-list-pane, .mail-reader { border: 1px solid var(--border); border-radius: var(--radius-card); background: var(--bg-surface); min-width: 0; overflow: hidden; }
+.mail-list-pane { position: sticky; top: 8px; display: flex; flex-direction: column; max-height: calc(100vh - 16px); }
+.mail-list { overflow-y: auto; }
+.mail-row { display: block; width: 100%; padding: 10px 14px; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; background: transparent; color: var(--text); text-align: left; font-weight: 400; }
+.mail-row:hover { background: var(--bg-subtle); }
+.mail-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.mail-row.is-open { background: var(--accent-soft); }
+.mail-row-top { display: flex; justify-content: space-between; gap: 8px; font-size: 12.5px; color: var(--text-muted); }
+.mail-row-top time { flex: none; }
+.mail-row-who, .mail-row-subject, .mail-row-snippet { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mail-row-subject { margin: 2px 0; font-size: 14px; font-weight: 600; }
+.mail-row-snippet { font-size: 12.5px; color: var(--text-muted); }
+.mail-pager { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--border); font-size: 12.5px; color: var(--text-muted); }
+.mail-pager button, .mail-back, .mail-images button { padding: 6px 12px; border: 1px solid var(--border-strong); background: var(--bg-surface); color: var(--text); font-size: 13px; }
+.mail-pager button:hover, .mail-back:hover, .mail-images button:hover { background: var(--bg-subtle); }
+.mail-empty { padding: 28px 16px; text-align: center; font-size: 13.5px; color: var(--text-muted); }
+
+.mail-back { display: none; margin: 12px 0 0 16px; }
+.mail-head { padding: 16px 20px 12px; border-bottom: 1px solid var(--border); }
+.mail-head h3 { margin: 0 0 8px; font-size: 18px; line-height: 1.4; overflow-wrap: anywhere; }
+.mail-head dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 10px; margin: 0; font-size: 13px; }
+.mail-head dt { color: var(--text-muted); }
+.mail-head dd { margin: 0; overflow-wrap: anywhere; }
+.mail-files { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.mail-files a { max-width: 100%; padding: 5px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-subtle); color: var(--text); font-size: 12.5px; text-decoration: none; overflow-wrap: anywhere; }
+.mail-files a:hover { border-color: var(--accent-border); color: var(--accent); }
+.mail-images { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 20px; border-bottom: 1px solid var(--border); background: var(--bg-subtle); font-size: 12.5px; color: var(--text-muted); }
+/* 메일은 흰 바탕을 전제로 쓰여 있어 다크 모드에서도 본문은 흰 종이로 둡니다 */
+.mail-frame { display: block; width: 100%; height: 320px; border: 0; background: #fff; }
+.mail-text { margin: 0; padding: 16px 20px; font: inherit; font-size: 14px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+@media (max-width: 768px) {
+  .mail-bar { padding: 8px 12px; }
+  .mail-bar input[type="search"] { flex-basis: 100%; font-size: 16px; }
+  .mail-bar select { flex: 1 1 0; min-width: 0; }
+  .mail-status { padding: 0 12px 8px; }
+  .mail-layout { display: block; padding: 0 12px 20px; }
+  .mail-list-pane { position: static; max-height: none; }
+  .mail-reader { display: none; }
+  .mail-layout.is-reading .mail-list-pane { display: none; }
+  .mail-layout.is-reading .mail-reader { display: block; }
+  .mail-back { display: inline-block; }
+}

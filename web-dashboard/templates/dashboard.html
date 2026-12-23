@@ -3119,6 +3119,7 @@
       <button class="primary-tab" data-tab="photos" onclick="switchTab('photos')">사진</button>
       <button class="primary-tab" data-tab="history" onclick="switchTab('history')">연표</button>
       <button class="primary-tab" data-tab="statistics" onclick="switchTab('statistics')">통계</button>
+      {% if is_admin_user %}<button class="primary-tab" data-tab="mails" onclick="switchTab('mails')">메일</button>{% endif %}
       <button class="primary-tab primary-tab-settings" data-tab="settings" onclick="switchTab('settings')" aria-label="설정" title="설정"><span aria-hidden="true">⚙️</span></button>
     </nav>
 
@@ -3655,6 +3656,23 @@
         </div>
       </div>
     </section>
+
+    {% if is_admin_user %}
+    <section class="tab-panel" id="tab-mails">
+      <div class="tab-heading tab-heading-compact tab-heading-title-only"><h2>메일</h2></div>
+      <div class="mail-bar">
+        <input type="search" id="mailSearch" placeholder="제목, 사람, 본문, 첨부 이름 검색" aria-label="메일 검색" autocomplete="off">
+        <select id="mailFolder" aria-label="폴더"><option value="">모든 폴더</option></select>
+        <select id="mailYear" aria-label="연도"><option value="">모든 연도</option></select>
+        <label><input type="checkbox" id="mailAttach"> 첨부 있음</label>
+      </div>
+      <p class="mail-status" id="mailStatus" role="status">불러오는 중...</p>
+      <div class="mail-layout" id="mailLayout">
+        <div class="mail-list-pane"><div class="mail-list" id="mailList"></div><div class="mail-pager" id="mailPager" hidden></div></div>
+        <article class="mail-reader" id="mailReader"><button type="button" class="mail-back">← 목록</button><div id="mailContent"></div></article>
+      </div>
+    </section>
+    {% endif %}
 
     <section class="tab-panel" id="tab-settings">
       <div class="tab-heading" id="settingsHomeHeading">
@@ -5081,6 +5099,8 @@
       placeFirstPhotoCursor(photoResultsEl().id);   // 이미 불러 둔 목록으로 돌아온 경우
     } else if (tabName === 'history') {
       window.historyTab.open();
+    } else if (tabName === 'mails') {
+      if (window.mailsTab) window.mailsTab.open();   // 관리자 화면에만 있습니다
     } else if (tabName === 'statistics') {
       drawChartIfVisible();   // 숨겨진 동안 받아 둔 통계가 있으면 새 요청을 기다리지 않고 바로 그립니다
       loadStats();
@@ -8868,6 +8888,7 @@
     resetHiddenHasFilter();   // 🙈 숨김 사진 조건도 같이 풉니다
     resetMissingHasFilter();   // 🔌 로컬에 없는 파일(Disconnected) 조건도 같이 풉니다
     photoState.adminStaleRender = true;
+    if (window.mailsTab) window.mailsTab.clear();   // 📧 개인 메일도 화면에 남기지 않습니다
     closePhotoViewer();
     closeServiceLog();
     if (hiddenPostsMode) {
@@ -16280,6 +16301,10 @@
 <script src="{{ url_for('static', filename='iphone_usb.js') }}"></script>
 <script src="{{ url_for('static', filename='storage_overflow.js') }}"></script>
 <script src="{{ url_for('static', filename='voc.js') }}"></script>
+{% if is_admin_user %}
+<link rel="stylesheet" href="{{ url_for('static', filename='mails.css') }}">
+<script src="{{ url_for('static', filename='mails.js') }}"></script>
+{% endif %}
 <script>showTabFromUrl();  // history.js·backup.js 가 준비된 뒤에 주소의 탭을 엽니다</script>
 {% if is_admin_user %}
 <script type="module" src="{{ url_for('static', filename='office.js') }}"></script>
