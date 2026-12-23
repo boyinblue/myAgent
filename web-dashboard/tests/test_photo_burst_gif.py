@@ -295,6 +295,23 @@ class BurstGifApiTest(BurstTestCase):
         self.assertEqual(pix.restore_batch(self.conn, self.cfg, data["batch"])["restored"], 2)
         self.assertTrue(all(p.exists() for p in paths.values()))
 
+    def test_ten_photos_make_ten_frame_gif_including_representative(self):
+        """10장 → 대표 사진까지 들어간 10장면 GIF + 원본은 대표 1장만 남음."""
+        self.admin()
+        ids = [self.add(f"2026-12-19T10:00:{i:02d}", (20 + 22 * i, 120, 240 - 22 * i)) for i in range(10)]
+        for a, b in zip(ids, ids[1:]):
+            self.pair(a, b)
+        paths = {i: self.path_of(i) for i in ids}
+        keep = ids[4]
+        data = self.post(ids=ids, keep_id=keep, cleanup=True).get_json()
+        self.assertEqual((data["frames"], data["moved"], data["skipped"]), (10, 9, []))
+        with Image.open(self.root / data["path"]) as gif:
+            self.assertEqual(gif.n_frames, 10)
+            gif.seek(4)   # 대표 사진 장면
+            got = gif.convert("RGB").getpixel((100, 100))
+            self.assertTrue(all(abs(x - y) < 12 for x, y in zip(got, (108, 120, 152))), got)
+        self.assertEqual([i for i in ids if paths[i].exists()], [keep])
+
     def test_without_cleanup_keeps_originals_and_reuses_same_gif(self):
         self.admin()
         ids = self.burst()

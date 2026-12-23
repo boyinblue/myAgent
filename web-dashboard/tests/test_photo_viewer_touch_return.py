@@ -163,6 +163,7 @@ class PhotoTouchDetectionJsTest(unittest.TestCase):
             _extract_fn("toggleDayPhotosSelection"),
             _extract_fn("visiblePhotoCells"),
             _extract_fn("onPhotoClick"),
+            _extract_fn("onPhotoDblClick"),
             _extract_fn("clearStrayPhotoSelectionOnViewerClose"),
         ])
 
@@ -243,6 +244,27 @@ class PhotoTouchDetectionJsTest(unittest.TestCase):
         self.ev("photoState.selected = new Set([11]);")
         self.assertEqual(self.ev("clearStrayPhotoSelectionOnViewerClose()"), False)
         self.assertEqual(self.ev("photoState.selected.has(11)"), True)
+
+    def _desktop_dblclick(self, idx, pid):
+        self.ev("photoInput.type = 'mouse'; photoInput.at = Date.now();")
+        self.ev(f"onPhotoClick({pid}, __allCells[{idx}], {{ pointerType: 'mouse', detail: 1 }});")
+        self.ev(f"onPhotoClick({pid}, __allCells[{idx}], {{ pointerType: 'mouse', detail: 2 }});")
+        self.ev(f"onPhotoDblClick({pid}, __allCells[{idx}], {{ target: {{ closest: function () {{ return null; }} }} }});")
+
+    def test_close_viewer_clears_selection_made_by_desktop_dblclick(self):
+        self.ev("__reset(); __addCells([11, 12]); __setTouchDevice(false);")
+        self._desktop_dblclick(0, 11)
+        self.assertEqual(self.ev("__opened[0]"), 11)
+        self.assertEqual(self.ev("clearStrayPhotoSelectionOnViewerClose()"), True)
+        self.assertEqual(self.ev("photoState.selected.size"), 0)
+        self.assertEqual(self.ev("__els.photoSelBar.classList.contains('show')"), False)
+
+    def test_close_viewer_keeps_desktop_multi_selection_after_dblclick(self):
+        self.ev("__reset(); __addCells([11, 12]); __setTouchDevice(false);")
+        self.ev("photoState.selected = new Set([11, 12]);")
+        self._desktop_dblclick(0, 11)
+        self.assertEqual(self.ev("clearStrayPhotoSelectionOnViewerClose()"), False)
+        self.assertEqual(self.ev("photoState.selected.size"), 2)
 
     def test_close_viewer_noop_when_nothing_selected(self):
         self.ev("__reset(); __addCells([11]); __setTouchDevice(true);")

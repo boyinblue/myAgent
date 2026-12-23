@@ -1172,25 +1172,29 @@ def api_photos():
         conn.close()
 
 
-def _neighbor_photo(conn, where_sql, params, cur, order, direction):
-    """현재 사진에서 촬영일(taken_at)·id 순서상 바로 이웃한 한 장. 없으면 None.
+NEIGHBOR_STRIP_EACH = 2   # 상세보기 아래 미리보기 줄에 보일 이전·다음 사진 수 (각각)
+NEIGHBOR_COLUMNS = f"p.id, p.taken_at, p.media_type, {ROTATION_SQL} AS rotation"
+
+
+def _neighbor_photos(conn, where_sql, params, cur, order, direction, limit=NEIGHBOR_STRIP_EACH):
+    """현재 사진에서 촬영일(taken_at)·id 순서상 이웃한 사진들 (가까운 것부터 최대 limit 장, 없으면 빈 목록).
     order: 'asc'(오래된→최신) | 'desc'(최신→오래된), direction: 'next' | 'prev'.
     촬영일이 없는 사진(taken_at IS NULL)은 목록 정렬과 같이 맨 뒤에 둡니다(asc 는 id 오름차순, desc 는 id 내림차순)."""
     cur_taken, cur_id = cur["taken_at"], cur["id"]
 
-    def pick(pred, extra, order_sql):
+    def pick(pred, extra, order_sql, n=limit):
         return conn.execute(
-            f"SELECT p.id, p.taken_at FROM photos p WHERE {where_sql} AND ({pred}) ORDER BY {order_sql} LIMIT 1",
-            params + extra).fetchone()
+            f"SELECT {NEIGHBOR_COLUMNS} FROM photos p WHERE {where_sql} AND ({pred}) ORDER BY {order_sql} LIMIT ?",
+            params + extra + [n]).fetchall()
 
     if order == "asc":
         if cur_taken is None:
             if direction == "next":   # 촬영일 없는 묶음 안에서 다음(id 오름차순)
                 return pick("p.taken_at IS NULL AND p.id > ?", [cur_id], "p.id ASC")
-            row = pick("p.taken_at IS NULL AND p.id < ?", [cur_id], "p.id DESC")
-            if row is not None:
-                return row
-            return pick("p.taken_at IS NOT NULL", [], "p.taken_at DESC, p.id DESC")   # 가장 최신 사진
+            rows = pick("p.taken_at IS NULL AND p.id < ?", [cur_id], "p.id DESC")
+            if len(rows) >= limit:
+                return rows
+            return rows + pick("p.taken_at IS NOT NULL", [], "p.taken_at DESC, p.id DESC", limit - len(rows))   # 가장 최신 사진부터
         if direction == "next":   # 더 나중에 찍은 사진, 없으면 촬영일 없는 묶음의 첫 장
             return pick("(p.taken_at IS NOT NULL AND (p.taken_at > ? OR (p.taken_at = ? AND p.id > ?))) OR p.taken_at IS NULL",
                         [cur_taken, cur_taken, cur_id], "p.taken_at IS NULL, p.taken_at ASC, p.id ASC")
@@ -1201,10 +1205,10 @@ def _neighbor_photo(conn, where_sql, params, cur, order, direction):
     if cur_taken is None:
         if direction == "next":   # 촬영일 없는 묶음 안에서 다음(id 내림차순)
             return pick("p.taken_at IS NULL AND p.id < ?", [cur_id], "p.id DESC")
-        row = pick("p.taken_at IS NULL AND p.id > ?", [cur_id], "p.id ASC")
-        if row is not None:
-            return row
-        return pick("p.taken_at IS NOT NULL", [], "p.taken_at ASC, p.id ASC")   # 가장 오래된 사진
+        rows = pick("p.taken_at IS NULL AND p.id > ?", [cur_id], "p.id ASC")
+        if len(rows) >= limit:
+            return rows
+        return rows + pick("p.taken_at IS NOT NULL", [], "p.taken_at ASC, p.id ASC", limit - len(rows))   # 가장 오래된 사진부터
     if direction == "next":   # 더 먼저 찍은 사진, 없으면 촬영일 없는 묶음의 첫 장
         return pick("(p.taken_at IS NOT NULL AND (p.taken_at < ? OR (p.taken_at = ? AND p.id < ?))) OR p.taken_at IS NULL",
                     [cur_taken, cur_taken, cur_id], "p.taken_at IS NULL, p.taken_at DESC, p.id DESC")
@@ -1219,6 +1223,7 @@ def api_photo_neighbors(photo_id):
     화면의 목록 순서(섞어서·선호순·최근 업데이트순 등)와 상관없이 시간 연속성을 지키게 합니다.
     지금 목록과 같은 필터(year·month·folder·dir·tag·from·to·type·liked·has·q·sensitive_only …)를 그대로 받습니다.
     order=asc(기본): 다음 = 더 나중에 찍은 사진(그날 보기·폴더 보기와 같은 방향), order=desc: 다음 = 더 먼저 찍은 사진.
+    prev_items·next_items 는 상세보기 아래 미리보기 줄용으로, 현재 사진에서 가까운 것부터 최대 2장씩입니다.
     현재 사진이 이 필터 밖이면 in_scope=false 를 돌려주고, 화면은 목록 순서로 대신 넘깁니다."""
     if not _auth["is_authenticated"]():
         return _unauthorized()
@@ -1248,14 +1253,17 @@ def api_photo_neighbors(photo_id):
         if request.args.get("hidden_only") == "1":
             where.append(HIDDEN_SQL)
         where_sql = " AND ".join(where)
-        cur = conn.execute(f"SELECT p.id, p.taken_at FROM photos p WHERE p.id = ? AND ({where_sql})",
+        cur = conn.execute(f"SELECT {NEIGHBOR_COLUMNS} FROM photos p WHERE p.id = ? AND ({where_sql})",
                            [photo_id] + params).fetchone()
         if cur is None:   # 지금 필터 밖의 사진(예: 휴지통·묶음 화면) — 화면이 목록 순서로 넘깁니다
             return jsonify({"in_scope": False, "order": order, "prev": None, "next": None})
-        prev_row = _neighbor_photo(conn, where_sql, params, cur, order, "prev")
-        next_row = _neighbor_photo(conn, where_sql, params, cur, order, "next")
-        to_item = lambda r: {"id": r["id"], "taken_at": r["taken_at"]} if r is not None else None
-        return jsonify({"in_scope": True, "order": order, "prev": to_item(prev_row), "next": to_item(next_row)})
+        to_item = lambda r: {"id": r["id"], "taken_at": r["taken_at"], "media_type": r["media_type"],
+                             "rotation": r["rotation"] or 0}
+        prev_items = [to_item(r) for r in _neighbor_photos(conn, where_sql, params, cur, order, "prev")]
+        next_items = [to_item(r) for r in _neighbor_photos(conn, where_sql, params, cur, order, "next")]
+        return jsonify({"in_scope": True, "order": order, "current": to_item(cur),
+                        "prev": prev_items[0] if prev_items else None, "next": next_items[0] if next_items else None,
+                        "prev_items": prev_items, "next_items": next_items})
     finally:
         conn.close()
 

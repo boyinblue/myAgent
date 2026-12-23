@@ -122,6 +122,28 @@ class PhotoNeighborsTest(unittest.TestCase):
         self.assertIsNone(newest["prev"])
         self.assertEqual(newest["next"]["id"], self.b)
 
+    # ---- 상세보기 아래 미리보기 줄 (이전 2장 · 현재 · 다음 2장) ----
+
+    def strip(self, photo_id, query=""):
+        d = self.nb(photo_id, query)
+        self.assertEqual(d["current"]["id"], photo_id)
+        self.assertEqual(d["prev"], d["prev_items"][0] if d["prev_items"] else None)
+        self.assertEqual(d["next"], d["next_items"][0] if d["next_items"] else None)
+        return [i["id"] for i in d["prev_items"]], [i["id"] for i in d["next_items"]]
+
+    def test_strip_items_are_two_nearest_first(self):
+        self.assertEqual(self.strip(self.b, "order=asc"), ([self.a, self.other_day], [self.c]))
+        self.assertEqual(self.strip(self.b, "order=desc"), ([self.c], [self.a, self.other_day]))
+        self.assertEqual(self.strip(self.other_day, "order=asc"), ([], [self.a, self.b]))   # 최대 2장
+
+    def test_strip_items_cross_into_undated_photos(self):
+        u1 = self.add_photo(None, file_name="U1.JPG")
+        u2 = self.add_photo(None, file_name="U2.JPG")
+        self.assertEqual(self.strip(self.c, "order=asc")[1], [u1, u2])
+        self.assertEqual(self.strip(u1, "order=asc"), ([self.c, self.b], [u2]))
+        self.assertEqual(self.strip(u2, "order=asc"), ([u1, self.c], []))
+        self.assertEqual(self.strip(u1, "order=desc"), ([u2, self.other_day], []))
+
     def test_default_order_is_ascending(self):
         mid = self.nb(self.b)
         self.assertEqual(mid["order"], "asc")
