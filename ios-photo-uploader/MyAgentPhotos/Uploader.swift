@@ -47,6 +47,12 @@ struct TaskInfo: Codable {
     let fileName: String   // 원래 파일 이름 (화면 표시용)
 }
 
+/// 설정 화면의 기록 동기화 동작
+enum RecordSyncMode: Equatable {
+    case resync   // 서버 기록과 다시 맞추기 (로컬 기록은 유지)
+    case reset    // 로컬 기록을 완전히 비운 뒤 서버 기록으로 다시 채우기
+}
+
 /// 사진 보관함 → myAgent 서버 전송을 맡습니다.
 ///
 /// 같은 사진을 두 번 보내지 않는 장치:
@@ -72,6 +78,12 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
     @Published private(set) var duplicateThisRun = 0
     /// 지금 연결에 쓰는 경로 ("집 Wi-Fi" / "외부 ngrok" / "확인 전") — 화면 상태 표시용
     @Published private(set) var routeLabel = "확인 전"
+    /// 설정 화면의 ‘서버 기록과 다시 맞추기’ · ‘로컬 기록 초기화 후 다시 맞추기’ 진행 상태
+    @Published private(set) var recordSyncMode: RecordSyncMode?
+    @Published private(set) var recordSyncStatus = ""
+    @Published private(set) var recordSyncError: String?
+    /// 화면 자동 잠금 방지(isIdleTimerDisabled)를 켤 조건: 앱이 활성이고 전송 중이며 설정이 켜져 있을 때
+    private var appInForeground = true
 
     let maxConcurrent = 2
     private let ledger = UploadLedger()
@@ -164,12 +176,17 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
 
     func sync(reason: String) async {
         authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        refreshIdleTimer()
         guard isAuthorized else { message = "사진 접근 권한이 필요합니다"; return }
         guard let cfg = AppSettings.shared.config else { message = "설정에서 전송할 서버를 입력하세요"; return }
         guard !AppSettings.shared.paused else { message = "일시 정지됨"; return }
         guard !syncing else { return }
         syncing = true
-        defer { syncing = false }
+        refreshIdleTimer()
+        defer {
+            syncing = false
+            refreshIdleTimer()
+        }
         stopped = false
         cancelRetry()
 
@@ -204,15 +221,9 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
     /// 앱을 새로 깔았을 때: 서버가 이 기기에서 이미 받은 사진을 알려 주면 기록에 넣습니다.
     private func restoreFromServer(_ cfg: UploadConfig, _ endpoint: APIEndpoint) async -> Bool {
         message = "서버의 전송 기록을 확인하는 중"
-        let candidates = queue
         do {
-            for start in stride(from: 0, to: candidates.count, by: 2000) {
-                let part = Array(candidates[start..<min(start + 2000, candidates.count)])
-                let body = try JSONSerialization.data(withJSONObject: ["device_id": cfg.deviceId, "asset_ids": part])
-                let data = try await api(endpoint, "api/phone/known", method: "POST", body: body, cellular: cfg.allowCellular)
-                let known = (try JSONSerialization.jsonObject(with: data) as? [String: Any])?["known"] as? [String] ?? []
-                ledger.add(known)
-            }
+            let result = try await queryServerKnown(cfg, endpoint, assetIds: queue)
+            ledger.add(result.known)
             uploadedCount = ledger.count
             // 주소(집 LAN/외부 ngrok)가 바뀌어도 기록 확인을 다시 하지 않게 기기 ID 기준으로 저장합니다
             UserDefaults.standard.set(true, forKey: serverRestoreKey(cfg.deviceId))
@@ -228,11 +239,154 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         "serverRestoreDone|device|\(deviceId)"
     }
 
-    /// 설정 화면의 "서버 기록과 다시 맞추기"
+    /// 서버 /api/phone/known 에 물어 그중 서버가 이미 받은 asset ID 를 돌려받습니다.
+    /// 서버는 한 번에 5000개까지만 보므로 2000개씩 나눠 보내고, 진행 상황을 알려 줍니다.
+    private struct ServerKnownResult {
+        var known: [String]
+        var totalForDevice: Int?
+    }
+
+    private func queryServerKnown(_ cfg: UploadConfig, _ endpoint: APIEndpoint, assetIds: [String],
+                                  progress: ((Int, Int) -> Void)? = nil) async throws -> ServerKnownResult {
+        let batchSize = 2000
+        let total = assetIds.count
+        var known: [String] = []
+        var totalForDevice: Int?
+        var processed = 0
+        repeat {
+            let part = Array(assetIds[processed..<min(processed + batchSize, total)])
+            let body = try JSONSerialization.data(withJSONObject: ["device_id": cfg.deviceId, "asset_ids": part])
+            let data = try await api(endpoint, "api/phone/known", method: "POST", body: body, cellular: cfg.allowCellular)
+            let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            known += json?["known"] as? [String] ?? []
+            if let value = json?["total_for_device"] as? Int { totalForDevice = value }
+            processed = min(processed + batchSize, total)
+            progress?(processed, total)
+        } while processed < total
+        return ServerKnownResult(known: known, totalForDevice: totalForDevice)
+    }
+
+    /// 아직 기록되지 않고 전송 중이지도 않은 보관함 사진·동영상의 asset ID
+    private func pendingCandidateIds() -> [String] {
+        let result = PHAsset.fetchAssets(with: nil)
+        let sent = ledger.ids, flying = inFlight
+        var ids: [String] = []
+        ids.reserveCapacity(result.count)
+        result.enumerateObjects { asset, _, _ in
+            let id = asset.localIdentifier
+            if !sent.contains(id), !flying.contains(id) { ids.append(id) }
+        }
+        return ids
+    }
+
+    /// 보관함의 모든 사진·동영상 asset ID (동영상 전송 설정과 관계없이 기록 복구에 씀)
+    private func allLibraryAssetIds() -> [String] {
+        let result = PHAsset.fetchAssets(with: nil)
+        var ids: [String] = []
+        ids.reserveCapacity(result.count)
+        result.enumerateObjects { asset, _, _ in ids.append(asset.localIdentifier) }
+        return ids
+    }
+
+    /// 설정 화면의 “서버 기록과 다시 맞추기” — 로컬 기록은 그대로 두고,
+    /// 아직 기록되지 않은 사진 중 서버가 이미 받은 사진을 /api/phone/known 으로 확인해 기록에 더합니다.
+    /// 진행·완료·오류 메시지는 설정 화면에 바로 보이도록 recordSync* 에 담습니다.
     func resyncWithServer() async {
-        guard AppSettings.shared.apiRoutes != nil else { return }
-        UserDefaults.standard.removeObject(forKey: serverRestoreKey(AppSettings.shared.deviceId))
-        await sync(reason: "서버 기록 다시 맞추기")
+        guard recordSyncMode == nil else { return }
+        recordSyncError = nil
+        guard AppSettings.shared.transport == .api else {
+            recordSyncStatus = ""
+            recordSyncError = "‘서버 기록과 다시 맞추기’는 myAgent 전송 방식에서만 쓸 수 있습니다"
+            return
+        }
+        guard let cfg = AppSettings.shared.config, let routes = cfg.api else {
+            recordSyncStatus = ""
+            recordSyncError = "설정에서 서버 주소와 업로드 토큰을 입력하세요"
+            return
+        }
+        recordSyncMode = .resync
+        recordSyncStatus = "서버에 연결하는 중…"
+        defer { recordSyncMode = nil }
+        guard let endpoint = await resolveEndpoint(routes) else {
+            recordSyncStatus = ""
+            recordSyncError = "서버 주소를 확인할 수 없습니다"
+            return
+        }
+        let candidates = pendingCandidateIds()
+        do {
+            let result = try await queryServerKnown(cfg, endpoint, assetIds: candidates) { done, total in
+                self.recordSyncStatus = "서버 기록을 확인하는 중… (\(done)/\(total))"
+            }
+            ledger.add(result.known)
+            uploadedCount = ledger.count
+            UserDefaults.standard.set(true, forKey: serverRestoreKey(cfg.deviceId))
+            rebuildQueue()
+            recordSyncStatus = result.known.isEmpty
+                ? "서버 기록과 맞췄습니다 · 새로 추가할 기록이 없습니다 (전송 완료 \(ledger.count)개)"
+                : "서버 기록과 맞췄습니다 · 서버에 이미 있던 사진 \(result.known.count)개를 기록에 추가했습니다 (전송 완료 \(ledger.count)개)"
+            fill()   // 일시 정지 상태가 아니면 남은 사진을 이어서 보냅니다
+        } catch {
+            recordSyncStatus = ""
+            recordSyncError = "서버 기록을 확인하지 못했습니다: \(error.localizedDescription)"
+        }
+    }
+
+    /// 설정 화면의 “로컬 기록 초기화 후 다시 맞추기”.
+    /// 로컬 업로드 기록(ledger)을 완전히 비운 뒤, 이 기기 보관함의 사진·동영상 전체를 서버 /api/phone/known 에 물어
+    /// 서버가 받은 기록으로 다시 채웁니다. 키체인 기기 ID 와 서버 주소·토큰은 건드리지 않으며 사진을 다시 올리지 않습니다.
+    func resetLocalRecordsAndResync() async {
+        guard recordSyncMode == nil else { return }
+        recordSyncError = nil
+        guard AppSettings.shared.transport == .api else {
+            recordSyncStatus = ""
+            recordSyncError = "‘로컬 기록 초기화 후 다시 맞추기’는 myAgent 전송 방식에서만 쓸 수 있습니다"
+            return
+        }
+        guard let cfg = AppSettings.shared.config, let routes = cfg.api else {
+            recordSyncStatus = ""
+            recordSyncError = "설정에서 서버 주소와 업로드 토큰을 입력하세요"
+            return
+        }
+        guard isAuthorized else {
+            recordSyncStatus = ""
+            recordSyncError = "사진 접근 권한이 필요합니다"
+            return
+        }
+        recordSyncMode = .reset
+        recordSyncStatus = "서버에 연결하는 중…"
+        defer { recordSyncMode = nil }
+        guard let endpoint = await resolveEndpoint(routes) else {
+            recordSyncStatus = ""
+            recordSyncError = "서버 주소를 확인할 수 없습니다"
+            return
+        }
+        // 1) 로컬 업로드 기록을 완전히 비웁니다 (기기 ID·서버 주소·토큰은 그대로 유지)
+        ledger.reset()
+        uploadedCount = 0
+        UserDefaults.standard.removeObject(forKey: serverRestoreKey(cfg.deviceId))
+        rebuildQueue()
+        recordSyncStatus = "서버 기록을 다시 받는 중…"
+        do {
+            // 2) 보관함 전체를 서버 기록과 대조해 다시 채웁니다
+            let ids = allLibraryAssetIds()
+            let result = try await queryServerKnown(cfg, endpoint, assetIds: ids) { done, total in
+                self.recordSyncStatus = "서버 기록을 다시 받는 중… (\(done)/\(total))"
+            }
+            ledger.add(result.known)
+            uploadedCount = ledger.count
+            UserDefaults.standard.set(true, forKey: serverRestoreKey(cfg.deviceId))
+            rebuildQueue()
+            var summary = "로컬 기록을 비우고 서버 기록 \(result.known.count)개로 다시 맞췄습니다"
+            if let totalForDevice = result.totalForDevice, totalForDevice > result.known.count {
+                summary += " (서버 전체 \(totalForDevice)개 중 이 아이폰 보관함에 남은 사진 기준)"
+            }
+            recordSyncStatus = summary
+            fill()   // 일시 정지 상태가 아니면 남은 사진을 이어서 보냅니다
+        } catch {
+            // 로컬 기록은 비워진 상태 — 기기 ID 가 그대로라 다음 동기화 때 서버 기록으로 다시 채워집니다
+            recordSyncStatus = ""
+            recordSyncError = "서버 기록을 다시 받지 못했습니다: \(error.localizedDescription). 로컬 기록은 비워진 상태이며 다음 동기화 때 서버 기록으로 다시 채워집니다."
+        }
     }
 
     /// 백그라운드 세션에 남아 있는 작업(앱이 꺼진 사이에도 계속 전송 중)을 "보내는 중"으로 표시합니다.
@@ -405,11 +559,13 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         let delay = retryDelay
         retryDelay = min(delay * 2, 300)
         waitingRetry = true
+        refreshIdleTimer()
         message = "서버가 잠시 응답하지 않습니다 (\(reason)). \(Int(delay))초 뒤 다시 시도합니다"
         retryTask = Task {
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled else { return }
             waitingRetry = false
+            refreshIdleTimer()
             // 그사이 집을 나왔거나 와이파이가 바뀌었을 수 있으니 주소를 다시 고릅니다
             if let cfg = AppSettings.shared.config, cfg.transport == .api, let routes = cfg.api {
                 _ = await resolveEndpoint(routes)
@@ -423,6 +579,7 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         retryTask?.cancel()
         retryTask = nil
         waitingRetry = false
+        refreshIdleTimer()
     }
 
     private func requeue(_ id: String) {
@@ -443,6 +600,7 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
 
     private func updatePending() {
         pendingCount = queue.count + inFlight.count
+        refreshIdleTimer()
     }
 
     private func checkIdle() {
@@ -482,6 +640,7 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
 
     private func runRemote(_ cfg: UploadConfig, _ remote: RemoteConfig) async {
         remoteActive = true
+        refreshIdleTimer()
         var store: RemoteStore?
         var consecutiveErrors = 0
         while !stopped, !AppSettings.shared.paused, NetworkMonitor.shared.allows(cellular: cfg.allowCellular),
@@ -610,6 +769,27 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
             || (pendingCount > 0 && !NetworkMonitor.shared.allows(cellular: cfg.allowCellular))
     }
 
+    /// 실제로 사진을 내보내거나 보내는 중인지 (화면 자동 잠금 방지 기준).
+    /// 와이파이를 기다리거나 서버 재시도만 기다리는 상태는 전송이 진행 중인 것이 아니므로 뺍니다.
+    var isTransferring: Bool {
+        isRunning && (syncing || remoteActive || waitingRetry || !inFlightNames.isEmpty)
+    }
+
+    /// 전송 중 화면 켜 두기(설정) · 앱 활성 상태 · 실제 전송 여부를 보고 화면 자동 잠금을 막거나 풉니다.
+    /// 끝나거나 · 멈추거나 · 오류나거나 · 앱이 비활성화되면 반드시 false 로 되돌립니다.
+    func refreshIdleTimer() {
+        let shouldDisable = appInForeground && AppSettings.shared.keepScreenOn && isTransferring
+        if UIApplication.shared.isIdleTimerDisabled != shouldDisable {
+            UIApplication.shared.isIdleTimerDisabled = shouldDisable
+        }
+    }
+
+    /// 앱이 활성(scenePhase .active)인지 알려 줍니다. 비활성·백그라운드가 되면 화면 자동 잠금 방지를 바로 풉니다.
+    func setAppForeground(_ foreground: Bool) {
+        appInForeground = foreground
+        refreshIdleTimer()
+    }
+
     /// '전송 시작 / 일시 정지' 버튼
     func toggle() async {
         if isRunning {
@@ -629,6 +809,7 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         message = "일시 정지됨"
         cancelRetry()
         remoteControl?.cancel()
+        refreshIdleTimer()
         for task in await session.allTasks { task.cancel() }
         checkIdle()
     }

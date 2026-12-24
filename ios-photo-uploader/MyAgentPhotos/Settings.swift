@@ -148,6 +148,8 @@ final class AppSettings: ObservableObject {
         didSet { defaults.set(allowCellular, forKey: "allowCellular"); WidgetBridge.syncSettings() }
     }
     @Published var includeVideos: Bool { didSet { defaults.set(includeVideos, forKey: "includeVideos") } }
+    /// 전송이 진행되는 동안 화면 자동 잠금을 막습니다 (기본값 true). 끄면 화면 잠금 시 사진 내보내기가 멈출 수 있습니다.
+    @Published var keepScreenOn: Bool { didSet { defaults.set(keepScreenOn, forKey: "keepScreenOn") } }
     @Published var deviceName: String { didSet { defaults.set(deviceName, forKey: "deviceName") } }
     @Published var paused: Bool { didSet { defaults.set(paused, forKey: "paused") } }
     let deviceId: String
@@ -166,6 +168,7 @@ final class AppSettings: ObservableObject {
         remoteBase = defaults.string(forKey: "remoteBase") ?? ""
         allowCellular = defaults.bool(forKey: "allowCellular")
         includeVideos = defaults.object(forKey: "includeVideos") as? Bool ?? true
+        keepScreenOn = defaults.object(forKey: "keepScreenOn") as? Bool ?? true
         deviceName = defaults.string(forKey: "deviceName") ?? UIDevice.current.name
         paused = defaults.bool(forKey: "paused")
         if let id = Keychain.get("deviceId") {

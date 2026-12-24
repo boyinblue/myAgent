@@ -19,6 +19,12 @@ final class UploadLedger {
 
     func contains(_ id: String) -> Bool { ids.contains(id) }
 
+    /// 로컬 기록을 완전히 비웁니다. 다음 add 때 새 파일로 다시 기록됩니다.
+    func reset() {
+        ids.removeAll()
+        try? FileManager.default.removeItem(at: url)
+    }
+
     func add(_ newIds: [String]) {
         let fresh = Array(Set(newIds).subtracting(ids))
         guard !fresh.isEmpty else { return }

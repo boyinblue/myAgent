@@ -15,6 +15,8 @@ struct MyAgentPhotosApp: App {
                 .environmentObject(NetworkMonitor.shared)
         }
         .onChange(of: phase) { newPhase in
+            // 전송 중 화면 자동 잠금 방지(isIdleTimerDisabled)는 앱이 활성일 때만 켜고, 비활성·백그라운드가 되면 바로 풉니다
+            Uploader.shared.setAppForeground(newPhase == .active)
             switch newPhase {
             case .active:
                 Task { await Uploader.shared.sync(reason: "앱 열림") }
@@ -42,6 +44,15 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         guard identifier == Uploader.sessionId else { return completionHandler() }
         Uploader.shared.start()
         Uploader.shared.attachBackgroundCompletion(completionHandler)
+    }
+
+    /// 앱이 비활성되는 순간(앱 전환·잠금 등) 화면 자동 잠금 방지를 바로 풉니다.
+    func applicationWillResignActive(_ application: UIApplication) {
+        Uploader.shared.setAppForeground(false)
+    }
+
+    func applicationDidBecomeActive(_ application: UIApplication) {
+        Uploader.shared.setAppForeground(true)
     }
 }
 
