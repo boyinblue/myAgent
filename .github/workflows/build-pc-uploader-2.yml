@@ -1,0 +1,55 @@
+name: PC 업로더 앱 빌드 (MyAgentUploader.exe)
+
+# GitHub의 Windows 서버에서 pc-photo-uploader 를 시험·빌드해 단일 실행 파일 MyAgentUploader.exe 를
+# 아티팩트(MyAgentUploader-exe)로 올립니다. 받은 .exe 는 설치 없이 두 번 눌러 실행합니다.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "pc-photo-uploader/**"
+      - ".github/workflows/build-pc-uploader.yml"
+
+concurrency:
+  group: build-pc-uploader
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: pc-photo-uploader
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Python 3.12 설정
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 로직 테스트 (스캔·해시 분류·삭제 안전 검증·mock 서버)
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: tkinter · GUI 모듈 확인 (창은 띄우지 않음)
+        run: python -c "import tkinter, gui; print('tkinter', tkinter.TkVersion, '· gui import ok')"
+
+      - name: PyInstaller 설치
+        run: python -m pip install --upgrade pip pyinstaller
+
+      - name: 단일 실행 파일 빌드
+        run: pyinstaller --onefile --windowed --name MyAgentUploader --clean --noconfirm myagent_uploader.py
+
+      - name: 실행 파일 확인
+        run: |
+          if (!(Test-Path "dist/MyAgentUploader.exe")) { throw "dist/MyAgentUploader.exe 가 만들어지지 않았습니다" }
+          Get-Item "dist/MyAgentUploader.exe" | Format-List Name,Length
+
+      - name: 실행 파일 올리기
+        uses: actions/upload-artifact@v4
+        with:
+          name: MyAgentUploader-exe
+          path: pc-photo-uploader/dist/MyAgentUploader.exe
+          retention-days: 30
