@@ -272,6 +272,29 @@ class PhotoFacesCoreTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_people_matcher_numpy_same_as_python(self):
+        """자동 일치 비교는 numpy 판과 순수 파이썬 판이 같은 사람·유사도를 돌려준다."""
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy 없음")
+        photo = self.add_photo([{"embedding": axis(0)}, {"embedding": blend(1, 2, 0.4)},
+                                {"embedding": axis(3)}])
+        face_ids = photo["face_ids"]
+        conn = pix.connect(self.db_path)
+        try:
+            self.assertEqual(pf._people_matcher_numpy(conn)(axis(0)), (None, -1.0))   # 이름 붙은 얼굴 없음
+            pf.assign_faces_to_person(conn, face_ids[:1], "가")
+            pf.assign_faces_to_person(conn, face_ids[1:], "나")
+            fast, slow = pf._people_matcher_numpy(conn), pf._people_matcher_python(conn)
+            for vec in (axis(0), blend(0, 1, 0.3), blend(2, 1, 0.2), blend(3, 0, 0.6)):
+                got, want = fast(vec), slow(vec)
+                self.assertEqual(got[0], want[0])
+                self.assertAlmostEqual(got[1], want[1], places=5)
+            self.assertEqual(fast([1.0, 0.0]), (None, -1.0))   # 길이가 다르면 일치 없음
+        finally:
+            conn.close()
+
     def test_store_detected_faces_replaces_auto_but_preserves_manual(self):
         person_id = self.add_person("세진")
         photo = self.add_photo([

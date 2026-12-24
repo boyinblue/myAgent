@@ -891,14 +891,17 @@ def photo_has_no_label_tag(conn, sha256):
         (sha256, *variants)).fetchone() is not None
 
 
+def _people_embeddings_sql():
+    return ("SELECT person_id, embedding FROM photo_faces "
+            "WHERE person_id IS NOT NULL AND embedding IS NOT NULL AND COALESCE(ignored, 0) = 0 "
+            f"AND {no_label_sql('photo_faces')}")
+
+
 def _load_people_embeddings(conn):
     """이름이 붙은 얼굴들의 임베딩을 사람별로 모읍니다 {person_id: [vec, ...]}.
     '라벨링금지' 태그가 붙은 사진의 얼굴은 자동 일치·인물 추천 후보에서 뺍니다."""
     out = {}
-    for row in conn.execute(
-            "SELECT person_id, embedding FROM photo_faces "
-            "WHERE person_id IS NOT NULL AND embedding IS NOT NULL AND COALESCE(ignored, 0) = 0 "
-            f"AND {no_label_sql('photo_faces')}"):
+    for row in conn.execute(_people_embeddings_sql()):
         pid = int(row[0])
         vec = normalize_vec(unpack_embedding(row[1]))
         if vec:
@@ -961,6 +964,57 @@ def _get_or_create_person(conn, name):
     return int(cur.lastrowid), True
 
 
+def _people_matcher_numpy(conn):
+    """이름 붙은 얼굴 전체를 numpy 행렬로 읽어 match(vec) -> (person_id, 유사도) 함수를 돌려줍니다.
+
+    순수 파이썬으로는 이름 붙은 얼굴이 4만 개면 사진마다 읽기 6초 + 얼굴 하나당 4초가 걸리고 메모리도 1GB 가까이
+    써서 대시보드 프로세스의 GIL 을 잡고 있었습니다. numpy 가 없거나 임베딩 길이가 섞여 있으면 None (→ 순수 파이썬으로).
+    """
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    pids, blobs = [], []
+    for pid, blob in conn.execute(_people_embeddings_sql()):
+        if not blob or len(blob) % 4:
+            continue
+        if blobs and len(blob) != len(blobs[0]):
+            return None
+        pids.append(int(pid))
+        blobs.append(bytes(blob))
+    if not blobs:
+        return lambda vec: (None, -1.0)
+    mat = np.frombuffer(b"".join(blobs), dtype="<f4").reshape(len(blobs), -1)
+    del blobs
+    norms = np.sqrt(np.einsum("ij,ij->i", mat, mat, dtype=np.float64))
+    norms[~np.isfinite(norms) | (norms == 0)] = np.inf   # 영벡터·깨진 벡터는 유사도 0
+
+    def match(vec):
+        query = np.asarray(vec, dtype=np.float32)
+        if query.shape[0] != mat.shape[1]:
+            return None, -1.0
+        sims = np.nan_to_num((mat @ query) / norms, nan=0.0)
+        best = int(np.argmax(sims))
+        return pids[best], float(sims[best])
+
+    return match
+
+
+def _people_matcher_python(conn):
+    """_people_matcher_numpy 와 같은 일을 순수 파이썬으로 (numpy 가 없을 때)."""
+    people_vecs = _load_people_embeddings(conn)
+
+    def match(vec):
+        best_pid, best_sim = None, -1.0
+        for pid, vecs in people_vecs.items():
+            sim = max(cosine_similarity(vec, ref) for ref in vecs)
+            if sim > best_sim:
+                best_pid, best_sim = pid, sim
+        return best_pid, best_sim
+
+    return match
+
+
 def store_detected_faces(conn, sha256, faces, auto_match_threshold=AUTO_MATCH_THRESHOLD, rotation=0):
     """한 사진(sha256)의 얼굴 검출 결과를 photo_faces 에 저장합니다.
     rotation: 검출에 쓴 보기 회전(photo_ai.prepare_image 에 넘긴 시계 방향 각도). 저장 시점의
@@ -990,7 +1044,7 @@ def store_detected_faces(conn, sha256, faces, auto_match_threshold=AUTO_MATCH_TH
     excluded_boxes = [(float(r[0]), float(r[1]), float(r[2]), float(r[3])) for r in conn.execute(
         "SELECT bbox_x, bbox_y, bbox_w, bbox_h FROM photo_faces "
         "WHERE sha256 = ? AND COALESCE(cluster_excluded, 0) = 1 AND COALESCE(ignored, 0) = 0", (sha256,))]
-    people_vecs = _load_people_embeddings(conn)
+    match_person = None   # 비교할 얼굴이 있을 때만 읽습니다 (얼굴 0개 사진은 DB 를 훑지 않음)
     # 검출에 쓴 회전과 지금 보기 회전이 다르면(검출 도중 사진을 돌린 경우) bbox 를 지금 방향으로 돌립니다
     rot_row = conn.execute("SELECT COALESCE(rotation, 0) FROM photo_flags WHERE sha256 = ?", (sha256,)).fetchone()
     current_rotation = int(rot_row[0] or 0) if rot_row else 0
@@ -1014,12 +1068,10 @@ def store_detected_faces(conn, sha256, faces, auto_match_threshold=AUTO_MATCH_TH
         vec = normalize_vec(emb) if isinstance(emb, (list, tuple)) and emb else []
         blob = pack_embedding(vec) if vec else None
         person_id = None
-        if vec and people_vecs:
-            best_pid, best_sim = None, -1.0
-            for pid, vecs in people_vecs.items():
-                sim = max(cosine_similarity(vec, ref) for ref in vecs)
-                if sim > best_sim:
-                    best_pid, best_sim = pid, sim
+        if vec:
+            if match_person is None:
+                match_person = _people_matcher_numpy(conn) or _people_matcher_python(conn)
+            best_pid, best_sim = match_person(vec)
             if best_pid is not None and best_sim >= auto_match_threshold:
                 person_id = best_pid
         prepared.append((x, y, w, h, score, blob, person_id))
