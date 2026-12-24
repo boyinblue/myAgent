@@ -560,17 +560,23 @@
     /* Settings 탭: 🧩 플러그인 · 엔진 설치 허브 카드 */
     .plugin-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
     .plugin-item { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; background: var(--bg-subtle); }
-    .plugin-item.plugin-item-soon { background: var(--bg-surface); border-style: dashed; }
     .plugin-item-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; width: 100%; }
     .plugin-item-icon { flex: none; width: 26px; height: 26px; border-radius: 8px; background: var(--accent-soft); border: 1px solid var(--accent-border); display: inline-flex; align-items: center; justify-content: center; font-size: 14px; line-height: 1; }
     .plugin-item-title { flex: 1 1 200px; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
     .plugin-item-title b { font-size: 13px; color: var(--text); font-weight: 700; }
     .plugin-item-sub { font-size: 11.5px; color: var(--text-muted); line-height: 1.4; }
-    .plugin-item-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; white-space: nowrap; }
-    .plugin-item-badge.soon { background: var(--bg-inset); color: var(--text-muted); }
+    .plugin-item-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; white-space: nowrap; background: var(--bg-inset); color: var(--text-muted); }
+    .plugin-item-badge.ok { background: var(--success-soft); color: var(--success-text); }
+    .plugin-item-badge.installing { background: var(--accent-soft); color: var(--accent); }
+    .plugin-item-badge.failed { background: var(--danger-soft); color: var(--danger); }
+    .plugin-item-badge.off { background: var(--bg-inset); color: var(--text-muted); }
+    .plugin-item-install { padding: 7px 12px; border-radius: 8px; border: 1px solid var(--accent-border); background: var(--accent-soft); color: var(--accent); font-size: 12.5px; font-weight: 700; cursor: pointer; white-space: nowrap; }
+    .plugin-item-install:hover { filter: brightness(0.97); }
+    .plugin-item-install:disabled { opacity: 0.55; cursor: not-allowed; }
     .plugin-item-note { margin: 6px 0 0; font-size: 11.5px; color: var(--text-subtle); line-height: 1.4; }
-    .plugin-item.plugin-item-soon .plugin-item-icon { background: var(--bg-inset); border-color: var(--border); }
-    .plugin-list-hint { margin: 10px 0 0; font-size: 11px; color: var(--text-subtle); }
+    .plugin-item-log { width: 100%; box-sizing: border-box; margin: 6px 0 0; padding: 8px 10px; max-height: 180px; overflow: auto; background: var(--bg-inverse); color: #e2e8f0; font-size: 11px; line-height: 1.45; border-radius: 8px; white-space: pre-wrap; word-break: break-all; }
+    .plugin-item-log[hidden] { display: none; }
+    .plugin-list-hint { margin: 10px 0 0; font-size: 11px; color: var(--text-subtle); line-height: 1.5; }
     /* 상태 점검에서 사진 관리(📅 파일명 날짜 채우기)로 왔을 때 그 버튼을 잠깐 빛나게 */
     @keyframes photo-flash { 0%, 100% { box-shadow: 0 0 0 0 rgba(99,102,241,0); } 30%, 70% { box-shadow: 0 0 0 4px rgba(99,102,241,0.5); } }
     .photo-flash { animation: photo-flash 0.9s ease-out 2; }
@@ -4326,41 +4332,43 @@
                       </div>
                     </div>
                   </li>
-                  <li class="plugin-item plugin-item-soon" id="pluginItemFfmpeg" aria-disabled="true">
+                  <li class="plugin-item" id="pluginItemFfmpeg">
                     <div class="plugin-item-head">
                       <span class="plugin-item-icon" aria-hidden="true">🎬</span>
                       <div class="plugin-item-title">
                         <b>ffmpeg · 동영상 변환</b>
                         <span class="plugin-item-sub">동영상 H.264 변환과 N년 전 오늘 추억 영상 만들기에 씁니다.</span>
                       </div>
-                      <span class="plugin-item-badge soon">준비 중</span>
+                      <span class="plugin-item-badge" id="pluginFfmpegBadge">확인 중…</span>
                     </div>
-                    <p class="plugin-item-note">설치 관리 준비 중 — 설치 API가 추가되면 여기서 바로 설치할 수 있습니다.</p>
+                    <p class="plugin-item-note" id="pluginFfmpegNote">시스템 패키지 설치 상태를 확인하는 중입니다.</p>
                   </li>
-                  <li class="plugin-item plugin-item-soon" id="pluginItemRclone" aria-disabled="true">
+                  <li class="plugin-item" id="pluginItemRclone">
                     <div class="plugin-item-head">
                       <span class="plugin-item-icon" aria-hidden="true">☁️</span>
                       <div class="plugin-item-title">
                         <b>rclone · Google Drive 연동</b>
                         <span class="plugin-item-sub">Google Drive 백업·동기화에 쓰는 rclone 리모트 도구입니다.</span>
                       </div>
-                      <span class="plugin-item-badge soon">준비 중</span>
+                      <span class="plugin-item-badge" id="pluginRcloneBadge">확인 중…</span>
                     </div>
-                    <p class="plugin-item-note">설치 관리 준비 중 — 설치 API가 추가되면 여기서 바로 설치할 수 있습니다.</p>
+                    <p class="plugin-item-note" id="pluginRcloneNote">시스템 패키지 설치 상태를 확인하는 중입니다.</p>
                   </li>
-                  <li class="plugin-item plugin-item-soon" id="pluginItemWhisper" aria-disabled="true">
+                  <li class="plugin-item" id="pluginItemWhisper">
                     <div class="plugin-item-head">
                       <span class="plugin-item-icon" aria-hidden="true">🎙</span>
                       <div class="plugin-item-title">
                         <b>whisper · 음성 전사</b>
-                        <span class="plugin-item-sub">음성 메모·동영상 소리를 글로 옮기는 음성 인식 엔진입니다.</span>
+                        <span class="plugin-item-sub">음성 메모·동영상 소리를 글로 옮기는 음성 인식 엔진(faster-whisper)입니다.</span>
                       </div>
-                      <span class="plugin-item-badge soon">준비 중</span>
+                      <span class="plugin-item-badge" id="pluginWhisperBadge">확인 중…</span>
+                      <button type="button" id="pluginWhisperInstallBtn" class="plugin-item-install" onclick="installWhisperEngine()" style="display:none;" title="Pi의 Python(.venv)에 faster-whisper를 일반 권한으로 설치합니다 (sudo·apt 없음)">📦 설치</button>
                     </div>
-                    <p class="plugin-item-note">설치 관리 준비 중 — 설치 API가 추가되면 여기서 바로 설치할 수 있습니다.</p>
+                    <p class="plugin-item-note" id="pluginWhisperNote">설치 상태를 확인하는 중입니다.</p>
+                    <pre class="plugin-item-log" id="pluginWhisperLog" hidden></pre>
                   </li>
                 </ul>
-                <p class="plugin-list-hint">설치 API가 아직 없는 항목은 자리만 잡아 둔 읽기 전용 상태입니다.</p>
+                <p class="plugin-list-hint">ffmpeg · rclone 은 시스템 패키지라 설치 상태·버전만 표시하고, whisper · buffalo_l 은 Pi의 <code>.venv</code>에 일반 권한으로 설치합니다. (sudo · apt 미사용 · 관리자 전용)</p>
               </div>
             </article>
 
@@ -5133,6 +5141,7 @@
     if (cardId === 'settingsCardPiMetrics') {
       requestAnimationFrame(() => { if (piMetricsData) drawPiMetricsChartsIfVisible(); else loadPiMetrics(); });
     }
+    if (cardId === 'settingsCardPlugins') loadPluginHubStatus();
     return true;
   }
 
@@ -5217,6 +5226,7 @@
       if (window.iphoneUsbPanel) window.iphoneUsbPanel.open();
       if (window.storageOverflowPanel) window.storageOverflowPanel.open();
       if (document.getElementById('settingsFaceLocalBadge')) loadFaceLocalStatus();
+      if (document.getElementById('pluginWhisperBadge')) loadPluginHubStatus();
       if (document.getElementById('userAdminPanel')) loadUsers();
       if (document.getElementById('configEditorText') && !configEditorLoaded) loadConfigFile();   // 🛠️ config.json 편집 (관리자 전용)
       // 🛠 사진 관리 카드(관리자 전용): 예전 사진 관리 페이지에 들어갈 때 불러오던 관리 데이터를 설정 탭 진입 시 불러옵니다
@@ -14005,6 +14015,145 @@
     } catch (e) {
       alert('❌ ' + e.message);
       btns.forEach((b) => { b.disabled = false; });
+    }
+  }
+
+  // ---------------- 🧩 플러그인 · 엔진 설치 허브 (ffmpeg · rclone 상태, whisper .venv 설치) ----------------
+  // ffmpeg·ffprobe·rclone 은 시스템 패키지라 실제 설치 상태·버전만 표시하고,
+  // whisper(faster-whisper)만 Pi .venv 에 일반 권한 pip 설치 버튼을 달아 백그라운드로 설치·폴링합니다.
+  const pluginHubState = { data: null, timer: null, polling: false };
+
+  function setPluginBadge(el, text, tone) {
+    if (!el) return;
+    el.textContent = text;
+    el.className = 'plugin-item-badge' + (tone ? ' ' + tone : '');
+  }
+
+  function renderPluginHubStatus() {
+    const data = pluginHubState.data;
+    const plugins = (data && data.plugins) || null;
+    const ffBadge = document.getElementById('pluginFfmpegBadge');
+    const ffNote = document.getElementById('pluginFfmpegNote');
+    const rcBadge = document.getElementById('pluginRcloneBadge');
+    const rcNote = document.getElementById('pluginRcloneNote');
+    const whBadge = document.getElementById('pluginWhisperBadge');
+    const whNote = document.getElementById('pluginWhisperNote');
+    const whBtn = document.getElementById('pluginWhisperInstallBtn');
+    const whLog = document.getElementById('pluginWhisperLog');
+    if (!ffBadge && !rcBadge && !whBadge) return;
+    if (!plugins) {
+      const failed = !!(data && data.error);
+      const label = failed ? '확인 실패' : '확인 중…';
+      const tone = failed ? 'failed' : '';
+      setPluginBadge(ffBadge, label, tone);
+      setPluginBadge(rcBadge, label, tone);
+      setPluginBadge(whBadge, label, tone);
+      if (failed) {
+        const msg = '상태를 확인하지 못했습니다: ' + data.error;
+        if (ffNote) ffNote.textContent = msg;
+        if (rcNote) rcNote.textContent = msg;
+        if (whNote) whNote.textContent = msg;
+      }
+      if (whBtn) whBtn.style.display = 'none';
+      if (whLog) { whLog.hidden = true; whLog.textContent = ''; }
+      return;
+    }
+    // 🎬 ffmpeg · ffprobe (시스템 패키지 — 상태·버전만 표시)
+    const ff = plugins.ffmpeg || {};
+    if (ff.installed) {
+      setPluginBadge(ffBadge, ff.version ? '사용 가능 · ' + ff.version : '사용 가능', 'ok');
+      if (ffNote) {
+        const probe = ff.ffprobe || {};
+        const probeText = probe.installed ? ('ffprobe ' + (probe.version || '사용 가능')) : 'ffprobe 미설치';
+        ffNote.textContent = '시스템 패키지 · ' + (ff.path || 'ffmpeg') + ' · ' + probeText;
+      }
+    } else {
+      setPluginBadge(ffBadge, '미설치', 'off');
+      if (ffNote) ffNote.textContent = '설치돼 있지 않습니다. 시스템 패키지라 웹에서 설치하지 않고 상태·버전만 표시합니다.';
+    }
+    // ☁️ rclone (시스템 패키지 — 설정·토큰 없이 버전만 표시)
+    const rc = plugins.rclone || {};
+    if (rc.installed) {
+      setPluginBadge(rcBadge, rc.version ? '사용 가능 · ' + rc.version : '사용 가능', 'ok');
+      if (rcNote) rcNote.textContent = '시스템 패키지 · ' + (rc.path || 'rclone');
+    } else {
+      setPluginBadge(rcBadge, '미설치', 'off');
+      if (rcNote) rcNote.textContent = '설치돼 있지 않습니다. Google Drive 백업·동기화에는 rclone이 필요합니다.';
+    }
+    // 🎙 whisper (faster-whisper — Pi .venv 에 일반 권한 pip 설치)
+    const wh = plugins.whisper || {};
+    const installing = wh.status === 'installing';
+    const whFailed = wh.status === 'error';
+    if (installing) setPluginBadge(whBadge, '설치 중…', 'installing');
+    else if (wh.installed) setPluginBadge(whBadge, wh.version ? '사용 가능 · ' + wh.version : '사용 가능', 'ok');
+    else if (whFailed) setPluginBadge(whBadge, '설치 실패', 'failed');
+    else setPluginBadge(whBadge, '미설치', 'off');
+    if (whBtn) {
+      whBtn.style.display = wh.installed ? 'none' : '';
+      whBtn.disabled = installing;
+      whBtn.textContent = installing ? '설치 중…' : '📦 설치';
+    }
+    if (whNote) {
+      if (installing) whNote.textContent = 'Pi의 Python(.venv)에 faster-whisper를 설치하고 있습니다. ARM64 휠을 내려받아 몇 분 걸릴 수 있어요.';
+      else if (wh.installed) whNote.textContent = 'faster-whisper' + (wh.version ? ' ' + wh.version : '') + '가 Pi의 .venv에 설치돼 있습니다.';
+      else if (whFailed) whNote.textContent = '설치에 실패했습니다. 아래 로그를 확인하고 다시 시도해 주세요.';
+      else whNote.textContent = 'Pi에서 직접 음성 전사를 하려면 faster-whisper 설치가 필요합니다. (일반 권한 .venv pip 설치 · sudo·apt 없음)';
+    }
+    if (whLog) {
+      const lines = (wh.log_tail || []).slice(-40);
+      if (installing || (whFailed && lines.length)) {
+        whLog.hidden = false;
+        whLog.textContent = lines.join('\n');
+        whLog.scrollTop = whLog.scrollHeight;
+      } else {
+        whLog.hidden = true;
+        whLog.textContent = '';
+      }
+    }
+    if (installing) schedulePluginHubPoll(3000);
+  }
+
+  function schedulePluginHubPoll(delay) {
+    if (pluginHubState.timer) clearTimeout(pluginHubState.timer);
+    pluginHubState.timer = setTimeout(loadPluginHubStatus, delay);
+  }
+
+  async function loadPluginHubStatus() {
+    pluginHubState.timer = null;
+    if (pluginHubState.polling) return;
+    pluginHubState.polling = true;
+    try {
+      const resp = await fetch('/api/plugins/status', { cache: 'no-store' });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      pluginHubState.data = data;
+      renderPluginHubStatus();
+    } catch (e) {
+      if (!pluginHubState.data) pluginHubState.data = { error: e.message || '상태 확인 실패' };
+      renderPluginHubStatus();
+    } finally {
+      pluginHubState.polling = false;
+    }
+  }
+
+  async function installWhisperEngine() {
+    const cur = (pluginHubState.data && pluginHubState.data.plugins && pluginHubState.data.plugins.whisper) || {};
+    if (cur.status === 'installing') return;
+    const ok = confirm('라즈베리파이 .venv에 faster-whisper(음성 인식 엔진)를 설치합니다.\n\n· 일반 권한 pip 설치 — sudo·apt 없음\n· ARM64 휠을 내려받아 몇 분 걸릴 수 있습니다\n· 설치 중에는 Pi의 다른 작업이 느려질 수 있습니다\n\n계속할까요?');
+    if (!ok) return;
+    const btn = document.getElementById('pluginWhisperInstallBtn');
+    if (btn) btn.disabled = true;
+    try {
+      const { resp, data } = await adminSend('/api/plugins/whisper/install', { method: 'POST' }, 'whisper를 설치하려면 관리자 로그인이 필요합니다.');
+      if (!resp.ok) throw new Error(data.error || resp.status);
+      if (!pluginHubState.data || !pluginHubState.data.plugins) pluginHubState.data = { plugins: {} };
+      if (data.whisper) pluginHubState.data.plugins.whisper = data.whisper;
+      if (data.status === 'installed' && pluginHubState.data.plugins.whisper) pluginHubState.data.plugins.whisper.installed = true;
+      renderPluginHubStatus();
+      if (data.status === 'installing') schedulePluginHubPoll(3000);
+    } catch (e) {
+      alert('❌ ' + e.message);
+      if (btn) btn.disabled = false;
     }
   }
 

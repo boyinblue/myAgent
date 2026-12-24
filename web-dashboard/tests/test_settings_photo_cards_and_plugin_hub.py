@@ -8,8 +8,9 @@
   - 기존 ontoggle 패널은 설정 탭 진입(switchTab('settings')) 시 정상 로드되도록 연결됐습니다.
   - 사진 탭에는 작은 바로가기 `⚙️ 설정에서 관리 →` 하나만 남았습니다.
 - `👥 얼굴 인식 로컬 엔진 (Pi · buffalo_l)` 카드는 `🧩 플러그인 · 엔진 설치` 허브 카드의 첫 `.plugin-item`
-  으로 개편됐고, 기존 #settingsFaceLocal* id·API 를 그대로 재사용합니다. 아직 설치 API가 없는 항목
-  (ffmpeg · rclone · whisper)은 가짜 설치 버튼 없이 읽기 전용 "설치 관리 준비 중" 자리만 잡았습니다.
+  으로 개편됐고, 기존 #settingsFaceLocal* id·API 를 그대로 재사용합니다.
+- ffmpeg · rclone 은 시스템 패키지라 실제 상태·버전 배지를 보여 주는 읽기 전용 항목(설치 버튼 없음)이고,
+  whisper(faster-whisper)만 Pi .venv 에 일반 권한으로 설치하는 버튼과 상태·로그 표시를 가집니다.
 - 비관리자 HTML 에는 어느 것도 노출되지 않습니다 ({% if is_admin_user %} 격리 유지).
 
 실행: cd web-dashboard && python3 -m unittest discover -s tests -p 'test_settings_photo_cards_and_plugin_hub.py' -v
@@ -206,7 +207,7 @@ class PluginInstallHubCardTest(unittest.TestCase):
 
     def test_first_plugin_item_reuses_settings_face_local_ids_and_api(self):
         card = self._plugin_card()
-        self.assertEqual(card.count('class="plugin-item"'), 1)   # 설치 가능한 항목은 아직 얼굴 엔진 하나
+        self.assertEqual(card.count('class="plugin-item"'), 4)   # 허브 항목 4개 모두 실제 상태를 표시합니다
         li_start = card.rfind('<li', 0, card.index('id="pluginItemFaceLocal"'))
         first = card[li_start:card.index('id="pluginItemFfmpeg"')]
         self.assertIn('class="plugin-item"', first)
@@ -224,30 +225,67 @@ class PluginInstallHubCardTest(unittest.TestCase):
                            "settingsFaceLocalBadge", "settingsFaceLocalInstallBtn"):
             self.assertIn(element_id, targets, element_id)
 
-    def test_future_plugin_items_are_read_only_placeholders_without_fake_buttons(self):
+    def test_ffmpeg_and_rclone_items_show_real_status_without_install_button(self):
         card = self._plugin_card()
-        for item_id, label in (("pluginItemFfmpeg", "ffmpeg"), ("pluginItemRclone", "rclone"),
-                               ("pluginItemWhisper", "whisper")):
+        for item_id, label, badge_id, note_id in (
+            ("pluginItemFfmpeg", "ffmpeg", "pluginFfmpegBadge", "pluginFfmpegNote"),
+            ("pluginItemRclone", "rclone", "pluginRcloneBadge", "pluginRcloneNote"),
+        ):
             self.assertEqual(card.count(f'id="{item_id}"'), 1, item_id)
             i = card.rfind('<li', 0, card.index(f'id="{item_id}"'))
             j = card.index("</li>", i)
             item_html = card[i:j]
-            self.assertIn("plugin-item-soon", item_html)
-            self.assertIn("준비 중", item_html)
-            self.assertIn("설치 관리 준비 중", item_html)
+            self.assertIn('class="plugin-item"', item_html)
+            self.assertNotIn("plugin-item-soon", item_html)
+            self.assertNotIn("준비 중", item_html)
             self.assertIn(label, item_html)
-            self.assertNotIn("<button", item_html, f"{item_id} 에 가짜 설치 버튼이 있습니다")
+            self.assertIn(f'id="{badge_id}"', item_html, badge_id)
+            self.assertIn(f'id="{note_id}"', item_html, note_id)
+            self.assertIn("확인 중…", item_html)
+            self.assertNotIn("<button", item_html, f"{item_id} 는 시스템 패키지라 설치 버튼이 없어야 합니다")
             self.assertNotIn("onclick=", item_html, item_id)
+
+    def test_whisper_item_has_install_button_status_and_log(self):
+        card = self._plugin_card()
+        i = card.rfind('<li', 0, card.index('id="pluginItemWhisper"'))
+        item_html = card[i:card.index("</li>", i)]
+        self.assertIn('class="plugin-item"', item_html)
+        self.assertNotIn("plugin-item-soon", item_html)
+        for needle in ('id="pluginWhisperBadge"', 'id="pluginWhisperNote"', 'id="pluginWhisperLog"',
+                       'id="pluginWhisperInstallBtn"', "installWhisperEngine()", "📦 설치"):
+            self.assertIn(needle, item_html, needle)
+        # 상태·설치 API 와 폴링·실패 로그 표시 로직
+        for token in ("/api/plugins/status", "/api/plugins/whisper/install", "loadPluginHubStatus()",
+                      "installWhisperEngine()", "renderPluginHubStatus()", "schedulePluginHubPoll(3000)",
+                      "'미설치'", "'설치 중…'", "'사용 가능", "'설치 실패'", "'확인 실패'", "confirm(", "log_tail"):
+            self.assertIn(token, TEMPLATE, f"스크립트에 {token!r} 가 없습니다")
+        # 설정 탭에 들어가거나 카드를 열 때 상태를 불러옵니다
+        switch_fn = _fn("switchTab")
+        settings_branch = re.search(r"else if \(tabName === 'settings'\) \{(.*?)\n    \}", switch_fn, flags=re.S)
+        self.assertIsNotNone(settings_branch)
+        self.assertIn("loadPluginHubStatus();", settings_branch.group(1))
+        self.assertIn("if (cardId === 'settingsCardPlugins') loadPluginHubStatus();", _fn("openSettingsDetail"))
+
+    def test_plugin_hub_hint_describes_real_behavior(self):
+        card = self._plugin_card()
+        self.assertIn("ffmpeg · rclone 은 시스템 패키지라 설치 상태·버전만 표시", card)
+        self.assertIn("일반 권한으로 설치", card)
+        self.assertIn("sudo · apt 미사용", card)
+        # 준비 중 자리표시 전용 스타일은 더 이상 남아 있지 않습니다
+        self.assertNotIn("plugin-item-soon", TEMPLATE)
 
     def test_plugin_hub_is_admin_only_in_rendered_html(self):
         admin_body = _render_body(True)
         for needle in ('id="settingsCardPlugins"', "🧩 플러그인 · 엔진 설치", 'id="settingsFaceLocalBadge"',
-                       'id="settingsFaceLocalInstallBtn"', "plugin-item-soon",
-                       'id="pluginItemFfmpeg"', 'id="pluginItemRclone"', 'id="pluginItemWhisper"'):
+                       'id="settingsFaceLocalInstallBtn"',
+                       'id="pluginItemFfmpeg"', 'id="pluginItemRclone"', 'id="pluginItemWhisper"',
+                       'id="pluginFfmpegBadge"', 'id="pluginRcloneBadge"', 'id="pluginWhisperBadge"',
+                       'id="pluginWhisperInstallBtn"', 'id="pluginWhisperLog"'):
             self.assertIn(needle, admin_body, needle)
         non_admin_body = _render_body(False)
         for needle in ('id="settingsCardPlugins"', "🧩 플러그인", 'id="settingsFaceLocalBadge"',
-                       'id="settingsFaceLocalInstallBtn"', "plugin-item", "pluginItemFfmpeg"):
+                       'id="settingsFaceLocalInstallBtn"', "plugin-item", "pluginItemFfmpeg",
+                       'id="pluginWhisperInstallBtn"', 'id="pluginFfmpegBadge"'):
             self.assertNotIn(needle, non_admin_body, needle)
 
 
