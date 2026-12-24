@@ -166,7 +166,10 @@ final class CleanupModel: ObservableObject {
     enum Segment: String, CaseIterable, Identifiable {
         case duplicates = "중복·유사"
         case bursts = "연속 사진"
+        case screenshots = "스크린샷"
+        case documents = "문서"
         var id: String { rawValue }
+        var isPicker: Bool { self == .screenshots || self == .documents }
     }
 
     @Published var segment: Segment = .duplicates
@@ -178,12 +181,42 @@ final class CleanupModel: ObservableObject {
     @Published var groups: [CleanupGroup] = []
     @Published var keepers: [String: String] = [:]
 
+    // MARK: 스크린샷 · 문서 — 기기 안에서만 찾기 (서버·네트워크 사용 없음)
+    @Published var screenshotAssets: [PHAsset] = []
+    @Published var screenshotSelection: Set<String> = []
+    @Published var documentItems: [CleanupPickItem] = []
+    @Published var documentSelection: Set<String> = []
+    @Published var isDocumentScanning = false
+    @Published var documentScanned = 0
+    @Published var documentTotal = 0
+    @Published var documentScanCompleted = false
+    @Published var documentSkippedCloud = 0
+    @Published var excludeScreenshotsFromDocuments: Bool =
+        UserDefaults.standard.object(forKey: "cleanup.documents.excludeScreenshots") as? Bool ?? true
+    @Published var isBatchDeleting = false
+    @Published var batchMessage = ""
+    @Published var batchError: String?
+
     private var scanned = false
+    private var screenshotLoaded = false
+    private var documentStopRequested = false
+    private var documentHitById: [String: CleanupPickItem] = [:]
+    private var deletedAssetIds = Set<String>()
+    private var ocrCache: [String: DocumentOCRRecord] = [:]
+    private var ocrCacheLoaded = false
     private static let burstGap: TimeInterval = 2.0
     private static let maxGIF = 60
 
     var duplicateGroups: [CleanupGroup] { groups.filter { $0.kind != .burst } }
     var burstGroups: [CleanupGroup] { groups.filter { $0.kind == .burst } }
+
+    var allScreenshotsSelected: Bool {
+        !screenshotAssets.isEmpty && screenshotAssets.allSatisfy { screenshotSelection.contains($0.localIdentifier) }
+    }
+
+    var allDocumentsSelected: Bool {
+        !documentItems.isEmpty && documentItems.allSatisfy { documentSelection.contains($0.id) }
+    }
 
     func scanIfNeeded() async {
         guard !scanned else { return }
@@ -430,6 +463,286 @@ final class CleanupModel: ObservableObject {
         keepers[group.id] = id
     }
 
+    // MARK: 스크린샷 · 문서 (기기 안에서만)
+
+    /// 세그먼트를 바꿀 때 필요한 목록을 준비합니다 (스크린샷: 즉시 조회, 문서: 캐시 먼저 + 점진 스캔).
+    func segmentChanged(to segment: Segment, force: Bool = false) {
+        if force { screenshotLoaded = false }
+        batchMessage = ""
+        batchError = nil
+        switch segment {
+        case .screenshots:
+            loadScreenshotsIfNeeded()
+        case .documents:
+            if !isDocumentScanning && !documentScanCompleted {
+                Task { await startDocumentScan() }
+            }
+        default:
+            break
+        }
+    }
+
+    /// 지금 세그먼트에 맞는 새로고침 (툴바 ‘다시 찾기’ · 당겨서 새로고침)
+    func refreshCurrent() async {
+        switch segment {
+        case .duplicates, .bursts:
+            await scan()
+        case .screenshots:
+            reloadScreenshots()
+        case .documents:
+            await startDocumentScan()
+        }
+    }
+
+    // MARK: 스크린샷 — PHAsset.mediaSubtypes(.photoScreenshot) 즉시 조회
+
+    func loadScreenshotsIfNeeded() {
+        guard !screenshotLoaded else { return }
+        reloadScreenshots()
+    }
+
+    func reloadScreenshots() {
+        guard Uploader.shared.isAuthorized else { return }
+        let options = PHFetchOptions()
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+        options.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
+        let result = PHAsset.fetchAssets(with: options)
+        var list: [PHAsset] = []
+        result.enumerateObjects { asset, _, _ in
+            if Self.isScreenshot(asset) { list.append(asset) }
+        }
+        screenshotAssets = list
+        screenshotSelection = screenshotSelection.intersection(Set(list.map { $0.localIdentifier }))
+        screenshotLoaded = true
+    }
+
+    func toggleScreenshotSelection(_ id: String) {
+        if screenshotSelection.contains(id) {
+            screenshotSelection.remove(id)
+        } else {
+            screenshotSelection.insert(id)
+        }
+    }
+
+    func toggleSelectAllScreenshots() {
+        if allScreenshotsSelected {
+            screenshotSelection.removeAll()
+        } else {
+            screenshotSelection = Set(screenshotAssets.map { $0.localIdentifier })
+        }
+    }
+
+    func toggleDocumentSelection(_ id: String) {
+        if documentSelection.contains(id) {
+            documentSelection.remove(id)
+        } else {
+            documentSelection.insert(id)
+        }
+    }
+
+    func toggleSelectAllDocuments() {
+        if allDocumentsSelected {
+            documentSelection.removeAll()
+        } else {
+            documentSelection = Set(documentItems.map { $0.id })
+        }
+    }
+
+    // MARK: 문서 — 온디바이스 Vision OCR 점진 스캔 · 캐시
+
+    func setExcludeScreenshots(_ exclude: Bool) {
+        guard excludeScreenshotsFromDocuments != exclude else { return }
+        excludeScreenshotsFromDocuments = exclude
+        UserDefaults.standard.set(exclude, forKey: "cleanup.documents.excludeScreenshots")
+        rebuildDocumentItems()
+        pruneDocumentSelection()
+        batchMessage = ""
+        batchError = nil
+    }
+
+    func stopDocumentScan() {
+        documentStopRequested = true
+    }
+
+    private static func isScreenshot(_ asset: PHAsset) -> Bool {
+        asset.mediaSubtypes.contains(.photoScreenshot)
+    }
+
+    private static func sameModification(_ cached: Double, _ current: Double) -> Bool {
+        abs(cached - current) < 0.001
+    }
+
+    private static func loadImageAssetsNewestFirst() -> [PHAsset] {
+        let options = PHFetchOptions()
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+        options.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
+        let result = PHAsset.fetchAssets(with: options)
+        var list: [PHAsset] = []
+        list.reserveCapacity(result.count)
+        result.enumerateObjects { asset, _, _ in list.append(asset) }
+        return list
+    }
+
+    /// 캐시에 맞는 사진은 먼저 결과에 넣고, 새 사진·바뀐 사진만 하나씩 OCR 합니다.
+    func startDocumentScan() async {
+        guard !isDocumentScanning, Uploader.shared.isAuthorized else { return }
+        isDocumentScanning = true
+        documentStopRequested = false
+        documentScanCompleted = false
+        documentSkippedCloud = 0
+        batchMessage = ""
+        batchError = nil
+        defer { isDocumentScanning = false }
+
+        if !ocrCacheLoaded {
+            ocrCache = DocumentOCRStore.load()
+            ocrCacheLoaded = true
+        }
+
+        let includeScreenshots = !excludeScreenshotsFromDocuments
+        let allAssets = Self.loadImageAssetsNewestFirst()
+        let candidates = (includeScreenshots ? allAssets : allAssets.filter { !Self.isScreenshot($0) })
+            .filter { !deletedAssetIds.contains($0.localIdentifier) }
+        documentTotal = candidates.count
+        documentScanned = 0
+        documentHitById.removeAll()
+
+        var missing: [PHAsset] = []
+        missing.reserveCapacity(candidates.count)
+        for asset in candidates {
+            let id = asset.localIdentifier
+            let mod = asset.modificationDate?.timeIntervalSince1970 ?? 0
+            if let record = ocrCache[id], Self.sameModification(record.mod, mod) {
+                if record.isDocument {
+                    documentHitById[id] = CleanupPickItem(id: id, asset: asset, takenAt: asset.creationDate,
+                                                         lineCount: record.lineCount, charCount: record.charCount,
+                                                         preview: record.preview)
+                }
+                documentScanned += 1
+            } else {
+                missing.append(asset)
+            }
+        }
+        rebuildDocumentItems()
+        pruneDocumentSelection()
+        await Task.yield()
+
+        var sinceSave = 0
+        for asset in missing {
+            if documentStopRequested || Task.isCancelled { break }
+            let id = asset.localIdentifier
+            if deletedAssetIds.contains(id) {
+                documentScanned += 1
+                continue
+            }
+            let mod = asset.modificationDate?.timeIntervalSince1970 ?? 0
+            let outcome = await DocumentOCR.recognize(asset: asset)
+            switch outcome {
+            case .cloudOnly:
+                documentSkippedCloud += 1
+            case .unreadable:
+                break
+            case .recognized(let result):
+                if !deletedAssetIds.contains(id) {
+                    let record = DocumentOCRRecord(mod: mod, isDocument: result.isDocument, lineCount: result.lineCount,
+                                                   charCount: result.charCount, preview: result.preview)
+                    ocrCache[id] = record
+                    sinceSave += 1
+                    if result.isDocument {
+                        documentHitById[id] = CleanupPickItem(id: id, asset: asset, takenAt: asset.creationDate,
+                                                             lineCount: result.lineCount, charCount: result.charCount,
+                                                             preview: result.preview)
+                        rebuildDocumentItems()
+                        pruneDocumentSelection()
+                    }
+                    if sinceSave >= 20 {
+                        saveOCRCache()
+                        sinceSave = 0
+                    }
+                }
+            }
+            documentScanned += 1
+            await Task.yield()
+        }
+
+        let stoppedEarly = documentStopRequested || Task.isCancelled
+        documentStopRequested = false
+        if !stoppedEarly {
+            documentScanCompleted = true
+            let alive = Set(allAssets.map { $0.localIdentifier })
+            ocrCache = ocrCache.filter { alive.contains($0.key) }
+        }
+        saveOCRCache()
+        rebuildDocumentItems()
+        pruneDocumentSelection()
+    }
+
+    private func rebuildDocumentItems() {
+        let visible = documentHitById.values.filter { item in
+            excludeScreenshotsFromDocuments ? !Self.isScreenshot(item.asset) : true
+        }
+        documentItems = visible.sorted { lhs, rhs in
+            let ld = lhs.takenAt ?? .distantPast
+            let rd = rhs.takenAt ?? .distantPast
+            if ld != rd { return ld > rd }
+            return lhs.id < rhs.id
+        }
+    }
+
+    private func pruneDocumentSelection() {
+        let visible = Set(documentItems.map { $0.id })
+        documentSelection = documentSelection.intersection(visible)
+    }
+
+    private func saveOCRCache() {
+        guard ocrCacheLoaded else { return }
+        DocumentOCRStore.save(ocrCache)
+    }
+
+    // MARK: 스크린샷 · 문서 일괄 삭제 (최근 삭제된 항목으로)
+
+    func deleteSelectedScreenshots() async {
+        guard !isBatchDeleting else { return }
+        let ids = screenshotSelection
+        let targets = screenshotAssets.filter { ids.contains($0.localIdentifier) }
+        await batchDelete(targets)
+    }
+
+    func deleteSelectedDocuments() async {
+        guard !isBatchDeleting else { return }
+        let ids = documentSelection
+        let targets = documentItems.map { $0.asset }.filter { ids.contains($0.localIdentifier) }
+        await batchDelete(targets)
+    }
+
+    private func batchDelete(_ targets: [PHAsset]) async {
+        guard !targets.isEmpty else { return }
+        isBatchDeleting = true
+        batchMessage = ""
+        batchError = nil
+        defer { isBatchDeleting = false }
+        let removed = Set(targets.map { $0.localIdentifier })
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.deleteAssets(targets as NSArray)
+            }
+            deletedAssetIds.formUnion(removed)
+            screenshotAssets.removeAll { removed.contains($0.localIdentifier) }
+            screenshotSelection.subtract(removed)
+            for id in removed { documentHitById.removeValue(forKey: id) }
+            documentSelection.subtract(removed)
+            if ocrCacheLoaded {
+                for id in removed { ocrCache.removeValue(forKey: id) }
+            }
+            rebuildDocumentItems()
+            pruneDocumentSelection()
+            saveOCRCache()
+            batchMessage = "선택한 \(targets.count)장을 최근 삭제된 항목으로 옮겼습니다."
+        } catch {
+            batchError = "삭제하지 못했습니다: \(error.localizedDescription)"
+        }
+    }
+
     // MARK: 확인 · 실행
 
     func confirmation(for group: CleanupGroup) -> CleanupConfirm {
@@ -596,7 +909,7 @@ struct CleanupView: View {
         NavigationStack {
             Group {
                 if uploader.isAuthorized {
-                    listContent
+                    authorizedContent
                 } else {
                     permissionContent
                 }
@@ -605,11 +918,11 @@ struct CleanupView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        Task { await model.scan() }
+                        Task { await model.refreshCurrent() }
                     } label: {
                         Label("다시 찾기", systemImage: "arrow.clockwise")
                     }
-                    .disabled(!uploader.isAuthorized || model.isScanning)
+                    .disabled(!uploader.isAuthorized || model.isScanning || model.isDocumentScanning || model.isBatchDeleting)
                 }
             }
             .alert(item: $confirm) { item in
@@ -620,27 +933,52 @@ struct CleanupView: View {
                       secondaryButton: .cancel(Text("취소")))
             }
             .onAppear {
-                if uploader.isAuthorized { Task { await model.scanIfNeeded() } }
+                if uploader.isAuthorized {
+                    model.segmentChanged(to: model.segment)
+                    Task { await model.scanIfNeeded() }
+                }
             }
             .onChange(of: uploader.authorization) { _, newValue in
                 if newValue == .authorized || newValue == .limited {
                     Task { await model.scan() }
+                    model.segmentChanged(to: model.segment, force: true)
                 }
+            }
+            .onChange(of: model.segment) { _, newValue in
+                model.segmentChanged(to: newValue)
             }
         }
     }
 
+    /// 권한이 있으면 늘 위쪽에 구분 선택을 두고, 세그먼트에 따라 화면을 바꿉니다.
+    private var authorizedContent: some View {
+        VStack(spacing: 0) {
+            segmentPicker
+            if model.segment == .screenshots {
+                ScreenshotCleanupView(model: model)
+            } else if model.segment == .documents {
+                DocumentCleanupView(model: model)
+            } else {
+                listContent
+            }
+        }
+        .background(Color(.systemGroupedBackground))
+    }
+
+    private var segmentPicker: some View {
+        Picker("구분", selection: $model.segment) {
+            ForEach(CleanupModel.Segment.allCases) { segment in
+                Text(segment.rawValue).tag(segment)
+            }
+        }
+        .pickerStyle(.segmented)
+        .padding(.horizontal, 16)
+        .padding(.top, 4)
+        .padding(.bottom, 8)
+    }
+
     private var listContent: some View {
         List {
-            Section {
-                Picker("구분", selection: $model.segment) {
-                    ForEach(CleanupModel.Segment.allCases) { segment in
-                        Text(segment.rawValue).tag(segment)
-                    }
-                }
-                .pickerStyle(.segmented)
-            }
-
             if model.isScanning {
                 Section {
                     HStack(spacing: 10) {
