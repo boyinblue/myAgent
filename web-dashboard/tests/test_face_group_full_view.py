@@ -477,8 +477,8 @@ class FaceGroupTemplateTest(unittest.TestCase):
         self.assertIn("`/api/faces/${fid}/exclude`", excl)
         self.assertIn("faceGroup.faces = faceGroup.faces.filter((f) => Number(f.face_id) !== fid)", excl)
         self.assertIn("renderFaceGroupModal()", excl)
-        self.assertIn("loadFaceClusters()", excl)
-        self.assertIn("loadFacePeople()", excl)
+        self.assertIn("loadFaceClusters(true)", excl)
+        self.assertIn("loadFacePeople(true)", excl)
         self.assertIn("loadFaceStatus()", excl)
         # 뷰어 확대 모달의 '이 그룹에서 빼기' 도 같은 제외(exclude) 규칙을 씁니다
         self.assertIn("facePreviewAction('exclude'", self._fn("facePreviewUnassign"))

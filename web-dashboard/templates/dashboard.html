@@ -14452,18 +14452,73 @@
     </div>`;
   }
 
-  async function loadFaceClusters() {
+  // ---- 정정(제외·이름 변경 등) 뒤 새로 불러오기: 보던 순서 그대로 ----
+  // 서버는 사진 많은 순으로 돌려주므로 그대로 다시 그리면 장수가 바뀐 카드가 다른 자리로 튑니다.
+  // keepOrder=true 이면 화면의 카드 순서를 지키고 바뀐 카드만 고칩니다. (🔄 새로고침·스캔·자동 묶기는 다시 정렬)
+  const FACE_CLUSTER_LIMIT = 40;
+
+  function faceCardIds(el, selector, attr) {
+    return [...el.querySelectorAll(selector)].map((c) => Number(c.dataset[attr]));
+  }
+
+  // 화면에 있던 id 는 그 순서대로 앞에, 새로 온 것은 서버 순서대로 뒤에 붙입니다 (max 를 넘겨 새로 붙이지는 않음)
+  function faceKeepOrder(ids, next, idOf, max = Infinity) {
+    const byId = new Map(next.map((x) => [idOf(x), x]));
+    const kept = ids.filter((id) => byId.has(id)).map((id) => byId.get(id));
+    const seen = new Set(ids);
+    const fresh = next.filter((x) => !seen.has(idOf(x)));
+    return kept.concat(fresh.slice(0, Math.max(0, max - kept.length)));
+  }
+
+  // 사라진 카드는 빼고, 내용이 바뀐 카드만 제자리에서 바꾸고, 새 카드는 끝에 붙입니다 (입력 중이던 이름은 유지)
+  function facePatchCards(el, selector, attr, prev, next, idOf, htmlOf) {
+    const before = new Map(prev.map((x) => [idOf(x), htmlOf(x)]));
+    const cards = new Map([...el.querySelectorAll(selector)].map((c) => [Number(c.dataset[attr]), c]));
+    next.forEach((x) => {
+      const id = idOf(x);
+      const html = htmlOf(x);
+      const card = cards.get(id);
+      cards.delete(id);
+      if (!card) { el.insertAdjacentHTML('beforeend', html); return; }
+      if (before.get(id) === html) return;
+      const oldInput = card.querySelector('input');
+      const typed = oldInput ? oldInput.value : '';
+      const focused = !!oldInput && document.activeElement === oldInput;
+      card.outerHTML = html;
+      if (!typed && !focused) return;
+      const input = el.querySelector(`${selector}[data-${attr}="${id}"] input`);
+      if (!input) return;
+      input.value = typed;
+      if (focused) input.focus({ preventScroll: true });
+    });
+    cards.forEach((card) => card.remove());
+  }
+
+  async function loadFaceClusters(keepOrder = false) {
     const el = document.getElementById('photoFaceClusters');
     if (!el) return;
-    el.innerHTML = '<p class="photo-faces-empty">불러오는 중…</p>';
+    const token = faceState.clustersToken = (faceState.clustersToken || 0) + 1;
+    const keep = keepOrder ? faceCardIds(el, '.photo-faces-card', 'cluster') : [];
+    if (!keep.length) el.innerHTML = '<p class="photo-faces-empty">불러오는 중…</p>';
     try {
-      const resp = await fetch('/api/faces/clusters?limit=40&min_size=1', { cache: 'no-store' });
+      const resp = await fetch(`/api/faces/clusters?limit=${FACE_CLUSTER_LIMIT}&min_size=1${keep.length ? `&keep=${keep.join(',')}` : ''}`, { cache: 'no-store' });
       const data = await readApiJson(resp);
+      if (token !== faceState.clustersToken) return;   // 더 늦게 보낸 요청이 있으면 옛 응답은 버립니다
       if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-      faceState.clusters = data.clusters || [];
+      const next = data.clusters || [];
+      const idOf = (c) => Number(c.cluster_id);
+      const ids = keep.length ? faceCardIds(el, '.photo-faces-card', 'cluster') : [];
+      const prev = faceState.clusters || [];
+      faceState.clusters = ids.length ? faceKeepOrder(ids, next, idOf, FACE_CLUSTER_LIMIT) : next;
       faceState.clustersLoaded = true;
-      renderFaceClusters();
+      if (ids.length && faceState.clusters.length) {
+        facePatchCards(el, '.photo-faces-card', 'cluster', prev, faceState.clusters, idOf, faceClusterCardHtml);
+        faceUpdateClusterMeta();
+      } else {
+        renderFaceClusters();
+      }
     } catch (e) {
+      if (token !== faceState.clustersToken) return;
       el.innerHTML = `<p class="photo-faces-empty" style="color:var(--danger);">불러오지 못했습니다: ${escapeHtml(e.message)}</p>`;
     }
   }
@@ -14525,22 +14580,41 @@
     </div>`;
   }
 
-  async function loadFacePeople() {
+  async function loadFacePeople(keepOrder = false) {
     const el = document.getElementById('photoFacePeople');
     if (!el) return;
-    el.innerHTML = '<p class="photo-faces-empty">불러오는 중…</p>';
+    const token = faceState.peopleToken = (faceState.peopleToken || 0) + 1;
+    const keep = keepOrder && faceCardIds(el, '.photo-faces-person', 'person').length > 0;
+    if (!keep) el.innerHTML = '<p class="photo-faces-empty">불러오는 중…</p>';
     try {
       const resp = await fetch('/api/faces/people', { cache: 'no-store' });
       const data = await readApiJson(resp);
+      if (token !== faceState.peopleToken) return;
       if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-      faceState.people = data.people || [];
+      const next = data.people || [];
+      const idOf = (p) => Number(p.id != null ? p.id : p.person_id);
+      const ids = keep ? faceCardIds(el, '.photo-faces-person', 'person') : [];
+      const prev = faceState.people || [];
+      faceState.people = ids.length ? faceKeepOrder(ids, next, idOf) : next;
       faceState.hiddenPeople = data.hidden || [];
       faceState.noLabelPeople = data.no_label || [];
       faceState.peopleLoaded = true;
-      renderFacePeople();
+      if (ids.length && faceState.people.length) {
+        facePatchCards(el, '.photo-faces-person', 'person', prev, faceState.people, idOf, facePersonCardHtml);
+        renderFacePeopleAsides();
+        faceUpdatePeopleMeta();
+      } else {
+        renderFacePeople();
+      }
     } catch (e) {
+      if (token !== faceState.peopleToken) return;
       el.innerHTML = `<p class="photo-faces-empty" style="color:var(--danger);">불러오지 못했습니다: ${escapeHtml(e.message)}</p>`;
     }
+  }
+
+  function renderFacePeopleAsides() {
+    renderFaceAside('photoFaceHidden', faceState.hiddenPeople || [], 'setFacePersonHidden', '👁 숨김 해제');
+    renderFaceAside('photoFaceNoLabel', faceState.noLabelPeople || [], 'setFacePersonNoLabel', '↩ 되돌리기');
   }
 
   function renderFacePeople() {
@@ -14548,8 +14622,7 @@
     const meta = document.getElementById('photoFacePeopleMeta');
     if (!el) return;
     const list = faceState.people || [];
-    renderFaceAside('photoFaceHidden', faceState.hiddenPeople || [], 'setFacePersonHidden', '👁 숨김 해제');
-    renderFaceAside('photoFaceNoLabel', faceState.noLabelPeople || [], 'setFacePersonNoLabel', '↩ 되돌리기');
+    renderFacePeopleAsides();
     if (meta) meta.textContent = list.length ? `${list.length}명` : '';
     if (!list.length) {
       el.innerHTML = facePeopleEmptyHtml();
@@ -14933,7 +15006,7 @@
         body: JSON.stringify({ name }),
       }, '사람 이름을 바꾸려면 관리자 로그인이 필요합니다.');
       if (!resp.ok) throw new Error(data.error || resp.status);
-      await Promise.all([loadFaceStatus(), loadFacePeople(), loadFaceClusters()]);
+      await Promise.all([loadFaceStatus(), loadFacePeople(true), loadFaceClusters(true)]);
       loadPhotoFacets();
       if (photoState.initialized) reloadPhotos();
     } catch (e) {
@@ -14949,7 +15022,7 @@
       const { resp, data } = await adminSend(`/api/faces/people/${pid}`, { method: 'DELETE' },
         '사람을 삭제하려면 관리자 로그인이 필요합니다.');
       if (!resp.ok) throw new Error(data.error || resp.status);
-      await Promise.all([loadFaceStatus(), loadFaceClusters(), loadFacePeople()]);
+      await Promise.all([loadFaceStatus(), loadFaceClusters(true), loadFacePeople(true)]);
       loadPhotoFacets();
       if (photoState.initialized) reloadPhotos();
     } catch (e) {
@@ -15303,7 +15376,7 @@
         faceApplyPreviewAction(pKind, pGid, face, remaining, kind, data || {});
       } else {
         // 큰 그룹(500개 초과) 등으로 남은 장수를 셀 수 없을 때만 기존처럼 새로 불러옵니다
-        await Promise.all([loadFaceStatus(), loadFaceClusters(), loadFacePeople()]);
+        await Promise.all([loadFaceStatus(), loadFaceClusters(true), loadFacePeople(true)]);
         if (kind === 'unassign' || kind === 'exclude' || kind === 'ignore' || kind === 'move') reloadFaceGroupIfOpen();
         loadPhotoFacets();
         if (photoState.initialized) reloadPhotos();
@@ -15689,7 +15762,7 @@
       }
       const status = document.getElementById('faceGroupStatus');
       if (status && modal && modal.style.display !== 'none') status.textContent = '이 그룹에서 제외했어요.';
-      await Promise.all([loadFaceStatus(), loadFaceClusters(), loadFacePeople()]);
+      await Promise.all([loadFaceStatus(), loadFaceClusters(true), loadFacePeople(true)]);
       loadPhotoFacets();
       if (photoState.initialized) reloadPhotos();
     } catch (e) {

@@ -789,6 +789,9 @@ def api_faces_clusters():
     except (TypeError, ValueError):
         min_size = 1
     min_size = max(min_size, 1)
+    # keep=<id,id,…>: 화면에 이미 떠 있는 그룹 — 장수가 줄어 상위 limit 밖으로 밀려도 함께 돌려줍니다
+    keep = [int(x) for x in str(request.args.get("keep") or "").split(",")
+            if x.strip().isascii() and x.strip().isdigit() and len(x.strip()) <= 18][:CLUSTERS_MAX_LIMIT]
     conn, _ = _db()
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
@@ -802,6 +805,16 @@ def api_faces_clusters():
                HAVING COUNT(DISTINCT sha256) >= ?
                ORDER BY photo_count DESC, face_count DESC, cluster_id ASC
                LIMIT ?""", (min_size, limit)).fetchall()
+        have = {int(r["cluster_id"]) for r in rows}
+        missing = [cid for cid in dict.fromkeys(keep) if cid not in have]
+        if missing:
+            rows += conn.execute(
+                f"""SELECT cluster_id, COUNT(*) AS face_count, COUNT(DISTINCT sha256) AS photo_count
+                   FROM photo_faces
+                   WHERE person_id IS NULL AND cluster_id IN ({",".join("?" * len(missing))})
+                     AND COALESCE(ignored, 0) = 0 AND {pf.no_label_sql('photo_faces')}
+                   GROUP BY cluster_id
+                   ORDER BY photo_count DESC, face_count DESC, cluster_id ASC""", missing).fetchall()
         clusters = []
         for row in rows:
             cid = int(row["cluster_id"])

@@ -131,7 +131,7 @@ class FaceAssignInplaceTemplateTest(unittest.TestCase):
         self.assertIn("if (wasComplete)", body)
         self.assertIn("facePreview.total = remaining.length;", body)
         # 새로 불러오기는 큰 그룹(완전 목록을 못 받은 경우) 폴백에만 남아 있습니다
-        self.assertIn("await Promise.all([loadFaceStatus(), loadFaceClusters(), loadFacePeople()]);", body)
+        self.assertIn("await Promise.all([loadFaceStatus(), loadFaceClusters(true), loadFacePeople(true)]);", body)
         self.assertLess(body.index("faceApplyPreviewAction(pKind"), body.index("await Promise.all([loadFaceStatus()"))
         for name in ("faceApplyPreviewAction", "faceRemoveFaceFromGroupModal"):
             src = _fn(name)
@@ -147,7 +147,7 @@ class FaceAssignInplaceTemplateTest(unittest.TestCase):
         self.assertIn("facePreview.total = Number(data.total != null ? data.total : facePreview.faces.length) || 0;", TEMPLATE)
         # 그룹 전체 보기 모달(excludeFaceFromGroup)은 기존 동작 그대로 (test_face_group_full_view 가 지킵니다)
         excl = _fn("excludeFaceFromGroup")
-        for needle in ("loadFaceStatus()", "loadFaceClusters()", "loadFacePeople()"):
+        for needle in ("loadFaceStatus()", "loadFaceClusters(true)", "loadFacePeople(true)"):
             self.assertIn(needle, excl)
 
     def test_main_script_passes_esprima(self):
