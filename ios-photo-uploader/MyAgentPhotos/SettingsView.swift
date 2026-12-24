@@ -117,16 +117,7 @@ struct SettingsView: View {
                     Text("끄면 와이파이에서만 보냅니다. 개인용 핫스팟과 저데이터 모드의 와이파이도 데이터로 봅니다. 집 밖에서 외부(ngrok) 주소로 올리려면 이 항목을 켜세요.")
                 }
 
-                Section {
-                    Toggle("전송 중 화면 켜 두기", isOn: $settings.keepScreenOn)
-                        .onChange(of: settings.keepScreenOn) { _, _ in
-                            uploader.refreshIdleTimer()
-                        }
-                } header: {
-                    Text("화면")
-                } footer: {
-                    Text("사진 전송이 실제로 진행되는 동안 화면이 자동으로 꺼지지 않게 합니다. 끄면 화면 잠금 시 사진 내보내기가 멈출 수 있어요.")
-                }
+                screenSection
 
                 Section {
                     TextField("기기 이름", text: $settings.deviceName)
@@ -205,50 +196,7 @@ struct SettingsView: View {
                     Text("이미 서버에 올라간 사진의 내용(SHA-256)과 아이폰 원래 파일 이름만 보내서, 서버에 IMG_1234.JPG 같은 기본 이름으로 저장된 파일을 원래 이름으로 바꿉니다. 사진을 다시 올리지 않습니다. 장소·내용을 붙인 이름(IMG_6861_지스타치킨.JPG 등)은 그대로 두고, 같은 이름이 있으면 덮어쓰지 않습니다. 사진이 많으면 시간이 걸릴 수 있어요 (진행률 표시·취소 가능).")
                 }
 
-                Section {
-                    LabeledContent("전송 완료로 기록된 사진", value: "\(uploader.uploadedCount)개")
-                    LabeledContent("기기 ID") {
-                        Text(settings.deviceId).font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
-                    }
-                    Button {
-                        Task { await uploader.resyncWithServer() }
-                    } label: {
-                        HStack {
-                            Label("서버 기록과 다시 맞추기", systemImage: "arrow.triangle.2.circlepath")
-                            if uploader.recordSyncMode == .resync { Spacer(); ProgressView() }
-                        }
-                    }
-                    .disabled(uploader.recordSyncRunning)
-                    Button(role: .destructive) {
-                        showResetRecordsAlert = true
-                    } label: {
-                        HStack {
-                            Label("로컬 기록 초기화 후 다시 맞추기", systemImage: "trash")
-                            if uploader.recordSyncMode == .reset { Spacer(); ProgressView() }
-                        }
-                    }
-                    .disabled(uploader.recordSyncRunning)
-                    .alert("로컬 기록을 초기화할까요?", isPresented: $showResetRecordsAlert) {
-                        Button("초기화 후 다시 맞추기", role: .destructive) {
-                            Task { await uploader.resetLocalRecordsAndResync() }
-                        }
-                        Button("취소", role: .cancel) {}
-                    } message: {
-                        Text("이 아이폰에 저장된 ‘전송 완료’ 기록을 모두 비운 뒤, 서버가 이 기기에서 받은 기록을 다시 받아 채웁니다. 기기 ID·서버 주소·토큰은 그대로 두며 사진을 다시 올리지는 않습니다.")
-                    }
-                    if uploader.recordSyncRunning {
-                        Text(uploader.recordSyncStatus.isEmpty ? "서버에 연결하는 중…" : uploader.recordSyncStatus)
-                            .font(.footnote).foregroundStyle(.secondary)
-                    } else if let error = uploader.recordSyncError {
-                        Text(error).font(.footnote).foregroundStyle(.red)
-                    } else if !uploader.recordSyncStatus.isEmpty {
-                        Text(uploader.recordSyncStatus).font(.footnote).foregroundStyle(.secondary)
-                    }
-                } header: {
-                    Text("기록")
-                } footer: {
-                    Text("‘서버 기록과 다시 맞추기’는 아직 기록되지 않은 사진 중 서버가 이미 받은 사진을 확인해 기록에 더합니다. ‘로컬 기록 초기화 후 다시 맞추기’는 이 아이폰의 전송 기록을 완전히 비운 뒤 서버 기록으로 다시 채웁니다. 기기 ID·서버 주소·토큰은 유지됩니다.")
-                }
+                recordsSection
             }
             .navigationTitle("설정")
             .navigationBarTitleDisplayMode(.inline)
@@ -280,6 +228,80 @@ struct SettingsView: View {
             return "App Group: 연결됨 (\(name))"
         }
         return "App Group: 없음 (Sideloadly 무료 계정 등) — 홈 화면 위젯 길게 누르기 › 위젯 편집에서 주소·토큰을 직접 입력해 주세요."
+    }
+
+    /// 설정 → 화면: 전송 중 화면 자동 잠금 방지 토글
+    private var screenSection: some View {
+        Section {
+            Toggle("전송 중 화면 켜 두기", isOn: $settings.keepScreenOn)
+                .onChange(of: settings.keepScreenOn) { _, _ in
+                    uploader.refreshIdleTimer()
+                }
+        } header: {
+            Text("화면")
+        } footer: {
+            Text("사진 전송이 실제로 진행되는 동안 화면이 자동으로 꺼지지 않게 합니다. 끄면 화면 잠금 시 사진 내보내기가 멈출 수 있어요.")
+        }
+    }
+
+    /// 설정 → 기록: 서버 기록과 다시 맞추기 · 로컬 기록 초기화 후 다시 맞추기 (진행·결과를 버튼 바로 아래에 표시)
+    private var recordsSection: some View {
+        Section {
+            LabeledContent("전송 완료로 기록된 사진", value: "\(uploader.uploadedCount)개")
+            LabeledContent("기기 ID") {
+                Text(settings.deviceId).font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+            resyncButton
+            resetRecordsButton
+            recordSyncResultText
+        } header: {
+            Text("기록")
+        } footer: {
+            Text("‘서버 기록과 다시 맞추기’는 아직 기록되지 않은 사진 중 서버가 이미 받은 사진을 확인해 기록에 더합니다. ‘로컬 기록 초기화 후 다시 맞추기’는 이 아이폰의 전송 기록을 완전히 비운 뒤 서버 기록으로 다시 채웁니다. 기기 ID·서버 주소·토큰은 유지됩니다.")
+        }
+    }
+
+    private var resyncButton: some View {
+        Button {
+            Task { await uploader.resyncWithServer() }
+        } label: {
+            HStack {
+                Label("서버 기록과 다시 맞추기", systemImage: "arrow.triangle.2.circlepath")
+                if uploader.recordSyncMode == .resync { Spacer(); ProgressView() }
+            }
+        }
+        .disabled(uploader.recordSyncRunning)
+    }
+
+    private var resetRecordsButton: some View {
+        Button(role: .destructive) {
+            showResetRecordsAlert = true
+        } label: {
+            HStack {
+                Label("로컬 기록 초기화 후 다시 맞추기", systemImage: "trash")
+                if uploader.recordSyncMode == .reset { Spacer(); ProgressView() }
+            }
+        }
+        .disabled(uploader.recordSyncRunning)
+        .alert("로컬 기록을 초기화할까요?", isPresented: $showResetRecordsAlert) {
+            Button("초기화 후 다시 맞추기", role: .destructive) {
+                Task { await uploader.resetLocalRecordsAndResync() }
+            }
+            Button("취소", role: .cancel) {}
+        } message: {
+            Text("이 아이폰에 저장된 ‘전송 완료’ 기록을 모두 비운 뒤, 서버가 이 기기에서 받은 기록을 다시 받아 채웁니다. 기기 ID·서버 주소·토큰은 그대로 두며 사진을 다시 올리지는 않습니다.")
+        }
+    }
+
+    @ViewBuilder private var recordSyncResultText: some View {
+        if uploader.recordSyncRunning {
+            Text(uploader.recordSyncStatus.isEmpty ? "서버에 연결하는 중…" : uploader.recordSyncStatus)
+                .font(.footnote).foregroundStyle(.secondary)
+        } else if let error = uploader.recordSyncError {
+            Text(error).font(.footnote).foregroundStyle(.red)
+        } else if !uploader.recordSyncStatus.isEmpty {
+            Text(uploader.recordSyncStatus).font(.footnote).foregroundStyle(.secondary)
+        }
     }
 
     private var testButton: some View {
