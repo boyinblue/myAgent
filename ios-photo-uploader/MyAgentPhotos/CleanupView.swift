@@ -538,12 +538,12 @@ final class CleanupModel: ObservableObject {
             options.resizeMode = .exact
             options.isNetworkAccessAllowed = true
             options.isSynchronous = false
-            let once = ResumeOnce(continuation)
+            let once = ResumeOnce()
             PHImageManager.default().requestImage(for: asset, targetSize: target, contentMode: .aspectFit,
                                                   options: options) { image, info in
                 let degraded = info?[PHImageResultIsDegradedKey] as? Bool ?? false
                 if degraded { return }
-                once.resume(image)
+                if once.claim() { continuation.resume(returning: image) }
             }
         }
     }
@@ -582,21 +582,6 @@ final class CleanupModel: ObservableObject {
         }
         guard CGImageDestinationFinalize(dest) else { return nil }
         return data as Data
-    }
-}
-
-/// PHImageManager 가 같은 사진을 여러 번(흐린 미리보기 → 선명한 사진) 돌려줘도 continuation 은 한 번만 재개
-private final class ResumeOnce {
-    private var continuation: CheckedContinuation<UIImage?, Never>?
-
-    init(_ continuation: CheckedContinuation<UIImage?, Never>) {
-        self.continuation = continuation
-    }
-
-    func resume(_ image: UIImage?) {
-        guard let continuation else { return }
-        self.continuation = nil
-        continuation.resume(returning: image)
     }
 }
 
