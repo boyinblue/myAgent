@@ -1184,6 +1184,12 @@
     @media (max-width: 900px) { .day-notes-grid { grid-template-columns: 1fr; gap: 12px; } }
     .copy-icon { width: 20px; height: 20px; display: block; fill: none; stroke: currentColor; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
     .photo-viewer-image img { width: 100%; height: 100%; object-fit: contain; }
+    /* ⚠️ 미리보기 없음 · 손상 사진 안내줄 (사진 뷰어) — 라이트·다크 테마 색 토큰 사용 */
+    .photo-error-notice { margin: 0 0 10px; padding: 8px 10px; border: 1px solid var(--danger-border); border-radius: 8px; background: var(--danger-soft); color: var(--danger); font-size: 12px; line-height: 1.45; word-break: break-word; }
+    /* 사진 뷰어에서 미리보기를 불러오지 못했을 때 사진 자리에 보여 주는 안내 */
+    .photo-viewer-noimg { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; z-index: 0; color: #cbd5e1; font-size: 14px; text-align: center; padding: 12px; pointer-events: none; }
+    .photo-viewer-noimg[hidden] { display: none; }
+    .photo-viewer-noimg small { font-size: 12px; opacity: 0.8; }
     /* 🔌 Disconnected 안내줄 (사진 뷰어) */
     .photo-missing-notice { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 10px; padding: 8px 10px; border: 1px solid var(--warning-border); border-radius: 8px; background: var(--warning-soft); color: var(--warning-text); font-size: 12px; line-height: 1.45; }
     .photo-viewer-info .photo-missing-notice button { padding: 3px 9px; font-size: 12px; border-radius: 8px; border: 1px solid #d97706; background: var(--warning-soft); color: var(--warning-text); font-weight: 600; cursor: pointer; }
@@ -3505,7 +3511,7 @@
           <select id="photoHas" onchange="onPhotoHasChange()" title="조건으로 거르기">
             <option value="">조건 없음</option><option value="no_tags">🏷 태그 없는 사진</option><option value="no_caption">📝 설명 없는 사진</option><option value="no_ai">🤖 AI 미분석 사진</option>
             <option value="duplicate">👯 같은 사진이 여러 곳에</option><option value="similar">🪞 비슷한 사진이 있는</option>
-            <option value="no_date">📅 날짜 없는 사진</option>{% if is_admin_user %}<option value="sensitive">🔒 민감 사진</option><option value="hidden">🙈 숨김 사진</option>{% endif %}
+            <option value="no_date">📅 날짜 없는 사진</option><option value="error">⚠️ 미리보기 없음 · 손상</option>{% if is_admin_user %}<option value="sensitive">🔒 민감 사진</option><option value="hidden">🙈 숨김 사진</option>{% endif %}
             <option value="missing">🔌 로컬에 없는 파일 (Disconnected)</option>
           </select>
           <select id="photoTag" onchange="onPhotoTagSelectChange()" title="LLM 분석 키워드 · 인물 이름"><option value="">모든 키워드</option></select>
@@ -3563,6 +3569,7 @@
       <div class="photo-viewer-body">
         <button type="button" class="photo-viewer-close" onclick="closePhotoViewer()">✕</button>
         <div class="photo-viewer-image"><img id="photoViewerImg" alt="" draggable="false">
+          <div id="photoViewerNoImg" class="photo-viewer-noimg" hidden>⚠️ 미리보기 없음<br><small>손상되었거나 읽을 수 없는 파일입니다</small></div>
           <div id="photoFaceOverlay" class="photo-face-overlay" hidden></div>
           <button type="button" class="photo-viewer-nav photo-viewer-prev" id="photoViewerPrev" onclick="event.stopPropagation(); stepPhotoViewer(-1)" aria-label="이전 사진" title="이전 사진 (←)" disabled>‹</button>
           <button type="button" class="photo-viewer-nav photo-viewer-next" id="photoViewerNext" onclick="event.stopPropagation(); stepPhotoViewer(1)" aria-label="다음 사진" title="다음 사진 (→)" disabled>›</button>
@@ -9142,6 +9149,13 @@
     if ([...el.options].some((o) => o.value === current)) el.value = current;
   }
 
+  // ⚠️ 미리보기 없음 · 손상 조건 필터 옵션에 지금 보이는 건수를 붙입니다 (facets.error_count)
+  function updatePhotoErrorOptionCount(n) {
+    const opt = document.querySelector('#photoHas option[value="error"]');
+    if (!opt) return;
+    opt.textContent = `⚠️ 미리보기 없음 · 손상${typeof n === 'number' ? ` (${n.toLocaleString()})` : ''}`;
+  }
+
   // 선택지·숫자(facets) 요청: 같은 가시성(민감·숨김 보기 여부·조건)으로 겹쳐 부르면 그 요청을 함께 기다립니다.
   // facets 응답은 연도·정렬·검색 같은 필터로는 달라지지 않으므로, 필터가 바뀔 때마다 나가는 중복 요청을 묶습니다.
   const photoFacetsInflight = {};   // 가시성 키 -> 진행 중인 요청
@@ -9171,6 +9185,7 @@
       return;
     }
     photoState.facets = data;
+    updatePhotoErrorOptionCount(data.error_count);
     document.getElementById('photoSummary').textContent =
       (data.media.length ? `매체: ${data.media.map((m) => m.label).join(', ')}` : '연결된 매체 없음') +
       (data.last_scan ? ` · 마지막 스캔 ${formatScanTime(data.last_scan)}` : '');
@@ -11260,6 +11275,14 @@
     openPhotoViewer(target);
   }
 
+  // ---------------- ⚠️ 미리보기 없음 · 손상 사진 안내 (사진 뷰어) ----------------
+  // photos.error(파일을 읽지 못한 사유)는 상세 응답의 photo_error 로 옵니다 (API 오류 "error" 와 구분)
+  function photoErrorNoticeHtml(d) {
+    const err = d && d.photo_error ? String(d.photo_error).trim() : '';
+    if (!err) return '';
+    return `<div class="photo-error-notice" id="photoViewerErrorNotice" title="${escapeHtml(err)}">⚠️ 미리보기 없음 · 손상된 사진 — ${escapeHtml(err)}</div>`;
+  }
+
   // ---------------- 🔌 사라진 파일(Disconnected) 안내 · DB 정리 (사진 뷰어 · 관리자) ----------------
   function photoMissingNoticeHtml(d) {
     const files = d.files || [];
@@ -11927,12 +11950,12 @@
     photoState.viewerTakenAt = d.taken_at || '';
     showViewerVideo(d);
     showViewerAnimation(d);
-    info.innerHTML = actions + photoMissingNoticeHtml(d) + photoTitleRowHtml(d) + photoEnhanceHtml(d) + photoNotesHtml(photoState.viewerNotes) + photoFacesBoxHtml(d) + photoAiHtml(d) + photoSubtitleHtml(d) + `<dl>
+    info.innerHTML = actions + photoErrorNoticeHtml(d) + photoMissingNoticeHtml(d) + photoTitleRowHtml(d) + photoEnhanceHtml(d) + photoNotesHtml(photoState.viewerNotes) + photoFacesBoxHtml(d) + photoAiHtml(d) + photoSubtitleHtml(d) + `<dl>
       ${takenAtRowHtml(d.id)}${d.media_type === 'video' ? row('길이', formatDuration(d.duration)) + row('코덱', d.video_codec) : ''}${row('크기', d.width && `${d.width} × ${d.height}`)}${row('파일 크기', d.size_bytes && `${(d.size_bytes / 1e6).toFixed(2)}MB`)}
       ${row('형식', d.format)}${cameraRow}${row('렌즈', d.lens_model)}
       ${row('노출', [d.exposure_time && d.exposure_time + 's', d.f_number && 'f/' + d.f_number, d.iso && 'ISO ' + d.iso, d.focal_length && d.focal_length + 'mm'].filter(Boolean).join(' · '))}
       ${row('GPS', gps)}${gps ? `<dd><a href="https://www.openstreetmap.org/?mlat=${d.gps_latitude}&mlon=${d.gps_longitude}#map=16/${d.gps_latitude}/${d.gps_longitude}" target="_blank" rel="noopener">지도에서 보기</a></dd>` : ''}
-      ${row('선명도', d.sharpness != null ? `${Math.round(d.sharpness)} (노출 클리핑 ${((d.clipped_ratio || 0) * 100).toFixed(1)}%, 밝기 ${d.brightness})` : null)}${row('SHA-256', d.sha256)}${row('pHash', d.phash)}${row('해석 오류', d.error)}
+      ${row('선명도', d.sharpness != null ? `${Math.round(d.sharpness)} (노출 클리핑 ${((d.clipped_ratio || 0) * 100).toFixed(1)}%, 밝기 ${d.brightness})` : null)}${row('SHA-256', d.sha256)}${row('pHash', d.phash)}${row('해석 오류', d.photo_error)}
       <dt>파일 위치 (${d.files.length})</dt>${d.files.map((f) => `<dd>${escapeHtml(f.media + ':' + f.rel_path)}${f.missing ? ' (사라짐)' : (f.media_connected === false ? ' (매체 연결 끊김)' : (f.exists === false ? ' (파일 없음)' : ''))}</dd>`).join('')}
     </dl>
     <details style="margin-top:10px;"><summary>EXIF 전체 (${Object.keys(d.exif || {}).length})</summary><pre style="white-space:pre-wrap;font-size:11px;">${escapeHtml(JSON.stringify(d.exif, null, 1))}</pre></details>
@@ -12327,6 +12350,7 @@
 
   function showViewerImage(id, rotation) {
     const img = document.getElementById('photoViewerImg');
+    const noImg = document.getElementById('photoViewerNoImg');
     resetViewerZoom();
     viewerZoom.id = id;
     viewerZoom.rotation = rotation;
@@ -12334,6 +12358,19 @@
     viewerZoom.sharp = false;
     const token = `${id}:${rotation}:${Date.now()}`;
     img.dataset.token = token;
+    if (noImg) noImg.hidden = true;
+    img.style.visibility = '';
+    // 미리보기를 만들지 못한 사진(손상 등)은 빈 칸 대신 안내를 보여 줍니다
+    img.onerror = () => {
+      if (img.dataset.token !== token) return;
+      img.style.visibility = 'hidden';
+      if (noImg) noImg.hidden = false;
+    };
+    img.onload = () => {
+      if (img.dataset.token !== token) return;
+      img.style.visibility = '';
+      if (noImg) noImg.hidden = true;
+    };
     img.src = photoImgUrl(id, 's', rotation);
     const big = new Image();
     big.onload = () => { if (img.dataset.token === token && !viewerZoom.sharp) img.src = big.src; };

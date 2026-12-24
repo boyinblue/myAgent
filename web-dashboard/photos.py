@@ -118,6 +118,9 @@ HIDDEN_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AN
 LIVE_FILE_SQL = "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"
 MISSING_FILE_SQL = "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 1)"
 MISSING_FILTER_VALUES = ("missing", "disconnected")
+# ⚠️ 미리보기 없음 · 손상 사진: 인덱서가 파일을 읽지 못해 photos.error 에 실패 사유를 남긴 사진
+# (NULL · 빈 문자열 · 공백만 있는 값은 오류가 없는 것으로 봅니다 — SQLite TRIM 은 기본으로 스페이스만 지우므로 탭·줄바뀜도 포함)
+ERROR_PHOTO_SQL = "TRIM(COALESCE(p.error, ''), ' ' || char(9) || char(13) || char(10)) != ''"
 ROTATION_SQL = "COALESCE((SELECT fl.rotation FROM photo_flags fl WHERE fl.sha256 = p.sha256), 0)"
 SIMILAR_FILTER_DISTANCE = 6   # '비슷한 사진 있음' 필터 기준 (비슷한 사진 화면의 기본값과 같음)
 # 최근 업데이트: 파일이 외장하드에 들어오거나 옮겨지거나 이름이 바뀐 때 (파일 ctime) 가 최근인 것부터
@@ -623,6 +626,9 @@ def _filters(ignore_year=False, conn=None, cfg=None, ignore_month=False):
             where.append(SENSITIVE_SQL)   # 권한(관리자)은 api_photos·api_photo_geo 가 먼저 확인합니다
         elif cond == "hidden":
             where.append(HIDDEN_SQL)      # 권한(관리자)은 api_photos·api_photo_neighbors·api_photo_geo·api_photo_days 가 먼저 확인합니다
+        elif cond == "error":
+            # ⚠️ 미리보기 없음 · 손상: 이미지·동영상을 읽지 못한 사진 (photos.error 에 사유가 있음)
+            where.append(ERROR_PHOTO_SQL)
         elif cond == "missing":
             # 사라진 파일 행(missing = 1)이 있거나, 매체가 연결 해제되어 지금 원본을 열 수 없는 사진
             if unmounted_clause:
@@ -1046,7 +1052,8 @@ def _facets_heavy(conn):
                    SUM(CASE WHEN COALESCE(fl.disliked, 0) = 1 THEN 1 ELSE 0 END) AS disliked,
                    SUM(CASE WHEN p.media_type = 'video' THEN 1 ELSE 0 END) AS videos,
                    SUM(CASE WHEN EXISTS (SELECT 1 FROM photo_ai ai WHERE ai.sha256 = p.sha256 AND ai.caption IS NOT NULL)
-                            THEN 1 ELSE 0 END) AS ai_analyzed
+                            THEN 1 ELSE 0 END) AS ai_analyzed,
+                   SUM(CASE WHEN {ERROR_PHOTO_SQL} THEN 1 ELSE 0 END) AS error_count
             {base}""").fetchone()
     return {
         "total": counts["total"] or 0,
@@ -1062,6 +1069,8 @@ def _facets_heavy(conn):
         "ai_models": [dict(r) for r in conn.execute(
             "SELECT model, COUNT(*) AS count FROM photo_ai WHERE caption IS NOT NULL GROUP BY model ORDER BY count DESC")],
         "ai_analyzed": counts["ai_analyzed"] or 0,
+        # ⚠️ 미리보기 없음 · 손상 사진 수 (지금 보이는 범위 기준 — 사진 탭 조건 필터 옆에 표시)
+        "error_count": counts["error_count"] or 0,
         "tags": [dict(r) for r in conn.execute(
             f"""SELECT t.tag AS value, COUNT(*) AS count FROM photo_tags t JOIN photos p ON p.sha256 = t.sha256
                 LEFT JOIN photo_flags fl ON fl.sha256 = t.sha256
@@ -1684,7 +1693,10 @@ def api_photo_detail(photo_id):
         row = _get_visible_photo(conn, photo_id)
         if row is None:
             return jsonify({"error": "not found"}), 404
-        detail = {k: row[k] for k in row.keys() if k not in ("exif_json", "sensitive", "hidden")}
+        # photos.error(파일을 읽지 못한 사유)는 API 오류 응답의 "error" 키와 이름이 겹쳐 뷰어가 오류로
+        # 오인하므로(d.error → 안내만 남기고 멈춤) photo_error 로 내려 줍니다.
+        detail = {k: row[k] for k in row.keys() if k not in ("exif_json", "sensitive", "hidden", "error")}
+        detail["photo_error"] = (row["error"] or "").strip() or None
         detail["liked"] = bool(row["liked"])
         detail["disliked"] = bool(row["disliked"])
         # 달력·하루 보기에서 이 사진이 들어가는 날짜 (모르면 null)
