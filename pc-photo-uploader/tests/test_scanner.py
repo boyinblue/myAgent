@@ -76,7 +76,8 @@ class ScannerTest(unittest.TestCase):
         by_name = {f.name: f for f in files}
         self.assertEqual(by_name["c.mp4"].size, 3)
         self.assertEqual(by_name["b.HEIC"].extension, ".heic")
-        self.assertEqual(by_name["c.mp4"].rel_path(), "sub/deep/c.mp4")
+        # rel_path() 는 표시용 OS 기본 구분자 경로(Windows 는 \) — OS 무관하게 비교
+        self.assertEqual(by_name["c.mp4"].rel_path(), os.path.join("sub", "deep", "c.mp4"))
 
     def test_scan_folder_cancel_raises(self):
         self.put("a.jpg")

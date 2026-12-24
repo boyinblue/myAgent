@@ -54,6 +54,7 @@ class ScannedFile:
         return self.path.name
 
     def rel_path(self) -> str:
+        """스캔 기준 폴더 기준 상대 경로(표시용, OS 기본 구분자)."""
         if self.root is None:
             return str(self.path)
         try:
