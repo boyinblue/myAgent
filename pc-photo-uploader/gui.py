@@ -12,12 +12,14 @@
 from __future__ import annotations
 
 import os
+import queue
 import threading
+import traceback
 from datetime import datetime
 from pathlib import Path
 
 import tkinter as tk
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, font as tkfont, messagebox, simpledialog, ttk
 
 import api_client
 import deleter
@@ -68,10 +70,12 @@ class UploaderApp:
         self.upload_checked = set()
         self.delete_checked = set()
         self.deleted_checked = set()
+        self._ui_queue = queue.Queue()   # 작업 스레드 → 화면 갱신 (Tk 위젯은 메인 스레드에서만 다룹니다)
         self._build_ui()
         self._apply_settings()
         self._update_counts()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._poll_ui()
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
@@ -80,7 +84,11 @@ class UploaderApp:
         self.root.minsize(940, 620)
         style = ttk.Style()
         style.configure("Hint.TLabel", foreground=COLOR_MUTED)
-        style.configure("Head.TLabel", font=("", 10, "bold"))
+        try:
+            family = tkfont.nametofont("TkDefaultFont").actual("family")
+        except tk.TclError:
+            family = "TkDefaultFont"
+        style.configure("Head.TLabel", font=(family, 10, "bold"))
 
         outer = ttk.Frame(self.root, padding=10)
         outer.pack(fill="both", expand=True)
@@ -258,8 +266,23 @@ class UploaderApp:
 
     # -------------------------------------------------------- 스레드 → UI
     def _post(self, fn, *args, **kwargs):
+        """작업 스레드에서 화면 갱신을 예약합니다 (실제 위젯 갱신은 메인 스레드의 _poll_ui 가 꺼내 실행)."""
+        self._ui_queue.put((fn, args, kwargs))
+
+    def _poll_ui(self):
         try:
-            self.root.after(0, lambda: fn(*args, **kwargs))
+            while True:
+                fn, args, kwargs = self._ui_queue.get_nowait()
+                try:
+                    fn(*args, **kwargs)
+                except tk.TclError:
+                    pass
+                except Exception:   # noqa: BLE001 — 화면 갱신 하나가 실패해도 폴링은 계속합니다
+                    traceback.print_exc()
+        except queue.Empty:
+            pass
+        try:
+            self.root.after(60, self._poll_ui)
         except tk.TclError:
             pass
 
@@ -483,9 +506,10 @@ class UploaderApp:
     # ------------------------------------------------------------- 스캔
     def choose_folder(self):
         initial = self.folder_var.get().strip()
-        folder = filedialog.askdirectory(title="외장하드 또는 사진 폴더 선택",
-                                         initialdir=initial if initial and Path(initial).is_dir() else None,
-                                         parent=self.root)
+        kwargs = {"title": "외장하드 또는 사진 폴더 선택", "parent": self.root}
+        if initial and Path(initial).is_dir():
+            kwargs["initialdir"] = initial
+        folder = filedialog.askdirectory(**kwargs)
         if folder:
             self.folder_var.set(folder)
 
