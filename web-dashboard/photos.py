@@ -1567,6 +1567,82 @@ def api_photo_bursts():
         conn.close()
 
 
+class BurstGifError(Exception):
+    """연속 사진 GIF 생성이 거부된 사유 (HTTP 상태·기계 판독 코드 포함)."""
+
+    def __init__(self, message, status=400, code=None):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+        self.code = code
+
+    def response(self):
+        payload = {"error": self.message}
+        if self.code:
+            payload["error_code"] = self.code
+        return jsonify(payload), self.status
+
+
+def create_burst_gif_for_ids(ids, keep_id, max_distance=SIMILAR_FILTER_DISTANCE, max_gap=None,
+                             size=800, delay_ms=300, cleanup=False, actor="대시보드"):
+    """연속으로 찍은 사진 id 들로 GIF 를 만들어 대표 사진과 같은 폴더에 저장합니다.
+
+    관리자 화면(/api/photos/bursts/gif)과 아이폰 정리 탭(/api/phone/bursts/gif)이 함께 씁니다.
+    호출자가 입력 형식(두 장 이상·대표 포함·지원 크기·속도)은 먼저 확인합니다.
+    DB 기준으로 연속 촬영 묶음인지 다시 확인하고, 성공하면 result dict 를 돌려줍니다. 실패는 BurstGifError.
+    원본 사진은 cleanup=True 일 때만, 그리고 GIF 저장·등록이 끝난 뒤에만 정리함(.photo_trash)으로 옮깁니다."""
+    if max_gap is None:
+        max_gap = photo_burst.DEFAULT_MAX_GAP
+    if not _burst_lock.acquire(blocking=False):
+        raise BurstGifError("다른 GIF 를 만드는 중입니다. 잠시 뒤 다시 시도해 주세요", 409, "busy")
+    conn = None
+    try:
+        conn, cfg = _db()
+        if conn is None:
+            raise BurstGifError("photo index DB가 없습니다", 404)
+        wanted = set(ids)
+        # 화면·앱이 보낸 목록을 그대로 믿지 않고 지금 DB 기준으로 연속 촬영인지 다시 확인합니다
+        group = next((g["ids"] for g in photo_burst.burst_groups(conn, max_distance, max_gap) if keep_id in g["ids"]), [])
+        if not wanted <= set(group):
+            raise BurstGifError("연속으로 찍은 묶음이 아닌 사진이 있습니다. 목록을 새로고침해 주세요", 400, "not_burst")
+        ids = [i for i in group if i in wanted]
+        sources = {i: _source_path(conn, cfg, i) for i in ids}
+        lost = [i for i in ids if sources[i] is None]
+        if lost:
+            raise BurstGifError(f"원본이 연결된 매체에 없는 사진이 {len(lost)}장 있어 만들지 않았습니다",
+                                409, "source_missing")
+        try:
+            gif = photo_burst.create_burst_gif(conn, cfg, ids, keep_id, sources, size, delay_ms, actor=actor)
+        except photo_burst.BurstError as exc:
+            raise BurstGifError(str(exc), 409)
+        except sqlite3.OperationalError as exc:
+            if _is_db_locked(exc):
+                raise BurstGifError(DB_BUSY_MESSAGE, 503, "db_busy")
+            raise BurstGifError(f"사진 DB 오류가 발생했습니다. 잠시 후 다시 시도해 주세요. ({exc})", 503, "db_error")
+        except (OSError, ValueError) as exc:
+            raise BurstGifError(f"GIF 를 만들지 못했습니다 (원본은 그대로입니다): {exc}", 500)
+        result = {"success": True, "gif_id": gif["photo_id"], "path": gif["path"], "existing": gif["existing"],
+                  "frames": len(ids), "batch": None, "moved": 0, "skipped": []}
+        if cleanup is True:
+            remove = [i for i in ids if i != keep_id]
+            marks = ",".join("?" * len(remove))
+            file_ids = [r[0] for r in conn.execute(
+                f"SELECT id FROM photo_files WHERE missing = 0 AND photo_id IN ({marks})", remove)]
+            keep_path = conn.execute("SELECT rel_path FROM photo_files WHERE photo_id = ? AND missing = 0 LIMIT 1",
+                                     (keep_id,)).fetchone()
+            batch = pix.new_batch("gif")
+            res = pix.trash_files(conn, cfg, file_ids, "gif", batch,
+                                  {i: (keep_id, keep_path[0] if keep_path else None) for i in remove})
+            result.update(batch=batch, moved=res["moved"],
+                          skipped=[{"path": p, "reason": r} for p, r in res["skipped"]])
+        _invalidate_caches()
+        return result
+    finally:
+        if conn is not None:
+            conn.close()
+        _burst_lock.release()
+
+
 @bp.route("/api/photos/bursts/gif", methods=["POST"])
 def api_photo_burst_gif():
     """연속 사진을 촬영 순서대로 GIF 로 만들어 대표 사진과 같은 폴더에 저장합니다 (관리자).
@@ -1589,50 +1665,12 @@ def api_photo_burst_gif():
         return jsonify({"error": f"GIF 는 한 번에 {photo_burst.GIF_MAX_FRAMES}장까지 만들 수 있습니다"}), 400
     if size not in photo_burst.GIF_SIZES or delay_ms not in photo_burst.GIF_DELAYS:
         return jsonify({"error": "지원하지 않는 GIF 크기나 속도입니다"}), 400
-    if not _burst_lock.acquire(blocking=False):
-        return jsonify({"error": "다른 GIF 를 만드는 중입니다. 잠시 뒤 다시 시도해 주세요"}), 409
-    conn = None
     try:
-        conn, cfg = _db()
-        if conn is None:
-            return jsonify({"error": "photo index DB가 없습니다"}), 404
-        # 화면이 보낸 목록을 그대로 믿지 않고 지금 DB 기준으로 연속 촬영인지 다시 확인합니다
-        group = next((g["ids"] for g in photo_burst.burst_groups(conn, max_distance, max_gap) if keep_id in g["ids"]), [])
-        if not wanted <= set(group):
-            return jsonify({"error": "연속으로 찍은 묶음이 아닌 사진이 있습니다. 목록을 새로고침해 주세요"}), 400
-        ids = [i for i in group if i in wanted]
-        sources = {i: _source_path(conn, cfg, i) for i in ids}
-        lost = [i for i in ids if sources[i] is None]
-        if lost:
-            return jsonify({"error": f"원본이 연결된 매체에 없는 사진이 {len(lost)}장 있어 만들지 않았습니다"}), 409
-        try:
-            gif = photo_burst.create_burst_gif(conn, cfg, ids, keep_id, sources, size, delay_ms)
-        except photo_burst.BurstError as exc:
-            return jsonify({"error": str(exc)}), 409
-        except sqlite3.OperationalError as exc:
-            return _db_busy_response(exc)
-        except (OSError, ValueError) as exc:
-            return jsonify({"error": f"GIF 를 만들지 못했습니다 (원본은 그대로입니다): {exc}"}), 500
-        result = {"success": True, "gif_id": gif["photo_id"], "path": gif["path"], "existing": gif["existing"],
-                  "frames": len(ids), "batch": None, "moved": 0, "skipped": []}
-        if body.get("cleanup") is True:
-            remove = [i for i in ids if i != keep_id]
-            marks = ",".join("?" * len(remove))
-            file_ids = [r[0] for r in conn.execute(
-                f"SELECT id FROM photo_files WHERE missing = 0 AND photo_id IN ({marks})", remove)]
-            keep_path = conn.execute("SELECT rel_path FROM photo_files WHERE photo_id = ? AND missing = 0 LIMIT 1",
-                                     (keep_id,)).fetchone()
-            batch = pix.new_batch("gif")
-            res = pix.trash_files(conn, cfg, file_ids, "gif", batch,
-                                  {i: (keep_id, keep_path[0] if keep_path else None) for i in remove})
-            result.update(batch=batch, moved=res["moved"],
-                          skipped=[{"path": p, "reason": r} for p, r in res["skipped"]])
-        _invalidate_caches()
-        return jsonify(result)
-    finally:
-        if conn is not None:
-            conn.close()
-        _burst_lock.release()
+        result = create_burst_gif_for_ids(wanted, keep_id, max_distance, max_gap, size, delay_ms,
+                                          cleanup=body.get("cleanup") is True)
+    except BurstGifError as exc:
+        return exc.response()
+    return jsonify(result)
 
 
 @bp.route("/api/photos/<int:photo_id>/animation")

@@ -106,6 +106,21 @@ http 내부 주소를 쓰면 "로컬 네트워크" 권한도 허용해 주세요
 - 새로 찍은 사진은 iOS가 틈날 때(주로 충전·와이파이 중) 앱을 깨워 보냅니다. 시각은 iOS가 정합니다.
 - 앱 전환기에서 위로 쓸어 올려 강제 종료하면 다음에 앱을 열 때까지 깨우지 않습니다.
 
+## 정리 탭 (`🧹 정리`)
+
+사진 보관함의 중복·비슷한 사진과 연속 사진을 묶음으로 보여 주고, 대표 1장만 남기고 나머지를 아이폰의 **최근 삭제된 항목**(30일 복구 가능)으로 옮깁니다.
+**사용자가 묶음의 버튼을 누르고 확인 Alert 에서 승인했을 때만** 지웁니다. 서버에 이미 올라간 파일은 지우지 않습니다.
+
+- **중복·유사** — 서버 분석 결과(`GET /api/phone/cleanup/groups`, 같은 SHA-256 완전 중복 · pHash 비슷한 사진)를 `asset_id` 로 맞춰 보여 주고,
+  아직 서버에 없거나 오프라인일 때는 기기에서 **같은 촬영 시각(초) + 같은 화소 크기** 후보를 찾아 보여 줍니다.
+  대표(기본: 서버 추천 / 가장 큰 해상도)를 고르고 **선택 외 정리** → 확인 → `PHAssetChangeRequest.deleteAssets`.
+- **연속 사진** — 기기에서 같은 `burstIdentifier` 또는 **2초 이내 · 같은 화소 크기**로 이어진 촬영을 묶습니다(최대 60장 단위로 나눔).
+  대표를 고르고 **GIF 만들고 정리** → 확인 → GIF 를 먼저 만든 뒤에만 나머지를 삭제합니다.
+  - 묶음 사진이 모두 서버에 올라가 있으면 `POST /api/phone/bursts/gif` 로 **서버에 GIF 저장**(대시보드 사진 목록에 추가).
+    서버 기준 연속 묶음이 아니거나 실패하면 **아이폰 안에서 ImageIO 로 GIF 를 만들어 사진 보관함에 저장**합니다.
+  - GIF 만들기가 실패하면 사진은 지우지 않습니다.
+- 민감·숨김으로 표시된 서버 사진은 중복·유사 묶음에 넣지 않습니다.
+
 ## 서버 API
 
 모두 `Authorization: Bearer <PHONE_UPLOAD_TOKEN>` 헤더가 필요합니다.
@@ -116,6 +131,8 @@ http 내부 주소를 쓰면 "로컬 네트워크" 권한도 허용해 주세요
 | POST | `/api/phone/known` | `{device_id, asset_ids}` → 이미 받은 `asset_ids` |
 | PUT | `/api/phone/upload` | 본문 = 파일 그대로. 헤더 `X-Device-Id`, `X-Device-Name`, `X-Asset-Id`, `X-File-Name`, `X-Created-At`, `X-Content-Sha256` (퍼센트 인코딩 가능). 응답 `status`: `saved` / `duplicate` / `already` |
 | POST | `/api/phone/sync-done` | `{saved: n}` — n > 0 이면 사진 스캔 시작 |
+| GET | `/api/phone/cleanup/groups?device_id=…` | 이 기기가 올린 사진을 서버 사진 인덱스와 맞춘 중복(`duplicates`: 같은 SHA-256 `asset_ids`) · 유사(`similar`: pHash 묶음 `asset_ids`, `best_asset_id`) 묶음. 민감·숨김 제외. 묶음만 알려 주고 지우지 않음 |
+| POST | `/api/phone/bursts/gif` | `{device_id, asset_ids, keep_asset_id, max_distance?, max_gap?, size?, delay_ms?}` → 연속 사진 묶음으로 서버에 GIF 저장 (`gif_id`, `path`, `existing`, `frames`). 서버 원본은 그대로. 실패 `error_code`: `not_uploaded`(409) · `not_burst`(400) · `source_missing` · `busy` · `db_busy` |
 
 ## 홈 화면 위젯 (가상 사무실 · 추천 사진)
 

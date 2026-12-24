@@ -847,3 +847,214 @@ def api_phone_pairing_exchange():
         return jsonify({"error": "QR 코드를 찾을 수 없습니다. 대시보드에서 새 QR 코드를 받으세요."}), 404
     _pairing_clear_failures(ip)
     return jsonify({"ok": True, "token": tokens[0], "lan_url": info["lan_url"], "external_url": info["external_url"]})
+
+
+# ---------------------------------------------------------------------------
+# 🧹 아이폰 '정리' 탭 API — 중복·유사 묶음 조회, 연속 사진 → 서버 GIF
+#    (모두 기기 토큰 Bearer 인증. 서버 파일은 이 경로에서 지우지 않습니다.)
+# ---------------------------------------------------------------------------
+
+CLEANUP_MAX_GROUPS = 200
+CLEANUP_DEFAULT_MAX_DISTANCE = 6   # 대시보드 '비슷한 사진'(SIMILAR_FILTER_DISTANCE)과 같은 기본값
+
+
+def _cleanup_photo_rows(conn, device_id):
+    """이 기기가 올린 사진(phone_uploads)에 연결되는 photos 행. 민감·숨김 사진은 뺍니다."""
+    return conn.execute(
+        """SELECT p.id, p.sha256, p.taken_at, p.width, p.height, p.sharpness, p.clipped_ratio
+           FROM photos p
+           WHERE p.sha256 IN (SELECT sha256 FROM phone_uploads WHERE device_id = ?)
+             AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
+             AND NOT EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256
+                               AND (COALESCE(fl.sensitive, 0) = 1 OR COALESCE(fl.hidden, 0) = 1))""",
+        (device_id,)).fetchall()
+
+
+@bp.route("/api/phone/cleanup/groups")
+def api_phone_cleanup_groups():
+    """아이폰 '정리' 탭용 — 이 기기가 올린 사진을 서버 사진 인덱스와 맞춘 중복·유사 묶음 (기기 토큰).
+    device_id: 쿼리 또는 X-Device-Id 헤더.
+      duplicates — 같은 내용(SHA-256)을 가진 이 기기의 asset_id 묶음
+      similar    — pHash 가 비슷한 사진 묶음의 asset_id 묶음 (사진마다 한 장씩)
+    민감·숨김 사진은 어느 묶음에도 넣지 않습니다. 삭제는 하지 않고 묶음만 알려 줍니다."""
+    if not _authorized():
+        return _deny()
+    device_id = (request.args.get("device_id") or _header("X-Device-Id")).strip()
+    if not device_id:
+        return jsonify({"error": "device_id 가 필요합니다"}), 400
+    try:
+        max_distance = int(request.args.get("max_distance", CLEANUP_DEFAULT_MAX_DISTANCE))
+    except (TypeError, ValueError):
+        return jsonify({"error": "max_distance 는 숫자여야 합니다"}), 400
+    max_distance = min(pix.SIMILAR_MAX_DISTANCE, max(0, max_distance))
+    limit = min(CLEANUP_MAX_GROUPS, max(1, request.args.get("limit", 100, type=int) or 100))
+    conn = _db()
+    try:
+        rows = conn.execute(
+            """SELECT asset_id, sha256, rel_path, file_name, size_bytes, created_at, uploaded_at
+               FROM phone_uploads WHERE device_id = ?""", (device_id,)).fetchall()
+        by_sha = {}
+        for r in rows:
+            by_sha.setdefault(r["sha256"], []).append(r)
+
+        # 1) 완전 중복 — 같은 내용의 asset 이 두 장 이상
+        duplicates = []
+        for sha, items in by_sha.items():
+            if len(items) < 2:
+                continue
+            items = sorted(items, key=lambda r: (r["uploaded_at"] or "", r["asset_id"]))
+            recommended = next((r for r in items if r["rel_path"]), items[0])
+            photo = conn.execute("SELECT id FROM photos WHERE sha256 = ? ORDER BY id LIMIT 1", (sha,)).fetchone()
+            duplicates.append({
+                "sha256": sha,
+                "count": len(items),
+                "asset_ids": [r["asset_id"] for r in items],
+                "recommended_asset_id": recommended["asset_id"],
+                "file_name": next((r["file_name"] for r in items if r["file_name"]), None),
+                "size_bytes": max((r["size_bytes"] or 0) for r in items) or None,
+                "created_at": next((r["created_at"] for r in items if r["created_at"]), None),
+                "photo_id": photo["id"] if photo else None,
+            })
+        duplicates.sort(key=lambda g: (g["created_at"] or ""), reverse=True)
+        dup_total = len(duplicates)
+
+        # 2) 비슷한 사진 — pHash 묶음 중 이 기기의 asset 으로 이어지는 것만
+        similar = []
+        photo_rows = _cleanup_photo_rows(conn, device_id)
+        allowed = {r["id"] for r in photo_rows}
+        if len(allowed) >= 2:
+            info = {r["id"]: r for r in photo_rows}
+            for group in pix.similar_groups(conn, max_distance, allowed):
+                members = []
+                for pid in group:
+                    r = info.get(pid)
+                    if r is None:
+                        continue
+                    assets = by_sha.get(r["sha256"]) or []
+                    if not assets:
+                        continue
+                    primary = next((a for a in assets if a["rel_path"]), assets[0])
+                    members.append({"photo_id": pid, "asset_id": primary["asset_id"],
+                                    "taken_at": r["taken_at"], "width": r["width"], "height": r["height"]})
+                if len(members) < 2:
+                    continue
+                quality = [{"id": m["photo_id"], "sharpness": info[m["photo_id"]]["sharpness"],
+                            "clipped_ratio": info[m["photo_id"]]["clipped_ratio"],
+                            "width": m["width"], "height": m["height"]} for m in members]
+                best = pix.best_in_group(quality)
+                best_member = next((m for m in members if m["photo_id"] == best), members[0])
+                similar.append({
+                    "count": len(members),
+                    "asset_ids": [m["asset_id"] for m in members],
+                    "best_asset_id": best_member["asset_id"],
+                    "best_photo_id": best_member["photo_id"],
+                    "photos": [{"id": m["photo_id"], "asset_ids": [m["asset_id"]], "taken_at": m["taken_at"],
+                                "width": m["width"], "height": m["height"]} for m in members],
+                })
+        sim_total = len(similar)
+
+        return jsonify({
+            "device_id": device_id,
+            "max_distance": max_distance,
+            "duplicates": duplicates[:limit],
+            "similar": similar[:limit],
+            "total": dup_total + sim_total,
+            "truncated": dup_total > limit or sim_total > limit,
+        })
+    except sqlite3.OperationalError as exc:
+        return jsonify({"error": f"사진 DB가 잠시 바빠 묶음을 불러오지 못했습니다: {exc}"}), 503
+    finally:
+        conn.close()
+
+
+@bp.route("/api/phone/bursts/gif", methods=["POST"])
+def api_phone_burst_gif():
+    """아이폰 '정리' 탭 — 연속 사진 묶음으로 서버에 GIF 움짤을 만듭니다 (기기 토큰).
+    body: {device_id, asset_ids: [...], keep_asset_id, max_distance?, max_gap?, size?, delay_ms?}
+    asset_id 를 phone_uploads 로 서버 사진(photo id)에 잇고, 대시보드와 같은 연속 사진 GIF 생성
+    (photos.create_burst_gif_for_ids)을 그대로 씁니다. 서버 원본 파일은 옮기지 않습니다(cleanup 없음).
+    실패 error_code: not_uploaded(아직 안 올라온 사진) · not_burst(서버 기준 연속 묶음 아님) ·
+    source_missing · busy · db_busy — 앱은 이때 아이폰 안에서 GIF 를 만들어 사진 보관함에 저장합니다."""
+    if not _authorized():
+        return _deny()
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "JSON 본문이 필요합니다"}), 400
+    device_id = str(body.get("device_id") or _header("X-Device-Id") or "").strip()
+    if not device_id:
+        return jsonify({"error": "device_id 가 필요합니다"}), 400
+    raw_ids = body.get("asset_ids")
+    if not isinstance(raw_ids, list):
+        return jsonify({"error": "asset_ids 목록이 필요합니다"}), 400
+    ids = []
+    for value in raw_ids:
+        text = str(value)
+        if text and text not in ids:
+            ids.append(text)
+    keep_asset = str(body.get("keep_asset_id") or "")
+    if len(ids) < 2 or keep_asset not in ids:
+        return jsonify({"error": "대표 사진을 포함해 두 장 이상 골라야 합니다"}), 400
+    import photo_burst
+    import photos as photos_api
+    try:
+        max_distance = min(pix.SIMILAR_MAX_DISTANCE,
+                           max(0, int(body.get("max_distance", CLEANUP_DEFAULT_MAX_DISTANCE))))
+        max_gap = min(photo_burst.MAX_GAP_LIMIT, max(1, int(body.get("max_gap", photo_burst.DEFAULT_MAX_GAP))))
+        size, delay_ms = int(body.get("size", 800)), int(body.get("delay_ms", 300))
+    except (TypeError, ValueError):
+        return jsonify({"error": "max_distance, max_gap, size, delay_ms 는 숫자여야 합니다"}), 400
+    if len(ids) > photo_burst.GIF_MAX_FRAMES:
+        return jsonify({"error": f"GIF 는 한 번에 {photo_burst.GIF_MAX_FRAMES}장까지 만들 수 있습니다"}), 400
+    if size not in photo_burst.GIF_SIZES or delay_ms not in photo_burst.GIF_DELAYS:
+        return jsonify({"error": "지원하지 않는 GIF 크기나 속도입니다"}), 400
+
+    conn = _db()
+    try:
+        marks = ",".join("?" * len(ids))
+        rows = conn.execute(
+            f"SELECT asset_id, sha256, rel_path FROM phone_uploads WHERE device_id = ? AND asset_id IN ({marks})",
+            [device_id, *ids]).fetchall()
+        uploads = {r["asset_id"]: r for r in rows}
+        missing = [a for a in ids if a not in uploads]
+        if missing:
+            return jsonify({"error": f"아직 서버에 올라가지 않은 사진이 {len(missing)}장 있습니다",
+                            "error_code": "not_uploaded", "asset_ids": missing}), 409
+        mapping = {}
+        for asset_id in ids:
+            up = uploads[asset_id]
+            candidates = conn.execute(
+                """SELECT p.id,
+                          (SELECT f.rel_path FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0
+                           ORDER BY f.id LIMIT 1) AS rel_path
+                   FROM photos p WHERE p.sha256 = ? ORDER BY p.id""", (up["sha256"],)).fetchall()
+            chosen = None
+            if up["rel_path"]:
+                chosen = next((c for c in candidates if c["rel_path"] == up["rel_path"]), None)
+            chosen = chosen or next((c for c in candidates if c["rel_path"]), None)
+            chosen = chosen or (candidates[0] if candidates else None)
+            if chosen is None:
+                missing.append(asset_id)
+            else:
+                mapping[asset_id] = chosen["id"]
+    finally:
+        conn.close()
+    if missing:
+        return jsonify({"error": f"아직 서버 사진 목록에 없는 사진이 {len(missing)}장 있습니다",
+                        "error_code": "not_uploaded", "asset_ids": missing}), 409
+    photo_ids = []
+    for asset_id in ids:
+        if mapping[asset_id] not in photo_ids:
+            photo_ids.append(mapping[asset_id])
+    if len(photo_ids) < 2:
+        return jsonify({"error": "서버에서 서로 다른 사진 두 장 이상을 찾지 못했습니다",
+                        "error_code": "not_burst"}), 400
+    try:
+        result = photos_api.create_burst_gif_for_ids(photo_ids, mapping[keep_asset], max_distance, max_gap,
+                                                     size, delay_ms, cleanup=False, actor="아이폰 정리")
+    except photos_api.BurstGifError as exc:
+        payload = {"error": exc.message}
+        if exc.code:
+            payload["error_code"] = exc.code
+        return jsonify(payload), exc.status
+    result.update(device_id=device_id, source_asset_ids=ids, keep_asset_id=keep_asset)
+    return jsonify(result)

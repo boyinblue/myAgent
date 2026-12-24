@@ -1,0 +1,876 @@
+import Foundation
+import ImageIO
+import Photos
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+
+/// 정리 화면의 묶음 하나 (완전 중복 · 비슷한 사진 · 연속 사진)
+struct CleanupGroup: Identifiable {
+    enum Kind { case duplicate, similar, burst }
+    let id: String
+    let kind: Kind
+    let assets: [PHAsset]        // burst 는 촬영 순서(오래된 것부터)
+    let title: String
+    let source: String
+    let subtitle: String
+    let keeperDefault: String?   // 서버가 추천한 대표 asset_id (없으면 해상도로 고름)
+}
+
+/// 실행 전 확인 Alert 에 담을 내용
+struct CleanupConfirm: Identifiable {
+    let id = UUID()
+    let group: CleanupGroup
+    let title: String
+    let message: String
+    let button: String
+}
+
+struct CleanupError: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+/// 서버(GET /api/phone/cleanup/groups)가 돌려준 중복·유사 묶음 (asset_id 기준)
+struct ServerCleanupGroups {
+    struct Duplicate {
+        let assetIds: [String]
+        let recommended: String?
+        let detail: String
+    }
+    struct Similar {
+        let assetIds: [String]
+        let bestAssetId: String?
+        let detail: String
+    }
+    var duplicates: [Duplicate] = []
+    var similar: [Similar] = []
+}
+
+// MARK: - 서버 API (기기 토큰 Bearer · 집 LAN → 외부 ngrok 자동 전환)
+
+@MainActor
+enum CleanupAPI {
+    struct APIError: LocalizedError {
+        let message: String
+        let code: String?
+        var errorDescription: String? { message }
+    }
+
+    private static func resolveEndpoint(_ routes: APIRoutes) async -> APIEndpoint? {
+        let local = routes.localURL.map { routes.endpoint($0, external: false) }
+        let external = routes.externalURL.map { routes.endpoint($0, external: true) }
+        if let local, await probe(local) { return local }
+        if let external { return external }
+        return local
+    }
+
+    /// /api/phone/ping 으로 닿는지만 봅니다 (2.5초, 토큰·ngrok 헤더 동일)
+    private static func probe(_ endpoint: APIEndpoint) async -> Bool {
+        var req = URLRequest(url: endpoint.serverURL.appendingPathComponent("api/phone/ping"))
+        req.httpMethod = "GET"
+        req.timeoutInterval = 2.5
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        applyAuth(&req, endpoint)
+        do {
+            let (_, response) = try await URLSession.lanTrust.data(for: req)
+            return response is HTTPURLResponse
+        } catch {
+            return false
+        }
+    }
+
+    private static func applyAuth(_ req: inout URLRequest, _ endpoint: APIEndpoint) {
+        req.setValue("Bearer \(endpoint.token)", forHTTPHeaderField: "Authorization")
+        if endpoint.isExternal { req.setValue("1", forHTTPHeaderField: "ngrok-skip-browser-warning") }
+    }
+
+    private static func send(_ endpoint: APIEndpoint, url: URL, method: String, body: [String: Any]?) async throws -> [String: Any] {
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = 90     // 서버가 pHash 쌍을 처음 계산할 때 오래 걸릴 수 있음
+        applyAuth(&req, endpoint)
+        if let body {
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        let (data, response) = try await URLSession.lanTrust.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        guard status == 200 else {
+            throw APIError(message: json["error"] as? String ?? "HTTP \(status)", code: json["error_code"] as? String)
+        }
+        return json
+    }
+
+    /// 이 기기가 올린 사진을 서버 사진 인덱스와 맞춘 중복·유사 묶음. 실패하면 nil (기기 후보만 보여 줌).
+    static func fetchGroups(deviceId: String) async -> ServerCleanupGroups? {
+        guard let routes = AppSettings.shared.apiRoutes, routes.hasAnyURL,
+              let endpoint = await resolveEndpoint(routes),
+              var comps = URLComponents(url: endpoint.serverURL.appendingPathComponent("api/phone/cleanup/groups"),
+                                        resolvingAgainstBaseURL: false) else { return nil }
+        comps.queryItems = [URLQueryItem(name: "device_id", value: deviceId),
+                            URLQueryItem(name: "max_distance", value: "6")]
+        guard let url = comps.url else { return nil }
+        do {
+            let json = try await send(endpoint, url: url, method: "GET", body: nil)
+            var out = ServerCleanupGroups()
+            for item in json["duplicates"] as? [[String: Any]] ?? [] {
+                let ids = item["asset_ids"] as? [String] ?? []
+                let name = item["file_name"] as? String ?? ""
+                let created = prettyDate(item["created_at"] as? String)
+                let detail = [name, created].filter { !$0.isEmpty }.joined(separator: " · ")
+                out.duplicates.append(.init(assetIds: ids, recommended: item["recommended_asset_id"] as? String,
+                                            detail: detail))
+            }
+            for item in json["similar"] as? [[String: Any]] ?? [] {
+                let ids = item["asset_ids"] as? [String] ?? []
+                out.similar.append(.init(assetIds: ids, bestAssetId: item["best_asset_id"] as? String, detail: ""))
+            }
+            return out
+        } catch {
+            return nil
+        }
+    }
+
+    /// 서버에 GIF 움짤을 만듭니다 (POST /api/phone/bursts/gif). 성공하면 저장된 경로를 돌려줍니다.
+    static func createBurstGIF(deviceId: String, assetIds: [String], keepAssetId: String) async -> Result<String, APIError> {
+        guard let routes = AppSettings.shared.apiRoutes, routes.hasAnyURL,
+              let endpoint = await resolveEndpoint(routes) else {
+            return .failure(APIError(message: "서버 설정이 없습니다", code: "no_config"))
+        }
+        let url = endpoint.serverURL.appendingPathComponent("api/phone/bursts/gif")
+        let body: [String: Any] = ["device_id": deviceId, "asset_ids": assetIds, "keep_asset_id": keepAssetId,
+                                   "max_distance": 6, "max_gap": 30, "size": 800, "delay_ms": 300]
+        do {
+            let json = try await send(endpoint, url: url, method: "POST", body: body)
+            return .success(json["path"] as? String ?? "")
+        } catch let error as APIError {
+            return .failure(error)
+        } catch {
+            return .failure(APIError(message: error.localizedDescription, code: "network"))
+        }
+    }
+
+    private static func prettyDate(_ raw: String?) -> String {
+        guard let raw, raw.count >= 16 else { return "" }
+        return String(raw.prefix(16)).replacingOccurrences(of: "T", with: " ")
+    }
+}
+
+// MARK: - 화면 상태 · 스캔 · 정리 동작
+
+@MainActor
+final class CleanupModel: ObservableObject {
+    enum Segment: String, CaseIterable, Identifiable {
+        case duplicates = "중복·유사"
+        case bursts = "연속 사진"
+        var id: String { rawValue }
+    }
+
+    @Published var segment: Segment = .duplicates
+    @Published var isScanning = false
+    @Published var workingGroupId: String?
+    @Published var progressText = ""
+    @Published var message = ""
+    @Published var lastError: String?
+    @Published var groups: [CleanupGroup] = []
+    @Published var keepers: [String: String] = [:]
+
+    private var scanned = false
+    private static let burstGap: TimeInterval = 2.0
+    private static let maxGIF = 60
+
+    var duplicateGroups: [CleanupGroup] { groups.filter { $0.kind != .burst } }
+    var burstGroups: [CleanupGroup] { groups.filter { $0.kind == .burst } }
+
+    func scanIfNeeded() async {
+        guard !scanned else { return }
+        await scan()
+    }
+
+    // MARK: 스캔
+
+    struct Snap {
+        let asset: PHAsset
+        let date: Date?
+        let width: Int
+        let height: Int
+        let burstId: String?
+        let order: Int
+    }
+
+    func scan() async {
+        guard !isScanning, Uploader.shared.isAuthorized else { return }
+        isScanning = true
+        lastError = nil
+        progressText = "사진 보관함을 살펴보는 중…"
+        defer {
+            isScanning = false
+            progressText = ""
+        }
+
+        let snaps = Self.loadSnaps()
+        let bursts = Self.buildBurstGroups(from: snaps)
+        progressText = "서버 분석 결과를 확인하는 중…"
+        let hadServerConfig = AppSettings.shared.apiRoutes != nil
+        let server = await CleanupAPI.fetchGroups(deviceId: AppSettings.shared.deviceId)
+        if server == nil && hadServerConfig {
+            lastError = "서버 분석 결과를 불러오지 못했습니다. 기기에서 찾은 후보만 보여 드려요."
+        }
+        let duplicates = Self.buildDuplicateGroups(from: snaps, server: server)
+        let all = (duplicates + bursts).sorted { lhs, rhs in
+            let ld = lhs.assets.compactMap { $0.creationDate }.max() ?? .distantPast
+            let rd = rhs.assets.compactMap { $0.creationDate }.max() ?? .distantPast
+            return ld > rd
+        }
+        groups = all
+        var next: [String: String] = [:]
+        for group in all {
+            if let chosen = keepers[group.id], group.assets.contains(where: { $0.localIdentifier == chosen }) {
+                next[group.id] = chosen
+            } else {
+                next[group.id] = defaultKeeper(for: group)
+            }
+        }
+        keepers = next
+        scanned = true
+    }
+
+    static func loadSnaps() -> [Snap] {
+        let options = PHFetchOptions()
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+        options.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
+        let result = PHAsset.fetchAssets(with: options)
+        var snaps: [Snap] = []
+        snaps.reserveCapacity(result.count)
+        result.enumerateObjects { asset, index, _ in
+            snaps.append(Snap(asset: asset, date: asset.creationDate, width: asset.pixelWidth,
+                              height: asset.pixelHeight, burstId: asset.burstIdentifier, order: index))
+        }
+        return snaps
+    }
+
+    static func snapOrder(_ a: Snap, _ b: Snap) -> Bool {
+        let da = a.date ?? .distantPast
+        let db = b.date ?? .distantPast
+        if da != db { return da < db }
+        return a.order < b.order
+    }
+
+    /// 긴 연속 촬영은 GIF 최대 장수(60장)마다 나눕니다
+    static func chunked(_ list: [Snap]) -> [[Snap]] {
+        var out: [[Snap]] = []
+        var start = 0
+        while start < list.count {
+            let end = min(start + maxGIF, list.count)
+            let part = Array(list[start..<end])
+            if part.count >= 2 { out.append(part) }
+            start = end
+        }
+        return out
+    }
+
+    /// 연속 사진 묶음 — 같은 burstIdentifier 또는 2초 이내 · 같은 화소 크기로 이어진 촬영
+    static func buildBurstGroups(from snaps: [Snap]) -> [CleanupGroup] {
+        var byBurst: [String: [Snap]] = [:]
+        var singles: [Snap] = []
+        for snap in snaps {
+            if let burst = snap.burstId, !burst.isEmpty {
+                byBurst[burst, default: []].append(snap)
+            } else {
+                singles.append(snap)
+            }
+        }
+        var chains: [[Snap]] = []
+        for (_, list) in byBurst {
+            if list.count >= 2 {
+                chains.append(contentsOf: chunked(list.sorted(by: snapOrder)))
+            } else {
+                singles.append(contentsOf: list)
+            }
+        }
+        singles.sort(by: snapOrder)
+        var current: [Snap] = []
+        var previous: Snap?
+        for snap in singles {
+            if let prev = previous, let a = prev.date, let b = snap.date,
+               b.timeIntervalSince(a) <= burstGap, prev.width == snap.width, prev.height == snap.height,
+               snap.width > 0 {
+                current.append(snap)
+            } else {
+                if current.count >= 2 { chains.append(current) }
+                current = [snap]
+            }
+            previous = snap
+        }
+        if current.count >= 2 { chains.append(current) }
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "ko_KR")
+        formatter.dateFormat = "M월 d일 HH:mm"
+
+        let built: [CleanupGroup] = chains.flatMap { chunked($0) }.map { chain in
+            let assets = chain.map { $0.asset }
+            let ids = assets.map { $0.localIdentifier }
+            var subtitle = chain.first?.date.map { formatter.string(from: $0) } ?? ""
+            if let start = chain.first?.date, let end = chain.last?.date {
+                subtitle += String(format: " · %.1f초 사이", max(0, end.timeIntervalSince(start)))
+            }
+            return CleanupGroup(id: "burst|" + ids.joined(separator: ","), kind: .burst, assets: assets,
+                                title: "연속 사진 \(assets.count)장", source: "연속 촬영", subtitle: subtitle,
+                                keeperDefault: nil)
+        }
+        return built.sorted { lhs, rhs in
+            (lhs.assets.first?.creationDate ?? .distantPast) > (rhs.assets.first?.creationDate ?? .distantPast)
+        }
+    }
+
+    /// 중복·유사 묶음 — 서버 분석(같은 SHA-256 · pHash 유사) 우선 + 기기에서 찾은 후보(같은 시각·같은 화소 크기)
+    static func buildDuplicateGroups(from snaps: [Snap], server: ServerCleanupGroups?) -> [CleanupGroup] {
+        var assetById: [String: PHAsset] = [:]
+        var orderById: [String: Int] = [:]
+        for snap in snaps {
+            let id = snap.asset.localIdentifier
+            assetById[id] = snap.asset
+            orderById[id] = snap.order
+        }
+        var groups: [CleanupGroup] = []
+        var covered = Set<String>()
+
+        func mappedAssets(_ ids: [String], skippingCovered: Bool) -> [PHAsset] {
+            let filtered = ids.filter { assetById[$0] != nil && !(skippingCovered && covered.contains($0)) }
+            let sorted = filtered.sorted { (orderById[$0] ?? 0) < (orderById[$1] ?? 0) }
+            return sorted.compactMap { assetById[$0] }
+        }
+
+        if let server {
+            for item in server.duplicates {
+                let list = mappedAssets(item.assetIds, skippingCovered: false)
+                guard list.count >= 2 else { continue }
+                let ids = list.map { $0.localIdentifier }
+                covered.formUnion(ids)
+                let recommended = item.recommended.flatMap { ids.contains($0) ? $0 : nil }
+                groups.append(CleanupGroup(id: "dup|" + ids.joined(separator: ","), kind: .duplicate, assets: list,
+                                           title: "중복 사진 \(list.count)장", source: "서버 · 같은 내용",
+                                           subtitle: item.detail, keeperDefault: recommended))
+            }
+            for item in server.similar {
+                let list = mappedAssets(item.assetIds, skippingCovered: true)
+                guard list.count >= 2 else { continue }
+                let ids = list.map { $0.localIdentifier }
+                covered.formUnion(ids)
+                let recommended = item.bestAssetId.flatMap { ids.contains($0) ? $0 : nil }
+                let subtitle = list.first?.creationDate.map { formatSnapshot($0) } ?? "비슷한 장면"
+                groups.append(CleanupGroup(id: "sim|" + ids.joined(separator: ","), kind: .similar, assets: list,
+                                           title: "비슷한 사진 \(list.count)장", source: "서버 · 비슷한 장면",
+                                           subtitle: subtitle, keeperDefault: recommended))
+            }
+        }
+
+        // 아직 서버에 없거나 오프라인일 때의 기기 후보: 같은 촬영 시각(초) + 같은 화소 크기, 버스트 사진 제외
+        var buckets: [String: [Snap]] = [:]
+        for snap in snaps {
+            let id = snap.asset.localIdentifier
+            guard let date = snap.date, (snap.burstId ?? "").isEmpty, snap.width > 0, snap.height > 0,
+                  !covered.contains(id) else { continue }
+            let key = "\(Int(date.timeIntervalSince1970))|\(snap.width)x\(snap.height)"
+            buckets[key, default: []].append(snap)
+        }
+        for (_, bucket) in buckets where bucket.count >= 2 {
+            let sorted = bucket.sorted(by: snapOrder)
+            let bucketAssets = sorted.map { $0.asset }
+            let ids = bucketAssets.map { $0.localIdentifier }
+            guard ids.allSatisfy({ !covered.contains($0) }) else { continue }
+            covered.formUnion(ids)
+            var subtitle = sorted.first?.date.map { formatSnapshot($0) } ?? ""
+            subtitle += " · 같은 시각·같은 크기"
+            groups.append(CleanupGroup(id: "local|" + ids.joined(separator: ","), kind: .duplicate,
+                                       assets: bucketAssets, title: "후보 \(bucketAssets.count)장", source: "기기 후보",
+                                       subtitle: subtitle, keeperDefault: nil))
+        }
+        return groups
+    }
+
+    private static func formatSnapshot(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "ko_KR")
+        formatter.dateFormat = "M월 d일 HH:mm"
+        return formatter.string(from: date)
+    }
+
+    // MARK: 대표 선택
+
+    func defaultKeeper(for group: CleanupGroup) -> String {
+        if let recommended = group.keeperDefault,
+           group.assets.contains(where: { $0.localIdentifier == recommended }) {
+            return recommended
+        }
+        guard var best = group.assets.first else { return "" }
+        var bestPixels = best.pixelWidth * best.pixelHeight
+        for asset in group.assets.dropFirst() {
+            let pixels = asset.pixelWidth * asset.pixelHeight
+            if pixels > bestPixels {
+                best = asset
+                bestPixels = pixels
+            }
+        }
+        return best.localIdentifier
+    }
+
+    func keeper(for group: CleanupGroup) -> String? {
+        if let chosen = keepers[group.id], group.assets.contains(where: { $0.localIdentifier == chosen }) {
+            return chosen
+        }
+        return group.assets.first?.localIdentifier
+    }
+
+    func setKeeper(_ id: String, for group: CleanupGroup) {
+        keepers[group.id] = id
+    }
+
+    // MARK: 확인 · 실행
+
+    func confirmation(for group: CleanupGroup) -> CleanupConfirm {
+        let count = group.assets.count
+        if group.kind == .burst {
+            return CleanupConfirm(group: group, title: "GIF로 만들고 정리할까요?",
+                                  message: "연속 사진 \(count)장으로 GIF를 만든 뒤, 대표 1장만 남기고 \(count - 1)장을 아이폰 '최근 삭제된 항목'으로 옮깁니다.\n30일 안에 복구할 수 있고, 서버에 이미 올라간 파일은 서버에 그대로 남습니다.",
+                                  button: "GIF 만들고 정리")
+        }
+        return CleanupConfirm(group: group, title: "\(count - 1)장을 정리할까요?",
+                              message: "대표로 고른 1장만 남기고 나머지 \(count - 1)장을 아이폰 '최근 삭제된 항목'으로 옮깁니다.\n30일 안에 복구할 수 있고, 서버 파일은 그대로 남습니다.",
+                              button: "선택 외 정리")
+    }
+
+    func perform(_ confirm: CleanupConfirm) async {
+        let group = confirm.group
+        guard workingGroupId == nil, group.assets.count >= 2, let chosen = keeper(for: group) else { return }
+        let remove = group.assets.filter { $0.localIdentifier != chosen }
+        guard !remove.isEmpty else { return }
+        workingGroupId = group.id
+        lastError = nil
+        message = group.kind == .burst ? "GIF를 만드는 중…" : "정리하는 중…"
+        defer { workingGroupId = nil }
+        do {
+            if group.kind == .burst {
+                let note = try await makeGIF(for: group, keeper: chosen)
+                try await deleteAssets(remove, in: group)
+                message = "\(note) \(remove.count)장을 최근 삭제된 항목으로 옮겼습니다."
+            } else {
+                try await deleteAssets(remove, in: group)
+                message = "\(remove.count)장을 최근 삭제된 항목으로 옮겼습니다. 서버 파일은 그대로 남아 있어요."
+            }
+        } catch {
+            message = ""
+            lastError = "\(error.localizedDescription) — 사진은 지우지 않았습니다."
+        }
+    }
+
+    /// 대표를 뺀 나머지만 최근 삭제된 항목으로 (PHAssetChangeRequest.deleteAssets)
+    private func deleteAssets(_ assets: [PHAsset], in group: CleanupGroup) async throws {
+        try await PHPhotoLibrary.shared().performChanges {
+            PHAssetChangeRequest.deleteAssets(assets as NSArray)
+        }
+        groups.removeAll { $0.id == group.id }
+        keepers.removeValue(forKey: group.id)
+    }
+
+    // MARK: GIF 만들기 — 서버 우선, 안 되면 아이폰 안에서 만들어 사진 보관함에 저장
+
+    private func makeGIF(for group: CleanupGroup, keeper: String) async throws -> String {
+        let ids = group.assets.map { $0.localIdentifier }
+        let allSent = ids.allSatisfy { Uploader.shared.sentIds.contains($0) }
+        var serverFailure: String?
+        if allSent && AppSettings.shared.apiRoutes != nil {
+            let result = await CleanupAPI.createBurstGIF(deviceId: AppSettings.shared.deviceId,
+                                                         assetIds: ids, keepAssetId: keeper)
+            switch result {
+            case .success(let path):
+                return path.isEmpty ? "서버 사진 목록에 GIF를 저장했습니다." : "서버 사진 목록에 GIF를 저장했습니다(\(path))."
+            case .failure(let error):
+                serverFailure = error.message
+            }
+        }
+        let local = try await makeLocalGIF(for: group, keeperAssetId: keeper)
+        if let serverFailure {
+            return "\(local) (서버 GIF: \(serverFailure))"
+        }
+        return local
+    }
+
+    private func makeLocalGIF(for group: CleanupGroup, keeperAssetId: String) async throws -> String {
+        let target = CGSize(width: 800, height: 800)
+        var loaded: [(id: String, image: UIImage)] = []
+        for asset in group.assets {
+            if let image = await Self.loadImage(for: asset, target: target) {
+                loaded.append((asset.localIdentifier, image))
+            }
+        }
+        guard loaded.count >= 2 else {
+            throw CleanupError("사진을 불러오지 못해 GIF를 만들지 못했습니다 (iCloud에만 있는 사진일 수 있어요)")
+        }
+        let keeperImage = loaded.first(where: { $0.id == keeperAssetId })?.image ?? loaded[0].image
+        let width = max(keeperImage.size.width, 1)
+        let height = max(keeperImage.size.height, 1)
+        let aspect = width / height
+        let canvas: CGSize = aspect >= 1
+            ? CGSize(width: 800, height: max(2, (800 / aspect).rounded()))
+            : CGSize(width: max(2, (800 * aspect).rounded()), height: 800)
+        let frames = loaded.compactMap { Self.gifFrame($0.image, canvas: canvas) }
+        guard frames.count >= 2, let data = Self.encodeGIF(frames: frames, delay: 0.3) else {
+            throw CleanupError("GIF를 만들지 못했습니다")
+        }
+        let options = PHAssetResourceCreationOptions()
+        options.uniformTypeIdentifier = UTType.gif.identifier
+        try await PHPhotoLibrary.shared().performChanges {
+            let request = PHAssetCreationRequest.forAsset()
+            request.addResource(with: .photo, data: data, options: options)
+        }
+        return "아이폰 사진 보관함에 GIF(\(frames.count)장면)를 저장했습니다."
+    }
+
+    private static func loadImage(for asset: PHAsset, target: CGSize) async -> UIImage? {
+        await withCheckedContinuation { (continuation: CheckedContinuation<UIImage?, Never>) in
+            let options = PHImageRequestOptions()
+            options.deliveryMode = .highQualityFormat
+            options.resizeMode = .exact
+            options.isNetworkAccessAllowed = true
+            options.isSynchronous = false
+            let once = ResumeOnce(continuation)
+            PHImageManager.default().requestImage(for: asset, targetSize: target, contentMode: .aspectFit,
+                                                  options: options) { image, info in
+                let degraded = info?[PHImageResultIsDegradedKey] as? Bool ?? false
+                if degraded { return }
+                once.resume(image)
+            }
+        }
+    }
+
+    private static func gifFrame(_ image: UIImage, canvas: CGSize) -> CGImage? {
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: canvas, format: format)
+        let output = renderer.image { context in
+            UIColor.black.setFill()
+            context.fill(CGRect(origin: .zero, size: canvas))
+            let scale = min(canvas.width / max(image.size.width, 1), canvas.height / max(image.size.height, 1))
+            let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+            let rect = CGRect(x: (canvas.width - size.width) / 2, y: (canvas.height - size.height) / 2,
+                              width: size.width, height: size.height)
+            image.draw(in: rect)
+        }
+        return output.cgImage
+    }
+
+    private static func encodeGIF(frames: [CGImage], delay: Double) -> Data? {
+        let data = NSMutableData()
+        guard !frames.isEmpty,
+              let dest = CGImageDestinationCreateWithData(data as CFMutableData, UTType.gif.identifier as CFString,
+                                                          frames.count, nil) else { return nil }
+        let fileProps: [String: Any] = [
+            kCGImagePropertyGIFDictionary as String: [kCGImagePropertyGIFLoopCount as String: 0],
+        ]
+        CGImageDestinationSetProperties(dest, fileProps as CFDictionary)
+        let frameProps: [String: Any] = [
+            kCGImagePropertyGIFDictionary as String: [kCGImagePropertyGIFDelayTime as String: delay],
+        ]
+        for frame in frames {
+            CGImageDestinationAddImage(dest, frame, frameProps as CFDictionary)
+        }
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return data as Data
+    }
+}
+
+/// PHImageManager 가 같은 사진을 여러 번(흐린 미리보기 → 선명한 사진) 돌려줘도 continuation 은 한 번만 재개
+private final class ResumeOnce {
+    private var continuation: CheckedContinuation<UIImage?, Never>?
+
+    init(_ continuation: CheckedContinuation<UIImage?, Never>) {
+        self.continuation = continuation
+    }
+
+    func resume(_ image: UIImage?) {
+        guard let continuation else { return }
+        self.continuation = nil
+        continuation.resume(returning: image)
+    }
+}
+
+// MARK: - 화면
+
+struct CleanupView: View {
+    @EnvironmentObject var uploader: Uploader
+    @StateObject private var model = CleanupModel()
+    @State private var confirm: CleanupConfirm?
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if uploader.isAuthorized {
+                    listContent
+                } else {
+                    permissionContent
+                }
+            }
+            .navigationTitle("정리")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Task { await model.scan() }
+                    } label: {
+                        Label("다시 찾기", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(!uploader.isAuthorized || model.isScanning)
+                }
+            }
+            .alert(item: $confirm) { item in
+                Alert(title: Text(item.title), message: Text(item.message),
+                      primaryButton: .destructive(Text(item.button)) {
+                          Task { await model.perform(item) }
+                      },
+                      secondaryButton: .cancel(Text("취소")))
+            }
+            .onAppear {
+                if uploader.isAuthorized { Task { await model.scanIfNeeded() } }
+            }
+            .onChange(of: uploader.authorization) { _, newValue in
+                if newValue == .authorized || newValue == .limited {
+                    Task { await model.scan() }
+                }
+            }
+        }
+    }
+
+    private var listContent: some View {
+        List {
+            Section {
+                Picker("구분", selection: $model.segment) {
+                    ForEach(CleanupModel.Segment.allCases) { segment in
+                        Text(segment.rawValue).tag(segment)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            if model.isScanning {
+                Section {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text(model.progressText.isEmpty ? "찾는 중…" : model.progressText)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            if !model.message.isEmpty {
+                Section {
+                    Label(model.message, systemImage: "checkmark.circle")
+                        .font(.footnote)
+                }
+            }
+            if let error = model.lastError {
+                Section {
+                    Label(error, systemImage: "exclamationmark.triangle")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                }
+            }
+
+            if model.segment == .bursts {
+                burstSection
+            } else {
+                duplicatesSection
+            }
+
+            Section {
+                Text("사진을 누르면 대표 사진이 바뀝니다. 정리한 사진은 아이폰의 '최근 삭제된 항목'으로 옮겨져 30일 안에 되돌릴 수 있습니다. 서버에 이미 올라간 파일은 서버에서 지워지지 않습니다.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .listStyle(.insetGrouped)
+        .refreshable { await model.scan() }
+    }
+
+    @ViewBuilder private var duplicatesSection: some View {
+        if model.duplicateGroups.isEmpty {
+            if !model.isScanning {
+                Section {
+                    emptyRow("정리할 중복·유사 사진이 없어요 🎉")
+                }
+            }
+        } else {
+            Section("중복·유사 \(model.duplicateGroups.count)묶음") {
+                ForEach(model.duplicateGroups) { group in
+                    GroupCard(group: group,
+                              keeperId: model.keeper(for: group),
+                              isWorking: model.workingGroupId == group.id,
+                              actionTitle: "선택 외 정리",
+                              onSelect: { model.setKeeper($0, for: group) },
+                              onAction: { confirm = model.confirmation(for: group) })
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var burstSection: some View {
+        if model.burstGroups.isEmpty {
+            if !model.isScanning {
+                Section {
+                    emptyRow("연속으로 찍은 사진이 없어요 🎉")
+                }
+            }
+        } else {
+            Section("연속 사진 \(model.burstGroups.count)묶음") {
+                ForEach(model.burstGroups) { group in
+                    GroupCard(group: group,
+                              keeperId: model.keeper(for: group),
+                              isWorking: model.workingGroupId == group.id,
+                              actionTitle: "GIF 만들고 정리",
+                              onSelect: { model.setKeeper($0, for: group) },
+                              onAction: { confirm = model.confirmation(for: group) })
+                }
+            }
+        }
+    }
+
+    private func emptyRow(_ text: String) -> some View {
+        Text(text)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .padding(.vertical, 24)
+    }
+
+    @ViewBuilder private var permissionContent: some View {
+        if uploader.authorization == .notDetermined {
+            ContentUnavailableView {
+                Label("사진 접근 권한이 필요합니다", systemImage: "photo.on.rectangle")
+            } description: {
+                Text("중복·연속 사진을 찾아 정리하려면 사진 보관함 읽기·쓰기 권한이 필요합니다.")
+            } actions: {
+                Button("사진 접근 허용하기") {
+                    Task {
+                        await uploader.requestAccess()
+                        if uploader.isAuthorized { await model.scan() }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        } else {
+            ContentUnavailableView {
+                Label("사진 접근이 꺼져 있습니다", systemImage: "photo.on.rectangle")
+            } description: {
+                Text("설정 › 개인정보 보호 › 사진에서 myAgent 사진을 '전체 접근'으로 바꿔 주세요.")
+            } actions: {
+                Button("설정 열기") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+    }
+}
+
+/// 묶음 카드 — 썸네일 가로 스트립(눌러서 대표 선택) + 실행 버튼
+private struct GroupCard: View {
+    let group: CleanupGroup
+    let keeperId: String?
+    let isWorking: Bool
+    let actionTitle: String
+    let onSelect: (String) -> Void
+    let onAction: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(group.title).font(.subheadline).fontWeight(.semibold)
+                Spacer()
+                Text(group.source).font(.caption).foregroundStyle(.secondary)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach(group.assets, id: \.localIdentifier) { asset in
+                        Button {
+                            onSelect(asset.localIdentifier)
+                        } label: {
+                            CleanupThumb(asset: asset, selected: asset.localIdentifier == keeperId)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            if !group.subtitle.isEmpty {
+                Text(group.subtitle).font(.caption).foregroundStyle(.secondary)
+            }
+            Button(role: .destructive) {
+                onAction()
+            } label: {
+                if isWorking {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                        Text("처리 중…")
+                    }
+                } else {
+                    Label(actionTitle, systemImage: "wand.and.stars")
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(isWorking)
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+/// 작은 사진 한 장 (대표 선택하면 테두리와 '대표' 표시)
+private struct CleanupThumb: View {
+    let asset: PHAsset
+    let selected: Bool
+    @State private var image: UIImage?
+
+    private static let side: CGFloat = 72
+
+    var body: some View {
+        ZStack {
+            Color.secondary.opacity(0.15)
+                .overlay {
+                    if let image {
+                        Image(uiImage: image).resizable().scaledToFill()
+                    }
+                }
+                .frame(width: Self.side, height: Self.side)
+                .clipped()
+            if selected {
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(Color.accentColor, lineWidth: 3)
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        Text("대표")
+                            .font(.caption2.bold())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor, in: Capsule())
+                            .padding(4)
+                    }
+                }
+            }
+        }
+        .frame(width: Self.side, height: Self.side)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .contentShape(RoundedRectangle(cornerRadius: 6))
+        .task(id: asset.localIdentifier) {
+            image = nil
+            for await next in AssetImages.thumbnails(of: asset, pixels: 216) { image = next }
+        }
+        .accessibilityElement()
+        .accessibilityLabel(selected ? "대표 사진" : "사진")
+    }
+}

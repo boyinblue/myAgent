@@ -17,6 +17,9 @@ struct ContentView: View {
             VoiceRecordView(recorder: recorder)
                 .tabItem { Label("녹음", systemImage: "mic.fill") }
                 .tag(1)
+            CleanupView()
+                .tabItem { Label("정리", systemImage: "wand.and.stars") }
+                .tag(2)
         }
         .onOpenURL { url in handleDeepLink(url) }
     }
