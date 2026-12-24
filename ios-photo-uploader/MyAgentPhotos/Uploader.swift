@@ -82,6 +82,8 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
     @Published private(set) var recordSyncMode: RecordSyncMode?
     @Published private(set) var recordSyncStatus = ""
     @Published private(set) var recordSyncError: String?
+    /// 기록 다시 맞추기·초기화가 진행 중인지 (버튼 스피너·비활성화용)
+    var recordSyncRunning: Bool { recordSyncMode != nil }
     /// 화면 자동 잠금 방지(isIdleTimerDisabled)를 켤 조건: 앱이 활성이고 전송 중이며 설정이 켜져 있을 때
     private var appInForeground = true
 
