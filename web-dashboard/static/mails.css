@@ -28,7 +28,12 @@
 
 .mail-back { display: none; margin: 12px 0 0 16px; }
 .mail-head { padding: 16px 20px 12px; border-bottom: 1px solid var(--border); }
-.mail-head h3 { margin: 0 0 8px; font-size: 18px; line-height: 1.4; overflow-wrap: anywhere; }
+.mail-head-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
+.mail-head-top h3 { margin: 0; font-size: 18px; line-height: 1.4; overflow-wrap: anywhere; }
+.mail-delete { flex: none; padding: 6px 12px; border: 1px solid var(--danger-border); border-radius: var(--radius-sm); background: var(--bg-surface); color: var(--danger); font: inherit; font-size: 13px; cursor: pointer; }
+.mail-delete:hover { background: var(--danger-soft); }
+.mail-delete:disabled { opacity: 0.6; cursor: default; }
+.mail-delete-error { color: var(--danger); }
 .mail-head dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 10px; margin: 0; font-size: 13px; }
 .mail-head dt { color: var(--text-muted); }
 .mail-head dd { margin: 0; overflow-wrap: anywhere; }

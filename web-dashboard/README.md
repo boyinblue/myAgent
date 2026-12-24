@@ -65,7 +65,7 @@ myAgent/
 | `static/history.js` | History 탭 화면 (연표 그래프, 시점 등록 창) |
 | `iphone_usb.py` | Settings 탭 📱 iPhone USB 자동 복사 API (`/api/iphone-usb/*`, 관리자 전용). UDID 별 별칭·하위 폴더·자동 복사 설정, 진행 상태, 수동 복사 |
 | `static/iphone_usb.js` | Settings 탭 iPhone USB 자동 복사 화면 (Porter 상태도 이 상태 JSON 을 읽습니다) |
-| `mails.py` | 메일 탭 API (`/api/mails`, 관리자 전용). Data 디스크 `Mails` 폴더의 `.eml` 을 읽기 전용으로 색인·검색 |
+| `mails.py` | 메일 탭 API (`/api/mails`, 관리자 전용). Data 디스크 `Mails` 폴더의 `.eml` 을 색인·검색하고, 관리자가 메일을 삭제 |
 | `static/mails.js`·`mails.css` | 메일 탭 화면 |
 | `homepage.py`·`templates/homepage/` | `/homepage` 옛 제로보드 홈페이지 복원 |
 | `start.log` | 백그라운드 실행 시 시작 메시지, 서버 로그 및 오류 기록 |
@@ -184,13 +184,17 @@ Settings 탭 **⚙️ 백업 드라이브 설정**(관리자 전용, `GET/PUT /a
 ## 메일 탭 (관리자 전용)
 
 Data 디스크의 `Mails` 폴더(하위 폴더 포함)에 있는 `.eml` 을 폴더·연도·첨부 여부로 거르고, 제목·사람·본문·첨부 이름으로 검색합니다.
-다른 폴더를 쓰려면 `config.json` 에 `"mails": {"path": "/경로"}` 를 넣습니다. 원본 메일은 고치거나 지우지 않습니다.
+다른 폴더를 쓰려면 `config.json` 에 `"mails": {"path": "/경로"}` 를 넣습니다. 원본 메일은 고치지 않습니다.
+모든 `/api/mails/*` 는 관리자 전용입니다 — 비로그인은 401 `login_required`, 로그인한 비관리자는 403 `admin_required` 이며,
+비관리자 화면에는 메일 탭·메일 패널·날짜 페이지의 메일 목록이 아예 렌더되지 않습니다.
 
 - 탭을 열면 새로 생기거나 바뀐 메일만 읽어 `.runtime/mails.db` 에 색인합니다(본문 포함, 본인만 읽기 권한). 지워도 다시 만듭니다.
 - 날짜 페이지의 **🔗 그날의 링크** 카드에 그날 쓴 글·연결된 블로그 글과 함께 그날 이메일이 나옵니다. 누르면 메일 탭에서 열립니다.
 - 내용이 똑같은 파일이 여러 폴더에 있으면 "모든 폴더" 목록에는 한 번만 나옵니다.
 - 본문 HTML 은 스크립트·폼을 걷어 내고 스크립트가 막힌 iframe 에 보여 줍니다. 외부 이미지는 발신자가 열람을 알 수 있어
   **이미지 표시** 를 눌러야 불러옵니다.
+- **삭제(관리자)**: 메일 상세의 `🗑️ 삭제` 는 확인을 거쳐 `DELETE /api/mails/<id>` 를 부릅니다. 그 메일과 내용이 같은 사본 `.eml` 파일을 모두 지우고
+  색인에서 뺍니다. 지운 내용의 해시는 `mails.db` 의 `deleted_mails` 에 남겨, 폴더를 다시 훑어 파일이 다시 나타나도 목록에 되살아나지 않습니다.
 
 ## 옛 홈페이지 (`/homepage`)
 

@@ -1,11 +1,11 @@
-// 📧 메일 탭 (관리자 화면에만 로드됩니다) — Data 디스크의 Mails 폴더를 읽기 전용으로 봅니다.
+// 📧 메일 탭 (관리자 화면에만 로드됩니다) — Data 디스크의 Mails 폴더를 보여 주고, 관리자가 메일을 지울 수 있습니다.
 // 메일 HTML 은 서버가 정리해 주고, 여기서는 스크립트를 막은 iframe(sandbox) 안에만 넣습니다.
 // dashboard.html 의 공용 함수(adminSend, escapeHtml, switchTab)를 씁니다.
 (function () {
   'use strict';
 
   const $ = (id) => document.getElementById(id);
-  const state = { page: 1, openId: null, listToken: 0, readToken: 0, timer: null };
+  const state = { page: 1, openId: null, openMail: null, listToken: 0, readToken: 0, timer: null };
   const EMPTY_READER = '<p class="mail-empty">왼쪽에서 메일을 고르면 여기에 내용이 나옵니다.</p>';
 
   const isActive = () => $('tab-mails').classList.contains('active');
@@ -105,7 +105,8 @@
     const rows = [['보낸 사람', mail.from], ['받는 사람', mail.to], ['참조', mail.cc]]
       .filter(([, people]) => people.length)
       .map(([label, people]) => `<dt>${label}</dt><dd>${escapeHtml(people.map(person).join(', '))}</dd>`).join('');
-    $('mailContent').innerHTML = `<div class="mail-head"><h3>${escapeHtml(mail.subject || '(제목 없음)')}</h3>
+    $('mailContent').innerHTML = `<div class="mail-head"><div class="mail-head-top"><h3>${escapeHtml(mail.subject || '(제목 없음)')}</h3>
+        <button type="button" class="mail-delete" data-delete title="이 메일을 삭제">🗑️ 삭제</button></div>
         <dl>${rows}<dt>날짜</dt><dd>${escapeHtml(mail.date)}</dd><dt>폴더</dt><dd>${escapeHtml(folderLabel(mail.folder))}</dd></dl>
         ${mail.attachments.length ? `<div class="mail-files">${mail.attachments.map((a) =>
           `<a href="${escapeHtml(a.url)}" download>📎 ${escapeHtml(a.name)} · ${formatSize(a.size)}</a>`).join('')}</div>` : ''}</div>
@@ -130,6 +131,7 @@
   async function read(id, { images = false } = {}) {
     const token = ++state.readToken;
     state.openId = id;
+    state.openMail = null;
     document.querySelectorAll('#mailList .mail-row').forEach((row) => row.classList.toggle('is-open', row.dataset.id === id));
     $('mailLayout').classList.add('is-reading');
     if (!images) {
@@ -139,9 +141,35 @@
     }
     try {
       const mail = await get(`/api/mails/${id}${images ? '?images=1' : ''}`);
-      if (token === state.readToken) renderMail(mail);
+      if (token === state.readToken) { state.openMail = mail; renderMail(mail); }
     } catch (e) {
       if (token === state.readToken) $('mailContent').innerHTML = `<p class="mail-empty">메일을 열지 못했습니다: ${escapeHtml(e.message)}</p>`;
+    }
+  }
+
+  // 관리자 삭제 — 확인 뒤 서버에서 지우고(사본 파일까지) 목록을 다시 읽습니다
+  async function remove(id) {
+    if (!id) return;
+    const subject = state.openMail && state.openMail.id === id ? (state.openMail.subject || '(제목 없음)') : '';
+    if (!confirm(`이 메일을 삭제할까요?\n\n${subject}\n\n메일 파일(.eml)을 지우므로 되돌릴 수 없습니다.`)) return;
+    const btn = $('mailContent').querySelector('[data-delete]');
+    if (btn) btn.disabled = true;
+    try {
+      const { resp, data } = await adminSend(`/api/mails/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      state.openId = null;
+      state.openMail = null;
+      $('mailContent').innerHTML = EMPTY_READER;
+      $('mailLayout').classList.remove('is-reading');
+      const remaining = document.querySelectorAll('#mailList .mail-row').length;
+      load(remaining <= 1 && state.page > 1 ? state.page - 1 : state.page, { keepScroll: true });
+    } catch (e) {
+      if (btn) btn.disabled = false;
+      const note = document.createElement('p');
+      note.className = 'mail-empty mail-delete-error';
+      note.setAttribute('role', 'alert');
+      note.textContent = `메일을 삭제하지 못했습니다: ${e.message}`;
+      $('mailContent').insertAdjacentElement('afterbegin', note);
     }
   }
 
@@ -151,6 +179,7 @@
     state.listToken++;
     state.readToken++;
     state.openId = null;
+    state.openMail = null;
     $('mailSearch').value = '';
     ['mailList', 'mailPager', 'mailStatus'].forEach((id) => { $(id).innerHTML = ''; });
     $('mailContent').innerHTML = EMPTY_READER;
@@ -165,6 +194,7 @@
   $('mailPager').addEventListener('click', (e) => { const btn = e.target.closest('[data-page]'); if (btn) load(Number(btn.dataset.page)); });
   $('mailReader').addEventListener('click', (e) => {
     if (e.target.closest('[data-images]')) read(state.openId, { images: true });
+    else if (e.target.closest('[data-delete]')) remove(state.openId);
     else if (e.target.closest('.mail-back')) $('mailLayout').classList.remove('is-reading');
   });
   window.addEventListener('resize', fitFrame);

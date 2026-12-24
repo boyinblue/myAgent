@@ -1,16 +1,19 @@
 # -*- coding: utf-8 -*-
-"""📧 메일 탭 API — Data 디스크의 Mails 폴더에 모아 둔 .eml 을 읽기 전용으로 보여 줍니다 (관리자 전용).
+"""📧 메일 탭 API — Data 디스크의 Mails 폴더에 모아 둔 .eml 을 보여 주고, 관리자가 지울 수 있습니다 (관리자 전용).
 
 라우트
-  GET /api/mails?q=&folder=&year=&date=&attach=1&page=   목록 + 폴더·연도별 개수 + 색인 상태 (date=YYYY-MM-DD: 날짜 페이지용)
-  GET /api/mails/<id>?images=1                     본문·첨부 목록 (images=1 이면 외부 이미지 허용)
-  GET /api/mails/<id>/part/<n>[?inline=1]          첨부 내려받기 / 본문 안 이미지
+  GET    /api/mails?q=&folder=&year=&date=&attach=1&page=   목록 + 폴더·연도별 개수 + 색인 상태 (date=YYYY-MM-DD: 날짜 페이지용)
+  GET    /api/mails/<id>?images=1                     본문·첨부 목록 (images=1 이면 외부 이미지 허용)
+  GET    /api/mails/<id>/part/<n>[?inline=1]          첨부 내려받기 / 본문 안 이미지
+  DELETE /api/mails/<id>                             메일 삭제 (관리자 전용 · 같은 내용의 사본 파일까지)
 
 동작
   - 폴더는 config.json 의 `mails.path`, 없으면 `photo_index.media` 디스크의 `Mails` 입니다.
   - 목록·검색용 색인은 `.runtime/mails.db` 입니다. 지워도 다음에 메일 탭을 열 때 다시 만듭니다.
     크기·mtime·ctime 이 바뀐 파일만 다시 읽으므로, 복사 중이던 메일도 복사가 끝나면 바로잡힙니다.
-  - 원본 메일은 절대 고치지 않습니다. 같은 내용의 파일이 여러 폴더에 있으면 목록에는 한 번만 나옵니다.
+  - 원본 메일은 고치지 않습니다. 같은 내용의 파일이 여러 폴더에 있으면 목록에는 한 번만 나옵니다.
+  - 삭제는 지운 메일과 같은 내용(sha256)의 `.eml` 파일과 색인 행을 모두 지우고, 그 해시를
+    `deleted_mails` 에 남겨 두어 폴더를 다시 훑어도(파일이 다시 나타나도) 목록에 살아나지 않게 합니다.
 
 안전
   - 메일 HTML 은 여기서 스크립트·폼·외부 참조를 걷어 내고, 화면은 스크립트를 막은 iframe(sandbox)에
@@ -62,6 +65,7 @@ DB_PATH = PROJECT_ROOT / ".runtime" / "mails.db"
 _root_override = None           # 테스트에서 임시 폴더로 바꿔 끼웁니다
 
 _sync_lock = threading.Lock()
+_index_lock = threading.RLock()  # 색인·삭제가 서로 엇갈리지 않게 (지우는 중에 색인이 다시 넣지 않도록)
 _state = {"running": False, "done": 0, "total": 0, "last": 0.0, "error": ""}
 
 
@@ -288,6 +292,10 @@ def _connect():
             PRAGMA user_version = {SCHEMA_VERSION};
             COMMIT;
         """)
+    # 관리자가 지운 메일의 내용 해시 — 다시 훑어도 목록에 되살리지 않습니다 (색인을 다시 만들어도 남습니다)
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='deleted_mails'").fetchone():
+        with conn:
+            conn.execute("CREATE TABLE deleted_mails (hash TEXT PRIMARY KEY, deleted_at TEXT NOT NULL, subject TEXT NOT NULL)")
     return conn
 
 
@@ -337,25 +345,32 @@ def sync_index():
     root = mails_root()
     if not root.is_dir():
         return   # 디스크가 빠져 있을 때: 색인은 그대로 둡니다
-    found = _scan(root)
-    with closing(_connect()) as conn:
-        known = {bytes(r["path"]): r["stamp"] for r in conn.execute("SELECT path, stamp FROM mails")}
-        todo = [rel for rel, (stamp, _) in found.items() if known.get(rel) != stamp]
-        _state.update(done=0, total=len(todo))
-        with conn:
-            conn.executemany("DELETE FROM mails WHERE path = ?", [(rel,) for rel in known if rel not in found])
-        for start in range(0, len(todo), 50):
-            rows = []
-            for rel in todo[start:start + 50]:
-                stamp, mtime = found[rel]
-                try:
-                    with open(os.path.join(os.fsencode(root), rel), "rb") as f:
-                        rows.append(_index_row(rel, stamp, f.read(), mtime))
-                except Exception as exc:   # 메일 하나가 깨졌다고 나머지를 못 보면 안 됩니다
-                    print(f"[mails] 색인하지 못한 메일 1건: {type(exc).__name__}")
-                _state["done"] += 1
+    with _index_lock:
+        found = _scan(root)
+        with closing(_connect()) as conn:
+            blocked = {r["hash"] for r in conn.execute("SELECT hash FROM deleted_mails")}
+            known = {bytes(r["path"]): r["stamp"] for r in conn.execute("SELECT path, stamp FROM mails")}
+            todo = [rel for rel, (stamp, _) in found.items() if known.get(rel) != stamp]
+            _state.update(done=0, total=len(todo))
             with conn:
-                conn.executemany("INSERT OR REPLACE INTO mails VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+                conn.executemany("DELETE FROM mails WHERE path = ?", [(rel,) for rel in known if rel not in found])
+            for start in range(0, len(todo), 50):
+                rows = []
+                for rel in todo[start:start + 50]:
+                    stamp, mtime = found[rel]
+                    try:
+                        with open(os.path.join(os.fsencode(root), rel), "rb") as f:
+                            row = _index_row(rel, stamp, f.read(), mtime)
+                    except Exception as exc:   # 메일 하나가 깨졌다고 나머지를 못 보면 안 됩니다
+                        print(f"[mails] 색인하지 못한 메일 1건: {type(exc).__name__}")
+                        _state["done"] += 1
+                        continue
+                    _state["done"] += 1
+                    if row[3] in blocked:
+                        continue   # 관리자가 지운 메일과 같은 내용은 다시 넣지 않습니다
+                    rows.append(row)
+                with conn:
+                    conn.executemany("INSERT OR REPLACE INTO mails VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
 
 
 def _run_sync():
@@ -448,8 +463,10 @@ def clean_html(source: str, inline_urls: dict, allow_remote: bool):
 
 @bp.before_request
 def _require_admin():
-    """개인 메일이라 모든 라우트가 관리자 전용입니다."""
-    if not _auth["is_authenticated"]() or not _auth["is_admin"]():
+    """개인 메일이라 모든 라우트가 관리자 전용입니다 — 비로그인은 401, 로그인한 비관리자는 403."""
+    if not _auth["is_authenticated"]():
+        return jsonify({"error": "로그인이 필요합니다.", "code": "login_required"}), 401
+    if not _auth["is_admin"]():
         return jsonify({"error": ADMIN_REQUIRED_MESSAGE, "code": "admin_required"}), 403
     return None
 
@@ -543,6 +560,59 @@ def api_mail(mail_id):
         "success": True, "id": mail_id, "subject": row["subject"], "date": row["date"], "folder": row["folder"],
         "from": decode_addresses(message.get("from")), "to": decode_addresses(message.get("to")),
         "cc": decode_addresses(message.get("cc")), "attachments": attachments, **result})
+
+
+def _mail_file_path(root: Path, rel: bytes):
+    """색인의 상대 경로가 메일 폴더 안을 가리키는지 확인한 전체 경로. 아니면 None."""
+    if not rel or rel.startswith(b"/") or b"\x00" in rel:
+        return None
+    base = os.path.realpath(os.fsencode(root))
+    try:
+        joined = os.path.normpath(os.path.join(base, rel))
+        if joined == base or os.path.commonpath([base, joined]) != base:
+            return None
+        if os.path.commonpath([base, os.path.realpath(joined)]) != base:
+            return None
+    except ValueError:   # 다른 드라이브 등
+        return None
+    return joined
+
+
+@bp.route("/api/mails/<mail_id>", methods=["DELETE"])
+def api_delete_mail(mail_id):
+    """관리자 메일 삭제 — 같은 내용의 사본 .eml 까지 지우고, 그 내용 해시를 지운 메일로 남깁니다."""
+    with _index_lock:
+        with closing(_connect()) as conn:
+            row = conn.execute("SELECT hash, subject FROM mails WHERE id = ?", (mail_id,)).fetchone()
+            if row is None:
+                return jsonify({"error": "메일을 찾을 수 없습니다"}), 404
+            target_hash = row["hash"]
+            entries = conn.execute("SELECT path FROM mails WHERE hash = ?", (target_hash,)).fetchall()
+            root = mails_root()
+            targets = []
+            for entry in entries:
+                path = _mail_file_path(root, bytes(entry["path"]))
+                if path is None:
+                    return jsonify({"error": "메일 파일 경로가 올바르지 않아 지우지 못했습니다."}), 500
+                targets.append(path)
+            removed = 0
+            for path in targets:
+                try:
+                    info = os.lstat(path)
+                except FileNotFoundError:
+                    continue   # 파일이 이미 없으면 색인만 정리합니다
+                if not stat.S_ISREG(info.st_mode):
+                    return jsonify({"error": "메일 파일이 보통 파일이 아니라 지우지 못했습니다."}), 500
+                try:
+                    os.unlink(path)
+                except OSError:
+                    return jsonify({"error": "메일 파일을 지우지 못했습니다. Data 디스크 연결과 권한을 확인해 주세요."}), 500
+                removed += 1
+            with conn:
+                conn.execute("INSERT OR REPLACE INTO deleted_mails (hash, deleted_at, subject) VALUES (?,?,?)",
+                             (target_hash, datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"), row["subject"]))
+                conn.execute("DELETE FROM mails WHERE hash = ?", (target_hash,))
+    return jsonify({"success": True, "id": mail_id, "deleted": removed})
 
 
 # 브라우저가 그림으로만 다루는 형식. SVG·HTML 은 스크립트가 들어갈 수 있어 항상 내려받게 합니다.

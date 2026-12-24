@@ -7868,6 +7868,7 @@
   }
 
   async function loadDayMails() {
+    if (!SERVER_IS_ADMIN) return;   // 비관리자 화면에서는 /api/mails 를 부르지 않습니다
     const box = document.getElementById('dayMails');
     if (!box) return;
     clearDayMails();

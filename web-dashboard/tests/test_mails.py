@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""📧 메일 탭 회귀 테스트 — 색인·한글 인코딩·검색·본문 정리·첨부·관리자 전용
+"""📧 메일 탭 회귀 테스트 — 색인·한글 인코딩·검색·본문 정리·첨부·관리자 전용·관리자 삭제
 
 실행: python3 -m unittest discover -s web-dashboard/tests -p 'test_mails.py' -v
 """
@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 WEB_DASHBOARD_DIR = Path(__file__).resolve().parents[1]
@@ -89,9 +90,14 @@ class MailsTest(unittest.TestCase):
         for path in paths:
             resp = self.client.get(path)
             self.assertEqual((resp.status_code, resp.get_json()["code"]), (403, "admin_required"), path)
+        resp = self.client.delete(f"/api/mails/{mail_id}")
+        self.assertEqual((resp.status_code, resp.get_json()["code"]), (403, "admin_required"))
         logout(self.client)
         for path in paths:
             assert_login_required(self, self.client.get(path))
+        assert_login_required(self, self.client.delete(f"/api/mails/{mail_id}"))
+        # 누가 지우려 해도 파일은 그대로 있습니다
+        self.assertTrue((self.root / "20090707_1549_bora_점심.eml").exists())
 
     def test_list_decodes_korean_and_merges_copies(self):
         data = self._list()
@@ -165,8 +171,78 @@ class MailsTest(unittest.TestCase):
                 session.update(authenticated=True, username="u", admin_authenticated=admin)
                 page = render_template("dashboard.html", server_git={}, is_admin_user=admin,
                                        current_user={"username": "u", "display_name": "", "role": "admin" if admin else "user"})
-            for marker in ('data-tab="mails"', 'id="tab-mails"', "mails.js"):
+            for marker in ('data-tab="mails"', 'id="tab-mails"', 'id="dayMails"', 'id="dayMailMore"',
+                           "mails.js", "mails.css"):
                 self.assertEqual(marker in page, admin, marker)
+
+    def test_day_mail_fetch_is_guarded_for_non_admin(self):
+        template = (WEB_DASHBOARD_DIR / "templates" / "dashboard.html").read_text(encoding="utf-8")
+        head = template.split("async function loadDayMails()", 1)[1].split("try {", 1)[0]
+        self.assertIn("if (!SERVER_IS_ADMIN) return;", head)
+        self.assertIn("if (!box) return;", head)
+
+    def test_admin_can_delete_mail_and_all_copies(self):
+        plain = self._list(q="점심")["mails"][0]
+        resp = self.client.delete(f"/api/mails/{plain['id']}")
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        self.assertEqual(resp.get_json()["deleted"], 2)   # 기본 폴더 + 받은메일함 사본
+        self.assertFalse((self.root / "20090707_1549_bora_점심.eml").exists())
+        self.assertFalse((self.root / "받은메일함" / "copy.eml").exists())
+        self.assertEqual(self.client.get(f"/api/mails/{plain['id']}").status_code, 404)
+        data = self._list()
+        self.assertEqual([m["subject"] for m in data["mails"]], ["이용대금 명세서"])
+        self.assertEqual(data["total"], 1)
+        self.assertEqual(self._delete(plain["id"]).status_code, 404)
+        self.assertEqual(self._delete("nope").status_code, 404)
+
+    def _delete(self, mail_id):
+        return self.client.delete(f"/api/mails/{mail_id}")
+
+    def test_deleted_mail_does_not_come_back_after_sync(self):
+        plain = self._list(q="점심")["mails"][0]
+        self.assertEqual(self._delete(plain["id"]).status_code, 200)
+        # 같은 내용의 파일이 다시 들어와도(외부 동기화·복사) 목록에 되살아나지 않습니다
+        (self.root / "받은메일함" / "copy_again.eml").write_bytes(PLAIN)
+        mails.sync_index()
+        data = self._list()
+        self.assertEqual(data["total"], 1)
+        self.assertNotIn("점심 100% 먹자", [m["subject"] for m in data["mails"]])
+        # 다른 메일은 그대로 남아 있습니다
+        self.assertEqual(self._list(q="명세서")["total"], 1)
+
+    def test_delete_rejects_cross_origin(self):
+        plain = self._list(q="점심")["mails"][0]
+        resp = self.client.delete(f"/api/mails/{plain['id']}", headers={
+            "Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"})
+        self.assertEqual((resp.status_code, resp.get_json()["code"]), (403, "csrf_failed"))
+        self.assertTrue((self.root / "20090707_1549_bora_점심.eml").exists())
+        self.assertEqual(self._list(q="점심")["total"], 1)
+        # 같은 출처에서 온 삭제는 통과합니다
+        resp = self.client.delete(f"/api/mails/{plain['id']}", headers={
+            "Origin": "http://localhost", "Sec-Fetch-Site": "same-origin"})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+
+    def test_delete_refuses_paths_outside_mail_folder(self):
+        victim = self.tmp / "victim.eml"
+        victim.write_bytes(PLAIN)
+        bad_id = "b" * 20
+        with closing(mails._connect()) as conn:
+            with conn:
+                conn.execute("INSERT INTO mails VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                             (bad_id, b"../victim.eml", "1:1:1", "hash", "", "2009-07-07 15:49",
+                              "bad", "", "", "", "", 0, "bad"))
+        resp = self._delete(bad_id)
+        self.assertEqual(resp.status_code, 500)
+        self.assertTrue(victim.exists())
+        self.assertEqual(self._list()["total"], 3)   # 보통 메일 2통 + 끼워 넣은 행이 그대로 남아 있습니다
+
+    def test_delete_ui_is_wired(self):
+        source = (WEB_DASHBOARD_DIR / "static" / "mails.js").read_text(encoding="utf-8")
+        for needle in ("data-delete", "method: 'DELETE'", "confirm(", "/api/mails/${encodeURIComponent(id)}"):
+            self.assertIn(needle, source)
+        css = (WEB_DASHBOARD_DIR / "static" / "mails.css").read_text(encoding="utf-8")
+        self.assertIn(".mail-delete", css)
+        self.assertIn("var(--danger", css)
 
     def test_frame_never_allows_scripts(self):
         source = (WEB_DASHBOARD_DIR / "static" / "mails.js").read_text(encoding="utf-8")
