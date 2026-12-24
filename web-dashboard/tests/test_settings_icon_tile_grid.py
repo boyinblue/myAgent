@@ -3,7 +3,7 @@
 """⚙️ 설정 탭 동일 크기 아이콘 타일 그리드 ↔ 상세 뷰 회귀 테스트
 
 - 설정 홈(#settingsHome)은 카드 목록이 아니라 같은 크기의 정사각형 아이콘 타일 그리드입니다.
-  타일마다 큰 이모지 + 짧은 이름만 있고, 기존 설정 카드 22개(일반 6 · 관리자 8 · 사진 관리 8)와
+  타일마다 큰 이모지 + 짧은 이름만 있고, 기존 설정 카드 23개(일반 6 · 관리자 9 · 사진 관리 8)와
   1:1 로 연결됩니다.
 - 타일을 누르면 openSettingsDetail(cardId) 이 상세 뷰(#settingsDetail)에서 그 카드 하나만 전체 폭으로
   열고, 내부 <details> 를 자동으로 펼칩니다. ← 설정(closeSettingsDetail) 또는 설정 탭을 다시 누르면
@@ -33,6 +33,7 @@ REGULAR_TILE_IDS = [
 ]
 ADMIN_TILE_IDS = [
     "settingsCardHealth", "settingsCardPiMetrics",   # 서버 상태·온도는 관리자 전용
+    "settingsCardPhonePairing",
     "settingsCardBackup", "settingsCardExtAlert", "settingsCardPlugins", "settingsCardConfigFile",
     "settingsCardUserAdmin", "settingsCardGemini", "settingsCardOverflow", "settingsCardUsb",
 ]
@@ -92,8 +93,8 @@ class SettingsIconTileGridTest(unittest.TestCase):
     def test_home_has_exactly_one_icon_tile_per_existing_settings_card(self):
         home = _home_markup()
         targets = re.findall(r'data-settings-target="([^"]+)"', home)
-        self.assertEqual(len(targets), 22)
-        self.assertEqual(len(set(targets)), 22)
+        self.assertEqual(len(targets), 23)
+        self.assertEqual(len(set(targets)), 23)
         self.assertEqual(set(targets), set(ALL_TILE_IDS))
         for card_id in ALL_TILE_IDS:
             self.assertEqual(TEMPLATE.count(f'id="{card_id}"'), 1, card_id)
@@ -106,7 +107,7 @@ class SettingsIconTileGridTest(unittest.TestCase):
     def test_tiles_show_only_icon_and_short_label_no_card_body_or_forms(self):
         home = _home_markup()
         tiles = re.findall(r'<button type="button" class="settings-tile"[^>]*>(.*?)</button>', home, flags=re.S)
-        self.assertEqual(len(tiles), 22)
+        self.assertEqual(len(tiles), 23)
         for inner in tiles:
             spans = re.findall(r'<span class="settings-tile-(icon|label)"[^>]*>[^<]+</span>', inner)
             self.assertEqual(len(spans), 2, inner)
@@ -135,7 +136,7 @@ class SettingsIconTileGridTest(unittest.TestCase):
         self.assertIn("#tab-settings .settings-tile { gap: 5px; padding: 8px 5px; border-radius: 13px; }", mobile)
         self.assertNotIn("aspect-ratio: auto", mobile)
         # 타일별로 크기를 바꾸는 규칙이 없습니다 (모든 타일이 .settings-tile 하나의 규칙을 공유)
-        self.assertEqual(TEMPLATE.count('class="settings-tile"'), 22)
+        self.assertEqual(TEMPLATE.count('class="settings-tile"'), 23)
         self.assertNotIn("settings-tile-wide", TEMPLATE)
         self.assertNotIn("settings-tile-small", TEMPLATE)
 
@@ -221,7 +222,7 @@ class SettingsIconTileGridTest(unittest.TestCase):
     def test_admin_rendered_html_has_all_tiles_and_non_admin_isolated(self):
         admin_body = _render_body(True)
         admin_targets = re.findall(r'data-settings-target="([^"]+)"', admin_body)
-        self.assertEqual(len(admin_targets), 22)
+        self.assertEqual(len(admin_targets), 23)
         for card_id in ALL_TILE_IDS:
             self.assertIn(f'data-settings-target="{card_id}"', admin_body, card_id)
             self.assertIn(f'id="{card_id}"', admin_body, card_id)

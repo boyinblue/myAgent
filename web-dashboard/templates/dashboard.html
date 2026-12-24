@@ -3850,6 +3850,10 @@
           <section class="settings-group" aria-labelledby="settingsHomeAdminTitle">
             <h3 class="settings-group-title" id="settingsHomeAdminTitle">🔐 관리자 전용</h3>
             <div class="settings-tile-grid">
+              <button type="button" class="settings-tile" data-settings-target="settingsCardPhonePairing" onclick="openSettingsDetail('settingsCardPhonePairing')">
+                <span class="settings-tile-icon" aria-hidden="true">📱</span>
+                <span class="settings-tile-label">앱 연결 (QR · PC 코드)</span>
+              </button>
               <button type="button" class="settings-tile" data-settings-target="settingsCardBackup" onclick="openSettingsDetail('settingsCardBackup')">
                 <span class="settings-tile-icon" aria-hidden="true">☁️</span>
                 <span class="settings-tile-label">Drive 백업</span>
@@ -4173,17 +4177,17 @@
           <h3 class="settings-group-title" id="settingsGroupAdminTitle">🔐 관리자 전용</h3>
           <div class="settings-grid">
 
-            <!-- 📱 아이폰 앱 QR 연결: 1회용 페어링 코드(5분 만료)를 QR 로 찍어 주소·토큰을 자동 입력 (관리자 전용) -->
+            <!-- 📱 앱 연결 (QR · PC 코드): 1회용 페어링 코드(5분 만료)를 아이폰 QR 로 찍거나 PC 앱(MyAgentUploader.exe)에 입력 (관리자 전용) -->
             <article class="settings-card" id="settingsCardPhonePairing">
               <header class="settings-card-head">
                 <span class="settings-card-icon" aria-hidden="true">📱</span>
                 <div class="settings-card-title">
-                  <h3>아이폰 앱 QR 연결</h3>
-                  <p>아이폰의 <b>myAgent 사진</b> 앱에서 카메라로 QR 코드를 찍으면 집 주소·외부 주소·업로드 토큰이 자동 입력됩니다. QR에는 5분 동안 한 번만 쓸 수 있는 짧은 코드만 들어가고 토큰 원문은 넣지 않습니다.</p>
+                  <h3>앱 연결 (QR · PC 코드)</h3>
+                  <p><b>아이폰 앱 QR 연결</b>과 PC 앱(<b>MyAgentUploader.exe</b>) 1회용 코드가 모두 여기 있습니다. 아이폰의 <b>myAgent 사진</b> 앱에서 카메라로 QR 코드를 찍거나, PC 앱에 아래 <b>PC 앱 코드</b>를 입력하면 집 주소·외부 주소·업로드 토큰이 자동 입력됩니다. QR·코드는 5분 동안 한 번만 쓸 수 있고 토큰 원문은 넣지 않습니다.</p>
                 </div>
               </header>
               <div class="settings-card-body">
-                <button type="button" id="phonePairingOpenBtn" onclick="openPhonePairing()">📱 아이폰 앱 QR 연결</button>
+                <button type="button" id="phonePairingOpenBtn" onclick="openPhonePairing()">📱 앱 연결 코드 받기 (QR · PC 코드)</button>
                 <span class="sub" id="phonePairingCardNote" role="status"></span>
               </div>
             </article>
@@ -17819,7 +17823,7 @@
       <h3 id="phonePairingTitle">📱 아이폰 앱 QR 연결</h3>
       <button type="button" class="phone-pair-close" onclick="closePhonePairing()" aria-label="닫기">✕</button>
     </div>
-    <p class="phone-pair-hint">아이폰에서 <b>myAgent 사진</b> 앱 → 설정 → <b>QR 코드로 연결</b>을 누르고 아래 QR 코드를 비춰 주세요. 이 코드는 <b>한 번만</b> 쓸 수 있고 <b id="phonePairingCountdown">5:00</b> 뒤에 만료됩니다.</p>
+    <p class="phone-pair-hint">아이폰에서 <b>myAgent 사진</b> 앱 → 설정 → <b>QR 코드로 연결</b>을 누르고 아래 QR 코드를 비춰 주세요. PC 앱(<b>MyAgentUploader.exe</b>)에서는 <b>페어링 코드로 연결</b>에 아래 <b>PC 앱 코드</b>를 입력하세요. 이 코드는 <b>한 번만</b> 쓸 수 있고 <b id="phonePairingCountdown">5:00</b> 뒤에 만료됩니다.</p>
     <div class="phone-pair-qr" id="phonePairingQr"><span class="phone-pair-qr-loading">QR 코드를 만드는 중…</span></div>
     <div class="phone-pair-expired" id="phonePairingExpired" hidden>QR 코드가 만료되었습니다. <b>새 QR 발급</b>을 눌러 다시 받으세요.</div>
     <div class="phone-pair-urls">

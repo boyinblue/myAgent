@@ -265,11 +265,43 @@ class PhonePairingTest(unittest.TestCase):
 
         admin_html = render(True)
         user_html = render(False)
-        for needle in ('id="phonePairingOpenBtn"', '아이폰 앱 QR 연결', 'id="phonePairingModal"', 'phone_pairing.js'):
+        for needle in ('id="phonePairingOpenBtn"', '아이폰 앱 QR 연결', '앱 연결 (QR · PC 코드)', 'PC 앱 코드',
+                       'id="phonePairingModal"', 'phone_pairing.js'):
             self.assertIn(needle, admin_html, needle)
             self.assertNotIn(needle, user_html, needle)
         self.assertIn("/api/phone/pairing/create", (WEB_DASHBOARD_DIR / "static" / "phone_pairing.js").read_text("utf-8"))
         self.assertNotIn("PHONE_UPLOAD_TOKEN", admin_html)
+
+    def test_settings_home_has_phone_pairing_tile_linking_to_detail_card(self):
+        """설정 홈 타일 그리드(🔐 관리자 전용)에 앱 연결 타일이 있어야 상세 카드로 들어갈 수 있습니다."""
+        from flask import render_template, session
+
+        def render(is_admin):
+            with dashboard_app.app.test_request_context("/dashboard"):
+                session["authenticated"] = True
+                session["username"] = "boss" if is_admin else "viewer"
+                session["role"] = "admin" if is_admin else "user"
+                session["admin_authenticated"] = bool(is_admin)
+                return render_template("dashboard.html", server_git={}, current_user={"username": "boss"},
+                                       is_admin_user=is_admin)
+
+        admin_html = render(True)
+        home_start = admin_html.index('id="settingsHome"')
+        detail_start = admin_html.index('id="settingsDetail"', home_start)
+        home = admin_html[home_start:detail_start]
+        # 관리자 전용 그룹 안의 타일 버튼이 상세 카드 settingsCardPhonePairing 를 엽니다
+        admin_group = home[home.index('id="settingsHomeAdminTitle"'):]
+        self.assertIn('data-settings-target="settingsCardPhonePairing"', admin_group)
+        self.assertIn("onclick=\"openSettingsDetail('settingsCardPhonePairing')\"", admin_group)
+        self.assertIn('<span class="settings-tile-icon" aria-hidden="true">📱</span>', admin_group)
+        self.assertIn('<span class="settings-tile-label">앱 연결 (QR · PC 코드)</span>', admin_group)
+        # 짝이 되는 상세 카드가 설정 상세 뷰 안에 있습니다
+        detail = admin_html[detail_start:]
+        self.assertIn('id="settingsCardPhonePairing"', detail)
+        # 타일·카드는 비관리자에게 내려가지 않습니다
+        user_html = render(False)
+        self.assertNotIn('data-settings-target="settingsCardPhonePairing"', user_html)
+        self.assertNotIn('id="settingsCardPhonePairing"', user_html)
 
     # ---- 4. 삭제된 사진(photo_trash) 재업로드 차단 ----
 
