@@ -14,8 +14,10 @@
 
 import hashlib
 import hmac
+import json
 import os
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -41,6 +43,33 @@ bp = Blueprint("phone_upload", __name__)
 _save_lock = threading.Lock()
 _scan_hook = {"start": None, "running": lambda: False}
 _schema_done = set()
+_pairing_schema_done = set()
+
+# 1회용 QR 페어링 — 관리자 화면에서 만든 짧은 코드(5분 만료 · 1회 사용)를 아이폰 앱이 받아
+# 사진 업로드 토큰(PHONE_UPLOAD_TOKEN)으로 교환합니다. QR·DB 에는 토큰 원문이 아니라 해시만 저장합니다.
+PAIRING_TTL_SECONDS = 300
+PAIRING_MAX_FAILURES = 10            # 같은 IP 에서 window 동안 실패 허용 횟수 (브루트포스 방지)
+PAIRING_RATE_WINDOW_SECONDS = 60
+DEFAULT_EXTERNAL_URL = "https://boyinblue.duckdns.org"
+ADMIN_REQUIRED_MESSAGE = "관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요."
+LOGIN_REQUIRED_MESSAGE = "로그인이 필요합니다."
+
+PAIRING_SCHEMA = """
+CREATE TABLE IF NOT EXISTS phone_pairing_codes (
+    code_hash TEXT PRIMARY KEY,          -- 페어링 코드의 SHA-256 (원문은 저장하지 않음)
+    created_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    used_at REAL,
+    lan_url TEXT NOT NULL,
+    external_url TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_phone_pairing_expires ON phone_pairing_codes(expires_at);
+"""
+
+# register_phone_routes 로 app 의 인증 함수를 넘겨받습니다 (관리자 확인용)
+_auth_hooks = {"is_authenticated": None, "is_admin": None}
+_pairing_rate_lock = threading.Lock()
+_pairing_failures = {}   # ip -> [실패 시각(epoch 초), ...]
 
 # 지금 받고 있는 파일 수와 마지막 업로드 활동 시각(epoch 초). office.py 의 Porter 상태가 이걸 읽습니다.
 # DB(phone_uploads)에는 파일을 끝까지 받고 저장한 뒤에만 기록이 남으므로, 큰 동영상을 오래 보내는 동안이나
@@ -115,18 +144,21 @@ CREATE INDEX IF NOT EXISTS idx_phone_uploads_sha ON phone_uploads(sha256);
 _BAD_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 
 
-def register_phone_routes(app, start_scan=None, scan_running=None):
+def register_phone_routes(app, start_scan=None, scan_running=None, is_authenticated=None, is_admin=None):
     if start_scan:
         _scan_hook["start"] = start_scan
     if scan_running:
         _scan_hook["running"] = scan_running
+    if is_authenticated:
+        _auth_hooks["is_authenticated"] = is_authenticated
+    if is_admin:
+        _auth_hooks["is_admin"] = is_admin
     # 저장공간 부족으로 보조 드라이브에 임시 저장했던 파일이 원래 매체로 옮겨지면 그때 인덱싱합니다.
     storage_overflow.add_migration_hook(_on_overflow_migrated)
     app.register_blueprint(bp)
 
 
 def _settings():
-    import json
     with open(pix.CONFIG_PATH, encoding="utf-8") as f:
         raw = json.load(f)
     s = dict(raw.get("phone_upload") or {})
@@ -324,8 +356,13 @@ def api_phone_upload():
                     dup = conn.execute("SELECT 1 FROM photos WHERE sha256 = ?", (digest,)).fetchone() if _has_photos(conn) else None
                     dup = dup or conn.execute("SELECT 1 FROM phone_uploads WHERE sha256 = ? AND rel_path IS NOT NULL",
                                               (digest,)).fetchone()
+                    # 정리함(photo_trash)에서 지운 사진(복원되지 않은 것)은 다시 저장하지 않습니다.
+                    # 다른 폰이나 PC/USB 로 넣었다가 대시보드에서 지운 사진이 다시 올라와 되살아나는 것을 막습니다.
+                    # 정리함에서 복원(restored_at)하면 이 검사에 걸리지 않아 다시 올라올 수 있습니다. 영구 삭제(purged_at)된
+                    # 기록은 restored_at 이 비어 있으므로 계속 차단됩니다.
+                    deleted_in_trash = bool(not dup and _deleted_in_trash(conn, digest))
                     rel = None
-                    if not dup:
+                    if not dup and not deleted_in_trash:
                         # 저장 위치는 기기 이름과 상관없이 <dir>/<YY>년도/<YYYYMM>/ (촬영 시각 X-Created-At 기준)
                         when = created or datetime.now()
                         folder = target_root / pictures_folder(when, sub)
@@ -351,7 +388,9 @@ def api_phone_upload():
 
                     pix.with_db_retry(conn, record_upload, immediate=True)
                 _touch_activity()   # saved·duplicate 로 끝난 것도 방금 한 일로 칩니다
-                status = "duplicate" if dup else "saved"
+                # iOS 앱(Uploader.swift)은 status 가 saved·duplicate·already 일 때만 성공으로 보고 대기열에서 지웁니다.
+                # 그래서 삭제된 사진 재업로드 차단은 기존 앱과도 호환되는 duplicate 로 답하고 deleted·reason 을 덧붙입니다.
+                status = "duplicate" if (dup or deleted_in_trash) else "saved"
                 if status == "saved":
                     if overflowed:
                         # 원래 매체로 옮겨진 뒤 _on_overflow_migrated 훅이 인덱싱과 Pixel·Scribe 전달을 이어서 합니다
@@ -362,6 +401,9 @@ def api_phone_upload():
                         except Exception as exc:   # 이 단계가 어려도 저장 성공 응답은 그대로 돌려줍니다
                             print(f"[!] 업로드 후 처리 실패 ({rel}): {type(exc).__name__}: {exc}", flush=True)
                 payload = {"status": status, "sha256": digest, "path": rel}
+                if deleted_in_trash:
+                    payload["deleted"] = True
+                    payload["reason"] = "photo_trash"
                 if status == "saved" and overflowed:
                     payload["staged"] = True
                 return jsonify(payload)
@@ -560,3 +602,248 @@ def _unique(path):
         if not cand.exists():
             return cand
     return path.with_name(f"{stem}_{int(time.time())}{ext}")
+
+
+def _has_table(conn, name):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone() is not None
+
+
+def _deleted_in_trash(conn, digest):
+    """이 내용(sha256)이 정리함에서 지운 사진(복원되지 않은 기록)인지.
+    restored_at 이 채워진 행만 복원된 것이라 보고, purged_at(영구 삭제)된 기록은 restored_at 이 비어 있으면 계속 차단합니다."""
+    if not _has_table(conn, "photo_trash"):
+        return False
+    row = conn.execute("SELECT 1 FROM photo_trash WHERE sha256 = ? AND restored_at IS NULL LIMIT 1",
+                       (digest,)).fetchone()
+    return row is not None
+
+
+# ---------------- 📱 1회용 QR 페어링 (대시보드 → iOS 앱) ----------------
+# 관리자가 대시보드에서 QR 코드를 띄우면(5분 만료 · 1회용 코드) 아이폰 앱이 스캔한 뒤
+# /api/phone/pairing/exchange 로 짧은 코드를 사진 업로드 토큰으로 바꿔 받습니다.
+# QR · 요청 · DB 어디에도 토큰 원문은 들어가지 않으며 코드는 SHA-256 해시만 저장합니다.
+
+def _admin_gate():
+    """관리자 세션이 아니면 오류 응답. 비로그인 401 login_required, 로그인한 비관리자 403 admin_required."""
+    is_admin = _auth_hooks.get("is_admin")
+    is_authenticated = _auth_hooks.get("is_authenticated")
+    if is_admin and is_admin():
+        return None
+    if is_authenticated and not is_authenticated():
+        return jsonify({"error": LOGIN_REQUIRED_MESSAGE, "code": "login_required"}), 401
+    return jsonify({"error": ADMIN_REQUIRED_MESSAGE, "code": "admin_required"}), 403
+
+
+def _clean_url(value):
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if "://" not in text:
+        text = "https://" + text
+    scheme, rest = text.split("://", 1)
+    if scheme.lower() not in ("http", "https") or not rest.split("/", 1)[0].strip():
+        return ""
+    return f"{scheme.lower()}://{rest.split('/', 1)[0].strip()}"
+
+
+def _lan_url():
+    """집 LAN 주소 — 집 아이폰은 Apache 자체 서명 HTTPS(https://<파이 LAN IP>)로 대시보드·앱 API 에 닿습니다.
+    MYAGENT_LAN_URL 환경변수나 config.json phone_pairing.lan_url 로 바꿀 수 있습니다."""
+    env = _clean_url(os.getenv("MYAGENT_LAN_URL"))
+    if env:
+        return env
+    try:
+        with open(pix.CONFIG_PATH, encoding="utf-8") as f:
+            cfg = _clean_url((json.load(f).get("phone_pairing") or {}).get("lan_url"))
+        if cfg:
+            return cfg
+    except Exception:
+        pass
+    try:
+        from start import get_lan_ip
+        ip = get_lan_ip()
+    except Exception:
+        ip = ""
+    return f"https://{ip}" if ip and ip != "127.0.0.1" else ""
+
+
+def _external_url():
+    """집 밖(외부) 주소 — MYAGENT_EXTERNAL_URL · config.json phone_pairing.external_url · 기본 duckdns 도메인."""
+    env = _clean_url(os.getenv("MYAGENT_EXTERNAL_URL"))
+    if env:
+        return env
+    try:
+        with open(pix.CONFIG_PATH, encoding="utf-8") as f:
+            cfg = _clean_url((json.load(f).get("phone_pairing") or {}).get("external_url"))
+        if cfg:
+            return cfg
+    except Exception:
+        pass
+    return DEFAULT_EXTERNAL_URL
+
+
+def _qr_svg(text, scale=8, border=4):
+    """외부 네트워크 없이 순수 Python(Nayuki qrcodegen, MIT)으로 QR SVG 문자열을 만듭니다."""
+    import qrcodegen
+    qr = qrcodegen.QrCode.encode_text(text, qrcodegen.QrCode.Ecc.MEDIUM)
+    n = qr.get_size()
+    size = (n + border * 2) * scale
+    parts = []
+    for y in range(n):
+        run = 0
+        for x in range(n + 1):
+            dark = x < n and qr.get_module(x, y)
+            if dark:
+                run += 1
+            elif run:
+                parts.append(f"M{(x - run + border) * scale},{(y + border) * scale}h{run * scale}v{scale}h{-run * scale}z")
+                run = 0
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}" width="{size}" height="{size}" '
+            f'role="img" aria-label="myAgent 페어링 QR 코드" shape-rendering="crispEdges">'
+            f'<rect width="100%" height="100%" fill="#ffffff"/>'
+            f'<path d="{"".join(parts)}" fill="#000000"/></svg>')
+
+
+def _ensure_pairing_schema(conn):
+    key = str(pix.load_config()["db_path"])
+    if key not in _pairing_schema_done:
+        pix.with_db_retry(conn, lambda: conn.executescript(PAIRING_SCHEMA))
+        _pairing_schema_done.add(key)
+
+
+def _client_ip():
+    return (request.headers.get("X-Real-IP") or request.headers.get("X-Forwarded-For") or request.remote_addr or "").split(",")[0].strip()
+
+
+def _pairing_rate_limited(ip, now):
+    with _pairing_rate_lock:
+        stamps = _pairing_failures.get(ip) or []
+        stamps = [t for t in stamps if now - t < PAIRING_RATE_WINDOW_SECONDS]
+        if stamps:
+            _pairing_failures[ip] = stamps
+        else:
+            _pairing_failures.pop(ip, None)
+        return len(stamps) >= PAIRING_MAX_FAILURES
+
+
+def _pairing_record_failure(ip, now):
+    with _pairing_rate_lock:
+        stamps = [t for t in (_pairing_failures.get(ip) or []) if now - t < PAIRING_RATE_WINDOW_SECONDS]
+        stamps.append(now)
+        _pairing_failures[ip] = stamps
+
+
+def _pairing_clear_failures(ip):
+    with _pairing_rate_lock:
+        _pairing_failures.pop(ip, None)
+
+
+def reset_pairing_rate_limit():
+    """테스트용 — 교환 실패 횟수 기록을 비웁니다."""
+    with _pairing_rate_lock:
+        _pairing_failures.clear()
+
+
+def _valid_pairing_code(code):
+    return isinstance(code, str) and 16 <= len(code) <= 128 and re.fullmatch(r"[A-Za-z0-9_\-]+", code) is not None
+
+
+def _pairing_iso(epoch):
+    return datetime.fromtimestamp(epoch).astimezone().isoformat(timespec="seconds")
+
+
+@bp.route("/api/phone/pairing/create", methods=["POST"])
+def api_phone_pairing_create():
+    """관리자 전용 — 1회용 페어링 코드(5분 만료)를 만들고 QR 코드(SVG)와 주소를 돌려줍니다.
+    응답에는 토큰 원문이 없습니다. DB 에는 코드의 SHA-256 해시만 저장합니다."""
+    gate = _admin_gate()
+    if gate:
+        return gate
+    now = time.time()
+    code = secrets.token_urlsafe(16)          # CSPRNG 128bit
+    code_hash = hashlib.sha256(code.encode()).hexdigest()
+    expires_at = now + PAIRING_TTL_SECONDS
+    lan_url = _lan_url()
+    external_url = _external_url()
+    payload = json.dumps({"v": 1, "type": "myagent-pair", "code": code, "lan": lan_url, "ext": external_url},
+                         separators=(",", ":"), ensure_ascii=False)
+    conn = _db()
+    try:
+        _ensure_pairing_schema(conn)
+
+        def issue():
+            # 이미 만료됐거나 사용한 코드는 정리합니다
+            conn.execute("DELETE FROM phone_pairing_codes WHERE expires_at <= ? OR used_at IS NOT NULL", (now,))
+            conn.execute(
+                "INSERT INTO phone_pairing_codes (code_hash, created_at, expires_at, lan_url, external_url) VALUES (?, ?, ?, ?, ?)",
+                (code_hash, now, expires_at, lan_url, external_url))
+            conn.commit()
+
+        pix.with_db_retry(conn, issue, immediate=True)
+    finally:
+        conn.close()
+    return jsonify({
+        "code": code,
+        "expires_at": _pairing_iso(expires_at),
+        "expires_at_epoch": expires_at,
+        "expires_in": PAIRING_TTL_SECONDS,
+        "lan_url": lan_url,
+        "external_url": external_url,
+        "qr_payload": payload,
+        "qr_svg": _qr_svg(payload),
+    })
+
+
+@bp.route("/api/phone/pairing/exchange", methods=["POST"])
+def api_phone_pairing_exchange():
+    """아이폰 앱용(비인증) — 1회용 페어링 코드를 사진 업로드 토큰으로 바꿔 줍니다.
+    코드는 원자적으로 한 번만 소비되며 만료·재사용은 410, 없는 코드는 404, 토큰 미설정은 503 입니다.
+    반환한 토큰은 로그에 찍지 않습니다."""
+    now = time.time()
+    ip = _client_ip()
+    if _pairing_rate_limited(ip, now):
+        resp = jsonify({"error": "시도가 너무 많습니다. 잠시 후 다시 시도해 주세요."})
+        resp.status_code = 429
+        resp.headers["Retry-After"] = str(PAIRING_RATE_WINDOW_SECONDS)
+        return resp
+    tokens = _tokens()
+    if not tokens:
+        return jsonify({"error": "서버에 PHONE_UPLOAD_TOKEN(16자 이상)이 설정되어 있지 않습니다"}), 503
+    body = request.get_json(silent=True) or {}
+    code = body.get("code") if isinstance(body, dict) else None
+    if not _valid_pairing_code(code):
+        _pairing_record_failure(ip, now)
+        return jsonify({"error": "유효하지 않은 페어링 코드입니다"}), 404
+    code_hash = hashlib.sha256(code.encode()).hexdigest()
+    conn = _db()
+    try:
+        _ensure_pairing_schema(conn)
+
+        def consume():
+            row = conn.execute(
+                "SELECT expires_at, used_at, lan_url, external_url FROM phone_pairing_codes WHERE code_hash = ?",
+                (code_hash,)).fetchone()
+            if row is None:
+                return "missing", None
+            if row["used_at"] is not None:
+                return "used", None
+            if row["expires_at"] <= time.time():
+                return "expired", None
+            cur = conn.execute(
+                "UPDATE phone_pairing_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL AND expires_at > ?",
+                (time.time(), code_hash, time.time()))
+            conn.commit()
+            if cur.rowcount != 1:
+                return "used", None
+            return "ok", {"lan_url": row["lan_url"] or _lan_url(), "external_url": row["external_url"] or _external_url()}
+
+        status, info = pix.with_db_retry(conn, consume, immediate=True)
+    finally:
+        conn.close()
+    if status != "ok":
+        _pairing_record_failure(ip, now)
+        if status in ("used", "expired"):
+            return jsonify({"error": "만료되었거나 이미 사용한 QR 코드입니다. 대시보드에서 새 QR 코드를 받으세요."}), 410
+        return jsonify({"error": "QR 코드를 찾을 수 없습니다. 대시보드에서 새 QR 코드를 받으세요."}), 404
+    _pairing_clear_failures(ip)
+    return jsonify({"ok": True, "token": tokens[0], "lan_url": info["lan_url"], "external_url": info["external_url"]})

@@ -4089,6 +4089,21 @@
           <h3 class="settings-group-title" id="settingsGroupAdminTitle">🔐 관리자 전용</h3>
           <div class="settings-grid">
 
+            <!-- 📱 아이폰 앱 QR 연결: 1회용 페어링 코드(5분 만료)를 QR 로 찍어 주소·토큰을 자동 입력 (관리자 전용) -->
+            <article class="settings-card" id="settingsCardPhonePairing">
+              <header class="settings-card-head">
+                <span class="settings-card-icon" aria-hidden="true">📱</span>
+                <div class="settings-card-title">
+                  <h3>아이폰 앱 QR 연결</h3>
+                  <p>아이폰의 <b>myAgent 사진</b> 앱에서 카메라로 QR 코드를 찍으면 집 주소·외부 주소·업로드 토큰이 자동 입력됩니다. QR에는 5분 동안 한 번만 쓸 수 있는 짧은 코드만 들어가고 토큰 원문은 넣지 않습니다.</p>
+                </div>
+              </header>
+              <div class="settings-card-body">
+                <button type="button" id="phonePairingOpenBtn" onclick="openPhonePairing()">📱 아이폰 앱 QR 연결</button>
+                <span class="sub" id="phonePairingCardNote" role="status"></span>
+              </div>
+            </article>
+
             <!-- Drive 백업 · 복원 & ⚙️ 백업 드라이브 설정 -->
             <article class="settings-card settings-card-wide" id="settingsCardBackup">
               <header class="settings-card-head">
@@ -16870,6 +16885,52 @@
   }
 </style>
 <script src="{{ url_for('static', filename='life_logs.js') }}"></script>
+<!-- 📱 아이폰 앱 QR 연결 (관리자 전용 · 1회용 페어링 코드) -->
+<style>
+  .phone-pair-modal[hidden] { display: none !important; }
+  .phone-pair-modal { position: fixed; inset: 0; z-index: 1500; display: flex; align-items: center; justify-content: center; padding: 16px; }
+  .phone-pair-modal-backdrop { position: absolute; inset: 0; background: rgba(15, 23, 42, 0.45); }
+  .phone-pair-modal-panel { position: relative; width: min(420px, 100%); max-height: calc(100vh - 32px); overflow-y: auto; background: var(--bg-surface); border: 1px solid var(--border); border-radius: 14px; box-shadow: 0 18px 48px rgba(15, 23, 42, 0.28); padding: 16px; box-sizing: border-box; }
+  .phone-pair-modal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+  .phone-pair-modal-head h3 { margin: 0; font-size: 16px; }
+  .phone-pair-close { flex: none; width: 30px; height: 30px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-surface); color: var(--text-muted); cursor: pointer; }
+  .phone-pair-hint { margin: 0 0 12px; font-size: 13px; color: var(--text-muted); line-height: 1.5; }
+  .phone-pair-qr { display: flex; align-items: center; justify-content: center; min-height: 220px; background: #fff; border: 1px solid var(--border); border-radius: 10px; padding: 10px; box-sizing: border-box; }
+  .phone-pair-qr svg { width: 100%; max-width: 260px; height: auto; display: block; }
+  .phone-pair-qr-loading { color: #64748b; font-size: 13px; }
+  .phone-pair-expired { margin-top: 10px; padding: 8px 10px; border-radius: 8px; background: var(--warning-soft); border: 1px solid var(--warning-border); color: var(--warning-text); font-size: 13px; }
+  .phone-pair-expired[hidden] { display: none !important; }
+  .phone-pair-urls { margin-top: 12px; display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+  .phone-pair-urls > div { display: flex; gap: 8px; align-items: baseline; min-width: 0; }
+  .phone-pair-label { flex: 0 0 78px; color: var(--text-muted); }
+  .phone-pair-urls code { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; background: var(--bg-subtle); border: 1px solid var(--border); border-radius: 6px; padding: 3px 6px; font-size: 12px; }
+  .phone-pair-buttons { display: flex; gap: 8px; justify-content: flex-end; margin-top: 12px; flex-wrap: wrap; }
+  .phone-pair-buttons button { padding: 8px 14px; border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer; border: 0; background: var(--accent-solid); color: #fff; }
+  .phone-pair-buttons button.secondary { background: var(--bg-surface); color: var(--text); border: 1px solid var(--border-strong); }
+  .phone-pair-buttons button:disabled { opacity: 0.55; cursor: default; }
+</style>
+<div class="phone-pair-modal" id="phonePairingModal" hidden role="dialog" aria-modal="true" aria-labelledby="phonePairingTitle">
+  <div class="phone-pair-modal-backdrop" onclick="closePhonePairing()"></div>
+  <div class="phone-pair-modal-panel">
+    <div class="phone-pair-modal-head">
+      <h3 id="phonePairingTitle">📱 아이폰 앱 QR 연결</h3>
+      <button type="button" class="phone-pair-close" onclick="closePhonePairing()" aria-label="닫기">✕</button>
+    </div>
+    <p class="phone-pair-hint">아이폰에서 <b>myAgent 사진</b> 앱 → 설정 → <b>QR 코드로 연결</b>을 누르고 아래 QR 코드를 비춰 주세요. 이 코드는 <b>한 번만</b> 쓸 수 있고 <b id="phonePairingCountdown">5:00</b> 뒤에 만료됩니다.</p>
+    <div class="phone-pair-qr" id="phonePairingQr"><span class="phone-pair-qr-loading">QR 코드를 만드는 중…</span></div>
+    <div class="phone-pair-expired" id="phonePairingExpired" hidden>QR 코드가 만료되었습니다. <b>새 QR 발급</b>을 눌러 다시 받으세요.</div>
+    <div class="phone-pair-urls">
+      <div><span class="phone-pair-label">집 LAN 주소</span><code id="phonePairingLan">–</code></div>
+      <div><span class="phone-pair-label">외부 주소</span><code id="phonePairingExt">–</code></div>
+    </div>
+    <p class="sub" id="phonePairingNote" role="status"></p>
+    <div class="phone-pair-buttons">
+      <button type="button" id="phonePairingNewBtn" onclick="createPhonePairing()">🔄 새 QR 발급</button>
+      <button type="button" class="secondary" onclick="closePhonePairing()">닫기</button>
+    </div>
+  </div>
+</div>
+<script src="{{ url_for('static', filename='phone_pairing.js') }}"></script>
 {% endif %}
 </body>
 </html>

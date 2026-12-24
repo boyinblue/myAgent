@@ -47,6 +47,11 @@ SELF_AUTH_ROUTES = frozenset({
     ("POST", "/api/voice/upload"),
     ("POST", "/internal/faces/auto-scan"),
 })
+# /api/phone/ 중에서도 관리자 세션(브라우저)으로 부르는 경로 — CSRF 검사를 그대로 받습니다.
+#   POST /api/phone/pairing/create  관리자 설정 화면에서 1회용 QR 페어링 코드 발급
+SELF_AUTH_EXCEPTIONS = frozenset({
+    ("POST", "/api/phone/pairing/create"),
+})
 
 # 로그인 CSRF 토큰을 반드시 검사하는 인증 변경 경로
 #   quick-login · quick-login/forget: 이 브라우저에 기억된 일반 계정의 1클릭 로그인 / 잊기
@@ -162,7 +167,8 @@ def check_request():
     if request.method in SAFE_METHODS:
         return None
     path = request.path or ""
-    if path.startswith(SELF_AUTH_PREFIXES) or (request.method, path) in SELF_AUTH_ROUTES:
+    if (path.startswith(SELF_AUTH_PREFIXES) or (request.method, path) in SELF_AUTH_ROUTES) \
+            and (request.method, path) not in SELF_AUTH_EXCEPTIONS:
         return None
 
     failure = _same_origin_failure()

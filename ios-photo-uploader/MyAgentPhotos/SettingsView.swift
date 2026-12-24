@@ -8,6 +8,7 @@ struct SettingsView: View {
     @State private var pinging = false
     @State private var widgetStatus = ""
     @State private var widgetRefreshing = false
+    @State private var showQRScanner = false
     private let appGroupDiagnostic = WidgetShared.diagnoseAppGroup()
 
     var body: some View {
@@ -76,6 +77,18 @@ struct SettingsView: View {
                     Text(settings.transport == .api
                          ? "집 와이파이에서 이 주소를 먼저 2~3초 안에 확인합니다. 닿으면 이 주소로 사진을 보냅니다."
                          : "넣어 두면 \(settings.transport.label)로 보낸 뒤 대시보드에 사진 스캔을 바로 요청합니다. 비워 두면 매일 새벽 스캔 때 나타납니다.")
+                }
+
+                Section {
+                    Button {
+                        showQRScanner = true
+                    } label: {
+                        Label("QR 코드로 연결", systemImage: "qrcode.viewfinder")
+                    }
+                } header: {
+                    Text("빠른 연결")
+                } footer: {
+                    Text("대시보드 관리자 화면(설정 → 아이폰 앱 QR 연결)에 뜨는 QR 코드를 한 번 찍으면 집 LAN 주소·외부 주소·업로드 토큰이 자동으로 입력됩니다. QR 코드는 5분 동안 한 번만 쓸 수 있습니다.")
                 }
 
                 Section {
@@ -150,6 +163,10 @@ struct SettingsView: View {
             }
             .navigationTitle("설정")
             .navigationBarTitleDisplayMode(.inline)
+            .sheet(isPresented: $showQRScanner) {
+                QRCodePairingSheet()
+                    .environmentObject(settings)
+            }
             .toolbar {
                 Button("완료") {
                     dismiss()

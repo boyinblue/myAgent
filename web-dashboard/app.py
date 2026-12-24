@@ -453,6 +453,8 @@ LOGIN_PUBLIC_PATHS = frozenset({
 # 스스로 인증을 검사하는 경로: 아이폰 앱 업로드(Bearer 기기 토큰), Pi 내부 전용 요청
 SELF_AUTH_PREFIXES = ('/api/phone/',)
 SELF_AUTH_ROUTES = frozenset({('POST', '/api/voice/upload'), ('POST', '/internal/faces/auto-scan')})
+# /api/phone/ 중에서도 관리자 세션(브라우저)으로 부르는 경로 — 로그인 관문·CSRF 검사를 그대로 받습니다
+SELF_AUTH_EXCEPTIONS = frozenset({('POST', '/api/phone/pairing/create')})
 # 아이폰 위젯이 기기 토큰으로 읽을 수 있는 범위 (읽기 전용·민감/숨김 사진 제외는 photos.py 가 비관리자 기준으로 지킴)
 WIDGET_PHOTO_LIMIT = 12
 _WIDGET_IMAGE_RE = re.compile(r'^/api/photos/\d+/image$')
@@ -505,7 +507,8 @@ def _require_login():
         abort(404)      # 옛 홈페이지는 집 LAN 전용 — 밖에서는 로그인했어도 없는 페이지로 보입니다
     if path in LOGIN_PUBLIC_PATHS:
         return None
-    if path.startswith(SELF_AUTH_PREFIXES) or (request.method, path) in SELF_AUTH_ROUTES:
+    if (path.startswith(SELF_AUTH_PREFIXES) or (request.method, path) in SELF_AUTH_ROUTES) \
+            and (request.method, path) not in SELF_AUTH_EXCEPTIONS:
         return None
     if session_user():
         return None
@@ -694,7 +697,8 @@ from photos import register_photo_routes, monthly_photo_counts  # 사진 탭 API
 register_photo_routes(app, is_authenticated, is_admin, is_admin, allowed_tags=current_allowed_tags)
 import photos as _photos  # noqa: E402
 from phone_upload import register_phone_routes  # 아이폰 앱 사진 업로드 API
-register_phone_routes(app, start_scan=_photos._start_scan, scan_running=_photos.pix.scan_running)
+register_phone_routes(app, start_scan=_photos._start_scan, scan_running=_photos.pix.scan_running,
+                      is_authenticated=is_authenticated, is_admin=is_admin)
 from office import register_office_routes  # Dashboard 탭 사무실(서비스 작업 상태) API
 register_office_routes(app, is_authenticated, is_admin)
 from history import register_history_routes  # History 탭(가족 연표) API
