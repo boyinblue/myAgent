@@ -353,9 +353,7 @@ def api_phone_upload():
                     if prev:   # 같은 사진이 동시에 두 번 온 경우
                         _touch_activity()
                         return jsonify({"status": "already", "sha256": prev["sha256"], "path": prev["rel_path"]})
-                    dup = conn.execute("SELECT 1 FROM photos WHERE sha256 = ?", (digest,)).fetchone() if _has_photos(conn) else None
-                    dup = dup or conn.execute("SELECT 1 FROM phone_uploads WHERE sha256 = ? AND rel_path IS NOT NULL",
-                                              (digest,)).fetchone()
+                    dup = _sha_on_server(conn, digest)
                     # 정리함(photo_trash)에서 지운 사진(복원되지 않은 것)은 다시 저장하지 않습니다.
                     # 다른 폰이나 PC/USB 로 넣었다가 대시보드에서 지운 사진이 다시 올라와 되살아나는 것을 막습니다.
                     # 정리함에서 복원(restored_at)하면 이 검사에 걸리지 않아 다시 올라올 수 있습니다. 영구 삭제(purged_at)된
@@ -364,42 +362,17 @@ def api_phone_upload():
                     rel = None
                     if not dup and not deleted_in_trash:
                         # 저장 위치는 기기 이름과 상관없이 <dir>/<YY>년도/<YYYYMM>/ (촬영 시각 X-Created-At 기준)
-                        when = created or datetime.now()
-                        folder = target_root / pictures_folder(when, sub)
-                        folder.mkdir(parents=True, exist_ok=True)
-                        dest = _unique(folder / file_name)
-                        os.replace(tmp, dest)
-                        if created:
-                            ts = created.timestamp()
-                            os.utime(dest, (ts, ts))
-                        rel = str(dest.relative_to(target_root))   # 원래 매체 기준 상대 경로 (이동 후에도 같은 경로)
-                        if overflowed:
-                            # 공간이 생기면 원래 매체의 <root>/<rel> 로 자동 이동하도록 기록합니다
-                            storage_overflow.record_staged(
-                                sha256=digest, staging_path=dest, target_path=root / rel,
-                                size_bytes=size, source="phone_upload", rel_path=rel, primary_dir=str(root))
-                    def record_upload():
-                        conn.execute(
-                            """INSERT INTO phone_uploads (device_id, asset_id, sha256, rel_path, file_name, size_bytes,
-                                   created_at, uploaded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                            (device_id, asset_id, digest, rel, file_name, size,
-                             created.isoformat(timespec="seconds") if created else None, now))
-                        conn.commit()
-
-                    pix.with_db_retry(conn, record_upload, immediate=True)
+                        _, rel = store_uploaded_file(tmp, digest=digest, size=size, file_name=file_name, created=created,
+                                                     root=root, sub=sub, target_root=target_root, overflowed=overflowed)
+                    record_phone_upload(conn, device_id, asset_id, digest, rel, file_name, size, created, now)
                 _touch_activity()   # saved·duplicate 로 끝난 것도 방금 한 일로 칩니다
                 # iOS 앱(Uploader.swift)은 status 가 saved·duplicate·already 일 때만 성공으로 보고 대기열에서 지웁니다.
                 # 그래서 삭제된 사진 재업로드 차단은 기존 앱과도 호환되는 duplicate 로 답하고 deleted·reason 을 덧붙입니다.
                 status = "duplicate" if (dup or deleted_in_trash) else "saved"
                 if status == "saved":
-                    if overflowed:
-                        # 원래 매체로 옮겨진 뒤 _on_overflow_migrated 훅이 인덱싱과 Pixel·Scribe 전달을 이어서 합니다
-                        print(f"[i] 저장공간 부족으로 보조 드라이브에 임시 저장: {rel} → {root / rel}", flush=True)
-                    else:   # 새로 저장한 파일은 바로 인덱싱해 Pixel·Scribe 에게 건넵니다
-                        try:
-                            _after_upload_saved(conn, root, rel)
-                        except Exception as exc:   # 이 단계가 어려도 저장 성공 응답은 그대로 돌려줍니다
-                            print(f"[!] 업로드 후 처리 실패 ({rel}): {type(exc).__name__}: {exc}", flush=True)
+                    # 보조 드라이브에 임시 저장했으면 원래 매체로 옮겨진 뒤 _on_overflow_migrated 훅이
+                    # 인덱싱과 Pixel·Scribe 전달을 이어서 합니다. 원래 매체에 저장했으면 바로 인덱싱합니다.
+                    _finish_saved_upload(conn, root, rel, overflowed)
                 payload = {"status": status, "sha256": digest, "path": rel}
                 if deleted_in_trash:
                     payload["deleted"] = True
@@ -616,6 +589,77 @@ def _deleted_in_trash(conn, digest):
     row = conn.execute("SELECT 1 FROM photo_trash WHERE sha256 = ? AND restored_at IS NULL LIMIT 1",
                        (digest,)).fetchone()
     return row is not None
+
+
+# ---------------- 공용: 저장 · sha256 중복 판정 · photo_trash 재업로드 차단 ----------------
+# 아이폰 앱(/api/phone/upload) · PC 앱(check-hashes) · 웹 대시보드 드래그&드롭(/api/photos/upload)이
+# 같은 규칙을 쓰도록 한 곳에 모아 둡니다.
+
+def _sha_on_server(conn, digest):
+    """이 내용(sha256)을 서버가 이미 갖고 있는지 — photos 인덱스에 있거나, 예전에 받아 실제로 저장한 파일."""
+    dup = conn.execute("SELECT 1 FROM photos WHERE sha256 = ?", (digest,)).fetchone() if _has_photos(conn) else None
+    if dup is None:
+        dup = conn.execute("SELECT 1 FROM phone_uploads WHERE sha256 = ? AND rel_path IS NOT NULL",
+                           (digest,)).fetchone()
+    return dup is not None
+
+
+def sha_status(conn, digest):
+    """sha256 하나의 서버 상태 — 'deleted'(정리함에서 지운 사진, 복원 안 됨) · 'uploaded'(서버에 있음) · None(없음).
+    삭제된 사진을 먼저 봅니다: 정리함에 옮긴 사진도 photos 행이 missing=1 로 남아 있어서
+    업로드 때의 중복 판정(dup 우선)과 달리 check-hashes 에서는 '서버에서 지운 사진'으로 보여야 합니다."""
+    if _deleted_in_trash(conn, digest):
+        return "deleted"
+    if _sha_on_server(conn, digest):
+        return "uploaded"
+    return None
+
+
+def store_uploaded_file(tmp, *, digest, size, file_name, created, root, sub, target_root, overflowed):
+    """임시 파일(tmp)을 사진 저장 규칙(<root_dir>/<YY>년도/<YYYYMM>/, 촬영 시각 기준)에 맞게 옮기고
+    (저장 경로, 매체 기준 상대 경로)를 돌려줍니다. 공간이 부족해 보조 드라이브에 저장했으면
+    공간이 생겼을 때 원래 매체로 옮기도록 기록합니다."""
+    when = created or datetime.now()
+    folder = target_root / pictures_folder(when, sub)
+    folder.mkdir(parents=True, exist_ok=True)
+    dest = _unique(folder / file_name)
+    os.replace(tmp, dest)
+    if created:
+        ts = created.timestamp()
+        os.utime(dest, (ts, ts))
+    rel = str(dest.relative_to(target_root))   # 원래 매체 기준 상대 경로 (이동 후에도 같은 경로)
+    if overflowed:
+        # 공간이 생기면 원래 매체의 <root>/<rel> 로 자동 이동하도록 기록합니다
+        storage_overflow.record_staged(
+            sha256=digest, staging_path=dest, target_path=root / rel,
+            size_bytes=size, source="phone_upload", rel_path=rel, primary_dir=str(root))
+    return dest, rel
+
+
+def record_phone_upload(conn, device_id, asset_id, digest, rel, file_name, size, created, now):
+    """phone_uploads 에 받은 기록을 남깁니다 (기기·asset 조합마다 한 번)."""
+    def _write():
+        conn.execute(
+            """INSERT INTO phone_uploads (device_id, asset_id, sha256, rel_path, file_name, size_bytes,
+                   created_at, uploaded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (device_id, asset_id, digest, rel, file_name, size,
+             created.isoformat(timespec="seconds") if created else None, now))
+        conn.commit()
+
+    pix.with_db_retry(conn, _write, immediate=True)
+
+
+def _finish_saved_upload(conn, root, rel, overflowed):
+    """새로 저장한 파일 뒤처리 — 원래 매체에 저장했으면 바로 인덱싱해 Pixel·Scribe 에게 건넵니다.
+    보조 드라이브에 임시 저장했으면 이동 후 _on_overflow_migrated 훅이 이어서 처리합니다.
+    실패해도 저장 성공 자체는 유지합니다."""
+    if overflowed:
+        print(f"[i] 저장공간 부족으로 보조 드라이브에 임시 저장: {rel} → {root / rel}", flush=True)
+        return
+    try:
+        _after_upload_saved(conn, root, rel)
+    except Exception as exc:   # 이 단계가 어려도 저장 성공 응답은 그대로 돌려줍니다
+        print(f"[!] 업로드 후 처리 실패 ({rel}): {type(exc).__name__}: {exc}", flush=True)
 
 
 # ---------------- 📱 1회용 QR 페어링 (대시보드 → iOS 앱) ----------------
@@ -847,6 +891,193 @@ def api_phone_pairing_exchange():
         return jsonify({"error": "QR 코드를 찾을 수 없습니다. 대시보드에서 새 QR 코드를 받으세요."}), 404
     _pairing_clear_failures(ip)
     return jsonify({"ok": True, "token": tokens[0], "lan_url": info["lan_url"], "external_url": info["external_url"]})
+
+
+# ---------------------------------------------------------------------------
+# 🖥️ PC 외장하드 업로더 (MyAgentUploader) — 파일 내용 sha256 대조
+# ---------------------------------------------------------------------------
+
+CHECK_HASHES_MAX = 1000          # 한 요청에 조회할 수 있는 sha256 최대 개수 (PC 앱은 500개씩 나눠 보냄)
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def classify_hashes(conn, hashes):
+    """sha256 목록을 서버 상태로 나눕니다 → (uploaded 목록, deleted 목록), 입력 순서 유지.
+    deleted = photo_trash 에서 지운 사진(restored_at IS NULL, 복원 안 됨).
+    uploaded = 그 밖에 서버가 갖고 있는 사진(photos 인덱스 또는 phone_uploads 저장 기록).
+    두 목록은 겹치지 않습니다. 해시 외의 경로·파일 이름·민감/숨김 같은 메타데이터는 돌려주지 않습니다."""
+    if not hashes:
+        return [], []
+    deleted, uploaded = set(), set()
+    for i in range(0, len(hashes), 500):
+        part = hashes[i:i + 500]
+        marks = ",".join("?" * len(part))
+        if _has_table(conn, "photo_trash"):
+            deleted.update(r[0] for r in conn.execute(
+                f"SELECT DISTINCT sha256 FROM photo_trash WHERE sha256 IN ({marks}) AND restored_at IS NULL", part))
+        if _has_photos(conn):
+            uploaded.update(r[0] for r in conn.execute(
+                f"SELECT DISTINCT sha256 FROM photos WHERE sha256 IN ({marks})", part))
+        uploaded.update(r[0] for r in conn.execute(
+            f"SELECT DISTINCT sha256 FROM phone_uploads WHERE sha256 IN ({marks}) AND rel_path IS NOT NULL", part))
+    uploaded -= deleted
+    return [h for h in hashes if h in uploaded], [h for h in hashes if h in deleted]
+
+
+@bp.route("/api/phone/check-hashes", methods=["POST"])
+def api_phone_check_hashes():
+    """PC 앱 전용 (기기 토큰) — body: {"hashes": ["<sha256>", ...]} (최대 1,000개).
+    응답: {"uploaded": [...서버에 이미 있음], "deleted": [...정리함(photo_trash)에서 지운 사진]}.
+    응답에는 해시만 담고 경로·파일 이름·민감/숨김 여부 같은 메타데이터는 절대 보내지 않습니다."""
+    if not _authorized():
+        return _deny()
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or not isinstance(body.get("hashes"), list):
+        return jsonify({"error": "hashes 목록이 필요합니다"}), 400
+    raw = body["hashes"]
+    if len(raw) > CHECK_HASHES_MAX:
+        return jsonify({"error": f"한 번에 최대 {CHECK_HASHES_MAX}개까지 조회할 수 있습니다"}), 400
+    hashes, seen = [], set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        digest = item.strip().lower()
+        if _SHA256_RE.match(digest) and digest not in seen:
+            seen.add(digest)
+            hashes.append(digest)
+    conn = _db()
+    try:
+        uploaded, deleted = classify_hashes(conn, hashes)
+    finally:
+        conn.close()
+    return jsonify({"uploaded": uploaded, "deleted": deleted})
+
+
+# ---------------------------------------------------------------------------
+# 🖥️ 웹 대시보드 드래그&드롭 업로드 (관리자 전용 · POST /api/photos/upload)
+# ---------------------------------------------------------------------------
+
+WEB_UPLOAD_EXTENSIONS = {e.lower() for e in pix.DEFAULT_EXTENSIONS}
+WEB_UPLOAD_MAX_FILES = 30
+WEB_UPLOAD_MAX_FILE_BYTES = 1 * 1024 ** 3     # 파일 하나 최대 1GB
+WEB_UPLOAD_MAX_TOTAL_BYTES = 2 * 1024 ** 3    # 한 요청 전체 최대 2GB (multipart 를 임시 폴더에 받으므로)
+
+
+def _upload_created_time(path):
+    """사진 EXIF 촬영 시각(있으면) → 저장 폴더를 촬영 달로 정합니다. 없으면 None(지금 달)."""
+    try:
+        info = pix.exif_taken_at(path)
+    except Exception:
+        return None
+    return _parse_time(info.get("taken_at")) if isinstance(info, dict) else None
+
+
+@bp.route("/api/photos/upload", methods=["POST"])
+def api_photos_upload():
+    """관리자 세션 + CSRF 전용 멀티파트 업로드 — 사진 탭 드래그&드롭 · ⬆️ 업로드 버튼.
+    field: files (여러 개) 또는 file. 파일마다 sha256 을 구해
+      saved     — 새로 저장하고 바로 인덱싱 (아이폰 업로드와 같은 저장·인덱싱 파이프라인 공용)
+      duplicate — 서버에 같은 내용이 이미 있음 (저장 안 함)
+      deleted   — 정리함(photo_trash)에서 지운 사진이라 다시 저장하지 않음 (reason: photo_trash)
+      error     — 지원하지 않는 형식·너무 큰 파일·빈 파일 등
+    응답: {"ok": true, "results": [{"name", "status", "sha256"?, "error"?}], "summary": {...}}"""
+    gate = _admin_gate()
+    if gate:
+        return gate
+    uploads = []
+    for key in ("files", "file"):
+        uploads.extend(f for f in request.files.getlist(key) if f is not None and (f.filename or "").strip())
+    if not uploads:
+        return jsonify({"error": "업로드할 파일이 없습니다"}), 400
+    if len(uploads) > WEB_UPLOAD_MAX_FILES:
+        return jsonify({"error": f"한 번에 최대 {WEB_UPLOAD_MAX_FILES}개까지 올릴 수 있습니다"}), 400
+    if (request.content_length or 0) > WEB_UPLOAD_MAX_TOTAL_BYTES:
+        return jsonify({"error": "한 번에 올리는 파일 전체 크기가 너무 큽니다 (최대 2GB)"}), 413
+    if upload_pause.blocked():
+        return jsonify({"error": upload_pause.MESSAGE, "code": "upload_paused"}), 503
+    root, sub = _root()
+    if root is None:
+        if upload_pause.is_detached():
+            return jsonify({"error": upload_pause.MESSAGE, "code": "upload_paused"}), 503
+        return jsonify({"error": f"저장 매체를 쓸 수 없습니다 — {sub}"}), 503
+    upload_pause.set_detached(False)   # 디스크가 돌아왔으므로 다음에 빠지면 고장으로 알립니다
+    target_root, overflowed = storage_overflow.pick_target_dir(root)
+    incoming = target_root / sub / ".incoming"
+    incoming.mkdir(parents=True, exist_ok=True)
+    _remove_stale_parts(incoming)
+    conn = _db()
+    results = []
+    saved_digests = set()   # 이 요청 안에서 방금 저장한 내용 — 같은 파일을 두 번 끌어다 놓아도 한 번만 저장
+    try:
+        for upload in uploads:
+            original = os.path.basename((upload.filename or "").replace("\\", "/")).strip()
+            ext = Path(original).suffix.lower()
+            if ext not in WEB_UPLOAD_EXTENSIONS:
+                results.append({"name": original or "file", "status": "error", "error": "지원하지 않는 파일 형식입니다"})
+                continue
+            name = _clean(original, "upload" + ext)
+            tmp = incoming / f"{uuid.uuid4().hex}.part"
+            h, size = hashlib.sha256(), 0
+            too_big = False
+            try:
+                with open(tmp, "wb") as out:
+                    while True:
+                        chunk = upload.stream.read(CHUNK)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        if size > WEB_UPLOAD_MAX_FILE_BYTES:
+                            too_big = True
+                            break
+                        out.write(chunk)
+                        h.update(chunk)
+                if too_big:
+                    limit_gb = WEB_UPLOAD_MAX_FILE_BYTES // (1024 ** 3)
+                    results.append({"name": name, "status": "error", "error": f"파일이 너무 큽니다 (최대 {limit_gb}GB)"})
+                    continue
+                if size == 0:
+                    results.append({"name": name, "status": "error", "error": "빈 파일입니다"})
+                    continue
+                digest = h.hexdigest()
+                if digest in saved_digests:
+                    results.append({"name": name, "status": "duplicate", "sha256": digest})
+                    continue
+                state = sha_status(conn, digest)
+                if state == "deleted":
+                    results.append({"name": name, "status": "deleted", "sha256": digest, "reason": "photo_trash"})
+                    continue
+                if state == "uploaded":
+                    results.append({"name": name, "status": "duplicate", "sha256": digest})
+                    continue
+                created = _upload_created_time(tmp)
+                rel = None
+                with _save_lock:
+                    # 같은 내용이 동시에 두 요청으로 올라온 경우를 대비해 저장 직전에 한 번 더 확인합니다
+                    state = sha_status(conn, digest)
+                    if state is None:
+                        _, rel = store_uploaded_file(tmp, digest=digest, size=size, file_name=name, created=created,
+                                                     root=root, sub=sub, target_root=target_root, overflowed=overflowed)
+                if rel is None:
+                    if state == "deleted":
+                        results.append({"name": name, "status": "deleted", "sha256": digest, "reason": "photo_trash"})
+                    else:
+                        results.append({"name": name, "status": "duplicate", "sha256": digest})
+                    continue
+                saved_digests.add(digest)
+                _finish_saved_upload(conn, root, rel, overflowed)
+                results.append({"name": name, "status": "saved", "sha256": digest})
+            except OSError as exc:
+                results.append({"name": name, "status": "error", "error": f"저장 실패: {exc}"})
+            finally:
+                if tmp.exists():
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
+    finally:
+        conn.close()
+    summary = {k: sum(1 for r in results if r["status"] == k) for k in ("saved", "duplicate", "deleted", "error")}
+    return jsonify({"ok": True, "results": results, "summary": summary})
 
 
 # ---------------------------------------------------------------------------

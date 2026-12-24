@@ -1,0 +1,11 @@
+# PyInstaller 빌드 산출물
+build/
+dist/
+*.spec
+
+# 로컬 설정 (기기 토큰이 들어갈 수 있음 — 저장소에 올리지 않습니다)
+config.json
+*.local.json
+
+__pycache__/
+*.pyc

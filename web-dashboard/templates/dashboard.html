@@ -3481,6 +3481,7 @@
             <button type="button" class="photo-mode" data-mode="map" onclick="setPhotoMode('map')">🗺 지도</button>
             {% if is_admin_user %}
             <button type="button" class="photo-manage-open" id="photoManageOpenBtn" onclick="openPhotoManagePage()" title="사진 스캔·정리·인물 라벨링 등 사진 관리는 설정 탭에서 합니다">⚙️ 설정에서 관리 →</button>
+            <button type="button" class="photo-upload-open" id="photoUploadBtn" onclick="openPhotoUploadPicker()" title="사진·동영상을 올립니다. 사진 탭에 파일을 끌어다 놓아도 됩니다">⬆️ 업로드</button>
             {% endif %}
           </div>
           {% if is_admin_user %}
@@ -3547,6 +3548,28 @@
         </div>
         <div id="photoResults"></div>
         <div class="photo-more"><button type="button" id="photoMoreBtn" style="display:none;" onclick="loadMorePhotos()">더 보기</button></div>
+        {% if is_admin_user %}
+        <!-- ⬆️ 사진 탭 드래그&드롭 업로드 (관리자 전용 · static/photo_upload_drop.js) -->
+        <input type="file" id="photoUploadInput" multiple hidden
+               accept="image/*,video/*,.jpg,.jpeg,.png,.heic,.heif,.gif,.webp,.bmp,.tif,.tiff,.dng,.cr2,.cr3,.nef,.arw,.orf,.rw2,.mp4,.mov,.m4v,.3gp,.avi,.mkv,.mts,.m2ts,.wmv,.mpg,.mpeg,.webm">
+        <div class="photo-upload-overlay" id="photoUploadOverlay" hidden aria-hidden="true">
+          <div class="photo-upload-overlay-inner">
+            <div class="photo-upload-overlay-icon">⬆️</div>
+            <strong>여기에 사진·동영상을 놓으면 업로드합니다</strong>
+            <span>여러 파일을 한 번에 올릴 수 있습니다</span>
+          </div>
+        </div>
+        <div class="photo-upload-panel" id="photoUploadPanel" hidden role="status" aria-live="polite">
+          <div class="photo-upload-panel-head">
+            <strong id="photoUploadTitle">⬆️ 사진 업로드</strong>
+            <button type="button" class="photo-upload-close" id="photoUploadCloseBtn" onclick="closePhotoUploadPanel()" aria-label="닫기" title="닫기">✕</button>
+          </div>
+          <div class="photo-upload-progress"><div class="photo-upload-progress-bar" id="photoUploadProgressBar"></div></div>
+          <div class="photo-upload-status" id="photoUploadStatus"></div>
+          <div class="photo-upload-result" id="photoUploadResult" hidden></div>
+          <ul class="photo-upload-errors" id="photoUploadErrors" hidden></ul>
+        </div>
+        {% endif %}
       </div>
     </section>
 
@@ -17108,6 +17131,7 @@
     <div class="phone-pair-urls">
       <div><span class="phone-pair-label">집 LAN 주소</span><code id="phonePairingLan">–</code></div>
       <div><span class="phone-pair-label">외부 주소</span><code id="phonePairingExt">–</code></div>
+      <div><span class="phone-pair-label">PC 앱 코드</span><code id="phonePairingCode">–</code></div>
     </div>
     <p class="sub" id="phonePairingNote" role="status"></p>
     <div class="phone-pair-buttons">
@@ -17117,6 +17141,34 @@
   </div>
 </div>
 <script src="{{ url_for('static', filename='phone_pairing.js') }}"></script>
+<!-- ⬆️ 사진 탭 드래그&드롭 업로드 (관리자 전용) -->
+<style>
+  .photo-upload-open { padding: 8px 14px; border-radius: 999px; border: 1px solid var(--accent-border, var(--border)); background: var(--accent-soft); color: var(--accent); font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+  .photo-upload-open:hover { background: var(--accent-soft-hover); }
+  body.photo-upload-dragging { cursor: copy; }
+  .photo-upload-overlay[hidden] { display: none !important; }
+  .photo-upload-overlay { position: fixed; inset: 0; z-index: 1400; display: flex; align-items: center; justify-content: center; padding: 24px; background: rgba(15, 23, 42, 0.42); pointer-events: none; }
+  .photo-upload-overlay-inner { display: flex; flex-direction: column; align-items: center; gap: 6px; width: min(560px, 100%); padding: 34px 24px; border-radius: 18px; border: 2px dashed var(--accent); background: var(--bg-surface); color: var(--text); box-shadow: var(--shadow-pop, 0 18px 48px rgba(15, 23, 42, 0.28)); text-align: center; box-sizing: border-box; }
+  .photo-upload-overlay-icon { font-size: 38px; line-height: 1.1; }
+  .photo-upload-overlay-inner strong { font-size: 17px; }
+  .photo-upload-overlay-inner span { font-size: 13px; color: var(--text-muted); }
+  .photo-upload-panel[hidden] { display: none !important; }
+  .photo-upload-panel { position: fixed; right: 16px; bottom: 16px; z-index: 1350; width: min(360px, calc(100vw - 24px)); padding: 12px 14px; border-radius: 14px; border: 1px solid var(--border); background: var(--bg-surface); color: var(--text); box-shadow: var(--shadow-pop, 0 18px 48px rgba(15, 23, 42, 0.28)); box-sizing: border-box; }
+  .photo-upload-panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 14px; }
+  .photo-upload-close { flex: none; width: 28px; height: 28px; padding: 0; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-surface); color: var(--text-muted); cursor: pointer; }
+  .photo-upload-progress { margin-top: 10px; height: 6px; border-radius: 999px; background: var(--bg-inset, var(--bg-subtle)); overflow: hidden; }
+  .photo-upload-progress-bar { width: 0; height: 100%; border-radius: 999px; background: var(--accent-solid, var(--accent)); transition: width 0.15s ease; }
+  .photo-upload-status { margin-top: 8px; font-size: 12px; color: var(--text-muted); word-break: break-all; min-height: 1em; }
+  .photo-upload-status:empty { display: none; }
+  .photo-upload-result { margin-top: 6px; font-size: 13px; font-weight: 600; color: var(--text); }
+  .photo-upload-result[hidden] { display: none !important; }
+  .photo-upload-errors { margin: 8px 0 0; padding-left: 16px; font-size: 12px; color: var(--danger); max-height: 120px; overflow-y: auto; word-break: break-all; }
+  .photo-upload-errors[hidden] { display: none !important; }
+  @media (max-width: 480px) {
+    .photo-upload-panel { right: 8px; left: 8px; bottom: calc(12px + env(safe-area-inset-bottom, 0px)); width: auto; }
+  }
+</style>
+<script src="{{ url_for('static', filename='photo_upload_drop.js') }}"></script>
 {% endif %}
 </body>
 </html>

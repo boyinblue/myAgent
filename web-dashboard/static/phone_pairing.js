@@ -96,8 +96,11 @@
       const ext = byId('phonePairingExt');
       if (lan) lan.textContent = data.lan_url || '–';
       if (ext) ext.textContent = data.external_url || '–';
+      // PC 앱(MyAgentUploader) 에서 '페어링 코드로 연결' 할 때 입력하는 1회용 코드입니다 (QR 과 같은 값).
+      const codeEl = byId('phonePairingCode');
+      if (codeEl) codeEl.textContent = data.code || '–';
       startCountdown(data.expires_at_epoch);
-      setNote('QR 코드가 준비되었습니다. 아이폰 앱에서 찍어 주세요.');
+      setNote('QR 코드가 준비되었습니다. 아이폰 앱에서 찍거나 PC 앱에 코드를 입력해 주세요.');
     } catch (e) {
       if (qr) qr.innerHTML = '<span class="phone-pair-qr-loading">QR 코드를 만들지 못했습니다</span>';
       setNote(e && e.message ? e.message : 'QR 코드를 만들지 못했습니다');

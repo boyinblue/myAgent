@@ -1,0 +1,781 @@
+# -*- coding: utf-8 -*-
+"""MyAgent 사진 업로더 — tkinter GUI.
+
+흐름:
+  1) 서버 연결 설정 (서버 주소 · 기기 토큰 또는 1회용 페어링 코드)
+  2) 외장하드/폴더 선택 → 재귀 스캔 → sha256 계산 → 서버 /api/phone/check-hashes 대조
+  3) 세 목록: 업로드 대상(서버에 없음) · 삭제 가능(서버에 있음, sha256 100% 일치) · 서버에서 지운 사진(photo_trash)
+  4) 사용자가 체크하고 버튼을 눌러야만 업로드/삭제 — 삭제는 확인 대화상자 + 삭제 전 재검증.
+     기본은 Windows 휴지통으로 이동하며, 영구 삭제는 체크박스를 켰을 때만.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+from datetime import datetime
+from pathlib import Path
+
+import tkinter as tk
+from tkinter import filedialog, messagebox, simpledialog, ttk
+
+import api_client
+import deleter
+import scanner
+import settings_store
+from scanner import (CATEGORY_DELETE, CATEGORY_DELETED, CATEGORY_ERROR, CATEGORY_UPLOAD,
+                     CancelledError as ScanCancelledError, ScannedFile)
+
+APP_TITLE = "MyAgent 사진 업로더"
+COLOR_OK = "#15803d"
+COLOR_ERR = "#dc2626"
+COLOR_MUTED = "#6b7280"
+
+
+def fmt_size(num) -> str:
+    n = float(num or 0)
+    if n >= 1024 ** 4:
+        return f"{n / 1024 ** 4:.2f}TB"
+    if n >= 1024 ** 3:
+        return f"{n / 1024 ** 3:.2f}GB"
+    if n >= 1024 ** 2:
+        return f"{n / 1024 ** 2:.1f}MB"
+    if n >= 1024:
+        return f"{round(n / 1024)}KB"
+    return f"{int(n)}B"
+
+
+def fmt_date(mtime) -> str:
+    try:
+        return datetime.fromtimestamp(float(mtime)).strftime("%Y-%m-%d %H:%M")
+    except (OSError, OverflowError, ValueError, TypeError):
+        return "-"
+
+
+class UploaderApp:
+    def __init__(self, root: tk.Tk, config_path=None):
+        self.root = root
+        self.config_path = Path(config_path) if config_path else settings_store.default_config_path()
+        self.settings = settings_store.load_settings(self.config_path)
+        self.files = []
+        self._by_path = {}
+        self.uploaded_hashes = set()
+        self.deleted_hashes = set()
+        self.scan_root = None
+        self.cancel_event = threading.Event()
+        self.worker = None
+        self.busy = False
+        self.upload_checked = set()
+        self.delete_checked = set()
+        self.deleted_checked = set()
+        self._build_ui()
+        self._apply_settings()
+        self._update_counts()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # ------------------------------------------------------------------ UI
+    def _build_ui(self):
+        self.root.title(APP_TITLE)
+        self.root.geometry("1180x760")
+        self.root.minsize(940, 620)
+        style = ttk.Style()
+        style.configure("Hint.TLabel", foreground=COLOR_MUTED)
+        style.configure("Head.TLabel", font=("", 10, "bold"))
+
+        outer = ttk.Frame(self.root, padding=10)
+        outer.pack(fill="both", expand=True)
+
+        # ---- 1. 서버 연결 ----
+        conn = ttk.LabelFrame(outer, text="1. 서버 연결", padding=8)
+        conn.pack(fill="x", pady=(0, 8))
+        row1 = ttk.Frame(conn)
+        row1.pack(fill="x")
+        ttk.Label(row1, text="서버 주소").pack(side="left")
+        self.server_var = tk.StringVar()
+        self.server_combo = ttk.Combobox(row1, textvariable=self.server_var, width=34,
+                                         values=(api_client.DEFAULT_SERVER_URL, api_client.LAN_SERVER_URL))
+        self.server_combo.pack(side="left", padx=(6, 10))
+        self.allow_self_signed_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(row1, text="자체 서명 인증서 허용 (사설 IP https://10.42.0.1 직결용)",
+                        variable=self.allow_self_signed_var).pack(side="left", padx=(0, 10))
+        self.test_btn = ttk.Button(row1, text="연결 확인", command=self.test_connection)
+        self.test_btn.pack(side="left")
+        self.conn_status = ttk.Label(row1, text="", style="Hint.TLabel")
+        self.conn_status.pack(side="left", padx=(10, 0))
+
+        row2 = ttk.Frame(conn)
+        row2.pack(fill="x", pady=(8, 0))
+        ttk.Label(row2, text="기기 토큰").pack(side="left")
+        self.token_var = tk.StringVar()
+        self.token_entry = ttk.Entry(row2, textvariable=self.token_var, show="•", width=56)
+        self.token_entry.pack(side="left", padx=(6, 8))
+        self.show_token_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(row2, text="보기", variable=self.show_token_var,
+                        command=self._toggle_token_visibility).pack(side="left", padx=(0, 10))
+        self.pair_btn = ttk.Button(row2, text="페어링 코드로 연결", command=self.connect_with_pairing_code)
+        self.pair_btn.pack(side="left", padx=(0, 6))
+        self.save_btn = ttk.Button(row2, text="설정 저장", command=lambda: self.save_settings_from_ui(silent=False))
+        self.save_btn.pack(side="left")
+        ttk.Label(conn, text="기기 토큰은 이 PC 의 로컬 설정 파일에만 저장됩니다. 토큰이 없으면 대시보드의 "
+                             "'📱 아이폰 앱 QR 연결' 창에 있는 'PC 앱 코드'로 1회 연결하세요.",
+                  style="Hint.TLabel").pack(fill="x", pady=(6, 0))
+
+        # ---- 2. 외장하드 스캔 ----
+        scan = ttk.LabelFrame(outer, text="2. 외장하드 · 폴더 스캔", padding=8)
+        scan.pack(fill="x", pady=(0, 8))
+        rowf = ttk.Frame(scan)
+        rowf.pack(fill="x")
+        ttk.Label(rowf, text="폴더").pack(side="left")
+        self.folder_var = tk.StringVar()
+        ttk.Entry(rowf, textvariable=self.folder_var).pack(side="left", fill="x", expand=True, padx=(6, 8))
+        self.folder_btn = ttk.Button(rowf, text="📁 폴더 선택…", command=self.choose_folder)
+        self.folder_btn.pack(side="left", padx=(0, 6))
+        self.scan_btn = ttk.Button(rowf, text="🔍 스캔 시작", command=self.start_scan)
+        self.scan_btn.pack(side="left", padx=(0, 6))
+        self.cancel_btn = ttk.Button(rowf, text="✕ 취소", command=self.cancel_work, state="disabled")
+        self.cancel_btn.pack(side="left")
+
+        prow = ttk.Frame(scan)
+        prow.pack(fill="x", pady=(8, 0))
+        self.scan_bar = ttk.Progressbar(prow, maximum=100, mode="determinate")
+        self.scan_bar.pack(side="left", fill="x", expand=True)
+        self.scan_status_var = tk.StringVar(value="외장하드를 고르고 '스캔 시작'을 누르세요.")
+        ttk.Label(scan, textvariable=self.scan_status_var, style="Hint.TLabel").pack(fill="x", pady=(4, 0))
+        self.summary_var = tk.StringVar(value="")
+        ttk.Label(scan, textvariable=self.summary_var, style="Head.TLabel").pack(fill="x", pady=(4, 0))
+
+        # ---- 3. 목록 (탭 3개) ----
+        self.notebook = ttk.Notebook(outer)
+        self.notebook.pack(fill="both", expand=True)
+
+        # 탭 1: 업로드 대상
+        self.upload_tab = ttk.Frame(self.notebook, padding=6)
+        self.notebook.add(self.upload_tab, text="업로드 대상 (0)")
+        self.upload_info_var = tk.StringVar(value="서버에 없는 사진 — 체크한 항목을 서버로 올립니다.")
+        bar1, self.upload_tree = self._build_list_tab(
+            self.upload_tab, self.upload_info_var, self.upload_checked,
+            [("⬆ 선택 항목 업로드", lambda: self._upload_selected(self.upload_tree, self.upload_checked), "upload_btn")],
+            note="스캔 후 '스캔 시작'을 누르면 여기에 서버에 없는 사진이 나타납니다. 체크를 푼 사진은 올리지 않습니다.")
+
+        # 탭 2: 삭제 가능
+        self.delete_tab = ttk.Frame(self.notebook, padding=6)
+        self.notebook.add(self.delete_tab, text="삭제 가능 (0)")
+        self.delete_info_var = tk.StringVar(value="서버에 이미 있는 사진 (sha256 100% 일치) — 외장하드에서 지워도 됩니다.")
+        bar2, self.delete_tree = self._build_list_tab(
+            self.delete_tab, self.delete_info_var, self.delete_checked,
+            [("🗑 선택 항목 삭제", self._delete_selected, "delete_btn")],
+            note="목록에 있어도 체크는 기본 해제입니다. 버튼을 누르면 확인 대화상자가 뜨고, 지우기 전에 서버에서 한 번 더 확인한 뒤 "
+                 "파일 sha256 을 다시 계산해 검증합니다. 기본은 Windows 휴지통으로 이동(되돌릴 수 있음)입니다.")
+        self.permanent_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bar2, text="영구 삭제 (휴지통 거치지 않음 — 되돌릴 수 없음)", variable=self.permanent_var).pack(side="right")
+
+        # 탭 3: 서버에서 지운 사진
+        self.deleted_tab = ttk.Frame(self.notebook, padding=6)
+        self.notebook.add(self.deleted_tab, text="서버에서 지운 사진 (0)")
+        self.deleted_info_var = tk.StringVar(value="서버 정리함(photo_trash)에서 지운 사진 — 다시 올리지 않도록 기본 체크 해제.")
+        bar3, self.deleted_tree = self._build_list_tab(
+            self.deleted_tab, self.deleted_info_var, self.deleted_checked,
+            [("⬆ 선택 항목 업로드", lambda: self._upload_selected(self.deleted_tree, self.deleted_checked), "deleted_upload_btn")],
+            note="서버에서 삭제한 사진은 다시 올려도 저장되지 않습니다(서버가 '삭제된 사진'으로 거절). 실수로 되살아나지 않게 기본 체크 해제입니다.")
+
+    def _build_list_tab(self, parent, info_var, checked_set, buttons, note):
+        bar = ttk.Frame(parent)
+        bar.pack(fill="x", pady=(0, 6))
+        ttk.Label(bar, textvariable=info_var, style="Head.TLabel").pack(side="left")
+        for text, command, attr in buttons:
+            btn = ttk.Button(bar, text=text, command=command)
+            btn.pack(side="right", padx=(6, 0))
+            setattr(self, attr, btn)
+        # 전체 선택 / 해제
+        ttk.Button(bar, text="☐ 전체 해제", command=lambda: self._set_all(checked_set, False)).pack(side="right", padx=(6, 0))
+        ttk.Button(bar, text="☑ 전체 선택", command=lambda: self._set_all(checked_set, True)).pack(side="right", padx=(6, 0))
+
+        wrap = ttk.Frame(parent)
+        wrap.pack(fill="both", expand=True)
+        columns = ("sel", "name", "path", "size", "date")
+        tree = ttk.Treeview(wrap, columns=columns, show="headings", selectmode="extended")
+        for col, text, width, anchor in (
+            ("sel", "선택", 46, "center"),
+            ("name", "파일 이름", 250, "w"),
+            ("path", "경로", 560, "w"),
+            ("size", "크기", 90, "e"),
+            ("date", "수정일", 140, "center"),
+        ):
+            tree.heading(col, text=text)
+            tree.column(col, width=width, anchor=anchor, stretch=(col == "path"))
+        ysb = ttk.Scrollbar(wrap, orient="vertical", command=tree.yview)
+        xsb = ttk.Scrollbar(wrap, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        ysb.grid(row=0, column=1, sticky="ns")
+        xsb.grid(row=1, column=0, sticky="ew")
+        wrap.rowconfigure(0, weight=1)
+        wrap.columnconfigure(0, weight=1)
+
+        # 체크 토글: '선택' 칸 클릭 · 더블클릭 · Space
+        tree.bind("<Button-1>", lambda ev, t=tree, c=checked_set: self._on_tree_click(t, c, ev))
+        tree.bind("<Double-1>", lambda ev, t=tree, c=checked_set: self._on_tree_double(t, c, ev))
+        tree.bind("<space>", lambda ev, t=tree, c=checked_set: self._toggle_selected_rows(t, c))
+
+        ttk.Label(parent, text=note, style="Hint.TLabel", wraplength=1100, justify="left").pack(fill="x", pady=(6, 0))
+        return bar, tree
+
+    # ------------------------------------------------------------ 설정/토큰
+    def _apply_settings(self):
+        s = self.settings
+        self.server_var.set(s.get("server_url") or api_client.DEFAULT_SERVER_URL)
+        self.token_var.set(s.get("token") or "")
+        self.allow_self_signed_var.set(not bool(s.get("verify_tls", True)))
+        self.folder_var.set(s.get("last_folder") or "")
+
+    def _collect_settings(self):
+        return {
+            "server_url": self.server_var.get().strip() or api_client.DEFAULT_SERVER_URL,
+            "token": self.token_var.get().strip(),
+            "verify_tls": not bool(self.allow_self_signed_var.get()),
+            "last_folder": self.folder_var.get().strip(),
+        }
+
+    def save_settings_from_ui(self, silent=True):
+        try:
+            path = settings_store.save_settings(self._collect_settings(), self.config_path)
+        except OSError as exc:
+            messagebox.showwarning(APP_TITLE, str(exc), parent=self.root)
+            return False
+        if not silent:
+            messagebox.showinfo(APP_TITLE, f"설정을 저장했습니다.\n{path}", parent=self.root)
+        return True
+
+    def _toggle_token_visibility(self):
+        self.token_entry.config(show="" if self.show_token_var.get() else "•")
+
+    def _make_client(self, token=None, timeout=30):
+        return api_client.UploaderClient(
+            self.server_var.get().strip(),
+            self.token_var.get().strip() if token is None else token,
+            verify_tls=not bool(self.allow_self_signed_var.get()),
+            timeout=timeout)
+
+    # -------------------------------------------------------- 스레드 → UI
+    def _post(self, fn, *args, **kwargs):
+        try:
+            self.root.after(0, lambda: fn(*args, **kwargs))
+        except tk.TclError:
+            pass
+
+    def _set_busy(self, on):
+        self.busy = bool(on)
+        state = "disabled" if on else "normal"
+        for name in ("scan_btn", "test_btn", "pair_btn", "save_btn", "folder_btn",
+                     "upload_btn", "delete_btn", "deleted_upload_btn"):
+            btn = getattr(self, name, None)
+            if btn is not None:
+                try:
+                    btn.config(state=state)
+                except tk.TclError:
+                    pass
+        try:
+            self.cancel_btn.config(state="normal" if on else "disabled")
+        except tk.TclError:
+            pass
+
+    def _start_worker(self, fn, *args):
+        if self.worker is not None and self.worker.is_alive():
+            messagebox.showinfo(APP_TITLE, "이미 작업이 진행 중입니다. 끝나거나 취소된 뒤 다시 시도해 주세요.", parent=self.root)
+            return
+        self.cancel_event.clear()
+        self._set_busy(True)
+        self.worker = threading.Thread(target=fn, args=args, daemon=True)
+        self.worker.start()
+
+    def cancel_work(self):
+        self.cancel_event.set()
+        self.scan_status_var.set("취소하는 중…")
+
+    def _update_progress(self, percent, text=None):
+        try:
+            self.scan_bar.config(mode="determinate")
+            self.scan_bar["value"] = max(0.0, min(100.0, float(percent)))
+        except tk.TclError:
+            pass
+        if text is not None:
+            self.scan_status_var.set(text)
+
+    # ------------------------------------------------------------ 연결 확인
+    def _conn_result(self, ok, message):
+        try:
+            self.conn_status.config(text=message, foreground=COLOR_OK if ok else COLOR_ERR)
+        except tk.TclError:
+            pass
+        if ok:
+            self.save_settings_from_ui(silent=True)
+
+    def test_connection(self):
+        def work():
+            try:
+                client = self._make_client(timeout=15)
+                if not client.token:
+                    self._post(self._conn_result, False, "기기 토큰이 없습니다. 토큰을 입력하거나 '페어링 코드로 연결'을 눌러 주세요.")
+                    return
+                data = client.ping()
+                if data.get("storage_ready"):
+                    self._post(self._conn_result, True, f"연결됨 — 서버 저장 공간 준비 완료 ({data.get('server_time', '')})")
+                else:
+                    self._post(self._conn_result, True,
+                               f"연결됨 — 다만 서버 저장 매체를 쓸 수 없습니다: {data.get('storage_error') or '알 수 없음'}")
+            except api_client.ApiError as exc:
+                if exc.status == 401:
+                    msg = "토큰이 맞지 않습니다. 기기 토큰을 확인하거나 페어링 코드로 다시 연결하세요."
+                else:
+                    msg = str(exc)
+                self._post(self._conn_result, False, msg)
+            except Exception as exc:   # noqa: BLE001
+                self._post(self._conn_result, False, f"{type(exc).__name__}: {exc}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def connect_with_pairing_code(self):
+        code = simpledialog.askstring(
+            "페어링 코드로 연결",
+            "대시보드의 '📱 아이폰 앱 QR 연결' 창에 표시된\n'PC 앱 코드'를 입력하세요.\n(5분 안에 한 번만 쓸 수 있습니다)",
+            parent=self.root)
+        if not code or not code.strip():
+            return
+        code = code.strip()
+
+        def work():
+            try:
+                client = self._make_client(token="", timeout=20)
+                data = client.exchange_pairing_code(code)
+                token = str(data.get("token") or "")
+                if not token:
+                    self._post(self._conn_result, False, "서버가 토큰을 돌려주지 않았습니다.")
+                    return
+                self._post(self._pairing_done, token)
+            except api_client.ApiError as exc:
+                self._post(self._conn_result, False, f"페어링 실패: {exc}")
+            except Exception as exc:   # noqa: BLE001
+                self._post(self._conn_result, False, f"페어링 실패: {type(exc).__name__}: {exc}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def _pairing_done(self, token):
+        self.token_var.set(token)
+        self._conn_result(True, "페어링 코드로 연결했습니다 — 토큰을 저장했습니다.")
+
+    # ------------------------------------------------------------ 목록 표시
+    def _reset_lists(self):
+        self.files = []
+        self._by_path = {}
+        self.uploaded_hashes = set()
+        self.deleted_hashes = set()
+        self.upload_checked = set()
+        self.delete_checked = set()
+        self.deleted_checked = set()
+        for tree in (self.upload_tree, self.delete_tree, self.deleted_tree):
+            tree.delete(*tree.get_children())
+        self._update_counts()
+
+    def _render_trees(self):
+        for tree in (self.upload_tree, self.delete_tree, self.deleted_tree):
+            tree.delete(*tree.get_children())
+        for item in sorted(self.files, key=lambda f: str(f.path).lower()):
+            if item.category == CATEGORY_UPLOAD:
+                tree, checked = self.upload_tree, self.upload_checked
+            elif item.category == CATEGORY_DELETE:
+                tree, checked = self.delete_tree, self.delete_checked
+            elif item.category == CATEGORY_DELETED:
+                tree, checked = self.deleted_tree, self.deleted_checked
+            else:
+                continue
+            iid = str(item.path)
+            mark = "☑" if iid in checked else "☐"
+            tree.insert("", "end", iid=iid,
+                        values=(mark, item.name, str(item.path), fmt_size(item.size), fmt_date(item.mtime)))
+        self._update_counts()
+
+    def _update_counts(self):
+        groups = scanner.split_by_category(self.files)
+        up, dl, dd, er = (groups.get(CATEGORY_UPLOAD, []), groups.get(CATEGORY_DELETE, []),
+                          groups.get(CATEGORY_DELETED, []), groups.get(CATEGORY_ERROR, []))
+        dl_size = sum(f.size for f in dl)
+        sel_up = sum(f.size for f in up if str(f.path) in self.upload_checked)
+        sel_dl = sum(f.size for f in dl if str(f.path) in self.delete_checked)
+        sel_dd = sum(f.size for f in dd if str(f.path) in self.deleted_checked)
+        summary = (f"총 {len(self.files):,}개 · 업로드 대상 {len(up):,}장 · 삭제 가능 {len(dl):,}장 ({fmt_size(dl_size)}) · "
+                   f"서버에서 지운 사진 {len(dd):,}장")
+        if er:
+            summary += f" · 읽기 오류 {len(er):,}개"
+        self.summary_var.set(summary)
+        self.upload_info_var.set(f"서버에 없는 사진 {len(up):,}장 — 체크한 항목을 올립니다 "
+                                 f"(체크 {sum(1 for f in up if str(f.path) in self.upload_checked):,}장 · {fmt_size(sel_up)})")
+        self.delete_info_var.set(f"서버에 이미 있는 사진 {len(dl):,}장 ({fmt_size(dl_size)}) — 체크한 항목을 외장하드에서 지웁니다 "
+                                 f"(체크 {sum(1 for f in dl if str(f.path) in self.delete_checked):,}장 · {fmt_size(sel_dl)})")
+        self.deleted_info_var.set(f"서버 정리함에서 지운 사진 {len(dd):,}장 — 다시 올리지 않도록 기본 체크 해제 "
+                                  f"(체크 {sum(1 for f in dd if str(f.path) in self.deleted_checked):,}장 · {fmt_size(sel_dd)})")
+        try:
+            self.notebook.tab(0, text=f"업로드 대상 ({len(up):,})")
+            self.notebook.tab(1, text=f"삭제 가능 ({len(dl):,})")
+            self.notebook.tab(2, text=f"서버에서 지운 사진 ({len(dd):,})")
+        except tk.TclError:
+            pass
+
+    # ------------------------------------------------------- 체크 토글 도우미
+    def _set_mark(self, tree, checked, iid, on):
+        if on:
+            checked.add(iid)
+            mark = "☑"
+        else:
+            checked.discard(iid)
+            mark = "☐"
+        try:
+            vals = list(tree.item(iid, "values"))
+            if vals:
+                vals[0] = mark
+                tree.item(iid, values=vals)
+        except tk.TclError:
+            pass
+
+    def _toggle_checked(self, tree, checked, iid):
+        self._set_mark(tree, checked, iid, iid not in checked)
+        self._update_counts()
+
+    def _on_tree_click(self, tree, checked, event):
+        if tree.identify("region", event.x, event.y) not in ("cell", "tree"):
+            return None
+        if tree.identify_column(event.x) != "#1":
+            return None
+        iid = tree.identify_row(event.y)
+        if iid:
+            self._toggle_checked(tree, checked, iid)
+            return "break"
+        return None
+
+    def _on_tree_double(self, tree, checked, event):
+        iid = tree.identify_row(event.y)
+        if iid:
+            self._toggle_checked(tree, checked, iid)
+            return "break"
+        return None
+
+    def _toggle_selected_rows(self, tree, checked):
+        for iid in tree.selection():
+            self._set_mark(tree, checked, iid, iid not in checked)
+        self._update_counts()
+        return "break"
+
+    def _set_all(self, checked, on):
+        """'전체 선택 / 전체 해제' — checked 집합이 속한 탭의 목록 전체를 체크/해제합니다."""
+        if checked is self.upload_checked:
+            tree = self.upload_tree
+        elif checked is self.delete_checked:
+            tree = self.delete_tree
+        elif checked is self.deleted_checked:
+            tree = self.deleted_tree
+        else:
+            return
+        if on:
+            checked.update(tree.get_children())
+        else:
+            checked.clear()
+        for iid in tree.get_children():
+            self._set_mark(tree, checked, iid, on)
+        self._update_counts()
+
+    # ------------------------------------------------------------- 스캔
+    def choose_folder(self):
+        initial = self.folder_var.get().strip()
+        folder = filedialog.askdirectory(title="외장하드 또는 사진 폴더 선택",
+                                         initialdir=initial if initial and Path(initial).is_dir() else None,
+                                         parent=self.root)
+        if folder:
+            self.folder_var.set(folder)
+
+    def start_scan(self):
+        if self.busy:
+            return
+        folder = self.folder_var.get().strip()
+        if not folder or not Path(folder).is_dir():
+            messagebox.showwarning(APP_TITLE, "외장하드나 사진 폴더를 먼저 선택해 주세요.", parent=self.root)
+            return
+        if not self.token_var.get().strip():
+            messagebox.showwarning(APP_TITLE, "기기 토큰이 없습니다. 토큰을 입력하거나 '페어링 코드로 연결'을 눌러 주세요.",
+                                   parent=self.root)
+            return
+        self.save_settings_from_ui(silent=True)
+        self._reset_lists()
+        self.scan_root = Path(folder)
+        self._update_progress(0, "스캔을 시작합니다…")
+        self._start_worker(self._scan_worker, folder)
+
+    def _scan_worker(self, folder):
+        try:
+            self._post(self._update_progress, 0, "폴더에서 사진·동영상 파일을 찾는 중…")
+            files = scanner.scan_folder(
+                folder, cancel=self.cancel_event.is_set,
+                progress=lambda n, path: self._post(self._update_progress, 0, f"사진·동영상 파일 찾는 중… {n:,}개") if n % 50 == 0 else None)
+            if not files:
+                self._post(self._scan_empty)
+                return
+            total = len(files)
+
+            def hash_progress(i, n, item):
+                if i == n or i % 5 == 1:
+                    self._post(self._update_progress, 70.0 * i / max(1, n),
+                               f"sha256 계산 중… {i:,}/{n:,} · {item.name}")
+
+            self._post(self._update_progress, 0.5, f"사진·동영상 {total:,}개 — sha256 계산을 시작합니다…")
+            scanner.hash_files(files, progress=hash_progress, cancel=self.cancel_event.is_set)
+            hashes = [f.sha256 for f in files if f.sha256]
+            self._post(self._update_progress, 70.0, f"서버에 이미 있는지 확인하는 중… ({len(hashes):,}개)")
+            client = self._make_client(timeout=60)
+            uploaded, deleted = client.check_hashes(
+                hashes, batch_size=api_client.DEFAULT_BATCH_SIZE,
+                progress=lambda done, batches: self._post(
+                    self._update_progress, 70.0 + 30.0 * done / max(1, batches),
+                    f"서버 대조 중… ({done:,}/{batches:,} 묶음)"),
+                cancel=self.cancel_event.is_set)
+            self.files = files
+            self.uploaded_hashes = set(uploaded)
+            self.deleted_hashes = set(deleted)
+            self._post(self._scan_finished)
+        except (ScanCancelledError, api_client.CancelledError):
+            self._post(self._work_cancelled, "스캔을 취소했습니다.")
+        except api_client.ApiError as exc:
+            self._post(self._work_failed, f"서버 대조에 실패했습니다: {exc}")
+        except Exception as exc:   # noqa: BLE001
+            self._post(self._work_failed, f"오류가 났습니다: {type(exc).__name__}: {exc}")
+
+    def _scan_empty(self):
+        self._update_progress(100, "이 폴더에는 사진·동영상 파일이 없습니다.")
+        self._set_busy(False)
+
+    def _scan_finished(self):
+        self._by_path = {str(f.path): f for f in self.files}
+        scanner.classify_files(self.files, self.uploaded_hashes, self.deleted_hashes)
+        groups = scanner.split_by_category(self.files)
+        self.upload_checked = {str(f.path) for f in groups[CATEGORY_UPLOAD]}
+        self.delete_checked = set()          # 삭제는 기본 체크 해제 — 사용자가 직접 고른 것만
+        self.deleted_checked = set()         # 서버에서 지운 사진도 기본 체크 해제
+        self._render_trees()
+        self._update_progress(100, f"완료 — 사진·동영상 {len(self.files):,}개를 서버와 대조했습니다.")
+        self._set_busy(False)
+
+    def _work_cancelled(self, message):
+        self._update_progress(0, message)
+        self._set_busy(False)
+
+    def _work_failed(self, message):
+        self._update_progress(0, message)
+        self._set_busy(False)
+        messagebox.showerror(APP_TITLE, message, parent=self.root)
+
+    # ------------------------------------------------------------- 업로드
+    def _upload_selected(self, tree, checked):
+        if self.busy:
+            return
+        items = [self._by_path.get(p) for p in sorted(checked)]
+        items = [f for f in items if f is not None and f.category in (CATEGORY_UPLOAD, CATEGORY_DELETED)]
+        if not items:
+            messagebox.showinfo(APP_TITLE, "업로드할 항목을 체크해 주세요.", parent=self.root)
+            return
+        total_bytes = sum(f.size or 0 for f in items)
+        self._update_progress(0, f"{len(items):,}개 파일 ({fmt_size(total_bytes)}) 업로드를 시작합니다…")
+        self._start_worker(self._upload_worker, items, total_bytes)
+
+    def _upload_worker(self, items, total_bytes):
+        client = self._make_client(timeout=120)
+        summary = {"saved": 0, "duplicate": 0, "deleted": 0, "error": 0}
+        errors = []
+        ok_hashes = set()
+        done_bytes = 0
+        try:
+            for i, item in enumerate(items):
+                if self.cancel_event.is_set():
+                    raise api_client.CancelledError()
+                base = done_bytes
+                self._post(self._update_progress, 100.0 * base / max(1, total_bytes),
+                           f"업로드 중 {i + 1:,}/{len(items):,} · {item.name}")
+                created = None
+                try:
+                    if item.mtime and item.mtime > 0:
+                        created = datetime.fromtimestamp(item.mtime).astimezone().isoformat(timespec="seconds")
+                except (OSError, OverflowError, ValueError):
+                    created = None
+                try:
+                    data = client.upload_file(
+                        item.path, sha256=item.sha256, size=item.size, file_name=item.name, created_at=created,
+                        progress=lambda sent, total, idx=i, name=item.name, base=base: self._post(
+                            self._update_progress, 100.0 * (base + sent) / max(1, total_bytes),
+                            f"업로드 중 {idx + 1:,}/{len(items):,} · {name} · {fmt_size(sent)}/{fmt_size(total)}"),
+                        cancel=self.cancel_event.is_set)
+                    status = str(data.get("status") or "")
+                    if status == "saved":
+                        summary["saved"] += 1
+                        ok_hashes.add(item.sha256)
+                    elif status in ("duplicate", "already"):
+                        summary["duplicate"] += 1
+                        ok_hashes.add(item.sha256)
+                    elif data.get("deleted"):
+                        summary["deleted"] += 1
+                    else:
+                        summary["error"] += 1
+                        errors.append(f"{item.name}: 예상하지 못한 응답 ({status or '?'})")
+                except api_client.ApiError as exc:
+                    summary["error"] += 1
+                    errors.append(f"{item.name}: {exc}")
+                    if exc.status in (401, 403, 503):
+                        errors.append("(토큰·저장 매체 문제로 업로드를 멈췄습니다)")
+                        break
+                done_bytes += item.size or 0
+                self._post(self._update_progress, 100.0 * done_bytes / max(1, total_bytes),
+                           f"업로드 중 {i + 1:,}/{len(items):,} · {item.name}")
+            self._post(self._upload_finished, summary, errors, ok_hashes)
+        except api_client.CancelledError:
+            self._post(self._upload_finished, summary, errors + ["(사용자가 취소했습니다)"], ok_hashes)
+
+    def _upload_finished(self, summary, errors, ok_hashes):
+        self.uploaded_hashes |= set(ok_hashes or ())
+        if self.files:
+            scanner.classify_files(self.files, self.uploaded_hashes, self.deleted_hashes)
+            groups = scanner.split_by_category(self.files)
+            self.upload_checked = {str(f.path) for f in groups[CATEGORY_UPLOAD]}
+            self.delete_checked &= {str(f.path) for f in groups[CATEGORY_DELETE]}
+            self.deleted_checked &= {str(f.path) for f in groups[CATEGORY_DELETED]}
+            self._render_trees()
+        self._update_progress(100, "업로드 완료")
+        self._set_busy(False)
+        lines = ["업로드 결과", "",
+                 f"신규 저장: {summary['saved']:,}장",
+                 f"이미 서버에 있음(중복): {summary['duplicate']:,}장",
+                 f"서버에서 삭제된 사진 제외: {summary['deleted']:,}장"]
+        if summary["error"]:
+            lines.append(f"실패: {summary['error']:,}장")
+        if ok_hashes:
+            lines += ["", f"성공한 {len(ok_hashes):,}장은 이제 '삭제 가능' 목록에 나타납니다."]
+        if errors:
+            lines += ["", "실패 목록:"] + errors[:10] + ([f"… 외 {len(errors) - 10}건"] if len(errors) > 10 else [])
+            messagebox.showwarning(APP_TITLE, "\n".join(lines), parent=self.root)
+        else:
+            messagebox.showinfo(APP_TITLE, "\n".join(lines), parent=self.root)
+
+    # -------------------------------------------------------------- 삭제
+    def _delete_selected(self):
+        if self.busy:
+            return
+        items = [self._by_path.get(p) for p in sorted(self.delete_checked)]
+        items = [f for f in items if f is not None and f.category == CATEGORY_DELETE]
+        if not items:
+            messagebox.showinfo(APP_TITLE, "삭제할 항목을 체크해 주세요. (삭제 가능 목록은 기본 체크 해제입니다)", parent=self.root)
+            return
+        permanent = bool(self.permanent_var.get())
+        total = sum(f.size or 0 for f in items)
+        action = "영구 삭제" if permanent else "휴지통으로 이동"
+        msg = (f"선택한 {len(items):,}개 파일을 외장하드에서 {action}합니다.\n\n"
+               "· 서버에 같은 내용(sha256 100% 일치)이 있는 파일만 지웁니다.\n"
+               "· 지우기 전에 서버에서 한 번 더 확인하고, 파일의 sha256 도 다시 계산해 검증합니다.\n"
+               f"· 줄어드는 공간: {fmt_size(total)}\n")
+        if permanent:
+            msg += "\n⚠ 영구 삭제는 되돌릴 수 없습니다!"
+        else:
+            msg += "\n휴지통으로 옮기므로 Windows 휴지통에서 되돌릴 수 있습니다."
+        if not messagebox.askyesno("삭제 확인", msg, icon="warning", parent=self.root):
+            return
+        self._update_progress(0, f"{len(items):,}개 파일 ({fmt_size(total)}) 삭제를 시작합니다…")
+        self._start_worker(self._delete_worker, items, permanent, total)
+
+    def _delete_worker(self, items, permanent, total):
+        deleted_count = 0
+        deleted_bytes = 0
+        removed_paths = set()
+        failures = []
+        try:
+            # 1) 서버에 지금도 있는지 한 번 더 확인 (해시만 주고받는 기기 토큰 API)
+            client = self._make_client(timeout=60)
+            self._post(self._update_progress, 0, "서버에 아직 있는 사진인지 다시 확인하는 중…")
+            uploaded_now, _ = client.check_hashes([f.sha256 for f in items],
+                                                  batch_size=api_client.DEFAULT_BATCH_SIZE,
+                                                  cancel=self.cancel_event.is_set)
+            confirmed = set(uploaded_now)
+            # 2) 파일마다 삭제 전 안전 검증(폴더 안·일반 파일·sha256 재계산 일치) → 삭제
+            for i, item in enumerate(items):
+                if self.cancel_event.is_set():
+                    raise api_client.CancelledError()
+                self._post(self._update_progress, 100.0 * i / max(1, len(items)),
+                           f"삭제 중 {i + 1:,}/{len(items):,} · {item.name}")
+                ok, reason = scanner.validate_before_delete(item, uploaded_hashes=confirmed, root=self.scan_root,
+                                                            cancel=self.cancel_event.is_set)
+                if not ok:
+                    failures.append(f"{item.name}: {reason}")
+                else:
+                    try:
+                        deleter.delete_file(item.path, permanent=permanent)
+                        deleted_count += 1
+                        removed_paths.add(str(item.path))
+                        deleted_bytes += item.size or 0
+                    except OSError as exc:
+                        failures.append(f"{item.name}: {exc}")
+                self._post(self._update_progress, 100.0 * (i + 1) / max(1, len(items)),
+                           f"삭제 중 {i + 1:,}/{len(items):,} · {item.name}")
+            self._post(self._delete_finished, deleted_count, deleted_bytes, failures, removed_paths, permanent)
+        except api_client.CancelledError:
+            self._post(self._delete_finished, deleted_count, deleted_bytes,
+                       failures + ["(사용자가 취소했습니다)"], removed_paths, permanent)
+        except api_client.ApiError as exc:
+            self._post(self._delete_finished, 0, 0,
+                       [f"서버 확인에 실패해 아무것도 삭제하지 않았습니다: {exc}"], set(), permanent)
+        except Exception as exc:   # noqa: BLE001
+            self._post(self._delete_finished, deleted_count, deleted_bytes,
+                       failures + [f"{type(exc).__name__}: {exc}"], removed_paths, permanent)
+
+    def _delete_finished(self, deleted_count, deleted_bytes, failures, removed_paths, permanent):
+        if removed_paths:
+            self.files = [f for f in self.files if str(f.path) not in removed_paths]
+            self._by_path = {str(f.path): f for f in self.files}
+            for path in removed_paths:
+                self.delete_checked.discard(path)
+            self._render_trees()
+        self._update_progress(100, "삭제 완료" if deleted_count else "삭제한 파일이 없습니다")
+        self._set_busy(False)
+        action = "영구 삭제" if permanent else "휴지통으로 이동"
+        if deleted_count:
+            lines = [f"{deleted_count:,}개 파일을 {action}했습니다.", f"줄어든 공간: {fmt_size(deleted_bytes)}"]
+            if not permanent:
+                lines.append("(휴지통을 비우면 공간이 완전히 회수됩니다)")
+        else:
+            lines = ["삭제한 파일이 없습니다."]
+        if failures:
+            lines += ["", "건너뛴 파일:"] + failures[:10] + ([f"… 외 {len(failures) - 10}건"] if len(failures) > 10 else [])
+            messagebox.showwarning(APP_TITLE, "\n".join(lines), parent=self.root)
+        else:
+            messagebox.showinfo(APP_TITLE, "\n".join(lines), parent=self.root)
+
+    # --------------------------------------------------------------- 종료
+    def _on_close(self):
+        if self.busy:
+            if not messagebox.askyesno(APP_TITLE, "작업이 진행 중입니다. 취소하고 종료할까요?", parent=self.root):
+                return
+            self.cancel_event.set()
+        self.save_settings_from_ui(silent=True)
+        self.root.destroy()
+
+
+def enable_dpi_awareness():
+    if os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:   # noqa: BLE001
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:   # noqa: BLE001
+                pass
+
+
+def main():
+    enable_dpi_awareness()
+    root = tk.Tk()
+    UploaderApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
