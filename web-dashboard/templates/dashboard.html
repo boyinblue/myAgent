@@ -1159,6 +1159,22 @@
     .photo-notes .photo-link-row input { flex: 1; min-width: 0; }
     .photo-notes .photo-notes-hint { color: var(--text-muted); font-size: 11px; margin: 2px 0 0; }
     .photo-notes .photo-notes-buttons { display: flex; gap: 6px; margin-top: 8px; }
+    /* 🎤 사진 음성 메모 (녹음·재생·수동 텍스트 변환) — 라이트/다크 테마 토큰 사용 */
+    .photo-voice { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; font-size: 13px; }
+    .photo-voice-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; }
+    .photo-voice-title { font-weight: 600; color: var(--text); }
+    .photo-voice-rec-time { color: var(--danger); font-variant-numeric: tabular-nums; font-weight: 600; min-width: 34px; }
+    .photo-voice-status { color: var(--text-muted); font-size: 12px; margin: 4px 0; }
+    .photo-voice-notice { color: var(--success-text); font-size: 12px; margin: 4px 0 0; }
+    .photo-voice-empty { color: var(--text-muted); font-size: 12px; margin: 2px 0 0; }
+    .photo-voice-item { border-top: 1px solid var(--border); padding: 8px 0 6px; }
+    .photo-voice-item audio { width: 100%; height: 34px; margin-bottom: 4px; }
+    .photo-voice-meta { color: var(--text-muted); font-size: 11px; margin-bottom: 4px; }
+    .photo-voice-transcript { margin: 4px 0; padding: 6px 8px; border-radius: 6px; background: var(--bg-subtle); color: var(--text); line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
+    .photo-voice-error { color: var(--danger); font-size: 12px; margin: 4px 0; word-break: break-word; }
+    .photo-voice-buttons { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
+    .photo-voice-buttons button.danger { color: var(--danger); }
+    .photo-voice-hint { color: var(--text-muted); font-size: 11px; margin: 4px 0 0; }
     .photo-cell .photo-video-badge { position: absolute; top: 4px; left: 32px; background: rgba(15,23,42,0.75); color: #fff; font-size: 11px; padding: 1px 6px; border-radius: 10px; }
     .photo-viewer-image video { max-width: 100%; max-height: 100%; background: #000; transform-origin: center center; }
     .photo-video-note { position: absolute; left: 0; right: 0; bottom: 16px; text-align: center; color: #fff; font-size: 13px; }
@@ -8983,7 +8999,7 @@
   }
 
   // ---------------- Photos 탭 ----------------
-  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], items: {}, total: 0, rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, personTag: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null, viewerFaces: null, viewerTagSources: {}, liked: {}, disliked: {}, enhance: null, enhanceMode: 'auto', showHidden: false, dayLinkDates: null, dayMonth: '', perRow: 0 };
+  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], items: {}, total: 0, rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, personTag: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null, viewerFaces: null, viewerTagSources: {}, liked: {}, disliked: {}, enhance: null, enhanceMode: 'auto', showHidden: false, dayLinkDates: null, dayMonth: '', perRow: 0, viewerVoice: null };
 
   // 사진은 두 곳에 그립니다. 사진 탭(#tab-photos)은 보기(전체·하루씩·폴더·태그·지도),
   // 설정 탭의 🛠 사진 관리 카드(#settingsPhotoManageGroup)는 정리(같은 사진·비슷한 사진·휴지통)와 민감 사진만 보기. 지금 보이는 쪽에만 그립니다
@@ -12171,6 +12187,8 @@
   async function openPhotoViewer(id) {
     const viewer = document.getElementById('photoViewer');
     const info = document.getElementById('photoViewerInfo');
+    cancelPhotoVoiceOnLeave();   // 녹음 중이던 음성 메모는 버리고(저장 안 함) 정리합니다
+    photoState.viewerVoice = null;
     photoState.viewerId = id;
     movePhotoCursorToId(id);   // 탭·이전/다음·바로 보기 어느 경로로 열어도 커서가 지금 보는 사진 칸으로 따라갑니다
     const token = photoState.viewerToken = (photoState.viewerToken || 0) + 1;
@@ -12240,7 +12258,7 @@
     photoState.viewerTakenAt = d.taken_at || '';
     showViewerVideo(d);
     showViewerAnimation(d);
-    info.innerHTML = actions + photoErrorNoticeHtml(d) + photoSystemTagsHtml(d) + photoMissingNoticeHtml(d) + photoTitleRowHtml(d) + photoEnhanceHtml(d) + photoNotesHtml(photoState.viewerNotes) + photoFacesBoxHtml(d) + photoAiHtml(d) + photoSubtitleHtml(d) + `<dl>
+    info.innerHTML = actions + photoErrorNoticeHtml(d) + photoSystemTagsHtml(d) + photoMissingNoticeHtml(d) + photoTitleRowHtml(d) + photoEnhanceHtml(d) + photoNotesHtml(photoState.viewerNotes) + photoVoiceBoxHtml(d.id) + photoFacesBoxHtml(d) + photoAiHtml(d) + photoSubtitleHtml(d) + `<dl>
       ${takenAtRowHtml(d.id)}${d.media_type === 'video' ? row('길이', formatDuration(d.duration)) + row('코덱', d.video_codec) : ''}${row('크기', d.width && `${d.width} × ${d.height}`)}${row('파일 크기', d.size_bytes && `${(d.size_bytes / 1e6).toFixed(2)}MB`)}
       ${row('형식', d.format)}${cameraRow}${row('렌즈', d.lens_model)}
       ${row('노출', [d.exposure_time && d.exposure_time + 's', d.f_number && 'f/' + d.f_number, d.iso && 'ISO ' + d.iso, d.focal_length && d.focal_length + 'mm'].filter(Boolean).join(' · '))}
@@ -12253,6 +12271,7 @@
     updateViewerNav();
     loadViewerFaces(id, token);
     loadViewerHistory(id);
+    loadViewerVoice(id, token);
   }
 
   // 🕒 이 사진의 기록 — 등록·회전·촬영일/메모/제목/태그 수정·민감/숨김·AI 분석(모델)·얼굴 인식·인물 이름을 시간순으로 보여 줍니다
@@ -12494,6 +12513,333 @@
       photoState.viewerAi.tags = photoState.viewerAi.tags.filter((t) => !data.user_tags.includes(t));
       const aiBox = document.getElementById('photoAiBox');
       if (aiBox) aiBox.outerHTML = photoAiHtml({ id: n.id, ai: photoState.viewerAi });
+    }
+  }
+
+  // ---------------- 🎤 사진 음성 메모 (녹음·재생·수동 텍스트 변환) ----------------
+  // 사진 내용(sha256)에 붙는 음성 메모. 저장해도 자동으로 텍스트 변환하지 않으며(PC를 깨우지 않음),
+  // '📝 텍스트로 변환'을 눌렀을 때만 서버가 Whisper(photo_stt)로 옮깁니다.
+  let photoVoiceRec = null;   // 녹음 중 상태 { recorder, stream, chunks, startedAt, timerId, canceled, photoId, mime }
+
+  function photoVoiceAudioUrl(id, voiceId) {
+    return `/api/photos/${id}/voice/${voiceId}/audio${photoSensitiveOn() ? '?show_sensitive=1' : ''}`;
+  }
+
+  function formatVoiceClock(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  }
+
+  function formatVoiceWhen(iso) {
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return String(iso || '').slice(0, 16).replace('T', ' ');
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
+  function photoVoiceRecorderSupported() {
+    return !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
+  }
+
+  // 브라우저가 지원하는 녹음 형식 자동 감지 (iOS Safari → audio/mp4, 데스크톱 Chrome/Firefox → audio/webm;codecs=opus)
+  function pickPhotoVoiceMime() {
+    if (!window.MediaRecorder || typeof MediaRecorder.isTypeSupported !== 'function') return '';
+    const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4;codecs=mp4a.40.2', 'audio/mp4', 'audio/ogg;codecs=opus'];
+    return candidates.find((t) => MediaRecorder.isTypeSupported(t)) || '';
+  }
+
+  function photoVoiceExtForMime(mime) {
+    const m = String(mime || '').toLowerCase();
+    if (m.includes('webm')) return 'webm';
+    if (m.includes('mp4') || m.includes('m4a') || m.includes('aac')) return 'm4a';
+    if (m.includes('ogg') || m.includes('opus')) return 'ogg';
+    if (m.includes('wav')) return 'wav';
+    if (m.includes('mpeg') || m.includes('mp3')) return 'mp3';
+    return 'webm';
+  }
+
+  function photoVoiceBoxHtml(id) {
+    return `<div class="photo-voice" id="photoVoiceBox" data-photo-id="${id}"><p class="photo-voice-empty">음성 메모 불러오는 중…</p></div>`;
+  }
+
+  function photoVoiceItemHtml(id, v) {
+    const st = photoState.viewerVoice || {};
+    const busy = st.busy || '';
+    const transcribing = busy === `transcribing:${v.id}`;
+    const deleting = busy === `deleting:${v.id}`;
+    const status = v.stt_status || 'none';
+    const dur = v.duration_sec != null ? formatVoiceClock(v.duration_sec) : '';
+    const size = v.size_bytes >= 1024 ? `${Math.round(v.size_bytes / 1024)}KB` : `${v.size_bytes}B`;
+    const when = formatVoiceWhen(v.created_at);
+    const meta = [dur, size, when, v.created_by].filter(Boolean).map(escapeHtml).join(' · ');
+    let body = '';
+    if (transcribing) {
+      body = '<p class="photo-voice-status">📝 텍스트로 변환 중… (PC가 잠들어 있으면 깨우느라 조금 걸릴 수 있습니다)</p>';
+    } else if (status === 'done') {
+      body = v.transcript
+        ? `<p class="photo-voice-transcript">${escapeHtml(v.transcript)}</p>`
+        : '<p class="photo-voice-empty">(인식된 말이 없습니다)</p>';
+    } else if (status === 'error') {
+      body = `<p class="photo-voice-error">변환 실패: ${escapeHtml(v.stt_error || '알 수 없는 오류')}</p>`;
+    }
+    const buttons = [];
+    if (status !== 'done' && !transcribing) {
+      buttons.push(`<button type="button" onclick="transcribePhotoVoice(${v.id})" title="눌렀을 때만 집 PC의 Whisper로 옮깁니다 (PC가 잠들어 있으면 깨울 수 있음)">📝 텍스트로 변환</button>`);
+    }
+    if (status === 'done' && v.transcript && !transcribing) {
+      buttons.push(`<button type="button" onclick="appendPhotoVoiceToNote(${v.id})" title="이 텍스트를 설명칸 끝에 이어 붙입니다">➕ 설명에 넣기</button>`);
+    }
+    buttons.push(`<button type="button" class="danger" onclick="deletePhotoVoice(${v.id})"${transcribing || deleting || busy === 'saving' ? ' disabled' : ''} title="음성 메모 삭제">🗑️</button>`);
+    return `<div class="photo-voice-item" data-voice-id="${v.id}">
+      <audio controls preload="metadata" src="${photoVoiceAudioUrl(id, v.id)}"></audio>
+      <div class="photo-voice-meta">${meta}</div>
+      ${body}
+      <div class="photo-voice-buttons">${buttons.join('')}</div>
+    </div>`;
+  }
+
+  function renderViewerVoice() {
+    const box = document.getElementById('photoVoiceBox');
+    const st = photoState.viewerVoice;
+    if (!box || !st) return;
+    const admin = !!photoState.admin;
+    const busy = st.busy || '';
+    let head;
+    if (st.recording) {
+      head = `<span class="photo-voice-rec-time" id="photoVoiceRecTime">${formatVoiceClock(st.elapsed || 0)}</span>
+        <button type="button" onclick="stopPhotoVoiceRecording(false)">⏹️ 저장</button>
+        <button type="button" onclick="stopPhotoVoiceRecording(true)">취소</button>`;
+    } else {
+      head = `<button type="button" id="photoVoiceRecBtn" onclick="startPhotoVoiceRecording()"${busy === 'saving' ? ' disabled' : ''} title="마이크로 녹음해 이 사진에 붙입니다 (관리자)">🎤 녹음</button>`;
+      if (busy === 'saving') head += '<span class="photo-voice-status">저장 중…</span>';
+    }
+    const items = (st.notes || []).map((v) => photoVoiceItemHtml(st.id, v)).join('');
+    const list = items || (st.loading ? '<p class="photo-voice-empty">불러오는 중…</p>' : '<p class="photo-voice-empty">아직 음성 메모가 없습니다.</p>');
+    box.innerHTML = `<div class="photo-voice-head"><span class="photo-voice-title">🎤 음성 메모</span>${head}</div>
+      ${st.error ? `<p class="photo-voice-error">${escapeHtml(st.error)}</p>` : ''}
+      ${list}
+      ${st.notice ? `<p class="photo-voice-notice">${escapeHtml(st.notice)}</p>` : ''}
+      <p class="photo-voice-hint">${admin
+        ? '저장해도 자동으로 텍스트로 바뀌지 않습니다 (PC를 깨우지 않음). 필요한 메모만 📝 텍스트로 변환을 눌러 주세요.'
+        : '음성 메모 재생은 로그인한 사용자 누구나 할 수 있고, 녹음·변환·삭제는 관리자만 합니다.'}</p>`;
+  }
+
+  async function loadViewerVoice(id, token) {
+    try {
+      const sens = photoSensitiveOn() ? '?show_sensitive=1' : '';
+      const data = await readApiJson(await fetch(`/api/photos/${id}/voice${sens}`));
+      if (photoState.viewerToken !== token || photoState.viewerId !== id) return;
+      if (data.error) {
+        photoState.viewerVoice = { id, notes: [], busy: '', recording: false, notice: '', error: data.error };
+      } else {
+        photoState.viewerVoice = { id, notes: data.notes || [], busy: '', recording: false, notice: '', error: '' };
+      }
+      renderViewerVoice();
+    } catch (e) {
+      if (photoState.viewerToken !== token || photoState.viewerId !== id) return;
+      photoState.viewerVoice = { id, notes: [], busy: '', recording: false, notice: '', error: '음성 메모를 불러오지 못했습니다: ' + e.message };
+      renderViewerVoice();
+    }
+  }
+
+  async function startPhotoVoiceRecording() {
+    const st = photoState.viewerVoice;
+    if (!st || !photoState.viewerId || st.recording) return;
+    if (!(await ensurePhotoAdmin('음성 메모 녹음은 관리자만 저장할 수 있습니다.'))) return;
+    if (photoState.viewerVoice !== st || photoState.viewerId !== st.id) return;   // 그사이 다른 사진으로 넘어감
+    if (!photoVoiceRecorderSupported()) {
+      alert('이 브라우저에서는 녹음을 지원하지 않습니다.\n\nHTTPS로 접속한 최신 브라우저(iOS Safari·Chrome·Edge·Firefox)에서 다시 시도해 주세요.');
+      return;
+    }
+    const mime = pickPhotoVoiceMime();
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (e) {
+      alert('❌ 마이크를 열지 못했습니다: ' + (e && e.message ? e.message : e) + '\n\n브라우저의 마이크 권한을 확인해 주세요.');
+      return;
+    }
+    if (photoState.viewerVoice !== st || photoState.viewerId !== st.id) {
+      stream.getTracks().forEach((t) => t.stop());   // 그사이 다른 사진으로 넘어갔으면 녹음하지 않음
+      return;
+    }
+    let recorder;
+    try {
+      recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+    } catch (e) {
+      stream.getTracks().forEach((t) => t.stop());
+      alert('❌ 녹음을 시작하지 못했습니다: ' + (e && e.message ? e.message : e));
+      return;
+    }
+    const rec = { recorder, stream, chunks: [], startedAt: Date.now(), timerId: null, canceled: false, photoId: st.id, mime: recorder.mimeType || mime || '' };
+    photoVoiceRec = rec;
+    recorder.ondataavailable = (ev) => { if (ev.data && ev.data.size) rec.chunks.push(ev.data); };
+    recorder.onstop = () => finishPhotoVoiceRecording(rec);
+    recorder.onerror = (ev) => {
+      alert('녹음 중 오류가 났습니다: ' + ((ev.error && ev.error.message) || '알 수 없음'));
+      stopPhotoVoiceRecording(true);
+    };
+    recorder.start();
+    st.recording = true;
+    st.elapsed = 0;
+    st.notice = '';
+    renderViewerVoice();
+    rec.timerId = setInterval(() => {
+      if (photoVoiceRec !== rec) return;
+      const el = document.getElementById('photoVoiceRecTime');
+      if (el) el.textContent = formatVoiceClock((Date.now() - rec.startedAt) / 1000);
+    }, 250);
+  }
+
+  function stopPhotoVoiceRecording(cancel) {
+    const rec = photoVoiceRec;
+    if (!rec) return;
+    rec.canceled = !!cancel;
+    try {
+      if (rec.recorder && rec.recorder.state !== 'inactive') rec.recorder.stop();
+      else finishPhotoVoiceRecording(rec);
+    } catch (e) {
+      finishPhotoVoiceRecording(rec);
+    }
+  }
+
+  function cancelPhotoVoiceOnLeave() {
+    const rec = photoVoiceRec;
+    if (!rec) return;
+    rec.canceled = true;
+    if (rec.timerId) clearInterval(rec.timerId);
+    try { rec.stream.getTracks().forEach((t) => t.stop()); } catch (e) { /* 무시 */ }
+    try { if (rec.recorder && rec.recorder.state !== 'inactive') rec.recorder.stop(); } catch (e) { /* 무시 */ }
+    photoVoiceRec = null;
+    if (photoState.viewerVoice) photoState.viewerVoice.recording = false;
+  }
+
+  async function finishPhotoVoiceRecording(rec) {
+    if (rec.timerId) clearInterval(rec.timerId);
+    try { rec.stream.getTracks().forEach((t) => t.stop()); } catch (e) { /* 무시 */ }
+    if (photoVoiceRec === rec) photoVoiceRec = null;
+    const st = photoState.viewerVoice;
+    const same = !!(st && st.id === rec.photoId);
+    if (same) st.recording = false;
+    if (rec.canceled) { if (same) renderViewerVoice(); return; }
+    const elapsed = (Date.now() - rec.startedAt) / 1000;
+    const type = rec.mime || (rec.chunks[0] && rec.chunks[0].type) || 'audio/webm';
+    const blob = new Blob(rec.chunks, { type });
+    if (!blob.size) { if (same) renderViewerVoice(); alert('녹음된 소리가 없습니다.'); return; }
+    if (!same) return;   // 그사이 다른 사진으로 넘어갔으면 저장하지 않습니다
+    const ext = photoVoiceExtForMime(type);
+    const form = new FormData();
+    form.append('file', new File([blob], `voice.${ext}`, { type }));
+    form.append('duration_sec', elapsed.toFixed(2));
+    st.busy = 'saving';
+    st.notice = '';
+    renderViewerVoice();
+    try {
+      const { resp, data } = await adminSend(`/api/photos/${rec.photoId}/voice`, { method: 'POST', body: form }, '음성 메모 저장은 관리자만 할 수 있습니다.');
+      if (!resp.ok) throw new Error((data && data.error) || resp.status);
+      if (photoState.viewerVoice && photoState.viewerVoice.id === rec.photoId) {
+        photoState.viewerVoice.notes = data.notes || [];
+        photoState.viewerVoice.busy = '';
+        photoState.viewerVoice.notice = '✅ 음성 메모를 저장했습니다.';
+        renderViewerVoice();
+      }
+      if (typeof refreshViewerHistory === 'function') refreshViewerHistory(rec.photoId);
+    } catch (e) {
+      const cur = photoState.viewerVoice;
+      if (cur && cur.id === rec.photoId) { cur.busy = ''; renderViewerVoice(); }
+      alert('❌ 음성 메모를 저장하지 못했습니다: ' + (e && e.message ? e.message : e));
+    }
+  }
+
+  async function transcribePhotoVoice(voiceId) {
+    const st = photoState.viewerVoice;
+    if (!st) return;
+    const id = st.id;
+    if (!(await ensurePhotoAdmin('텍스트로 변환은 관리자만 할 수 있습니다.'))) return;
+    if (!confirm('음성 메모를 텍스트로 변환할까요?\n\n집 PC의 Whisper 음성 인식 엔진을 씁니다. PC가 잠들어 있으면 Wake-on-LAN으로 깨우며, 수십 초에서 몇 분 걸릴 수 있습니다.')) return;
+    st.busy = `transcribing:${voiceId}`;
+    st.notice = '';
+    renderViewerVoice();
+    try {
+      const { resp, data } = await adminSend(`/api/photos/${id}/voice/${voiceId}/transcribe`, { method: 'POST' }, '텍스트로 변환은 관리자만 할 수 있습니다.');
+      if (data && data.voice && photoState.viewerVoice && photoState.viewerVoice.id === id) {
+        photoState.viewerVoice.notes = (photoState.viewerVoice.notes || []).map((n) => n.id === voiceId ? data.voice : n);
+      }
+      if (photoState.viewerVoice && photoState.viewerVoice.id === id) {
+        photoState.viewerVoice.busy = '';
+        if (resp.ok) photoState.viewerVoice.notice = '📝 텍스트로 변환했습니다. 설명에 넣으려면 ➕ 설명에 넣기를 누르세요.';
+        renderViewerVoice();
+      }
+      if (!resp.ok) throw new Error((data && data.error) || resp.status);
+      if (typeof refreshViewerHistory === 'function') refreshViewerHistory(id);
+    } catch (e) {
+      const cur = photoState.viewerVoice;
+      if (cur && cur.id === id) { cur.busy = ''; renderViewerVoice(); }
+      alert('❌ ' + (e && e.message ? e.message : e));
+    }
+  }
+
+  async function deletePhotoVoice(voiceId) {
+    const st = photoState.viewerVoice;
+    if (!st) return;
+    const id = st.id;
+    if (!(await ensurePhotoAdmin('음성 메모 삭제는 관리자만 할 수 있습니다.'))) return;
+    if (!confirm('이 음성 메모를 삭제할까요?\n\n녹음 파일이 영구히 지워지며 되돌릴 수 없습니다.')) return;
+    st.busy = `deleting:${voiceId}`;
+    st.notice = '';
+    renderViewerVoice();
+    try {
+      const { resp, data } = await adminSend(`/api/photos/${id}/voice/${voiceId}`, { method: 'DELETE' }, '음성 메모 삭제는 관리자만 할 수 있습니다.');
+      if (!resp.ok) throw new Error((data && data.error) || resp.status);
+      if (photoState.viewerVoice && photoState.viewerVoice.id === id) {
+        photoState.viewerVoice.notes = data.notes || [];
+        photoState.viewerVoice.busy = '';
+        photoState.viewerVoice.notice = '음성 메모를 삭제했습니다.';
+        renderViewerVoice();
+      }
+      if (typeof refreshViewerHistory === 'function') refreshViewerHistory(id);
+    } catch (e) {
+      const cur = photoState.viewerVoice;
+      if (cur && cur.id === id) { cur.busy = ''; renderViewerVoice(); }
+      alert('❌ 음성 메모를 삭제하지 못했습니다: ' + (e && e.message ? e.message : e));
+    }
+  }
+
+  async function appendPhotoVoiceToNote(voiceId) {
+    const st = photoState.viewerVoice;
+    const notes = photoState.viewerNotes;
+    if (!st || !notes) return;
+    const v = (st.notes || []).find((n) => n.id === voiceId);
+    const text = v && v.transcript ? String(v.transcript).trim() : '';
+    if (!text) return;
+    const input = document.getElementById('photoNoteInput');
+    if (input) {   // 설명 편집칸이 열려 있으면 그 칸 끝에 바로 이어 붙입니다 (💾 저장은 사용자가 누름)
+      const cur = input.value.trim();
+      const next = cur ? `${cur}\n${text}` : text;
+      if (next.length > 2000) { alert('설명이 2000자를 넘습니다. 줄여서 넣어 주세요.'); return; }
+      input.value = next;
+      input.focus();
+      return;
+    }
+    if (!(await ensurePhotoAdmin('설명에 넣기는 관리자만 할 수 있습니다.'))) return;
+    const cur = String(notes.note || '').trim();
+    const next = cur ? `${cur}\n${text}` : text;
+    if (next.length > 2000) { alert('설명이 2000자를 넘습니다. 설명을 줄인 뒤 다시 넣어 주세요.'); return; }
+    const body = { note: next, tags: notes.user_tags || [], links: (notes.links || []).map((l) => ({ url: l.url, title: l.title || '' })) };
+    try {
+      const { resp, data } = await adminSend(`/api/photos/${notes.id}/notes`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }, '설명에 넣기는 관리자만 할 수 있습니다.');
+      if (!resp.ok) throw new Error((data && data.error) || resp.status);
+      photoState.viewerNotes = { id: notes.id, note: data.note, user_tags: data.user_tags || [], links: data.links || [] };
+      photoState.tags = null;
+      const box = document.getElementById('photoNotesBox');
+      if (box) box.outerHTML = photoNotesHtml(photoState.viewerNotes);
+      if (typeof refreshViewerHistory === 'function') refreshViewerHistory(notes.id);
+      if (photoState.viewerVoice && photoState.viewerVoice.id === st.id) {
+        photoState.viewerVoice.notice = '✅ 설명 끝에 이어 붙였습니다.';
+        renderViewerVoice();
+      }
+    } catch (e) {
+      alert('❌ 설명에 넣지 못했습니다: ' + (e && e.message ? e.message : e));
     }
   }
 
@@ -16825,6 +17171,8 @@
     document.getElementById('photoViewer').style.display = 'none';
     document.getElementById('photoViewerImg').src = '';
     stopViewerVideo();
+    cancelPhotoVoiceOnLeave();
+    photoState.viewerVoice = null;
     photoState.viewerId = null;
     photoState.viewerToken = (photoState.viewerToken || 0) + 1;
     photoState.viewerNav = null;

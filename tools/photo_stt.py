@@ -99,8 +99,10 @@ def has_audio(src):
     return bool(r.stdout.strip())
 
 
-def transcribe(cfg, src, duration=None):
-    """동영상의 소리만 뽑아(16kHz 모노 FLAC) 모델에 보내고 저장할 문자열을 돌려줍니다. 소리가 없으면 ""."""
+def transcribe(cfg, src, duration=None, timeout=None):
+    """동영상(또는 음성 메모)의 소리만 뽑아(16kHz 모노 FLAC) 모델에 보내고 저장할 문자열을 돌려줍니다. 소리가 없으면 "".
+    timeout: 대시보드가 빈칸에서 '텍스트로 변환'을 눌렀을 때처럼 요청을 오래 붙잡지 않도록
+             LLM 요청 대기 시간에 상한을 둘 때 씁니다 (기본 상한은 max(300, cfg timeout, 길이×2))."""
     if not has_audio(src):
         return ""
     with tempfile.NamedTemporaryFile(suffix=".flac") as audio:
@@ -108,7 +110,10 @@ def transcribe(cfg, src, duration=None):
                             "-ac", "1", "-ar", "16000", audio.name], capture_output=True, text=True, timeout=1800)
         if r.returncode != 0:
             raise LLMError(f"소리를 뽑지 못했습니다: {r.stderr.strip()[-200:]}")
-        req_cfg = dict(cfg, timeout=max(300, cfg["timeout"], int(duration or 0) * 2))
+        wait = max(300, cfg["timeout"], int(duration or 0) * 2)
+        if timeout:
+            wait = max(30, min(wait, int(timeout)))
+        req_cfg = dict(cfg, timeout=wait)
         resp = photo_ai._request(req_cfg, "POST", "/audio/transcriptions",
                                  files={"file": ("audio.flac", audio.read(), "audio/flac")},
                                  data={"model": cfg["stt_model"], "language": cfg["stt_language"],

@@ -11,6 +11,7 @@
 숨김 지정·해제는 관리자만 할 수 있습니다.
 """
 
+import hashlib
 import io
 import json
 import mimetypes
@@ -23,12 +24,13 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
-from flask import Blueprint, Response, has_request_context, jsonify, request, send_file
+from flask import Blueprint, Response, has_request_context, jsonify, request, send_file, session
 
 import photo_ai
 import photo_burst
@@ -197,7 +199,7 @@ SCHEMA_REQUIRED_TABLES = ("media", "photos", "photo_files", "photo_flags", "phot
                           "photo_ai", "photo_tags", "photo_links", "day_tags", "day_summaries", "photo_auto_log",
                           "hidden_folder_rules", "sensitive_review_dismissed", "auto_unmarked_dismissed",
                           "people", "photo_faces", "gemini_usage_log", "photo_history", "photo_person_hidden",
-                          "date_tag_rules")
+                          "date_tag_rules", "photo_voice_notes")
 SCHEMA_REQUIRED_COLUMNS = {
     "photos": ("phash_variants", "sharpness", "clipped_ratio", "brightness", "media_type", "duration",
                "video_codec", "subtitle", "subtitle_model", "subtitle_error", "subtitle_at"),
@@ -5326,3 +5328,362 @@ def api_photo_video_compat(photo_id):
     resp = send_file(path, mimetype="video/mp4", conditional=True)
     resp.headers["Cache-Control"] = "no-store" if (row["sensitive"] or row["hidden"]) else "private, max-age=3600"
     return resp
+
+
+# ---------------------------------------------------------------- 🎤 사진 음성 메모 (녹음 · 재생 · 수동 텍스트 변환)
+# 사진 뷰어에서 녹음한 음성 메모를 사진 내용(sha256) 기준으로 붙입니다 — 파일을 옮기거나 이름을 바꿔도 그대로 따라옵니다.
+# 파일은 git 미추적 디렉토리 `.runtime/photo_voice_notes/<sha256>/<uuid>.<ext>` 에 저장하고 (voice.py 와 같은 관례),
+# DB 에는 안전한 UUID 파일명만 저장합니다 (경로 탈출 방지).
+# ⚠️ 업로드·목록·재생은 절대 음성 인식(STT)이나 PC Wake-on-LAN 을 부르지 않습니다.
+#    텍스트 변환(POST .../transcribe)은 사용자가 '📝 텍스트로 변환'을 직접 눌렀을 때만 실행합니다.
+
+PHOTO_VOICE_ROOT = Path(os.environ.get("DASHBOARD_PHOTO_VOICE_DIR") or (PROJECT_ROOT / ".runtime" / "photo_voice_notes"))
+PHOTO_VOICE_MAX_BYTES = 15 * 1024 * 1024
+PHOTO_VOICE_CHUNK = 1 << 20
+PHOTO_VOICE_STT_TIMEOUT = 180      # 초 — 사용자가 변환을 눌렀을 때 LLM 요청 대기 상한
+PHOTO_VOICE_EXTS = {
+    ".webm": "audio/webm",
+    ".m4a": "audio/mp4",
+    ".mp4": "audio/mp4",
+    ".ogg": "audio/ogg",
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+}
+PHOTO_VOICE_UPLOAD_MIMES = {
+    ".webm": ("audio/webm", "video/webm"),
+    ".m4a": ("audio/mp4", "audio/x-m4a", "audio/m4a", "audio/aac", "audio/mp4; codecs=mp4a.40.2", "video/mp4"),
+    ".mp4": ("audio/mp4", "video/mp4"),
+    ".ogg": ("audio/ogg", "application/ogg", "audio/opus"),
+    ".wav": ("audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"),
+    ".mp3": ("audio/mpeg", "audio/mp3"),
+}
+PHOTO_VOICE_FILENAME_RE = re.compile(r"^[0-9a-f]{32}\.[a-z0-9]{2,5}$")
+PHOTO_VOICE_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+_PHOTO_VOICE_SUBTITLE_RE = re.compile(r"^\S+\s+-->\s+\S+\s+(.+)$")
+
+
+def _voice_sha_dir(sha):
+    """음성 파일 폴더 이름 — 사진 sha256(16진수 64자). 형식이 다르면 해시로 안전한 이름을 만듭니다."""
+    text = str(sha or "").strip().lower()
+    if PHOTO_VOICE_SHA_RE.match(text):
+        return text
+    return hashlib.sha256(str(sha or "").encode("utf-8")).hexdigest()
+
+
+def _photo_voice_path(sha, filename):
+    """음성 파일 경로. UUID+확장자 형식이 아니거나 저장소 밖으로 벗어나면 None."""
+    name = str(filename or "")
+    if not PHOTO_VOICE_FILENAME_RE.match(name):
+        return None
+    root = Path(PHOTO_VOICE_ROOT).resolve()
+    folder = (root / _voice_sha_dir(sha)).resolve()
+    target = (folder / name).resolve()
+    try:
+        folder.relative_to(root)
+        target.relative_to(folder)
+    except ValueError:
+        return None
+    return target
+
+
+def _parse_voice_duration(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        sec = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    if sec != sec or sec in (float("inf"), float("-inf")) or sec < 0 or sec > 86400:
+        return None
+    return round(sec, 2)
+
+
+def _voice_upload_mime_ok(ext, content_type):
+    """업로드된 Content-Type 확인 — audio 형식만 허용 (브라우저가 형식을 비워 보내는 경우는 통과)."""
+    base = str(content_type or "").split(";", 1)[0].strip().lower()
+    if not base or base == "application/octet-stream":
+        return True
+    allowed = {m.split(";", 1)[0].strip() for m in PHOTO_VOICE_UPLOAD_MIMES.get(ext, ())}
+    return base in allowed
+
+
+def _current_actor():
+    try:
+        return str(session.get("username") or session.get("display_name") or "관리자")[:80]
+    except Exception:
+        return "관리자"
+
+
+def _voice_summary(duration_sec, size_bytes):
+    parts = []
+    if duration_sec is not None:
+        total = int(round(float(duration_sec)))
+        parts.append(f"{total // 60}:{total % 60:02d}" if total >= 60 else f"{total}초")
+    if size_bytes:
+        size = int(size_bytes)
+        parts.append(f"{size // 1024}KB" if size >= 1024 else f"{size}B")
+    return " · ".join(parts) or "음성 메모"
+
+
+def _voice_public(row, photo_id=None):
+    out = {
+        "id": row["id"],
+        "mime": row["mime"],
+        "size_bytes": row["size_bytes"],
+        "duration_sec": row["duration_sec"],
+        "transcript": row["transcript"],
+        "stt_status": row["stt_status"] or "none",
+        "stt_error": row["stt_error"],
+        "created_by": row["created_by"],
+        "created_at": row["created_at"],
+    }
+    if photo_id is not None:
+        out["audio_url"] = f"/api/photos/{photo_id}/voice/{row['id']}/audio"
+    return out
+
+
+def _voice_rows(conn, photo_id, sha):
+    return [_voice_public(v, photo_id) for v in conn.execute(
+        "SELECT * FROM photo_voice_notes WHERE sha256 = ? ORDER BY id DESC", (sha,))]
+
+
+def _plain_voice_transcript(raw):
+    """`photo_stt.transcribe` 의 '시작 --> 끝 내용' 줄들에서 시각을 떼고 말만 남깁니다."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    parts = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        match = _PHOTO_VOICE_SUBTITLE_RE.match(line)
+        parts.append(match.group(1).strip() if match else line)
+    return " ".join(p for p in parts if p).strip()
+
+
+def _transcribe_voice_file(path, duration=None):
+    """사용자가 직접 변환을 눌렀을 때만 부릅니다 — 여기서만 PC Wake-on-LAN 이 일어날 수 있습니다."""
+    cfg = photo_stt.load_stt_config()
+    raw = photo_stt.transcribe(cfg, str(path), duration, timeout=PHOTO_VOICE_STT_TIMEOUT)
+    return _plain_voice_transcript(raw)
+
+
+@bp.route("/api/photos/<int:photo_id>/voice")
+def api_photo_voice_list(photo_id):
+    """이 사진(sha256)의 음성 메모 목록 (최신순). 상세보기와 같은 열람 권한."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "not found"}), 404
+    try:
+        row = _get_visible_photo(conn, photo_id)
+        if row is None:
+            return jsonify({"error": "not found"}), 404
+        notes = _voice_rows(conn, photo_id, row["sha256"])
+        return jsonify({"photo_id": photo_id, "sha256": row["sha256"], "notes": notes, "count": len(notes)})
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/<int:photo_id>/voice", methods=["POST"])
+def api_photo_voice_upload(photo_id):
+    """음성 메모 녹음 파일 업로드 (관리자). multipart: file(필수), duration_sec(선택).
+    절대 자동으로 텍스트 변환(STT)을 실행하지 않고 PC 도 깨우지 않습니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        row = _get_visible_photo(conn, photo_id, allow_sensitive=True)
+        if row is None:
+            return jsonify({"error": "not found"}), 404
+        upload = request.files.get("file")
+        if upload is None or not (upload.filename or "").strip():
+            return jsonify({"error": "file 필드에 음성 파일이 필요합니다"}), 400
+        original = os.path.basename((upload.filename or "").replace("\\", "/")).strip()
+        ext = Path(original).suffix.lower()
+        if ext not in PHOTO_VOICE_EXTS:
+            return jsonify({"error": "지원하지 않는 형식입니다 (.webm, .m4a, .mp4, .ogg, .wav, .mp3)"}), 400
+        if not _voice_upload_mime_ok(ext, upload.mimetype):
+            return jsonify({"error": f"음성 파일(audio) 형식이 아닙니다: {upload.mimetype}"}), 400
+        duration_sec = _parse_voice_duration(request.form.get("duration_sec"))
+        sha = row["sha256"]
+        folder = Path(PHOTO_VOICE_ROOT).resolve() / _voice_sha_dir(sha)
+        folder.mkdir(parents=True, exist_ok=True)
+        filename = f"{uuid.uuid4().hex}{ext}"
+        dest = folder / filename
+        fd, tmp_name = tempfile.mkstemp(prefix=".voice.", suffix=".part", dir=str(folder))
+        tmp = Path(tmp_name)
+        size = 0
+        try:
+            with os.fdopen(fd, "wb") as out:
+                while True:
+                    chunk = upload.stream.read(PHOTO_VOICE_CHUNK)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > PHOTO_VOICE_MAX_BYTES:
+                        out.close()
+                        tmp.unlink(missing_ok=True)
+                        return jsonify({"error": f"파일이 너무 큽니다 (최대 {PHOTO_VOICE_MAX_BYTES // (1024 * 1024)}MB)"}), 413
+                    out.write(chunk)
+            if size == 0:
+                tmp.unlink(missing_ok=True)
+                return jsonify({"error": "빈 파일입니다"}), 400
+            os.replace(tmp, str(dest))
+        except OSError as exc:
+            tmp.unlink(missing_ok=True)
+            return jsonify({"error": f"저장 실패: {exc}"}), 500
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        mime = PHOTO_VOICE_EXTS[ext]
+        actor = _current_actor()
+
+        def write_voice():
+            cur = conn.execute(
+                "INSERT INTO photo_voice_notes (sha256, filename, mime, size_bytes, duration_sec, transcript, "
+                "stt_status, stt_error, created_by, created_at) VALUES (?, ?, ?, ?, ?, NULL, 'none', NULL, ?, ?)",
+                (sha, filename, mime, size, duration_sec, actor, now))
+            pix.record_photo_history(conn, photo_id, "voice_added", actor="관리자",
+                                     detail=f"음성 메모 추가 · {_voice_summary(duration_sec, size)}", sha256=sha)
+            conn.commit()
+            return cur.lastrowid
+
+        try:
+            vid = with_db_retry(conn, write_voice, immediate=True)
+        except Exception:
+            try:
+                dest.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        notes = _voice_rows(conn, photo_id, sha)
+        voice = next((v for v in notes if v["id"] == vid), None)
+        return jsonify({"success": True, "voice": voice, "notes": notes, "count": len(notes)})
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/<int:photo_id>/voice/<int:voice_id>/audio")
+def api_photo_voice_audio(photo_id, voice_id):
+    """음성 메모 재생 (Range 지원). 로그인 + 사진 열람 권한 + 같은 사진(sha256)의 음성만."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "not found"}), 404
+    try:
+        row = _get_visible_photo(conn, photo_id)
+        if row is None:
+            return jsonify({"error": "not found"}), 404
+        sha = row["sha256"]
+        v = conn.execute("SELECT * FROM photo_voice_notes WHERE id = ? AND sha256 = ?", (voice_id, sha)).fetchone()
+        if v is None:
+            return jsonify({"error": "음성 메모를 찾을 수 없습니다"}), 404
+        path = _photo_voice_path(sha, v["filename"])
+        if path is None or not path.is_file():
+            return jsonify({"error": "음성 파일이 없습니다"}), 404
+        resp = send_file(str(path), mimetype=v["mime"], conditional=True)
+        resp.headers["Cache-Control"] = "no-store" if (row["sensitive"] or row["hidden"]) else "private, max-age=3600"
+        return resp
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/<int:photo_id>/voice/<int:voice_id>/transcribe", methods=["POST"])
+def api_photo_voice_transcribe(photo_id, voice_id):
+    """사용자가 '텍스트로 변환'을 직접 눌렀을 때만 Whisper(photo_stt)로 전사합니다 (관리자).
+    성공: transcript · stt_status='done' 저장 후 반환 / 실패: stt_status='error' · stt_error 저장 후 502."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        row = _get_visible_photo(conn, photo_id, allow_sensitive=True)
+        if row is None:
+            return jsonify({"error": "not found"}), 404
+        sha = row["sha256"]
+        v = conn.execute("SELECT * FROM photo_voice_notes WHERE id = ? AND sha256 = ?", (voice_id, sha)).fetchone()
+        if v is None:
+            return jsonify({"error": "음성 메모를 찾을 수 없습니다"}), 404
+        path = _photo_voice_path(sha, v["filename"])
+        if path is None or not path.is_file():
+            return jsonify({"error": "음성 파일이 없습니다"}), 404
+        try:
+            transcript = _transcribe_voice_file(path, v["duration_sec"])
+        except Exception as exc:
+            message = f"{type(exc).__name__}: {str(exc)[:300]}"
+
+            def write_error():
+                conn.execute("UPDATE photo_voice_notes SET stt_status = 'error', stt_error = ? WHERE id = ?",
+                             (message, voice_id))
+                conn.commit()
+
+            with_db_retry(conn, write_error, immediate=True)
+            fresh = conn.execute("SELECT * FROM photo_voice_notes WHERE id = ?", (voice_id,)).fetchone()
+            return jsonify({"error": f"텍스트로 변환하지 못했습니다: {str(exc)[:200]}",
+                            "voice": _voice_public(fresh, photo_id) if fresh else None}), 502
+
+        def write_done():
+            conn.execute("UPDATE photo_voice_notes SET transcript = ?, stt_status = 'done', stt_error = NULL WHERE id = ?",
+                         (transcript, voice_id))
+            snippet = (transcript[:60] + ("…" if len(transcript) > 60 else "")) if transcript else "말소리 없음"
+            pix.record_photo_history(conn, photo_id, "voice_transcribed", actor="관리자",
+                                     detail=f"음성 메모 텍스트 변환: {snippet}", sha256=sha)
+            conn.commit()
+
+        with_db_retry(conn, write_done, immediate=True)
+        fresh = conn.execute("SELECT * FROM photo_voice_notes WHERE id = ?", (voice_id,)).fetchone()
+        return jsonify({"success": True, "voice": _voice_public(fresh, photo_id)})
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/<int:photo_id>/voice/<int:voice_id>", methods=["DELETE"])
+def api_photo_voice_delete(photo_id, voice_id):
+    """음성 메모 삭제 (관리자) — DB 행과 실제 파일을 함께 지웁니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        row = _get_visible_photo(conn, photo_id, allow_sensitive=True)
+        if row is None:
+            return jsonify({"error": "not found"}), 404
+        sha = row["sha256"]
+        v = conn.execute("SELECT * FROM photo_voice_notes WHERE id = ? AND sha256 = ?", (voice_id, sha)).fetchone()
+        if v is None:
+            return jsonify({"error": "음성 메모를 찾을 수 없습니다"}), 404
+        path = _photo_voice_path(sha, v["filename"])
+
+        def remove_row():
+            conn.execute("DELETE FROM photo_voice_notes WHERE id = ? AND sha256 = ?", (voice_id, sha))
+            pix.record_photo_history(conn, photo_id, "voice_deleted", actor="관리자",
+                                     detail=f"음성 메모 삭제 · {_voice_summary(v['duration_sec'], v['size_bytes'])}",
+                                     sha256=sha)
+            conn.commit()
+
+        with_db_retry(conn, remove_row, immediate=True)
+        if path is not None:
+            try:
+                if path.is_file():
+                    path.unlink()
+            except OSError:
+                pass
+        notes = _voice_rows(conn, photo_id, sha)
+        return jsonify({"success": True, "deleted": voice_id, "notes": notes, "count": len(notes)})
+    finally:
+        conn.close()

@@ -507,6 +507,25 @@ CREATE TABLE IF NOT EXISTS photo_history (
 CREATE INDEX IF NOT EXISTS idx_photo_history_photo_id ON photo_history(photo_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_photo_history_sha256 ON photo_history(sha256);
 
+-- 사진별 음성 메모 (사진 뷰어에서 녹음·재생·수동 텍스트 변환).
+-- 파일 이동·이름 변경에도 사진에 그대로 붙어 있도록 사진 내용(sha256) 기준입니다.
+-- filename 은 uuid+확장자만 저장하고 실제 파일은 .runtime/photo_voice_notes/<sha256>/ 아래에 둡니다.
+-- stt_status: none(변환 안 함) | done | error — 업로드 때는 절대 자동 전사하지 않습니다.
+CREATE TABLE IF NOT EXISTS photo_voice_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sha256 TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    duration_sec REAL,
+    transcript TEXT,
+    stt_status TEXT NOT NULL DEFAULT 'none',
+    stt_error TEXT,
+    created_by TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_photo_voice_notes_sha256 ON photo_voice_notes(sha256, id DESC);
+
 CREATE INDEX IF NOT EXISTS idx_photo_auto_log_created ON photo_auto_log(created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_gemini_usage_created ON gemini_usage_log(created_at);
 CREATE INDEX IF NOT EXISTS idx_gemini_usage_feature ON gemini_usage_log(feature);
@@ -547,7 +566,7 @@ SCHEMA_INDEXES = (
     "idx_photo_flags_cov", "idx_photo_links_sha", "idx_photo_trash_batch", "idx_photo_trash_sha",
     "idx_photo_files_photo", "idx_photo_files_live_cov", "idx_photos_phash", "idx_photos_taken",
     "idx_similar_b", "idx_photo_ai_caption", "idx_photo_history_photo_id", "idx_photo_history_sha256",
-    "idx_date_tag_rules_md",
+    "idx_date_tag_rules_md", "idx_photo_voice_notes_sha256",
 )
 
 # ---------------------------------------------------------------- 사진별 상세 히스토리 (photo_history)
@@ -569,6 +588,9 @@ PHOTO_HISTORY_LABELS = {
     "face_labeled": ("인물 이름 지정", "🪪"),
     "face_excluded": ("인물 제외", "🚫"),
     "day_linked": ("블로그 연결", "🔗"),
+    "voice_added": ("음성 메모 추가", "🎤"),
+    "voice_transcribed": ("음성 메모 텍스트 변환", "📝"),
+    "voice_deleted": ("음성 메모 삭제", "🗑"),
 }
 
 
@@ -762,7 +784,7 @@ def migrate(conn):
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     if not {'photo_auto_log', 'day_summaries', 'sensitive_review_dismissed', 'auto_unmarked_dismissed',
             'people', 'photo_faces', 'gemini_usage_log', 'hidden_folder_rules', 'photo_history',
-            'photo_person_hidden', 'date_tag_rules'} <= tables:
+            'photo_person_hidden', 'date_tag_rules', 'photo_voice_notes'} <= tables:
         conn.executescript(SCHEMA)
     # 📅 기념일 자동 태그 규칙 표가 없으면 만들고, 한 번도 쓴 적이 없을 때만 기본 양력 기념일 11개를 넣습니다.
     try:
@@ -914,7 +936,7 @@ SCHEMA_REQUIRED_TABLES = ("media", "photos", "photo_files", "photo_flags", "phot
                           "photo_ai", "photo_tags", "photo_links", "day_tags", "day_summaries", "photo_auto_log",
                           "hidden_folder_rules", "sensitive_review_dismissed", "auto_unmarked_dismissed",
                           "people", "photo_faces", "gemini_usage_log", "photo_history", "photo_person_hidden",
-                          "date_tag_rules")
+                          "date_tag_rules", "photo_voice_notes")
 
 
 def connect(db_path):
