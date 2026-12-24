@@ -55,6 +55,13 @@ def fmt_date(mtime) -> str:
 
 
 class UploaderApp:
+    # 탭별 (체크 집합 속성 이름, 목록 트리 속성 이름) — 체크 집합은 재할당 금지, 내용만 바꿉니다
+    _CHECKED_TABS = (
+        ("upload_checked", "upload_tree"),
+        ("delete_checked", "delete_tree"),
+        ("deleted_checked", "deleted_tree"),
+    )
+
     def __init__(self, root: tk.Tk, config_path=None):
         self.root = root
         self.config_path = Path(config_path) if config_path else settings_store.default_config_path()
@@ -161,7 +168,7 @@ class UploaderApp:
         self.notebook.add(self.upload_tab, text="업로드 대상 (0)")
         self.upload_info_var = tk.StringVar(value="서버에 없는 사진 — 체크한 항목을 서버로 올립니다.")
         bar1, self.upload_tree = self._build_list_tab(
-            self.upload_tab, self.upload_info_var, self.upload_checked,
+            self.upload_tab, self.upload_info_var, "upload_checked",
             [("⬆ 선택 항목 업로드", lambda: self._upload_selected(self.upload_tree, self.upload_checked), "upload_btn")],
             note="스캔 후 '스캔 시작'을 누르면 여기에 서버에 없는 사진이 나타납니다. 체크를 푼 사진은 올리지 않습니다.")
 
@@ -170,7 +177,7 @@ class UploaderApp:
         self.notebook.add(self.delete_tab, text="삭제 가능 (0)")
         self.delete_info_var = tk.StringVar(value="서버에 이미 있는 사진 (sha256 100% 일치) — 외장하드에서 지워도 됩니다.")
         bar2, self.delete_tree = self._build_list_tab(
-            self.delete_tab, self.delete_info_var, self.delete_checked,
+            self.delete_tab, self.delete_info_var, "delete_checked",
             [("🗑 선택 항목 삭제", self._delete_selected, "delete_btn")],
             note="목록에 있어도 체크는 기본 해제입니다. 버튼을 누르면 확인 대화상자가 뜨고, 지우기 전에 서버에서 한 번 더 확인한 뒤 "
                  "파일 sha256 을 다시 계산해 검증합니다. 기본은 Windows 휴지통으로 이동(되돌릴 수 있음)입니다.")
@@ -182,11 +189,11 @@ class UploaderApp:
         self.notebook.add(self.deleted_tab, text="서버에서 지운 사진 (0)")
         self.deleted_info_var = tk.StringVar(value="서버 정리함(photo_trash)에서 지운 사진 — 다시 올리지 않도록 기본 체크 해제.")
         bar3, self.deleted_tree = self._build_list_tab(
-            self.deleted_tab, self.deleted_info_var, self.deleted_checked,
+            self.deleted_tab, self.deleted_info_var, "deleted_checked",
             [("⬆ 선택 항목 업로드", lambda: self._upload_selected(self.deleted_tree, self.deleted_checked), "deleted_upload_btn")],
             note="서버에서 삭제한 사진은 다시 올려도 저장되지 않습니다(서버가 '삭제된 사진'으로 거절). 실수로 되살아나지 않게 기본 체크 해제입니다.")
 
-    def _build_list_tab(self, parent, info_var, checked_set, buttons, note):
+    def _build_list_tab(self, parent, info_var, checked_attr, buttons, note):
         bar = ttk.Frame(parent)
         bar.pack(fill="x", pady=(0, 6))
         ttk.Label(bar, textvariable=info_var, style="Head.TLabel").pack(side="left")
@@ -194,9 +201,6 @@ class UploaderApp:
             btn = ttk.Button(bar, text=text, command=command)
             btn.pack(side="right", padx=(6, 0))
             setattr(self, attr, btn)
-        # 전체 선택 / 해제
-        ttk.Button(bar, text="☐ 전체 해제", command=lambda: self._set_all(checked_set, False)).pack(side="right", padx=(6, 0))
-        ttk.Button(bar, text="☑ 전체 선택", command=lambda: self._set_all(checked_set, True)).pack(side="right", padx=(6, 0))
 
         wrap = ttk.Frame(parent)
         wrap.pack(fill="both", expand=True)
@@ -221,12 +225,29 @@ class UploaderApp:
         wrap.columnconfigure(0, weight=1)
 
         # 체크 토글: '선택' 칸 클릭 · 더블클릭 · Space
-        tree.bind("<Button-1>", lambda ev, t=tree, c=checked_set: self._on_tree_click(t, c, ev))
-        tree.bind("<Double-1>", lambda ev, t=tree, c=checked_set: self._on_tree_double(t, c, ev))
-        tree.bind("<space>", lambda ev, t=tree, c=checked_set: self._toggle_selected_rows(t, c))
+        self._bind_tree_checks(tree, checked_attr)
+
+        # 전체 선택 / 해제 (호출 시점의 체크 집합을 사용 — 스캔으로 내용이 바뀌어도 같은 집합)
+        ttk.Button(bar, text="☐ 전체 해제",
+                   command=self._set_all_command(tree, checked_attr, False)).pack(side="right", padx=(6, 0))
+        ttk.Button(bar, text="☑ 전체 선택",
+                   command=self._set_all_command(tree, checked_attr, True)).pack(side="right", padx=(6, 0))
 
         ttk.Label(parent, text=note, style="Hint.TLabel", wraplength=1100, justify="left").pack(fill="x", pady=(6, 0))
         return bar, tree
+
+    def _bind_tree_checks(self, tree, checked_attr):
+        """행 체크 토글을 위젯 이벤트에 연결합니다.
+
+        체크 집합 객체를 람다 기본 인자로 붙잡지 않고 호출 시점에 `getattr(self, checked_attr)` 로 찾습니다.
+        그래서 스캔 전에 만든 위젯 이벤트도 스캔 후 항상 현재 체크 집합을 다룹니다.
+        """
+        tree.bind("<Button-1>", lambda ev, t=tree, a=checked_attr: self._on_tree_click(t, getattr(self, a), ev))
+        tree.bind("<Double-1>", lambda ev, t=tree, a=checked_attr: self._on_tree_double(t, getattr(self, a), ev))
+        tree.bind("<space>", lambda ev, t=tree, a=checked_attr: self._toggle_selected_rows(t, getattr(self, a)))
+
+    def _set_all_command(self, tree, checked_attr, on):
+        return lambda t=tree, a=checked_attr, flag=on: self._set_all(getattr(self, a), flag, tree=t)
 
     # ------------------------------------------------------------ 설정/토큰
     def _apply_settings(self):
@@ -390,9 +411,11 @@ class UploaderApp:
         self._by_path = {}
         self.uploaded_hashes = set()
         self.deleted_hashes = set()
-        self.upload_checked = set()
-        self.delete_checked = set()
-        self.deleted_checked = set()
+        # 체크 집합 3개는 절대 새 set 으로 덮어쓰지 않습니다 — 위젯 이벤트가 이 집합들을 계속 참조하므로
+        # 내용만 비웁니다 (재할당하면 이벤트 핸들러가 죽은 집합을 건드립니다).
+        self.upload_checked.clear()
+        self.delete_checked.clear()
+        self.deleted_checked.clear()
         for tree in (self.upload_tree, self.delete_tree, self.deleted_tree):
             tree.delete(*tree.get_children())
         self._update_counts()
@@ -485,15 +508,17 @@ class UploaderApp:
         self._update_counts()
         return "break"
 
-    def _set_all(self, checked, on):
+    def _tree_for_checked(self, checked):
+        for checked_attr, tree_attr in self._CHECKED_TABS:
+            if getattr(self, checked_attr, None) is checked:
+                return getattr(self, tree_attr, None)
+        return None
+
+    def _set_all(self, checked, on, tree=None):
         """'전체 선택 / 전체 해제' — checked 집합이 속한 탭의 목록 전체를 체크/해제합니다."""
-        if checked is self.upload_checked:
-            tree = self.upload_tree
-        elif checked is self.delete_checked:
-            tree = self.delete_tree
-        elif checked is self.deleted_checked:
-            tree = self.deleted_tree
-        else:
+        if tree is None:
+            tree = self._tree_for_checked(checked)
+        if tree is None:
             return
         if on:
             checked.update(tree.get_children())
@@ -502,6 +527,12 @@ class UploaderApp:
         for iid in tree.get_children():
             self._set_mark(tree, checked, iid, on)
         self._update_counts()
+
+    @staticmethod
+    def _replace_checked(checked, paths):
+        """체크 집합 객체는 그대로 두고 내용만 바꿉니다 (위젯 이벤트가 같은 객체를 계속 봅니다)."""
+        checked.clear()
+        checked.update(paths)
 
     # ------------------------------------------------------------- 스캔
     def choose_folder(self):
@@ -576,9 +607,9 @@ class UploaderApp:
         self._by_path = {str(f.path): f for f in self.files}
         scanner.classify_files(self.files, self.uploaded_hashes, self.deleted_hashes)
         groups = scanner.split_by_category(self.files)
-        self.upload_checked = {str(f.path) for f in groups[CATEGORY_UPLOAD]}
-        self.delete_checked = set()          # 삭제는 기본 체크 해제 — 사용자가 직접 고른 것만
-        self.deleted_checked = set()         # 서버에서 지운 사진도 기본 체크 해제
+        self._replace_checked(self.upload_checked, (str(f.path) for f in groups[CATEGORY_UPLOAD]))
+        self._replace_checked(self.delete_checked, ())          # 삭제는 기본 체크 해제 — 사용자가 직접 고른 것만
+        self._replace_checked(self.deleted_checked, ())         # 서버에서 지운 사진도 기본 체크 해제
         self._render_trees()
         self._update_progress(100, f"완료 — 사진·동영상 {len(self.files):,}개를 서버와 대조했습니다.")
         self._set_busy(False)
@@ -661,7 +692,7 @@ class UploaderApp:
         if self.files:
             scanner.classify_files(self.files, self.uploaded_hashes, self.deleted_hashes)
             groups = scanner.split_by_category(self.files)
-            self.upload_checked = {str(f.path) for f in groups[CATEGORY_UPLOAD]}
+            self._replace_checked(self.upload_checked, (str(f.path) for f in groups[CATEGORY_UPLOAD]))
             self.delete_checked &= {str(f.path) for f in groups[CATEGORY_DELETE]}
             self.deleted_checked &= {str(f.path) for f in groups[CATEGORY_DELETED]}
             self._render_trees()
