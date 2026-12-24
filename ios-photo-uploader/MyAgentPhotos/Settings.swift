@@ -152,6 +152,8 @@ final class AppSettings: ObservableObject {
     @Published var keepScreenOn: Bool { didSet { defaults.set(keepScreenOn, forKey: "keepScreenOn") } }
     @Published var deviceName: String { didSet { defaults.set(deviceName, forKey: "deviceName") } }
     @Published var paused: Bool { didSet { defaults.set(paused, forKey: "paused") } }
+    /// 음성 감지 녹음 — 말소리가 1초간 없으면 자동 대기, 말하면 자동 재개, 5분간 무음이면 자동 종료·전송 (기본값 true)
+    @Published var voiceAutoPause: Bool { didSet { defaults.set(voiceAutoPause, forKey: "voiceAutoPause") } }
     let deviceId: String
 
     private init() {
@@ -171,6 +173,7 @@ final class AppSettings: ObservableObject {
         keepScreenOn = defaults.object(forKey: "keepScreenOn") as? Bool ?? true
         deviceName = defaults.string(forKey: "deviceName") ?? UIDevice.current.name
         paused = defaults.bool(forKey: "paused")
+        voiceAutoPause = defaults.object(forKey: "voiceAutoPause") as? Bool ?? true
         if let id = Keychain.get("deviceId") {
             deviceId = id
         } else {
