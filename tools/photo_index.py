@@ -4346,6 +4346,178 @@ def move_file(conn, cfg, file_id, new_dir):
     return new_rel
 
 
+# ---------------------------------------------------------------- 🏷 원본 파일명 동기화
+# 아이폰 앱이 보낸 (내용 SHA-256, 아이폰 원본 파일 이름) 목록으로 서버에 이미 있는 사진 파일 이름을
+# 카메라 기본 이름(IMG_1234.JPG)에서 아이폰 원래 이름으로 바꿉니다 (사진을 다시 올리지 않음).
+
+CAMERA_FILENAME_RE = re.compile(r"^IMG_\d+(\.[A-Za-z0-9]+)$", re.IGNORECASE)
+_UNSAFE_FILENAME_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+ORIGINAL_NAME_MAX_BYTES = 240
+_sync_names_lock = threading.Lock()
+
+
+def is_camera_filename(name):
+    """IMG_1234.JPG 처럼 카메라 기본 이름뿐인지. IMG_6861_지스타치킨.JPG 처럼 사람이 붙인 말이 더해진 이름은 False."""
+    return bool(name) and CAMERA_FILENAME_RE.match(str(name)) is not None
+
+
+def normalize_original_filename(raw, current_name):
+    """아이폰 원본 파일 이름을 파일 이름으로 쓸 수 있는지 확인해 (ok, 정리된 이름) 을 돌려줍니다.
+    경로 구분자(/ \\)·상위 경로(..)·점으로 시작하는 이름·금지 문자·제어문자·너무 긴 이름·확장자 불일치는 쓰지 않습니다.
+    한글은 NFC 로 맞춥니다 (아이폰이 보내는 분해형 한글도 같은 이름으로 비교)."""
+    if raw is None:
+        return False, ""
+    text = unicodedata.normalize("NFC", " ".join(str(raw).split()))
+    if not text or text.startswith(".") or ".." in text or _UNSAFE_FILENAME_RE.search(text):
+        return False, ""
+    if len(text.encode("utf-8")) > ORIGINAL_NAME_MAX_BYTES:
+        return False, ""
+    cur_ext = os.path.splitext(str(current_name or ""))[1].lower()
+    if not cur_ext or os.path.splitext(text)[1].lower() != cur_ext:
+        return False, ""
+    if not os.path.splitext(text)[0].strip(". "):
+        return False, ""
+    return True, text
+
+
+def _table_exists(conn, name):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone() is not None
+
+
+def _photo_is_flagged(conn, digest):
+    """민감·숨김 사진인지 (응답에 경로·이름을 노출하지 않기 위해)."""
+    if not _table_exists(conn, "photo_flags"):
+        return False
+    row = conn.execute("SELECT sensitive, hidden FROM photo_flags WHERE sha256 = ?", (digest,)).fetchone()
+    return bool(row and ((row[0] or 0) or (row[1] or 0)))
+
+
+def _row_file_name(row):
+    return row["file_name"] or os.path.basename(row["rel_path"])
+
+
+def sync_original_filenames(conn, items, *, actor="iPhone 앱", dry_run=False):
+    """(sha256, 아이폰 원본 파일 이름) 목록으로 카메라 기본 이름(IMG_1234.JPG) 파일을 원래 이름으로 바꿉니다.
+
+    바꾸는 조건(모두 만족해야 함):
+      · 서버에 같은 내용(sha256)의 살아 있는 사진 파일(missing=0)이 있음
+      · 지금 파일 이름이 카메라 기본 이름뿐 — 장소·내용을 붙인 이름(IMG_6861_지스타치킨.JPG)은 그대로 둠
+      · 새 이름이 안전한 파일 이름이고 확장자가 같으며 지금 이름과 다름
+      · 같은 폴더에 같은 이름의 파일이 이미 있으면 덮어쓰지 않고 건너뜀
+    바꾼 파일은 photo_files.rel_path·file_name, phone_uploads.rel_path·file_name 을 함께 고치고
+    photo_history 에 renamed 이벤트(sha256 포함)를 남깁니다.
+    돌려줍니다: (summary, details). dry_run=True 이면 파일·DB 는 그대로 두고 결과만 냅니다.
+    summary: renamed · skipped_custom · skipped_same · skipped_conflict · skipped_invalid · not_found
+    """
+    summary = {"renamed": 0, "skipped_custom": 0, "skipped_same": 0, "skipped_conflict": 0,
+               "skipped_invalid": 0, "not_found": 0}
+    details = []
+    items = list(items or [])
+    if not items:
+        return summary, details
+    if not _table_exists(conn, "photos") or not _table_exists(conn, "photo_files"):
+        summary["not_found"] = len(items)
+        details.extend({"sha256": digest, "result": "not_found"} for digest, _ in items)
+        return summary, details
+    cfg = load_config()
+    with _sync_names_lock:
+        for digest, raw_name in items:
+            rows = conn.execute(
+                """SELECT f.id, f.photo_id, f.media_id, f.rel_path, f.file_name, f.size_bytes, m.name AS media
+                   FROM photo_files f JOIN photos p ON p.id = f.photo_id
+                   LEFT JOIN media m ON m.id = f.media_id
+                   WHERE p.sha256 = ? AND f.missing = 0 ORDER BY f.id""", (digest,)).fetchall()
+            if not rows:
+                summary["not_found"] += 1
+                details.append({"sha256": digest, "result": "not_found"})
+                continue
+            flagged = _photo_is_flagged(conn, digest)
+            camera_rows = [r for r in rows if is_camera_filename(_row_file_name(r))]
+            if not camera_rows:
+                # 사용자가 붙인 이름(장소·내용) 또는 카메라 이름이 아닌 파일 — 절대 건드리지 않습니다
+                summary["skipped_custom"] += 1
+                details.append({"sha256": digest, "result": "skipped_custom"})
+                continue
+            ok, name = normalize_original_filename(raw_name, _row_file_name(camera_rows[0]))
+            if not ok:
+                summary["skipped_invalid"] += 1
+                details.append({"sha256": digest, "result": "skipped_invalid"})
+                continue
+            if not dry_run:
+                def remember_name():
+                    conn.execute("UPDATE phone_uploads SET file_name = ? WHERE sha256 = ? AND COALESCE(file_name, '') != ?",
+                                 (name, digest, name))
+                    conn.commit()
+                with_db_retry(conn, remember_name, immediate=True)
+            roots = _media_roots(conn, cfg, [r["media_id"] for r in camera_rows])
+            renamed_files, conflicts = [], []
+            invalid_here = 0
+            for r in camera_rows:
+                cur = _row_file_name(r)
+                if cur == name:
+                    continue
+                root = roots.get(r["media_id"])
+                if root is None:
+                    invalid_here += 1
+                    continue
+                old_dir = folder_of(r["rel_path"])
+                new_rel = f"{old_dir}/{name}" if old_dir else name
+                src = (root / r["rel_path"]).resolve()
+                dest = (root / new_rel).resolve()
+                if not (_inside(root, src) and _inside(root, dest)) or not src.is_file():
+                    invalid_here += 1
+                    continue
+                if r["size_bytes"] is not None and src.stat().st_size != r["size_bytes"]:
+                    invalid_here += 1
+                    continue
+                if dest.exists() or dest.is_symlink() or conn.execute(
+                        "SELECT 1 FROM photo_files WHERE media_id = ? AND rel_path = ? AND id != ?",
+                        (r["media_id"], new_rel, r["id"])).fetchone():
+                    conflicts.append(new_rel)   # 절대 덮어쓰지 않습니다
+                    continue
+                if not dry_run:
+                    os.rename(src, dest)
+                    old_rel = r["rel_path"]
+
+                    def record(row=r, old_rel=old_rel, new_rel=new_rel):
+                        conn.execute("UPDATE photo_files SET rel_path = ?, file_name = ?, changed_at = ? WHERE id = ?",
+                                     (new_rel, name, now_iso(), row["id"]))
+                        record_photo_history(conn, row["photo_id"], "renamed", actor=actor,
+                                             detail=f"{row['media']}:{old_rel} → {new_rel}", sha256=digest)
+                        conn.execute("UPDATE phone_uploads SET rel_path = ? WHERE sha256 = ? AND rel_path = ?",
+                                     (new_rel, digest, old_rel))
+                        conn.commit()
+
+                    try:
+                        with_db_retry(conn, record, immediate=True)
+                    except Exception:
+                        try:   # DB 기록이 실패하면 파일 이름을 되돌립니다
+                            os.rename(dest, src)
+                        except OSError:
+                            pass
+                        raise
+                renamed_files.append({"from": r["rel_path"], "to": new_rel})
+            if renamed_files:
+                summary["renamed"] += 1
+                item = {"sha256": digest, "result": "renamed"}
+                if not flagged:
+                    item["files"] = renamed_files
+                details.append(item)
+            elif conflicts:
+                summary["skipped_conflict"] += 1
+                item = {"sha256": digest, "result": "skipped_conflict"}
+                if not flagged:
+                    item["files"] = [{"to": p} for p in conflicts]
+                details.append(item)
+            elif invalid_here:
+                summary["skipped_invalid"] += 1
+                details.append({"sha256": digest, "result": "skipped_invalid"})
+            else:
+                summary["skipped_same"] += 1
+                details.append({"sha256": digest, "result": "skipped_same"})
+    return summary, details
+
+
 def restore_batch(conn, cfg, batch):
     """정리 묶음을 원래 위치로 되돌립니다. 원래 위치에 이미 파일이 있으면 건너뜁니다."""
     rows = conn.execute("""SELECT t.*, m.name AS media FROM photo_trash t JOIN media m ON m.id = t.media_id

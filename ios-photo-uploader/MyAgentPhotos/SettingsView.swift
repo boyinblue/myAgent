@@ -9,6 +9,8 @@ struct SettingsView: View {
     @State private var widgetStatus = ""
     @State private var widgetRefreshing = false
     @State private var showQRScanner = false
+    @StateObject private var nameSyncer = OriginalNameSyncer()
+    @State private var showNameSyncAlert = false
     private let appGroupDiagnostic = WidgetShared.diagnoseAppGroup()
 
     var body: some View {
@@ -151,6 +153,46 @@ struct SettingsView: View {
                     Text("App Group(\(WidgetShared.defaultAppGroup))에 사무실 상태와 추천 사진 캐시를 저장해 위젯과 나눕니다. 민감 사진은 위젯에 넣지 않습니다. App Group 이 연결되지 않으면 홈 화면 위젯을 길게 눌러 ‘위젯 편집’에서 주소·토큰을 직접 입력하세요. 위젯 추가 방법은 WIDGET_SETUP.md 를 보세요.")
                 }
 
+                Section {
+                    Button {
+                        nameSyncer.start(uploadedIds: uploader.sentIds)
+                    } label: {
+                        HStack {
+                            Label("원본 파일명 동기화", systemImage: "tag")
+                            if nameSyncer.running { Spacer(); ProgressView() }
+                        }
+                    }
+                    .disabled(nameSyncer.running || !uploader.isAuthorized)
+                    if nameSyncer.running {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ProgressView(value: Double(nameSyncer.processed),
+                                         total: Double(max(nameSyncer.total, 1)))
+                            HStack {
+                                Text("\(nameSyncer.processed) / \(nameSyncer.total) · \(nameSyncer.status)")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                                Spacer()
+                                Button("취소", role: .cancel) { nameSyncer.cancel() }
+                                    .font(.footnote)
+                            }
+                        }
+                    } else if let summary = nameSyncer.summary {
+                        Text(summary.headline).font(.footnote).foregroundStyle(.secondary)
+                        if !summary.cancelled, summary.sent > 0 {
+                            Text(summary.detail).font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                    if !nameSyncer.running, nameSyncer.status.hasPrefix("서버에 올라간") {
+                        Text(nameSyncer.status).font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if let error = nameSyncer.lastError {
+                        Text(error).font(.footnote).foregroundStyle(.red)
+                    }
+                } header: {
+                    Text("원본 파일명")
+                } footer: {
+                    Text("이미 서버에 올라간 사진의 내용(SHA-256)과 아이폰 원래 파일 이름만 보내서, 서버에 IMG_1234.JPG 같은 기본 이름으로 저장된 파일을 원래 이름으로 바꿉니다. 사진을 다시 올리지 않습니다. 장소·내용을 붙인 이름(IMG_6861_지스타치킨.JPG 등)은 그대로 두고, 같은 이름이 있으면 덮어쓰지 않습니다. 사진이 많으면 시간이 걸릴 수 있어요 (진행률 표시·취소 가능).")
+                }
+
                 Section("기록") {
                     LabeledContent("전송 완료로 기록된 사진", value: "\(uploader.uploadedCount)개")
                     LabeledContent("기기 ID") {
@@ -166,6 +208,16 @@ struct SettingsView: View {
             .sheet(isPresented: $showQRScanner) {
                 QRCodePairingSheet()
                     .environmentObject(settings)
+            }
+            .onChange(of: nameSyncer.finishedTick) { _, _ in
+                if nameSyncer.summary != nil { showNameSyncAlert = true }
+            }
+            .alert("원본 파일명 동기화", isPresented: $showNameSyncAlert) {
+                Button("확인", role: .cancel) {}
+            } message: {
+                if let summary = nameSyncer.summary {
+                    Text(summary.headline + "\n" + summary.detail)
+                }
             }
             .toolbar {
                 Button("완료") {

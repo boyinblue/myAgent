@@ -705,6 +705,22 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         }
     }
 
+    // MARK: - 원본 파일명 동기화
+
+    /// 이미 서버에 있는 사진의 (내용 SHA-256, 아이폰 원래 파일 이름) 목록을 보내
+    /// 서버에 IMG_xxxx 로 저장된 파일 이름을 원래 이름으로 맞춥니다 (사진 재업로드 없음).
+    func syncFilenames(items: [[String: Any]]) async throws -> [String: Any] {
+        guard let routes = AppSettings.shared.apiRoutes, routes.hasAnyURL else {
+            throw UploadError.server("설정에서 서버 주소와 업로드 토큰을 입력하세요")
+        }
+        guard let endpoint = await resolveEndpoint(routes) else {
+            throw UploadError.server("설정에서 서버 주소와 업로드 토큰을 입력하세요")
+        }
+        let body = try JSONSerialization.data(withJSONObject: ["items": items])
+        let data = try await api(endpoint, "api/phone/sync-filenames", method: "POST", body: body, cellular: nil)
+        return (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+    }
+
     // MARK: - 연결 경로 선택 (집 LAN → 외부 ngrok 자동 전환)
 
     /// 1) 집 LAN 주소로 /api/phone/ping 을 짧게(2.5초) 확인하고,

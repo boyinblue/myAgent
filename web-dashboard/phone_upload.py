@@ -1081,6 +1081,52 @@ def api_photos_upload():
 
 
 # ---------------------------------------------------------------------------
+# 🏷️ 원본 파일명 동기화 — 서버에 IMG_xxxx 로 저장된 사진을 아이폰 원래 파일 이름으로 바꿉니다
+#    사진을 다시 올리지 않고 (sha256, 원본 파일 이름) 목록만 받아, 같은 내용으로 매칭되는 파일만 rename.
+# ---------------------------------------------------------------------------
+
+SYNC_FILENAMES_MAX = 500      # 한 요청에 보낼 수 있는 (sha256, 파일 이름) 최대 개수
+
+
+@bp.route("/api/phone/sync-filenames", methods=["POST"])
+def api_phone_sync_filenames():
+    """기기 토큰 전용 — body: {"items": [{"sha256": "<64자리>", "file_name": "<아이폰 원본 파일 이름>"}, ...]} (최대 500건).
+    사진을 다시 올리지 않고, 서버에 이미 같은 내용(sha256)으로 있는 파일 중 이름이 IMG_1234.JPG 같은
+    카메라 기본 이름뿐인 것만 아이폰 원래 파일 이름으로 바꿉니다.
+    장소·내용을 붙인 이름(IMG_6861_지스타치킨.JPG 등)은 건드리지 않고, 같은 이름의 파일이 있으면 덮어쓰지 않습니다.
+    응답: {"ok": true, "renamed", "skipped_custom", "skipped_same", "skipped_conflict", "skipped_invalid",
+           "not_found", "details": [...]} — 민감·숨김 사진의 경로·파일 이름은 details 에 넣지 않습니다."""
+    if not _authorized():
+        return _deny()
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or not isinstance(body.get("items"), list):
+        return jsonify({"error": "items 목록이 필요합니다"}), 400
+    raw_items = body["items"]
+    if len(raw_items) > SYNC_FILENAMES_MAX:
+        return jsonify({"error": f"한 번에 최대 {SYNC_FILENAMES_MAX}개까지 보낼 수 있습니다"}), 400
+    items, seen = [], set()
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        digest = str(item.get("sha256") or "").strip().lower()
+        if not _SHA256_RE.match(digest) or digest in seen:
+            continue
+        seen.add(digest)
+        items.append((digest, item.get("file_name")))
+    if upload_pause.blocked():
+        return jsonify({"error": upload_pause.MESSAGE, "code": "upload_paused"}), 503
+    conn = _db()
+    try:
+        pix.with_db_retry(conn, lambda: _photo_schema(conn))
+        summary, details = pix.sync_original_filenames(conn, items, actor="아이폰 앱")
+    except sqlite3.OperationalError as exc:
+        return jsonify({"error": f"사진 DB가 잠시 바빠 이름을 바꾸지 못했습니다: {exc}"}), 503
+    finally:
+        conn.close()
+    return jsonify({"ok": True, **summary, "details": details})
+
+
+# ---------------------------------------------------------------------------
 # 🧹 아이폰 '정리' 탭 API — 중복·유사 묶음 조회, 연속 사진 → 서버 GIF
 #    (모두 기기 토큰 Bearer 인증. 서버 파일은 이 경로에서 지우지 않습니다.)
 # ---------------------------------------------------------------------------
