@@ -686,6 +686,137 @@ class ApiAuthTest(_DailyMemoryBase):
             self.assertFalse(dm._state.get("generating"))
 
 
+class SendVideoApiTest(_DailyMemoryBase):
+    """🎬 N년 전 오늘 추억 영상 보내기 — ⬇️ 다운로드 · ✈️ 텔레그램 API."""
+
+    def write_video(self, data=b"fake-mp4-video"):
+        (self.runtime_dir / dm.VIDEO_NAME).write_bytes(data)
+        self.write_meta(date=DAY, status="ready", item_count=8, years=[2024, 2023],
+                        duration_sec=21.5, generated_at=f"{DAY}T08:00:00+09:00")
+        return data
+
+    def test_download_requires_login_and_ready_video(self):
+        # 비로그인 → 401 login_required
+        resp = self.call("get", "/api/daily-memory/download", local_mode="0")
+        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.get_json().get("code"), "login_required")
+        self.login("user")
+        # 영상이 없을 때
+        resp = self.call("get", "/api/daily-memory/download", local_mode="0")
+        self.assertEqual(resp.status_code, 404)
+        self.assertEqual(resp.get_json().get("code"), "not_ready")
+        # 영상이 준비되면 첨부 파일로 내려줍니다
+        data = self.write_video()
+        resp = self.call("get", "/api/daily-memory/download", local_mode="0")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.mimetype, "video/mp4")
+        self.assertEqual(resp.data, data)
+        ctype = resp.headers.get("Content-Disposition", "")
+        self.assertIn("attachment", ctype)
+        self.assertIn("N%EB%85%84%EC%A0%84%EC%98%A4%EB%8A%98_" + DAY + ".mp4", ctype)   # UTF-8 인코딩된 N년전오늘_<날짜>.mp4
+        self.assertIn("no-store", resp.headers.get("Cache-Control", ""))
+        # 다운로드 버튼이 먼저 보내는 HEAD 도 200
+        self.assertEqual(self.call("head", "/api/daily-memory/download", local_mode="0").status_code, 200)
+
+    def test_download_refuses_stale_or_not_ready(self):
+        self.login("user")
+        self.write_video()
+        self.write_meta(date="2026-12-20", status="ready", item_count=3, years=[2024])
+        resp = self.call("get", "/api/daily-memory/download", local_mode="0")
+        self.assertEqual(resp.status_code, 404)
+        self.assertEqual(resp.get_json().get("code"), "not_ready")
+        (self.runtime_dir / dm.VIDEO_NAME).unlink()
+        self.write_meta(date=DAY, status="ready")
+        self.assertEqual(self.call("get", "/api/daily-memory/download", local_mode="0").status_code, 404)
+
+    def test_telegram_requires_admin_and_ready_video(self):
+        self.login("user")
+        self.write_video()
+        resp = self.call("post", "/api/daily-memory/telegram", local_mode="0", json={"to": [1]})
+        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(resp.get_json().get("code"), "admin_required")
+        self.login("admin")
+        (self.runtime_dir / dm.VIDEO_NAME).unlink()
+        resp = self.call("post", "/api/daily-memory/telegram", local_mode="0", json={"to": [1]})
+        self.assertEqual(resp.status_code, 404)
+        self.assertEqual(resp.get_json().get("code"), "not_ready")
+
+    def test_telegram_sends_today_video_to_recipients(self):
+        import photo_share
+        self.login("admin")
+        self.write_video(data=b"video-bytes")
+        fake = {"sent": [{"chat_id": 123, "name": "나", "count": 1}], "skipped": [], "failed": []}
+        with mock.patch.object(photo_share, "send_video_file", return_value=fake) as send:
+            resp = self.call("post", "/api/daily-memory/telegram", local_mode="0",
+                             json={"to": [123], "caption": "오늘의 추억"})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:200])
+        self.assertEqual(resp.get_json(), fake)
+        args, kwargs = send.call_args
+        # (db, path, chat_ids, caption, name=...) — 경로·받는 사람·이름 확인
+        self.assertEqual(str(args[1].name), dm.VIDEO_NAME)
+        self.assertEqual(args[2], [123])
+        self.assertEqual(args[3], "오늘의 추억")
+        self.assertEqual(kwargs.get("name"), f"N년전오늘_{DAY}.mp4")
+
+    def test_telegram_validation_and_send_failure(self):
+        import photo_share
+        self.login("admin")
+        self.write_video()
+        # 받는 사람이 비었거나 숫자가 아니면 400
+        self.assertEqual(self.call("post", "/api/daily-memory/telegram", local_mode="0", json={"to": []}).status_code, 400)
+        self.assertEqual(self.call("post", "/api/daily-memory/telegram", local_mode="0", json={"to": ["x"]}).status_code, 400)
+        # 텔레그램 오류(ShareError)는 400 + 사유
+        with mock.patch.object(photo_share, "send_video_file", side_effect=photo_share.ShareError("받는 사람을 고르세요")):
+            resp = self.call("post", "/api/daily-memory/telegram", local_mode="0", json={"to": [123]})
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.get_json().get("error"), "받는 사람을 고르세요")
+        # 보낸 곳이 없으면 502
+        fake = {"sent": [], "skipped": [], "failed": [{"chat_id": 123, "name": "나", "error": "차단됨"}]}
+        with mock.patch.object(photo_share, "send_video_file", return_value=fake):
+            resp = self.call("post", "/api/daily-memory/telegram", local_mode="0", json={"to": [123]})
+        self.assertEqual(resp.status_code, 502)
+
+    def test_photo_share_send_video_file_uses_chunk_sender(self):
+        # tools/photo_share.send_video_file: 받는 사람 검사 · 50MB 한도 · _send_chunk 호출
+        import photo_share
+        self.login("admin")
+        conn = pix.connect(self.db_path)
+        try:
+            photo_share.ensure_tables(conn)
+            conn.execute("INSERT INTO photo_share_recipients (chat_id, name, added_at) VALUES (77, '가족방', '2026-12-21T08:00:00')")
+            conn.commit()
+            path = self.runtime_dir / dm.VIDEO_NAME
+            path.write_bytes(b"video-bytes")
+            with mock.patch.object(photo_share, "_env", return_value=("tok", 1)), \
+                    mock.patch.object(photo_share, "_send_chunk") as chunk:
+                res = photo_share.send_video_file(conn, path, [77], "캡션", name="N년전오늘_2026-12-21.mp4")
+                self.assertEqual([(s["chat_id"], s["name"], s["count"]) for s in res["sent"]], [(77, "가족방", 1)])
+                self.assertEqual(res["failed"], [])
+                args = chunk.call_args[0]
+                self.assertEqual(args[0], "tok")
+                self.assertEqual(args[1], 77)
+                self.assertEqual(args[3], "캡션")
+                item = args[2][0]
+                self.assertEqual(item["kind"], "video")
+                self.assertEqual(item["name"], "N년전오늘_2026-12-21.mp4")
+                # 등록되지 않은 받는 사람은 거부
+                with self.assertRaises(photo_share.ShareError):
+                    photo_share.send_video_file(conn, path, [999], "")
+                # 50MB 초과 파일은 보내지 않습니다
+                big = self.root / "big.mp4"
+                with open(big, "wb") as fh:
+                    fh.truncate(photo_share.BOT_UPLOAD_LIMIT + 1)
+                with self.assertRaises(photo_share.ShareError):
+                    photo_share.send_video_file(conn, big, [77], "")
+                # 전송 실패는 failed 로 남습니다
+                chunk.side_effect = photo_share.ShareError("차단됨")
+                res = photo_share.send_video_file(conn, path, [77], "")
+                self.assertEqual(res["sent"], [])
+                self.assertEqual(res["failed"][0]["error"], "차단됨")
+        finally:
+            conn.close()
+
+
 class EnhanceHeaderTest(_DailyMemoryBase):
     def setUp(self):
         super().setUp()
@@ -766,16 +897,40 @@ class DailyMemoryTemplateTest(unittest.TestCase):
         dash = TEMPLATE[start:end]
         for needle in ('id="dailyMemoryCard"', "🎬 N년 전 오늘", 'id="dailyMemoryBody"',
                        'id="dailyMemoryBadge"', 'id="dailyMemoryRegenBtn"', "regenerateDailyMemory()",
-                       "🔄 다시 만들기"):
+                       "class=\"daily-memory-regenerate\"", 'aria-label="다시 만들기"', 'title="다시 만들기"'):
             self.assertIn(needle, dash, needle)
+        # 다시 만들기는 아이콘 하나만 (글자 "다시 만들기" 를 버튼 안에 두지 않음)
+        regen_tag = re.search(r'<button[^>]*id="dailyMemoryRegenBtn"[^>]*>(.*?)</button>', dash, re.S)
+        self.assertIsNotNone(regen_tag)
+        self.assertEqual(regen_tag.group(1).strip(), "🔄")
+        self.assertNotIn("다시 만들기", regen_tag.group(1))
         # 관리자 버튼은 처음엔 hidden (관리자 확인 뒤 JS 가 켬)
         self.assertRegex(dash, r'id="dailyMemoryRegenBtn"[^>]*hidden')
 
         body = _fn("renderDailyMemory")
         for needle in ('controls playsinline preload="metadata"', "/api/daily-memory/video",
                        "년 오늘", "장", "만들고 있어요", "오늘 날짜의 과거 사진·동영상이 없어요",
-                       "ffmpeg가 설치되어 있지 않아", "어제 만든 영상이에요"):
+                       "ffmpeg가 설치되어 있지 않아", "어제 만든 영상이에요",
+                       "dailyMemoryActionButtons()"):
             self.assertIn(needle, body, needle)
+        self.assertIn("btn.textContent = status === 'generating' ? '⏳' : '🔄';", body)
+        actions = _fn("dailyMemoryActionButtons")
+        for needle in ("downloadDailyMemory(this)", "⬇️ 다운로드", "exportDailyMemory(this)", "📤 내보내기",
+                       "photoShareFilesSupported()", "openDailyMemoryShare()", "dailyMemoryShareBtn",
+                       "✈️ 텔레그램", 'aria-label="텔레그램으로 보내기"'):
+            self.assertIn(needle, actions, needle)
+        for fn_name, needles in (
+            ("downloadDailyMemory", ("/api/daily-memory/download", "method: 'HEAD'", "Content-Disposition")),
+            ("exportDailyMemory", ("/api/daily-memory/download", "navigator.canShare", "navigator.share",
+                                   "AbortError", "photoShareFilesSupported()")),
+            ("openDailyMemoryShare", ("ensurePhotoAdmin", "shareMode = 'daily-memory'", "loadShareRecipients()")),
+        ):
+            fn = _fn(fn_name)
+            for needle in needles:
+                self.assertIn(needle, fn, f"{fn_name}: {needle}")
+        send = _fn("sendPhotoShare")
+        self.assertIn("photoState.shareMode === 'daily-memory'", send)
+        self.assertIn("/api/daily-memory/telegram", send)
         self.assertIn("loadDailyMemory()", _fn("initHome"))
         self.assertIn("syncDailyMemoryAdminBtn()", _fn("refreshPhotoAdmin"))
 
@@ -817,7 +972,9 @@ class DailyMemoryTemplateTest(unittest.TestCase):
           var elements = {
             dailyMemoryBody: { innerHTML: '' },
             dailyMemoryBadge: { textContent: '' },
-            dailyMemoryRegenBtn: { hidden: false, disabled: false, textContent: '' },
+            dailyMemoryRegenBtn: { hidden: false, disabled: false, textContent: '', title: '',
+              setAttribute: function (k, v) { this[k] = v; } },
+            dailyMemoryShareBtn: { hidden: true },
           };
           var document = { getElementById: function (id) { return elements[id] || null; } };
           var dailyMemoryState = { date: null, token: 0, timer: null };
@@ -826,7 +983,11 @@ class DailyMemoryTemplateTest(unittest.TestCase):
           function clearTimeout() {}
           function scheduleDailyMemoryPoll() {}
           function formatDailyMemoryTime(iso) { return '12월 21일 08:00 생성'; }
+          function photoShareFilesSupported() { return __shareFiles; }
+          var __shareFiles = true;
+          function syncDailyMemoryAdminBtn() {}
         """)
+        ctx.eval(_fn("dailyMemoryActionButtons"))
         ctx.eval(_fn("renderDailyMemory"))
         ctx.eval("renderDailyMemory({status: 'ready', stale: false, years: [2024, 2023], item_count: 8, "
                  "duration_sec: 21.5, generated_at: '2026-12-21T08:00:00+09:00'})")
@@ -834,12 +995,24 @@ class DailyMemoryTemplateTest(unittest.TestCase):
         self.assertIn("<video", html)
         self.assertIn("controls playsinline preload=\"metadata\"", html)
         self.assertIn("/api/daily-memory/video", html)
+        self.assertIn("id=\"dailyMemoryDownload\"", html)
+        self.assertIn("id=\"dailyMemoryExport\"", html)       # 공유 시트 지원 기기에서만
+        self.assertIn("id=\"dailyMemoryShareBtn\"", html)
+        self.assertEqual(ctx.eval("elements.dailyMemoryRegenBtn.textContent"), "🔄")
+        self.assertEqual(ctx.eval("elements.dailyMemoryRegenBtn.title"), "다시 만들기")
         self.assertEqual(ctx.eval("elements.dailyMemoryBadge.textContent"), "2024 · 2023년 오늘 · 8장")
         self.assertFalse(ctx.eval("elements.dailyMemoryRegenBtn.hidden"))
+        # 공유 시트 미지원 기기에서는 📤 내보내기 버튼이 빠집니다
+        ctx.eval("__shareFiles = false; renderDailyMemory({status: 'ready', stale: false, years: [2024], item_count: 1, duration_sec: 2.5})")
+        self.assertNotIn("dailyMemoryExport", ctx.eval("elements.dailyMemoryBody.innerHTML"))
+        self.assertIn("dailyMemoryDownload", ctx.eval("elements.dailyMemoryBody.innerHTML"))
+        ctx.eval("__shareFiles = true;")
 
         ctx.eval("renderDailyMemory({status: 'generating'})")
         self.assertIn("만들고 있어요", ctx.eval("elements.dailyMemoryBody.innerHTML"))
         self.assertTrue(ctx.eval("elements.dailyMemoryRegenBtn.disabled"))
+        self.assertEqual(ctx.eval("elements.dailyMemoryRegenBtn.textContent"), "⏳")
+        self.assertEqual(ctx.eval("elements.dailyMemoryRegenBtn.title"), "만드는 중…")
 
         ctx.eval("renderDailyMemory({status: 'no_memories', generated_at: '2026-12-21T08:00:00+09:00'})")
         self.assertIn("오늘 날짜의 과거 사진·동영상이 없어요", ctx.eval("elements.dailyMemoryBody.innerHTML"))

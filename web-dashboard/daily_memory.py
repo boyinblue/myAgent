@@ -16,6 +16,8 @@ LLM/GPU 없이 라즈베리파이의 ffmpeg 만으로 동작하고, 사진 제�
 라우트
     GET  /api/daily-memory/status   (로그인 사용자) 상태 JSON
     GET  /api/daily-memory/video    (로그인 사용자) today.mp4 Range 스트리밍 (Cache-Control: no-store)
+    GET  /api/daily-memory/download (로그인 사용자) today.mp4 파일로 내려받기 (첨부)
+    POST /api/daily-memory/telegram (관리자)       텔레그램으로 오늘의 추억 영상 보내기
     POST /api/daily-memory/generate (관리자)       지금 백그라운드로 다시 생성
 
 환경변수
@@ -1079,6 +1081,64 @@ def api_daily_memory_video():
         return jsonify({"error": "영상 파일을 읽지 못했습니다"}), 404
     resp.headers["Cache-Control"] = "no-store"
     return resp
+
+
+def _ready_video():
+    """오늘의 영상이 만들어져 있고 오늘이면 (path, payload), 아니면 (None, payload)."""
+    payload = status_payload()
+    path = _video_path()
+    if payload.get("status") != "ready" or payload.get("stale") or not path.is_file():
+        return None, payload
+    return path, payload
+
+
+def _not_ready(payload):
+    return jsonify({"error": "오늘의 추억 영상이 아직 없습니다", "code": "not_ready",
+                    "status": payload.get("status")}), 404
+
+
+@bp.route("/api/daily-memory/download", methods=["GET"])
+def api_daily_memory_download():
+    path, payload = _ready_video()
+    if path is None:
+        return _not_ready(payload)
+    day = payload.get("date") or _now_kst().strftime("%Y-%m-%d")
+    try:
+        resp = send_file(path, mimetype="video/mp4", as_attachment=True,
+                         download_name=f"N년전오늘_{day}.mp4", conditional=True)
+    except OSError:
+        return jsonify({"error": "영상 파일을 읽지 못했습니다"}), 404
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@bp.route("/api/daily-memory/telegram", methods=["POST"])
+def api_daily_memory_telegram():
+    """body: {to: [chat_id], caption}. 오늘의 추억 영상을 텔레그램으로 보냅니다 (관리자)."""
+    path, payload = _ready_video()
+    if path is None:
+        return _not_ready(payload)
+    body = request.get_json(silent=True)
+    body = body if isinstance(body, dict) else {}
+    try:
+        chat_ids = [int(c) for c in (body.get("to") or [])]
+    except (TypeError, ValueError):
+        return jsonify({"error": "받는 사람을 목록에서 고르세요"}), 400
+    if not chat_ids:
+        return jsonify({"error": "받는 사람을 목록에서 고르세요"}), 400
+    import photo_share
+    conn, _ = photos._db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        day = payload.get("date") or _now_kst().strftime("%Y-%m-%d")
+        result = photo_share.send_video_file(conn, path, chat_ids, str(body.get("caption") or ""),
+                                              name=f"N년전오늘_{day}.mp4")
+        return jsonify(result), (200 if result.get("sent") else 502)
+    except photo_share.ShareError as exc:
+        return jsonify({"error": str(exc)}), 400
+    finally:
+        conn.close()
 
 
 @bp.route("/api/daily-memory/generate", methods=["POST"])

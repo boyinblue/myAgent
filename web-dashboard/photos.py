@@ -131,6 +131,11 @@ ROTATION_SQL = "COALESCE((SELECT fl.rotation FROM photo_flags fl WHERE fl.sha256
 SIMILAR_FILTER_DISTANCE = 6   # '비슷한 사진 있음' 필터 기준 (비슷한 사진 화면의 기본값과 같음)
 # 최근 업데이트: 파일이 외장하드에 들어오거나 옮겨지거나 이름이 바뀐 때 (파일 ctime) 가 최근인 것부터
 UPDATED_SQL = ("(SELECT MAX(fu.changed_at) FROM photo_files fu WHERE fu.photo_id = p.id AND fu.missing = 0) DESC, p.id DESC")
+# 최근 업로드순(대시보드 기본 정렬): 사진이 이 보관함에 처음 등록된 시각(first_indexed_at)이 최근인 것부터.
+# 업로드(아이폰 앱·대시보드 업로드)·USB 복사·스캔 모두 사진을 등록할 때 이 값을 채웁니다.
+# 값이 비어 있는 옛 행은 살아 있는 파일이 처음 보인 시각(first_seen_at)으로, 그것도 없으면 id 내림차순으로 이어집니다.
+UPLOADED_SQL = ("COALESCE(p.first_indexed_at, (SELECT MAX(fu.first_seen_at) FROM photo_files fu "
+                "WHERE fu.photo_id = p.id AND fu.missing = 0), '') DESC, p.id DESC")
 # 파일명순 정렬 기준: 사진의 대표 파일 이름 — 목록이 파일 이름으로 보여 주는 것과 같이 살아 있는 파일 중 id 가 가장 작은 행
 # (살아 있는 파일이 없으면 missing 행, 파일 행이 아예 없으면 빈 문자열)
 FILE_NAME_SQL = ("COALESCE((SELECT COALESCE(f.file_name, f.rel_path) FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0 ORDER BY f.id LIMIT 1), "
@@ -1188,14 +1193,17 @@ def api_photos():
         seed = request.args.get("seed", 0, type=int) & 0xFFFFFFFF
         order = {
             "taken_asc": "p.taken_at IS NULL, p.taken_at ASC, p.id",
+            "taken_desc": "p.taken_at IS NULL, p.taken_at DESC, p.id DESC",
             # 파일명순(오름·내림) — 대소문자 무시(LOWER), 같은 이름이면 id 로 순서를 고정해 페이지네이션이 흔들리지 않게 합니다
             "name_asc": f"LOWER({FILE_NAME_SQL}) ASC, p.id ASC",
             "name_desc": f"LOWER({FILE_NAME_SQL}) DESC, p.id DESC",
             "size_desc": "p.size_bytes DESC",
             "updated": UPDATED_SQL,
+            # 최근 업로드순 — 대시보드 기본 정렬 (sort 를 안 주면 이 순서)
+            "uploaded_desc": UPLOADED_SQL,
             # 무작위 순서에서도 우선순위 낮춤 사진은 일반 사진 뒤로 밀립니다 (섞기는 그 안에서).
             "random": f"{LOW_PRIORITY_SQL} ASC, {_random_order_sql(seed)}",
-        }.get(sort, "p.taken_at IS NULL, p.taken_at DESC, p.id DESC")
+        }.get(sort, UPLOADED_SQL)
         total = conn.execute(f"SELECT COUNT(*) FROM photos p WHERE {where_sql}", params).fetchone()[0]
         rows = conn.execute(f"{SUMMARY_SELECT} WHERE {where_sql} ORDER BY {order} LIMIT ? OFFSET ?",
                             params + [per_page, (page - 1) * per_page]).fetchall()

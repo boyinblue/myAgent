@@ -181,11 +181,12 @@ class PhotoDaysTemplateTest(unittest.TestCase):
         self.assertIn("sortSel.value = 'taken_asc';", body)
         self.assertIn("sortSel.value = photoState.sortBeforeDays;", body)
         self.assertIn("if (mode === 'days')", body)
-        # 일반 사진 목록의 기본 정렬 옵션(최신 촬영순, value '')은 그대로입니다
-        self.assertIn('<option value="">최신 촬영순</option>', TEMPLATE)
+        # 일반 사진 목록의 정렬 옵션(최신 촬영순 taken_desc · 기본 최근 업로드순)은 그대로 있고,
+        # 필터 초기화는 하루씩 보기에서 오래된 촬영순, 일반 목록에서는 최근 업로드순으로 돌립니다
+        self.assertIn('<option value="taken_desc">최신 촬영순</option>', TEMPLATE)
+        self.assertIn('<option value="uploaded_desc" selected>', TEMPLATE)
         self.assertIn('<option value="taken_asc">오래된 촬영순</option>', TEMPLATE)
-        # 필터 초기화는 하루씩 보기에서 오래된 촬영순, 일반 목록에서는 섞어서로 돌립니다
-        self.assertIn("document.getElementById('photoSort').value = photoState.mode === 'days' ? 'taken_asc' : 'random';", TEMPLATE)
+        self.assertIn("document.getElementById('photoSort').value = photoState.mode === 'days' ? 'taken_asc' : 'uploaded_desc';", TEMPLATE)
 
     def test_photo_days_js_syntax_passes_esprima(self):
         self.assertTrue(PHOTO_DAYS_JS, "하루씩 보기 JS 블록을 찾지 못했습니다")

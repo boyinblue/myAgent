@@ -138,7 +138,8 @@ class DiarySessionTest(unittest.TestCase):
         def conn_factory():
             conn = sqlite3.connect(":memory:")
             conn.row_factory = sqlite3.Row
-            conn.execute("CREATE TABLE IF NOT EXISTS day_notes (date TEXT PRIMARY KEY, note TEXT NOT NULL, updated_at TEXT)")
+            conn.execute("CREATE TABLE IF NOT EXISTS day_notes (date TEXT PRIMARY KEY, note TEXT NOT NULL, updated_at TEXT, author TEXT NOT NULL DEFAULT 'user')")
+            conn.execute("CREATE TABLE IF NOT EXISTS day_note_history (id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT NOT NULL, author TEXT NOT NULL, action TEXT NOT NULL, old_note TEXT, new_note TEXT, created_at TEXT NOT NULL)")
             return conn
 
         with mock.patch.object(dashboard_app, "_day_notes_conn", side_effect=conn_factory):

@@ -973,9 +973,23 @@
     .day-summary-meta { color: var(--text-subtle); font-size: 12px; margin-left: 6px; }
     .day-summary-stale { color: var(--warning-text); font-size: 12px; margin: 0 0 6px; }
     .day-summary-busy { color: var(--accent); margin: 0 0 8px; }
+    .day-note-ai-badge { display: inline-flex; align-items: center; gap: 3px; margin: 0 0 6px; padding: 2px 8px; font-size: 11.5px; font-weight: 600; line-height: 1.4; color: var(--text-muted); background: var(--bg-subtle); border: 1px solid var(--border); border-radius: var(--radius-pill); }
     .day-note-text { white-space: pre-wrap; line-height: 1.6; word-break: break-word; margin: 0 0 8px; }
     .day-note-empty { color: var(--text-muted); margin: 0 0 8px; }
     .day-note-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .day-note-history { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border); }
+    .day-note-history[hidden] { display: none; }
+    .day-note-history-item { padding: 8px 10px; font-size: 12.5px; background: var(--bg-subtle); border: 1px solid var(--border); border-radius: 8px; }
+    .day-note-history-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 4px; color: var(--text-muted); }
+    .day-note-history-author { display: inline-flex; align-items: center; padding: 1px 7px; font-size: 11px; font-weight: 700; line-height: 1.5; color: var(--accent); background: var(--accent-soft); border: 1px solid var(--accent-border); border-radius: var(--radius-pill); }
+    .day-note-history-author.ai { color: var(--text-muted); background: var(--bg-inset); border-color: var(--border); }
+    .day-note-history-action { font-weight: 600; color: var(--text); }
+    .day-note-history-time { margin-left: auto; font-size: 11.5px; color: var(--text-subtle); }
+    .day-note-history-text { margin: 2px 0; }
+    .day-note-history-text summary { cursor: pointer; white-space: pre-wrap; word-break: break-word; color: var(--text); }
+    .day-note-history-text > div { margin-top: 4px; padding: 6px 8px; white-space: pre-wrap; word-break: break-word; background: var(--bg-surface); border: 1px solid var(--border); border-radius: 6px; }
+    .day-note-history-label { display: block; margin-top: 4px; font-size: 11px; font-weight: 600; color: var(--text-muted); }
+    .day-note-history-none { color: var(--text-subtle); }
     /* 🏷 그날 태그 줄: 태그 칩 옆 '✏️ 고치기/태그 붙이기' 버튼도 같은 컴팩트 필 */
     .day-tags { gap: 6px; margin-bottom: 10px; font-size: 13px; }
     .day-tags .photo-tag { padding: 3px 9px; }
@@ -2207,6 +2221,12 @@
     .daily-memory-card .daily-memory-badge { font-size: 12px; font-weight: 500; color: var(--text-muted); margin-left: 4px; }
     .daily-memory-player { display: block; width: 100%; aspect-ratio: 16 / 9; margin: 0 auto; border-radius: 10px; background: #000; }
     .daily-memory-note { margin: 8px 0 0; font-size: 12px; color: var(--text-muted); text-align: center; }
+    .daily-memory-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-top: 10px; }
+    .daily-memory-actions button { display: inline-flex; align-items: center; gap: 4px; padding: 5px 10px; font-size: 12px; line-height: 1.2; color: var(--text); background: var(--bg-subtle); border: 1px solid var(--border); border-radius: var(--radius-pill); cursor: pointer; white-space: nowrap; transition: background 0.15s, border-color 0.15s; }
+    .daily-memory-actions button:hover { background: var(--bg-inset); border-color: var(--border-strong); }
+    .daily-memory-actions button:disabled { opacity: 0.6; cursor: default; }
+    .daily-memory-actions button[hidden] { display: none; }
+    .daily-memory-regenerate { width: 30px; height: 30px; padding: 0 !important; justify-content: center; font-size: 15px; }
     .home-side { display: grid; gap: 16px; min-width: 0; }
     .home-grid .discover-card { padding: 14px 16px; min-width: 0; }
     .home-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; }
@@ -3198,7 +3218,7 @@
             <div class="home-head">
               <h4>🎬 N년 전 오늘 <span class="daily-memory-badge" id="dailyMemoryBadge"></span></h4>
               <div class="btns">
-                <button type="button" id="dailyMemoryRegenBtn" onclick="regenerateDailyMemory()" hidden>🔄 다시 만들기</button>
+                <button type="button" id="dailyMemoryRegenBtn" class="daily-memory-regenerate" onclick="regenerateDailyMemory()" hidden aria-label="다시 만들기" title="다시 만들기">🔄</button>
               </div>
             </div>
             <div id="dailyMemoryBody"><p class="home-empty">불러오는 중...</p></div>
@@ -3521,7 +3541,7 @@
           <select id="photoFolder" onchange="reloadPhotos()"><option value="">모든 폴더</option></select>
           <span class="photo-sort-group">
             <select id="photoSort" onchange="reloadPhotos()">
-              <option value="random">🔀 섞어서</option><option value="weight">⭐ 선호순</option><option value="updated">🆕 최근 업데이트순</option><option value="">최신 촬영순</option><option value="taken_asc">오래된 촬영순</option><option value="size_desc">큰 파일순</option><option value="name_asc">파일명순 (ㄱ→ㅎ / A→Z)</option><option value="name_desc">파일명 역순 (ㅎ→ㄱ / Z→A)</option>
+              <option value="uploaded_desc" selected>⬆️ 최근 업로드순</option><option value="random">🔀 섞어서</option><option value="weight">⭐ 선호순</option><option value="updated">🆕 최근 업데이트순</option><option value="taken_desc">최신 촬영순</option><option value="taken_asc">오래된 촬영순</option><option value="size_desc">큰 파일순</option><option value="name_asc">파일명순 (ㄱ→ㅎ / A→Z)</option><option value="name_desc">파일명 역순 (ㅎ→ㄱ / Z→A)</option>
             </select>
             <button type="button" onclick="reshufflePhotos()" title="다른 순서로 섞기">🔀</button>
           </span>
@@ -3696,7 +3716,7 @@
         <div id="photoShareTo" class="photo-share-to"></div>
         <textarea id="photoShareCaption" maxlength="1024" placeholder="함께 보낼 말 (선택)"></textarea>
         <div class="photo-share-row">
-          <label title="줄이지 않은 원본 파일로 보냅니다 (50MB까지, 받는 쪽에서 파일로 보임)"><input type="checkbox" id="photoShareAsFile"> 원본 파일로</label>
+          <label id="photoShareAsFileLabel" title="줄이지 않은 원본 파일로 보냅니다 (50MB까지, 받는 쪽에서 파일로 보임)"><input type="checkbox" id="photoShareAsFile"> 원본 파일로</label>
           <button type="button" id="photoShareSendBtn" onclick="sendPhotoShare()">보내기</button>
         </div>
         <div id="photoShareResult" class="photo-share-result"></div>
@@ -7175,7 +7195,7 @@
   }
 
   // ---------------- 날짜 페이지 ----------------
-  const dayState = { date: null, note: '', summary: null, photoPage: 1, photoSort: 'taken_asc', posts: [], postShown: 0, links: [],
+  const dayState = { date: null, note: '', noteAuthor: null, summary: null, photoPage: 1, photoSort: 'taken_asc', posts: [], postShown: 0, links: [],
     postsLoaded: false, linksLoaded: false, postsError: false, linksError: false, showHidden: false, dayHidden: null,
     mails: [], mailsLoading: false, mailsError: false, mailsAll: false, mailToken: 0 };
   const DAY_POSTS_PAGE = 5;   // 그날 쓴 글은 5개씩 보여 주고, 남은 글은 '더 보기'로 펼칩니다
@@ -7277,6 +7297,7 @@
       if (dayState.date !== date) return;
       dayState.note = data.note || '';
       dayState.noteUpdated = data.updated_at;
+      dayState.noteAuthor = data.author || (dayState.note ? 'user' : null);
       renderDayNote();
     } catch (e) {
       box.innerHTML = `<p style="color:var(--danger);">기록을 불러오지 못했습니다: ${escapeHtml(e.message)}</p>`;
@@ -7353,11 +7374,74 @@
     const draft = readDiaryDraft(date);
     const draftNote = draft ? String(draft.note || '').trim() : '';
     const showDraft = !!draftNote && draftNote !== String(dayState.note || '').trim();
-    document.getElementById('dayNote').innerHTML = (showDraft ? diaryDraftBannerHtml(draft, date) : '') + (dayState.note
+    // 🤖 AI 정리 배지: AI가 정리해 둔 글일 때만 작게 표시하고, 사용자가 고쳐 저장하면 사라집니다
+    const aiBadge = (dayState.note && dayState.noteAuthor === 'ai')
+      ? '<span class="day-note-ai-badge" title="AI가 정리한 기록입니다. 고쳐 저장하면 내 기록으로 바뀝니다">🤖 AI 정리</span><br>'
+      : '';
+    document.getElementById('dayNote').innerHTML = (showDraft ? diaryDraftBannerHtml(draft, date) : '') + aiBadge + (dayState.note
       ? `<p class="day-note-text">${escapeHtml(dayState.note)}</p>`
       : '<p class="day-note-empty">아직 이 날의 기록이 없습니다.</p>') +
       `<div class="day-note-actions"><button type="button" class="day-btn" onclick="editDayNote()">✏️ ${dayState.note ? '고치기' : '기록 쓰기'}</button>` +
-      (dayState.noteUpdated ? `<span style="color:var(--text-subtle);font-size:12px;">${escapeHtml(dayState.noteUpdated.replace('T', ' ').slice(0, 16))} 저장</span>` : '') + '</div>';
+      (dayState.noteUpdated ? `<span style="color:var(--text-subtle);font-size:12px;">${escapeHtml(dayState.noteUpdated.replace('T', ' ').slice(0, 16))} 저장</span>` : '') +
+      `<button type="button" class="day-btn" id="dayNoteHistoryBtn" onclick="toggleDayNoteHistory()" aria-expanded="false" aria-controls="dayNoteHistory" title="이 기록을 누가 언제 썼는지 이력 보기">🕒 이력</button></div>` +
+      '<div id="dayNoteHistory" class="day-note-history" hidden></div>';
+  }
+
+  // 🕒 그날의 기록 이력 — 사진 히스토리처럼 작성자(나 / 🤖 AI 정리)·시간·작성/수정/삭제와 이전/새 내용을 보여 줍니다
+  function dayNoteHistoryActionLabel(action) {
+    return { created: '작성', updated: '수정', deleted: '삭제' }[action] || action || '';
+  }
+
+  function dayNoteHistoryAuthorHtml(author) {
+    return author === 'ai'
+      ? '<span class="day-note-history-author ai">🤖 AI 정리</span>'
+      : '<span class="day-note-history-author">나</span>';
+  }
+
+  function dayNoteHistoryTextHtml(text) {
+    const full = String(text == null ? '' : text);
+    if (!full.trim()) return '<span class="day-note-history-none">(없음)</span>';
+    const short = full.length > 120 ? full.slice(0, 120) + '…' : full;
+    return `<details class="day-note-history-text"><summary>${escapeHtml(short)}</summary><div>${escapeHtml(full)}</div></details>`;
+  }
+
+  function dayNoteHistoryHtml(items) {
+    if (!items || !items.length) return '<p class="day-note-empty">아직 이력이 없습니다.</p>';
+    return items.map((it) => {
+      const when = String(it.created_at || '').replace('T', ' ').slice(0, 16);
+      let body = '';
+      if (it.action === 'created') body = dayNoteHistoryTextHtml(it.new_note);
+      else if (it.action === 'deleted') body = dayNoteHistoryTextHtml(it.old_note);
+      else body = `<div class="day-note-history-diff"><span class="day-note-history-label">이전</span>${dayNoteHistoryTextHtml(it.old_note)}`
+        + `<span class="day-note-history-label">새 내용</span>${dayNoteHistoryTextHtml(it.new_note)}</div>`;
+      return `<div class="day-note-history-item"><div class="day-note-history-meta">${dayNoteHistoryAuthorHtml(it.author)}`
+        + `<span class="day-note-history-action">${escapeHtml(dayNoteHistoryActionLabel(it.action))}</span>`
+        + `<span class="day-note-history-time">${escapeHtml(when)}</span></div>${body}</div>`;
+    }).join('');
+  }
+
+  async function toggleDayNoteHistory() {
+    const box = document.getElementById('dayNoteHistory');
+    const btn = document.getElementById('dayNoteHistoryBtn');
+    if (!box) return;
+    if (!box.hidden) {
+      box.hidden = true;
+      if (btn) btn.setAttribute('aria-expanded', 'false');
+      return;
+    }
+    box.hidden = false;
+    if (btn) btn.setAttribute('aria-expanded', 'true');
+    box.innerHTML = '<p class="day-note-empty">불러오는 중...</p>';
+    const date = dayState.date;
+    try {
+      const resp = await fetch(`/api/day-notes/${date}/history`);
+      const data = await readApiJson(resp, { authResync: false });
+      if (!resp.ok || data.error) throw new Error(data.error || `HTTP ${resp.status}`);
+      if (dayState.date !== date) return;
+      box.innerHTML = dayNoteHistoryHtml(data.items || []);
+    } catch (e) {
+      box.innerHTML = `<p class="day-note-empty" style="color:var(--danger);">이력을 불러오지 못했습니다: ${escapeHtml(e.message)}</p>`;
+    }
   }
 
   async function editDayNote(prefill = null) {
@@ -7407,6 +7491,7 @@
       if (dayState.date !== date) return;
       dayState.note = data.note || '';
       dayState.noteUpdated = data.updated_at;
+      dayState.noteAuthor = data.author || (dayState.note ? 'user' : null);
       renderDayNote();
     } catch (e) {
       writeDiaryDraft(date, note);   // 실패해도 쓰던 글은 이 기기에 임시 저장
@@ -8273,6 +8358,16 @@
   function syncDailyMemoryAdminBtn() {
     const btn = document.getElementById('dailyMemoryRegenBtn');
     if (btn) btn.hidden = !window.dashboardAdminAuthenticated;
+    const shareBtn = document.getElementById('dailyMemoryShareBtn');
+    if (shareBtn) shareBtn.hidden = !window.dashboardAdminAuthenticated;
+  }
+
+  function dailyMemoryActionButtons() {
+    return `<div class="daily-memory-actions">`
+      + `<button type="button" id="dailyMemoryDownload" onclick="downloadDailyMemory(this)" aria-label="영상 다운로드" title="오늘의 추억 영상을 파일로 내려받기">⬇️ 다운로드</button>`
+      + (photoShareFilesSupported() ? `<button type="button" id="dailyMemoryExport" onclick="exportDailyMemory(this)" aria-label="스마트폰으로 내보내기" title="스마트폰 공유 시트로 보내기">📤 내보내기</button>` : '')
+      + `<button type="button" id="dailyMemoryShareBtn" onclick="openDailyMemoryShare()" aria-label="텔레그램으로 보내기" title="텔레그램으로 보내기" hidden>✈️ 텔레그램</button>`
+      + `</div>`;
   }
 
   function renderDailyMemory(data) {
@@ -8284,7 +8379,9 @@
     if (btn) {
       btn.hidden = !window.dashboardAdminAuthenticated;
       btn.disabled = status === 'generating';
-      btn.textContent = status === 'generating' ? '⏳ 만드는 중…' : '🔄 다시 만들기';
+      btn.textContent = status === 'generating' ? '⏳' : '🔄';
+      btn.title = status === 'generating' ? '만드는 중…' : '다시 만들기';
+      btn.setAttribute('aria-label', btn.title);
     }
     if (badge) badge.textContent = '';
     if (status === 'ready' && !data.stale) {
@@ -8298,7 +8395,9 @@
       const dur = Number(data.duration_sec || 0);
       const note = [made, dur > 0 ? `${Math.round(dur)}초` : ''].filter(Boolean).join(' · ');
       body.innerHTML = `<video class="daily-memory-player" id="dailyMemoryVideo" controls playsinline preload="metadata" src="/api/daily-memory/video?t=${Date.now()}"></video>`
-        + (note ? `<p class="daily-memory-note">${escapeHtml(note)}</p>` : '');
+        + (note ? `<p class="daily-memory-note">${escapeHtml(note)}</p>` : '')
+        + dailyMemoryActionButtons();
+      syncDailyMemoryAdminBtn();
       return;
     }
     if (status === 'generating') {
@@ -8335,6 +8434,83 @@
       if (btn) btn.disabled = false;
       alert('❌ 추억 영상을 다시 만들지 못했습니다: ' + (e && e.message ? e.message : e));
     }
+  }
+
+  // ---- 🎬 N년 전 오늘 추억 영상 보내기 — ⬇️ 다운로드 · 📤 내보내기(공유 시트) · ✈️ 텔레그램(관리자) ----
+  function dailyMemoryFileName(header) {
+    const day = dailyMemoryState.date || '';
+    return photoFilenameFromDisposition(header, day ? `N년전오늘_${day}.mp4` : 'N년전오늘.mp4');
+  }
+
+  async function downloadDailyMemory(btn) {
+    const url = '/api/daily-memory/download';
+    if (btn) btn.disabled = true;
+    try {
+      const head = await fetch(url, { method: 'HEAD' });
+      if (!head.ok) {
+        let msg = String(head.status);
+        try { msg = (await (await fetch(url)).json()).error || msg; } catch (e) {}
+        throw new Error(msg);
+      }
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = dailyMemoryFileName(head.headers.get('Content-Disposition'));
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      showPhotoToast('⬇️ 추억 영상을 내려받는 중…');
+    } catch (e) {
+      alert('❌ 다운로드 실패: ' + ((e && e.message) || e));
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function exportDailyMemory(btn) {
+    if (!photoShareFilesSupported()) {
+      alert('이 브라우저는 스마트폰 공유 시트 내보내기를 지원하지 않습니다.\n⬇️ 다운로드로 받아 주세요.');
+      return;
+    }
+    if (btn) btn.disabled = true;
+    showPhotoToast('📤 추억 영상을 내보내는 중…', 60000);
+    try {
+      const resp = await fetch('/api/daily-memory/download');
+      if (!resp.ok) {
+        let msg = String(resp.status);
+        try { msg = (await resp.json()).error || msg; } catch (e) {}
+        throw new Error(msg);
+      }
+      const blob = await resp.blob();
+      const file = new File([blob], dailyMemoryFileName(resp.headers.get('Content-Disposition')),
+                             { type: blob.type || 'video/mp4' });
+      if (!navigator.canShare({ files: [file] })) {
+        alert('이 영상은 이 기기의 공유 시트로 보낼 수 없습니다.\n⬇️ 다운로드로 받아 주세요.');
+        return;
+      }
+      await navigator.share({ files: [file] });
+      showPhotoToast('📤 공유 시트로 내보냈어요');
+    } catch (e) {
+      if (e && e.name === 'AbortError') return;   // 사용자가 공유 시트를 닫음 — 조용히 무시
+      alert('❌ 내보내기 실패: ' + ((e && e.message) || e) + '\n⬇️ 다운로드로 받아 주세요.');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function openDailyMemoryShare() {
+    if (!(await ensurePhotoAdmin('추억 영상을 텔레그램으로 보내려면 관리자 로그인이 필요합니다.'))) return;
+    photoState.shareMode = 'daily-memory';
+    photoState.shareIds = [];
+    const day = dailyMemoryState.date ? ` (${escapeHtml(dailyMemoryState.date)})` : '';
+    document.getElementById('photoShareThumbs').innerHTML =
+      `<span class="photo-share-hint">🎬 N년 전 오늘 추억 영상${day}</span>`;
+    const fileLabel = document.getElementById('photoShareAsFileLabel');
+    if (fileLabel) fileLabel.style.display = 'none';
+    document.getElementById('photoShareResult').innerHTML = '';
+    document.getElementById('photoShareSendBtn').disabled = false;
+    document.getElementById('photoShare').style.display = 'flex';
+    await loadShareRecipients();
   }
 
   async function loadToday() {
@@ -9503,9 +9679,10 @@
     const val = (id) => { const el = document.getElementById(id); return el ? (el.value || '') : ''; };
     let n = 0;
     ['photoYear', 'photoMonth', 'photoType', 'photoCamera', 'photoFolder', 'photoHas', 'photoTag'].forEach((id) => { if (val(id)) n += 1; });
-    // 하루씩 보기의 기본 정렬은 오래된 촬영순(taken_asc)이라 필터로 세지 않습니다
+    // 하루씩 보기의 기본 정렬은 오래된 촬영순(taken_asc), 일반 목록의 기본 정렬은 최근 업로드순(uploaded_desc)이라 필터로 세지 않습니다
     const sortVal = val('photoSort');
-    if (sortVal && sortVal !== 'random' && !(photoState.mode === 'days' && sortVal === 'taken_asc')) n += 1;
+    const defaultSort = photoState.mode === 'days' ? 'taken_asc' : 'uploaded_desc';
+    if (sortVal && sortVal !== defaultSort && sortVal !== 'random') n += 1;
     if (document.getElementById('photoLiked')?.checked) n += 1;
     if (document.getElementById('photoDisliked')?.checked) n += 1;
     if (val('photoQuery').trim()) n += 1;
@@ -9600,7 +9777,7 @@
   function resetPhotoFilterInputs() {
     ['photoYear', 'photoMonth', 'photoCamera', 'photoFolder', 'photoQuery', 'photoFrom', 'photoTo', 'photoType', 'photoTag', 'photoHas']
       .forEach((id) => { document.getElementById(id).value = ''; });
-    document.getElementById('photoSort').value = photoState.mode === 'days' ? 'taken_asc' : 'random';
+    document.getElementById('photoSort').value = photoState.mode === 'days' ? 'taken_asc' : 'uploaded_desc';
     document.getElementById('photoLiked').checked = false;
     document.getElementById('photoDisliked').checked = false;
     photoState.dir = null;
@@ -11185,8 +11362,9 @@
         ['sort', 'seed', 'page', 'per_page'].forEach((k) => p.delete(k));
         for (const [k, v] of p) params.set(k, v);
         if (mode === 'sensitive') params.set('sensitive_only', '1');
-        // '최신 촬영순'만 목록과 같은 방향. 섞어서·선호순·최근 업데이트순·큰 파일순은 오래된→최신 시간순으로 넘깁니다
-        order = (mode === 'all' && document.getElementById('photoSort').value === '') ? 'desc' : 'asc';
+        // '최신 촬영순'(taken_desc)·빈 값일 때만 목록과 같은 방향. 섞어서·선호순·최근 업로드순·최근 업데이트순·큰 파일순은 오래된→최신 시간순으로 넘깁니다
+        const sortNow = document.getElementById('photoSort').value;
+        order = (mode === 'all' && (sortNow === '' || sortNow === 'taken_desc')) ? 'desc' : 'asc';
       } else if (photoSensitiveOn()) {
         params.set('show_sensitive', '1');
       }
@@ -17011,7 +17189,10 @@
   async function openPhotoShare(ids) {
     if (!(await ensurePhotoAdmin())) return;   // 로그인 전이면 관리자 로그인 창부터 띄웁니다
     if (ids.length > 50) { alert('한 번에 50장까지 보낼 수 있습니다.'); return; }
+    photoState.shareMode = 'photos';
     photoState.shareIds = ids;
+    const fileLabel = document.getElementById('photoShareAsFileLabel');
+    if (fileLabel) fileLabel.style.display = '';
     document.getElementById('photoShareThumbs').innerHTML = ids.slice(0, 24).map((id) => `<img src="/api/photos/${id}/image?size=s" alt="">`).join('') +
       (ids.length > 24 ? `<span class="photo-share-hint">외 ${ids.length - 24}장</span>` : '') +
       `<span class="photo-share-hint" style="align-self:center;margin-left:4px;">${ids.length}장${ids.length > 10 ? ' · 10장씩 앨범으로 나눠 보냅니다' : ''}</span>`;
@@ -17079,8 +17260,18 @@
     out.textContent = '보내는 중... (동영상·원본 파일은 시간이 걸릴 수 있어요)';
     let data;
     try {
-      data = await readApiJson(await fetch('/api/photos/share', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ids: photoState.shareIds, to, caption: document.getElementById('photoShareCaption').value, as_file: document.getElementById('photoShareAsFile').checked }) }));
+      const caption = document.getElementById('photoShareCaption').value;
+      if (photoState.shareMode === 'daily-memory') {
+        const { resp, data: res } = await adminSend('/api/daily-memory/telegram', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ to, caption }),
+        }, '추억 영상을 텔레그램으로 보내려면 관리자 로그인이 필요합니다.');
+        data = res;
+        if (!resp.ok && data && !data.error) data.error = `HTTP ${resp.status}`;
+      } else {
+        data = await readApiJson(await fetch('/api/photos/share', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ids: photoState.shareIds, to, caption, as_file: document.getElementById('photoShareAsFile').checked }) }));
+      }
     } catch (e) { data = { error: e.message }; }
     btn.disabled = false;
     if (data.error) { out.innerHTML = `<span style="color:var(--danger);">❌ ${escapeHtml(data.error)}</span>`; return; }

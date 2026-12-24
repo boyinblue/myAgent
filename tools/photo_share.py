@@ -298,6 +298,38 @@ def send(conn, photo_ids, chat_ids, caption="", as_file=False):
     return {"sent": sent, "skipped": skipped, "failed": failed}
 
 
+# ---------------------------------------------------------------- 동영상 파일 보내기
+
+def send_video_file(conn, path, chat_ids, caption="", name=None):
+    """대시보드가 만든 동영상 파일 하나(예: 'N년 전 오늘' 추억 영상)를 받는 사람마다 보냅니다.
+    돌려줌: send() 와 같은 모양 {"sent": [...], "skipped": [], "failed": [...]}."""
+    ensure_tables(conn)
+    token, _ = _env()
+    if not token:
+        raise ShareError(".env 에 TELEGRAM_BOT_TOKEN 이 없습니다")
+    path = Path(path)
+    if not path.is_file():
+        raise ShareError("보낼 영상 파일이 없습니다")
+    allowed = {r["chat_id"]: r["name"] for r in recipients(conn)}
+    chat_ids = [int(c) for c in chat_ids]
+    unknown = [c for c in chat_ids if c not in allowed]
+    if unknown or not chat_ids:
+        raise ShareError("받는 사람을 목록에서 고르세요" if not chat_ids else f"등록되지 않은 받는 사람: {unknown}")
+    size = path.stat().st_size
+    if size > BOT_UPLOAD_LIMIT:
+        raise ShareError(f"파일이 {size / 1e6:.0f}MB 라 봇으로 보낼 수 없습니다 ({BOT_UPLOAD_LIMIT // (1024 * 1024)}MB 까지)")
+    item = {"kind": "video" if path.suffix.lower() in VIDEO_AS_VIDEO else "document",
+            "path": path, "name": name or path.name}
+    sent, failed = [], []
+    for chat_id in chat_ids:
+        try:
+            _send_chunk(token, chat_id, [item], caption)
+            sent.append({"chat_id": chat_id, "name": allowed[chat_id], "count": 1})
+        except ShareError as exc:
+            failed.append({"chat_id": chat_id, "name": allowed[chat_id], "error": str(exc)})
+    return {"sent": sent, "skipped": [], "failed": failed}
+
+
 # ---------------------------------------------------------------- CLI
 
 def main():

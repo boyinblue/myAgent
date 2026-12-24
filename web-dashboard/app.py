@@ -2457,12 +2457,41 @@ def api_calendar_week():
 DAY_NOTE_MAX = 20000
 
 
+DAY_NOTE_HISTORY_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS day_note_history ("
+    "  id INTEGER PRIMARY KEY AUTOINCREMENT, "
+    "  date TEXT NOT NULL, "
+    "  author TEXT NOT NULL, "
+    "  action TEXT NOT NULL, "
+    "  old_note TEXT, "
+    "  new_note TEXT, "
+    "  created_at TEXT NOT NULL)"
+)
+DAY_NOTE_HISTORY_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_day_note_history_date ON day_note_history(date, id DESC)"
+)
+
+
+def _ensure_day_notes_schema(conn):
+    """day_notes · day_note_history 테이블을 만들고, 옛 day_notes 에는 author 컬럼을 추가합니다.
+    author: user=사용자가 직접 쓴 기록, ai=AI가 정리한 기록."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS day_notes "
+        "(date TEXT PRIMARY KEY, note TEXT NOT NULL, updated_at TEXT, "
+        "author TEXT NOT NULL DEFAULT 'user')"
+    )
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(day_notes)")}
+    if 'author' not in cols:
+        conn.execute("ALTER TABLE day_notes ADD COLUMN author TEXT NOT NULL DEFAULT 'user'")
+    conn.execute(DAY_NOTE_HISTORY_SCHEMA)
+    conn.execute(DAY_NOTE_HISTORY_INDEX)
+    conn.commit()
+
+
 def _day_notes_conn():
     conn = get_db_connection()
     if conn is not None:
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS day_notes (date TEXT PRIMARY KEY, note TEXT NOT NULL, updated_at TEXT)"
-        )
+        _ensure_day_notes_schema(conn)
     return conn
 
 
@@ -2471,6 +2500,35 @@ def _valid_day(value):
         return datetime.strptime(value or '', '%Y-%m-%d').strftime('%Y-%m-%d')
     except ValueError:
         return None
+
+
+def _record_day_note_history(conn, day, *, author, action, old_note, new_note, created_at):
+    """day_note_history 에 작성·수정·삭제 한 건을 남깁니다 (호출 쪽에서 커밋합니다)."""
+    conn.execute(
+        "INSERT INTO day_note_history (date, author, action, old_note, new_note, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (day, author, action, old_note, new_note, created_at))
+
+
+@app.route('/api/day-notes/<day>/history')
+def api_day_note_history(day):
+    """그날의 기록 이력 — 최신 순. 로그인한 사람 누구나 읽습니다 (GET)."""
+    if not is_authenticated():
+        return jsonify({'error': 'Unauthorized'}), 403
+    day = _valid_day(day)
+    if not day:
+        return jsonify({'error': '날짜는 YYYY-MM-DD 형식이어야 합니다'}), 400
+    limit = min(200, max(1, request.args.get('limit', 50, type=int)))
+    conn = _day_notes_conn()
+    if not conn:
+        return jsonify({'date': day, 'items': []})
+    try:
+        rows = conn.execute(
+            'SELECT id, date, author, action, old_note, new_note, created_at '
+            'FROM day_note_history WHERE date = ? ORDER BY id DESC LIMIT ?', (day, limit)).fetchall()
+        return jsonify({'date': day, 'items': [dict(r) for r in rows]})
+    finally:
+        conn.close()
 
 
 @app.route('/api/day-notes')
@@ -2494,7 +2552,8 @@ def api_day_notes_range():
 @app.route('/api/day-notes/<day>', methods=['GET', 'PUT'])
 def api_day_note(day):
     """그날의 기록 읽기·저장. PUT body: {note}. 빈 내용으로 저장하면 지웁니다.
-    GET 은 로그인한 사람 누구나, PUT(저장·삭제)은 관리자만."""
+    GET 은 로그인한 사람 누구나, PUT(저장·삭제)은 관리자만.
+    저장(PUT)은 언제나 author='user' 로 기록합니다 — AI가 정리한 글이어도 사용자가 고쳐 저장하면 내 기록이 됩니다."""
     if request.method == 'PUT':
         denied = require_admin()
         if denied:
@@ -2512,16 +2571,36 @@ def api_day_note(day):
             note = str((request.get_json(silent=True) or {}).get('note') or '').strip()
             if len(note) > DAY_NOTE_MAX:
                 return jsonify({'error': f'기록은 {DAY_NOTE_MAX}자까지 쓸 수 있습니다'}), 400
+            now = datetime.now().isoformat(timespec='seconds')
+            old = conn.execute('SELECT note, author FROM day_notes WHERE date = ?', (day,)).fetchone()
+            old_note = old['note'] if old else None
+            old_author = (old['author'] or 'user') if old else None
             if note:
+                if old is None:
+                    # 새 기록
+                    _record_day_note_history(conn, day, author='user', action='created',
+                                             old_note=None, new_note=note, created_at=now)
+                elif old_note != note or old_author != 'user':
+                    # 내용이 바뀌었거나 AI 정리 글을 사용자가 자기 기록으로 바꿔 저장한 경우
+                    # (같은 내용을 그대로 다시 저장한 중복은 기록하지 않습니다)
+                    _record_day_note_history(conn, day, author='user', action='updated',
+                                             old_note=old_note, new_note=note, created_at=now)
                 conn.execute(
-                    """INSERT INTO day_notes (date, note, updated_at) VALUES (?, ?, ?)
-                       ON CONFLICT(date) DO UPDATE SET note = excluded.note, updated_at = excluded.updated_at""",
-                    (day, note, datetime.now().isoformat(timespec='seconds')))
+                    """INSERT INTO day_notes (date, note, updated_at, author) VALUES (?, ?, ?, 'user')
+                       ON CONFLICT(date) DO UPDATE SET note = excluded.note, updated_at = excluded.updated_at,
+                                                       author = 'user'""",
+                    (day, note, now))
             else:
+                if old is not None:
+                    _record_day_note_history(conn, day, author='user', action='deleted',
+                                             old_note=old_note, new_note=None, created_at=now)
                 conn.execute('DELETE FROM day_notes WHERE date = ?', (day,))
             conn.commit()
-        row = conn.execute('SELECT note, updated_at FROM day_notes WHERE date = ?', (day,)).fetchone()
-        return jsonify({'date': day, 'note': row['note'] if row else '', 'updated_at': row['updated_at'] if row else None})
+        row = conn.execute('SELECT note, updated_at, author FROM day_notes WHERE date = ?', (day,)).fetchone()
+        return jsonify({'date': day,
+                        'note': row['note'] if row else '',
+                        'updated_at': row['updated_at'] if row else None,
+                        'author': (row['author'] or 'user') if row else None})
     finally:
         conn.close()
 
