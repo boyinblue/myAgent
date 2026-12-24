@@ -67,6 +67,8 @@ myAgent/
 | `static/iphone_usb.js` | Settings 탭 iPhone USB 자동 복사 화면 (Porter 상태도 이 상태 JSON 을 읽습니다) |
 | `mails.py` | 메일 탭 API (`/api/mails`, 관리자 전용). Data 디스크 `Mails` 폴더의 `.eml` 을 색인·검색하고, 관리자가 메일을 삭제 |
 | `static/mails.js`·`mails.css` | 메일 탭 화면 |
+| `voice.py` | 🎙️ 아이폰 앱 녹음 업로드·음성 메모 API (`/api/voice/*`). 업로드는 Bearer 기기 토큰·로그인 사용자, 목록·재생·재전사·삭제는 관리자 전용 |
+| `static/voice_notes.js`·`voice_notes.css` | Settings 탭 🎙️ 음성 메모 카드 (목록·재생·전사 글·복사·재전사·삭제) |
 | `homepage.py`·`templates/homepage/` | `/homepage` 옛 제로보드 홈페이지 복원 |
 | `start.log` | 백그라운드 실행 시 시작 메시지, 서버 로그 및 오류 기록 |
 | `python.exe` | 일반 Python 실행 파일. 콘솔 창 표시 |
@@ -195,6 +197,24 @@ Data 디스크의 `Mails` 폴더(하위 폴더 포함)에 있는 `.eml` 을 폴�
   **이미지 표시** 를 눌러야 불러옵니다.
 - **삭제(관리자)**: 메일 상세의 `🗑️ 삭제` 는 확인을 거쳐 `DELETE /api/mails/<id>` 를 부릅니다. 그 메일과 내용이 같은 사본 `.eml` 파일을 모두 지우고
   색인에서 뺍니다. 지운 내용의 해시는 `mails.db` 의 `deleted_mails` 에 남겨, 폴더를 다시 훑어 파일이 다시 나타나도 목록에 되살아나지 않습니다.
+
+## 🎙️ 음성 메모 (관리자 전용)
+
+아이폰 `MyAgentPhotos` 앱의 녹음 탭·위젯이 `POST /api/voice/upload` 로 올린 녹음은
+`.runtime/voice_notes/YYYY-MM/voice_YYYYMMDD_HHMMSS_<id>.<ext>` 와 `index.json` 에 저장됩니다.
+**설정 → 🔐 관리자 전용 → 🎙️ 음성 메모** 타일을 누르면 목록(최신순)이 열리고, 항목마다
+녹음 시각·길이·용량·파일명, 전사 상태 배지(`전사 완료`/`전사 대기`/`전사 실패`),
+`<audio controls preload="metadata">` 재생기(`/api/voice/<id>/audio`, Range 지원), 전사 글(펼쳐 보기·📋 복사),
+`🔄 재전사`, `🗑️ 삭제` 가 있습니다. `🔄 새로고침` 으로 목록을 다시 읽습니다.
+
+- `/api/voice/list` · `/api/voice/<id>/audio` · `DELETE /api/voice/<id>` · `POST /api/voice/<id>/transcribe` 는
+  모두 관리자 전용입니다 — 비로그인은 401 `login_required`, 로그인한 비관리자는 403 `admin_required`.
+  비관리자 HTML 에는 타일·카드·`voice_notes.js`·`voice_notes.css` 가 렌더되지 않습니다.
+- 업로드 뒤 Whisper(`tools/photo_stt.py`) 전사는 백그라운드에서 시도되고, 실패해도 파일은 그대로 남습니다.
+  `🔄 재전사` 는 누른 녹음만 다시 전사하며(`POST .../transcribe`), 같은 녹음이 이미 전사 중이면 409 입니다.
+  전사 실패 시 이전 전사 글은 지우지 않고 남깁니다.
+- `🗑️ 삭제` 는 확인 창 뒤 녹음 파일·전사 글을 함께 지우며 되돌릴 수 없습니다.
+- 관리자 세션이 끝나면 화면이 목록·재생기를 비웁니다.
 
 ## 옛 홈페이지 (`/homepage`)
 

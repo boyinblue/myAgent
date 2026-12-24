@@ -5,8 +5,10 @@
 - 업로드 인증: Bearer PHONE_UPLOAD_TOKEN(아이폰 앱) 또는 로그인 세션(로컬 모드 포함), 없으면 401
 - multipart 저장: 확장자 검증·100MB 상한·빈 파일·원자적 쓰기(.part 잔여물 없음)·YYYY-MM 폴더
 - 같은 내용(SHA-256) 중복 업로드는 기존 항목을 돌려줌
-- 목록(GET /api/voice/list)·스트리밍(GET /api/voice/<id>/audio, Range 206)·삭제(DELETE, 관리자 전용)
+- 목록(GET /api/voice/list)·스트리밍(GET /api/voice/<id>/audio, Range 206)·삭제(DELETE)·
+  수동 재전사(POST /api/voice/<id>/transcribe)는 관리자 전용 — 비로그인 401 login_required, 비관리자 403 admin_required
 - Whisper(photo_stt) 백그라운드 전사: 성공 done/transcript, 실패 failed — 업로드 자체는 항상 200
+  · 수동 재전사는 사용자가 눌렀을 때만 돌고, 같은 녹음을 두 번 전사하면 409
 
 실행: python3 -m unittest discover -s web-dashboard/tests -v
 """
@@ -176,8 +178,15 @@ class VoiceApiTestCase(unittest.TestCase):
 
         resp = self.client.get("/api/voice/list")
         self.assertEqual(resp.status_code, 401)   # 로그인 관문
+        self.assertEqual(resp.get_json().get("code"), "login_required")
 
+        # 로그인한 비관리자 — 개인 녹음이라 목록은 관리자 전용입니다
         self.login(role="user")
+        resp = self.client.get("/api/voice/list")
+        self.assertEqual(resp.status_code, 403)
+        self.assertEqual((resp.get_json() or {}).get("code"), "admin_required")
+
+        self.login(role="admin", username="admin", user_id=1)
         resp = self.client.get("/api/voice/list")
         self.assertEqual(resp.status_code, 200)
         body = resp.get_json()
@@ -195,8 +204,14 @@ class VoiceApiTestCase(unittest.TestCase):
         entry = self.post_audio(content=b"0123456789", filename="clip.m4a", headers=self.bearer()).get_json()["entry"]
         resp = self.client.get(f"/api/voice/{entry['id']}/audio")
         self.assertEqual(resp.status_code, 401)   # 로그인 관문
+        self.assertEqual(resp.get_json().get("code"), "login_required")
 
         self.login(role="user")
+        resp = self.client.get(f"/api/voice/{entry['id']}/audio")
+        self.assertEqual(resp.status_code, 403)
+        self.assertEqual((resp.get_json() or {}).get("code"), "admin_required")
+
+        self.login(role="admin", username="admin", user_id=1)
         resp = self.client.get(f"/api/voice/{entry['id']}/audio")
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.data, b"0123456789")
@@ -214,21 +229,86 @@ class VoiceApiTestCase(unittest.TestCase):
     def test_delete_is_admin_only_and_removes_file(self):
         entry = self.post_audio(content=b"delete-me", filename="del.m4a", headers=self.bearer()).get_json()["entry"]
 
+        resp = self.client.delete(f"/api/voice/{entry['id']}")
+        self.assertEqual(resp.status_code, 401)   # 비로그인
+        self.assertEqual(resp.get_json().get("code"), "login_required")
+
         self.login(role="user")
         resp = self.client.delete(f"/api/voice/{entry['id']}")
         self.assertEqual(resp.status_code, 403)
         data = resp.get_json()
         self.assertEqual(data["code"], "admin_required")
         self.assertEqual(data["error"], ADMIN_ERROR)
+        self.login(role="admin", username="admin", user_id=1)
         self.assertEqual(self.client.get("/api/voice/list").get_json()["count"], 1)
 
-        self.login(role="admin", username="admin", user_id=1)
         resp = self.client.delete(f"/api/voice/{entry['id']}")
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(resp.get_json()["ok"])
         self.assertEqual(self.client.get("/api/voice/list").get_json()["count"], 0)
         self.assertEqual(list(self.voice_root.rglob("*.m4a")), [])
         self.assertEqual(self.client.delete(f"/api/voice/{entry['id']}").status_code, 404)
+
+    # ---- 수동 재전사 (관리자 전용) ----
+
+    def test_manual_transcribe_is_admin_only(self):
+        entry = self.post_audio(content=b"manual", filename="m.m4a", headers=self.bearer()).get_json()["entry"]
+        resp = self.client.post(f"/api/voice/{entry['id']}/transcribe")
+        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.get_json().get("code"), "login_required")
+
+        self.login(role="user")
+        resp = self.client.post(f"/api/voice/{entry['id']}/transcribe")
+        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(resp.get_json().get("code"), "admin_required")
+
+        self.login(role="admin", username="admin", user_id=1)
+        self.assertEqual(self.client.post("/api/voice/nope/transcribe").status_code, 404)
+
+    def test_manual_transcribe_runs_whisper_on_demand_and_blocks_duplicate_run(self):
+        import threading
+        entry = self.post_audio(content=b"manual-ok", filename="m.m4a", headers=self.bearer()).get_json()["entry"]
+        started, release = threading.Event(), threading.Event()
+        raw = "00:00:00.000 --> 00:00:02.000 다시 전사한 글"
+
+        def fake_transcribe(path):
+            started.set()
+            release.wait(3)
+            return "다시 전사한 글", raw
+
+        with mock.patch.object(voice, "transcribe_audio", side_effect=fake_transcribe):
+            try:
+                self.login(role="admin", username="admin", user_id=1)
+                resp = self.client.post(f"/api/voice/{entry['id']}/transcribe")
+                self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+                self.assertEqual(resp.get_json()["entry"]["stt_status"], "pending")
+                self.assertTrue(started.wait(2))
+                # 같은 녹음을 또 누르면 두 번 돌리지 않고 409
+                again = self.client.post(f"/api/voice/{entry['id']}/transcribe")
+                self.assertEqual(again.status_code, 409)
+                self.assertEqual(again.get_json().get("code"), "transcribe_running")
+            finally:
+                release.set()
+            done = self._wait_for_stt(entry["id"])
+        self.assertEqual(done["stt_status"], "done")
+        self.assertEqual(done["transcript"], "다시 전사한 글")
+        self.assertIsNone(done["stt_error"])
+
+    def test_manual_transcribe_failure_keeps_previous_transcript(self):
+        with mock.patch.object(voice, "transcribe_audio", return_value=("처음 전사", "")):
+            entry = self.post_audio(content=b"manual-fail", filename="m.m4a", headers=self.bearer()).get_json()["entry"]
+            # 첫 전사는 자동 전사가 꺼져 있으므로(_STT=0) 직접 한 번 돌립니다
+            self.login(role="admin", username="admin", user_id=1)
+            self.assertEqual(self.client.post(f"/api/voice/{entry['id']}/transcribe").status_code, 200)
+            first = self._wait_for_stt(entry["id"])
+        self.assertEqual((first["stt_status"], first["transcript"]), ("done", "처음 전사"))
+        with mock.patch.object(voice, "transcribe_audio", side_effect=RuntimeError("Whisper 꺼짐")):
+            resp = self.client.post(f"/api/voice/{entry['id']}/transcribe")
+            self.assertEqual(resp.status_code, 200)
+            failed = self._wait_for_stt(entry["id"])
+        self.assertEqual(failed["stt_status"], "failed")
+        self.assertIn("Whisper 꺼짐", failed["stt_error"])
+        self.assertEqual(failed["transcript"], "처음 전사")   # 실패해도 읽을 글이 남아 있습니다
 
     # ---- 백그라운드 Whisper 전사 ----
 
@@ -252,7 +332,7 @@ class VoiceApiTestCase(unittest.TestCase):
         self.assertEqual(done["transcript"], "안녕하세요 회의를 시작합니다")
         self.assertIsNone(done["stt_error"])
 
-        self.login(role="user")
+        self.login(role="admin", username="admin", user_id=1)
         listed = self.client.get("/api/voice/list").get_json()["items"][0]
         self.assertEqual(listed["transcript"], "안녕하세요 회의를 시작합니다")
 

@@ -12,9 +12,14 @@
 
 라우트
     POST   /api/voice/upload          (Bearer 기기 토큰 또는 로그인 사용자) multipart: file, title, duration_sec, recorded_at
-    GET    /api/voice/list            (로그인 사용자) 최근 녹음 목록
-    GET    /api/voice/<voice_id>/audio (로그인 사용자) 오디오 파일 스트리밍/재생 (Range 지원)
+    GET    /api/voice/list            (관리자) 최근 녹음 목록
+    GET    /api/voice/<voice_id>/audio (관리자) 오디오 파일 스트리밍/재생 (Range 지원)
     DELETE /api/voice/<voice_id>      (관리자) 녹음·파일 삭제
+    POST   /api/voice/<voice_id>/transcribe (관리자) 수동 재전사 — 누르면 Whisper 전사를 다시 돌립니다
+
+관리자 전용 라우트의 관문: 비로그인은 401 `login_required`, 로그인한 비관리자는 403 `admin_required`.
+음성 메모는 개인 녹음이므로 업로드(POST /api/voice/upload)만 기기 토큰·로그인 사용자에게 열어 두고,
+목록·재생·삭제·재전사는 모두 관리자만 씁니다.
 """
 
 import hashlib
@@ -40,11 +45,14 @@ CHUNK = 1 << 20
 MAX_TITLE_LEN = 200
 DEFAULT_LIST_LIMIT = 100
 MAX_LIST_LIMIT = 500
+LOGIN_REQUIRED_MESSAGE = "로그인이 필요합니다."
 ADMIN_REQUIRED_MESSAGE = "관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요."
+TRANSCRIBE_RUNNING_MESSAGE = "이미 전사 중입니다."
 
 bp = Blueprint("voice", __name__)
 _auth = {"is_authenticated": lambda: False, "is_admin": lambda: False}
 _lock = threading.RLock()
+_stt_running = set()   # 지금 전사 스레드가 도는 voice_id — 같은 녹음을 두 번 전사하지 않습니다
 
 _BAD_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 _SUBTITLE_LINE = re.compile(r"^\S+\s+-->\s+\S+\s+(.+)$")
@@ -82,12 +90,21 @@ def _is_admin():
         return False
 
 
-def _unauthorized():
-    return jsonify({"error": "Unauthorized"}), 403
+def _login_required():
+    return jsonify({"error": LOGIN_REQUIRED_MESSAGE, "code": "login_required"}), 401
 
 
 def _admin_required():
     return jsonify({"error": ADMIN_REQUIRED_MESSAGE, "code": "admin_required"}), 403
+
+
+def _require_admin():
+    """관리자 전용 관문 — 비로그인은 401 login_required, 로그인한 비관리자는 403 admin_required."""
+    if not _is_authenticated():
+        return _login_required()
+    if not _is_admin():
+        return _admin_required()
+    return None
 
 
 def _upload_deny():
@@ -244,13 +261,26 @@ def _stt_worker(voice_id, path):
     except Exception as exc:   # LLM 꺼짐·ffmpeg 오류 등 — 파일은 그대로 두고 실패만 기록
         _update_item(voice_id, stt_status="failed", stt_error=f"{type(exc).__name__}: {str(exc)[:300]}",
                      stt_at=_now_iso())
+    finally:
+        with _lock:
+            _stt_running.discard(voice_id)
+
+
+def _start_stt(voice_id, path):
+    """전사 스레드를 시작합니다. 같은 녹음을 이미 전사 중이면 False."""
+    with _lock:
+        if voice_id in _stt_running:
+            return False
+        _stt_running.add(voice_id)
+    thread = threading.Thread(target=_stt_worker, args=(voice_id, str(path)), name=f"voice-stt-{voice_id}", daemon=True)
+    thread.start()
+    return True
 
 
 def _schedule_stt(entry, path):
     if os.getenv("DASHBOARD_VOICE_STT", "1").strip() == "0":
         return
-    thread = threading.Thread(target=_stt_worker, args=(entry["id"], str(path)), name=f"voice-stt-{entry['id']}", daemon=True)
-    thread.start()
+    _start_stt(entry["id"], path)
 
 
 # ---------------------------------------------------------------- Flask 라우트
@@ -352,8 +382,9 @@ def api_voice_upload():
 
 @bp.route("/api/voice/list", methods=["GET"])
 def api_voice_list():
-    if not _is_authenticated():
-        return _unauthorized()
+    denied = _require_admin()
+    if denied:
+        return denied
     try:
         limit = int(request.args.get("limit") or DEFAULT_LIST_LIMIT)
     except (TypeError, ValueError):
@@ -368,8 +399,9 @@ def api_voice_list():
 
 @bp.route("/api/voice/<voice_id>/audio", methods=["GET"])
 def api_voice_audio(voice_id):
-    if not _is_authenticated():
-        return _unauthorized()
+    denied = _require_admin()
+    if denied:
+        return denied
     with _lock:
         entry = next((item for item in _read_items() if item.get("id") == voice_id), None)
     if entry is None:
@@ -381,10 +413,37 @@ def api_voice_audio(voice_id):
                      conditional=True, download_name=entry.get("filename"))
 
 
+@bp.route("/api/voice/<voice_id>/transcribe", methods=["POST"])
+def api_voice_transcribe(voice_id):
+    """수동 재전사 — 관리자가 버튼을 직접 눌렀을 때만 Whisper 전사를 다시 돌립니다.
+    응답 200: 전사를 시작(pending)했고, 같은 녹음이 이미 전사 중이면 409."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    with _lock:
+        entry = next((item for item in _read_items() if item.get("id") == voice_id), None)
+        running = voice_id in _stt_running
+    if entry is None:
+        return jsonify({"error": "녹음을 찾을 수 없습니다"}), 404
+    path = _file_path(entry)
+    if path is None or not path.is_file():
+        return jsonify({"error": "오디오 파일이 없습니다"}), 404
+    if running:
+        return jsonify({"error": TRANSCRIBE_RUNNING_MESSAGE, "code": "transcribe_running"}), 409
+    # 이전 전사 글이 있으면 새 전사가 끝날 때까지 그대로 둡니다 (실패해도 읽을 글이 남게)
+    updated = _update_item(voice_id, stt_status="pending", stt_error=None, stt_at=None)
+    if updated is None:
+        return jsonify({"error": "녹음을 찾을 수 없습니다"}), 404
+    if not _start_stt(voice_id, path):
+        return jsonify({"error": TRANSCRIBE_RUNNING_MESSAGE, "code": "transcribe_running"}), 409
+    return jsonify({"ok": True, "id": voice_id, "entry": public_view(updated)})
+
+
 @bp.route("/api/voice/<voice_id>", methods=["DELETE"])
 def api_voice_delete(voice_id):
-    if not _is_authenticated() or not _is_admin():
-        return _admin_required()
+    denied = _require_admin()
+    if denied:
+        return denied
     with _lock:
         items = _read_items()
         entry = next((item for item in items if item.get("id") == voice_id), None)

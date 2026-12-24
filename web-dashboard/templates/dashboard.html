@@ -3886,6 +3886,10 @@
                 <span class="settings-tile-icon" aria-hidden="true">📱</span>
                 <span class="settings-tile-label">iPhone USB 자동 복사</span>
               </button>
+              <button type="button" class="settings-tile" data-settings-target="settingsCardVoiceNotes" onclick="openSettingsDetail('settingsCardVoiceNotes')">
+                <span class="settings-tile-icon" aria-hidden="true">🎙️</span>
+                <span class="settings-tile-label">음성 메모</span>
+              </button>
             </div>
           </section>
           <section class="settings-group" aria-labelledby="settingsHomePhotoTitle">
@@ -4589,6 +4593,27 @@
               </div>
             </article>
 
+            <!-- 🎙️ 음성 메모: 아이폰 MyAgentPhotos 앱 녹음 탭에서 올라온 녹음 (.runtime/voice_notes/) — 재생·전사 글·삭제 (관리자 전용) -->
+            <article class="settings-card settings-card-wide" id="settingsCardVoiceNotes">
+              <header class="settings-card-head">
+                <span class="settings-card-icon" aria-hidden="true">🎙️</span>
+                <div class="settings-card-title">
+                  <h3>🎙️ 음성 메모</h3>
+                  <p>아이폰 MyAgentPhotos 앱의 녹음 탭에서 올라온 음성을 듣고 전사 글을 확인합니다. 삭제한 녹음은 되돌릴 수 없습니다.</p>
+                </div>
+              </header>
+              <div class="settings-card-body">
+                <div class="voice-panel" id="voiceNotesPanel">
+                  <div class="voice-toolbar">
+                    <span class="voice-count" id="voiceCount" role="status"></span>
+                    <button type="button" id="voiceRefreshBtn" class="voice-btn">🔄 새로고침</button>
+                  </div>
+                  <div id="voiceNoteList" class="voice-list"></div>
+                  <div id="voiceNoteStatus" class="voice-note-status" role="status"></div>
+                </div>
+              </div>
+            </article>
+
           </div>
         </section>
 
@@ -5217,6 +5242,7 @@
       requestAnimationFrame(() => { if (piMetricsData) drawPiMetricsChartsIfVisible(); else loadPiMetrics(); });
     }
     if (cardId === 'settingsCardPlugins') loadPluginHubStatus();
+    if (cardId === 'settingsCardVoiceNotes' && window.voiceNotesPanel) window.voiceNotesPanel.load();   // 🎙️ 음성 메모 (관리자 전용)
     return true;
   }
 
@@ -9323,6 +9349,7 @@
     resetMissingHasFilter();   // 🔌 로컬에 없는 파일(Disconnected) 조건도 같이 풉니다
     photoState.adminStaleRender = true;
     if (window.mailsTab) window.mailsTab.clear();   // 📧 개인 메일도 화면에 남기지 않습니다
+    if (window.voiceNotesPanel) window.voiceNotesPanel.clear();   // 🎙️ 개인 음성 메모도 화면에 남기지 않습니다
     clearDayMails();
     closePhotoViewer();
     closeServiceLog();
@@ -17707,6 +17734,8 @@
 {% if is_admin_user %}
 <link rel="stylesheet" href="{{ url_for('static', filename='mails.css') }}">
 <script src="{{ url_for('static', filename='mails.js') }}"></script>
+<link rel="stylesheet" href="{{ url_for('static', filename='voice_notes.css') }}">
+<script src="{{ url_for('static', filename='voice_notes.js') }}"></script>
 {% endif %}
 <script>showTabFromUrl();  // history.js·backup.js 가 준비된 뒤에 주소의 탭을 엽니다</script>
 {% if is_admin_user %}
