@@ -38,6 +38,7 @@ import photo_stt
 import photo_dedupe
 import photo_date_tags as pdt
 import photo_index as pix
+import photo_system_tags as pst
 
 try:   # 살짝 잘린 사진 파일도 열 수 있게 (기본 Pillow 는 OSError: image file is truncated)
     from PIL import ImageFile as _PILImageFile
@@ -121,6 +122,11 @@ MISSING_FILTER_VALUES = ("missing", "disconnected")
 # ⚠️ 미리보기 없음 · 손상 사진: 인덱서가 파일을 읽지 못해 photos.error 에 실패 사유를 남긴 사진
 # (NULL · 빈 문자열 · 공백만 있는 값은 오류가 없는 것으로 봅니다 — SQLite TRIM 은 기본으로 스페이스만 지우므로 탭·줄바뀜도 포함)
 ERROR_PHOTO_SQL = "TRIM(COALESCE(p.error, ''), ' ' || char(9) || char(13) || char(10)) != ''"
+# 🏷️ 파일손상 정형 태그 — photos.error 가 있는 사진은 자동으로 붙고(source='system'), 수동으로 붙인 사진도
+# 조건 필터(has=error)와 facets.error_count 에 함께 포함합니다. '손상' AI 태그는 여기 포함하지 않습니다!
+_DAMAGED_TAG_IN = pst.sql_in_list(pst.tag_variants(pst.TAG_DAMAGED))
+DAMAGED_PHOTO_SQL = (f"({ERROR_PHOTO_SQL} OR EXISTS (SELECT 1 FROM photo_tags dtag WHERE dtag.sha256 = p.sha256 "
+                     f"AND dtag.tag IN ({_DAMAGED_TAG_IN})))")
 ROTATION_SQL = "COALESCE((SELECT fl.rotation FROM photo_flags fl WHERE fl.sha256 = p.sha256), 0)"
 SIMILAR_FILTER_DISTANCE = 6   # '비슷한 사진 있음' 필터 기준 (비슷한 사진 화면의 기본값과 같음)
 # 최근 업데이트: 파일이 외장하드에 들어오거나 옮겨지거나 이름이 바뀐 때 (파일 ctime) 가 최근인 것부터
@@ -562,14 +568,22 @@ def _filters(ignore_year=False, conn=None, cfg=None, ignore_month=False):
         params += [f"%{a['q']}%"] * 9
     if a.get("tag"):
         # 태그 필터: 보통 소문자로 저장된 태그를 커버링 인덱스에서 바로 뽑습니다.
+        # 정형 시스템 태그는 정식 이름과 별칭(예: '라벨링금지' → '인물라벨링금지')을 모두 같은 태그로 봅니다.
         # 사람 이름 태그(source='face', 예: 'Person A')는 대소문자가 그대로 저장되므로 LOWER 로도 찾고,
         # 같은 이름의 등록 인물(face) 사진도 함께 찾습니다 (사진 뷰어의 인물 이름 클릭 → 인물 태그 보기).
-        tag_l = a["tag"].strip().lower()
-        where.append("(p.sha256 IN (SELECT sha256 FROM photo_tags WHERE tag = ?)"
-                     " OR p.sha256 IN (SELECT sha256 FROM photo_tags WHERE LOWER(tag) = ?)"
+        raw_tag = a["tag"].strip()
+        if pst.is_system_tag(raw_tag):
+            variants = pst.tag_variants_lower(raw_tag)
+            tag_l = pst.normalize_tag(raw_tag).lower()
+        else:
+            variants = (pst.clean_tag(raw_tag),)
+            tag_l = raw_tag.lower()
+        vmarks = ",".join("?" * len(variants))
+        where.append(f"(p.sha256 IN (SELECT sha256 FROM photo_tags WHERE tag = ?)"
+                     f" OR p.sha256 IN (SELECT sha256 FROM photo_tags WHERE LOWER(tag) IN ({vmarks}))"
                      " OR p.sha256 IN (SELECT pf2.sha256 FROM photo_faces pf2 JOIN people pe ON pe.id = pf2.person_id"
                      " WHERE LOWER(pe.name) = ? AND COALESCE(pf2.ignored, 0) = 0 AND pe.no_label = 0))")
-        params += [tag_l, tag_l, tag_l]
+        params += [tag_l, *variants, tag_l]
     # 날짜 범위 (YYYY-MM-DD). 촬영일이 없으면 파일 이름·수정일로 짐작한 날짜로 찾습니다.
     for key, op in (("from", ">="), ("to", "<=")):
         v = (a.get(key) or "").strip()
@@ -627,8 +641,8 @@ def _filters(ignore_year=False, conn=None, cfg=None, ignore_month=False):
         elif cond == "hidden":
             where.append(HIDDEN_SQL)      # 권한(관리자)은 api_photos·api_photo_neighbors·api_photo_geo·api_photo_days 가 먼저 확인합니다
         elif cond == "error":
-            # ⚠️ 미리보기 없음 · 손상: 이미지·동영상을 읽지 못한 사진 (photos.error 에 사유가 있음)
-            where.append(ERROR_PHOTO_SQL)
+            # ⚠️ 미리보기 없음 · 손상: 이미지·동영상을 읽지 못한 사진 (photos.error) + 수동 '파일손상' 태그 사진
+            where.append(DAMAGED_PHOTO_SQL)
         elif cond == "missing":
             # 사라진 파일 행(missing = 1)이 있거나, 매체가 연결 해제되어 지금 원본을 열 수 없는 사진
             if unmounted_clause:
@@ -1053,7 +1067,7 @@ def _facets_heavy(conn):
                    SUM(CASE WHEN p.media_type = 'video' THEN 1 ELSE 0 END) AS videos,
                    SUM(CASE WHEN EXISTS (SELECT 1 FROM photo_ai ai WHERE ai.sha256 = p.sha256 AND ai.caption IS NOT NULL)
                             THEN 1 ELSE 0 END) AS ai_analyzed,
-                   SUM(CASE WHEN {ERROR_PHOTO_SQL} THEN 1 ELSE 0 END) AS error_count
+                   SUM(CASE WHEN {DAMAGED_PHOTO_SQL} THEN 1 ELSE 0 END) AS error_count
             {base}""").fetchone()
     return {
         "total": counts["total"] or 0,
@@ -1796,6 +1810,8 @@ def api_photo_detail(photo_id):
         # 일반 태그인지 구분해 올바르게 처리(face 는 얼굴 연결을 미분류로 되돌림)하도록 내려 줍니다.
         detail["tag_items"] = [{"tag": t["tag"], "source": t["source"] or "ai"} for t in conn.execute(
             "SELECT tag, source FROM photo_tags WHERE sha256 = ? ORDER BY rowid", (row["sha256"],))]
+        # 🏷️ 정형 시스템 태그 3종(파일손상·AI생성·인물라벨링금지) 상태 — 뷰어의 원클릭 토글 칩
+        detail["system_tags"] = pst.tag_state_for_photo(conn, row["sha256"])
         detail.update(_user_notes(conn, row["sha256"]))
         # 사진 제목: 사람이 직접 붙인 제목(user_title) → 설명·폴더·태그 기본 제목 → 파일 이름
         title_row = conn.execute("SELECT user_title FROM photo_flags WHERE sha256 = ?", (row["sha256"],)).fetchone()
@@ -3740,13 +3756,15 @@ def _user_notes(conn, sha256):
 
 
 def _clean_tags(raw):
-    """["#여행", "부산 , 바다"] → ["여행", "부산", "바다"]: 쉼표로 나누고 앞의 #·공백 제거, 소문자, 중복 제거."""
+    """["#여행", "부산 , 바다"] → ["여행", "부산", "바다"]: 쉼표로 나누고 앞의 #·공백 제거, 소문자, 중복 제거.
+    정형 시스템 태그(파일손상·AI생성·인물라벨링금지)는 별칭까지 정식 이름으로 통일합니다
+    (예: 'ai생성' · 'AI 생성' → 'AI생성', '라벨링금지' → '인물라벨링금지', '파일 손상' → '파일손상')."""
     out = []
     for item in raw if isinstance(raw, list) else [raw]:
         if not isinstance(item, (str, int, float)) and item is not None:
             continue   # 객체·배열 같은 잘못된 항목은 건너뜁니다 (500 금지)
         for t in str(item or "").split(","):
-            t = " ".join(t.strip().lstrip("#").split()).lower()[:TAG_MAX]
+            t = pst.normalize_tag(t)[:TAG_MAX]
             if t and t not in out:
                 out.append(t)
     return out[:TAGS_MAX]
@@ -3778,12 +3796,33 @@ def _clean_links(raw):
 
 
 def _sync_no_label_tag(conn, shas, added=(), removed=()):
-    """'라벨링금지' 태그가 새로 붙거나 떼진 사진의 얼굴 상태를 맞춥니다 (tools/photo_faces.py).
+    """'인물라벨링금지' 태그(예전 이름 '라벨링금지' 포함)가 새로 붙거나 떼진 사진의 얼굴 상태를 맞춥니다 (tools/photo_faces.py).
     태그가 붙으면 이름 없는 얼굴을 미분류 그룹에서 빼고, 떼지면 그대로 둬서 다음 묶기·스캔에 다시 들어오게 합니다."""
     if not any(pf.is_no_label_tag(t) for t in list(added or []) + list(removed or [])):
         return
     for sha in shas or []:
         pf.sync_photo_label_tag(conn, sha)
+
+
+def _tag_match_variants(tags):
+    """태그 목록(정규화 후)에서 DB 에 있을 수 있는 표기 목록을 모음 — 정형 태그는 별칭 행까지 함께 다룹니다."""
+    out = []
+    for t in tags or []:
+        for v in pst.tag_variants(t):
+            if v and v not in out:
+                out.append(v)
+    return out
+
+
+def _photo_tag_snapshot(conn, sha):
+    """사진 뷰어가 시스템 태그 칩을 제자리에서 다시 그릴 때 쓰는 태그 상태."""
+    user_tags = [r[0] for r in conn.execute(
+        "SELECT tag FROM photo_tags WHERE sha256 = ? AND source = 'user' ORDER BY rowid", (sha,))]
+    ai_tags = [r[0] for r in conn.execute(
+        "SELECT tag FROM photo_tags WHERE sha256 = ? AND source = 'ai' ORDER BY rowid", (sha,))]
+    ai_tags = [t for t in ai_tags if t not in user_tags]
+    return {"user_tags": user_tags, "ai_tags": ai_tags,
+            "system_tags": pst.tag_state_for_photo(conn, sha)}
 
 
 @bp.route("/api/photos/<int:photo_id>/notes", methods=["PUT"])
@@ -3824,8 +3863,11 @@ def api_photo_notes(photo_id):
                    ON CONFLICT(sha256) DO UPDATE SET note = excluded.note, updated_at = excluded.updated_at""",
                 (sha, note or None, now))
             # AI 가 붙인 같은 태그도 지우고 다시 넣어, 내 태그로 바꾸면서 입력한 순서를 지킵니다
-            conn.execute(f"DELETE FROM photo_tags WHERE sha256 = ? AND (source = 'user' OR tag IN ({','.join('?' * len(tags))}))",
-                         (sha, *tags))
+            # 정형 시스템 태그는 예전 별칭 행까지 함께 지워 정식 이름 하나로 정리합니다
+            del_variants = _tag_match_variants(tags)
+            marks = ",".join("?" * len(del_variants)) if del_variants else "NULL"
+            conn.execute(f"DELETE FROM photo_tags WHERE sha256 = ? AND (source = 'user' OR tag IN ({marks}))",
+                         (sha, *del_variants))
             conn.executemany("INSERT INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'user')", [(sha, t) for t in tags])
             _sync_no_label_tag(conn, [sha], added_tags, removed_tags)
             conn.execute("DELETE FROM photo_links WHERE sha256 = ?", (sha,))
@@ -3851,6 +3893,63 @@ def api_photo_notes(photo_id):
         with_db_retry(conn, write_notes, immediate=True)
         _invalidate_caches()
         return jsonify({"success": True, **_user_notes(conn, sha)})
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/<int:photo_id>/system-tag", methods=["POST"])
+def api_photo_system_tag(photo_id):
+    """🏷️ 정형 시스템 태그 원클릭 토글 (관리자) — 사진 상세 뷰어의 칩이 부릅니다.
+    body: {tag: '파일손상'|'AI생성'|'인물라벨링금지' (별칭 허용: '파일 손상'·'ai생성'·'라벨링금지' ...), enabled: true|false}
+    - 파일손상: 켜면 태그(source='user' 수동 표시) 부여·끄면 정식/별칭 행 모두 제거 (photos.error 자체는 건드리지 않음)
+    - AI생성: 정식 이름 'AI생성' 하나로 부여·제거
+    - 인물라벨링금지: tools/photo_faces.block_photo_labeling/unblock_photo_labeling 와 똑같이
+      태그 부여 + 이름 없는 얼굴을 미분류 그룹에서 빼기(히스토리 기록 포함).
+    응답: {ok, success, photo_id, sha256, tag, on, system_tags, user_tags, ai_tags, ...}"""
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = _json_object()
+    raw_tag = body.get("tag")
+    if not raw_tag or not pst.is_system_tag(raw_tag):
+        return jsonify({"error": "파일손상 · AI생성 · 인물라벨링금지 중 하나만 바꿀 수 있습니다"}), 400
+    if "enabled" not in body:
+        return jsonify({"error": "enabled 값을 보내 주세요 (true/false)"}), 400
+    enabled = body.get("enabled")
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() in ("1", "true", "yes", "on")
+    enabled = bool(enabled)
+    tag = pst.normalize_tag(raw_tag)
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        row = _get_visible_photo(conn, photo_id, allow_sensitive=True)
+        if row is None:
+            return jsonify({"error": "not found"}), 404
+        sha = row["sha256"]
+        extra = {}
+        if tag == pst.TAG_NO_FACE_LABEL:
+            if enabled:
+                res = pf.block_photo_labeling(conn, sha)
+            else:
+                res = pf.unblock_photo_labeling(conn, sha)
+            extra = {k: res[k] for k in ("blocked", "cleared", "face_count", "labeled_count",
+                                         "unassigned_count", "tag_removed") if k in res}
+        else:
+            def write_system_tag():
+                res = pst.set_system_tag(conn, sha, tag, enabled)
+                detail = f"{'추가' if enabled else '삭제'} #{tag} (정형 시스템 태그)"
+                pix.record_photo_history(conn, photo_id, "tag_updated", actor="관리자", detail=detail)
+                conn.commit()
+                return res
+            with_db_retry(conn, write_system_tag, immediate=True)
+        _invalidate_caches()
+        snap = _photo_tag_snapshot(conn, sha)
+        return jsonify({"ok": True, "success": True, "photo_id": int(photo_id), "sha256": sha,
+                        "tag": tag, "on": enabled, **extra, **snap})
+    except sqlite3.OperationalError as exc:
+        return _db_busy_response(exc)
     finally:
         conn.close()
 
@@ -4321,10 +4420,20 @@ def api_photo_bulk_tags():
         target_ids = _history_ids_for_shas(conn, shas)
 
         def write_bulk_tags():
+            # 정형 시스템 태그는 예전 별칭 행(예: '라벨링금지' · 'ai생성')을 정식 이름으로 흡수합니다
+            add_legacy = [v for t in add for v in pst.tag_variants(t) if v != t]
+            remove_variants = _tag_match_variants(remove)
+            if add_legacy:
+                amarks = ",".join("?" * len(add_legacy))
+                for s in shas:
+                    conn.execute(f"DELETE FROM photo_tags WHERE sha256 = ? AND tag IN ({amarks})", (s, *add_legacy))
             conn.executemany("""INSERT INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'user')
                                 ON CONFLICT(sha256, tag) DO UPDATE SET source = 'user'""",
                              [(s, t) for s in shas for t in add])
-            conn.executemany("DELETE FROM photo_tags WHERE sha256 = ? AND tag = ?", [(s, t) for s in shas for t in remove])
+            if remove_variants:
+                rmarks = ",".join("?" * len(remove_variants))
+                conn.executemany(f"DELETE FROM photo_tags WHERE sha256 = ? AND tag IN ({rmarks})",
+                                 [(s, *remove_variants) for s in shas])
             _sync_no_label_tag(conn, shas, add, remove)
             parts = []
             if add:

@@ -55,6 +55,7 @@ from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import photo_index as pix  # noqa: E402
+import photo_system_tags as pst  # noqa: E402  정형 시스템 태그(파일손상·AI생성·인물라벨링금지)
 import staff_hold  # noqa: E402  사무실 일시 정지·퇴근
 import wol  # noqa: E402  PC Wake-on-LAN (config.json llm_wol)
 import llm_health  # noqa: E402  LLM 서버 마지막 성공·끊김 기록
@@ -424,7 +425,9 @@ def _clean_tag(t):
         return None
     t = re.sub(r"\s+", " ", t.strip().lstrip("#").strip(" .\"'")).lower()
     t = TAG_SYNONYM_MAP.get(t, t)
-    if not t or len(t) > MAX_TAG_LEN or t in TAG_STOPWORDS or _COLOR_TAG.match(t):
+    # 정형 시스템 태그는 정식 이름(AI생성 등)으로 통일합니다
+    t = pst.normalize_tag(t)
+    if not t or len(t) > MAX_TAG_LEN or t.lower() in TAG_STOPWORDS or _COLOR_TAG.match(t):
         return None
     return t
 
@@ -1064,7 +1067,7 @@ def _save_result_body(conn, sha256, model, result=None, error=None, photo_id=Non
         tags = pix.with_pokemon_go_tag(tags, evidence)
         conn.execute("DELETE FROM photo_tags WHERE sha256 = ? AND source = 'ai'", (sha256,))
         conn.executemany("INSERT OR IGNORE INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'ai')",
-                         [(sha256, t) for t in tags])
+                         [(sha256, pst.normalize_tag(t)) for t in tags if pst.normalize_tag(t)])
         # 나체 사진으로 나오면 민감 사진으로 표시해 목록·썸네일에서 숨깁니다 (관리자 2차 비밀번호로만 보임).
         # 민감 표시를 붙이는 것만 자동으로 합니다 — 1 → 0 으로 자동으로 푸는 일은 하지 않습니다.
         # 사람이 안 찍혔다고 AI 가 본 민감 사진은 대시보드 🛠 사진 관리 → 🛡️ 민감 사진 검토에 추천으로 올라가고,
@@ -1597,7 +1600,7 @@ def cmd_retag(conn, cfg):
         if new != old:
             conn.execute("DELETE FROM photo_tags WHERE sha256 = ? AND source = 'ai'", (r["sha256"],))
             conn.executemany("INSERT OR IGNORE INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'ai')",
-                             [(r["sha256"], t) for t in new])
+                             [(r["sha256"], pst.normalize_tag(t)) for t in new if pst.normalize_tag(t)])
             changed += 1
     conn.commit()
     after = conn.execute("SELECT COUNT(DISTINCT tag) FROM photo_tags WHERE source = 'ai'").fetchone()[0]

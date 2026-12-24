@@ -1192,6 +1192,18 @@
     .photo-viewer-image img { width: 100%; height: 100%; object-fit: contain; }
     /* ⚠️ 미리보기 없음 · 손상 사진 안내줄 (사진 뷰어) — 라이트·다크 테마 색 토큰 사용 */
     .photo-error-notice { margin: 0 0 10px; padding: 8px 10px; border: 1px solid var(--danger-border); border-radius: 8px; background: var(--danger-soft); color: var(--danger); font-size: 12px; line-height: 1.45; word-break: break-word; }
+    /* 🏷️ 정형 시스템 태그 3종(파일손상·AI생성·인물라벨링금지) — 사진 뷰어 원클릭 토글 칩. 라이트·다크 테마 토큰만 사용 */
+    .photo-system-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 10px; }
+    .photo-system-tags-label { font-size: 11px; font-weight: 600; color: var(--text-muted); margin-right: 2px; }
+    .system-tag-chip, .photo-viewer-info button.system-tag-chip { display: inline-flex; align-items: center; gap: 4px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border-strong); background: var(--bg-surface); color: var(--text-muted); font: inherit; font-size: 12px; font-weight: 600; line-height: 1.3; cursor: pointer; opacity: 0.72; }
+    .photo-viewer-info button.system-tag-chip:hover { border-color: var(--accent-border); color: var(--text); opacity: 1; }
+    .system-tag-chip:disabled { opacity: 0.45; cursor: not-allowed; }
+    .system-tag-chip.is-on { opacity: 1; }
+    .system-tag-chip[data-tag="파일손상"].is-on { background: var(--danger-soft); border-color: var(--danger-border); color: var(--danger); }
+    .system-tag-chip[data-tag="AI생성"].is-on { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
+    .system-tag-chip[data-tag="인물라벨링금지"].is-on { background: var(--warning-soft); border-color: var(--warning-border); color: var(--warning-text); }
+    span.system-tag-chip { cursor: default; }
+    .photo-tag.system { background: var(--warning-soft); color: var(--warning-text); }
     /* 사진 뷰어에서 미리보기를 불러오지 못했을 때 사진 자리에 보여 주는 안내 */
     .photo-viewer-noimg { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; z-index: 0; color: #cbd5e1; font-size: 14px; text-align: center; padding: 12px; pointer-events: none; }
     .photo-viewer-noimg[hidden] { display: none; }
@@ -3644,7 +3656,7 @@
               <button type="button" id="facePreviewMoveBtn" onclick="facePreviewMove()">이동</button>
             </div>
             <button type="button" id="facePreviewIgnoreBtn" class="face-preview-ignore" onclick="facePreviewIgnore()" title="얼굴이 아니라고 무시합니다. 목록·통계에서 빠지고 다시 스캔해도 같은 자리는 나타나지 않습니다">🚫 얼굴 아님 (무시)</button>
-            {% if is_admin_user %}<button type="button" id="facePreviewPhotoNoLabelBtn" class="face-preview-photo-nolabel" onclick="facePreviewPhotoNoLabel()" title="이 사진 전체를 라벨링 대상에서 뺍니다. 사진에 '라벨링금지' 태그가 붙고 이 사진의 얼굴이 그룹·인물 목록에서 빠집니다">🚫 이 사진 라벨링 안 함</button>{% endif %}
+            {% if is_admin_user %}<button type="button" id="facePreviewPhotoNoLabelBtn" class="face-preview-photo-nolabel" onclick="facePreviewPhotoNoLabel()" title="이 사진 전체를 라벨링 대상에서 뺍니다. 사진에 '인물라벨링금지' 태그가 붙고 이 사진의 얼굴이 그룹·인물 목록에서 빠집니다">🚫 이 사진 라벨링 안 함</button>{% endif %}
             <span class="face-preview-status" id="facePreviewStatus" role="status" aria-live="polite"></span>
           </div>
           <div class="face-preview-actions">
@@ -11316,6 +11328,73 @@
     return `<div class="photo-error-notice" id="photoViewerErrorNotice" title="${escapeHtml(err)}">⚠️ 미리보기 없음 · 손상된 사진 — ${escapeHtml(err)}</div>`;
   }
 
+  // ---------------- 🏷️ 정형 시스템 태그 3종(파일손상·AI생성·인물라벨링금지) — 사진 뷰어 원클릭 토글 칩 ----------------
+  const SYSTEM_TAG_NAMES = ['파일손상', 'AI생성', '인물라벨링금지'];
+  const SYSTEM_TAG_META = {
+    damaged: { icon: '⚠️', hint: '파일을 읽지 못한 사진 — photos.error 와 자동 동기화됩니다' },
+    ai_generated: { icon: '🤖', hint: 'AI 로 만든 이미지·동영상입니다' },
+    no_face_label: { icon: '🚫', hint: '이 사진의 얼굴을 인물 라벨링 대상에서 뺍니다' },
+  };
+
+  function isSystemTagName(tag) {
+    return SYSTEM_TAG_NAMES.indexOf(String(tag || '')) !== -1;
+  }
+
+  // 관리자는 켜짐/꺼짐 3종 칩을 눌러 바로 토글하고, 일반 사용자는 켜져 있는 시스템 태그만 읽기 전용으로 봅니다
+  function photoSystemTagsHtml(d) {
+    const items = (d && Array.isArray(d.system_tags)) ? d.system_tags : [];
+    if (!items.length) return '';
+    const admin = !!photoState.admin;
+    const chips = items.map((it) => {
+      const meta = SYSTEM_TAG_META[it.key] || { icon: '🏷', hint: '' };
+      const tag = String(it.tag || '');
+      const on = !!it.on;
+      if (!admin) {
+        return on ? `<span class="system-tag-chip is-on" data-tag="${escapeHtml(tag)}" title="${escapeHtml(meta.hint)}">${meta.icon} ${escapeHtml(tag)}</span>` : '';
+      }
+      const pressed = on ? 'true' : 'false';
+      return `<button type="button" class="system-tag-chip${on ? ' is-on' : ''}" data-tag="${escapeHtml(tag)}" aria-pressed="${pressed}" onclick="toggleViewerSystemTag(this)" title="${escapeHtml(meta.hint)} — ${on ? '눌러서 끄기' : '눌러서 켜기'}">${meta.icon} ${escapeHtml(tag)}</button>`;
+    }).join('');
+    if (!chips) return '';
+    return `<div class="photo-system-tags" id="photoSystemTagsBox" role="group" aria-label="정형 시스템 태그"><span class="photo-system-tags-label">시스템 태그</span>${chips}</div>`;
+  }
+
+  function applyViewerSystemTags(data, id) {
+    if (!photoState.viewerDetail || photoState.viewerDetail.id !== id) return;
+    if (Array.isArray(data.system_tags)) photoState.viewerDetail.system_tags = data.system_tags;
+    if (Array.isArray(data.user_tags)) photoState.viewerNotes = Object.assign({}, photoState.viewerNotes, { user_tags: data.user_tags });
+    if (Array.isArray(data.ai_tags) && photoState.viewerAi) photoState.viewerAi = Object.assign({}, photoState.viewerAi, { tags: data.ai_tags });
+    const sysBox = document.getElementById('photoSystemTagsBox');
+    if (sysBox) sysBox.outerHTML = photoSystemTagsHtml(photoState.viewerDetail);
+    const notesBox = document.getElementById('photoNotesBox');
+    if (notesBox && photoState.viewerNotes) notesBox.outerHTML = photoNotesHtml(photoState.viewerNotes);
+    const aiBox = document.getElementById('photoAiBox');
+    if (aiBox && photoState.viewerAi) aiBox.outerHTML = photoAiHtml({ id, ai: photoState.viewerAi, media_type: photoState.viewerDetail.media_type });
+    if (data.tag === '인물라벨링금지') loadViewerFaces(id, photoState.viewerToken);
+    if (typeof refreshViewerHistory === 'function') refreshViewerHistory(id);
+    photoState.tags = null;
+  }
+
+  async function toggleViewerSystemTag(btn) {
+    const id = photoState.viewerId;
+    const tag = btn && btn.dataset ? String(btn.dataset.tag || '') : '';
+    if (!id || !tag) return;
+    if (!(await ensurePhotoAdmin('시스템 태그를 바꾸려면 관리자 로그인이 필요합니다.'))) return;
+    const on = btn.getAttribute('aria-pressed') !== 'true';
+    btn.disabled = true;
+    try {
+      const { resp, data } = await adminSend(`/api/photos/${id}/system-tag`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tag, enabled: on }),
+      }, '시스템 태그를 바꾸려면 관리자 로그인이 필요합니다.');
+      if (!resp.ok) throw new Error(data.error || resp.status);
+      applyViewerSystemTags(data || {}, id);
+    } catch (e) {
+      btn.disabled = false;
+      alert('❌ 시스템 태그를 바꾸지 못했습니다: ' + (e && e.message ? e.message : e));
+    }
+  }
+
   // ---------------- 🔌 사라진 파일(Disconnected) 안내 · DB 정리 (사진 뷰어 · 관리자) ----------------
   function photoMissingNoticeHtml(d) {
     const files = d.files || [];
@@ -11983,7 +12062,7 @@
     photoState.viewerTakenAt = d.taken_at || '';
     showViewerVideo(d);
     showViewerAnimation(d);
-    info.innerHTML = actions + photoErrorNoticeHtml(d) + photoMissingNoticeHtml(d) + photoTitleRowHtml(d) + photoEnhanceHtml(d) + photoNotesHtml(photoState.viewerNotes) + photoFacesBoxHtml(d) + photoAiHtml(d) + photoSubtitleHtml(d) + `<dl>
+    info.innerHTML = actions + photoErrorNoticeHtml(d) + photoSystemTagsHtml(d) + photoMissingNoticeHtml(d) + photoTitleRowHtml(d) + photoEnhanceHtml(d) + photoNotesHtml(photoState.viewerNotes) + photoFacesBoxHtml(d) + photoAiHtml(d) + photoSubtitleHtml(d) + `<dl>
       ${takenAtRowHtml(d.id)}${d.media_type === 'video' ? row('길이', formatDuration(d.duration)) + row('코덱', d.video_codec) : ''}${row('크기', d.width && `${d.width} × ${d.height}`)}${row('파일 크기', d.size_bytes && `${(d.size_bytes / 1e6).toFixed(2)}MB`)}
       ${row('형식', d.format)}${cameraRow}${row('렌즈', d.lens_model)}
       ${row('노출', [d.exposure_time && d.exposure_time + 's', d.f_number && 'f/' + d.f_number, d.iso && 'ISO ' + d.iso, d.focal_length && d.focal_length + 'mm'].filter(Boolean).join(' · '))}
@@ -12147,12 +12226,13 @@
   function viewerTagChipHtml(tag, source) {
     const src = source || 'ai';
     const cls = 'photo-tag' + (src === 'user' ? ' user' : src === 'face' ? ' face' : '');
+    const tagCls = cls + (src === 'system' ? ' system' : '');
     const safe = escapeHtml(tag);
     // 인물 라벨 태그(source='face')는 마우스·포커스를 올리면 사진 속 그 인물의 얼굴 박스를 강조합니다
     const faceHover = src === 'face'
       ? ` data-face-name="${safe}" onmouseenter="highlightViewerFaceChip(this)" onmouseleave="clearViewerFaceHighlight()" onfocus="highlightViewerFaceChip(this)" onblur="clearViewerFaceHighlight()"`
       : '';
-    const label = `<button type="button" class="${cls}" data-tag="${encodeURIComponent(tag)}"${faceHover} onclick="openPhotoTag(decodeURIComponent(this.dataset.tag))">${src === 'face' ? '👤 ' : '#'}${safe}</button>`;
+    const label = `<button type="button" class="${tagCls}" data-tag="${encodeURIComponent(tag)}"${faceHover} onclick="openPhotoTag(decodeURIComponent(this.dataset.tag))">${src === 'face' ? '👤 ' : '#'}${safe}</button>`;
     if (!photoState.admin) return label;
     const title = src === 'face'
       ? '인물 태그 빼기 — 이 사진에서 이 이름의 얼굴을 미분류로 되돌립니다'
@@ -12162,7 +12242,9 @@
   }
 
   function photoNotesHtml(n) {
-    const tags = n.user_tags.map((t) => viewerTagChipHtml(t, 'user')).join('');
+    // 정형 시스템 태그 3종은 위의 시스템 태그 칩 줄에서 보여 주므로 여기서는 뺍니다 (편집 입력값에는 그대로 남습니다)
+    const visibleTags = (n.user_tags || []).filter((t) => !isSystemTagName(t));
+    const tags = visibleTags.map((t) => viewerTagChipHtml(t, 'user')).join('');
     const links = n.links.map((l) => `<li>🔗 <a href="${escapeHtml(l.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(l.title || l.url)}</a></li>`).join('');
     const empty = !n.note && !tags && !links;
     return `<div class="photo-notes" id="photoNotesBox">
@@ -12262,7 +12344,7 @@
   // busy: 분석 중인 엔진 ('local' | 'gemini'), 없으면 ''
   function photoAiHtml(d, busy = '') {
     const ai = d.ai || {};
-    const tags = (ai.tags || []).map((t) => viewerTagChipHtml(t, viewerTagSource(t, d.tag_items))).join('');
+    const tags = (ai.tags || []).filter((t) => !isSystemTagName(t)).map((t) => viewerTagChipHtml(t, viewerTagSource(t, d.tag_items))).join('');
     const local = `<button type="button" onclick="${ai.caption ? `askPhotoAi(${d.id}, 'local')` : `analyzePhoto(${d.id}, 'local')`}">${ai.caption ? '🤖 다시 분석' : '🤖 AI 분석'}</button>`;
     // 관리자 전용: 이 사진 한 장의 사람 얼굴을 지금 다시 검출·라벨링 (동영상 제외)
     const isVideo = (photoState.viewerDetail?.media_type || d.media_type) === 'video';
@@ -15368,7 +15450,7 @@
     if (!pid || !faceGroup.kind || !faceGroup.id) return;
     const kind = faceGroup.kind;
     const gid = Number(faceGroup.id);
-    if (!confirm('이 사진을 라벨링에서 뺄까요?\n\n사진에 \'라벨링금지\' 태그가 붙고, 이 사진의 얼굴이 그룹·인물 목록에서 빠집니다. 다른 사진은 그대로입니다.')) return;
+    if (!confirm('이 사진을 라벨링에서 뺄까요?\n\n사진에 \'인물라벨링금지\' 태그가 붙고, 이 사진의 얼굴이 그룹·인물 목록에서 빠집니다. 다른 사진은 그대로입니다.')) return;
     if (btn) btn.disabled = true;
     try {
       const { resp, data } = await adminSend(`/api/faces/photo/${pid}/no-label`, {
@@ -15389,7 +15471,7 @@
     const face = facePreview.faces[facePreview.index];
     if (!face || !face.photo_id || facePreview.busy) return;
     const pid = Number(face.photo_id);
-    if (!confirm('이 사진을 라벨링에서 뺄까요?\n\n사진에 \'라벨링금지\' 태그가 붙고, 이 사진의 얼굴이 그룹·인물 목록에서 빠집니다. 다른 사진은 그대로입니다.')) return;
+    if (!confirm('이 사진을 라벨링에서 뺄까요?\n\n사진에 \'인물라벨링금지\' 태그가 붙고, 이 사진의 얼굴이 그룹·인물 목록에서 빠집니다. 다른 사진은 그대로입니다.')) return;
     const kind = facePreview.kind;
     const gid = Number(facePreview.groupId);
     facePreview.busy = true;
@@ -15453,7 +15535,7 @@
     const file = f.file_name || f.filename || (pid ? `#${pid}` : '');
     const cap = [when, file].filter(Boolean).join(' · ');
     const nolabelBtn = pid
-      ? `\n      <button type="button" class="face-group-nolabel" data-photo="${pid}" onclick="blockFaceGroupPhoto(this, ${pid})" title="이 사진 전체를 라벨링 대상에서 뺍니다. 사진에 '라벨링금지' 태그가 붙고 이 사진의 얼굴이 그룹·인물 목록에서 빠집니다" aria-label="사진 ${pid} 라벨링 안 함">🚫 이 사진 라벨링 안 함</button>`
+      ? `\n      <button type="button" class="face-group-nolabel" data-photo="${pid}" onclick="blockFaceGroupPhoto(this, ${pid})" title="이 사진 전체를 라벨링 대상에서 뺍니다. 사진에 '인물라벨링금지' 태그가 붙고 이 사진의 얼굴이 그룹·인물 목록에서 빠집니다" aria-label="사진 ${pid} 라벨링 안 함">🚫 이 사진 라벨링 안 함</button>`
       : '';
     return `<div class="face-group-item" data-face="${fid}" data-photo="${pid}">
       <button type="button" class="face-group-thumb" onclick="openFacePreview(${fid}, '${faceGroup.kind}', ${Number(faceGroup.id)})" title="눌러서 얼굴 확대·원본 보기" aria-label="얼굴 ${fid} 확대 보기"><img src="${faceCropUrl(fid)}" alt="" loading="lazy" onerror="this.parentElement.textContent='👤'"></button>

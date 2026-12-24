@@ -43,11 +43,12 @@ from _login_helper import login_viewer  # noqa: E402
 import faces as faces_api  # noqa: E402
 import photo_faces as pf  # noqa: E402
 import photo_index as pix  # noqa: E402
+import photo_system_tags as pst  # noqa: E402
 import photos  # noqa: E402
 
 TEMPLATE = (WEB_DASHBOARD_DIR / "templates" / "dashboard.html").read_text(encoding="utf-8")
 ADMIN_ERROR = "관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요."
-TAG = "라벨링금지"
+TAG = "인물라벨링금지"
 DIM = 8
 
 try:
@@ -153,11 +154,37 @@ class NoLabelTagCoreTest(unittest.TestCase):
 
     def test_tag_normalization_helpers(self):
         self.assertEqual(pf.NO_LABEL_TAG, TAG)
-        for raw in ("라벨링금지", " 라벨링금지 ", "#라벨링금지", " #라벨링금지 "):
-            self.assertEqual(pf.normalize_tag(raw), TAG, raw)
+        self.assertEqual(TAG, "인물라벨링금지")
+        for raw in ("인물라벨링금지", " 인물라벨링금지 ", "#인물라벨링금지", " #인물라벨링금지 "):
+            self.assertEqual(pst.normalize_tag(raw), TAG, raw)
             self.assertTrue(pf.is_no_label_tag(raw), raw)
-        for raw in ("라벨링 금지", "라벨링안함", "라벨링금지2", "", None):
+        # 예전 이름 '라벨링금지' 와 다른 별칭도 같은 태그로 계속 호환합니다
+        for raw in ("라벨링금지", " #라벨링금지 ", "인물 라벨링 금지", "얼굴라벨링금지"):
+            self.assertEqual(pst.normalize_tag(raw), TAG, raw)
+            self.assertTrue(pf.is_no_label_tag(raw), raw)
+        # 저장 모양(소문자 정리)은 예전 규칙 그대로입니다
+        self.assertEqual(pf.normalize_tag(" #라벨링금지 "), "라벨링금지")
+        for raw in ("라벨링안함", "라벨링금지2", "인물라벨링", "", None):
             self.assertFalse(pf.is_no_label_tag(raw), raw)
+
+    def test_legacy_label_tag_row_still_blocks_faces(self):
+        p = self.add_photo([{"embedding": axis(0)}])
+        self.add_tag(p["sha256"], tag="라벨링금지")   # 백필 전 예전 이름 행
+        conn = pix.connect(self.db_path)
+        try:
+            self.assertTrue(pf.photo_has_no_label_tag(conn, p["sha256"]))
+            self.assertNotIn(p["id"], [r[0] for r in pf.scan_candidates(conn)])
+            self.assertEqual(pf.face_stats(conn)["unassigned_count"], 0)
+            self.assertTrue(pf.store_detected_faces(conn, p["sha256"], {"faces": []}).get("blocked"))
+            res = pf.block_photo_labeling(conn, p["sha256"])
+            self.assertEqual(res["tag"], TAG)
+            tags = [r[0] for r in conn.execute(
+                "SELECT tag FROM photo_tags WHERE sha256 = ?", (p["sha256"],))]
+            self.assertEqual(tags, [TAG])   # 예전 이름 행은 정식 이름으로 흡수됩니다
+            pf.unblock_photo_labeling(conn, p["sha256"])
+            self.assertFalse(pf.photo_has_no_label_tag(conn, p["sha256"]))
+        finally:
+            conn.close()
 
     def test_scan_candidates_and_scope_skip_tagged_photo(self):
         p1 = self.add_photo()

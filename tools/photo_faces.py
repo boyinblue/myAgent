@@ -60,6 +60,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import photo_index as pix  # noqa: E402
 import photo_ai  # noqa: E402
+import photo_system_tags as pst  # noqa: E402
 import llm_health  # noqa: E402  LLM 서버 마지막 성공·끊김 기록
 
 EMBEDDING_DIM = 512
@@ -68,7 +69,8 @@ FACE_MIN_SCORE = 0.5          # llm-dashboard 얼굴 검출 기본 최소 점수
 AUTO_MATCH_THRESHOLD = 0.50   # 이미 이름 붙인 사람과 이 이상 닮으면 자동으로 같은 사람
 CLUSTER_THRESHOLD = 0.45      # 이름 없는 얼굴끼리 이 이상 닮으면 같은 그룹
 NO_LABEL_PREFIX = "라벨링 안 함 #"   # 이름 없이 제외한 얼굴 그룹의 표시용 사람 이름
-NO_LABEL_TAG = "라벨링금지"         # 이 태그가 붙은 사진은 얼굴·인물 라벨링 대상에서 뺍니다 (사진 단위)
+NO_LABEL_TAG = pst.TAG_NO_FACE_LABEL   # '인물라벨링금지' — 이 태그가 붙은 사진은 얼굴·인물 라벨링 대상에서 뺍니다 (사진 단위)
+NO_LABEL_LEGACY_TAG = "라벨링금지"      # 예전 이름 — 별칭으로 계속 호환합니다
 IGNORED_FACE_IOU = 0.5        # 다시 검출된 얼굴이 무시한 얼굴과 이만큼 겹치면 다시 저장하지 않음 (재스캔 부활 방지)
 FACE_MAX_SIDE = 1280          # 검출에 보낼 사진의 긴 변(px) — 충분히 크고 전송이 가볍게
 FACE_RESCAN_TIMEOUT = 45      # 대시보드 '인물 다시 분석' 단일 사진 요청 제한(초) — 모델 첫 로드도 1분 안에 응답
@@ -857,25 +859,36 @@ def _bbox_iou(a, b):
 
 def normalize_tag(tag):
     """photo_tags 에 저장되는 태그 모양(앞 #·공백 정리·소문자)으로 맞춥니다 (web-dashboard.photos._clean_tags 와 같은 규칙)."""
-    return " ".join(str(tag or "").strip().lstrip("#").split()).lower()
+    return pst.clean_tag(tag)
 
 
 def is_no_label_tag(tag):
-    """이 태그가 사진 단위 '라벨링금지' 표시인지 (공백·# 정규화 후 정확히 '라벨링금지')."""
-    return normalize_tag(tag) == NO_LABEL_TAG
+    """이 태그가 사진 단위 '인물라벨링금지' 표시인지 (공백·# 정규화 후 정식 이름, 예전 이름 '라벨링금지' 포함)."""
+    return pst.normalize_tag(tag) == NO_LABEL_TAG
+
+
+def no_label_tag_variants():
+    """'인물라벨링금지' 로 취급하는 저장 표기들 (정식 이름 + 예전 별칭 '라벨링금지')."""
+    return pst.no_label_tag_variants()
+
+
+def no_label_tag_in_sql():
+    return pst.no_label_tag_in_sql()
 
 
 def no_label_sql(alias):
-    """alias(사진 sha256 컬럼을 가진 표)에 '라벨링금지' 태그가 없는 조건 — 얼굴 라벨링 쿼리 공통 필터."""
+    """alias(사진 sha256 컬럼을 가진 표)에 '인물라벨링금지'(+별칭) 태그가 없는 조건 — 얼굴 라벨링 쿼리 공통 필터."""
     return (f"NOT EXISTS (SELECT 1 FROM photo_tags nlt WHERE nlt.sha256 = {alias}.sha256 "
-            f"AND nlt.tag = '{NO_LABEL_TAG}')")
+            f"AND nlt.tag IN ({no_label_tag_in_sql()}))")
 
 
 def photo_has_no_label_tag(conn, sha256):
-    """이 사진(sha256)에 '라벨링금지' 태그가 붙어 있나."""
+    """이 사진(sha256)에 '인물라벨링금지'(+예전 이름 '라벨링금지') 태그가 붙어 있나."""
+    variants = no_label_tag_variants()
+    marks = ",".join("?" * len(variants))
     return conn.execute(
-        "SELECT 1 FROM photo_tags WHERE sha256 = ? AND tag = ? LIMIT 1",
-        (sha256, NO_LABEL_TAG)).fetchone() is not None
+        f"SELECT 1 FROM photo_tags WHERE sha256 = ? AND tag IN ({marks}) LIMIT 1",
+        (sha256, *variants)).fetchone() is not None
 
 
 def _load_people_embeddings(conn):
@@ -1354,10 +1367,16 @@ def sync_photo_label_tag(conn, sha256):
 
 
 def block_photo_labeling(conn, sha256, actor="관리자"):
-    """🚫 이 사진 라벨링 안 함 — 이 사진에 '라벨링금지' 태그(source='user')를 붙이고
+    """🚫 이 사진 라벨링 안 함 — 이 사진에 '인물라벨링금지' 태그(source='user')를 붙이고
     이름 없는 얼굴을 미분류 그룹에서 뺍니다. 다른 사진의 얼굴·그룹은 건드리지 않습니다.
+    예전 이름 '라벨링금지' 행이 있으면 정식 이름으로 흡수합니다.
     커밋까지 하고 돌려줌: {"tag", "blocked", "cleared", "face_count", "labeled_count", "unassigned_count"}. """
     now = pix.now_iso()
+    legacy = [v for v in no_label_tag_variants() if v != NO_LABEL_TAG]
+    if legacy:
+        conn.execute(
+            f"DELETE FROM photo_tags WHERE sha256 = ? AND tag IN ({','.join('?' * len(legacy))})",
+            (sha256, *legacy))
     conn.execute(
         "INSERT INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'user') "
         "ON CONFLICT(sha256, tag) DO UPDATE SET source = 'user'",
@@ -1375,12 +1394,14 @@ def block_photo_labeling(conn, sha256, actor="관리자"):
 
 
 def unblock_photo_labeling(conn, sha256, actor="관리자"):
-    """'라벨링금지' 태그를 뗍니다 — 이제 이 사진의 얼굴이 다시 라벨링 대상(다음 묶기·스캔·조회)에 들어옵니다."""
-    removed = conn.execute("DELETE FROM photo_tags WHERE sha256 = ? AND tag = ?",
-                           (sha256, NO_LABEL_TAG)).rowcount
+    """'인물라벨링금지' 태그(예전 이름 '라벨링금지' 포함)를 뗍니다 — 이제 이 사진의 얼굴이 다시 라벨링 대상(다음 묶기·스캔·조회)에 들어옵니다."""
+    variants = no_label_tag_variants()
+    removed = conn.execute(
+        f"DELETE FROM photo_tags WHERE sha256 = ? AND tag IN ({','.join('?' * len(variants))})",
+        (sha256, *variants)).rowcount
     if removed:
         pix.record_photo_history_by_sha(conn, sha256, "face_excluded", actor=actor,
-                                        detail=f"라벨링금지 해제 (#{NO_LABEL_TAG})")
+                                        detail=f"인물라벨링금지 해제 (#{NO_LABEL_TAG})")
     conn.commit()
     face_count, labeled, unassigned = photo_face_counts(conn, sha256)
     return {"tag": NO_LABEL_TAG, "blocked": False, "tag_removed": bool(removed),
@@ -1882,8 +1903,8 @@ def scan_candidates(conn, only_people=False):
              AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
              AND NOT EXISTS (SELECT 1 FROM photo_faces pf WHERE pf.sha256 = p.sha256)
              AND NOT EXISTS (SELECT 1 FROM photo_flags fls WHERE fls.sha256 = p.sha256 AND fls.sensitive = 1)
-             AND NOT EXISTS (SELECT 1 FROM photo_tags nlt WHERE nlt.sha256 = p.sha256 AND nlt.tag = ?)
-           ORDER BY p.taken_at IS NULL, p.taken_at DESC, p.id DESC""", (NO_LABEL_TAG,)).fetchall()
+             AND NOT EXISTS (SELECT 1 FROM photo_tags nlt WHERE nlt.sha256 = p.sha256 AND nlt.tag IN ({nl_variants}))
+           ORDER BY p.taken_at IS NULL, p.taken_at DESC, p.id DESC""".format(nl_variants=no_label_tag_in_sql())).fetchall()
     if only_people:
         people = _people_shas(conn, [r[1] for r in rows])
         rows = [r for r in rows if r[1] in people]
@@ -1914,8 +1935,7 @@ def scan_scope_count(conn):
              AND COALESCE(p.media_type, 'image') = 'image'
              AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
              AND NOT EXISTS (SELECT 1 FROM photo_flags fls WHERE fls.sha256 = p.sha256 AND fls.sensitive = 1)
-             AND NOT EXISTS (SELECT 1 FROM photo_tags nlt WHERE nlt.sha256 = p.sha256 AND nlt.tag = ?)""",
-        (NO_LABEL_TAG,)).fetchone()
+             AND NOT EXISTS (SELECT 1 FROM photo_tags nlt WHERE nlt.sha256 = p.sha256 AND nlt.tag IN ({nl_variants}))""".format(nl_variants=no_label_tag_in_sql())).fetchone()
     return int(row[0] if row else 0)
 
 

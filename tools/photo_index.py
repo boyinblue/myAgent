@@ -75,6 +75,7 @@ from pathlib import Path
 
 import disks
 import photo_date_tags as pdt
+import photo_system_tags as pst
 import raw_preview
 import staff_hold
 
@@ -1305,6 +1306,11 @@ def _apply_photo_analysis(conn, photo_id, meta, ts=None):
         return
     sets = ", ".join(f"{c} = ?" for c in data) + ", analyzed_at = ?"
     conn.execute(f"UPDATE photos SET {sets} WHERE id = ?", list(data.values()) + [ts or now_iso(), photo_id])
+    # 🏷️ 파일손상: photos.error 가 새로 생기거나 오류가 없어지면 정형 태그 '파일손상'(source='system')을 맞춥니다
+    try:
+        pst.sync_damaged_tag(conn, photo_id)
+    except Exception:
+        pass   # 태그 동기화 실패가 사진 분석 저장을 깨뜨리지 않게
 
 
 # 파일 이름의 날짜·시각: 20190823_212041 · 2019-08-01-15-07-42 · "2024-05-10 14-30-22" · 2024-05-10T14:30:22
@@ -3281,6 +3287,10 @@ def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None, actor=
             stats["new_photos"] += 1
             if meta.get("error"):
                 stats["analyze_errors"] += 1
+                try:   # 🏷️ 파일손상: 읽지 못한 새 사진에 정형 태그(별칭 '파일손상', source='system')
+                    pst.sync_damaged_tag(conn, photo_id)
+                except Exception:
+                    pass
             # 새로 들어온 사진만 봅니다. 나중에 사람이 숨김을 풀면 다음 스캔에도 그대로 둡니다.
             # 오래된 사진은 민감이 아니라 숨김으로 지정하고, 이미 photo_flags 행이 있는 사진은 건드리지 않습니다.
             until = old_photo_until_year(cfg)
