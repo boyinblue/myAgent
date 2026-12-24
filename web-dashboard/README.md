@@ -324,10 +324,10 @@ Settings 탭 위쪽의 `🔄 서버 재시작` 버튼(`#restartServerBtn`)과 `�
 - **방향**: EXIF 방향과 대시보드에서 돌린 각도를 반영한 뒤, 그래도 누워 있는 장면은 대표 사진과 비교해 같은 방향으로 돌립니다. 원본 파일은 돌리지 않습니다.
 - GIF는 대표 사진과 같은 폴더에 `YYYYMMDD_HHMMSS_연속사진_N장.gif`로 저장합니다. 민감·숨김 사진이 한 장이라도 들어가면 GIF도 민감·숨김이 됩니다.
 
-## 오래된 사진은 민감 사진으로
+## 오래된 사진은 숨김 사진으로
 
-`config.json`의 `photo_index.sensitive_until_year`(지금 2015) 해까지 찍은 사진은 스캔할 때 민감 사진으로 지정합니다.
-촬영일이 없으면 파일 이름의 날짜, `15년도` 같은 폴더 이름, 파일 수정일로 판단합니다. 직접 민감 해제한 사진은 다음 스캔에도 그대로 둡니다.
+`config.json`의 `photo_index.hide_until_year`(지금 2015) 해까지 찍은 사진은 스캔할 때 숨김 사진(`hidden = 1`)으로 지정합니다. 예전 이름인 `photo_index.sensitive_until_year`만 있어도 그대로 읽어 숨김으로 지정합니다.
+촬영일이 없으면 파일 이름의 날짜, `15년도` 같은 폴더 이름, 파일 수정일로 판단합니다. 이미 `photo_flags`에 표시가 있는 사진(직접 숨김을 풀었거나 민감·좋아요 등이 붙은 사진)은 건드리지 않고, `sensitive` 값은 바꾸지 않습니다.
 이미 있는 사진에 한꺼번에 적용하려면 `python tools/photo_index.py mark-old --apply`를 실행합니다 (`--apply`가 없으면 몇 장인지만 보여줍니다).
 
 ## 민감 사진 검토 — 자동 해제 금지 · 관리자 승인 후 해제
@@ -375,7 +375,8 @@ Settings 탭 위쪽의 `🔄 서버 재시작` 버튼(`#restartServerBtn`)과 `�
 | 종류 | 남기는 때 |
 | --- | --- |
 | `exif_fill` | 파일 이름의 시각을 원본 EXIF 촬영일로 썼을 때 (스캔·`📅 파일명 날짜 채우기`) |
-| `old_mark_sensitive` | `sensitive_until_year` 까지 찍은 사진을 스캔이 민감으로 지정했을 때 |
+| `old_mark_hidden` | `hide_until_year`(`sensitive_until_year`) 까지 찍은 사진을 스캔이 숨김으로 지정했을 때 |
+| `old_mark_sensitive` | (예전) `sensitive_until_year` 까지 찍은 사진을 스캔이 민감으로 지정했을 때 |
 | `missing_delete` | 스캔에서 보이지 않는 파일을 DB 에서 지웠을 때 |
 | `auto_mark_sensitive` | AI 분석이 나체로 보인다고 해서 민감으로 지정했을 때 |
 | `auto_unmark_sensitive` | (예전) AI 분석에서 사람이 안 찍혔다고 나와 민감 표시를 자동으로 풀었을 때 — 지금은 자동 해제 안 함 |

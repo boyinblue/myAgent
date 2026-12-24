@@ -4842,7 +4842,8 @@
                       <option value="auto_low_priority_folder_rule">⬇ 폴더 규칙 우선순위 낮춤</option>
                       <option value="auto_tag_folder_rule">🏷 폴더 규칙 태그만</option>
                       <option value="auto_mark_sensitive">🔒 AI 민감 지정</option>
-                      <option value="old_mark_sensitive">🔒 오래된 사진 지정</option>
+                      <option value="old_mark_hidden">🙈 오래된 사진 숨김 지정</option>
+                      <option value="old_mark_sensitive">🔒 (예전) 오래된 사진 민감 지정</option>
                       <option value="missing_delete">🗑 누락 삭제</option>
                     </select>
                     <input type="search" id="photoAutoLogQuery" placeholder="경로·내용 검색" oninput="renderPhotoAutoLog()">
@@ -15792,7 +15793,8 @@
     auto_low_priority_folder_rule: { label: '⬇ 폴더 규칙 우선순위 낮춤', cls: 'folder' },
     auto_tag_folder_rule: { label: '🏷 폴더 규칙 태그만', cls: 'folder' },
     auto_mark_sensitive: { label: '🔒 AI 민감 지정', cls: 'mark' },
-    old_mark_sensitive: { label: '🔒 오래된 사진 지정', cls: 'mark' },
+    old_mark_hidden: { label: '🙈 오래된 사진 숨김 지정', cls: 'folder' },
+    old_mark_sensitive: { label: '🔒 (예전) 오래된 사진 민감 지정', cls: 'mark' },
     missing_delete: { label: '🗑 누락 삭제', cls: 'del' },
   };
   let photoAutoLog = { loaded: false, loading: false, entries: [], counts: [], loadedKey: '', total: 0 };

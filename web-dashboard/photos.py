@@ -3524,10 +3524,11 @@ def api_photo_fill_exif_status():
 
 
 # ---------------------------------------------------------------- 자동 처리 히스토리 (관리자)
-# 스캔·AI 분석이 사람 손 없이 처리한 일 (EXIF 촬영일 채우기, 오래된 사진 민감 지정, 사진이 없어져 DB에서 지운 파일,
+# 스캔·AI 분석이 사람 손 없이 처리한 일 (EXIF 촬영일 채우기, 오래된 사진 숨김 지정, 사진이 없어져 DB에서 지운 파일,
 # AI 가 붙이거나 푼 민감 표시)을 photo_auto_log 에서 읽어 옵니다. tools/photo_index.py 와 tools/photo_ai.py 가 적습니다.
 AUTO_LOG_LABELS = {"exif_fill": "📅 EXIF 날짜", "auto_unmark_sensitive": "🔓 민감 해제",
-                   "auto_mark_sensitive": "🔒 AI 민감 지정", "old_mark_sensitive": "🔒 오래된 사진 지정",
+                   "auto_mark_sensitive": "🔒 AI 민감 지정", "old_mark_hidden": "🙈 오래된 사진 숨김 지정",
+                   "old_mark_sensitive": "🔒 (예전) 오래된 사진 민감 지정",
                    "missing_delete": "🗑 누락 삭제", "restore_sensitive": "🔒 자동 해제 복구",
                    "manual_approve_unmark_sensitive": "🔓 승인 민감 해제",
                    "auto_hide_folder_rule": "🙈 폴더 규칙 숨김",

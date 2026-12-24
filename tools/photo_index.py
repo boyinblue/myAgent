@@ -42,13 +42,13 @@
                                                       # 오류로 남은 RAW 사진을 짝 JPG(없으면 내장 미리보기로 생성)·
                                                       # 내장 미리보기로 다시 해석하고, 새로 만든 짝 JPG 도 인덱싱
                                                       # (RAW 는 짝 JPG 가 없으면 인덱싱 때 자동 생성: tools/raw_preview.py)
-    python tools/photo_index.py mark-old [--apply]    # 설정한 해(sensitive_until_year)까지의 사진을 모두 민감 사진으로
+    python tools/photo_index.py mark-old [--apply]    # 설정한 해(hide_until_year, 예전 이름 sensitive_until_year)까지의 사진을 모두 숨김 사진으로
     python tools/photo_index.py hide-rules list       # 폴더 키워드 자동 숨김 규칙 목록 (로컬 DB 전용)
     python tools/photo_index.py hide-rules add <키워드> [--tag <태그>]
     python tools/photo_index.py hide-rules apply [--dry-run]
     python tools/photo_index.py hide-rules remove <키워드>
 
-스캔이 사람 손 없이 처리한 일(위의 EXIF 채우기, 오래된 사진 민감 지정, 사진이 없어져 DB에서 지운 파일)은
+스캔이 사람 손 없이 처리한 일(위의 EXIF 채우기, 오래된 사진 숨김 지정, 사진이 없어져 DB에서 지운 파일)은
 photo_auto_log 표와 logs/photo_auto.log 에 남습니다 (대시보드 🛠 사진 관리 → 📜 자동 처리 히스토리).
 """
 
@@ -379,14 +379,15 @@ CREATE TABLE IF NOT EXISTS day_summaries (
     model TEXT
 );
 
--- 자동으로 처리한 일의 기록 (EXIF 촬영일 채우기, 오래된 사진 민감 지정, 사진이 없어져 DB에서 지운 파일,
+-- 자동으로 처리한 일의 기록 (EXIF 촬영일 채우기, 오래된 사진 숨김 지정, 사진이 없어져 DB에서 지운 파일,
 -- AI 분석이 붙이거나 푼 민감 표시). 사람이 직접 한 일은 여기에 남기지 않습니다.
 -- 대시보드 🛠 사진 관리 → 📜 자동 처리 히스토리에서 봅니다 (logs/photo_auto.log 에도 같은 내용이 한 줄씩 쌓입니다).
 CREATE TABLE IF NOT EXISTS photo_auto_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     created_at TEXT NOT NULL,           -- 실행 시각 (UTC ISO, now_iso())
-    action TEXT NOT NULL,               -- exif_fill | old_mark_sensitive | missing_delete | auto_mark_sensitive | auto_unmark_sensitive
-                                        -- | restore_sensitive | manual_approve_unmark_sensitive
+    action TEXT NOT NULL,               -- exif_fill | old_mark_hidden | old_mark_sensitive(예전 기록) | missing_delete
+                                        -- | auto_mark_sensitive | auto_unmark_sensitive | restore_sensitive
+                                        -- | manual_approve_unmark_sensitive
     photo_id INTEGER,                   -- 그때의 photos.id (사진이 지워졌으면 남는 값일 뿐 가리키는 행은 없음)
     sha256 TEXT,
     target TEXT,                        -- 파일 경로 ("매체:상대경로") 또는 사진 설명
@@ -701,9 +702,9 @@ def _append_auto_log(lines):
 def record_auto_log(conn, action, target=None, detail="", photo_id=None, sha256=None, created_at=None):
     """자동으로 처리한 일 한 건을 photo_auto_log 와 logs/photo_auto.log 에 남깁니다.
 
-    action: exif_fill | old_mark_sensitive | missing_delete | auto_mark_sensitive | auto_unmark_sensitive
-            | restore_sensitive | manual_approve_unmark_sensitive | sensitive_to_hidden | auto_hide_folder_rule
-            | auto_low_priority_folder_rule | auto_tag_folder_rule
+    action: exif_fill | old_mark_hidden | old_mark_sensitive(예전 기록) | missing_delete | auto_mark_sensitive
+            | auto_unmark_sensitive | restore_sensitive | manual_approve_unmark_sensitive | sensitive_to_hidden
+            | auto_hide_folder_rule | auto_low_priority_folder_rule | auto_tag_folder_rule
     target: 파일 경로("매체:상대경로")나 사진 설명 — 화면에서 무엇에 대한 기록인지 보여 줍니다.
 
     커밋은 부르는 쪽에서 합니다. 그 처리가 들어가는 같은 트랜잭션에 기록이 함께 남도록 일부러 여기서
@@ -2866,6 +2867,17 @@ def is_old_photo(taken_at, files, until_year):
     return bool(years) and min(years) <= until_year
 
 
+def old_photo_until_year(cfg):
+    """오래된 사진 자동 숨김 기준 해. config.json 의 photo_index.hide_until_year 를 먼저 보고, 없으면
+    예전 이름인 sensitive_until_year 를 그대로 읽습니다 (값이 있어도 민감이 아니라 숨김으로 지정합니다).
+    hide_until_year 가 비어 있으면(0·null) 예전 이름이 남아 있어도 적용하지 않습니다."""
+    value = cfg.get("hide_until_year") if "hide_until_year" in cfg else cfg.get("sensitive_until_year")
+    try:
+        return int(value) if value else None
+    except (TypeError, ValueError):
+        return None
+
+
 def mark_sensitive(conn, shas):
     ts = now_iso()
     conn.executemany("""INSERT INTO photo_flags (sha256, sensitive, updated_at) VALUES (?, 1, ?)
@@ -2913,23 +2925,37 @@ def unmark_hidden(conn, shas):
     return done
 
 
+def mark_hidden_if_unset(conn, shas):
+    """photo_flags 에 행이 없는 사진에만 hidden = 1 을 넣습니다. 이미 photo_flags 행이 있는 사진(사람이 직접 바꾼
+    숨김 해제·민감·좋아요 등이나 이전 자동 지정)은 그대로 두고 sensitive 는 건드리지 않습니다.
+    실제로 숨김 표시한 사진 수를 돌려줍니다. 커밋은 부르는 쪽에서 합니다."""
+    ts = now_iso()
+    before = conn.total_changes
+    conn.executemany("INSERT OR IGNORE INTO photo_flags (sha256, hidden, updated_at) VALUES (?, 1, ?)",
+                     [(s, ts) for s in dict.fromkeys(shas) if s])
+    return conn.total_changes - before
+
+
 def cmd_mark_old(conn, cfg, apply):
-    """설정한 해까지의 사진을 모두 민감 사진으로 지정합니다. 직접 민감 해제한 사진도 다시 지정되므로 자동으로 실행하지 않습니다."""
-    until = cfg.get("sensitive_until_year")
+    """설정한 해까지의 사진을 모두 숨김 사진으로 지정합니다. 이미 photo_flags 에 표시가 있는 사진(민감·숨김·
+    사람이 직접 바꾼 값)은 건드리지 않으므로 자동으로 실행하지 않습니다."""
+    until = old_photo_until_year(cfg)
     if not until:
-        print("[!] config.json 의 photo_index.sensitive_until_year 가 없습니다.")
+        print("[!] config.json 의 photo_index.hide_until_year(또는 예전 이름 sensitive_until_year) 가 없습니다.")
         return
     files = defaultdict(list)
     for r in conn.execute("""SELECT f.photo_id, f.rel_path, f.modified_at FROM photo_files f
                              JOIN photos p ON p.id = f.photo_id WHERE p.taken_at IS NULL"""):
         files[r["photo_id"]].append((r["rel_path"], r["modified_at"]))
     rows = conn.execute("""SELECT p.id, p.sha256, p.taken_at FROM photos p WHERE NOT EXISTS
-                           (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.sensitive = 1)""").fetchall()
+                           (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256)""").fetchall()
     shas = [r["sha256"] for r in rows if is_old_photo(r["taken_at"], files[r["id"]], until)]
     if apply:
-        mark_sensitive(conn, shas)
+        done = mark_hidden_if_unset(conn, shas)
         conn.commit()
-    print(f"[{'+' if apply else 'i'}] {until}년까지의 사진 {len(shas):,}장을 민감 사진으로 " + ("지정했습니다." if apply else "지정할 예정입니다 (--apply 로 실행)."))
+        print(f"[+] {until}년까지의 사진 {done:,}장을 숨김 사진으로 지정했습니다.")
+    else:
+        print(f"[i] {until}년까지의 사진 {len(shas):,}장을 숨김 사진으로 지정할 예정입니다 (--apply 로 실행).")
 
 
 def carry_flags(conn, old_photo_id, new_photo_id):
@@ -3255,16 +3281,17 @@ def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None, actor=
             stats["new_photos"] += 1
             if meta.get("error"):
                 stats["analyze_errors"] += 1
-            # 새로 들어온 사진만 봅니다. 나중에 사람이 민감 해제하면 다음 스캔에도 그대로 둡니다
-            until = cfg.get("sensitive_until_year")
+            # 새로 들어온 사진만 봅니다. 나중에 사람이 숨김을 풀면 다음 스캔에도 그대로 둡니다.
+            # 오래된 사진은 민감이 아니라 숨김으로 지정하고, 이미 photo_flags 행이 있는 사진은 건드리지 않습니다.
+            until = old_photo_until_year(cfg)
             if until and is_old_photo(meta.get("taken_at"), [(rel, mtime)], until):
-                mark_sensitive(conn, [digest])
-                record_photo_history(conn, photo_id, "sensitive_changed", actor="자동",
-                                     detail=f"민감 지정 ({until}년까지 찍은 사진)")
-                record_auto_log(conn, "old_mark_sensitive", target=f"{m['name']}:{rel}",
-                                photo_id=photo_id, sha256=digest,
-                                detail=f"{until}년까지 찍은 사진이라 민감 지정")
-                stats["marked_sensitive"] += 1
+                if mark_hidden_if_unset(conn, [digest]):
+                    record_photo_history(conn, photo_id, "hidden_changed", actor="자동",
+                                         detail=f"숨김 지정 ({until}년까지 찍은 사진)")
+                    record_auto_log(conn, "old_mark_hidden", target=f"{m['name']}:{rel}",
+                                    photo_id=photo_id, sha256=digest,
+                                    detail=f"{until}년까지 찍은 사진이라 숨김 지정")
+                    stats["marked_hidden"] += 1
     # 이동·이름 변경 감지 — 이번 스캔에서 사라진 옛 경로 중 같은 내용(sha256)의 행이 있으면
     # 새 photo_files 행을 만들지 않고 그 행의 경로만 옮깁니다 (photo_id·first_seen_at·다른 기록 유지).
     # 같은 내용이 옛 경로에도 그대로 살아 있는 진짜 복사본이면 옛 경로가 사라진 목록에 없으므로 해당 없음.
@@ -5071,7 +5098,7 @@ def main():
     p_sim.add_argument("--max-distance", type=int, default=6)
     p_sim.add_argument("--limit", type=int, default=20)
     sub.add_parser("pairs", help="비슷한 사진 쌍 다시 계산")
-    p_old = sub.add_parser("mark-old", help="설정한 해까지의 사진을 모두 민감 사진으로 지정")
+    p_old = sub.add_parser("mark-old", help="설정한 해까지의 사진을 모두 숨김 사진으로 지정 (기존 표시는 유지)")
     p_old.add_argument("--apply", action="store_true", help="몇 장인지만 보지 않고 실제로 지정")
     p_hr = sub.add_parser("hide-rules", help="폴더 키워드 규칙 — 태그와 동작(숨김·우선순위 낮춤·태그만) (로컬 DB 전용)")
     hr_sub = p_hr.add_subparsers(dest="hr_cmd", required=True)

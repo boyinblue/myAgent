@@ -335,12 +335,13 @@ class BurstGifApiTest(BurstTestCase):
         self.assertEqual(tuple(flags), (1, 1))
         self.assertEqual(self.call("get", f"/api/photos/{data['gif_id']}/animation").status_code, 404)
 
-    def test_old_unlocked_photos_do_not_become_sensitive(self):
+    def test_old_unlocked_photos_do_not_become_sensitive_or_hidden(self):
         self.admin()
         ids = self.burst(year=2014)
         data = self.post(ids=ids, keep_id=ids[0]).get_json()
-        self.assertFalse(self.conn.execute("""SELECT COALESCE(MAX(sensitive), 0) FROM photo_flags WHERE sha256 =
-                                              (SELECT sha256 FROM photos WHERE id = ?)""", (data["gif_id"],)).fetchone()[0])
+        flags = self.conn.execute("""SELECT COALESCE(sensitive, 0), COALESCE(hidden, 0) FROM photo_flags WHERE sha256 =
+                                       (SELECT sha256 FROM photos WHERE id = ?)""", (data["gif_id"],)).fetchone()
+        self.assertEqual(tuple(flags), (0, 0))   # 오래된 사진 자동 숨김 규칙보다 원본 상태를 따름
 
     def test_failure_leaves_originals(self):
         self.admin()

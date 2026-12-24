@@ -356,9 +356,11 @@ def create_burst_gif(conn, cfg, ids, keep_id, sources, size=800, delay_ms=300, a
             raise BurstError("만든 GIF 를 사진 목록에 등록하지 못했습니다")
 
         def finish():
-            # 오래된 사진 자동 민감 지정(sensitive_until_year)보다 원본 사진들의 현재 상태를 따릅니다
+            # 오래된 사진 자동 숨김 지정(hide_until_year/sensitive_until_year)보다 원본 사진들의 현재 상태를 따릅니다
             if not any(rows[i]["sensitive"] for i in ids):
                 pix.unmark_sensitive(conn, [sha])
+            if not any(rows[i]["hidden"] for i in ids):
+                pix.unmark_hidden(conn, [sha])
             # phash 를 비워 GIF 가 '비슷한 사진' 정리에서 원본 대신 지워지거나 남겨지지 않게 합니다
             conn.execute("UPDATE photos SET taken_at = ?, phash = NULL WHERE id = ?", (first["taken_at"], photo_id))
             conn.executemany("INSERT OR IGNORE INTO photo_tags (sha256, tag, source) VALUES (?, ?, ?)",

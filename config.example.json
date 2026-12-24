@@ -139,7 +139,7 @@
   },
   "photo_index": {
     "db": "./archive/photo_index.db",
-    "sensitive_until_year": 2015,
+    "hide_until_year": 2015,
     "media": [
       {
         "name": "SSD",
