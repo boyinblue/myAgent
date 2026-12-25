@@ -538,6 +538,8 @@ CREATE INDEX IF NOT EXISTS idx_photo_tags_tag_sha ON photo_tags(tag, sha256);
 CREATE INDEX IF NOT EXISTS idx_photo_links_sha ON photo_links(sha256);
 CREATE INDEX IF NOT EXISTS idx_photo_trash_batch ON photo_trash(batch);
 CREATE INDEX IF NOT EXISTS idx_photo_trash_sha ON photo_trash(sha256);
+-- 대시보드 Disconnected(사라진 파일) 필터·사진 요약이 정리함 파일을 가려낼 때 쓰는 조회: 사진·매체·원래 경로
+CREATE INDEX IF NOT EXISTS idx_photo_trash_photo ON photo_trash(photo_id, media_id, rel_path);
 CREATE INDEX IF NOT EXISTS idx_photo_files_photo ON photo_files(photo_id);
 CREATE INDEX IF NOT EXISTS idx_photos_phash ON photos(phash);
 CREATE INDEX IF NOT EXISTS idx_photos_taken ON photos(taken_at);
@@ -564,6 +566,7 @@ SCHEMA_INDEXES = (
     "idx_photo_faces_sha", "idx_photo_faces_person", "idx_photo_faces_cluster",
     "idx_photo_tags_tag", "idx_photo_tags_tag_sha", "idx_photo_tags_tag_sha_src", "idx_photo_tags_sha_cover",
     "idx_photo_flags_cov", "idx_photo_links_sha", "idx_photo_trash_batch", "idx_photo_trash_sha",
+    "idx_photo_trash_photo",
     "idx_photo_files_photo", "idx_photo_files_live_cov", "idx_photos_phash", "idx_photos_taken",
     "idx_similar_b", "idx_photo_ai_caption", "idx_photo_history_photo_id", "idx_photo_history_sha256",
     "idx_date_tag_rules_md", "idx_photo_voice_notes_sha256",

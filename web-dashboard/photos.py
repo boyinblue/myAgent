@@ -119,7 +119,18 @@ SENSITIVE_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256
 HIDDEN_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.hidden = 1)"
 # 살아 있는 파일 행이 하나라도 있는지 / 스캔에서 사라져 missing = 1 로 남은 파일 행이 있는지
 LIVE_FILE_SQL = "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"
-MISSING_FILE_SQL = "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 1)"
+# 현재 활성 정리함(photo_trash)에 있어 되돌릴 수 있는 파일 행인지 (photo_files 행 별칭 f 기준).
+# 되돌리지 않았고(restored_at IS NULL) 완전히 지우지도 않은(purged_at IS NULL) 행만 — 정상 정리(manual·gif·duplicate·similar)로
+# 휴지통(.photo_trash)에 옮긴 파일입니다. 완전 삭제(purged_at) 뒤에는 파일이 실제로 없어진 것이라 다시 missing(Disconnected)으로 봅니다.
+IN_ACTIVE_TRASH_SQL = (
+    "EXISTS (SELECT 1 FROM photo_trash t WHERE t.photo_id = f.photo_id AND t.media_id = f.media_id"
+    " AND t.rel_path = f.rel_path AND t.restored_at IS NULL AND t.purged_at IS NULL)")
+NOT_IN_ACTIVE_TRASH_SQL = f"NOT {IN_ACTIVE_TRASH_SQL}"
+# 스캔에서 사라져 missing = 1 로 남았어도, 활성 정리함(photo_trash)에 있는 파일은 정상 정리한 파일이라
+# Disconnected / 사라진 파일(로컬에 없는 파일)로 세지 않습니다
+MISSING_FILE_SQL = (
+    "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 1"
+    f" AND {NOT_IN_ACTIVE_TRASH_SQL})")
 MISSING_FILTER_VALUES = ("missing", "disconnected")
 # ⚠️ 미리보기 없음 · 손상 사진: 인덱서가 파일을 읽지 못해 photos.error 에 실패 사유를 남긴 사진
 # (NULL · 빈 문자열 · 공백만 있는 값은 오류가 없는 것으로 봅니다 — SQLite TRIM 은 기본으로 스페이스만 지우므로 탭·줄바뀜도 포함)
@@ -737,10 +748,11 @@ def _photo_summaries(conn, rows, admin, weights=None, cfg=None):
             live_files.setdefault(f["photo_id"], []).append(
                 {"file_id": f["id"], "media": f["media"], "rel_path": f["rel_path"]})
     missing_files = {}   # 사진마다 missing = 1 인 파일 행 (디스크에서 사라진 사본 — disconnected 배지·DB 정리용)
+    # 활성 정리함(photo_trash)에 있어 되돌릴 수 있는 파일은 정상 정리한 파일이라 사라진 파일로 세지 않습니다
     for chunk in _chunks(ids):
         for f in conn.execute(
                 f"""SELECT f.id, f.photo_id, f.rel_path, m.name AS media FROM photo_files f JOIN media m ON m.id = f.media_id
-                    WHERE f.missing = 1 AND f.photo_id IN ({','.join('?' * len(chunk))}) ORDER BY f.id""", chunk):
+                    WHERE f.missing = 1 AND {NOT_IN_ACTIVE_TRASH_SQL} AND f.photo_id IN ({','.join('?' * len(chunk))}) ORDER BY f.id""", chunk):
             missing_files.setdefault(f["photo_id"], []).append(
                 {"file_id": f["id"], "media": f["media"], "rel_path": f["rel_path"]})
     media_names = sorted({f["media"] for fs in live_files.values() for f in fs})
@@ -1906,7 +1918,8 @@ def api_photo_detail(photo_id):
         except ValueError:
             detail["exif"] = {}
         detail["files"] = [dict(f) for f in conn.execute(
-            """SELECT f.id, f.media_id, m.name AS media, f.rel_path, f.size_bytes, f.modified_at, f.missing
+            f"""SELECT f.id, f.media_id, m.name AS media, f.rel_path, f.size_bytes, f.modified_at, f.missing,
+                      {IN_ACTIVE_TRASH_SQL} AS in_trash
                FROM photo_files f JOIN media m ON m.id = f.media_id WHERE f.photo_id = ? ORDER BY f.missing, m.name""",
             (photo_id,))]
         # 상세에서는 매체 연결 상태를 새로 확인하고(fresh), 연결된 매체의 파일은 실제 존재(is_file)까지 봅니다.
@@ -1919,6 +1932,7 @@ def api_photo_detail(photo_id):
             if name in cfg_map and media_ok.get(name, True):
                 roots[name] = _media_root(cfg, {"name": name})   # 바로 위 fresh 확인이 채운 캐시를 씁니다
         for f in detail["files"]:
+            f["in_trash"] = bool(f.get("in_trash"))
             name = f.get("media")
             connected = bool(media_ok.get(name, True))
             f["media_connected"] = connected
@@ -1939,7 +1953,8 @@ def api_photo_detail(photo_id):
         live_files = [f for f in detail["files"] if not f["missing"]]
         connected_live = [f for f in live_files if f["media_connected"]]
         existing_live = [f for f in connected_live if f["exists"] is not False]   # exists=None(확인 불가)은 살아 있음으로
-        missing_files = [f for f in detail["files"] if f["missing"]]
+        # 활성 정리함(photo_trash)에 있어 되돌릴 수 있는 파일은 사라진 파일(Disconnected)이 아닙니다
+        missing_files = [f for f in detail["files"] if f["missing"] and not f["in_trash"]]
         detail["has_live_file"] = bool(existing_live)
         detail["connected_live_count"] = len(existing_live)
         detail["missing_file_count"] = len(missing_files)
@@ -3276,13 +3291,15 @@ def api_photo_trash_restore():
 
 
 # ---------------------------------------------------------------- 🗑 사라진 파일 (원본 없음) 현황 · DB 정리 (관리자 전용)
-# 스캔에서 파일이 보이지 않아 photo_files.missing = 1 로 남은 행과, 남은 사본이 하나도 없어 고아가 된
-# photos 행의 현황을 보여 주고, 관리자가 확인한 뒤 DB 행만 정리합니다 (디스크의 원본 파일은 건드리지 않음).
+# 스캔에서 파일이 보이지 않아 photo_files.missing = 1 로 남은 행(활성 정리함 photo_trash 파일은 제외)과, 남은 사본이 하나도 없어
+# 고아가 된 photos 행의 현황을 보여 주고, 관리자가 확인한 뒤 DB 행만 정리합니다 (디스크의 원본 파일은 건드리지 않음).
 MISSING_DEFAULT_LIMIT = 100
 MISSING_MAX_LIMIT = 500
 _MISSING_ORPHAN_PHOTOS_SQL = (
     "SELECT COUNT(*) FROM photos p WHERE NOT EXISTS ("
-    "SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)")
+    "SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"
+    " AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 1"
+    f" AND {NOT_IN_ACTIVE_TRASH_SQL})")
 
 
 def _missing_purge_ids(body):
@@ -3308,8 +3325,11 @@ def _missing_purge_ids(body):
 @bp.route("/api/photos/missing")
 def api_photo_missing():
     """🗑 사라진 파일(missing = 1) 현황과 목록 (관리자 전용 — 비관리자·비로그인 403 admin_required).
-    missing_files_count: missing = 1 인 photo_files 행 수
-    orphan_photos_count: 살아 있는 파일 행(missing = 0)이 하나도 없는 photos 행 수
+    활성 정리함(photo_trash: restored_at IS NULL AND purged_at IS NULL)에 있어 되돌릴 수 있는 파일은
+    정상 정리한 파일이라 목록·개수에서 제외합니다 (완전 삭제 purged_at 뒤에는 다시 사라진 파일로 보입니다).
+    missing_files_count: missing = 1 이고 활성 정리함에 없는 photo_files 행 수
+    orphan_photos_count: 살아 있는 파일 행(missing = 0)이 하나도 없고 사라진 파일 행(정리함 제외)이 있는 photos 행 수
+    in_trash_count: 활성 정리함(photo_trash)에 있어 목록에서 제외한 missing = 1 파일 수 (🗑 휴지통에서 되돌리기 가능)
     items: 최근에 본 순(단독 원본 먼저), limit 기본 100 · 최대 500, offset 으로 더 보기"""
     denied = _require_admin()
     if denied:
@@ -3328,22 +3348,20 @@ def api_photo_missing():
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
-        missing_files_count = conn.execute("SELECT COUNT(*) FROM photo_files WHERE missing = 1").fetchone()[0]
+        missing_files_count = conn.execute(
+            f"SELECT COUNT(*) FROM photo_files f WHERE f.missing = 1 AND {NOT_IN_ACTIVE_TRASH_SQL}").fetchone()[0]
         orphan_photos_count = conn.execute(_MISSING_ORPHAN_PHOTOS_SQL).fetchone()[0]
+        # 활성 정리함(photo_trash)에 있어 사라진 파일 목록에서 제외한 파일 수 (되돌릴 수 있음 — 🗑 휴지통)
         in_trash_count = conn.execute(
-            """SELECT COUNT(*) FROM photo_files f WHERE f.missing = 1 AND EXISTS (
-                   SELECT 1 FROM photo_trash t WHERE t.media_id = f.media_id AND t.rel_path = f.rel_path
-                     AND t.restored_at IS NULL AND t.purged_at IS NULL)""").fetchone()[0]
+            f"SELECT COUNT(*) FROM photo_files f WHERE f.missing = 1 AND {IN_ACTIVE_TRASH_SQL}").fetchone()[0]
         rows = conn.execute(
-            """SELECT f.id AS file_id, f.photo_id, f.rel_path, f.media_id, m.name AS media,
+            f"""SELECT f.id AS file_id, f.photo_id, f.rel_path, f.media_id, m.name AS media,
                       f.last_seen_at,
                       NOT EXISTS (SELECT 1 FROM photo_files fl WHERE fl.photo_id = f.photo_id
                                   AND fl.missing = 0) AS orphan,
-                      EXISTS (SELECT 1 FROM photo_trash t WHERE t.media_id = f.media_id
-                              AND t.rel_path = f.rel_path AND t.restored_at IS NULL
-                              AND t.purged_at IS NULL) AS in_trash
+                      {IN_ACTIVE_TRASH_SQL} AS in_trash
                FROM photo_files f LEFT JOIN media m ON m.id = f.media_id
-               WHERE f.missing = 1
+               WHERE f.missing = 1 AND {NOT_IN_ACTIVE_TRASH_SQL}
                ORDER BY orphan DESC, COALESCE(f.last_seen_at, '') DESC, f.id DESC
                LIMIT ? OFFSET ?""", (limit, offset)).fetchall()
         items = [{"file_id": r["file_id"], "photo_id": r["photo_id"], "rel_path": r["rel_path"],
@@ -3362,8 +3380,9 @@ def api_photo_missing():
 @bp.route("/api/photos/missing/purge", methods=["POST"])
 def api_photo_missing_purge():
     """🗑 사라진 파일(missing = 1) DB 정리 (관리자 전용).
-    body(선택): {file_ids?: [int]} — 없거나 비면 missing = 1 인 모든 행을 정리합니다.
-    missing = 0 인 살아 있는 파일 행은 절대 지우지 않습니다.
+    body(선택): {file_ids?: [int]} — 없거나 비면 활성 정리함(photo_trash)에 없는 missing = 1 인 모든 행을 정리합니다.
+    missing = 0 인 살아 있는 파일 행과 활성 정리함(photo_trash)에 있어 되돌릴 수 있는 파일 행은 절대 지우지 않습니다
+    (건너뛴 정리함 파일 수는 skipped_in_trash 로 돌려줍니다).
     남은 파일 행이 하나도 없어진 사진(photos)은 딸린 정보(photo_ai·photo_flags·photo_tags·photo_links·
     photo_similar_pairs·photo_faces)까지 한 트랜잭션에서 함께 정리합니다 (디스크 원본은 건드리지 않음)."""
     denied = _require_admin()
@@ -3382,20 +3401,35 @@ def api_photo_missing_purge():
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
+        # 활성 정리함(photo_trash)에 있어 되돌릴 수 있는 파일은 정리 대상에서 뺍니다 (복원하면 photo_files 행이
+        # missing = 0 으로 되살아나야 하므로 행을 지우지 않음). 완전 삭제(purged_at)된 뒤에는 다시 대상입니다.
+        if file_ids is None:
+            target_ids = [r[0] for r in conn.execute(
+                f"SELECT f.id FROM photo_files f WHERE f.missing = 1 AND {NOT_IN_ACTIVE_TRASH_SQL} ORDER BY f.id")]
+            skipped_in_trash = conn.execute(
+                f"SELECT COUNT(*) FROM photo_files f WHERE f.missing = 1 AND {IN_ACTIVE_TRASH_SQL}").fetchone()[0]
+        else:
+            target_ids, skipped_in_trash = [], 0
+            for chunk in _chunks(file_ids):
+                marks = ",".join("?" * len(chunk))
+                target_ids += [r[0] for r in conn.execute(
+                    f"SELECT f.id FROM photo_files f WHERE f.missing = 1 AND {NOT_IN_ACTIVE_TRASH_SQL} AND f.id IN ({marks})",
+                    chunk)]
+                skipped_in_trash += conn.execute(
+                    f"SELECT COUNT(*) FROM photo_files f WHERE f.missing = 1 AND {IN_ACTIVE_TRASH_SQL} AND f.id IN ({marks})",
+                    chunk).fetchone()[0]
         # 정리 대상 파일이 속한 사진(중 이번 정리로 사진 자체가 사라질 수 있는 것)을 미리 모읍니다
         candidate_pids = set()
-        if file_ids is None:
-            candidate_pids = {r[0] for r in conn.execute(
-                "SELECT DISTINCT photo_id FROM photo_files WHERE missing = 1 AND photo_id IS NOT NULL")}
-        else:
-            for chunk in _chunks(file_ids):
-                candidate_pids.update(r[0] for r in conn.execute(
-                    f"SELECT DISTINCT photo_id FROM photo_files WHERE missing = 1 AND photo_id IN ({','.join('?' * len(chunk))})",
-                    chunk))
-        res = pix.purge_missing_photo_files(conn, file_ids)
+        for chunk in _chunks(target_ids):
+            candidate_pids.update(r[0] for r in conn.execute(
+                f"SELECT DISTINCT photo_id FROM photo_files WHERE missing = 1 AND photo_id IS NOT NULL AND id IN ({','.join('?' * len(chunk))})",
+                chunk))
+        res = (pix.purge_missing_photo_files(conn, target_ids) if target_ids
+               else {"deleted_files": 0, "deleted_photos": 0, "deleted_extras": 0})
         if conn.in_transaction:
             conn.commit()
-        remaining_missing = conn.execute("SELECT COUNT(*) FROM photo_files WHERE missing = 1").fetchone()[0]
+        remaining_missing = conn.execute(
+            f"SELECT COUNT(*) FROM photo_files f WHERE f.missing = 1 AND {NOT_IN_ACTIVE_TRASH_SQL}").fetchone()[0]
         remaining_orphan = conn.execute(_MISSING_ORPHAN_PHOTOS_SQL).fetchone()[0]
         candidate_list = sorted(p for p in candidate_pids if p is not None)
         alive_pids = set()
@@ -3416,7 +3450,7 @@ def api_photo_missing_purge():
     _invalidate_caches()
     return jsonify({"ok": True, "success": True, "deleted_files": res["deleted_files"],
                     "deleted_photos": res["deleted_photos"], "deleted_extras": res["deleted_extras"],
-                    "deleted_photo_ids": deleted_photo_ids,
+                    "deleted_photo_ids": deleted_photo_ids, "skipped_in_trash": skipped_in_trash,
                     "remaining_missing_files": remaining_missing,
                     "remaining_orphan_photos": remaining_orphan})
 
@@ -3486,6 +3520,7 @@ def api_photo_absent_purge():
         파일이 아직 있으면(file_present), 설정 밖 매체·매체 밖 경로·권한/I/O 오류면(verify_failed)
         아무것도 지우지 않고 409 로 거부합니다.
       · 다른 살아 있는 사본이 남아 있는 사진은 photos 행을 지우지 않고 사라진 파일 행만 정리합니다.
+      · 활성 정리함(photo_trash)에 있어 되돌릴 수 있는 파일 행(missing = 1)은 건너뜁니다 (skipped_in_trash).
       · 디스크의 원본 파일은 건드리지 않습니다.
     """
     denied = _require_admin()
@@ -3507,7 +3542,8 @@ def api_photo_absent_purge():
         rows = []
         for chunk in _chunks(file_ids):
             rows += conn.execute(
-                f"""SELECT f.id, f.photo_id, f.rel_path, f.missing, f.media_id, m.name AS media
+                f"""SELECT f.id, f.photo_id, f.rel_path, f.missing, f.media_id, m.name AS media,
+                           {IN_ACTIVE_TRASH_SQL} AS in_trash
                     FROM photo_files f LEFT JOIN media m ON m.id = f.media_id
                     WHERE f.id IN ({','.join('?' * len(chunk))})""", chunk).fetchall()
         media_names = sorted({r["media"] for r in rows if r["media"]})
@@ -3518,8 +3554,11 @@ def api_photo_absent_purge():
                             "code": "media_unmounted", "unmounted_file_ids": unmounted_ids}), 409
         cfg_map = _media_config_map(cfg) if cfg is not None else {}
         target_ids, present_ids, unverified_ids = [], [], []
+        skipped_in_trash = [r["id"] for r in rows if r["missing"] and r["in_trash"]]
         for r in rows:
             if r["missing"]:
+                if r["in_trash"]:
+                    continue   # 활성 정리함(photo_trash)에 있어 되돌릴 수 있는 파일 — DB 행을 지우지 않음
                 target_ids.append(r["id"])
                 continue
             name = r["media"]
@@ -3546,8 +3585,9 @@ def api_photo_absent_purge():
         if not target_ids:
             return jsonify({"ok": True, "success": True, "deleted_files": 0, "deleted_photos": 0,
                             "deleted_extras": 0, "deleted_photo_ids": [], "purged_file_ids": [],
+                            "skipped_in_trash": skipped_in_trash,
                             "remaining_missing_files": conn.execute(
-                                "SELECT COUNT(*) FROM photo_files WHERE missing = 1").fetchone()[0],
+                                f"SELECT COUNT(*) FROM photo_files f WHERE f.missing = 1 AND {NOT_IN_ACTIVE_TRASH_SQL}").fetchone()[0],
                             "remaining_orphan_photos": conn.execute(_MISSING_ORPHAN_PHOTOS_SQL).fetchone()[0]})
         candidate_pids = sorted({int(r["photo_id"]) for r in rows if r["photo_id"] is not None})
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -3563,7 +3603,8 @@ def api_photo_absent_purge():
         res = pix.purge_missing_photo_files(conn, target_ids)
         if conn.in_transaction:
             conn.commit()
-        remaining_missing = conn.execute("SELECT COUNT(*) FROM photo_files WHERE missing = 1").fetchone()[0]
+        remaining_missing = conn.execute(
+            f"SELECT COUNT(*) FROM photo_files f WHERE f.missing = 1 AND {NOT_IN_ACTIVE_TRASH_SQL}").fetchone()[0]
         remaining_orphan = conn.execute(_MISSING_ORPHAN_PHOTOS_SQL).fetchone()[0]
         alive_pids = set()
         for chunk in _chunks(candidate_pids):
@@ -3583,7 +3624,7 @@ def api_photo_absent_purge():
     _invalidate_caches()
     return jsonify({"ok": True, "success": True, "deleted_files": res["deleted_files"],
                     "deleted_photos": res["deleted_photos"], "deleted_extras": res["deleted_extras"],
-                    "deleted_photo_ids": deleted_photo_ids,
+                    "deleted_photo_ids": deleted_photo_ids, "skipped_in_trash": skipped_in_trash,
                     "purged_file_ids": target_ids, "verified_absent": True,
                     "remaining_missing_files": remaining_missing,
                     "remaining_orphan_photos": remaining_orphan})

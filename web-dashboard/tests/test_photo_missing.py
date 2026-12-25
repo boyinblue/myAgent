@@ -5,7 +5,10 @@
 - GET /api/photos/missing: 관리자 전용(비관리자·비로그인 403 admin_required),
   missing_files_count · orphan_photos_count · in_trash_count · items
   (file_id·photo_id·rel_path·media_id·media·last_seen_at·orphan·in_trash) · limit/offset.
+  활성 정리함(photo_trash: restored_at IS NULL AND purged_at IS NULL)에 있는 missing = 1 파일은
+  정상 정리한 파일이라 목록·개수에서 제외하고 in_trash_count(제외한 수)로만 셉니다.
 - POST /api/photos/missing/purge: file_ids 지정/생략(전체) 정리. missing = 0 인 살아 있는 파일과
+  활성 정리함(photo_trash)에 있어 되돌릴 수 있는 파일은 절대 건드리지 않습니다.
   살아 있는 사본이 남은 사진은 절대 건드리지 않습니다. 남은 파일이 없어진 사진은 photos 와
   딸린 정보(photo_ai·photo_flags·photo_tags·photo_links·photo_similar_pairs·photo_faces)까지
   한 트랜잭션에서 정리하고 캐시를 비웁니다.
@@ -307,20 +310,39 @@ class PhotoMissingApiTest(unittest.TestCase):
         self.assertEqual(photos._tags_cache, {})
         self.assertEqual(photos._tag_weights_cache, {})
 
-    def test_purge_keeps_content_info_when_restorable_trash_entry_remains(self):
-        """휴지통(.photo_trash)에서 되돌릴 수 있는 기록이 남아 있으면 사진 내용 정보(플래그·태그)는 보존합니다
-        (_delete_gone_photo_files 와 같은 기준 — 나중에 되돌려 다시 인덱싱해도 설정이 유지됨)."""
+    def test_active_trash_entry_is_excluded_and_purge_skips_it(self):
+        """활성 정리함(photo_trash: 되돌릴 수 있는)에 있는 missing = 1 파일은 사라진 파일로 세지 않고,
+        DB 정리(전체·file_ids)에서도 건너뜁니다 (되돌리면 photo_files 행이 missing = 0 으로 되살아나야 함).
+        영구 삭제(purged_at) 뒤에도 photo_files.missing = 1 이 남아 있으면 다시 사라진 파일로 보입니다."""
         t = self.add_photo([(1, "2024/t/IMG_1.JPG", 1)], flags=True, tags=["복구"], trash=True)
         self.make_admin(True)
         data = self.call("get", "/api/photos/missing").get_json()
-        self.assertEqual(data["orphan_photos_count"], 1)
+        self.assertEqual(data["missing_files_count"], 0)
+        self.assertEqual(data["orphan_photos_count"], 0)
         self.assertEqual(data["in_trash_count"], 1)
-        self.assertTrue(data["items"][0]["in_trash"])
+        self.assertEqual(data["items"], [])
+        # 전체 정리 · file_ids 정리 모두 활성 정리함 행은 건너뜁니다
         res = self.call("post", "/api/photos/missing/purge", json={}).get_json()
-        self.assertEqual((res["deleted_files"], res["deleted_photos"]), (1, 1))
-        self.assertEqual(self.scalar("SELECT COUNT(*) FROM photos WHERE id = ?", (t["id"],)), 0)
+        self.assertEqual((res["deleted_files"], res["deleted_photos"], res["skipped_in_trash"]), (0, 0, 1))
+        res = self.call("post", "/api/photos/missing/purge", json={"file_ids": [t["file_ids"][0]]}).get_json()
+        self.assertEqual((res["deleted_files"], res["deleted_photos"], res["skipped_in_trash"]), (0, 0, 1))
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM photo_files WHERE id = ?", (t["file_ids"][0],)), 1)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM photos WHERE id = ?", (t["id"],)), 1)
         self.assertEqual(self.scalar("SELECT COUNT(*) FROM photo_flags WHERE sha256 = ?", (t["sha256"],)), 1)
         self.assertEqual(self.scalar("SELECT COUNT(*) FROM photo_tags WHERE sha256 = ?", (t["sha256"],)), 1)
+        # 영구 삭제(purged_at) 뒤에는 다시 사라진 파일로 보이고 정리할 수 있습니다
+        conn = pix.connect(self.db_path)
+        conn.execute("UPDATE photo_trash SET purged_at = ? WHERE photo_id = ?", (pix.now_iso(), t["id"]))
+        conn.commit()
+        conn.close()
+        data = self.call("get", "/api/photos/missing").get_json()
+        self.assertEqual((data["missing_files_count"], data["orphan_photos_count"], data["in_trash_count"]),
+                         (1, 1, 0))
+        self.assertEqual(data["items"][0]["file_id"], t["file_ids"][0])
+        self.assertFalse(data["items"][0]["in_trash"])
+        res = self.call("post", "/api/photos/missing/purge", json={}).get_json()
+        self.assertEqual((res["deleted_files"], res["deleted_photos"], res["skipped_in_trash"]), (1, 1, 0))
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM photos WHERE id = ?", (t["id"],)), 0)
 
 
 class PhotoMissingTemplateTest(unittest.TestCase):

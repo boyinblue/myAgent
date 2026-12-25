@@ -11858,7 +11858,8 @@
   // ---------------- 🔌 사라진 파일(Disconnected) 안내 · DB 정리 (사진 뷰어 · 관리자) ----------------
   function photoMissingNoticeHtml(d) {
     const files = d.files || [];
-    const missing = files.filter((f) => f.missing);
+    // 활성 정리함(photo_trash)에 있어 되돌릴 수 있는 파일(in_trash)은 정상 정리한 파일이라 Disconnected 가 아닙니다
+    const missing = files.filter((f) => f.missing && !f.in_trash);
     const reason = d.disconnect_reason || '';
     const unmounted = Array.isArray(d.unmounted_media) ? d.unmounted_media.filter(Boolean) : [];
     const mediaUnmounted = reason === 'media_unmounted' || (!!d.disconnected && d.has_live_file === false && unmounted.length > 0);
@@ -14376,7 +14377,7 @@
     const deletable = viewerDeletableFiles(d);
     const canDelete = photoState.admin && deletable.length >= 2;
     const rows = files.map((f) => {
-      const status = f.missing ? ' (사라짐)' : (f.media_connected === false ? ' (매체 연결 끊김)' : (f.exists === false ? ' (파일 없음)' : ''));
+      const status = f.in_trash ? ' (휴지통에 있음)' : (f.missing ? ' (사라짐)' : (f.media_connected === false ? ' (매체 연결 끊김)' : (f.exists === false ? ' (파일 없음)' : '')));
       const del = canDelete && deletable.includes(f)
         ? `<button type="button" class="photo-viewer-file-del" onclick="deleteViewerFile(${Number(d.id)}, ${Number(f.id)})" title="이 파일만 정리함으로 이동 (복원 가능)" aria-label="이 파일만 삭제" data-tip="🗑️ 이 파일만 삭제" data-tip-sub="나머지 사본은 유지 · 정리함에서 복원 가능">🗑️</button>`
         : '';
@@ -17845,11 +17846,15 @@
     if (status) {
       status.textContent = total
         ? `표시 ${photoMissing.items.length.toLocaleString()} / 전체 ${total.toLocaleString()}건` +
-          (photoMissing.orphan ? ` · 단독 원본 ${photoMissing.orphan.toLocaleString()}건` : '') : '';
+          (photoMissing.orphan ? ` · 단독 원본 ${photoMissing.orphan.toLocaleString()}건` : '') +
+          (photoMissing.inTrash ? ` · 정리함(휴지통)에 있어 제외 ${photoMissing.inTrash.toLocaleString()}건` : '') : '';
     }
     if (!photoMissing.loaded) { list.innerHTML = '<p class="photo-auto-empty">불러오는 중…</p>'; return; }
     if (!total) {
-      list.innerHTML = '<p class="photo-missing-empty">사라진 파일이 없습니다 ✓</p>';
+      const excluded = photoMissing.inTrash
+        ? `<p class="photo-auto-empty">🗑 정리함(휴지통)에 있는 파일 ${photoMissing.inTrash.toLocaleString()}건은 제외했습니다 — 정상 정리한 파일은 🛠 사진 관리 → 🗑 휴지통에서 되돌릴 수 있습니다.</p>`
+        : '';
+      list.innerHTML = `<p class="photo-missing-empty">사라진 파일이 없습니다 ✓</p>${excluded}`;
       return;
     }
     const rows = photoMissing.items.map((it) => {
@@ -17914,7 +17919,7 @@
       : `사라진 파일 ${count.toLocaleString()}건의 DB 행을 정리할까요?\n\n` +
         `· 단독 원본 ${Number(photoMissing.orphan || 0).toLocaleString()}건은 사진의 DB 정보(태그·설명·플래그·얼굴 등)까지 함께 지워집니다\n` +
         `· 원본 파일은 디스크에서 지우지 않고 DB 행만 정리합니다 (되돌릴 수 없음)\n` +
-        (photoMissing.inTrash ? `· 휴지통(.photo_trash)에 있는 파일 ${Number(photoMissing.inTrash).toLocaleString()}건 — 되돌릴 파일은 🗑 휴지통에서 먼저 되돌려 주세요\n` : '') +
+        (photoMissing.inTrash ? `· 정리함(휴지통)에 있는 파일 ${Number(photoMissing.inTrash).toLocaleString()}건은 정리 대상에서 제외했습니다 (되돌릴 파일은 🗑 휴지통에서)\n` : '') +
         `\nData 디스크를 잠깐 뺀 상태라면 취소하고 다시 연결한 뒤 스캔해 주세요.`;
     if (!confirm(msg)) return;
     const btn = document.getElementById('photoMissingPurgeAll');
