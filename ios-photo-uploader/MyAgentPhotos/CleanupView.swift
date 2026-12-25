@@ -305,13 +305,13 @@ final class CleanupModel: ObservableObject {
         }
 
         let snaps = Self.loadSnaps()
-        let bursts = Self.buildBurstGroups(from: snaps, assetPhotoIds: server?.assetPhotoIds ?? [:])
         progressText = "서버 분석 결과를 확인하는 중…"
         let hadServerConfig = AppSettings.shared.apiRoutes != nil
         let server = await CleanupAPI.fetchGroups(deviceId: AppSettings.shared.deviceId)
         if server == nil && hadServerConfig {
             lastError = "서버 분석 결과를 불러오지 못했습니다. 기기에서 찾은 후보만 보여 드려요."
         }
+        let bursts = Self.buildBurstGroups(from: snaps, assetPhotoIds: server?.assetPhotoIds ?? [:])
         let duplicates = Self.buildDuplicateGroups(from: snaps, server: server)
         let all = (duplicates + bursts).sorted { lhs, rhs in
             let ld = lhs.assets.compactMap { $0.creationDate }.max() ?? .distantPast
