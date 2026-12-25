@@ -105,8 +105,14 @@ struct BurstGIFWizardView: View {
         case 1: return orderedIncluded.count >= 2 && included.contains(keeper)
         case 2: return orderedIncluded.count >= 2
         case 3: return saveMode == .sameFolder || !customDirInvalid
+        case 4: return canCreate
         default: return false
         }
+    }
+
+    /// 4단계 ‘GIF 만들기’ 버튼 조건 — 앞 단계에서 고른 사진·대표·저장 위치가 모두 유효해야 합니다.
+    private var canCreate: Bool {
+        orderedIncluded.count >= 2 && included.contains(keeper) && (saveMode == .sameFolder || !customDirInvalid)
     }
 
     private var locationSummary: String {
@@ -232,7 +238,7 @@ struct BurstGIFWizardView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(isCreating || !canAdvance)
+                .disabled(isCreating || !canCreate)
             }
         }
         .padding(.horizontal, 16)
