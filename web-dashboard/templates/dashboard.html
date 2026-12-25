@@ -318,6 +318,50 @@
     .photo-burst-only[hidden] { display: none; }
     .photo-burst-result { max-width: min(100%, 480px); border-radius: 8px; display: block; }
     .photo-cleanup-note { font-size: 12px; color: var(--text-muted); background: var(--bg-subtle); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; margin-bottom: 10px; }
+    /* 🎞 연속 사진 GIF 단계별 마법사 (4단계 모달) */
+    .burst-wizard-modal { background: rgba(15, 23, 42, 0.55); z-index: 1300; }
+    .burst-wizard-card { background: var(--bg-surface); border-radius: 12px; padding: 20px 22px; width: 640px; max-width: 94vw; max-height: 92vh; display: flex; flex-direction: column; gap: 12px; box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25); }
+    .burst-wizard-head h3 { margin: 0 0 8px; font-size: 1.05rem; }
+    .burst-wizard-steps { display: flex; gap: 6px; list-style: none; margin: 0; padding: 0; flex-wrap: wrap; }
+    .burst-wizard-steps li { font-size: 11.5px; padding: 3px 8px; border-radius: 999px; background: var(--bg-subtle); border: 1px solid var(--border); color: var(--text-muted); white-space: nowrap; }
+    .burst-wizard-steps li.active { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); font-weight: 600; }
+    .burst-wizard-steps li.done { color: var(--text); }
+    .burst-wizard-body { overflow-y: auto; min-height: 220px; }
+    .burst-wizard-body h4 { margin: 0 0 8px; font-size: 0.95rem; }
+    .burst-wizard-body .bw-hint { margin: 4px 0 0; font-size: 12px; color: var(--text-muted); }
+    .burst-wizard-foot { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+    .burst-wizard-foot button { padding: 7px 14px; border-radius: var(--radius-btn); cursor: pointer; }
+    .burst-wizard-foot button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .bw-rep-preview { display: flex; gap: 12px; align-items: center; margin-bottom: 10px; padding: 8px 10px; background: var(--bg-subtle); border: 1px solid var(--border); border-radius: 8px; }
+    .bw-rep-preview img { width: 120px; height: 90px; object-fit: contain; border-radius: 6px; background: #0f172a; flex: none; }
+    .bw-rep-preview b { display: block; font-size: 13px; }
+    .bw-rep-preview span { font-size: 12px; color: var(--text-muted); }
+    .bw-photo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 8px; }
+    .bw-photo { position: relative; display: flex; flex-direction: column; gap: 4px; padding: 4px; border: 2px solid var(--border); border-radius: 8px; background: var(--bg-surface); }
+    .bw-photo.off { opacity: 0.45; }
+    .bw-photo.keep { border-color: var(--success); }
+    .bw-photo img { width: 100%; height: 78px; object-fit: cover; border-radius: 5px; display: block; background: var(--bg-inset); cursor: pointer; }
+    .bw-photo .bw-photo-check { position: absolute; top: 6px; left: 6px; width: 18px; height: 18px; z-index: 2; }
+    .bw-photo .bw-photo-name { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted); }
+    .bw-photo .bw-keep-btn { font-size: 11px; padding: 2px 4px; border-radius: 6px; border: 1px solid var(--border-strong); background: var(--bg-surface); color: var(--text); cursor: pointer; }
+    .bw-photo.keep .bw-keep-btn { background: var(--success-solid); border-color: var(--success); color: #fff; font-weight: 600; }
+    .bw-preview-box { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 10px; background: #0f172a; border-radius: 10px; }
+    .bw-preview-box img { max-width: 100%; max-height: 240px; min-height: 120px; object-fit: contain; border-radius: 6px; }
+    .bw-preview-cap { font-size: 12px; color: #e2e8f0; }
+    .bw-slider-row { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+    .bw-slider-row input[type="range"] { flex: 1; }
+    .bw-presets { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+    .bw-preset { padding: 5px 10px; font-size: 12px; border-radius: 999px; border: 1px solid var(--border-strong); background: var(--bg-surface); color: var(--text); cursor: pointer; }
+    .bw-preset.on { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); font-weight: 600; }
+    .bw-output-opt { display: flex; gap: 8px; align-items: flex-start; margin-bottom: 6px; font-size: 13px; }
+    .bw-output-custom { margin: 4px 0 12px 22px; display: flex; flex-direction: column; gap: 6px; }
+    .bw-output-custom[hidden] { display: none; }
+    .bw-output-custom input, .bw-output-custom select { width: 100%; box-sizing: border-box; padding: 7px 9px; border: 1px solid var(--border-strong); border-radius: 6px; font-size: 13px; background: var(--bg-surface); color: var(--text); }
+    .bw-cleanup { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; padding: 8px 10px; background: var(--bg-subtle); border: 1px solid var(--border); border-radius: 8px; margin-top: 6px; }
+    .bw-summary { width: 100%; border-collapse: collapse; font-size: 13px; }
+    .bw-summary th, .bw-summary td { border-bottom: 1px solid var(--border); padding: 6px; text-align: left; vertical-align: top; }
+    .bw-summary th { width: 84px; color: var(--text-muted); font-weight: 600; white-space: nowrap; }
+    .bw-note-preview { white-space: pre-wrap; word-break: break-word; font-size: 12px; background: var(--bg-subtle); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; margin: 4px 0 0; }
     .photo-dup-files { list-style: none; margin-left: 0 !important; }
     .photo-dup-ai { font-size: 12px; color: var(--accent); background: var(--accent-soft); border-radius: 6px; padding: 4px 8px; margin-top: 6px; }
     .photo-dup-files label { cursor: pointer; }
@@ -3412,6 +3456,7 @@
             <select id="dayPhotoSort" class="day-photo-sort" onchange="onDayPhotoSortChange(this.value)" title="그날 사진 정렬" aria-label="그날 사진 정렬"><option value="taken_asc">촬영순</option><option value="name_asc">파일명순</option><option value="name_desc">파일명 역순</option></select>
             <button type="button" class="day-photo-select-all day-btn" id="dayPhotoSelectAllBtn" onclick="toggleDayPhotosSelection()" title="이 날 사진 전체 선택/해제" aria-pressed="false">전체</button>
             {% if is_admin_user %}<button type="button" class="photo-lock" onclick="togglePhotoSensitive()">🔒</button>{% endif %}
+            {% if is_admin_user %}<button type="button" class="photo-hidden-view" id="dayHiddenBtn" onclick="toggleDayHiddenView()" title="그날의 숨김 사진도 함께 보기 (관리자)" aria-pressed="false">🙈 숨김 사진 보기</button>{% endif %}
           </span></h3>
         <div class="day-tags" id="dayTags"></div>
         {% if is_admin_user %}<div class="day-hidden-bar" id="dayHiddenBar" style="display:none;"></div>{% endif %}
@@ -5043,6 +5088,23 @@
           <button type="button" onclick="closeCrawlModal()" class="btn-secondary">취소</button>
           <button type="button" onclick="triggerCrawl()" class="btn-primary">🚀 실행</button>
         </div>
+      </div>
+    </div>
+
+    <!-- 🎞 연속 사진 GIF 단계별 마법사 (1 사진·대표 → 2 간격·미리보기 → 3 저장·정리 → 4 확인) -->
+    <div id="burstWizardModal" class="modal-overlay burst-wizard-modal" role="dialog" aria-modal="true" aria-labelledby="burstWizardTitle" style="display:none;" onclick="if(event.target===this) closeBurstWizard()">
+      <div class="burst-wizard-card" role="document">
+        <div class="burst-wizard-head">
+          <h3 id="burstWizardTitle">🎞 연속 사진 GIF 만들기</h3>
+          <ol class="burst-wizard-steps" id="burstWizardSteps">
+            <li data-step="1">1 사진·대표</li>
+            <li data-step="2">2 간격·미리보기</li>
+            <li data-step="3">3 저장·정리</li>
+            <li data-step="4">4 확인</li>
+          </ol>
+        </div>
+        <div class="burst-wizard-body" id="burstWizardBody"></div>
+        <div class="burst-wizard-foot" id="burstWizardFoot"></div>
       </div>
     </div>
 
@@ -8295,6 +8357,7 @@
   }
 
   function renderDayHiddenControls() {
+    if (typeof renderDayHiddenBtn === 'function') renderDayHiddenBtn();
     const bar = document.getElementById('dayHiddenBar');
     if (!bar) return;
     const d = dayState.dayHidden || {};
@@ -8355,9 +8418,24 @@
     } catch (e) { alert('❌ ' + e.message); }
   }
 
-  function toggleDayHiddenView() {
-    if (!photoState.admin) return;
+  // 🙈 숨김 사진 보기 버튼 상태 (그날보기 헤더 · 관리자 전용) — 🔒 민감 사진 보기 토글 옆의 같은 방식 토글
+  function renderDayHiddenBtn() {
+    const btn = document.getElementById('dayHiddenBtn');
+    if (!btn) return;
+    const on = photoState.admin && !!dayState.showHidden;
+    btn.classList.toggle('on', on);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    btn.textContent = on ? '🙈 숨김 사진 보는 중' : '🙈 숨김 사진 보기';
+    btn.title = on ? '그날의 숨김 사진도 함께 보는 중 — 누르면 다시 숨깁니다 (관리자)'
+      : '그날의 숨김 사진도 함께 보기 (관리자)';
+  }
+
+  async function toggleDayHiddenView() {
+    if (!photoState.admin) {
+      if (!(await ensurePhotoAdmin('숨김 사진을 보려면 관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.'))) return;
+    }
     dayState.showHidden = !dayState.showHidden;
+    renderDayHiddenBtn();
     renderDayHiddenControls();
     renderDayPhotos(true);
   }
@@ -11418,6 +11496,7 @@
     if (on('day')) {
       params.set('from', dayState.date);
       params.set('to', dayState.date);
+      if (photoSensitiveOn()) params.set('show_sensitive', '1');
       if (photoState.admin && dayState.showHidden) params.set('show_hidden', '1');
     } else if (on('photos')) {
       const mode = photoState.mode;
@@ -13543,7 +13622,7 @@
   // ---- 🎞 연속 사진 → GIF (관리자)
   function burstGroupHtml(g) {
     const gi = photoState.groups.length;
-    photoState.groups.push({ ids: g.photos.map((p) => p.id), keep: g.best_id, count: g.count, loose: g.loose, skip: new Set() });
+    photoState.groups.push({ ids: g.photos.map((p) => p.id), keep: g.best_id, count: g.count, loose: g.loose, skip: new Set(), photos: g.photos });
     const buttons = (p) => `<button type="button" class="photo-burst-skip" onclick="event.stopPropagation(); toggleBurstSkip(${gi}, ${p.id})">✕ 제외</button>
       <button type="button" class="photo-keep-btn" onclick="event.stopPropagation(); setBurstKeep(${gi}, ${p.id})">📌 대표</button>`;
     const notes = [`${g.count}장`, g.seconds ? `${g.seconds}초 동안` : '1초 이내'];
@@ -13552,8 +13631,8 @@
     if (g.copies) notes.push(`같은 컷 사본 ${g.copies}장은 제외`);
     setTimeout(() => markBurst(gi), 0);
     return `<div class="photo-group photo-burst-group" id="photoGroup${gi}"><h4>${notes.join(' · ')}
-      <button type="button" class="photo-cleanup-btn" onclick="makeBurstGif(${gi}, true)">🎞 ${g.photos.length}장 모두 GIF 로 만들고 대표 1장만 남기기</button>
-      <button type="button" class="photo-cleanup-btn" style="border-color:var(--text-subtle);color:var(--text);" onclick="makeBurstGif(${gi}, false)">GIF 만 만들기</button></h4>
+      <button type="button" class="photo-cleanup-btn" id="burstWizardBtn${gi}" style="border-color:var(--text-subtle);color:var(--text);" onclick="openBurstWizard(${gi})">🎞 ${g.photos.length}장 GIF 만들기</button>
+      <button type="button" class="photo-cleanup-btn" onclick="openBurstWizard(${gi}, true)">🧹 대표 1장만 남기고 GIF 만들기</button></h4>
       <div class="photo-grid">${g.photos.map((p) => photoCell(p, g.best_id, buttons(p))).join('')}</div></div>`;
   }
 
@@ -13563,7 +13642,7 @@
     if (!g || !el) return;
     // 대표 사진도 GIF 에 들어갑니다. 버튼에는 ✕ 제외한 사진을 뺀 실제 장수를 보여 줍니다
     const main = el.querySelector('h4 .photo-cleanup-btn');
-    if (main) main.textContent = `🎞 ${g.ids.length - g.skip.size}장 모두 GIF 로 만들고 대표 1장만 남기기`;
+    if (main) main.textContent = `🎞 ${g.ids.length - g.skip.size}장 GIF 만들기`;
     el.querySelectorAll('.photo-cell').forEach((c) => {
       const id = Number(c.dataset.id);
       const skipped = g.skip.has(id);
@@ -13587,35 +13666,370 @@
     markBurst(gi);
   }
 
-  async function makeBurstGif(gi, cleanup) {
+  // ---- 🎞 연속 사진 GIF 단계별 마법사 (1 사진·대표 → 2 간격·미리보기 → 3 저장·정리 → 4 확인) ----
+  // 미리보기는 브라우저 타이머로 프레임 썸네일을 순서대로 바꿔 보여 줍니다 (서버 부하 없음).
+  const BURST_WIZARD_PRESETS = [{ label: '빠름', ms: 150 }, { label: '보통', ms: 300 }, { label: '느림', ms: 600 }];
+  const BURST_WIZARD_MIN_MS = 100;
+  const BURST_WIZARD_MAX_MS = 1500;
+  const burstWizard = { open: false, gi: null, step: 1, photos: [], included: new Set(), keep: null, frameMs: 300,
+    outputMode: 'same', outputDir: '', cleanup: false, folders: null, folderMedia: '', previewIdx: 0, previewTimer: null,
+    previewPlaying: true, busy: false, result: null };
+
+  function burstWizardPhoto(id) { return burstWizard.photos.find((p) => p.id === id) || photoState.items[id] || null; }
+  function bwIncludedPhotos() { return burstWizard.photos.filter((p) => burstWizard.included.has(p.id)); }
+  function bwIncludedIds() { return bwIncludedPhotos().map((p) => p.id); }
+  function bwRepPhoto() { return burstWizardPhoto(burstWizard.keep); }
+  function bwPathParts(p) {
+    const path = String((p && p.path) || '');
+    const i = path.indexOf(':');
+    if (i < 0) return { media: '', dir: '', file: (p && p.file_name) || '' };
+    const rel = path.slice(i + 1);
+    return { media: path.slice(0, i), dir: photoDirOf(rel), file: rel.slice(rel.lastIndexOf('/') + 1) };
+  }
+  function bwPhotoName(p) { return (p && (p.file_name || bwPathParts(p).file)) || `사진 ${p ? p.id : ''}`; }
+  function bwFrameLabel(ms) { return `${(ms / 1000).toFixed(2)}초 (${ms}ms)`; }
+  function bwKstNow() { return new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 19).replace('T', ' ') + ' KST'; }
+
+  function openBurstWizard(gi, cleanupDefault = false) {
     const g = photoState.groups[gi];
-    const el = document.getElementById(`photoGroup${gi}`);
-    const ids = g.ids.filter((id) => !g.skip.has(id));
-    if (ids.length < 2) { alert('GIF 를 만들려면 두 장 이상 있어야 합니다.'); return; }
-    if (cleanup && !confirm(`📌 대표 사진을 포함한 ${ids.length}장 모두를 촬영 순서대로 GIF 로 만듭니다.\n그런 다음 대표 사진 1장만 남기고 나머지 원본 ${ids.length - 1}장은 정리함으로 옮길까요?${g.loose ? '\n⚠ 덜 비슷한 사진도 섞여 있으니 따로 남길 사진이 없는지 확인하세요.' : ''}\n정리함에서 되돌릴 수 있습니다.`)) return;
-    const val = (id) => Number(document.getElementById(id).value);
-    const buttons = [...el.querySelectorAll('button')];
-    const main = el.querySelector(`h4 button:nth-of-type(${cleanup ? 1 : 2})`);
-    const label = main.textContent;
-    buttons.forEach((b) => { b.disabled = true; });
-    main.textContent = '⏳ GIF 만드는 중…';
+    if (!g) return;
+    const included = g.ids.filter((id) => !g.skip.has(id));
+    if (included.length < 2) { alert('GIF 를 만들려면 두 장 이상 있어야 합니다.'); return; }
+    const photos = (g.photos && g.photos.length ? g.photos : g.ids.map((id) => photoState.items[id])).filter(Boolean);
+    const delaySel = document.getElementById('photoBurstDelay');
+    const presetMs = Number(delaySel ? delaySel.value : 300);
+    const frameMs = Math.min(BURST_WIZARD_MAX_MS, Math.max(BURST_WIZARD_MIN_MS, Number.isFinite(presetMs) && presetMs > 0 ? presetMs : 300));
+    Object.assign(burstWizard, {
+      open: true, gi, step: 1, photos, included: new Set(included),
+      keep: included.includes(g.keep) ? g.keep : included[0], frameMs,
+      outputMode: 'same', outputDir: '', cleanup: !!cleanupDefault, folders: null, folderMedia: '',
+      previewIdx: 0, previewPlaying: true, busy: false, result: null,
+    });
+    const modal = document.getElementById('burstWizardModal');
+    if (modal) modal.style.display = 'flex';
+    renderBurstWizard();
+    loadBurstWizardFolders();
+  }
+
+  function closeBurstWizard() {
+    const created = !!(burstWizard.result && burstWizard.result.gif_id);
+    stopBurstWizardPreview();
+    burstWizard.open = false; burstWizard.gi = null; burstWizard.result = null;
+    const modal = document.getElementById('burstWizardModal');
+    if (modal) modal.style.display = 'none';
+    if (created) {
+      if (document.getElementById('tab-photos')?.classList.contains('active')) reloadPhotos();
+      if (document.getElementById('tab-day')?.classList.contains('active')) renderDayPhotos(true);
+    }
+  }
+
+  async function loadBurstWizardFolders() {
+    const media = bwPathParts(bwRepPhoto()).media;
+    if (burstWizard.folderMedia === media && burstWizard.folders) return;
+    burstWizard.folderMedia = media;
     try {
-      const data = await postJson('/api/photos/bursts/gif', { ids, keep_id: g.keep, cleanup,
-        max_distance: val('photoDistance'), max_gap: val('photoBurstGap'), size: val('photoBurstSize'), delay_ms: val('photoBurstDelay') });
-      const done = cleanup ? ` · 원본 ${data.moved}개 파일을 정리함으로 옮겼습니다` : '';
-      const skipped = (data.skipped || []).map((s) => `<br>건너뜀: ${escapeHtml(s.path)} — ${escapeHtml(s.reason)}`).join('');
-      const result = `<p class="photo-cleanup-note">✅ ${data.existing ? '이미 만들어 둔 GIF 입니다' : `${data.frames}장으로 GIF 를 만들었습니다`}: ${escapeHtml(data.path)}${done}${skipped}</p>
-        <img class="photo-burst-result" src="${photoAnimationUrl(data.gif_id)}" alt="만든 GIF">`;
-      if (cleanup) el.innerHTML = result;
-      else {
-        el.querySelectorAll('.photo-burst-done').forEach((n) => n.remove());
-        el.insertAdjacentHTML('beforeend', `<div class="photo-burst-done" style="margin-top:10px;">${result}</div>`);
-      }
+      const data = await readApiJson(await fetch('/api/photos/folders'));
+      if (!burstWizard.open || burstWizard.folderMedia !== media) return;
+      const all = Array.isArray(data.folders) ? data.folders : [];
+      burstWizard.folders = all.filter((f) => !media || f.media === media).sort((a, b) => String(a.dir || '').localeCompare(String(b.dir || '')));
     } catch (e) {
+      burstWizard.folders = [];
+    }
+    if (burstWizard.open && !burstWizard.result) renderBurstWizard();
+  }
+
+  function burstWizardNextAllowed() {
+    const w = burstWizard;
+    if (bwIncludedIds().length < 2 || !w.included.has(w.keep)) return false;
+    if (w.step === 3 && w.outputMode === 'custom' && !w.outputDir.trim()) return false;
+    return true;
+  }
+
+  function renderBurstWizard() {
+    const w = burstWizard;
+    const modal = document.getElementById('burstWizardModal');
+    if (!modal || !w.open) return;
+    modal.querySelectorAll('#burstWizardSteps li').forEach((li) => {
+      const n = Number(li.dataset.step);
+      li.classList.toggle('active', !w.result && n === w.step);
+      li.classList.toggle('done', !!w.result || n < w.step);
+    });
+    const body = document.getElementById('burstWizardBody');
+    if (w.result) {
+      body.innerHTML = burstWizardResultHtml();
+      stopBurstWizardPreview();
+    } else {
+      if (w.step === 1) body.innerHTML = burstWizardStep1Html();
+      else if (w.step === 2) body.innerHTML = burstWizardStep2Html();
+      else if (w.step === 3) body.innerHTML = burstWizardStep3Html();
+      else body.innerHTML = burstWizardStep4Html();
+      if (w.step === 2) startBurstWizardPreview(); else stopBurstWizardPreview();
+    }
+    renderBurstWizardFoot();
+  }
+
+  function renderBurstWizardFoot() {
+    const w = burstWizard;
+    const foot = document.getElementById('burstWizardFoot');
+    if (!foot) return;
+    if (w.result) { foot.innerHTML = `<button type="button" class="btn-primary" onclick="closeBurstWizard()">닫기</button>`; return; }
+    const canNext = burstWizardNextAllowed();
+    foot.innerHTML = `<button type="button" class="btn-secondary" onclick="closeBurstWizard()">취소</button>
+      <button type="button" class="btn-secondary" onclick="burstWizardGo(-1)" ${w.step === 1 || w.busy ? 'disabled' : ''}>← 이전</button>
+      ${w.step < 4
+        ? `<button type="button" class="btn-primary" onclick="burstWizardGo(1)" ${canNext ? '' : 'disabled'}>다음 →</button>`
+        : `<button type="button" class="btn-primary" onclick="runBurstWizard()" ${canNext && !w.busy ? '' : 'disabled'}>${w.busy ? '⏳ GIF 만드는 중…' : '🎞 GIF 만들기'}</button>`}`;
+  }
+
+  function burstWizardGo(delta) {
+    const w = burstWizard;
+    if (w.busy || w.result) return;
+    if (delta > 0 && !burstWizardNextAllowed()) return;
+    const next = Math.min(4, Math.max(1, w.step + delta));
+    if (next === w.step) return;
+    w.step = next;
+    if (next === 2) { w.previewIdx = 0; w.previewPlaying = true; }
+    renderBurstWizard();
+  }
+
+  function burstWizardStep1Html() {
+    const w = burstWizard;
+    const rep = bwRepPhoto();
+    const cards = w.photos.map((p) => {
+      const on = w.included.has(p.id), keep = p.id === w.keep;
+      return `<div class="bw-photo${on ? '' : ' off'}${keep ? ' keep' : ''}">
+        <input type="checkbox" class="bw-photo-check" ${on ? 'checked' : ''} onchange="bwToggleInclude(${p.id})" aria-label="GIF 에 포함">
+        <img src="${photoImgUrl(p.id, 's', p.rotation || 0)}" alt="${escapeHtml(bwPhotoName(p))}" onclick="bwSetKeep(${p.id})">
+        <span class="bw-photo-name" title="${escapeHtml(p.file_name || '')}">${escapeHtml(bwPhotoName(p))}</span>
+        <button type="button" class="bw-keep-btn" onclick="bwSetKeep(${p.id})">${keep ? '📌 대표' : '대표로'}</button>
+      </div>`;
+    }).join('');
+    const repImg = rep ? `<img src="${photoImgUrl(rep.id, 's', rep.rotation || 0)}" alt="대표 사진">` : '';
+    return `<h4>1단계 · GIF 에 넣을 사진을 고르고, 대표 사진 1장을 정하세요</h4>
+      <div class="bw-rep-preview">${repImg}
+        <div><b>📌 대표: ${escapeHtml(rep ? bwPhotoName(rep) : '')}</b>
+          <span>${rep ? escapeHtml(formatTakenAt(rep.taken_at) || '') : ''}</span><br>
+          <span>GIF 의 방향·해상도 기준이고, 원본을 정리할 때 남는 사진입니다.</span></div>
+      </div>
+      <div class="bw-photo-grid">${cards}</div>
+      <p class="bw-hint">포함 ${bwIncludedIds().length}장 / 전체 ${w.photos.length}장 · 체크를 끄면 GIF 에서 빼고, 사진을 누르면 대표로 정합니다.</p>`;
+  }
+
+  function bwToggleInclude(id) {
+    const w = burstWizard;
+    if (w.included.has(id)) {
+      if (w.included.size > 2) {
+        w.included.delete(id);
+        if (w.keep === id) w.keep = w.included.values().next().value;
+      }
+    } else {
+      w.included.add(id);
+    }
+    w.previewIdx = 0;
+    renderBurstWizard();
+  }
+
+  function bwSetKeep(id) {
+    const w = burstWizard;
+    if (!w.photos.some((p) => p.id === id)) return;
+    if (!w.included.has(id)) w.included.add(id);   // 대표 사진은 반드시 포함
+    w.keep = id;
+    renderBurstWizard();
+    loadBurstWizardFolders();
+  }
+
+  function burstWizardStep2Html() {
+    const w = burstWizard;
+    const list = bwIncludedPhotos();
+    const presets = BURST_WIZARD_PRESETS.map((p) => `<button type="button" class="bw-preset${w.frameMs === p.ms ? ' on' : ''}" data-ms="${p.ms}" onclick="bwSetFrameMs(${p.ms})">${p.label} ${(p.ms / 1000).toFixed(2).replace(/0$/, '')}초</button>`).join('');
+    return `<h4>2단계 · 사진 간격을 정하고 실제 움직임을 미리 보세요</h4>
+      <div class="bw-slider-row">
+        <input type="range" id="bwFrameMs" min="${BURST_WIZARD_MIN_MS}" max="${BURST_WIZARD_MAX_MS}" step="10" value="${w.frameMs}" oninput="bwSetFrameMs(this.value)" aria-label="사진 간격(밀리초)">
+        <b id="bwFrameMsLabel">${bwFrameLabel(w.frameMs)}</b>
+      </div>
+      <div class="bw-presets" id="bwPresets">${presets}</div>
+      <div class="bw-preview-box">
+        <img id="bwPreviewImg" src="" alt="실시간 미리보기">
+        <div class="bw-preview-cap" id="bwPreviewCap"></div>
+        <button type="button" class="bw-preset" id="bwPreviewToggle" onclick="bwTogglePreview()">⏸ 일시정지</button>
+      </div>
+      <p class="bw-hint">${list.length}장을 ${bwFrameLabel(w.frameMs)} 간격으로 순환 재생합니다. 슬라이더를 움직이면 미리보기 속도도 바로 바뀝니다.</p>`;
+  }
+
+  function bwSetFrameMs(value) {
+    const w = burstWizard;
+    const ms = Math.min(BURST_WIZARD_MAX_MS, Math.max(BURST_WIZARD_MIN_MS, Math.round(Number(value) || 300)));
+    w.frameMs = ms;
+    const slider = document.getElementById('bwFrameMs');
+    if (slider && Number(slider.value) !== ms) slider.value = ms;
+    const label = document.getElementById('bwFrameMsLabel');
+    if (label) label.textContent = bwFrameLabel(ms);
+    document.querySelectorAll('#bwPresets .bw-preset[data-ms]').forEach((b) => b.classList.toggle('on', Number(b.dataset.ms) === ms));
+    const cap = document.getElementById('bwPreviewCap');
+    if (cap) updateBurstWizardPreview();
+    if (w.previewPlaying) scheduleBurstWizardPreview();
+  }
+
+  function updateBurstWizardPreview() {
+    const w = burstWizard;
+    const list = bwIncludedPhotos();
+    const img = document.getElementById('bwPreviewImg');
+    const cap = document.getElementById('bwPreviewCap');
+    if (!img || !cap) return;
+    if (!list.length) { img.removeAttribute('src'); cap.textContent = ''; return; }
+    if (w.previewIdx >= list.length) w.previewIdx = 0;
+    const p = list[w.previewIdx];
+    img.src = photoImgUrl(p.id, 's', p.rotation || 0);
+    cap.textContent = `${w.previewIdx + 1} / ${list.length} · ${bwPhotoName(p)} (${bwFrameLabel(w.frameMs)})`;
+  }
+
+  function scheduleBurstWizardPreview() {
+    const w = burstWizard;
+    clearTimeout(w.previewTimer);
+    w.previewTimer = setTimeout(() => {
+      if (!w.open || w.step !== 2 || w.result || !w.previewPlaying) return;
+      const list = bwIncludedPhotos();
+      if (!list.length) return;
+      w.previewIdx = (w.previewIdx + 1) % list.length;
+      updateBurstWizardPreview();
+      scheduleBurstWizardPreview();
+    }, w.frameMs);
+  }
+
+  function startBurstWizardPreview() {
+    clearTimeout(burstWizard.previewTimer);
+    burstWizard.previewTimer = null;
+    updateBurstWizardPreview();
+    if (burstWizard.previewPlaying) scheduleBurstWizardPreview();
+  }
+
+  function stopBurstWizardPreview() {
+    clearTimeout(burstWizard.previewTimer);
+    burstWizard.previewTimer = null;
+  }
+
+  function bwTogglePreview() {
+    const w = burstWizard;
+    w.previewPlaying = !w.previewPlaying;
+    const btn = document.getElementById('bwPreviewToggle');
+    if (btn) btn.textContent = w.previewPlaying ? '⏸ 일시정지' : '▶ 재생';
+    if (w.previewPlaying) scheduleBurstWizardPreview(); else stopBurstWizardPreview();
+  }
+
+  function burstWizardStep3Html() {
+    const w = burstWizard;
+    const parts = bwPathParts(bwRepPhoto());
+    const media = parts.media, repDir = parts.dir;
+    const customOn = w.outputMode === 'custom';
+    const folders = (w.folders || []).filter((f) => !media || f.media === media);
+    const dirs = [''].concat(folders.map((f) => f.dir || ''), [repDir || '']).filter((d, i, arr) => arr.indexOf(d) === i);
+    const options = ['<option value="">기존 폴더 선택…</option>'].concat(dirs.map((d) => `<option value="${escapeHtml(d)}">${d ? escapeHtml(d) : '(매체 최상위)'}${d === (repDir || '') ? ' — 대표 사진 폴더' : ''}</option>`)).join('');
+    return `<h4>3단계 · 저장 위치와 원본 정리 방법을 고르세요</h4>
+      <label class="bw-output-opt"><input type="radio" name="bwOutputMode" value="same" ${customOn ? '' : 'checked'} onchange="bwSetOutputMode('same')">
+        <span><b>대표 사진과 같은 폴더</b><br><span class="bw-hint">${escapeHtml(media ? media + ':' : '')}${escapeHtml(repDir || '최상위')}</span></span></label>
+      <label class="bw-output-opt"><input type="radio" name="bwOutputMode" value="custom" ${customOn ? 'checked' : ''} onchange="bwSetOutputMode('custom')">
+        <span><b>다른 폴더에 저장</b><br><span class="bw-hint">매체(${escapeHtml(media || '대표 사진')}) 최상위 기준 상대 경로 — 없는 폴더는 새로 만듭니다.</span></span></label>
+      <div class="bw-output-custom" id="bwOutputCustom" ${customOn ? '' : 'hidden'}>
+        <select onchange="bwPickFolder(this.value)" aria-label="기존 폴더 선택">${options}</select>
+        <input type="text" id="bwOutputDir" list="bwOutputDirList" value="${escapeHtml(w.outputDir)}" placeholder="예: Pictures/GIF" spellcheck="false" oninput="bwSetOutputDir(this.value)">
+        <datalist id="bwOutputDirList">${dirs.map((d) => `<option value="${escapeHtml(d)}">`).join('')}</datalist>
+      </div>
+      <label class="bw-cleanup"><input type="checkbox" id="bwCleanup" ${w.cleanup ? 'checked' : ''} onchange="bwSetCleanup(this.checked)">
+        <span><b>🧹 대표 사진 1장만 남기기</b> — 나머지 원본 ${Math.max(0, bwIncludedIds().length - 1)}장은 GIF 를 만든 뒤 정리함(.photo_trash)으로 옮깁니다 (대시보드에서 되돌릴 수 있음).</span></label>
+      <p class="bw-hint">저장 폴더는 매체 안의 상대 경로만 쓸 수 있습니다 (절대 경로·..·숨김 폴더 불가).</p>`;
+  }
+
+  function bwSetOutputMode(mode) {
+    burstWizard.outputMode = mode === 'custom' ? 'custom' : 'same';
+    loadBurstWizardFolders();
+    renderBurstWizard();
+  }
+
+  function bwSetOutputDir(value) {
+    burstWizard.outputDir = value;
+    renderBurstWizardFoot();
+  }
+
+  function bwPickFolder(dir) {
+    burstWizard.outputDir = dir || '';
+    const input = document.getElementById('bwOutputDir');
+    if (input) input.value = burstWizard.outputDir;
+    renderBurstWizardFoot();
+  }
+
+  function bwSetCleanup(on) {
+    burstWizard.cleanup = !!on;
+  }
+
+  function bwEstimateSize() {
+    const rep = bwRepPhoto();
+    const sizeSel = document.getElementById('photoBurstSize');
+    const long = Number(sizeSel ? sizeSel.value : 800) || 800;
+    let wd = Number(rep && rep.width) || 0, ht = Number(rep && rep.height) || 0;
+    if (((rep && rep.rotation) || 0) % 180 === 90) { const t = wd; wd = ht; ht = t; }
+    if (!wd || !ht) return `${long}px`;
+    const scale = Math.min(1, long / Math.max(wd, ht));
+    return `${Math.max(1, Math.round(wd * scale))}×${Math.max(1, Math.round(ht * scale))}`;
+  }
+
+  function burstWizardStep4Html() {
+    const w = burstWizard;
+    const list = bwIncludedPhotos();
+    const rep = bwRepPhoto();
+    const parts = bwPathParts(rep);
+    const customDir = w.outputDir.trim() === '.' ? '최상위' : w.outputDir.trim();
+    const outputText = w.outputMode === 'custom'
+      ? `${parts.media ? parts.media + ':' : ''}${customDir || '최상위'}`
+      : `대표 사진과 같은 폴더 (${parts.media ? parts.media + ':' : ''}${parts.dir || '최상위'})`;
+    const excluded = w.photos.filter((p) => !w.included.has(p.id));
+    const sizeVal = Number(document.getElementById('photoBurstSize')?.value) || 800;
+    const origBytes = list.reduce((s, p) => s + (Number(p.size_bytes) || 0), 0);
+    const names = list.map((p) => bwPhotoName(p));
+    const removedNames = list.filter((p) => p.id !== w.keep).map((p) => bwPhotoName(p));
+    const noteLines = [`🎞 myAgent 연속 사진 GIF · ${bwKstNow()}`, `원본(${list.length}장): ${names.join(', ')}`, `대표: ${bwPhotoName(rep)}`];
+    if (w.cleanup) noteLines.push(`정리함 이동(${removedNames.length}장): ${removedNames.join(', ')}`);
+    noteLines.push(`저장 폴더: ${w.outputMode === 'custom' ? (customDir || '최상위') : (parts.dir || '최상위')}`);
+    noteLines.push(`프레임: ${list.length}장 · ${(w.frameMs / 1000).toFixed(2)}초(${w.frameMs}ms) · 무한 반복 · ${bwEstimateSize()}`);
+    noteLines.push(`용량: 원본 ${origBytes.toLocaleString()} B → GIF 크기 (생성 후 기록)`);
+    return `<h4>4단계 · 이대로 GIF 를 만들까요?</h4>
+      <table class="bw-summary">
+        <tr><th>포함 사진</th><td>${list.length}장${excluded.length ? ` (제외 ${excluded.length}장: ${escapeHtml(excluded.map(bwPhotoName).join(', '))})` : ''}</td></tr>
+        <tr><th>대표 사진</th><td>${rep ? `<img src="${photoImgUrl(rep.id, 's', rep.rotation || 0)}" alt="" style="width:56px;height:42px;object-fit:cover;border-radius:4px;vertical-align:middle;margin-right:6px;">` : ''}${escapeHtml(rep ? bwPhotoName(rep) : '')}</td></tr>
+        <tr><th>간격</th><td>${bwFrameLabel(w.frameMs)} · GIF 크기 ${sizeVal}px</td></tr>
+        <tr><th>저장 위치</th><td>${escapeHtml(outputText)}</td></tr>
+        <tr><th>원본 정리</th><td>${w.cleanup ? `대표 1장만 남기고 ${removedNames.length}장은 정리함으로 이동 (되돌릴 수 있음)` : '원본 그대로 유지'}</td></tr>
+      </table>
+      <p class="bw-hint" style="margin-top:10px;">GIF 에 아래 메타데이터가 설명(note)과 사진 기록(히스토리)으로 자동 저장됩니다:</p>
+      <div class="bw-note-preview">${escapeHtml(noteLines.join('\n'))}</div>`;
+  }
+
+  function burstWizardResultHtml() {
+    const d = burstWizard.result || {};
+    const skipped = (d.skipped || []).map((s) => `<br>건너뜀: ${escapeHtml(s.path)} — ${escapeHtml(s.reason)}`).join('');
+    const moved = d.moved ? ` · 원본 ${d.moved}개 파일을 정리함으로 옮겼습니다` : '';
+    return `<h4>✅ ${d.existing ? '이미 만들어 둔 GIF 입니다' : `${d.frames}장으로 GIF 를 만들었습니다`}</h4>
+      <p class="photo-cleanup-note">${escapeHtml(d.path || '')}${moved}${skipped}</p>
+      <img class="photo-burst-result" src="${photoAnimationUrl(d.gif_id)}" alt="만든 GIF">
+      ${d.note ? `<p class="bw-hint" style="margin-top:10px;">사진 설명·기록에 남긴 메타데이터:</p><div class="bw-note-preview">${escapeHtml(d.note)}</div>` : ''}`;
+  }
+
+  async function runBurstWizard() {
+    const w = burstWizard;
+    if (w.busy || w.result) return;
+    const ids = bwIncludedIds();
+    if (ids.length < 2 || !ids.includes(w.keep)) return;
+    const val = (id) => Number(document.getElementById(id)?.value);
+    const body = { ids, keep_id: w.keep, cleanup: w.cleanup, max_distance: val('photoDistance'), max_gap: val('photoBurstGap'),
+      size: val('photoBurstSize'), frame_ms: w.frameMs };
+    if (w.outputMode === 'custom' && w.outputDir.trim()) body.output_dir = w.outputDir.trim();
+    w.busy = true; renderBurstWizard();
+    try {
+      const data = await postJson('/api/photos/bursts/gif', body);
+      w.busy = false; w.result = data;
+      renderBurstWizard();
+    } catch (e) {
+      w.busy = false; renderBurstWizard();
       alert('❌ ' + (e && e.message ? e.message : e));
-    } finally {
-      buttons.forEach((b) => { b.disabled = false; });
-      main.textContent = label;
     }
   }
 

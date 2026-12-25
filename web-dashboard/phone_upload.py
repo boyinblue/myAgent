@@ -1247,11 +1247,13 @@ def api_phone_cleanup_groups():
 @bp.route("/api/phone/bursts/gif", methods=["POST"])
 def api_phone_burst_gif():
     """아이폰 '정리' 탭 — 연속 사진 묶음으로 서버에 GIF 움짤을 만듭니다 (기기 토큰).
-    body: {device_id, asset_ids: [...], keep_asset_id, max_distance?, max_gap?, size?, delay_ms?}
+    body: {device_id, asset_ids: [...], keep_asset_id, keep_id?, max_distance?, max_gap?, size?,
+           frame_ms? (별칭 duration_ms? · 예전 이름 delay_ms?), output_dir?}
     asset_id 를 phone_uploads 로 서버 사진(photo id)에 잇고, 대시보드와 같은 연속 사진 GIF 생성
-    (photos.create_burst_gif_for_ids)을 그대로 씁니다. 서버 원본 파일은 옮기지 않습니다(cleanup 없음).
+    (photos.create_burst_gif_for_ids)을 그대로 씁니다. 서버 원본 파일은 옮기지 않습니다(cleanup 항상 비활성).
+    keep_id(서버 사진 id)·frame_ms(80~2000ms)·output_dir(매체 루트 기준 상대 폴더)를 지원합니다.
     실패 error_code: not_uploaded(아직 안 올라온 사진) · not_burst(서버 기준 연속 묶음 아님) ·
-    source_missing · busy · db_busy — 앱은 이때 아이폰 안에서 GIF 를 만들어 사진 보관함에 저장합니다."""
+    source_missing · bad_output_dir · busy · db_busy — 앱은 이때 아이폰 안에서 GIF 를 만들어 사진 보관함에 저장합니다."""
     if not _authorized():
         return _deny()
     body = request.get_json(silent=True)
@@ -1269,7 +1271,15 @@ def api_phone_burst_gif():
         if text and text not in ids:
             ids.append(text)
     keep_asset = str(body.get("keep_asset_id") or "")
-    if len(ids) < 2 or keep_asset not in ids:
+    keep_photo_id = None
+    if body.get("keep_id") not in (None, ""):
+        try:
+            keep_photo_id = int(body.get("keep_id"))
+        except (TypeError, ValueError):
+            return jsonify({"error": "keep_id 는 서버 사진 id 숫자여야 합니다"}), 400
+    if len(ids) < 2 or (keep_photo_id is None and keep_asset not in ids):
+        return jsonify({"error": "대표 사진을 포함해 두 장 이상 골라야 합니다"}), 400
+    if keep_asset and keep_asset not in ids:
         return jsonify({"error": "대표 사진을 포함해 두 장 이상 골라야 합니다"}), 400
     import photo_burst
     import photos as photos_api
@@ -1277,13 +1287,19 @@ def api_phone_burst_gif():
         max_distance = min(pix.SIMILAR_MAX_DISTANCE,
                            max(0, int(body.get("max_distance", CLEANUP_DEFAULT_MAX_DISTANCE))))
         max_gap = min(photo_burst.MAX_GAP_LIMIT, max(1, int(body.get("max_gap", photo_burst.DEFAULT_MAX_GAP))))
-        size, delay_ms = int(body.get("size", 800)), int(body.get("delay_ms", 300))
+        size = int(body.get("size", 800))
+        frame_ms = photo_burst.parse_frame_ms(
+            body.get("frame_ms", body.get("duration_ms", body.get("delay_ms", photo_burst.GIF_DEFAULT_DELAY_MS))))
     except (TypeError, ValueError):
-        return jsonify({"error": "max_distance, max_gap, size, delay_ms 는 숫자여야 합니다"}), 400
+        return jsonify({"error": f"max_distance, max_gap, size, frame_ms 는 숫자여야 합니다 "
+                                  f"(frame_ms 는 {photo_burst.GIF_MIN_DELAY_MS}~{photo_burst.GIF_MAX_DELAY_MS}ms)"}), 400
+    output_dir = body.get("output_dir")
+    if output_dir is not None and not isinstance(output_dir, str):
+        return jsonify({"error": "output_dir 은 폴더 경로 문자열이어야 합니다"}), 400
     if len(ids) > photo_burst.GIF_MAX_FRAMES:
         return jsonify({"error": f"GIF 는 한 번에 {photo_burst.GIF_MAX_FRAMES}장까지 만들 수 있습니다"}), 400
-    if size not in photo_burst.GIF_SIZES or delay_ms not in photo_burst.GIF_DELAYS:
-        return jsonify({"error": "지원하지 않는 GIF 크기나 속도입니다"}), 400
+    if size not in photo_burst.GIF_SIZES:
+        return jsonify({"error": "지원하지 않는 GIF 크기입니다"}), 400
 
     conn = _db()
     try:
@@ -1325,13 +1341,18 @@ def api_phone_burst_gif():
     if len(photo_ids) < 2:
         return jsonify({"error": "서버에서 서로 다른 사진 두 장 이상을 찾지 못했습니다",
                         "error_code": "not_burst"}), 400
+    keep_photo = keep_photo_id if keep_photo_id is not None else mapping[keep_asset]
+    if keep_photo not in photo_ids:
+        return jsonify({"error": "대표 사진(keep_id)이 이 연속 사진 묶음에 없습니다",
+                        "error_code": "not_burst"}), 400
     try:
-        result = photos_api.create_burst_gif_for_ids(photo_ids, mapping[keep_asset], max_distance, max_gap,
-                                                     size, delay_ms, cleanup=False, actor="아이폰 정리")
+        result = photos_api.create_burst_gif_for_ids(photo_ids, keep_photo, max_distance, max_gap,
+                                                     size, frame_ms, cleanup=False, actor="아이폰 정리",
+                                                     output_dir=output_dir)
     except photos_api.BurstGifError as exc:
         payload = {"error": exc.message}
         if exc.code:
             payload["error_code"] = exc.code
         return jsonify(payload), exc.status
-    result.update(device_id=device_id, source_asset_ids=ids, keep_asset_id=keep_asset)
+    result.update(device_id=device_id, source_asset_ids=ids, keep_asset_id=keep_asset, keep_id=keep_photo)
     return jsonify(result)

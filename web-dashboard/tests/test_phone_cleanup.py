@@ -356,7 +356,9 @@ class PhoneCleanupTest(unittest.TestCase):
         self.assertEqual(self.gif(asset_ids=[assets[red], assets[green]], keep_asset_id=assets[red],
                                   size=99999).status_code, 400)
         self.assertEqual(self.gif(asset_ids=[assets[red], assets[green]], keep_asset_id=assets[red],
-                                  delay_ms=123).status_code, 400)
+                                  delay_ms=50).status_code, 400)
+        self.assertEqual(self.gif(asset_ids=[assets[red], assets[green]], keep_asset_id=assets[red],
+                                  frame_ms=2001).status_code, 400)
         self.assertEqual(self.gif(asset_ids=[assets[red], assets[green]], keep_asset_id=assets[red],
                                   max_distance="x").status_code, 400)
         # device_id 없음
@@ -372,6 +374,30 @@ class PhoneCleanupTest(unittest.TestCase):
             photos._burst_lock.release()
         self.assertEqual(resp.status_code, 409)
         self.assertEqual(resp.get_json()["error_code"], "busy")
+
+    def test_gif_supports_frame_ms_keep_id_and_output_dir(self):
+        """아이폰 API 도 frame_ms · keep_id(서버 사진 id) · output_dir 를 지원하고 cleanup 은 계속 무시합니다."""
+        red, green, blue, assets = self.burst_photos()
+        paths = {pid: self.root / f"Pictures/IMG_{pid:04d}.jpg" for pid in (red, green, blue)}
+        asset_ids = [assets[red], assets[green], assets[blue]]
+        resp = self.gif(asset_ids=asset_ids, keep_id=green, frame_ms=120, output_dir="Pictures/GIF",
+                        cleanup=True)
+        data = resp.get_json()
+        self.assertEqual(resp.status_code, 200, data)
+        self.assertEqual((data["frame_ms"], data["output_dir"], data["moved"], data["keep_id"]),
+                         (120, "Pictures/GIF", 0, green))
+        self.assertTrue(data["path"].startswith("Pictures/GIF/"))
+        with Image.open(self.root / data["path"]) as gif:
+            self.assertEqual((gif.n_frames, gif.info["duration"]), (3, 120))
+        self.assertTrue(all(p.exists() for p in paths.values()))   # cleanup 은 강제 비활성
+        self.assertIn("120ms", data["note"])
+        self.assertIn("대표: IMG_", data["note"])
+        # keep_id 가 이 묶음에 없으면 400
+        other = self.add_photo("2026-12-20T10:00:00", BLUE)
+        self.assertEqual(self.gif(asset_ids=asset_ids, keep_id=other).status_code, 400)
+        # 저장 폴더 탈출은 400 bad_output_dir
+        esc = self.gif(asset_ids=asset_ids, keep_asset_id=assets[red], frame_ms=130, output_dir="../outside")
+        self.assertEqual((esc.status_code, esc.get_json().get("error_code")), (400, "bad_output_dir"))
 
 
 if __name__ == "__main__":

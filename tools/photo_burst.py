@@ -18,9 +18,10 @@
 
 import json
 import os
+import re
 import threading
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import photo_index as pix
@@ -44,11 +45,112 @@ ALIGN_MIN_GAIN = 0.2
 
 GIF_MAX_FRAMES = 60
 GIF_SIZES = (480, 800, 1200)  # 긴 변 픽셀
-GIF_DELAYS = (150, 300, 600)  # 프레임당 밀리초
+GIF_DELAYS = (150, 300, 600)  # 프레임 간격 프리셋: 빠름·보통·느림 (ms)
+GIF_MIN_DELAY_MS = 80         # 사진 간격(프레임당 ms) 허용 범위
+GIF_MAX_DELAY_MS = 2000
+GIF_DEFAULT_DELAY_MS = 300
+GIF_NOTE_MARKER = "myAgent 연속 사진 GIF"
+GIF_NOTE_MAX = 2000           # photo_flags.note 설명 길이 상한 (photos.NOTE_MAX 와 같음)
+KST = timezone(timedelta(hours=9))
+_BAD_FOLDER_CHARS = re.compile(r'[:*?"<>|\x00-\x1f]')
 
 
 class BurstError(Exception):
     """사용자에게 그대로 보여 줄 수 있는 실패 사유."""
+
+
+def parse_frame_ms(value, default=GIF_DEFAULT_DELAY_MS):
+    """프레임 간격(ms)을 정수로 검사합니다. 없으면 default, 숫자가 아니거나
+    GIF_MIN_DELAY_MS~GIF_MAX_DELAY_MS 밖이면 ValueError."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default
+    if isinstance(value, bool):
+        raise ValueError("frame_ms 는 숫자여야 합니다")
+    ms = int(value)
+    if not GIF_MIN_DELAY_MS <= ms <= GIF_MAX_DELAY_MS:
+        raise ValueError(f"frame_ms 는 {GIF_MIN_DELAY_MS}~{GIF_MAX_DELAY_MS} 사이여야 합니다")
+    return ms
+
+
+def normalize_output_dir(output_dir):
+    """저장 폴더를 매체 루트 기준 상대 경로로 정리합니다.
+    None/빈 문자열은 None(기본: 대표 사진과 같은 폴더), '.' 은 ''(매체 최상위).
+    절대 경로·드라이브 경로·상위 경로(..)·숨김 폴더(.으로 시작)는 BurstError."""
+    if output_dir is None:
+        return None
+    if not isinstance(output_dir, str):
+        raise BurstError("저장 폴더는 문자열이어야 합니다")
+    text = output_dir.strip().replace("\\", "/")
+    if not text:
+        return None
+    if text.startswith("/") or text.startswith("~") or re.match(r"^[A-Za-z]:", text):
+        raise BurstError("저장 폴더는 매체 안의 상대 경로여야 합니다 (절대 경로 불가)")
+    parts = []
+    for raw in text.split("/"):
+        part = " ".join(raw.split()).strip()
+        if not part or part == ".":
+            continue
+        if part == "..":
+            raise BurstError("저장 폴더에 상위 경로(..)를 쓸 수 없습니다")
+        if part.startswith("."):
+            raise BurstError(f"숨김 폴더는 저장 위치로 쓸 수 없습니다: {part}")
+        if _BAD_FOLDER_CHARS.search(part) or len(part.encode("utf-8")) > 240:
+            raise BurstError(f"저장 폴더 이름에 쓸 수 없는 문자가 있습니다: {part}")
+        parts.append(part)
+    return "/".join(parts)
+
+
+def _kst_stamp():
+    return datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S KST")
+
+
+def _limited_names(names, max_chars):
+    """파일 이름 목록을 max_chars 안에 들어가게 줄이고, 남은 이름은 '… 외 N장'으로 표시합니다."""
+    names = [str(n) for n in names if n]
+    full = ", ".join(names)
+    if len(full) <= max_chars:
+        return full
+    kept, used = [], 0
+    for i, name in enumerate(names):
+        tail = f"… 외 {len(names) - i}장"
+        if kept and used + 2 + len(name) + len(tail) > max_chars:
+            kept.append(tail)
+            break
+        kept.append(name)
+        used += (2 if used else 0) + len(name)
+    else:
+        if len(kept) < len(names):
+            kept.append(f"… 외 {len(names) - len(kept)}장")
+    return ", ".join(kept)
+
+
+def format_gif_note(meta):
+    """새로 만든 GIF 의 photo_flags.note 에 남길 메타데이터 글.
+    meta: created_at, originals(파일명 목록), keep_name, trashed(목록), delay_ms, frames,
+          width, height, loop, original_bytes, gif_bytes, output_dir(매체 루트 기준 상대 폴더, 없으면 생략)"""
+    lines = [
+        f"🎞 {GIF_NOTE_MARKER} · {meta['created_at']}",
+        f"원본({meta['frames']}장): {_limited_names(meta.get('originals') or [], 800)}",
+        f"대표: {meta.get('keep_name') or ''}",
+    ]
+    if meta.get("trashed"):
+        lines.append(f"정리함 이동({len(meta['trashed'])}장): {_limited_names(meta['trashed'], 800)}")
+    if meta.get("output_dir") is not None:
+        lines.append(f"저장 폴더: {meta['output_dir'] or '최상위'}")
+    loop = meta.get("loop") or 0
+    loop_text = "무한 반복" if loop == 0 else f"{loop}회 반복"
+    ms = int(meta["delay_ms"])
+    lines.append(f"프레임: {meta['frames']}장 · {ms / 1000:.2f}초({ms}ms) · {loop_text} · {meta['width']}×{meta['height']}")
+    lines.append(f"용량: 원본 {int(meta.get('original_bytes') or 0):,} B → GIF {int(meta.get('gif_bytes') or 0):,} B")
+    note = "\n".join(lines)
+    if len(note) > GIF_NOTE_MAX:
+        note = note[:GIF_NOTE_MAX - 1].rstrip() + "…"
+    return note
+
+
+def format_gif_history_detail(meta, note):
+    """photo_history(gif_created) detail — 한 줄로 이어 붙인 같은 메타데이터."""
+    return note.replace("\n", " · ")
 
 
 def shot_time(taken_at):
@@ -285,6 +387,8 @@ def make_gif(frames, dest, size=800, delay_ms=300, keep=0):
         for i in range(check.n_frames):
             check.seek(i)
             check.load()
+        return {"width": check.size[0], "height": check.size[1], "frames": check.n_frames,
+                "loop": 0, "delay_ms": int(delay_ms)}
 
 
 def _publish(tmp, folder, stem):
@@ -308,18 +412,33 @@ def _common_tags(conn, shas):
                             GROUP BY tag HAVING COUNT(DISTINCT sha256) = ?""", (*shas, len(shas))).fetchall()
 
 
-def create_burst_gif(conn, cfg, ids, keep_id, sources, size=800, delay_ms=300, actor="대시보드"):
-    """ids(촬영 순서)로 GIF 를 만들어 대표 사진(keep_id)과 같은 폴더에 저장하고 색인합니다.
+def create_burst_gif(conn, cfg, ids, keep_id, sources, size=800, delay_ms=300, actor="대시보드",
+                     output_dir=None, frame_ms=None):
+    """ids(촬영 순서)로 GIF 를 만들어 저장하고 색인합니다.
 
     sources: {photo_id: 원본 경로}. 민감·숨김 사진이 한 장이라도 있으면 GIF 도 민감·숨김으로 지정합니다.
-    원본 사진은 건드리지 않습니다. 반환: {"photo_id", "path", "existing"}
+    대표 사진(keep_id)의 촬영 시각(taken_at)을 그대로 승계합니다.
+    output_dir: 매체 루트 기준 저장 폴더 (None 이면 대표 사진과 같은 폴더, ''·'.' 이면 매체 최상위).
+                절대 경로·상위 경로(..)·숨김 폴더는 거부합니다.
+    frame_ms: delay_ms 의 별칭 (프레임 간격 ms, 80~2000). 둘 다 주면 frame_ms 를 씁니다.
+    photo_flags.note 와 photo_history(gif_created) 에 생성 출처·시각, 원본 파일 목록, 대표,
+    프레임 수·간격·반복·해상도, 용량 변화를 기록합니다.
+    원본 사진은 건드리지 않습니다.
+    반환: {"photo_id", "path", "existing", "note", "frame_ms", "output_dir", "width", "height", "frames"}
     """
+    if frame_ms is not None:
+        delay_ms = frame_ms
+    try:
+        delay_ms = parse_frame_ms(delay_ms)
+    except (TypeError, ValueError):
+        raise BurstError(f"프레임 간격은 {GIF_MIN_DELAY_MS}~{GIF_MAX_DELAY_MS}ms 사이여야 합니다")
+    rel_dir = normalize_output_dir(output_dir)
     rows = {r["id"]: r for r in conn.execute(
-        f"""SELECT p.id, p.sha256, p.taken_at, COALESCE(fl.rotation, 0) AS rotation,
+        f"""SELECT p.id, p.sha256, p.taken_at, p.size_bytes, COALESCE(fl.rotation, 0) AS rotation,
                    COALESCE(fl.sensitive, 0) AS sensitive, COALESCE(fl.hidden, 0) AS hidden
             FROM photos p LEFT JOIN photo_flags fl ON fl.sha256 = p.sha256
             WHERE p.id IN ({','.join('?' * len(ids))})""", ids)}
-    keep_path = Path(sources[keep_id])
+    keep_path = Path(sources[keep_id]).resolve()
     medium = root = media_id = None
     for m in cfg["media"]:
         candidate = Path(m["path"]).resolve()
@@ -330,13 +449,56 @@ def create_burst_gif(conn, cfg, ids, keep_id, sources, size=800, delay_ms=300, a
     if medium is None:
         raise BurstError("대표 사진이 있는 매체를 찾지 못했습니다")
 
+    if rel_dir is None:
+        dest_dir = keep_path.parent   # 기본: 대표 사진과 같은 폴더
+        rel_dir = str(dest_dir.relative_to(root))
+        if rel_dir == ".":
+            rel_dir = ""
+    else:
+        dest_dir = (root / rel_dir).resolve() if rel_dir else root
+        if not (dest_dir == root or root in dest_dir.parents):
+            raise BurstError("저장 폴더가 매체 밖을 가리킵니다")
+        try:
+            if dest_dir.exists() and not dest_dir.is_dir():
+                raise BurstError(f"저장 폴더가 파일입니다: {rel_dir}")
+            dest_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise BurstError(f"저장 폴더를 만들지 못했습니다: {exc}")
+
     first = rows[ids[0]]
     started = shot_time(first["taken_at"])
-    tmp = keep_path.parent / f".burst-{os.getpid()}-{threading.get_ident()}.part"
+    # 대표 사진의 촬영 시각을 GIF 에 그대로 승계합니다 (첫 장면 시각이 아니라 대표의 시각)
+    keep_taken = rows[keep_id]["taken_at"]
+    names = {}
+    for r in conn.execute(
+            f"""SELECT photo_id, file_name, rel_path FROM photo_files WHERE missing = 0
+                AND photo_id IN ({','.join('?' * len(ids))}) ORDER BY id""", ids):
+        names.setdefault(r["photo_id"], r["file_name"] or r["rel_path"].rsplit("/", 1)[-1])
+    originals = [names.get(i) or Path(sources[i]).name for i in ids]
+    keep_name = names.get(keep_id) or Path(sources[keep_id]).name
+    original_bytes = sum(int(rows[i]["size_bytes"] or 0) for i in ids)
+    tmp = dest_dir / f".burst-{os.getpid()}-{threading.get_ident()}.part"
     dest = None
+
+    def build_meta(gif_bytes, width, height, gif_rel):
+        return {"created_at": _kst_stamp(), "originals": originals, "keep_name": keep_name, "trashed": [],
+                "delay_ms": delay_ms, "frames": len(ids), "width": width, "height": height, "loop": 0,
+                "original_bytes": original_bytes, "gif_bytes": gif_bytes,
+                "output_dir": os.path.dirname(gif_rel)}
+
+    def write_metadata(photo_id, meta, note, sha):
+        # 사람이 이미 쓴 설명이 있는 GIF 는 덮지 않고, 비어 있을 때만 메타데이터를 씁니다
+        flag = conn.execute("SELECT note FROM photo_flags WHERE sha256 = ?", (sha,)).fetchone()
+        if flag is None or not (flag[0] or "").strip():
+            conn.execute("""INSERT INTO photo_flags (sha256, note, updated_at) VALUES (?, ?, ?)
+                            ON CONFLICT(sha256) DO UPDATE SET note = excluded.note, updated_at = excluded.updated_at""",
+                         (sha, note, pix.now_iso()))
+        pix.record_photo_history(conn, photo_id, "gif_created", actor=actor,
+                                 detail=format_gif_history_detail(meta, note), sha256=sha)
+
     try:
-        make_gif([(sources[i], rows[i]["rotation"]) for i in ids], tmp, size, delay_ms,
-                 keep=ids.index(keep_id))
+        info = make_gif([(sources[i], rows[i]["rotation"]) for i in ids], tmp, size, delay_ms,
+                        keep=ids.index(keep_id))
         sha = pix.sha256_file(tmp)
         same = conn.execute("""SELECT p.id, f.rel_path FROM photos p JOIN photo_files f ON f.photo_id = p.id
                                WHERE p.sha256 = ? AND f.media_id = ? AND f.missing = 0""", (sha, media_id)).fetchone()
@@ -348,12 +510,29 @@ def create_burst_gif(conn, cfg, ids, keep_id, sources, size=800, delay_ms=300, a
             pix.mark_hidden(conn, [sha])
         conn.commit()
         if existing:
-            return {"photo_id": same["id"], "path": same["rel_path"], "existing": True}
-        dest = _publish(tmp, keep_path.parent, f"{started:%Y%m%d_%H%M%S}_연속사진_{len(ids)}장")
+            existing_path = root / same["rel_path"]
+            meta = build_meta(existing_path.stat().st_size, info["width"], info["height"], same["rel_path"])
+            note = format_gif_note(meta)
+            flag = conn.execute("SELECT note FROM photo_flags WHERE sha256 = ?", (sha,)).fetchone()
+            cur_note = ((flag[0] if flag else None) or "").strip()
+            if not cur_note:
+                def fill_existing():
+                    write_metadata(same["id"], meta, note, sha)
+                    conn.commit()
+
+                pix.with_db_retry(conn, fill_existing, immediate=True)
+                cur_note = note
+            return {"photo_id": same["id"], "path": same["rel_path"], "existing": True, "note": cur_note,
+                    "frame_ms": delay_ms, "delay_ms": delay_ms, "output_dir": os.path.dirname(same["rel_path"]),
+                    "width": info["width"], "height": info["height"], "frames": len(ids)}
+        dest = _publish(tmp, dest_dir, f"{started:%Y%m%d_%H%M%S}_연속사진_{len(ids)}장")
         os.utime(dest, (started.timestamp(), started.timestamp()))
         photo_id = pix.index_file_retry(conn, cfg, medium, root, media_id, dest, actor=actor)
         if photo_id is None:
             raise BurstError("만든 GIF 를 사진 목록에 등록하지 못했습니다")
+        gif_rel = str(dest.relative_to(root))
+        meta = build_meta(dest.stat().st_size, info["width"], info["height"], gif_rel)
+        note = format_gif_note(meta)
 
         def finish():
             # 오래된 사진 자동 숨김 지정(hide_until_year/sensitive_until_year)보다 원본 사진들의 현재 상태를 따릅니다
@@ -362,13 +541,22 @@ def create_burst_gif(conn, cfg, ids, keep_id, sources, size=800, delay_ms=300, a
             if not any(rows[i]["hidden"] for i in ids):
                 pix.unmark_hidden(conn, [sha])
             # phash 를 비워 GIF 가 '비슷한 사진' 정리에서 원본 대신 지워지거나 남겨지지 않게 합니다
-            conn.execute("UPDATE photos SET taken_at = ?, phash = NULL WHERE id = ?", (first["taken_at"], photo_id))
+            conn.execute("UPDATE photos SET taken_at = ?, phash = NULL WHERE id = ?", (keep_taken, photo_id))
             conn.executemany("INSERT OR IGNORE INTO photo_tags (sha256, tag, source) VALUES (?, ?, ?)",
                              [(sha, t["tag"], t["source"]) for t in _common_tags(conn, [rows[i]["sha256"] for i in ids])])
+            # 대표 사진에 붙인 사용자 태그(source='user')도 안전하게 승계합니다 (중복은 INSERT OR IGNORE)
+            keep_user_tags = conn.execute(
+                "SELECT tag FROM photo_tags WHERE sha256 = ? AND source = 'user' ORDER BY rowid",
+                (rows[keep_id]["sha256"],)).fetchall()
+            conn.executemany("INSERT OR IGNORE INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'user')",
+                             [(sha, t["tag"]) for t in keep_user_tags])
+            write_metadata(photo_id, meta, note, sha)
             conn.commit()
 
         pix.with_db_retry(conn, finish, immediate=True)
-        return {"photo_id": photo_id, "path": str(dest.relative_to(root)), "existing": False}
+        return {"photo_id": photo_id, "path": gif_rel, "existing": False, "note": note,
+                "frame_ms": delay_ms, "delay_ms": delay_ms, "output_dir": os.path.dirname(gif_rel),
+                "width": info["width"], "height": info["height"], "frames": len(ids)}
     except Exception:
         conn.rollback()
         if dest is not None:
@@ -379,3 +567,37 @@ def create_burst_gif(conn, cfg, ids, keep_id, sources, size=800, delay_ms=300, a
         raise
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def record_gif_cleanup(conn, photo_id, moved_names):
+    """GIF 의 photo_flags.note 와 photo_history(gif_created) 에 정리함으로 옮긴 원본 파일 목록을 덧붙입니다.
+    실제로 옮긴 파일 이름 목록을 넘기세요. 바뀐 note 를 돌려줍니다 (GIF 가 없으면 None)."""
+    moved = [str(n) for n in (moved_names or []) if n]
+    if not moved or photo_id is None:
+        return None
+    row = conn.execute("SELECT sha256 FROM photos WHERE id = ?", (photo_id,)).fetchone()
+    if row is None:
+        return None
+    sha = row[0]
+    flag = conn.execute("SELECT note FROM photo_flags WHERE sha256 = ?", (sha,)).fetchone()
+    note = ((flag[0] if flag else None) or "").strip()
+    line = f"정리함 이동({len(moved)}장): {_limited_names(moved, 800)}"
+    if line in note:
+        return note
+    note = f"{note}\n{line}".strip() if note else line
+    if len(note) > GIF_NOTE_MAX:
+        note = note[:GIF_NOTE_MAX - 1].rstrip() + "…"
+
+    def write():
+        conn.execute("""INSERT INTO photo_flags (sha256, note, updated_at) VALUES (?, ?, ?)
+                        ON CONFLICT(sha256) DO UPDATE SET note = excluded.note, updated_at = excluded.updated_at""",
+                     (sha, note, pix.now_iso()))
+        hist = conn.execute("SELECT id, detail FROM photo_history WHERE photo_id = ? AND event_type = 'gif_created' "
+                            "ORDER BY id DESC LIMIT 1", (photo_id,)).fetchone()
+        if hist is not None and line not in (hist["detail"] or ""):
+            detail = " · ".join(p for p in [(hist["detail"] or "").strip(), line] if p)
+            conn.execute("UPDATE photo_history SET detail = ? WHERE id = ?", (detail, hist["id"]))
+        conn.commit()
+
+    pix.with_db_retry(conn, write, immediate=True)
+    return note

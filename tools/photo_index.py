@@ -591,6 +591,7 @@ PHOTO_HISTORY_LABELS = {
     "voice_added": ("음성 메모 추가", "🎤"),
     "voice_transcribed": ("음성 메모 텍스트 변환", "📝"),
     "voice_deleted": ("음성 메모 삭제", "🗑"),
+    "gif_created": ("연속 사진 GIF", "🎞"),
 }
 
 

@@ -1549,6 +1549,13 @@ def _burst_limits(source):
     return (min(pix.SIMILAR_MAX_DISTANCE, max(0, distance)), min(photo_burst.MAX_GAP_LIMIT, max(1, gap)))
 
 
+def _burst_frame_ms(source):
+    """GIF 프레임 간격(ms). frame_ms 또는 예전 이름 delay_ms·duration_ms 별칭 — 기본 300, 80~2000ms 범위.
+    숫자가 아니거나 범위 밖이면 ValueError."""
+    raw = source.get("frame_ms", source.get("duration_ms", source.get("delay_ms", photo_burst.GIF_DEFAULT_DELAY_MS)))
+    return photo_burst.parse_frame_ms(raw)
+
+
 @bp.route("/api/photos/bursts")
 def api_photo_bursts():
     """연속으로 찍은 비슷한 사진 묶음 (관리자). 사진은 촬영 순서대로, best_id 는 추천 대표 사진."""
@@ -1608,15 +1615,21 @@ class BurstGifError(Exception):
 
 
 def create_burst_gif_for_ids(ids, keep_id, max_distance=SIMILAR_FILTER_DISTANCE, max_gap=None,
-                             size=800, delay_ms=300, cleanup=False, actor="대시보드"):
-    """연속으로 찍은 사진 id 들로 GIF 를 만들어 대표 사진과 같은 폴더에 저장합니다.
+                             size=800, delay_ms=300, cleanup=False, actor="대시보드", output_dir=None):
+    """연속으로 찍은 사진 id 들로 GIF 를 만들어 저장합니다.
 
     관리자 화면(/api/photos/bursts/gif)과 아이폰 정리 탭(/api/phone/bursts/gif)이 함께 씁니다.
-    호출자가 입력 형식(두 장 이상·대표 포함·지원 크기·속도)은 먼저 확인합니다.
+    호출자가 입력 형식(두 장 이상·대표 포함·지원 크기·간격)은 먼저 확인합니다.
+    output_dir: 매체 루트 기준 저장 폴더 (None 이면 대표 사진과 같은 폴더). 잘못된 경로는 BurstGifError(400).
     DB 기준으로 연속 촬영 묶음인지 다시 확인하고, 성공하면 result dict 를 돌려줍니다. 실패는 BurstGifError.
     원본 사진은 cleanup=True 일 때만, 그리고 GIF 저장·등록이 끝난 뒤에만 정리함(.photo_trash)으로 옮깁니다."""
     if max_gap is None:
         max_gap = photo_burst.DEFAULT_MAX_GAP
+    if output_dir is not None:
+        try:
+            photo_burst.normalize_output_dir(output_dir)   # 매체 루트 기준 상대 경로인지만 먼저 확인 (실제 적용은 create_burst_gif)
+        except photo_burst.BurstError as exc:
+            raise BurstGifError(str(exc), 400, "bad_output_dir")
     if not _burst_lock.acquire(blocking=False):
         raise BurstGifError("다른 GIF 를 만드는 중입니다. 잠시 뒤 다시 시도해 주세요", 409, "busy")
     conn = None
@@ -1636,7 +1649,8 @@ def create_burst_gif_for_ids(ids, keep_id, max_distance=SIMILAR_FILTER_DISTANCE,
             raise BurstGifError(f"원본이 연결된 매체에 없는 사진이 {len(lost)}장 있어 만들지 않았습니다",
                                 409, "source_missing")
         try:
-            gif = photo_burst.create_burst_gif(conn, cfg, ids, keep_id, sources, size, delay_ms, actor=actor)
+            gif = photo_burst.create_burst_gif(conn, cfg, ids, keep_id, sources, size, delay_ms, actor=actor,
+                                               output_dir=output_dir)
         except photo_burst.BurstError as exc:
             raise BurstGifError(str(exc), 409)
         except sqlite3.OperationalError as exc:
@@ -1646,17 +1660,35 @@ def create_burst_gif_for_ids(ids, keep_id, max_distance=SIMILAR_FILTER_DISTANCE,
         except (OSError, ValueError) as exc:
             raise BurstGifError(f"GIF 를 만들지 못했습니다 (원본은 그대로입니다): {exc}", 500)
         result = {"success": True, "gif_id": gif["photo_id"], "path": gif["path"], "existing": gif["existing"],
-                  "frames": len(ids), "batch": None, "moved": 0, "skipped": []}
+                  "frames": len(ids), "batch": None, "moved": 0, "skipped": [],
+                  "frame_ms": delay_ms, "delay_ms": delay_ms, "note": gif.get("note"),
+                  "output_dir": os.path.dirname(gif["path"]),
+                  "width": gif.get("width"), "height": gif.get("height")}
         if cleanup is True:
             remove = [i for i in ids if i != keep_id]
             marks = ",".join("?" * len(remove))
-            file_ids = [r[0] for r in conn.execute(
-                f"SELECT id FROM photo_files WHERE missing = 0 AND photo_id IN ({marks})", remove)]
+            remove_files = conn.execute(
+                f"""SELECT f.id, f.photo_id, f.rel_path, f.file_name, m.name AS media FROM photo_files f
+                    JOIN media m ON m.id = f.media_id WHERE f.missing = 0 AND f.photo_id IN ({marks})
+                    ORDER BY f.id""", remove).fetchall()
+            file_ids = [r["id"] for r in remove_files]
             keep_path = conn.execute("SELECT rel_path FROM photo_files WHERE photo_id = ? AND missing = 0 LIMIT 1",
                                      (keep_id,)).fetchone()
             batch = pix.new_batch("gif")
             res = pix.trash_files(conn, cfg, file_ids, "gif", batch,
                                   {i: (keep_id, keep_path[0] if keep_path else None) for i in remove})
+            skipped_labels = {p for p, _ in res["skipped"]}
+            order = {pid: n for n, pid in enumerate(remove)}
+            moved_names = [r["file_name"] or r["rel_path"].rsplit("/", 1)[-1] for r in sorted(
+                remove_files, key=lambda r: order.get(r["photo_id"], 0))
+                if f"{r['media']}:{r['rel_path']}" not in skipped_labels]
+            if moved_names:
+                try:
+                    note = photo_burst.record_gif_cleanup(conn, gif["photo_id"], moved_names)
+                    if note:
+                        result["note"] = note
+                except sqlite3.Error as exc:   # 정리 기록은 이미 끝났습니다 — 메모 갱신 실패로 실패 처리하지 않습니다
+                    print(f"[!] GIF 정리함 이동 메타데이터를 남기지 못했습니다: {exc}", flush=True)
             result.update(batch=batch, moved=res["moved"],
                           skipped=[{"path": p, "reason": r} for p, r in res["skipped"]])
         _invalidate_caches()
@@ -1669,9 +1701,11 @@ def create_burst_gif_for_ids(ids, keep_id, max_distance=SIMILAR_FILTER_DISTANCE,
 
 @bp.route("/api/photos/bursts/gif", methods=["POST"])
 def api_photo_burst_gif():
-    """연속 사진을 촬영 순서대로 GIF 로 만들어 대표 사진과 같은 폴더에 저장합니다 (관리자).
-    body: {ids, keep_id, max_distance?, max_gap?, size?, delay_ms?, cleanup?}
-    cleanup=true 면 GIF 저장·등록이 끝난 뒤에만 대표 사진을 뺀 나머지 원본을 정리함으로 옮깁니다 (되돌릴 수 있음)."""
+    """연속 사진을 촬영 순서대로 GIF 로 만들어 저장합니다 (관리자).
+    body: {ids, keep_id, max_distance?, max_gap?, size?, frame_ms? (예전 이름 delay_ms?), cleanup?, output_dir?}
+    frame_ms: 프레임 간격 80~2000ms (기본 300). output_dir: 매체 루트 기준 저장 폴더 (기본: 대표 사진과 같은 폴더).
+    cleanup=true 면 GIF 저장·등록이 끝난 뒤에만 대표 사진을 뺀 나머지 원본을 정리함으로 옮깁니다 (되돌릴 수 있음).
+    새 GIF 의 photo_flags.note·photo_history 에 원본 목록·대표·간격·해상도·용량·정리함 이동을 기록합니다."""
     denied = _require_admin()
     if denied:
         return denied
@@ -1680,18 +1714,25 @@ def api_photo_burst_gif():
         keep_id = int(body.get("keep_id"))
         wanted = {int(i) for i in body.get("ids") or []}
         max_distance, max_gap = _burst_limits(body)
-        size, delay_ms = int(body.get("size", 800)), int(body.get("delay_ms", 300))
+        size = int(body.get("size", 800))
     except (TypeError, ValueError):
         return jsonify({"error": "ids, keep_id 가 필요합니다"}), 400
+    try:
+        frame_ms = _burst_frame_ms(body)
+    except (TypeError, ValueError):
+        return jsonify({"error": f"사진 간격(frame_ms)은 {photo_burst.GIF_MIN_DELAY_MS}~{photo_burst.GIF_MAX_DELAY_MS}ms 사이 숫자여야 합니다"}), 400
+    output_dir = body.get("output_dir")
+    if output_dir is not None and not isinstance(output_dir, str):
+        return jsonify({"error": "output_dir 은 폴더 경로 문자열이어야 합니다"}), 400
     if len(wanted) < 2 or keep_id not in wanted:
         return jsonify({"error": "대표 사진을 포함해 두 장 이상 골라야 합니다"}), 400
     if len(wanted) > photo_burst.GIF_MAX_FRAMES:
         return jsonify({"error": f"GIF 는 한 번에 {photo_burst.GIF_MAX_FRAMES}장까지 만들 수 있습니다"}), 400
-    if size not in photo_burst.GIF_SIZES or delay_ms not in photo_burst.GIF_DELAYS:
-        return jsonify({"error": "지원하지 않는 GIF 크기나 속도입니다"}), 400
+    if size not in photo_burst.GIF_SIZES:
+        return jsonify({"error": "지원하지 않는 GIF 크기입니다"}), 400
     try:
-        result = create_burst_gif_for_ids(wanted, keep_id, max_distance, max_gap, size, delay_ms,
-                                          cleanup=body.get("cleanup") is True)
+        result = create_burst_gif_for_ids(wanted, keep_id, max_distance, max_gap, size, frame_ms,
+                                          cleanup=body.get("cleanup") is True, output_dir=output_dir)
     except BurstGifError as exc:
         return exc.response()
     return jsonify(result)

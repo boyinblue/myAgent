@@ -286,7 +286,8 @@ class BurstGifApiTest(BurstTestCase):
                 self.assertTrue(all(abs(x - y) < 12 for x, y in zip(got, color)), (i, got))
         self.assertEqual([paths[i].exists() for i in (red, green, blue)], [False, True, False])
         row = self.conn.execute("SELECT taken_at, is_animated, phash FROM photos WHERE id = ?", (data["gif_id"],)).fetchone()
-        self.assertEqual(tuple(row), ("2026-12-19T10:00:00", 1, None))
+        # 대표 사진(초록 10:00:03)의 촬영 시각을 그대로 승계합니다 (첫 장면 10:00:00 이 아님)
+        self.assertEqual(tuple(row), ("2026-12-19T10:00:03", 1, None))
         self.assertEqual(list(gif_path.parent.glob(".burst-*")), [])
         anim = self.call("get", f"/api/photos/{data['gif_id']}/animation")
         self.assertEqual((anim.status_code, anim.mimetype), (200, "image/gif"))
@@ -353,6 +354,130 @@ class BurstGifApiTest(BurstTestCase):
         self.assertEqual(self.post(ids=ids, keep_id=ids[0], cleanup=True).status_code, 409)
         self.assertTrue(self.path_of(ids[2]).exists())
         self.assertEqual(list(self.root.rglob("*.gif")), [])
+
+    # ---- 메타데이터 기록·간격·저장 위치·대표 승계 ----
+
+    def note_of(self, photo_id):
+        row = self.conn.execute(
+            "SELECT note FROM photo_flags WHERE sha256 = (SELECT sha256 FROM photos WHERE id = ?)",
+            (photo_id,)).fetchone()
+        return (row[0] if row else "") or ""
+
+    def history_of(self, photo_id, event_type="gif_created"):
+        return self.conn.execute("SELECT actor, detail FROM photo_history WHERE photo_id = ? AND event_type = ? ORDER BY id",
+                                 (photo_id, event_type)).fetchall()
+
+    def test_metadata_note_and_history_recorded(self):
+        self.admin()
+        red, green, blue = self.burst()
+        names = {r[0]: r[1] for r in self.conn.execute("SELECT photo_id, file_name FROM photo_files")}
+        sizes = {r[0]: r[1] for r in self.conn.execute("SELECT id, size_bytes FROM photos")}
+        resp = self.post(ids=[red, green, blue], keep_id=green, cleanup=True, frame_ms=150)
+        data = resp.get_json()
+        self.assertEqual(resp.status_code, 200, data)
+        self.assertEqual((data["frame_ms"], data["delay_ms"], data["output_dir"]), (150, 150, "Pictures"))
+        gif_path = self.root / data["path"]
+        gif_bytes = gif_path.stat().st_size
+        originals = sum(sizes[i] for i in (red, green, blue))
+        note = self.note_of(data["gif_id"])
+        self.assertEqual(data["note"], note)
+        self.assertIn("myAgent 연속 사진 GIF", note)
+        self.assertIn("KST", note)
+        self.assertIn(f"원본(3장): {names[red]}, {names[green]}, {names[blue]}", note)
+        self.assertIn(f"대표: {names[green]}", note)
+        self.assertIn(f"정리함 이동(2장): {names[red]}, {names[blue]}", note)
+        self.assertIn("프레임: 3장 · 0.15초(150ms) · 무한 반복 · 320×240", note)
+        self.assertIn(f"용량: 원본 {originals:,} B → GIF {gif_bytes:,} B", note)
+        self.assertIn("저장 폴더: Pictures", note)
+        hist = self.history_of(data["gif_id"])
+        self.assertEqual(len(hist), 1)
+        self.assertEqual(hist[0]["actor"], "대시보드")
+        for piece in ("myAgent 연속 사진 GIF", names[green], "정리함 이동(2장)", "150ms", "320×240",
+                      f"GIF {gif_bytes:,} B"):
+            self.assertIn(piece, hist[0]["detail"])
+
+    def test_note_without_cleanup_has_no_trash_line(self):
+        self.admin()
+        red, green, blue = self.burst()
+        data = self.post(ids=[red, green, blue], keep_id=red).get_json()
+        note = self.note_of(data["gif_id"])
+        self.assertNotIn("정리함 이동", note)
+        keep_name = self.conn.execute("SELECT file_name FROM photo_files WHERE photo_id = ?", (red,)).fetchone()[0]
+        self.assertIn(f"대표: {keep_name}", note)
+        self.assertIn("저장 폴더: Pictures", note)
+
+    def test_frame_ms_alias_range_and_backward_compatible_delay_ms(self):
+        self.admin()
+        ids = self.burst()
+        # 예전 이름 delay_ms 도 그대로 동작 (기본 300ms)
+        legacy = self.post(ids=ids, keep_id=ids[0], delay_ms=150).get_json()
+        self.assertEqual(legacy["frame_ms"], 150)
+        with Image.open(self.root / legacy["path"]) as gif:
+            self.assertEqual((gif.n_frames, gif.info["duration"]), (3, 150))
+        default = self.post(ids=ids, keep_id=ids[0]).get_json()
+        self.assertEqual(default["frame_ms"], 300)
+        self.assertEqual(self.post(ids=ids, keep_id=ids[0], duration_ms=90).get_json()["frame_ms"], 90)
+        # frame_ms 별칭 + 자유 범위 (80~2000ms, GIF 저장 단위는 10ms)
+        for ms in (80, 120, 2000):
+            with self.subTest(ms=ms):
+                resp = self.post(ids=ids, keep_id=ids[0], frame_ms=ms)
+                self.assertEqual(resp.status_code, 200, resp.get_json())
+                data = resp.get_json()
+                self.assertEqual(data["frame_ms"], ms)
+                with Image.open(self.root / data["path"]) as gif:
+                    self.assertEqual((gif.n_frames, gif.info["duration"]), (3, ms))
+        for bad in (79, 2001, 0, -5, "x", True):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.post(ids=ids, keep_id=ids[0], frame_ms=bad).status_code, 400)
+        self.assertEqual(self.post(ids=ids, keep_id=ids[0], delay_ms=50).status_code, 400)
+
+    def test_output_dir_inside_media_and_path_escape_blocked(self):
+        self.admin()
+        ids = self.burst()
+        ok = self.post(ids=ids, keep_id=ids[0], frame_ms=300, output_dir="Pictures/GIF/2026")
+        data = ok.get_json()
+        self.assertEqual(ok.status_code, 200, data)
+        self.assertEqual(data["output_dir"], "Pictures/GIF/2026")
+        self.assertTrue(data["path"].startswith("Pictures/GIF/2026/"))
+        self.assertTrue((self.root / data["path"]).is_file())
+        self.assertIn("저장 폴더: Pictures/GIF/2026", data["note"])
+        root_ok = self.post(ids=ids, keep_id=ids[0], frame_ms=310, output_dir=".").get_json()  # 매체 최상위
+        self.assertEqual(root_ok["output_dir"], "")
+        self.assertNotIn("/", root_ok["path"])
+        self.assertTrue((self.root / root_ok["path"]).is_file())
+        for bad in ("../outside", "Pictures/../../outside", "/etc/evil", "C:/evil", "~", ".photo_trash",
+                    "Pictures/.hidden", "Pictures/.."):
+            with self.subTest(bad=bad):
+                resp = self.post(ids=ids, keep_id=ids[0], frame_ms=320, output_dir=bad)
+                self.assertEqual(resp.status_code, 400, resp.get_json())
+                self.assertEqual(resp.get_json().get("error_code"), "bad_output_dir")
+        for bad in (123, ["Pictures"]):
+            self.assertEqual(self.post(ids=ids, keep_id=ids[0], output_dir=bad).status_code, 400)
+        self.assertFalse((self.root.parent / "outside").exists())
+        self.assertFalse((self.root.parent / "evil").exists())
+
+    def test_representative_taken_at_user_tags_and_flags_inherited(self):
+        self.admin()
+        red, green, blue = self.burst()
+        shas = {i: self.conn.execute("SELECT sha256 FROM photos WHERE id = ?", (i,)).fetchone()[0]
+                for i in (red, green, blue)}
+        # 대표(초록, 10:00:03)에만 사용자 태그, 모든 사진에 공통 AI 태그
+        self.conn.execute("INSERT INTO photo_tags (sha256, tag, source) VALUES (?, '추억', 'user')", (shas[green],))
+        self.conn.executemany("INSERT INTO photo_tags (sha256, tag, source) VALUES (?, '공통', 'ai')",
+                              [(shas[i],) for i in (red, green, blue)])
+        self.conn.commit()
+        data = self.post(ids=[red, green, blue], keep_id=green).get_json()
+        self.assertEqual(self.conn.execute("SELECT taken_at FROM photos WHERE id = ?", (data["gif_id"],)).fetchone()[0],
+                         "2026-12-19T10:00:03")
+        gif_sha = self.conn.execute("SELECT sha256 FROM photos WHERE id = ?", (data["gif_id"],)).fetchone()[0]
+        tags = {(r[0], r[1]) for r in self.conn.execute("SELECT tag, source FROM photo_tags WHERE sha256 = ?", (gif_sha,))}
+        self.assertIn(("추억", "user"), tags)
+        self.assertIn(("공통", "ai"), tags)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM photo_tags WHERE sha256 = ? AND tag = '추억'",
+                                           (gif_sha,)).fetchone()[0], 1)
+        flags = self.conn.execute("""SELECT COALESCE(sensitive, 0), COALESCE(hidden, 0) FROM photo_flags WHERE sha256 = ?""",
+                                  (gif_sha,)).fetchone()
+        self.assertEqual(tuple(flags), (0, 0))   # 원본이 민감·숨김이 아니면 GIF 도 아님
 
     def test_rejects_unrelated_photo_and_bad_input(self):
         self.admin()
