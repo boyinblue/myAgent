@@ -1110,10 +1110,18 @@ def api_photos_upload():
       duplicate — 서버에 같은 내용이 이미 있음 (저장 안 함)
       deleted   — 정리함(photo_trash)에서 지운 사진이라 다시 저장하지 않음 (reason: photo_trash)
       error     — 지원하지 않는 형식·너무 큰 파일·빈 파일 등
+    X-Force-Upload: 1 헤더(또는 force=1) — 사용자가 확인한 강제 업로드(PC 업로더 d019cd2 와 같은 규칙):
+      · 정리함(photo_trash)에서 지운 사진 — 살아 있는 사본(missing = 0)이 없으면 다시 저장하고 정리함 기록을
+        되돌림(restored_at)으로 닫습니다 (결과: saved + restored_from_trash)
+      · 이미 살아 있는 중복 사진 — photos.sha256 이 UNIQUE 라 새 사진 행을 만들지 않고, 사본 파일(이름이 겹치면
+        _1, _2 …)로 저장해 기존 photos 행에 photo_files 사본 행을 붙입니다 (결과: saved + copy_added)
+      · 살아 있는 사본이 이미 있는 정리함 사진 — 새로 저장하지 않고 정리함 기록만 닫은 뒤 duplicate (trash_cleared)
     응답: {"ok": true, "results": [{"name", "status", "sha256"?, "error"?}], "summary": {...}}"""
     gate = _admin_gate()
     if gate:
         return gate
+    force = _force_upload_requested() or str(request.values.get("force") or "").strip().lower() in (
+        "1", "true", "yes", "on")
     uploads = []
     for key in ("files", "file"):
         uploads.extend(f for f in request.files.getlist(key) if f is not None and (f.filename or "").strip())
@@ -1169,33 +1177,59 @@ def api_photos_upload():
                     results.append({"name": name, "status": "error", "error": "빈 파일입니다"})
                     continue
                 digest = h.hexdigest()
-                if digest in saved_digests:
+                if not force and digest in saved_digests:
                     results.append({"name": name, "status": "duplicate", "sha256": digest})
                     continue
                 state = sha_status(conn, digest)
-                if state == "deleted":
+                if not force and state == "deleted":
                     results.append({"name": name, "status": "deleted", "sha256": digest, "reason": "photo_trash"})
                     continue
-                if state == "uploaded":
+                if not force and state == "uploaded":
                     results.append({"name": name, "status": "duplicate", "sha256": digest})
                     continue
                 created = _upload_created_time(tmp)
                 rel = None
+                outcome = None
                 with _save_lock:
                     # 같은 내용이 동시에 두 요청으로 올라온 경우를 대비해 저장 직전에 한 번 더 확인합니다
                     state = sha_status(conn, digest)
-                    if state is None:
+                    if force:
+                        if state == "deleted":
+                            if _sha_is_live(conn, digest):
+                                # 이미 살아 있는 사본이 있음 — 새로 저장하지 않고 정리함 기록만 닫습니다 (PC 업로더 강제 업로드와 같음)
+                                _close_trash_for_force_upload(conn, digest, pix.now_iso())
+                                outcome = "trash_cleared"
+                            else:
+                                _, rel = store_uploaded_file(tmp, digest=digest, size=size, file_name=name, created=created,
+                                                             root=root, sub=sub, target_root=target_root, overflowed=overflowed)
+                                _close_trash_for_force_upload(conn, digest, pix.now_iso())
+                                outcome = "restored"
+                        else:
+                            # 살아 있는 중복(또는 인덱스에만 남은 내용) — 사본 파일로 저장합니다.
+                            # photos.sha256 이 UNIQUE 라 새 photos 행 대신 기존 사진 행에 photo_files 사본 행이 붙고,
+                            # 파일 이름이 겹치면 store_uploaded_file 이 _1, _2 … 를 붙입니다.
+                            _, rel = store_uploaded_file(tmp, digest=digest, size=size, file_name=name, created=created,
+                                                         root=root, sub=sub, target_root=target_root, overflowed=overflowed)
+                            outcome = "copy" if state == "uploaded" else None
+                    elif state is None:
                         _, rel = store_uploaded_file(tmp, digest=digest, size=size, file_name=name, created=created,
                                                      root=root, sub=sub, target_root=target_root, overflowed=overflowed)
                 if rel is None:
-                    if state == "deleted":
+                    if outcome == "trash_cleared":
+                        results.append({"name": name, "status": "duplicate", "sha256": digest, "trash_cleared": True})
+                    elif state == "deleted":
                         results.append({"name": name, "status": "deleted", "sha256": digest, "reason": "photo_trash"})
                     else:
                         results.append({"name": name, "status": "duplicate", "sha256": digest})
                     continue
                 saved_digests.add(digest)
                 _finish_saved_upload(conn, root, rel, overflowed)
-                results.append({"name": name, "status": "saved", "sha256": digest})
+                row = {"name": name, "status": "saved", "sha256": digest}
+                if outcome == "restored":
+                    row["restored_from_trash"] = True
+                elif outcome == "copy":
+                    row["copy_added"] = True
+                results.append(row)
             except OSError as exc:
                 results.append({"name": name, "status": "error", "error": f"저장 실패: {exc}"})
             finally:

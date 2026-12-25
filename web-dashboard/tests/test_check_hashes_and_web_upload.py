@@ -16,6 +16,11 @@ POST /api/photos/upload (관리자 세션 + CSRF)
   - 단일/다중 multipart 파일 → saved / duplicate / deleted(photo_trash 차단) / error 결과와 summary
   - 확장자·빈 파일·크기 제한, 같은 요청 안의 같은 내용은 한 번만 저장
   - photo_trash 사진은 파일을 저장하지 않음, 중복은 파일을 더 늘리지 않음
+  - X-Force-Upload: 1 (또는 force=1) — 사용자가 확인한 강제 업로드
+    · 정리함(photo_trash) 사진: 다시 저장하고 정리함 기록을 닫음(restored_at)·정리함 사본 삭제·missing=1 옛 행 삭제
+    · 살아 있는 중복 사진: photos.sha256 UNIQUE 라 새 행 없이 사본 파일(_1)을 저장해 기존 사진의 photo_files 행 추가
+    · 살아 있는 사본이 이미 있는 정리함 사진: 새로 저장하지 않고 정리함 기록만 닫음 (duplicate + trash_cleared)
+    · 새 사진에 붙여도 그냥 saved
 
 실행: python3 -m unittest discover -s web-dashboard/tests -p test_check_hashes_and_web_upload.py -v
 """
@@ -32,6 +37,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from PIL import Image
+
 WEB_DASHBOARD_DIR = Path(__file__).resolve().parents[1]
 for _p in (WEB_DASHBOARD_DIR, WEB_DASHBOARD_DIR.parent / "tools"):
     if str(_p) not in sys.path:
@@ -43,7 +50,9 @@ import csrf  # noqa: E402
 import iphone_usb  # noqa: E402
 import office  # noqa: E402
 import phone_upload  # noqa: E402
+import photo_ai  # noqa: E402
 import photo_index as pix  # noqa: E402
+import photo_stt  # noqa: E402
 import storage_overflow as so  # noqa: E402
 import upload_pause  # noqa: E402
 
@@ -432,6 +441,255 @@ class WebUploadTest(_Base):
         self.assertIn("신규 저장", script)
         self.assertIn("중복 스킵", script)
         self.assertIn("서버에서 삭제된 사진 제외", script)
+
+
+def jpeg_bytes(color=(220, 120, 40)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 48), color).save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+FORCE = {**BATCH, "X-Force-Upload": "1"}
+
+
+class WebForceUploadTest(unittest.TestCase):
+    """🖥️ 웹 드래그&드롭 강제 업로드 (X-Force-Upload) — 진짜 DB 스키마·인덱싱 파이프라인으로 확인."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.media = self.root / "media"
+        self.media.mkdir()
+        self.db_path = self.root / "photo_index.db"
+        self.config = self.root / "config.json"
+        self.config.write_text(json.dumps({
+            "photo_index": {"db": str(self.db_path),
+                            "media": [{"name": "SSD", "path": str(self.media), "allow_root_filesystem": True}]},
+            "phone_upload": {"dir": "iPhone", "medium": "SSD"},
+            "photo_ai": {"base_url": "http://127.0.0.1:9/v1", "model": "", "skip_sensitive": False},
+            "photo_stt": {"model": "whisper-large-v3-turbo", "language": "ko"},
+        }), encoding="utf-8")
+        phone_upload._schema_done.clear()
+        self.addCleanup(phone_upload._schema_done.clear)
+        for p in (
+            mock.patch.object(pix, "CONFIG_PATH", self.config),
+            mock.patch.object(upload_pause, "STORE_FILE", self.root / "upload_pause.json"),
+            mock.patch.object(so, "STORE_FILE", self.root / "overflow.json"),
+            mock.patch.dict(os.environ, {"PHONE_UPLOAD_TOKEN": TOKEN}),
+            mock.patch.object(photo_ai, "start_background"),
+            mock.patch.object(photo_stt, "start_background"),
+            mock.patch.object(office, "record_handoff"),
+            mock.patch.object(phone_upload, "_lock_held", return_value=False),
+            mock.patch.object(office, "_is_locked", return_value=False),
+            mock.patch.object(iphone_usb, "_is_running", return_value=False),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        with sqlite3.connect(self.db_path) as conn:
+            conn.executescript(pix.SCHEMA)
+            cur = conn.execute("INSERT INTO media (name, last_mount_path) VALUES ('SSD', ?)", (str(self.media),))
+            self.media_id = cur.lastrowid
+            conn.commit()
+        self.client = dashboard_app.app.test_client()
+        self.admin(True)
+
+    # ---- 도우미 ----
+    def admin(self, on=True):
+        login_viewer(self.client)
+        with self.client.session_transaction() as sess:
+            sess[csrf.CSRF_SESSION_KEY] = CSRF_TOKEN
+            if on:
+                sess["admin_authenticated"] = True
+                sess["admin_last_active"] = time.time()
+                sess["role"] = "admin"
+            else:
+                sess.pop("admin_authenticated", None)
+                sess.pop("admin_last_active", None)
+                sess["role"] = "user"
+
+    def upload(self, files, headers=None):
+        data = {"files": [(io.BytesIO(raw), name) for raw, name in files]}
+        return self.client.post("/api/photos/upload", data=data, content_type="multipart/form-data",
+                                headers=dict(headers or BATCH), environ_base={"REMOTE_ADDR": "127.0.0.1"})
+
+    def check(self, hashes):
+        return self.client.post("/api/phone/check-hashes", json={"hashes": hashes},
+                                headers={"Authorization": f"Bearer {TOKEN}"}).get_json()
+
+    def saved_files(self):
+        top = self.media / "iPhone"
+        return sorted(p for p in top.rglob("*") if p.is_file()) if top.is_dir() else []
+
+    def trash_files(self):
+        top = self.media / pix.TRASH_DIR
+        return sorted(p for p in top.rglob("*") if p.is_file()) if top.is_dir() else []
+
+    def seed_trashed(self, raw, *, old_rel="iPhone/26년도/202612/old.jpg", batch="20261225-200000-manual", live=False):
+        """정리함(photo_trash)에 있는 사진을 실제 스키마대로 만듭니다 (파일은 .photo_trash 안으로 옮겨 둔 상태)."""
+        digest = sha(raw)
+        archive_rel = f"{pix.TRASH_DIR}/{batch}/{old_rel}"
+        with sqlite3.connect(self.db_path) as conn:
+            cur = conn.execute("INSERT INTO photos (sha256, size_bytes, taken_at) VALUES (?, ?, ?)",
+                               (digest, len(raw), "2026-12-25T10:00:00"))
+            photo_id = cur.lastrowid
+            conn.execute(
+                "INSERT INTO photo_files (photo_id, media_id, rel_path, file_name, extension, size_bytes, missing) "
+                "VALUES (?, ?, ?, ?, '.jpg', ?, ?)",
+                (photo_id, self.media_id, old_rel, Path(old_rel).name, len(raw), 0 if live else 1))
+            conn.execute(
+                "INSERT INTO photo_trash (batch, reason, sha256, photo_id, media_id, rel_path, trash_rel_path, "
+                "size_bytes, moved_at) VALUES (?, 'manual', ?, ?, ?, ?, ?, ?, ?)",
+                (batch, digest, photo_id, self.media_id, old_rel, archive_rel, len(raw),
+                 "2026-12-25T11:00:00+00:00"))
+            conn.commit()
+        if not live:
+            dest = self.media / archive_rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(raw)
+        return photo_id
+
+    def seed_live(self, raw, *, rel="iPhone/26년도/202612/same.jpg"):
+        """서버에 이미 살아 있는 사진(photos 행 + missing=0 photo_files 행 + 실제 파일)을 만듭니다."""
+        digest = sha(raw)
+        with sqlite3.connect(self.db_path) as conn:
+            cur = conn.execute("INSERT INTO photos (sha256, size_bytes, taken_at) VALUES (?, ?, ?)",
+                               (digest, len(raw), "2026-12-25T10:00:00"))
+            photo_id = cur.lastrowid
+            conn.execute(
+                "INSERT INTO photo_files (photo_id, media_id, rel_path, file_name, extension, size_bytes, missing) "
+                "VALUES (?, ?, ?, ?, '.jpg', ?, 0)",
+                (photo_id, self.media_id, rel, Path(rel).name, len(raw)))
+            conn.commit()
+        dest = self.media / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(raw)
+        return photo_id
+
+    # ---- 1. 정리함 사진 강제 업로드 ----
+    def test_force_restores_trashed_photo_and_closes_trash_record(self):
+        raw = jpeg_bytes()
+        digest = sha(raw)
+        photo_id = self.seed_trashed(raw)
+        resp = self.upload([(raw, "old.jpg")], headers=FORCE)
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        result = data["results"][0]
+        self.assertEqual(result["status"], "saved")
+        self.assertTrue(result.get("restored_from_trash"))
+        self.assertEqual(result["sha256"], digest)
+        self.assertEqual(data["summary"], {"saved": 1, "duplicate": 0, "deleted": 0, "error": 0})
+        # 새 파일이 저장되고 .photo_trash 사본은 지워짐
+        files = self.saved_files()
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0].read_bytes(), raw)
+        self.assertEqual(self.trash_files(), [])
+        # 정리함 기록은 restored_at 으로 닫히고, 옛 missing=1 행은 지워지고 새 행이 생김 (photos 행은 그대로)
+        with sqlite3.connect(self.db_path) as conn:
+            t = conn.execute("SELECT restored_at FROM photo_trash WHERE sha256 = ?", (digest,)).fetchone()
+            self.assertIsNotNone(t[0])
+            rows = conn.execute("SELECT rel_path, missing FROM photo_files WHERE photo_id = ?", (photo_id,)).fetchall()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0][1], 0)
+            self.assertEqual(str(self.media / rows[0][0]), str(files[0]))
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM photos WHERE sha256 = ?", (digest,)).fetchone()[0], 1)
+        chk = self.check([digest])
+        self.assertEqual(chk["deleted"], [])
+        self.assertEqual(chk["uploaded"], [digest])
+
+    def test_force_trashed_with_live_copy_only_closes_trash_record(self):
+        raw = jpeg_bytes((90, 90, 90))
+        digest = sha(raw)
+        self.seed_trashed(raw, live=True)
+        resp = self.upload([(raw, "old.jpg")], headers=FORCE)
+        data = resp.get_json()
+        result = data["results"][0]
+        self.assertEqual(result["status"], "duplicate")
+        self.assertTrue(result.get("trash_cleared"))
+        self.assertEqual(self.saved_files(), [])
+        with sqlite3.connect(self.db_path) as conn:
+            t = conn.execute("SELECT restored_at FROM photo_trash WHERE sha256 = ?", (digest,)).fetchone()
+            self.assertIsNotNone(t[0])
+        chk = self.check([digest])
+        self.assertEqual(chk["deleted"], [])
+        self.assertEqual(chk["uploaded"], [digest])
+
+    # ---- 2. 살아 있는 중복 사진 강제 업로드 (사본 파일) ----
+    def test_force_live_duplicate_saves_copy_without_new_photos_row(self):
+        raw = jpeg_bytes((10, 200, 90))
+        digest = sha(raw)
+        photo_id = self.seed_live(raw)
+        ym = time.strftime("%Y%m")
+        folder = self.media / "iPhone" / f"{time.strftime('%y')}년도" / ym
+        # EXIF 촬영일이 없는 JPEG → 지금 달 폴더, 같은 이름 자리는 _1 사본으로 저장됩니다
+        resp = self.upload([(raw, "same.jpg")], headers=FORCE)
+        data = resp.get_json()
+        result = data["results"][0]
+        self.assertEqual(result["status"], "saved")
+        self.assertTrue(result.get("copy_added"))
+        self.assertEqual(result["sha256"], digest)
+        names = sorted(p.name for p in folder.glob("same*.jpg"))
+        self.assertEqual(len(names), 2, names)
+        self.assertIn("same_1.jpg", names)
+        for name in names:
+            self.assertEqual((folder / name).read_bytes(), raw)
+        with sqlite3.connect(self.db_path) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM photos WHERE sha256 = ?", (digest,)).fetchone()[0], 1)
+            rows = conn.execute("SELECT photo_id, rel_path, missing FROM photo_files WHERE photo_id = ?",
+                                (photo_id,)).fetchall()
+            self.assertEqual(len(rows), 2)
+            self.assertTrue(all(r[0] == photo_id and r[2] == 0 for r in rows))
+        chk = self.check([digest])
+        self.assertEqual(chk["uploaded"], [digest])
+
+    def test_live_duplicate_without_force_stays_duplicate(self):
+        raw = jpeg_bytes((60, 200, 30))
+        self.seed_live(raw)
+        data = self.upload([(raw, "same.jpg")]).get_json()
+        self.assertEqual(data["results"][0]["status"], "duplicate")
+        self.assertEqual(len(self.saved_files()), 1)
+
+    # ---- 3. 새 사진·force 파라미터 ----
+    def test_force_on_new_photo_saves_normally(self):
+        raw = jpeg_bytes((20, 200, 200))
+        data = self.upload([(raw, "fresh.jpg")], headers=FORCE).get_json()
+        result = data["results"][0]
+        self.assertEqual(result["status"], "saved")
+        self.assertNotIn("copy_added", result)
+        self.assertNotIn("restored_from_trash", result)
+        self.assertEqual(len(self.saved_files()), 1)
+
+    def test_force_query_param_also_accepted(self):
+        raw = jpeg_bytes((200, 30, 200))
+        self.seed_trashed(raw)
+        data = {"files": [(io.BytesIO(raw), "old.jpg")]}
+        resp = self.client.post("/api/photos/upload?force=1", data=data, content_type="multipart/form-data",
+                                headers=dict(BATCH), environ_base={"REMOTE_ADDR": "127.0.0.1"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["results"][0]["status"], "saved")
+
+    # ---- 4. 인증·CSRF 는 강제 업로드도 그대로 ----
+    def test_force_still_requires_admin_and_csrf(self):
+        raw = jpeg_bytes((1, 2, 3))
+        self.seed_trashed(raw)
+        self.admin(False)
+        resp = self.upload([(raw, "old.jpg")], headers=FORCE)
+        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(resp.get_json()["code"], "admin_required")
+        self.admin(True)
+        resp = self.upload([(raw, "old.jpg")],
+                           headers={"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site",
+                                    "X-Force-Upload": "1"})
+        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(resp.get_json()["code"], "csrf_failed")
+        self.assertEqual(self.saved_files(), [])
+
+    # ---- 5. UI 스크립트 ----
+    def test_ui_script_has_force_controls(self):
+        script = (WEB_DASHBOARD_DIR / "static" / "photo_upload_drop.js").read_text("utf-8")
+        for needle in ("X-Force-Upload", "삭제된 사진 다시 올리기", "중복 포함 강제 올리기",
+                       "photoUploadForceActions", "window.confirm", "pendingForce"):
+            self.assertIn(needle, script, needle)
 
 
 if __name__ == "__main__":
