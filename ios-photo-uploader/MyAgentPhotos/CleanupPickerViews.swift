@@ -55,7 +55,6 @@ struct ScreenshotCleanupView: View {
         } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
-                    banner
                     header
                     grid
                     footnote
@@ -73,22 +72,6 @@ struct ScreenshotCleanupView: View {
             Text("아이폰이 스크린샷으로 분류한 사진이 있으면 여기에 오래된 순으로 바로 보여 줍니다.")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    @ViewBuilder private var banner: some View {
-        if !model.batchMessage.isEmpty {
-            Label(model.batchMessage, systemImage: "checkmark.circle")
-                .font(.footnote)
-                .padding(.horizontal, 16)
-                .padding(.top, 4)
-        }
-        if let error = model.batchError {
-            Label(error, systemImage: "exclamationmark.triangle")
-                .font(.footnote)
-                .foregroundStyle(.orange)
-                .padding(.horizontal, 16)
-                .padding(.top, 4)
-        }
     }
 
     private var header: some View {
@@ -135,6 +118,8 @@ struct ScreenshotCleanupView: View {
     private var deleteBar: some View {
         CleanupDeleteBar(selectedCount: model.screenshotSelection.count,
                          isWorking: model.isBatchDeleting,
+                         message: model.batchMessage,
+                         errorText: model.batchError,
                          onDelete: {
                              guard !model.screenshotSelection.isEmpty else { return }
                              pending = CleanupBatchConfirm(count: model.screenshotSelection.count)
@@ -209,7 +194,6 @@ struct DocumentCleanupView: View {
             VStack(alignment: .leading, spacing: 10) {
                 filterToggle
                 scanPanel
-                banner
                 if model.documentItems.isEmpty {
                     emptyText
                 } else {
@@ -300,20 +284,6 @@ struct DocumentCleanupView: View {
         return "중지됨 · \(model.documentScanned)/\(model.documentTotal) 확인 · 문서 \(model.documentItems.count)장"
     }
 
-    @ViewBuilder private var banner: some View {
-        if !model.batchMessage.isEmpty {
-            Label(model.batchMessage, systemImage: "checkmark.circle")
-                .font(.footnote)
-                .padding(.horizontal, 16)
-        }
-        if let error = model.batchError {
-            Label(error, systemImage: "exclamationmark.triangle")
-                .font(.footnote)
-                .foregroundStyle(.orange)
-                .padding(.horizontal, 16)
-        }
-    }
-
     @ViewBuilder private var emptyText: some View {
         if model.isDocumentScanning {
             Text("아직 찾은 문서가 없어요. 스캔이 끝나면 여기에 보여 줍니다.")
@@ -390,6 +360,8 @@ struct DocumentCleanupView: View {
     private var deleteBar: some View {
         CleanupDeleteBar(selectedCount: model.documentSelection.count,
                          isWorking: model.isBatchDeleting,
+                         message: model.batchMessage,
+                         errorText: model.batchError,
                          onDelete: {
                              guard !model.documentSelection.isEmpty else { return }
                              pending = CleanupBatchConfirm(count: model.documentSelection.count)
@@ -491,27 +463,41 @@ private struct PickCheck: View {
 private struct CleanupDeleteBar: View {
     let selectedCount: Int
     let isWorking: Bool
+    let message: String
+    let errorText: String?
     let onDelete: () -> Void
 
     var body: some View {
-        HStack(spacing: 12) {
-            Text(selectedCount == 0 ? "사진을 눌러 선택하세요" : "\(selectedCount)장 선택됨")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-            Spacer(minLength: 8)
-            Button(role: .destructive, action: onDelete) {
-                if isWorking {
-                    HStack(spacing: 6) {
-                        ProgressView()
-                        Text("삭제 중…")
-                    }
-                } else {
-                    Label("선택한 \(selectedCount)장 삭제", systemImage: "trash")
-                }
+        // 결과 문구는 스크롤 위치와 상관없이 보이도록 목록 맨 위가 아니라 삭제 버튼 바로 위에 둡니다.
+        VStack(alignment: .leading, spacing: 8) {
+            if !message.isEmpty {
+                Label(message, systemImage: "checkmark.circle")
+                    .font(.footnote)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.red)
-            .disabled(selectedCount == 0 || isWorking)
+            if let errorText {
+                Label(errorText, systemImage: "exclamationmark.triangle")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
+            HStack(spacing: 12) {
+                Text(selectedCount == 0 ? "사진을 눌러 선택하세요" : "\(selectedCount)장 선택됨")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                Button(role: .destructive, action: onDelete) {
+                    if isWorking {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                            Text("삭제 중…")
+                        }
+                    } else {
+                        Label("선택한 \(selectedCount)장 삭제", systemImage: "trash")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .disabled(selectedCount == 0 || isWorking)
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)

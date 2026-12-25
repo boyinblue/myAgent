@@ -904,6 +904,31 @@ final class CleanupModel: ObservableObject {
         await batchDelete([asset])
     }
 
+    /// 삭제 직전에 보관함을 다시 읽어 나눈 결과
+    private struct DeletePlan {
+        let deletable: [PHAsset]
+        let lockedCount: Int        // 보관함에 있지만 앱이 지울 수 없는 사진 (컴퓨터에서 동기화한 사진 등)
+        let goneIds: Set<String>    // 다른 곳에서 이미 지워져 보관함에 없는 사진
+    }
+
+    private nonisolated static func makeDeletePlan(_ ids: [String]) -> DeletePlan {
+        var deletable: [PHAsset] = []
+        var lockedCount = 0
+        var gone = Set(ids)
+        PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil).enumerateObjects { asset, _, _ in
+            gone.remove(asset.localIdentifier)
+            if asset.canPerform(.delete) {
+                deletable.append(asset)
+            } else {
+                lockedCount += 1
+            }
+        }
+        return DeletePlan(deletable: deletable, lockedCount: lockedCount, goneIds: gone)
+    }
+
+    /// 지울 수 없는 사진이 한 장이라도 섞이면 performChanges 가 묶음 전체를 거절할 수 있어,
+    /// 지울 수 있는 사진만 골라 옮기고 나머지는 이유를 알려 줍니다.
+    /// - Returns: 목록에서 빠진 사진이 하나라도 있으면 true
     @discardableResult
     private func batchDelete(_ targets: [PHAsset]) async -> Bool {
         guard !targets.isEmpty else { return false }
@@ -912,30 +937,51 @@ final class CleanupModel: ObservableObject {
         batchMessage = ""
         batchError = nil
         defer { isBatchDeleting = false }
-        let removed = Set(targets.map { $0.localIdentifier })
+        let ids = targets.map { $0.localIdentifier }
+        let plan = await Task.detached(priority: .userInitiated) { CleanupModel.makeDeletePlan(ids) }.value
+        removeFromPickLists(plan.goneIds)
+        if plan.lockedCount > 0 {
+            batchError = "\(plan.lockedCount)장은 아이폰이 앱에서 지우지 못하게 막아 둔 사진이라 남겨 두었습니다(컴퓨터에서 동기화한 사진 등)."
+        }
+        guard !plan.deletable.isEmpty else {
+            if !plan.goneIds.isEmpty {
+                batchMessage = "이미 지워진 사진 \(plan.goneIds.count)장을 목록에서 뺐습니다."
+            }
+            return !plan.goneIds.isEmpty
+        }
+        let deletable = plan.deletable
         do {
             try await PHPhotoLibrary.shared().performChanges {
-                PHAssetChangeRequest.deleteAssets(targets as NSArray)
+                PHAssetChangeRequest.deleteAssets(deletable as NSArray)
             }
+            let removed = Set(deletable.map { $0.localIdentifier })
             deletedAssetIds.formUnion(removed)
-            screenshotAssets.removeAll { removed.contains($0.localIdentifier) }
-            screenshotSelection.subtract(removed)
-            for id in removed { documentHitById.removeValue(forKey: id) }
-            documentSelection.subtract(removed)
-            if ocrCacheLoaded {
-                for id in removed { ocrCache.removeValue(forKey: id) }
-            }
-            rebuildDocumentItems()
-            pruneDocumentSelection()
-            saveOCRCache()
-            batchMessage = targets.count == 1
-                ? "1장을 최근 삭제된 항목으로 옮겼습니다."
-                : "선택한 \(targets.count)장을 최근 삭제된 항목으로 옮겼습니다."
+            removeFromPickLists(removed)
+            batchMessage = "\(deletable.count)장을 최근 삭제된 항목으로 옮겼습니다."
             return true
         } catch {
-            batchError = "삭제하지 못했습니다: \(error.localizedDescription)"
+            if (error as? PHPhotosError)?.code == .userCancelled {
+                batchError = "삭제를 취소했습니다. 아이폰이 띄우는 확인 창에서도 ‘삭제’를 눌러야 지워집니다."
+            } else {
+                let detail = error as NSError
+                batchError = "삭제하지 못했습니다: \(detail.localizedDescription) (\(detail.domain) \(detail.code))"
+            }
             return false
         }
+    }
+
+    /// 보관함에서 사라진 사진을 스크린샷·문서 목록, 선택, OCR 캐시에서 뺍니다.
+    private func removeFromPickLists(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        screenshotAssets.removeAll { ids.contains($0.localIdentifier) }
+        screenshotSelection.subtract(ids)
+        for id in ids { documentHitById.removeValue(forKey: id) }
+        if ocrCacheLoaded {
+            for id in ids { ocrCache.removeValue(forKey: id) }
+        }
+        rebuildDocumentItems()
+        pruneDocumentSelection()
+        saveOCRCache()
     }
 
     // MARK: 확인 · 실행
