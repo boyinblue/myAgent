@@ -17834,9 +17834,16 @@
   }
 
   // 스마트폰(iOS Safari · Android Chrome)이 파일 공유 시트(navigator.share({files}))를 지원하는지
+  // — PC 브라우저(Windows/macOS Chrome·Edge 등)는 navigator.canShare({files})가 true여도
+  //   모바일·터치 기기가 아니면 false → 📤 내보내기 버튼을 숨깁니다.
   function photoShareFilesSupported() {
     try {
       if (typeof navigator === 'undefined' || !navigator.share || !navigator.canShare) return false;
+      const ua = navigator.userAgent || '';
+      const isMobileOrTouch = !!((navigator.userAgentData && navigator.userAgentData.mobile === true)
+        || /Android|iPhone|iPad|iPod/i.test(ua)
+        || photoTouchCapable());
+      if (!isMobileOrTouch) return false;
       const probe = new File(['probe'], 'probe.txt', { type: 'text/plain' });
       return !!navigator.canShare({ files: [probe] });
     } catch (e) { return false; }

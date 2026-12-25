@@ -121,18 +121,78 @@ class PhotoDownloadTemplateTest(unittest.TestCase):
     @unittest.skipUnless(quickjs is not None, "quickjs 없음")
     def test_js_share_support_detection(self):
         ctx = quickjs.Context()
+        ctx.eval(_fn("photoTouchCapable"))
         ctx.eval(_fn("photoShareFilesSupported"))
         self.assertFalse(ctx.eval("photoShareFilesSupported()"))   # navigator 없음
         ctx.eval("""
           var File = function (parts, name, opts) { this.parts = parts; this.name = name; this.type = (opts || {}).type || ''; };
-          var navigator = { share: function () {}, canShare: function (data) { return !!(data && data.files && data.files.length); } };
+          var window = { matchMedia: function () { return { matches: false }; } };
+          var navigator = {
+            share: function () {}, canShare: function (data) { return !!(data && data.files && data.files.length); },
+            userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1'
+          };
         """)
-        self.assertTrue(ctx.eval("photoShareFilesSupported()"))
+        self.assertTrue(ctx.eval("photoShareFilesSupported()"))   # iPhone Safari
         ctx.eval("navigator.canShare = function () { return false; };")
         self.assertFalse(ctx.eval("photoShareFilesSupported()"))
         ctx.eval("navigator.canShare = function () { throw new Error('no'); };")
         self.assertFalse(ctx.eval("photoShareFilesSupported()"))
         ctx.eval("navigator.share = null;")
+        self.assertFalse(ctx.eval("photoShareFilesSupported()"))
+
+    @unittest.skipUnless(quickjs is not None, "quickjs 없음")
+    def test_js_share_support_detection_mobile_or_touch_only(self):
+        """PC 브라우저(Windows 11 Chrome/Edge · macOS Safari)는 canShare 가 true 여도 false → 📤 내보내기 버튼 숨김."""
+        ctx = quickjs.Context()
+        ctx.eval(_fn("photoTouchCapable"))
+        ctx.eval(_fn("photoShareFilesSupported"))
+        ctx.eval("""
+          var File = function (parts, name, opts) { this.parts = parts; this.name = name; this.type = (opts || {}).type || ''; };
+          var window = { matchMedia: function () { return { matches: false }; } };   // hover: hover, pointer: fine
+          var navigator = {
+            share: function () {}, canShare: function (data) { return !!(data && data.files && data.files.length); },
+            userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0',
+            userAgentData: { mobile: false }
+          };
+        """)
+        # Windows 11 데스크톱 Edge/Chrome
+        self.assertFalse(ctx.eval("photoShareFilesSupported()"))
+        # macOS 데스크톱 Safari (userAgentData 없음)
+        ctx.eval("""
+          delete navigator.userAgentData;
+          navigator.userAgent = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15';
+        """)
+        self.assertFalse(ctx.eval("photoShareFilesSupported()"))
+        # Android Chrome — userAgentData.mobile === true + 모바일 UA
+        ctx.eval("""
+          navigator.userAgent = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
+          navigator.userAgentData = { mobile: true };
+        """)
+        self.assertTrue(ctx.eval("photoShareFilesSupported()"))
+        # userAgentData.mobile === true 이면 UA 문자열과 무관하게 표시
+        ctx.eval("""
+          navigator.userAgent = 'CustomBrowser/1.0';
+          navigator.userAgentData = { mobile: true };
+        """)
+        self.assertTrue(ctx.eval("photoShareFilesSupported()"))
+        # 모바일 UA 정규식 (Android · iPhone · iPad · iPod)
+        ctx.eval("""
+          delete navigator.userAgentData;
+          navigator.userAgent = 'Mozilla/5.0 (Linux; Android 14; SM-S918N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
+        """)
+        self.assertTrue(ctx.eval("photoShareFilesSupported()"))
+        ctx.eval("""
+          navigator.userAgent = 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
+        """)
+        self.assertTrue(ctx.eval("photoShareFilesSupported()"))
+        # 터치 기기((hover: none), (pointer: coarse)) — iPadOS 데스크톱 모드 UA 에서도 표시
+        ctx.eval("""
+          window.matchMedia = function () { return { matches: true }; };
+          navigator.userAgent = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15';
+        """)
+        self.assertTrue(ctx.eval("photoShareFilesSupported()"))
+        # 터치 기기라도 canShare 가 false 면 숨김
+        ctx.eval("navigator.canShare = function () { return false; };")
         self.assertFalse(ctx.eval("photoShareFilesSupported()"))
 
     @unittest.skipUnless(quickjs is not None, "quickjs 없음")
