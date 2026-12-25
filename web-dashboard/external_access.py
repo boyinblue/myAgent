@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
-"""🌐 외부 접속 시도 감지 → 1분 주기 텔레그램 요약 알림.
+"""🌐 외부 접속 시도 감지 → 1시간 주기 텔레그램 요약 알림.
 
 - Flask after_request 에서 외부(사설망·루프백 밖) IP 로 들어온 요청을 메모리 버퍼에 기록합니다.
 - 데몬 스레드가 interval_seconds 마다 버퍼를 비우고, 1건 이상이면 텔레그램으로 요약 1통만 보냅니다.
+  새 IP 자동 차단은 여기서 모으지 않고 ip_block 이 그 자리에서 바로 1통 보냅니다.
+- 첫 화면·robots.txt 를 열어 보기만 한 흔한 방문은 알림에서 뺍니다 (접속 시도 이력에는 남음).
+- 대시보드가 자주 재시작돼도 1시간을 채울 수 있게, 모은 기록과 시작 시각을 .runtime 에 보존합니다.
 - 설정은 config.json 의 external_access_alert 섹션 (없으면 기본값으로 동작).
 - 읽기·알림만 합니다. 차단·방화벽 조작 같은 변경은 하지 않습니다.
 """
@@ -11,6 +14,7 @@ import ipaddress
 import json
 import os
 import threading
+import time
 import urllib.request
 from collections import defaultdict
 from pathlib import Path
@@ -25,7 +29,7 @@ SECTION = "external_access_alert"
 
 DEFAULTS = {
     "enabled": True,
-    "interval_seconds": 60,
+    "interval_seconds": 3600,
     "mode": "unauth_only",       # "unauth_only" | "all_external"
     "trust_tailscale": False,    # True 면 Tailscale(100.64.0.0/10) 도 내부로 간주
 }
@@ -44,6 +48,10 @@ LOOPBACK_PEERS = frozenset({"127.0.0.1", "::1"})
 # 정적 리소스·내부 헬스체크는 알림에서 뺍니다 (노이즈 방지)
 EXCLUDED_PREFIXES = ("/static/",)
 EXCLUDED_PATHS = frozenset({"/favicon.ico", "/apple-touch-icon.png", "/favicon.png", "/api/health"})
+
+# 봇·검색엔진이 늘 두드리는 흔한 방문: 읽기 요청이 정상(2xx·3xx)으로 끝났으면 알리지 않습니다
+COMMON_PATHS = frozenset({"/", "/dashboard", "/robots.txt", "/sitemap.xml", "/ads.txt",
+                          "/.well-known/security.txt"})
 
 MAX_IPS = 8
 MAX_PATHS_PER_IP = 3
@@ -264,6 +272,7 @@ def client_ip(req=None, trust_tailscale=False):
 
 _lock = threading.Lock()
 _pending = {}   # (ip, path, status) -> 건수
+_window = {"start": None, "dirty": False}   # 지금 모으는 구간의 시작 시각 · 파일에 안 쓴 변경 여부
 
 
 def clear_pending():
@@ -282,6 +291,7 @@ def record_attempt(ip, path, status):
     with _lock:
         key = (str(ip), str(path or "/")[:MAX_PATH_CHARS], int(status))
         _pending[key] = _pending.get(key, 0) + 1
+        _window["dirty"] = True
 
 
 def _snapshot_and_clear():
@@ -289,7 +299,55 @@ def _snapshot_and_clear():
         events = [{"ip": ip, "path": path, "status": status, "count": count}
                   for (ip, path, status), count in _pending.items()]
         _pending.clear()
+        _window["dirty"] = True
     return events
+
+
+def _state_file():
+    return _config_file().parent / ".runtime" / "external_access_pending.json"
+
+
+def _load_state():
+    """재시작 전에 모으던 기록과 구간 시작 시각을 이어받습니다. 파일이 없거나 깨졌으면 지금부터 새로 셉니다."""
+    now = time.time()
+    start, events = now, []
+    try:
+        data = json.loads(_state_file().read_text(encoding="utf-8"))
+        saved = float(data["window_start"])
+        rows = [((str(e["ip"]), str(e["path"]), int(e["status"])), int(e["count"])) for e in data["events"]]
+        start, events = (saved if 0 < saved <= now else now), rows   # 시계가 뒤로 간 경우는 지금부터
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    with _lock:
+        for key, count in events:
+            _pending[key] = _pending.get(key, 0) + count
+        _window["start"] = start
+
+
+def _save_state():
+    """바뀐 것이 있을 때만 원자적으로 저장합니다."""
+    with _lock:
+        if not _window["dirty"]:
+            return
+        data = {"window_start": _window["start"] or time.time(),
+                "events": [{"ip": ip, "path": path, "status": status, "count": count}
+                           for (ip, path, status), count in _pending.items()]}
+        _window["dirty"] = False
+    path = _state_file()
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:
+        with _lock:
+            _window["dirty"] = True
+        print(f"[!] 외부 접속 알림 기록 보존 실패: {exc}", flush=True)
+
+
+def is_common_visit(method, path, status):
+    """첫 화면·robots.txt 등을 읽기만 하고 정상으로 끝난 흔한 방문인지."""
+    return method in ("GET", "HEAD") and status < 400 and path in COMMON_PATHS
 
 
 def is_excluded_path(path):
@@ -316,7 +374,7 @@ def should_record(path, status, authenticated, login_attempt=False, mode="unauth
 
 def _after_request(response):
     try:
-        # 🛡️ IP 차단(ip_block)이 403 으로 막은 요청은 1분 알림 버퍼에 쌓지 않습니다.
+        # 🛡️ IP 차단(ip_block)이 403 으로 막은 요청은 요약 알림 버퍼에 쌓지 않습니다.
         if getattr(g, "ip_block_skip_alert", False):
             return response
         cfg = load_config()
@@ -331,7 +389,9 @@ def _after_request(response):
             getattr(g, "device_widget", False))
         login_attempt = path == "/api/auth/login"
         if should_record(path, response.status_code, authenticated, login_attempt, cfg["mode"]):
-            if cfg["enabled"]:
+            common = cfg["mode"] != "all_external" and is_common_visit(
+                request.method, path, response.status_code)
+            if cfg["enabled"] and not common:
                 record_attempt(ip, path, response.status_code)
             try:   # 🕘 접속 시도 이력 — 알림 설정과 무관하게 남김
                 access_log.record_event(
@@ -348,7 +408,9 @@ def _after_request(response):
 # ---------------------------------------------------------------- 요약·발송
 
 def _window_label(seconds):
-    seconds = int(seconds or 60)
+    seconds = int(seconds or DEFAULTS["interval_seconds"])
+    if seconds % 3600 == 0:
+        return f"최근 {seconds // 3600}시간"
     if seconds == 60:
         return "최근 1분"
     if seconds % 60 == 0:
@@ -356,11 +418,11 @@ def _window_label(seconds):
     return f"최근 {seconds}초"
 
 
-def summarize(events, window_seconds=60):
+def summarize(events, window_seconds=3600):
     """외부 접속 시도 묶음을 텔레그램용 요약 텍스트 1통으로 만듭니다.
 
     events: [{"ip", "path", "status", "count"}...]
-    예) 🌐 외부 접속 시도 감지 (최근 1분, 총 3건)
+    예) 🌐 외부 접속 시도 감지 (최근 1시간, 총 3건)
         - 1.2.3.4 (2건) · /login (401), /admin (404)
     """
     items = [e for e in events if int(e.get("count") or 0) > 0]
@@ -433,8 +495,9 @@ def flush_pending(sender=None, window_seconds=None):
     return {"count": total, "text": text, "sent": sent}
 
 
-# ---------------------------------------------------------------- 1분 주기 데몬 스레드
+# ---------------------------------------------------------------- 주기 발송 데몬 스레드
 
+POLL_SECONDS = 10   # 이 간격으로 기록을 파일에 보존하고, 바뀐 주기 설정도 반영합니다
 _flusher_lock = threading.Lock()
 _flusher = {"thread": None, "stop": None}
 
@@ -445,12 +508,20 @@ def _flush_loop(stop):
             interval = load_config().get("interval_seconds") or DEFAULTS["interval_seconds"]
         except Exception:
             interval = DEFAULTS["interval_seconds"]
-        if stop.wait(interval):
-            break
+        remaining = _window["start"] + interval - time.time()
+        if remaining > 0:
+            stopping = stop.wait(min(remaining, POLL_SECONDS))
+            _save_state()
+            if stopping:
+                break
+            continue
+        with _lock:   # 보내기 전에 새 구간을 시작해, 보내는 도중 재시작돼도 같은 요약을 두 번 보내지 않음
+            _window["start"] = time.time()
         try:
             flush_pending()
         except Exception as exc:
             print(f"[!] 외부 접속 알림 발송 실패: {exc}", flush=True)
+        _save_state()
 
 
 def start_flusher():
@@ -459,6 +530,7 @@ def start_flusher():
         thread = _flusher["thread"]
         if thread is not None and thread.is_alive():
             return thread
+        _load_state()
         stop = threading.Event()
         thread = threading.Thread(target=_flush_loop, args=(stop,), name="external-access-alert", daemon=True)
         _flusher["thread"], _flusher["stop"] = thread, stop

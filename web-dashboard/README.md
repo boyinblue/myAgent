@@ -58,7 +58,7 @@ myAgent/
 | `static/office.js` | 3D 사무실 화면 (three.js CDN 사용) |
 | `backup.py` | Settings 탭 Drive 백업·복원 API (`/api/backup`, ⚙️ 백업 드라이브 설정 `/api/backup/config`·`/api/disks/config`·📁 `/api/disks/browse`, 관리자 전용). 실제 작업은 `tools/drive_backup.py` |
 | `static/backup.js` | Settings 탭 Drive 백업·복원 및 ⚙️ 백업 드라이브 설정 화면 |
-| `external_access.py` | 🌐 외부 접속 시도 감지 → 1분 주기 텔레그램 요약 알림, 관리자 설정 API (`/api/external-alert/config`) |
+| `external_access.py` | 🌐 외부 접속 시도 감지 → 1시간 주기 텔레그램 요약 알림, 관리자 설정 API (`/api/external-alert/config`) |
 | `ip_block.py` | 🛡️ 스캔 경로 자동 차단(`before_request`, 403) · IP/CIDR 블랙리스트 관리자 API (`/api/ip-block/*`) |
 | `access_log.py` | 🕘 외부 접속 시도 이력(최대 500건·30일 보관) 조회·비우기 관리자 API (`/api/external-access/history`) |
 | `history.py` | History 탭 API (`/api/history`). 가족 연표의 인물·시점 |
@@ -148,13 +148,17 @@ Settings 탭 **⚙️ 백업 드라이브 설정**(관리자 전용, `GET/PUT /a
 
 ## 🌐 외부 접속 알림
 
-외부(공인 IP)에서 들어온 접속 시도를 모아 두었다가 1분(`interval_seconds`, 기본 60초)마다 텔레그램으로 요약 1통만 보냅니다.
+외부(공인 IP)에서 들어온 접속 시도를 모아 두었다가 1시간(`interval_seconds`, 기본 3600초)마다 텔레그램으로 요약 1통만 보냅니다.
 내부 기준은 루프백·사설망(`127/8`·`10/8`·`172.16/12`·`192.168/16`)·`::1`·`fc00::/7`·`fe80::/10` 이고,
 `trust_tailscale: true` 면 `100.64.0.0/10` 도 내부로 봅니다. `/static/*`·`/favicon.ico`·`/api/health` 는 제외합니다.
+첫 화면(`/`)·`/dashboard`·`/robots.txt`·`/sitemap.xml`·`/ads.txt`·`/.well-known/security.txt` 를 읽기만 하고 정상 응답으로 끝난
+흔한 방문도 알리지 않습니다(접속 시도 이력에는 남고, `all_external` 모드에서는 알립니다).
+새 IP 자동 차단은 요약을 기다리지 않고 그 자리에서 바로 1통 보냅니다(아래 `ip_block.py`).
 `mode` 기본 `unauth_only` 는 미인증 요청·`/api/auth/login` 시도·401/403 차단만 알리고, `all_external` 은 모든 외부 요청을 알립니다.
 설정은 `config.json` 의 `external_access_alert` 섹션(또는 Settings 탭 관리자 설정 `GET/PUT /api/external-alert/config`),
 발송에는 환경변수 `TELEGRAM_BOT_TOKEN`·`TELEGRAM_CHAT_ID` 를 씁니다(없으면 기록만 하고 조용히 스킵).
-1분 주기 데몬 스레드는 `start.py` 가 서버를 시작할 때 켜집니다.
+주기 발송 데몬 스레드는 `start.py` 가 서버를 시작할 때 켜집니다. 모은 기록과 구간 시작 시각은
+`.runtime/external_access_pending.json` 에 보존해, 대시보드가 재시작돼도 이어서 셉니다.
 
 ### 🛡️ 스캔 경로 자동 차단 · IP 블랙리스트 (`ip_block.py`)
 
@@ -163,7 +167,7 @@ Settings 탭 **⚙️ 백업 드라이브 설정**(관리자 전용, `GET/PUT /a
 그 IP 를 자동 차단 목록에 올립니다(`/.runtime/ip_blocks.json`, `MYAGENT_IP_BLOCK_PATH` 로 변경).
 설정은 `config.json` 의 `ip_block` 섹션(`auto_block_enabled` · `auto_block_hours` 1~8760 · `notify_on_block`)이고,
 신규 IP 가 자동 차단될 때만 텔레그램 안내 1통을 보내며 이후에는 알림 없이 403 으로 막습니다.
-차단·자동 차단으로 403 을 돌려준 요청은 1분 요약 알림 버퍼에 쌓지 않습니다.
+차단·자동 차단으로 403 을 돌려준 요청은 요약 알림 버퍼에 쌓지 않습니다.
 내부망·루프백(Tailscale 옵션 포함) IP 와 관리자 로그인 세션은 차단하지 않으며, 수동 차단에서도 내부 대상은 400 으로 거부합니다.
 관리자 API: `GET /api/ip-block/list` · `POST /api/ip-block/add` `{target, hours, reason}` · `POST /api/ip-block/remove` `{target}` ·
 `PUT /api/ip-block/config`. Settings 탭 → 🌐 외부 접속 알림 카드(관리자 전용)에서 설정·수동 차단·목록 해제를 할 수 있습니다.

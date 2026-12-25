@@ -741,7 +741,7 @@ import admin_notifications  # 🔔 관리자 전용 알림 (실제 기록·캐�
 
 
 def start_external_access_flusher():
-    """외부 접속 알림 1분 주기 데몬 스레드를 시작합니다 (start.py·__main__ 이 호출)."""
+    """외부 접속 알림 주기 발송 데몬 스레드를 시작합니다 (start.py·__main__ 이 호출)."""
     try:
         return external_access.start_flusher()
     except Exception as exc:

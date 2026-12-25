@@ -170,7 +170,7 @@
   },
   "external_access_alert": {
     "enabled": true,
-    "interval_seconds": 60,
+    "interval_seconds": 3600,
     "mode": "unauth_only",
     "trust_tailscale": false
   },

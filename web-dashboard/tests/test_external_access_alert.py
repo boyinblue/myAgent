@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""🌐 외부 접속 시도 텔레그램 알림(1분 묶음) 회귀 테스트
+"""🌐 외부 접속 시도 텔레그램 알림(1시간 묶음) 회귀 테스트
 
 - 사설 IP 무시, 외부 IP 감지(remote_addr / X-Forwarded-For / X-Real-IP)
 - 정적 리소스·헬스체크 제외
 - unauth_only vs all_external
-- 1분 묶음 집계·요약 포맷, 0건이면 미발송, 최대 IP 수 제한
+- 묶음 집계·요약 포맷, 0건이면 미발송, 최대 IP 수 제한
 - 토큰 미설정 시 조용히 스킵, 텔레그램 발송 요청 형식
 - 설정 API 권한(401/403)·기본값·검증 400·원자적 저장
-- 1분 주기 데몬 스레드 시작/정지
+- 주기 발송 데몬 스레드 시작/정지
 - 관리자 HTML 에만 설정 UI 노출
 
 실행: python3 -m unittest discover -s web-dashboard/tests -v
@@ -142,7 +142,7 @@ class ExternalAlertRecordingTest(ExternalAlertTestBase):
         self.assertEqual(result["count"], 1)
         self.assertTrue(result["sent"])
         self.assertEqual(len(sent), 1)
-        self.assertEqual(sent[0].splitlines()[0], "🌐 외부 접속 시도 감지 (최근 1분, 총 1건)")
+        self.assertEqual(sent[0].splitlines()[0], "🌐 외부 접속 시도 감지 (최근 1시간, 총 1건)")
         self.assertIn(f"- {EXTERNAL_IP} (1건) · /api/photos (401)", sent[0])
 
     def test_external_ip_from_forwarded_headers(self):
@@ -179,10 +179,21 @@ class ExternalAlertRecordingTest(ExternalAlertTestBase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(ea.pending_count(), 0)
 
-        # 로그인 페이지(미인증 200)는 기록
+    def test_common_visits_are_not_alerted_but_stay_in_history(self):
         logout(self.client)
-        self.call("get", "/")
-        self.assertEqual(ea.pending_count(), 1)
+        with mock.patch.object(ea.access_log, "record_event") as history:
+            for path in ("/", "/robots.txt", "/.well-known/security.txt"):
+                self.call("get", path)
+            self.call("head", "/")
+            self.assertEqual(ea.pending_count(), 0)
+            self.assertEqual(history.call_count, 4)
+            # 흔한 경로라도 읽기가 아니거나, 흔하지 않은 경로면 알림
+            self.assertEqual(self.call("post", "/").status_code, 405)
+            self.call("get", "/owa/auth/logon.aspx")
+            self.assertEqual(ea.pending_count(), 2)
+            write_config(self.cfg_path, base_config(mode="all_external"))
+            self.call("get", "/")
+            self.assertEqual(ea.pending_count(), 3)
 
     def test_unauth_only_records_blocked_and_login_attempts(self):
         # 로그인 시도(실패 401) — ngrok 처럼 루프백 프록시 + HTTPS 헤더 뒤의 외부 클라이언트
@@ -248,7 +259,7 @@ class ExternalAlertSummaryTest(ExternalAlertTestBase):
         self.assertEqual(result["count"], 4)
         self.assertEqual(len(sent), 1)
         lines = sent[0].splitlines()
-        self.assertEqual(lines[0], "🌐 외부 접속 시도 감지 (최근 1분, 총 4건)")
+        self.assertEqual(lines[0], "🌐 외부 접속 시도 감지 (최근 1시간, 총 4건)")
         self.assertEqual(lines[1], "- 1.2.3.4 (3건) · /login (401), /admin (404)")
         self.assertEqual(lines[2], "- 5.6.7.8 (1건) · /api/photos (403)")
         # 발송 후 버퍼는 비워지고 같은 기록으로 다시 보내지 않습니다
@@ -261,7 +272,7 @@ class ExternalAlertSummaryTest(ExternalAlertTestBase):
         result, sent = self.flush_text()
         self.assertEqual(result["count"], 12)
         lines = sent[0].splitlines()
-        self.assertEqual(lines[0], "🌐 외부 접속 시도 감지 (최근 1분, 총 12건)")
+        self.assertEqual(lines[0], "🌐 외부 접속 시도 감지 (최근 1시간, 총 12건)")
         ip_lines = [line for line in lines[1:] if line.startswith("- ") and "외 " not in line]
         self.assertEqual(len(ip_lines), ea.MAX_IPS)
         self.assertEqual(lines[-1], "- 외 4개 IP")
@@ -315,7 +326,7 @@ class ExternalAlertSummaryTest(ExternalAlertTestBase):
         self.assertEqual(urlopen.call_count, 1)
         self.assertEqual(captured["url"], "https://api.telegram.org/bot123456:TEST-TOKEN/sendMessage")
         self.assertEqual(captured["body"]["chat_id"], "99999")
-        self.assertIn("🌐 외부 접속 시도 감지 (최근 1분, 총 1건)", captured["body"]["text"])
+        self.assertIn("🌐 외부 접속 시도 감지 (최근 1시간, 총 1건)", captured["body"]["text"])
 
         # API 가 실패해도 예외를 던지지 않고 sent=False
         ea.record_attempt("1.2.3.4", "/admin", 404)
@@ -440,10 +451,50 @@ class ExternalAlertFlusherThreadTest(ExternalAlertTestBase):
             second = ea.start_flusher()
             self.assertIs(first, second)
             self.assertTrue(ea.is_flusher_running())
-            self.assertTrue(called.wait(3.0), "1분 주기 스레드가 flush_pending 을 부르지 않았습니다")
+            self.assertTrue(called.wait(3.0), "주기 발송 스레드가 flush_pending 을 부르지 않았습니다")
             ea.stop_flusher()
             self.assertFalse(ea.is_flusher_running())
             self.assertGreaterEqual(flush.call_count, 1)
+
+    def test_restart_keeps_pending_and_window_start(self):
+        started = time.time() - 1800
+        ea._window["start"] = started
+        ea.record_attempt("1.2.3.4", "/admin", 404)
+        ea._save_state()
+        ea.clear_pending()   # 재시작으로 메모리가 비워진 상황
+        with mock.patch.object(ea, "flush_pending") as flush:
+            ea.start_flusher()
+            time.sleep(0.1)
+            ea.stop_flusher()
+            flush.assert_not_called()   # 30분 지났으니 아직 보낼 때가 아님
+        self.assertEqual(ea.pending_count(), 1)
+        self.assertAlmostEqual(ea._window["start"], started, places=2)
+
+    def test_overdue_window_is_sent_right_after_restart_only_once(self):
+        ea._window["start"] = time.time() - 3700
+        ea.record_attempt("1.2.3.4", "/admin", 404)
+        ea._save_state()
+        ea.clear_pending()
+        os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"] = "t", "1"
+        sent = threading.Event()
+        with mock.patch.object(ea, "send_telegram", side_effect=lambda *a, **k: sent.set() or True) as send:
+            ea.start_flusher()
+            self.assertTrue(sent.wait(3.0))
+            time.sleep(0.1)
+            ea.stop_flusher()
+            ea.start_flusher()   # 다시 재시작해도 같은 요약을 또 보내지 않음
+            time.sleep(0.1)
+            ea.stop_flusher()
+            self.assertEqual(send.call_count, 1)
+        self.assertEqual(ea.pending_count(), 0)
+
+    def test_broken_state_file_starts_fresh(self):
+        path = ea._state_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{broken", encoding="utf-8")
+        ea._load_state()
+        self.assertEqual(ea.pending_count(), 0)
+        self.assertAlmostEqual(ea._window["start"], time.time(), delta=5)
 
 
 class ExternalAlertTemplateTest(unittest.TestCase):
