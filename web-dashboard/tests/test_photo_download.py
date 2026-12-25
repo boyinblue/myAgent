@@ -163,6 +163,23 @@ class PhotoDownloadApiTest(unittest.TestCase):
         h = photos._download_content_disposition("가족 여행.jpg")
         self.assertTrue(h.startswith('attachment; filename="photo.jpg"; filename*=UTF-8\'\''), h)
 
+    def test_gif_download_uses_gif_mime_and_attachment(self):
+        gif = self.add_photo(name="움짤.gif", data=b"GIF89a-fake-gif-bytes")
+        resp = self.call("get", f"/api/photos/{gif['id']}/download")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.data, gif["data"])
+        self.assertEqual(resp.mimetype, "image/gif")
+        cd = resp.headers.get("Content-Disposition", "")
+        self.assertTrue(cd.startswith("attachment;"), cd)
+        self.assertIn('filename="photo.gif"', cd)
+        self.assertIn("filename*=UTF-8''%EC%9B%80%EC%A7%A4.gif", cd)
+        resp.close()
+        # HEAD 로도 같은 헤더를 받습니다 (뷰어 버튼이 먼저 HEAD 로 확인)
+        head = self.call("head", f"/api/photos/{gif['id']}/download")
+        self.assertEqual(head.status_code, 200)
+        self.assertEqual(int(head.headers.get("Content-Length", 0)), len(gif["data"]))
+        head.close()
+
     def test_video_download_uses_video_mime_and_attachment(self):
         video = self.add_photo(name="clip.mov", media_type="video", data=b"fake-mov-bytes")
         resp = self.call("get", f"/api/photos/{video['id']}/download")

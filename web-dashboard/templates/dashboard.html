@@ -12483,7 +12483,12 @@
       ? `<button type="button" data-key="${encodeURIComponent(liveFile.media_id + ':' + photoDirOf(liveFile.rel_path))}" data-label="${encodeURIComponent(folderLabel(liveFile.media, photoDirOf(liveFile.rel_path)))}" onclick="openPhotoFolderEl(this)" aria-label="이 폴더 사진" data-tip="이 폴더 사진" data-tip-sub="${escapeHtml(folderLabel(liveFile.media, photoDirOf(liveFile.rel_path)))}">📁</button>` : '';
     const dateBtn = `<span id="photoViewerDay" style="display:contents;">${photoViewerDayBtnHtml(shotDate)}</span>`;
     // 모든 로그인 사용자: 원본 파일 내려받기 · 스마트폰 공유 시트로 내보내기 (공유 시트를 지원하는 기기에서만 보입니다)
-    const downloadBtn = `<button type="button" id="photoViewerDownload" onclick="downloadViewerPhoto(${d.id}, this)" aria-label="원본 다운로드" data-tip="⬇️ 원본 다운로드" data-tip-sub="${d.media_type === 'video' ? '동영상 원본 파일을 그대로 내려받습니다' : '원본 사진 파일을 그대로 내려받습니다'}">⬇️</button>`;
+    // 원본 매체가 연결되어 있고 파일이 실제로 있을 때만 활성화 — 아니면(Disconnected) 비활성화 + 안내 툴팁
+    const canDownload = d.has_live_file != null ? !!d.has_live_file : (d.files || []).some((f) => !f.missing);
+    const downloadTipSub = d.media_type === 'video' ? '동영상 원본 파일을 그대로 내려받습니다' : '원본 사진 파일을 그대로 내려받습니다';
+    const downloadBtn = canDownload
+      ? `<button type="button" id="photoViewerDownload" onclick="downloadViewerPhoto(${d.id}, this)" aria-label="원본 다운로드" data-tip="⬇️ 원본 파일 다운로드" data-tip-sub="${downloadTipSub}">⬇️</button>`
+      : `<button type="button" id="photoViewerDownload" disabled aria-disabled="true" aria-label="원본 다운로드" data-tip="⬇️ 원본 파일 다운로드" data-tip-sub="원본 파일이 연결되어 있지 않아 내려받을 수 없습니다">⬇️</button>`;
     const exportBtn = photoShareFilesSupported()
       ? `<button type="button" id="photoViewerExport" onclick="exportViewerPhoto(${d.id})" aria-label="스마트폰으로 내보내기" data-tip="📤 내보내기" data-tip-sub="공유 시트에서 사진에 저장 · AirDrop · 카카오톡 · 메시지로 보냅니다">📤</button>` : '';
     // 동영상은 대표 장면(미리보기 이미지)을 복사합니다

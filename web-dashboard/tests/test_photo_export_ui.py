@@ -61,6 +61,18 @@ class PhotoDownloadTemplateTest(unittest.TestCase):
         # 다운로드 버튼은 민감 사진에도 숨기지 않습니다 (볼 수 있는 사진이면 내려받기 가능)
         self.assertIn("${downloadBtn}${exportBtn}", body)
 
+    def test_viewer_download_button_disabled_when_original_missing(self):
+        """원본 매체가 연결되어 있지 않거나 파일이 없으면(Disconnected) ⬇️ 버튼을 비활성화하고 안내 툴팁을 보여 줍니다."""
+        body = _fn("openPhotoViewer")
+        self.assertIn("const canDownload = d.has_live_file != null ? !!d.has_live_file : (d.files || []).some((f) => !f.missing);", body)
+        self.assertIn("const downloadBtn = canDownload", body)
+        disabled_at = body.index('disabled aria-disabled="true"')
+        self.assertIn('id="photoViewerDownload" disabled aria-disabled="true"', body)
+        self.assertIn('원본 파일이 연결되어 있지 않아 내려받을 수 없습니다', body[disabled_at:disabled_at + 400])
+        self.assertNotIn('onclick="downloadViewerPhoto', body[disabled_at:disabled_at + 400])   # 비활성 버튼에는 클릭 핸들러가 없습니다
+        # 활성 버튼 툴팁은 '원본 파일 다운로드' 로 명확히
+        self.assertIn('data-tip="⬇️ 원본 파일 다운로드"', body)
+
     def test_selection_bar_has_download_and_export_before_admin_actions(self):
         bulk = TEMPLATE[TEMPLATE.index('id="photoSelBar"'):TEMPLATE.index('id="photoViewer"')]
         self.assertIn('id="photoSelDownload"', bulk)

@@ -294,6 +294,7 @@ Data 디스크의 `Mails` 폴더(하위 폴더 포함)에 있는 `.eml` 을 폴�
 
 - **⬇️ 다운로드**: 사진 크게 보기, 고른 사진의 오른쪽 클릭 메뉴, 다중 선택 바에 있습니다.
   로그인한 사람 누구나 볼 수 있는 사진의 원본 파일을 그대로 내려받습니다 (`GET /api/photos/<id>/download`, `Content-Disposition: attachment` + RFC 5987 `filename*`).
+  상세 보기의 ⬇️ 버튼은 원본 매체가 연결되어 있지 않거나 원본 파일이 없으면(Disconnected) 비활성화되고 안내 툴팁을 보여 줍니다.
   2장 이상 고르면 `POST /api/photos/download-zip` `{ids: [...]}` 로 ZIP(최대 50장, `ZIP_STORED`, 같은 파일 이름은 ` (2)` 로 구분)을 받습니다.
   민감(관리자는 `show_sensitive=1`)·숨김(관리자)·`allowed_tags` 밖·원본 매체 연결 끊김·경로 탈출은 모두 404 이고, ZIP 에서는 그런 사진을 조용히 뺍니다(하나도 없으면 404).
 - **📤 내보내기**: 스마트폰 공유 시트(`navigator.share({files})` — 사진에 저장 · AirDrop · 카카오톡 · 메시지)로 내보냅니다.
