@@ -12,7 +12,9 @@ taken_at 이 초 단위까지만 저장돼 같은 초의 사진들이 업로드 
 실행: cd web-dashboard && python3 -m unittest discover -s tests -p 'test_photo_same_second_order.py' -v
 """
 
+import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -32,6 +34,20 @@ import photo_burst  # noqa: E402
 import photo_index as pix  # noqa: E402
 import photos  # noqa: E402
 from PIL import Image  # noqa: E402
+
+try:
+    import quickjs  # noqa: E402
+except Exception:  # pragma: no cover
+    quickjs = None
+
+TEMPLATE = (WEB_DASHBOARD_DIR / "templates" / "dashboard.html").read_text(encoding="utf-8")
+
+
+def _js_fn(name):
+    m = re.search(rf"(?:async\s+)?function\s+{name}\s*\(.*?\n  \}}", TEMPLATE, flags=re.S)
+    if m is None:
+        raise AssertionError(f"dashboard.html 에서 {name} 함수를 찾지 못했습니다")
+    return m.group(0)
 
 SAME_SECOND = "2025-06-15T14:45:38"
 COLORS = [(230, 20, 20), (20, 200, 20), (20, 20, 230), (230, 200, 20), (200, 20, 200), (20, 200, 200)]
@@ -175,6 +191,122 @@ class SameSecondOrderApiTest(unittest.TestCase):
         groups = photo_burst.burst_groups(self.conn)
         ordered_names = sorted(names, key=pix.natural_key)
         self.assertEqual([[added[n] for n in ordered_names]], [g["ids"] for g in groups])
+
+
+class WizardSelectionSortTemplateTest(unittest.TestCase):
+    """dashboard.html 우클릭 '사진 GIF 만들기' 마법사의 같은 초 정렬 배선."""
+
+    def test_selection_wizard_uses_natural_filename_as_tiebreaker(self):
+        body = _js_fn("openBurstWizardForPhotos")
+        self.assertIn("compareNaturalPhotoName(a, b) || Number(a.id) - Number(b.id)", body)
+        self.assertNotIn("return Number(a.id) - Number(b.id);", body)   # 같은 초를 id 순으로 떨구던 예전 코드
+        # 공용 헬퍼가 템플릿에 정의되어 있습니다
+        for name in ("naturalPhotoFileName", "naturalPhotoSortKey", "compareNaturalPhotoName"):
+            _js_fn(name)
+
+
+@unittest.skipUnless(quickjs is not None, "quickjs 없음")
+class WizardSelectionSameSecondOrderJsTest(unittest.TestCase):
+    """openBurstWizardForPhotos() 를 quickjs 로 실행해 같은 초 사진 순서를 확인합니다."""
+
+    HARNESS = r"""
+var photoState = { items: {} };
+var burstWizard = {};
+var BURST_WIZARD_MIN_MS = 100, BURST_WIZARD_MAX_MS = 1500, BURST_WIZARD_MAX_FRAMES = 60;
+var lastAlert = '';
+function alert(m) { lastAlert = m; }
+var document = { getElementById: function () { return null; } };
+function setBurstWizardTitle() {}
+function renderBurstWizard() {}
+function loadBurstWizardFolders() {}
+"""
+
+    def setUp(self):
+        self.ctx = quickjs.Context()
+        self.ctx.eval("\n".join([
+            self.HARNESS,
+            _js_fn("naturalPhotoFileName"),
+            _js_fn("naturalPhotoSortKey"),
+            _js_fn("compareNaturalPhotoName"),
+            _js_fn("openBurstWizardForPhotos"),
+        ]))
+
+    def open_wizard(self, photos, keep_id=None, video_count=0):
+        self.ctx.eval("var __photos = %s;" % json.dumps(photos))
+        self.ctx.eval("photoState.items = {}; __photos.forEach(function (p) { photoState.items[p.id] = p; });")
+        ids = [p["id"] for p in photos]
+        self.ctx.eval("openBurstWizardForPhotos(%s, %s, %d);"
+                      % (json.dumps(ids), json.dumps(keep_id), video_count))
+        self.assertEqual(self.ctx.eval("lastAlert"), "")
+        return json.loads(self.ctx.eval(
+            "JSON.stringify({ids: burstWizard.photos.map(function (p) { return p.id; }),"
+            " keep: burstWizard.keep, open: burstWizard.open, selection: burstWizard.selection,"
+            " included: burstWizard.included.size})"))
+
+    def test_img_4663_to_4676_1_same_second_orders_by_natural_filename(self):
+        # 2025-06-15 14:45:37~42 사진 14장 — 업로드 순서(id)가 같은 초 안에서 파일 이름 역순이었던 실제 사례
+        rows = [
+            (4701, "2025-06-15T14:45:37", "IMG_4663.HEIC"),
+            (4702, "2025-06-15T14:45:38", "IMG_4666_1.HEIC"),
+            (4703, "2025-06-15T14:45:38", "IMG_4665_1.HEIC"),
+            (4704, "2025-06-15T14:45:38", "IMG_4664.HEIC"),
+            (4705, "2025-06-15T14:45:39", "IMG_4668_1.HEIC"),
+            (4706, "2025-06-15T14:45:39", "IMG_4667.HEIC"),
+            (4707, "2025-06-15T14:45:40", "IMG_4672.HEIC"),
+            (4708, "2025-06-15T14:45:40", "IMG_4671.HEIC"),
+            (4709, "2025-06-15T14:45:40", "IMG_4670.HEIC"),
+            (4710, "2025-06-15T14:45:40", "IMG_4669.HEIC"),
+            (4711, "2025-06-15T14:45:41", "IMG_4675.HEIC"),
+            (4712, "2025-06-15T14:45:41", "IMG_4674.HEIC"),
+            (4713, "2025-06-15T14:45:41", "IMG_4673.HEIC"),
+            (4714, "2025-06-15T14:45:42", "IMG_4676_1.HEIC"),
+        ]
+        photos = [{"id": pid, "taken_at": t, "file_name": name} for pid, t, name in rows]
+        names_by_id = {pid: name for pid, _t, name in rows}
+        # 선택(ids) 순서도 뒤섞어 전달 — 마법사가 다시 정렬해야 합니다
+        photos_shuffled = [photos[i] for i in (13, 6, 1, 10, 3, 12, 0, 8, 5, 11, 2, 9, 4, 7)]
+        res = self.open_wizard(photos_shuffled, keep_id=4703)
+        self.assertEqual([names_by_id[i] for i in res["ids"]],
+                         ["IMG_4663.HEIC", "IMG_4664.HEIC", "IMG_4665_1.HEIC", "IMG_4666_1.HEIC",
+                          "IMG_4667.HEIC", "IMG_4668_1.HEIC", "IMG_4669.HEIC", "IMG_4670.HEIC",
+                          "IMG_4671.HEIC", "IMG_4672.HEIC", "IMG_4673.HEIC", "IMG_4674.HEIC",
+                          "IMG_4675.HEIC", "IMG_4676_1.HEIC"])
+        self.assertEqual(res["ids"], [4701, 4704, 4703, 4702, 4706, 4705, 4710, 4709, 4708, 4707, 4713, 4712, 4711, 4714])
+        self.assertEqual(res["keep"], 4703)   # 대표는 그대로 유지
+        self.assertTrue(res["open"] and res["selection"])
+        self.assertEqual(res["included"], 14)
+
+    def test_numeric_value_order_path_fallback_and_missing_time_last(self):
+        same = "2025-06-15T14:45:38"
+        photos = [
+            {"id": 14, "taken_at": "", "file_name": "IMG_1.HEIC"},                  # 시각 없음 → 맨 뒤
+            {"id": 10, "taken_at": same, "path": "SSD:Pictures/DCIM/IMG_100.HEIC"},  # file_name 없으면 path basename
+            {"id": 11, "taken_at": same, "file_name": "IMG_99.HEIC"},
+            {"id": 12, "taken_at": same, "file_name": "IMG_9.HEIC"},
+            {"id": 13, "taken_at": same, "file_name": "IMG_10.HEIC"},
+        ]
+        res = self.open_wizard(photos, keep_id=12)
+        # 글자순이면 IMG_100 이 IMG_9·IMG_99 앞에 옵니다 — 숫자 값 순: 9 → 10 → 99 → 100
+        self.assertEqual(res["ids"], [12, 13, 11, 10, 14])
+
+    def test_same_name_and_missing_time_fall_back_to_id(self):
+        same = "2025-06-15T14:45:38"
+        photos = [
+            {"id": 21, "taken_at": same},
+            {"id": 20, "taken_at": same},
+            {"id": 32, "taken_at": ""},
+            {"id": 31, "taken_at": ""},
+        ]
+        res = self.open_wizard(photos, keep_id=20)
+        self.assertEqual(res["ids"], [20, 21, 31, 32])   # 이름·시각이 같으면 마지막 폴백은 id 순
+
+    def test_js_natural_order_matches_server_natural_key(self):
+        names = ["IMG_4672.HEIC", "IMG_4669.HEIC", "IMG_4666_1.HEIC", "IMG_4665_1.HEIC", "IMG_4664.HEIC",
+                 "IMG_100.HEIC", "IMG_99.HEIC", "IMG_9.HEIC", "DSC_0007.JPG", "photo-10.jpg"]
+        self.ctx.eval("var __names = %s;" % json.dumps([{"file_name": n} for n in names]))
+        js_order = json.loads(self.ctx.eval(
+            "JSON.stringify(__names.slice().sort(compareNaturalPhotoName).map(function (p) { return p.file_name; }))"))
+        self.assertEqual(js_order, sorted(names, key=pix.natural_key))
 
 
 if __name__ == "__main__":

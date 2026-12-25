@@ -13939,6 +13939,22 @@
     return { media: path.slice(0, i), dir: photoDirOf(rel), file: rel.slice(rel.lastIndexOf('/') + 1) };
   }
   function bwPhotoName(p) { return (p && (p.file_name || bwPathParts(p).file)) || `사진 ${p ? p.id : ''}`; }
+  // 같은 초(taken_at 동률)일 때의 순서: 서버 natural_key 와 같은 파일 이름 자연 숫자 비교
+  // (IMG_9 < IMG_99 < IMG_100, IMG_4664 < IMG_4665_1 < IMG_4666_1 · 대소문자 무시 · 파일 이름은 bwPhotoName 처럼 file_name → path/rel_path basename)
+  function naturalPhotoFileName(p) {
+    if (p && p.file_name) return String(p.file_name);
+    const raw = String((p && (p.path || p.rel_path)) || '');
+    const rel = raw.indexOf(':') >= 0 ? raw.slice(raw.indexOf(':') + 1) : raw;
+    return rel.slice(rel.lastIndexOf('/') + 1);
+  }
+  function naturalPhotoSortKey(p) {
+    // 숫자 묶음을 24자리 0 채움으로 바꿔 문자열 비교만으로 값 순서가 나오게 합니다 (서버 photo_index.natural_key 와 같은 방식 · Intl 없이도 동작)
+    return naturalPhotoFileName(p).toLowerCase().replace(/[0-9]+/g, (d) => d.replace(/^0+/, '').padStart(24, '0'));
+  }
+  function compareNaturalPhotoName(a, b) {
+    const ka = naturalPhotoSortKey(a), kb = naturalPhotoSortKey(b);
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
+  }
   function bwFrameLabel(ms) { return `${(ms / 1000).toFixed(2)}초 (${ms}ms)`; }
   function bwKstNow() { return new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 19).replace('T', ' ') + ' KST'; }
 
@@ -13977,7 +13993,8 @@
     photos = photos.slice().sort((a, b) => {
       const ta = shotKey(a), tb = shotKey(b);
       if (ta !== tb) return (ta ? 0 : 1) - (tb ? 0 : 1) || (ta < tb ? -1 : 1);   // 시각이 없는 사진은 맨 뒤
-      return Number(a.id) - Number(b.id);
+      // 같은 초에 여러 장이면 id(업로드 순)가 아니라 파일 이름 자연 숫자 순 (IMG_4664 → IMG_4665_1 → IMG_4666_1)
+      return compareNaturalPhotoName(a, b) || Number(a.id) - Number(b.id);
     });
     let trimmed = 0;
     if (photos.length > BURST_WIZARD_MAX_FRAMES) {
