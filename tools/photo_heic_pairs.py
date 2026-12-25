@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""📎 HEIC·JPG 짝 찾기 — 아이폰 원본(HEIC)과 거기서 변환된 JPG 를 짝짓습니다. (DB 만 읽고 파일은 건드리지 않음)
+"""📎 HEIC·JPG 짝 찾기 — 아이폰 원본(HEIC)과 거기서 변환된 JPG 를 짝짓습니다. (파일은 읽기만 함)
 
 짝의 조건 (모두 맞아야 함):
   1. 촬영 시각이 소수점 이하 초(SubsecTimeOriginal)까지 같음 — 연속 촬영한 다른 컷과 구분됩니다
   2. 카메라 기종이 같음
-그다음 이미지(pHash, 회전·반전 변형 포함)를 비교해 나눕니다.
+그다음 이미지(pHash, 회전·반전 변형 포함)와 실제 그림(compare_images)을 비교해 나눕니다.
   same  : 이미지도 같음 → JPG 를 정리해도 되는 후보
   check : 편집본이거나 JPG 에만 있는 정보가 있어 사람이 확인해야 함 (reasons 에 이유)
+pHash 는 색 보정이나 작은 글자를 구분하지 못하므로, 실제 그림을 비교하기 전에는 same 으로 보지 않습니다.
+비교는 원본을 읽어 느리므로 check_pairs 가 따로 하고, 결과는 photo_pair_checks 에 남깁니다.
 촬영 정보가 지워진 사진(메신저로 받은 사진 등)은 짝으로 보지 않습니다.
 """
 
 import json
 import re
+import time
 from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 
 import photo_index as pix
 
@@ -21,6 +25,13 @@ SAME_DISTANCE = 6            # pHash 거리가 이 이하이면 같은 이미지
 JPG_FORMATS = ("JPEG", "MPO")
 _EDITED_NAME = re.compile(r"^IMG_E\d", re.IGNORECASE)   # 아이폰이 편집본에 붙이는 이름
 _CARRY_FLAGS = ("liked", "sensitive", "hidden")
+CHECK_VERSION = 1            # compare_images 의 방법을 바꾸면 올립니다
+# 실제 사진 192쌍에서 변환만 한 JPG 는 평균 0.4 미만·칸 1 이하, 편집본은 평균 1.9 이상·칸 7 이상이었습니다
+MAX_DIFF = 1.0               # 그림 전체의 평균 차이 (색 보정)
+MAX_LOCAL_DIFF = 4.0         # 가장 많이 다른 칸의 차이 (글자·스티커)
+CHECK_RETRY = timedelta(minutes=10)   # 원본을 읽지 못한 짝을 다시 비교하기까지
+# 촬영 월 폴더(202506, 2506)와 연도 폴더(2025, 25년도). 그 밖의 폴더는 사람이 이름 붙여 모은 것으로 봅니다
+_DATE_FOLDER = re.compile(r"^(\d{4}|\d{6}|\d{2,4}년도?)$")
 
 
 def _chunks(items, size=400):
@@ -51,6 +62,83 @@ def _distance(a, b):
     return min([(h ^ base_b).bit_count() for h in hashes(a)] + [(h ^ base_a).bit_count() for h in hashes(b)])
 
 
+def compare_images(heic_path, jpg_path):
+    """두 원본의 그림 차이 (turn, diff, local_diff). 가로세로 비율이 다르면(자르기) (None, None, None)."""
+    from PIL import Image, ImageChops, ImageOps, ImageStat
+    import pillow_heif
+    pillow_heif.register_heif_opener()
+
+    def load(path):
+        with pix.open_image_for_read(path) as img:
+            img.draft("RGB", (1600, 1600))   # JPEG 은 축소 디코딩
+            out = ImageOps.exif_transpose(img).convert("RGB")
+        out.thumbnail((1000, 1000))
+        return out
+
+    heic, jpg, best = load(heic_path), load(jpg_path), (None, None, None)
+    base = heic.resize((400, 400))
+    for turn in (0, 90, 180, 270):
+        turned = jpg.rotate(turn, expand=True)
+        if abs(turned.width / turned.height - heic.width / heic.height) > 0.01:
+            continue
+        delta = ImageChops.difference(base, turned.resize((400, 400))).convert("L")
+        diff = ImageStat.Stat(delta).mean[0]
+        if best[1] is None or diff < best[1]:
+            best = (turn, round(diff, 3), float(delta.resize((25, 25), Image.BOX).getextrema()[1]))
+    return best
+
+
+def check_pairs(conn, pairs, source_path, budget=3.0):
+    """아직 비교하지 않은 짝의 그림을 비교해 저장합니다. budget 초가 지나면 멈춥니다 (한 짝은 꼭 비교). 비교한 수를 돌려줍니다.
+    pairs: [(heic, jpg)], source_path(photo_id): 연결된 매체의 원본 경로 또는 None."""
+    started, done = time.monotonic(), 0
+    for heic, jpg in pairs:
+        if done and time.monotonic() - started > budget:
+            break
+        result, error = (None, None, None), None
+        try:
+            paths = source_path(heic["id"]), source_path(jpg["id"])
+            if None in paths:
+                error = "원본이 연결되어 있지 않음"
+            else:
+                result = compare_images(*paths)
+        except Exception as exc:   # 손상된 사진 하나 때문에 목록 전체가 막히지 않게 합니다
+            error = f"{type(exc).__name__}: {exc}"[:200]
+        row = (heic["sha256"], jpg["sha256"], CHECK_VERSION, *result, error, pix.now_iso())
+        pix.with_db_retry(conn, lambda: conn.execute(
+            """INSERT OR REPLACE INTO photo_pair_checks
+               (heic_sha256, jpg_sha256, version, turn, diff, local_diff, error, checked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            row), immediate=True, commit=True)
+        done += 1
+    return done
+
+
+def _picture_reason(row):
+    """그림 비교 결과 → (확인이 필요한 이유 또는 None, 아직 비교해야 하는지)."""
+    if row is None or row["version"] != CHECK_VERSION:
+        return "아직 그림을 비교하지 않음", True
+    if row["error"]:
+        try:
+            stale = datetime.now(timezone.utc) - datetime.fromisoformat(row["checked_at"]) > CHECK_RETRY
+        except (TypeError, ValueError):
+            stale = True
+        return "원본을 읽지 못해 그림을 비교하지 못함", stale
+    if row["diff"] is None:
+        return "가로세로 비율이 다름 (자르기 등 편집본으로 보임)", False
+    if row["diff"] > MAX_DIFF or row["local_diff"] > MAX_LOCAL_DIFF:
+        return "색이나 글자 등 그림이 다름 (편집본으로 보임)", False
+    if row["turn"]:
+        return "사진 방향이 다름", False
+    return None, False
+
+
+def _event_folders(heic_paths, jpg_paths):
+    """JPG 를 정리하면 이 사진이 빠지게 되는, 사람이 이름 붙인 폴더들."""
+    have = {p.rpartition("/")[0] for p in heic_paths}
+    folders = {p.rpartition("/")[0] for p in jpg_paths} - have
+    return sorted(name for name in (f.rpartition("/")[2] for f in folders) if name and not _DATE_FOLDER.match(name))
+
+
 def _by_sha(conn, sql, shas):
     out = defaultdict(list)
     for chunk in _chunks(shas):
@@ -63,7 +151,7 @@ def _jpg_only_info(conn, pairs):
     """옮겨 줄 수 없어 사람이 확인해야 하는, JPG 에만 직접 붙인 정보. {jpg id: [이유]}"""
     shas = {r["sha256"] for pair in pairs for r in pair}
     flags = {s: rows[0] for s, rows in _by_sha(
-        conn, "SELECT sha256, note, user_title, crop_json, highlights_json FROM photo_flags WHERE sha256 IN ({marks})",
+        conn, "SELECT sha256, note, user_title, crop_json, highlights_json, rotation FROM photo_flags WHERE sha256 IN ({marks})",
         shas).items()}
     people = _by_sha(conn, """SELECT sha256, person_id, source FROM photo_faces
                               WHERE person_id IS NOT NULL AND COALESCE(ignored, 0) = 0 AND sha256 IN ({marks})""", shas)
@@ -82,6 +170,8 @@ def _jpg_only_info(conn, pairs):
                     why.append(f"{label}이 HEIC 와 다름")
             if jf["crop_json"] or jf["highlights_json"] not in (None, "", "[]"):
                 why.append("JPG 에만 자르기·강조 편집이 있음")
+            if (jf["rotation"] or 0) != ((hf["rotation"] or 0) if hf else 0) and jf["rotation"]:
+                why.append("JPG 에만 보기 회전이 있음")
         known = {r["person_id"] for r in people.get(hs, ())}
         if any(r["source"] == "manual" and r["person_id"] not in known for r in people.get(js, ())):
             why.append("JPG 에만 직접 지정한 얼굴 이름이 있음")
@@ -93,8 +183,9 @@ def _jpg_only_info(conn, pairs):
 
 
 def find_pairs(conn, allowed_sql="1"):
-    """[{heic, jpgs: [{id, kind, distance, reasons, ...}]}] — 최근에 찍은 것부터. HEIC 하나에 JPG 가 여럿일 수 있습니다.
-    allowed_sql: photos 별칭 p 에 거는 조건 (민감·숨김 사진 제외용)."""
+    """[{heic, jpgs: [{id, kind, distance, reasons, unchecked, ...}]}] — 최근에 찍은 것부터. HEIC 하나에 JPG 가 여럿일 수 있습니다.
+    allowed_sql: photos 별칭 p 에 거는 조건 (민감·숨김 사진 제외용).
+    unchecked: 아직 그림을 비교하지 않아 check_pairs 가 필요한 JPG (그동안은 check 로 둡니다)."""
     moments = defaultdict(list)
     for r in conn.execute(
             f"""SELECT p.id, p.sha256, p.format, p.taken_at, p.camera_model FROM photos p
@@ -118,6 +209,7 @@ def find_pairs(conn, allowed_sql="1"):
         for jpg in jpgs if heics else ():
             pairs.append((min(heics, key=lambda h: (_distance(h, jpg), h["id"])), jpg))
     info = _jpg_only_info(conn, pairs)
+    checks = {(r["heic_sha256"], r["jpg_sha256"]): r for r in conn.execute("SELECT * FROM photo_pair_checks")} if pairs else {}
     names = defaultdict(list)
     for chunk in _chunks({r["id"] for pair in pairs for r in pair}):
         for f in conn.execute(f"""SELECT photo_id, rel_path FROM photo_files WHERE missing = 0
@@ -130,17 +222,23 @@ def find_pairs(conn, allowed_sql="1"):
 
     groups = {}
     for heic, jpg in pairs:
-        distance, reasons = _distance(heic, jpg), []
+        distance, reasons, unchecked = _distance(heic, jpg), [], False
         if distance > SAME_DISTANCE:
             reasons.append("이미지가 다름 (자르기 등 편집본으로 보임)")
-        elif any(_EDITED_NAME.match(p.rsplit("/", 1)[-1]) for p in names[jpg["id"]]):
-            reasons.append("아이폰 편집본 이름(IMG_E…)")
+        else:
+            why, unchecked = _picture_reason(checks.get((heic["sha256"], jpg["sha256"])))
+            if why:
+                reasons.append(why)
+            if any(_EDITED_NAME.match(p.rsplit("/", 1)[-1]) for p in names[jpg["id"]]):
+                reasons.append("아이폰 편집본 이름(IMG_E…)")
+        reasons += [f"'{name}' 폴더에는 HEIC 가 없음 (정리하면 그 폴더에서 사진이 빠짐)"
+                    for name in _event_folders(names[heic["id"]], names[jpg["id"]])]
         if (jpg["width"] or 0) * (jpg["height"] or 0) > (heic["width"] or 0) * (heic["height"] or 0):
             reasons.append("JPG 해상도가 더 큼")
         reasons += info.get(jpg["id"], [])
         group = groups.setdefault(heic["id"], {"heic": item(heic), "jpgs": []})
         group["jpgs"].append({**item(jpg), "kind": "check" if reasons else "same",
-                              "distance": distance, "reasons": reasons})
+                              "distance": distance, "reasons": reasons, "unchecked": unchecked})
     for g in groups.values():
         g["jpgs"].sort(key=lambda j: (j["kind"] != "same", j["id"]))
     return sorted(groups.values(), key=lambda g: (g["heic"]["taken_at"], g["heic"]["id"]), reverse=True)

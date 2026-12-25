@@ -217,7 +217,7 @@ SCHEMA_REQUIRED_TABLES = ("media", "photos", "photo_files", "photo_flags", "phot
                           "photo_ai", "photo_tags", "photo_links", "day_tags", "day_summaries", "photo_auto_log",
                           "hidden_folder_rules", "sensitive_review_dismissed", "auto_unmarked_dismissed",
                           "people", "photo_faces", "gemini_usage_log", "photo_history", "photo_person_hidden",
-                          "date_tag_rules", "photo_voice_notes")
+                          "date_tag_rules", "photo_voice_notes", "photo_pair_checks")
 SCHEMA_REQUIRED_COLUMNS = {
     "photos": ("phash_variants", "sharpness", "clipped_ratio", "brightness", "media_type", "duration",
                "video_codec", "subtitle", "subtitle_model", "subtitle_error", "subtitle_at"),
@@ -1579,10 +1579,14 @@ def api_photo_similar():
         conn.close()
 
 
+_heic_check_lock = threading.Lock()   # 원본을 읽는 그림 비교는 한 번에 한 요청만 합니다
+
+
 @bp.route("/api/photos/heic-pairs")
 def api_photo_heic_pairs():
     """📎 HEIC 와 거기서 변환된 JPG 의 짝 (관리자). ?kind=same|check &page= &per_page=
-    same 은 정리 후보, check 는 편집본 등 확인이 필요한 JPG (reasons). counts·bytes 는 kind 와 상관없는 전체 값입니다."""
+    same 은 정리 후보, check 는 편집본 등 확인이 필요한 JPG (reasons). counts·bytes 는 kind 와 상관없는 전체 값입니다.
+    아직 그림을 비교하지 않은 짝은 요청마다 몇 초씩 비교하고, 남은 수를 pending 으로 알려 줍니다 (그동안은 check)."""
     denied = _require_admin()
     if denied:
         return denied
@@ -1594,10 +1598,19 @@ def api_photo_heic_pairs():
     per_page = min(100, max(1, request.args.get("per_page", 30, type=int)))
     conn, cfg = _db()
     if conn is None:
-        return jsonify({"groups": [], "total": 0, "page": page, "counts": counts, "bytes": sizes})
+        return jsonify({"groups": [], "total": 0, "page": page, "counts": counts, "bytes": sizes, "pending": 0})
     try:
+        found = heic_pairs.find_pairs(conn, _visibility_clause())
+        todo = [(g["heic"], j) for g in found for j in g["jpgs"] if j["unchecked"]]
+        if todo and _heic_check_lock.acquire(blocking=False):
+            try:
+                heic_pairs.check_pairs(conn, todo, lambda pid: _source_path(conn, cfg, pid))
+            finally:
+                _heic_check_lock.release()
+            found = heic_pairs.find_pairs(conn, _visibility_clause())
+        pending = sum(j["unchecked"] for g in found for j in g["jpgs"])
         groups = []
-        for g in heic_pairs.find_pairs(conn, _visibility_clause()):
+        for g in found:
             for j in g["jpgs"]:
                 counts[j["kind"]] += 1
                 sizes[j["kind"]] += j["size_bytes"] or 0
@@ -1612,7 +1625,7 @@ def api_photo_heic_pairs():
                 "jpgs": [{"photo": photos[j["id"]], "kind": j["kind"], "reasons": j["reasons"]} for j in jpgs]}
                for heic, jpgs in shown]
         return jsonify({"groups": out, "total": len(groups), "page": page, "per_page": per_page,
-                        "counts": counts, "bytes": sizes})
+                        "counts": counts, "bytes": sizes, "pending": pending})
     finally:
         conn.close()
 
@@ -3378,6 +3391,7 @@ HEIC_CLEANUP_MAX = 200
 def api_cleanup_heic_pairs():
     """HEIC 와 짝인 JPG 정리. body: {jpg_ids: [...]} — 짝은 서버가 다시 찾으므로 지금도 짝인 JPG 만 받습니다.
     남길 HEIC 원본을 다시 읽어 색인 때와 내용(SHA-256)이 같은 것만 정리하고, JPG 에 직접 붙인 정보는 HEIC 로 복사합니다.
+    only_same: true 면 지금 '정리해도 되는 JPG' 가 아닌 것은 건너뜁니다 (열어 둔 화면이 오래된 경우).
     permanent: true 면 정보를 복사한 뒤 정리함에 남기지 않고 바로 완전히 지웁니다 (되돌릴 수 없음)."""
     denied = _require_admin()
     if denied:
@@ -3399,6 +3413,9 @@ def api_cleanup_heic_pairs():
         outside = [i for i in ids if i not in pairs]
         if outside:
             return jsonify({"error": f"HEIC 와 짝이 아닌 사진이 있습니다. 새로고침한 뒤 다시 고르세요: {outside[:5]}"}), 409
+        changed = [i for i in ids if body.get("only_same") and pairs[i][1]["kind"] != "same"]
+        broken = [(pairs[i][1]["paths"][0], f"확인 필요: {pairs[i][1]['reasons'][0]}") for i in changed]
+        ids = [i for i in ids if i not in changed]
         intact = {}
         for heic, _ in (pairs[i] for i in ids):
             if heic["id"] not in intact:
@@ -3408,7 +3425,7 @@ def api_cleanup_heic_pairs():
                 except OSError:
                     intact[heic["id"]] = False
         ready = [i for i in ids if intact[pairs[i][0]["id"]]]
-        broken = [(pairs[i][1]["paths"][0], "남길 HEIC 원본을 확인할 수 없음") for i in ids if i not in ready]
+        broken += [(pairs[i][1]["paths"][0], "남길 HEIC 원본을 확인할 수 없음") for i in ids if i not in ready]
         batch, res, purged = None, {"moved": 0, "skipped": []}, {"purged": 0, "bytes": 0}
         if ready:
             marks = ",".join("?" * len(ready))

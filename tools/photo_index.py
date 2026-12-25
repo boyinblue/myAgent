@@ -316,6 +316,19 @@ CREATE TABLE IF NOT EXISTS photo_similar_pairs (
     PRIMARY KEY (a, b)
 );
 
+-- HEIC·JPG 짝의 실제 그림 비교 결과 (tools/photo_heic_pairs.py). 내용(sha256)이 같으면 다시 비교하지 않습니다.
+CREATE TABLE IF NOT EXISTS photo_pair_checks (
+    heic_sha256 TEXT NOT NULL,
+    jpg_sha256 TEXT NOT NULL,
+    version INTEGER NOT NULL,           -- 비교 방법 (바뀌면 다시 비교)
+    turn INTEGER,                       -- JPG 를 반시계로 이만큼 돌리면 HEIC 와 가장 비슷함 (비율이 다르면 NULL)
+    diff REAL,                          -- 밝기 차이 평균 (0~255)
+    local_diff REAL,                    -- 25x25 칸 중 가장 많이 다른 칸의 차이
+    error TEXT,                         -- 비교하지 못한 이유 (잠시 뒤 다시 시도)
+    checked_at TEXT NOT NULL,
+    PRIMARY KEY (heic_sha256, jpg_sha256)
+);
+
 -- 정리(삭제)한 파일 기록. 파일은 지우지 않고 매체 안 .photo_trash/<batch>/ 로 옮기며, 되돌릴 수 있습니다.
 -- sha256 기준이라 나중에 다른 매체에서 같은 사진을 찾아 함께 정리하는 데도 씁니다.
 CREATE TABLE IF NOT EXISTS photo_trash (
