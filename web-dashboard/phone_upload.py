@@ -726,10 +726,11 @@ def _sha_on_server(conn, digest):
 
 def sha_status(conn, digest):
     """sha256 하나의 서버 상태 — 'deleted'(정리함에서 지운 사진, 복원 안 됨) · 'uploaded'(서버에 있음) · None(없음).
-    삭제된 사진을 먼저 봅니다: 정리함에 옮긴 사진도 photos 행이 missing=1 로 남아 있어서
+    같은 사진의 사본만 정리했으면(살아 있는 파일이 남아 있으면) 지운 사진이 아니라 'uploaded' 입니다.
+    그 밖에는 삭제된 사진을 먼저 봅니다: 정리함에 옮긴 사진도 photos 행이 missing=1 로 남아 있어서
     업로드 때의 중복 판정(dup 우선)과 달리 check-hashes 에서는 '서버에서 지운 사진'으로 보여야 합니다."""
     if _deleted_in_trash(conn, digest):
-        return "deleted"
+        return "uploaded" if _sha_is_live(conn, digest) else "deleted"
     if _sha_on_server(conn, digest):
         return "uploaded"
     return None
@@ -1035,18 +1036,23 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 def classify_hashes(conn, hashes):
     """sha256 목록을 서버 상태로 나눕니다 → (uploaded 목록, deleted 목록), 입력 순서 유지.
-    deleted = photo_trash 에서 지운 사진(restored_at IS NULL, 복원 안 됨).
+    deleted = photo_trash 에서 지운 사진(restored_at IS NULL, 복원 안 됨). 사본만 정리해 살아 있는 파일이 남은 사진은 뺍니다.
     uploaded = 그 밖에 서버가 갖고 있는 사진(photos 인덱스 또는 phone_uploads 저장 기록).
     두 목록은 겹치지 않습니다. 해시 외의 경로·파일 이름·민감/숨김 같은 메타데이터는 돌려주지 않습니다."""
     if not hashes:
         return [], []
     deleted, uploaded = set(), set()
+    has_files = _has_photos(conn) and _has_table(conn, "photo_files")
     for i in range(0, len(hashes), 500):
         part = hashes[i:i + 500]
         marks = ",".join("?" * len(part))
         if _has_table(conn, "photo_trash"):
             deleted.update(r[0] for r in conn.execute(
                 f"SELECT DISTINCT sha256 FROM photo_trash WHERE sha256 IN ({marks}) AND restored_at IS NULL", part))
+        if has_files:
+            deleted.difference_update(r[0] for r in conn.execute(
+                f"SELECT DISTINCT p.sha256 FROM photos p JOIN photo_files f ON f.photo_id = p.id "
+                f"WHERE p.sha256 IN ({marks}) AND f.missing = 0", part))
         if _has_photos(conn):
             uploaded.update(r[0] for r in conn.execute(
                 f"SELECT DISTINCT sha256 FROM photos WHERE sha256 IN ({marks})", part))
@@ -1200,7 +1206,7 @@ def api_photos_upload():
                     # 같은 내용이 동시에 두 요청으로 올라온 경우를 대비해 저장 직전에 한 번 더 확인합니다
                     state = sha_status(conn, digest)
                     if force:
-                        if state == "deleted":
+                        if _deleted_in_trash(conn, digest):
                             if _sha_is_live(conn, digest):
                                 # 이미 살아 있는 사본이 있음 — 새로 저장하지 않고 정리함 기록만 닫습니다 (PC 업로더 강제 업로드와 같음)
                                 _close_trash_for_force_upload(conn, digest, pix.now_iso())

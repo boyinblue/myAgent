@@ -614,6 +614,17 @@ class WebForceUploadTest(unittest.TestCase):
         self.assertEqual(chk["deleted"], [])
         self.assertEqual(chk["uploaded"], [digest])
 
+    def test_trashed_copy_with_live_file_is_uploaded_not_deleted(self):
+        """겹치는 사본만 정리한 사진은 서버에 남아 있으므로 '지운 사진'이 아니라 '이미 있음'입니다."""
+        kept, gone = jpeg_bytes((91, 90, 90)), jpeg_bytes((92, 10, 10))
+        self.seed_trashed(kept, live=True)
+        self.seed_trashed(gone, old_rel="iPhone/26년도/202612/gone.jpg")
+        chk = self.check([sha(gone), sha(kept)])
+        self.assertEqual((chk["uploaded"], chk["deleted"]), ([sha(kept)], [sha(gone)]))
+        results = self.upload([(kept, "a.jpg"), (gone, "b.jpg")]).get_json()["results"]
+        self.assertEqual([r["status"] for r in results], ["duplicate", "deleted"])
+        self.assertEqual(self.saved_files(), [])
+
     # ---- 2. 살아 있는 중복 사진 강제 업로드 (사본 파일) ----
     def test_force_live_duplicate_saves_copy_without_new_photos_row(self):
         raw = jpeg_bytes((10, 200, 90))
