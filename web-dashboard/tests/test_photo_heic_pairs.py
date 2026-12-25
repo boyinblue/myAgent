@@ -155,6 +155,28 @@ class HeicPairsTest(unittest.TestCase):
         self.client.post("/api/photos/trash/restore", json={"ids": [t["id"]]}, environ_base=LOCAL)
         self.assertTrue((self.root / "b/1.JPG").exists())
 
+    def test_permanent_cleanup_carries_info_then_deletes(self):
+        heic, jpg = self.add("a/IMG_1.HEIC"), self.add("b/1.JPG")
+        self.conn.execute("INSERT INTO photo_flags (sha256, note) VALUES (?, '메모')", (self.sha(jpg),))
+        self.conn.commit()
+        post = lambda **b: self.client.post("/api/photos/cleanup/heic-pairs", json={"jpg_ids": [jpg], **b}, environ_base=LOCAL)
+        self.assertEqual(post(permanent="true").status_code, 400)
+        self.assertTrue((self.root / "b/1.JPG").exists())
+        res = post(permanent=True).get_json()
+        self.assertEqual((res["purged"], res["left_in_trash"], res["skipped"]), (1, 0, []))
+        self.assertEqual([p.name for p in self.root.rglob("*") if p.is_file()], ["IMG_1.HEIC"])
+        self.assertEqual(self.conn.execute("SELECT note FROM photo_flags WHERE sha256 = ?", (self.sha(heic),)).fetchone()[0], "메모")
+        row = self.conn.execute("SELECT reason, purged_at FROM photo_trash").fetchone()
+        self.assertEqual((row["reason"], row["purged_at"] is not None), ("heic", True))
+
+    def test_permanent_cleanup_keeps_jpg_when_heic_is_damaged(self):
+        self.add("a/IMG_1.HEIC")
+        jpg = self.add("b/1.JPG")
+        (self.root / "a/IMG_1.HEIC").write_bytes(b"broken")
+        res = self.client.post("/api/photos/cleanup/heic-pairs", json={"jpg_ids": [jpg], "permanent": True}, environ_base=LOCAL).get_json()
+        self.assertEqual((res["purged"], len(res["skipped"])), (0, 1))
+        self.assertTrue((self.root / "b/1.JPG").exists())
+
     def test_cleanup_refuses_non_pairs_and_damaged_heic(self):
         heic = self.add("a/IMG_1.HEIC")
         jpg, lone = self.add("b/1.JPG"), self.add("b/9.JPG", sub="999")

@@ -14677,13 +14677,14 @@
     return `<div class="photo-modes">${tab('same', `✅ 정리해도 되는 JPG ${d.counts.same.toLocaleString()}장 (${Math.round(d.bytes.same / 1e6).toLocaleString()}MB)`)}${tab('check', `⚠️ 확인 필요 ${d.counts.check.toLocaleString()}장`)}</div>
       <p class="photo-cleanup-note">같은 아이폰으로 같은 순간(소수점 이하 초까지)에 찍힌 HEIC 와 JPG 입니다. ${heicPairs.kind === 'same'
         ? '이미지도 같아서 JPG 를 정리해도 HEIC 원본이 남습니다.' : '편집본이거나 JPG 에만 있는 정보가 있습니다. 이유를 확인하고 고르세요.'}
-        정리할 JPG 를 체크하세요. JPG 에 붙인 설명·태그·좋아요는 HEIC 로 옮겨지고, JPG 는 휴지통에서 되돌릴 수 있습니다.</p>
+        정리할 JPG 를 체크하세요. JPG 에 붙인 설명·태그·좋아요는 HEIC 로 옮겨집니다. 휴지통으로 보낸 JPG 는 되돌릴 수 있고, 완전 삭제한 JPG 는 되돌릴 수 없습니다.</p>
       ${d.total ? '' : '<p style="color:var(--text-muted);">해당하는 짝이 없습니다.</p>'}
       <div id="heicPairList" class="heic-pair-list"></div>
       <div class="photo-trash-select-bar"${d.total ? '' : ' hidden'}><b id="heicSelectCount" aria-live="polite"></b>
         <button type="button" onclick="selectAllHeicPairs()">☑ 보이는 JPG 모두 선택</button>
         <button type="button" onclick="clearHeicSelection()">선택 해제</button>
-        <button type="button" class="danger" id="heicCleanupBtn" onclick="cleanupHeicPairs()">🗑 고른 JPG 휴지통으로</button></div>`;
+        <button type="button" class="danger" id="heicCleanupBtn" onclick="cleanupHeicPairs()">🗑 고른 JPG 휴지통으로</button>
+        <button type="button" class="danger" id="heicPurgeBtn" onclick="cleanupHeicPairs(true)" title="휴지통을 거치지 않고 바로 완전히 지웁니다. 되돌릴 수 없습니다">⛔ 완전 삭제</button></div>`;
   }
 
   function heicPairHtml(g) {
@@ -14713,8 +14714,10 @@
     const n = heicPairs.selected.size;
     const count = document.getElementById('heicSelectCount');
     if (count) count.textContent = `JPG ${n.toLocaleString()}장 선택`;
-    const btn = document.getElementById('heicCleanupBtn');
-    if (btn) btn.disabled = !n || heicPairs.busy;
+    ['heicCleanupBtn', 'heicPurgeBtn'].forEach((id) => {
+      const btn = document.getElementById(id);
+      if (btn) btn.disabled = !n || heicPairs.busy;
+    });
   }
 
   function selectAllHeicPairs() {
@@ -14724,26 +14727,34 @@
 
   function clearHeicSelection() { heicPairs.selected.clear(); updateHeicSelection(); }
 
-  async function cleanupHeicPairs() {
+  // permanent: 휴지통을 거치지 않고 바로 완전히 지웁니다. 되돌릴 수 없어 '삭제'를 직접 입력해야 합니다
+  async function cleanupHeicPairs(permanent = false) {
     const ids = [...heicPairs.selected];
     if (!ids.length || heicPairs.busy) return;
     const warn = heicPairs.kind === 'check' ? '\n⚠️ 편집본처럼 HEIC 와 다른 사진이 있을 수 있습니다.' : '';
-    if (!confirm(`고른 JPG ${ids.length.toLocaleString()}장을 휴지통으로 옮길까요?\nHEIC 원본은 그대로 두고, 휴지통에서 되돌릴 수 있습니다.${warn}`)) return;
+    if (permanent) {
+      const mb = ids.reduce((sum, id) => sum + ((photoState.items[id] || {}).size_bytes || 0), 0) / 1e6;
+      const typed = prompt(`⛔ 고른 JPG ${ids.length.toLocaleString()}장(${mb.toFixed(1)}MB)을 완전히 지웁니다.\n휴지통에 남지 않아 되돌릴 수 없습니다. 다른 폴더에 있는 같은 JPG 사본도 함께 지웁니다.\nHEIC 원본은 그대로 둡니다.${warn}\n\n계속하려면 '삭제'를 입력하세요.`);
+      if (typed === null) return;
+      if (typed.trim() !== '삭제') { alert('입력한 글자가 달라 지우지 않았습니다.'); return; }
+    } else if (!confirm(`고른 JPG ${ids.length.toLocaleString()}장을 휴지통으로 옮길까요?\nHEIC 원본은 그대로 두고, 휴지통에서 되돌릴 수 있습니다.${warn}`)) return;
     heicPairs.busy = true;
     updateHeicSelection();
-    const total = { moved: 0, skipped: [] };
+    const total = { moved: 0, skipped: [], left: 0 };
     let error = '';
     try {
       for (let i = 0; i < ids.length; i += 100) {
-        const data = await postJson('/api/photos/cleanup/heic-pairs', { jpg_ids: ids.slice(i, i + 100) });
-        total.moved += data.moved;
+        const data = await postJson('/api/photos/cleanup/heic-pairs', { jpg_ids: ids.slice(i, i + 100), permanent });
+        total.moved += permanent ? data.purged : data.moved;
+        total.left += data.left_in_trash || 0;
         total.skipped.push(...(data.skipped || []));
       }
     } catch (e) {
       error = `\n\n❌ ${e && e.message ? e.message : e}`;
     }
     heicPairs.busy = false;
-    alert(cleanupSummary(total, '휴지통으로 옮겼습니다') + error);
+    alert(cleanupSummary(total, permanent ? '완전히 지웠습니다' : '휴지통으로 옮겼습니다') +
+      (total.left ? `\n⚠️ ${total.left.toLocaleString()}개는 지우지 못해 휴지통에 남았습니다.` : '') + error);
     if (photoState.mode === 'heic') reloadPhotos();
   }
 

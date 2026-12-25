@@ -3377,11 +3377,15 @@ HEIC_CLEANUP_MAX = 200
 @bp.route("/api/photos/cleanup/heic-pairs", methods=["POST"])
 def api_cleanup_heic_pairs():
     """HEIC 와 짝인 JPG 정리. body: {jpg_ids: [...]} — 짝은 서버가 다시 찾으므로 지금도 짝인 JPG 만 받습니다.
-    남길 HEIC 원본을 다시 읽어 색인 때와 내용(SHA-256)이 같은 것만 정리하고, JPG 에 직접 붙인 정보는 HEIC 로 복사합니다."""
+    남길 HEIC 원본을 다시 읽어 색인 때와 내용(SHA-256)이 같은 것만 정리하고, JPG 에 직접 붙인 정보는 HEIC 로 복사합니다.
+    permanent: true 면 정보를 복사한 뒤 정리함에 남기지 않고 바로 완전히 지웁니다 (되돌릴 수 없음)."""
     denied = _require_admin()
     if denied:
         return denied
-    raw = _json_object().get("jpg_ids")
+    body = _json_object()
+    raw, permanent = body.get("jpg_ids"), body.get("permanent", False)
+    if type(permanent) is not bool:
+        return jsonify({"error": "permanent 는 true/false 여야 합니다"}), 400
     if not isinstance(raw, list) or not raw or any(type(i) is not int for i in raw):
         return jsonify({"error": "정리할 JPG 를 고르세요"}), 400
     ids = sorted(set(raw))
@@ -3405,13 +3409,14 @@ def api_cleanup_heic_pairs():
                     intact[heic["id"]] = False
         ready = [i for i in ids if intact[pairs[i][0]["id"]]]
         broken = [(pairs[i][1]["paths"][0], "남길 HEIC 원본을 확인할 수 없음") for i in ids if i not in ready]
-        batch, res = None, {"moved": 0, "skipped": []}
+        batch, res, purged = None, {"moved": 0, "skipped": []}, {"purged": 0, "bytes": 0}
         if ready:
             marks = ",".join("?" * len(ready))
             file_ids = [r[0] for r in conn.execute(
                 f"SELECT id FROM photo_files WHERE missing = 0 AND photo_id IN ({marks})", ready)]
             kept = {i: (pairs[i][0]["id"], pairs[i][0]["paths"][0]) for i in ready}
-            batch = pix.new_batch("heic")
+            # 완전 삭제가 같은 초에 버린 다른 묶음까지 지우지 않도록 묶음 이름을 따로 짓습니다
+            batch = f"{pix.new_batch('heic-direct')}-{uuid.uuid4().hex[:8]}" if permanent else pix.new_batch("heic")
             res = pix.trash_files(conn, cfg, file_ids, "heic", batch, kept)
             moved = [r[0] for r in conn.execute("SELECT DISTINCT photo_id FROM photo_trash WHERE batch = ?", (batch,))]
 
@@ -3420,7 +3425,14 @@ def api_cleanup_heic_pairs():
                     heic_pairs.carry_over(conn, *pairs[i], actor="관리자")
 
             pix.with_db_retry(conn, carry, immediate=True, commit=True)
-        return _cleanup_result({"moved": res["moved"], "skipped": broken + res["skipped"]}, batch)
+            if permanent and res["moved"]:   # 정보를 HEIC 로 옮긴 다음에만 지웁니다
+                purged = pix.purge_trash(conn, cfg, ids=[r[0] for r in conn.execute(
+                    "SELECT id FROM photo_trash WHERE batch = ?", (batch,))])
+        _invalidate_caches()
+        return jsonify({"success": True, "batch": batch, "moved": res["moved"],
+                        "skipped": [{"path": p, "reason": r} for p, r in broken + res["skipped"]],
+                        **({"permanent": True, "purged": purged["purged"], "bytes": purged["bytes"],
+                            "left_in_trash": res["moved"] - purged["purged"]} if permanent else {})})
     finally:
         conn.close()
 
