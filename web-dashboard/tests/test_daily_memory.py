@@ -16,7 +16,9 @@
 실행: cd web-dashboard && python3 -m unittest discover -s tests -v
 """
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -46,8 +48,14 @@ except Exception:  # pragma: no cover
 import app as dashboard_app  # noqa: E402
 import daily_memory as dm  # noqa: E402
 import enhance as enhance_api  # noqa: E402
+import photo_ai  # noqa: E402
 import photo_index as pix  # noqa: E402
 import photos  # noqa: E402
+
+try:
+    import pillow_heif  # noqa: F401  (실제 HEIC 인코딩 테스트용 — 없으면 가짜 .HEIC 로 시험)
+except Exception:  # pragma: no cover
+    pillow_heif = None
 
 TEMPLATE = (WEB_DASHBOARD_DIR / "templates" / "dashboard.html").read_text(encoding="utf-8")
 ADMIN_ERROR = "관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요."
@@ -134,7 +142,7 @@ class _DailyMemoryBase(unittest.TestCase):
     # ---- 도우미 ----
 
     def add_photo(self, taken, *, media_type="image", sensitive=False, hidden=False, missing=0,
-                  on_disk=True, file_name=None, duration=None):
+                  on_disk=True, file_name=None, duration=None, rotation=0):
         self._n += 1
         sha = hashlib.sha256(f"daily-memory-{self._n}".encode()).hexdigest()
         ext = "MP4" if media_type == "video" else "JPG"
@@ -152,9 +160,9 @@ class _DailyMemoryBase(unittest.TestCase):
             conn.execute(
                 "INSERT INTO photo_files (photo_id, media_id, rel_path, file_name, missing) VALUES (?, 1, ?, ?, ?)",
                 (pid, rel, name, int(missing)))
-            if sensitive or hidden:
-                conn.execute("INSERT INTO photo_flags (sha256, sensitive, hidden) VALUES (?, ?, ?)",
-                             (sha, int(bool(sensitive)), int(bool(hidden))))
+            if sensitive or hidden or rotation:
+                conn.execute("INSERT INTO photo_flags (sha256, sensitive, hidden, rotation) VALUES (?, ?, ?, ?)",
+                             (sha, int(bool(sensitive)), int(bool(hidden)), int(rotation)))
             conn.commit()
             if on_disk:
                 path = self.ssd_dir / rel
@@ -264,6 +272,14 @@ class CandidateSelectionTest(_DailyMemoryBase):
         # 중복 없음
         self.assertEqual(len({it["id"] for it in items}), len(items))
 
+    def test_collect_candidates_reads_rotation_from_photo_flags(self):
+        self.assertIn("COALESCE(fl.rotation, 0) AS rotation", dm.CANDIDATE_SQL)
+        upright = self.add_photo("2024-12-21T09:00:00")
+        rotated = self.add_photo("2023-12-21T09:00:00", rotation=270)
+        by_id = {it["id"]: it for it in dm.collect_candidates(TODAY)}
+        self.assertEqual(by_id[upright["id"]]["rotation"], 0)       # photo_flags 없음 → 0
+        self.assertEqual(by_id[rotated["id"]]["rotation"], 270)
+
     def test_spread_helper(self):
         self.assertEqual([x for x in dm._spread(list(range(10)), 4)], [0, 3, 6, 9])
         self.assertEqual(dm._spread([1, 2, 3], 5), [1, 2, 3])
@@ -281,6 +297,146 @@ class CandidateSelectionTest(_DailyMemoryBase):
         self.assertEqual([it["id"] for it in picked], [1, 2, 3])
         self.assertEqual([it["year"] for it in picked], [2023, 2024, 2024])
         self.assertEqual(dm.sample_items([], limit=15), [])
+
+
+class ImagePrepareTest(_DailyMemoryBase):
+    """이미지 항목을 HEIC·EXIF 방향·DB rotation 이 반영된 임시 JPEG 로 바꿔 ffmpeg 에 넘깁니다."""
+
+    def _image_item(self, photo, **extra):
+        item = {"id": photo["id"], "media_type": "image", "path": str(photo["path"]),
+                "rotation": 0, "taken_at": "2024-12-21T09:00:00"}
+        item.update(extra)
+        return item
+
+    def test_prepare_image_items_passes_rotation_and_writes_temp_jpeg(self):
+        photo = self.add_photo("2024-12-21T09:00:00", rotation=90)
+        video = self.add_photo("2023-12-21T09:00:00", media_type="video", duration=1.0, rotation=270)
+        items = [self._image_item(photo, rotation=90),
+                 {"id": video["id"], "media_type": "video", "path": str(video["path"]),
+                  "rotation": 270, "duration": 1.0}]
+        prep_dir = self.root / "prep"
+        real_prepare = photo_ai.prepare_image
+        with mock.patch.object(dm.photo_ai, "prepare_image", side_effect=real_prepare) as prep:
+            prepared = dm.prepare_image_items(items, prep_dir)
+        prep.assert_called_once_with(str(photo["path"]), dm.IMAGE_PREPARE_MAX_SIDE, rotation=90)
+        self.assertEqual(dm.IMAGE_PREPARE_MAX_SIDE, max(dm.OUTPUT_WIDTH, dm.OUTPUT_HEIGHT) * 2)
+        self.assertEqual(len(prepared), 2)
+        img, vid = prepared
+        temp = Path(img["path"])
+        self.assertEqual(temp.parent, prep_dir)
+        self.assertTrue(temp.name.endswith(".jpg"))
+        self.assertTrue(temp.is_file())
+        self.assertEqual(img["source_path"], str(photo["path"]))
+        self.assertEqual(img["rotation"], 90)                       # 회전값은 그대로 보존
+        self.assertEqual(img["taken_at"], "2024-12-21T09:00:00")
+        from PIL import Image
+        with Image.open(temp) as im:                              # 160x120 → 시계 방향 90° → 120x160
+            self.assertEqual(im.format, "JPEG")
+            self.assertEqual(im.size, (120, 160))
+        # 동영상은 원본 경로 그대로 (회전은 ffmpeg 필터에서)
+        self.assertEqual(vid["path"], str(video["path"]))
+        self.assertEqual(vid["rotation"], 270)
+        self.assertEqual(items[0]["path"], str(photo["path"]))      # 원본 item 은 건드리지 않음
+
+    def test_exif_orientation_is_applied_once_and_removed_from_temp_jpeg(self):
+        photo = self.add_photo("2024-12-21T09:00:00")
+        from PIL import Image
+        img = Image.new("RGB", (160, 120), (30, 60, 90))
+        exif = img.getexif()
+        exif[0x0112] = 6                                          # EXIF Orientation 6 — 시계 방향 90° 돌려야 함
+        img.save(photo["path"], "JPEG", exif=exif)
+        prepared = dm.prepare_image_items([self._image_item(photo)], self.root / "prep_exif")
+        self.assertEqual(len(prepared), 1)
+        with Image.open(prepared[0]["path"]) as out:
+            self.assertEqual(out.size, (120, 160))
+            self.assertIn(out.getexif().get(0x0112), (None, 1))     # 임시 JPEG 에는 EXIF 방향이 없음 (이중 회전 방지)
+
+    def test_heic_image_is_converted_to_jpeg_with_rotation(self):
+        photo = self.add_photo("2025-12-21T09:00:00", file_name="IMG_2077.HEIC", rotation=90)
+        from PIL import Image
+        img = Image.new("RGB", (320, 240), (10, 200, 30))
+        if pillow_heif is not None:
+            pillow_heif.from_pillow(img).save(photo["path"], quality=80)   # 실제 HEIC 타일 원본
+        else:                                                             # pillow_heif 없는 환경: 내용만 JPEG 로
+            img.save(photo["path"], "JPEG")
+        real_prepare = photo_ai.prepare_image
+        with mock.patch.object(dm.photo_ai, "prepare_image", side_effect=real_prepare) as prep:
+            prepared = dm.prepare_image_items([self._image_item(photo, rotation=90)], self.root / "heic")
+        self.assertEqual(prep.call_count, 1)
+        self.assertEqual(prep.call_args.args[0], str(photo["path"]))
+        self.assertEqual(prep.call_args.kwargs.get("rotation"), 90)
+        self.assertEqual(len(prepared), 1)
+        out = Path(prepared[0]["path"])
+        self.assertTrue(out.name.endswith(".jpg"))
+        self.assertNotEqual(str(out), str(photo["path"]))          # .HEIC 원본을 ffmpeg 에 그대로 넘기지 않음
+        with Image.open(out) as im:
+            self.assertEqual(im.format, "JPEG")
+            self.assertEqual(im.size, (240, 320))                   # 320x240 → 90° 회전 → 세로
+
+    def test_prepare_image_items_skips_failed_image_and_logs(self):
+        good = self.add_photo("2024-12-21T09:00:00")
+        bad = self.add_photo("2023-12-21T09:00:00")
+        real_prepare = photo_ai.prepare_image
+
+        def fake_prepare(src, max_side, rotation=0):
+            if src == str(bad["path"]):
+                raise OSError("cannot identify image file")
+            return real_prepare(src, max_side, rotation=rotation)
+
+        buf = io.StringIO()
+        with mock.patch.object(dm.photo_ai, "prepare_image", side_effect=fake_prepare), \
+                contextlib.redirect_stdout(buf):
+            prepared = dm.prepare_image_items([self._image_item(good), self._image_item(bad)],
+                                              self.root / "prep_fail")
+        self.assertEqual([it["id"] for it in prepared], [good["id"]])
+        self.assertIn(str(bad["id"]), buf.getvalue())
+        self.assertIn("이미지 준비 실패", buf.getvalue())
+
+    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg 없음 — 실제 영상 생성 테스트를 건너뜁니다")
+    def test_generate_renders_with_prepared_temp_jpeg_and_cleans_up(self):
+        photo = self.add_photo("2024-12-21T09:00:00", rotation=270)
+        video = self.add_photo("2023-12-21T09:00:00", media_type="video", duration=1.0, rotation=90)
+        captured = {}
+        real_render = dm._render_video
+
+        def spy(items, out_path, font=None, music=None):
+            captured["items"] = [dict(it) for it in items]
+            captured["exist_at_render"] = all(Path(it["path"]).is_file() for it in items
+                                              if it.get("media_type") == "image")
+            return real_render(items, out_path, font=font, music=music)
+
+        with mock.patch.object(dm, "_render_video", side_effect=spy):
+            meta = dm.generate(now=datetime(2026, 12, 21, 8, 0, 5, tzinfo=KST))
+        self.assertEqual(meta["status"], "ready", meta)
+        self.assertTrue(captured["exist_at_render"])
+        img_items = [it for it in captured["items"] if it["media_type"] == "image"]
+        vid_items = [it for it in captured["items"] if it["media_type"] == "video"]
+        self.assertEqual(len(img_items), 1)
+        self.assertEqual(len(vid_items), 1)
+        temp = Path(img_items[0]["path"])
+        self.assertTrue(temp.name.endswith(".jpg"))
+        self.assertNotEqual(str(temp), str(photo["path"]))
+        self.assertEqual(img_items[0]["source_path"], str(photo["path"]))
+        self.assertEqual(img_items[0]["rotation"], 270)
+        self.assertFalse(temp.exists())                            # 생성 뒤 임시 JPEG 정리
+        self.assertFalse(temp.parent.exists())                     # 임시 폴더째 정리
+        self.assertEqual(vid_items[0]["path"], str(video["path"]))   # 동영상은 원본 경로 그대로
+        self.assertEqual({it["id"] for it in meta["items"]}, {photo["id"], video["id"]})
+        self.assertEqual({p.name for p in self.runtime_dir.iterdir()},
+                         {dm.VIDEO_NAME, dm.META_NAME, dm.SYNTH_MUSIC_NAME})
+
+    def test_generate_cleans_temp_folder_when_render_fails(self):
+        self.add_photo("2024-12-21T09:00:00")
+        seen = {}
+
+        def fake_render(items, out_path, font=None, music=None):
+            seen["dir"] = Path(items[0]["path"]).parent
+            raise RuntimeError("boom")
+
+        with mock.patch.object(dm, "_render_video", side_effect=fake_render):
+            meta = dm.generate(now=datetime(2026, 12, 21, 8, 0, 5, tzinfo=KST))
+        self.assertEqual(meta["status"], "failed")
+        self.assertFalse(seen["dir"].exists())                    # 실패해도 임시 폴더 정리
 
 
 @unittest.skipUnless(HAS_FFMPEG, "ffmpeg 없음 — 실제 영상 생성 테스트를 건너뜁니다")
@@ -494,6 +650,39 @@ class FfmpegCommandTest(unittest.TestCase):
 
         cmd, _ = dm.build_ffmpeg_command(self._items()[:1], "/tmp/out.mp4", font=None)
         self.assertNotIn("drawtext", " ".join(cmd))
+
+    def test_video_rotation_applies_transpose_or_flip_before_scale(self):
+        base = {"id": 2, "year": 2023, "taken_at": "2023-12-21T09:00:00", "media_type": "video",
+                "path": "/tmp/b.mp4", "duration": 9.0}
+        for rotation, expected in ((90, "transpose=1"), (180, "hflip,vflip"), (270, "transpose=2")):
+            with self.subTest(rotation=rotation):
+                cmd, _ = dm.build_ffmpeg_command([dict(base, rotation=rotation)], "/tmp/out.mp4", font=None)
+                graph = cmd[cmd.index("-filter_complex") + 1]
+                self.assertIn(f"[0:v]{expected},scale=1280:720", graph)
+        for rotation in (0, 45, 360, None):
+            with self.subTest(rotation=rotation):
+                cmd, _ = dm.build_ffmpeg_command([dict(base, rotation=rotation)], "/tmp/out.mp4", font=None)
+                graph = cmd[cmd.index("-filter_complex") + 1]
+                self.assertNotIn("transpose=", graph)
+                self.assertNotIn("hflip", graph)
+                self.assertNotIn("vflip", graph)
+
+    def test_video_rotation_filter_helper(self):
+        self.assertEqual(dm.video_rotation_filter({"rotation": 90}), "transpose=1")
+        self.assertEqual(dm.video_rotation_filter({"rotation": 180}), "hflip,vflip")
+        self.assertEqual(dm.video_rotation_filter({"rotation": 270}), "transpose=2")
+        for value in (0, 360, 45, None, "", "bad"):
+            with self.subTest(value=value):
+                self.assertEqual(dm.video_rotation_filter({"rotation": value}), "")
+
+    def test_image_rotation_is_not_applied_again_in_ffmpeg(self):
+        # 이미지는 prepare_image 가 회전을 반영하므로 ffmpeg 필터에서 또 돌리지 않습니다
+        item = {"id": 1, "year": 2024, "taken_at": "2024-12-21T09:00:00", "media_type": "image",
+                "path": "/tmp/a.jpg", "rotation": 90}
+        cmd, _ = dm.build_ffmpeg_command([item], "/tmp/out.mp4", font=None)
+        graph = cmd[cmd.index("-filter_complex") + 1]
+        self.assertNotIn("transpose", graph)
+        self.assertNotIn("hflip", graph)
 
     def test_no_zoom_uses_looped_still(self):
         cmd, _ = dm.build_ffmpeg_command(self._items()[:1], "/tmp/out.mp4", use_zoom=False, font=None)

@@ -38,6 +38,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import wave
 from array import array
@@ -53,6 +54,7 @@ if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
 import photos  # noqa: E402  (photo_index.db 연결·원본 경로 확인은 사진 탭과 같은 규칙을 씁니다)
+import photo_ai  # noqa: E402  (HEIC·EXIF 방향·보기 회전을 반영한 JPEG 준비에 씁니다)
 
 try:
     from zoneinfo import ZoneInfo
@@ -67,6 +69,7 @@ META_NAME = "meta.json"
 
 OUTPUT_WIDTH = 1280
 OUTPUT_HEIGHT = 720
+IMAGE_PREPARE_MAX_SIDE = max(OUTPUT_WIDTH, OUTPUT_HEIGHT) * 2   # ffmpeg 에 넘기기 전 JPEG 긴 변 상한
 FPS = 30
 PHOTO_SECONDS = 3.5        # 사진 한 장이 화면에 머무는 시간(앞뒤 전환 포함)
 VIDEO_MAX_SECONDS = 4.0
@@ -213,6 +216,7 @@ CANDIDATE_SQL = """
 SELECT p.id, p.sha256, p.taken_at, COALESCE(p.media_type, 'image') AS media_type,
        p.duration, p.width, p.height,
        COALESCE(fl.user_title, '') AS user_title,
+       COALESCE(fl.rotation, 0) AS rotation,
        COALESCE(ai.caption, '') AS caption
 FROM photos p
 LEFT JOIN photo_flags fl ON fl.sha256 = p.sha256
@@ -321,6 +325,7 @@ def collect_candidates(today=None, limit=MAX_ITEMS):
                 "duration": row["duration"],
                 "width": row["width"],
                 "height": row["height"],
+                "rotation": int(row["rotation"] or 0),
                 "path": str(path),
                 "user_title": str(row["user_title"] or "").strip(),
                 "caption": str(row["caption"] or "").strip(),
@@ -395,6 +400,63 @@ def video_clip_seconds(item):
     return max(VIDEO_MIN_SECONDS, min(VIDEO_MAX_SECONDS, dur))
 
 
+def _normalized_rotation(value):
+    """시계 방향 보기 회전(0/90/180/270). 그 밖의 값은 0."""
+    try:
+        rot = int(value or 0) % 360
+    except (TypeError, ValueError):
+        return 0
+    return rot if rot in (90, 180, 270) else 0
+
+
+def video_rotation_filter(item):
+    """동영상에 적용할 ffmpeg 회전 필터 (rotation 은 시계 방향 각도)."""
+    rot = _normalized_rotation(item.get("rotation"))
+    if rot == 90:
+        return "transpose=1"      # 시계 방향 90°
+    if rot == 180:
+        return "hflip,vflip"
+    if rot == 270:
+        return "transpose=2"      # 시계 반대 방향 90° = 시계 방향 270°
+    return ""
+
+
+def prepare_image_items(items, folder):
+    """이미지 항목을 HEIC 타일 깨짐·EXIF 방향·DB 보기 회전을 반영한 JPEG 임시 파일로 바꿔 돌려줍니다.
+
+    - `.HEIC`/`.HEIF` 원본을 ffmpeg 에 그대로 넘기면 완성된 사진이 아니라 타일 한 조각이 들어가므로
+      photo_ai.prepare_image(pillow_heif · ImageOps.exif_transpose · rotate(-rotation))로 먼저 JPEG 로 만듭니다.
+      이때 EXIF 방향까지 반영되므로 ffmpeg 이중 회전은 일어나지 않습니다(임시 JPEG 에는 EXIF 방향이 없습니다).
+    - 동영상 항목은 그대로 두고 회전은 build_ffmpeg_command 의 filter(transpose/hflip)에서 적용합니다.
+    - 이미지를 준비하지 못하면 경고를 남기고 그 항목은 건너뜁니다.
+    """
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    prepared_list = []
+    for idx, item in enumerate(items or []):
+        kind = "video" if str(item.get("media_type") or "image").lower() == "video" else "image"
+        if kind == "video":
+            prepared_list.append(dict(item))
+            continue
+        src = str(item.get("path") or "")
+        rotation = _normalized_rotation(item.get("rotation"))
+        try:
+            jpeg = photo_ai.prepare_image(src, IMAGE_PREPARE_MAX_SIDE, rotation=rotation)
+            if not jpeg:
+                raise ValueError("빈 이미지")
+            dest = folder / f"img_{idx:02d}_{int(item.get('id') or idx)}.jpg"
+            dest.write_bytes(jpeg)
+        except Exception as exc:
+            print(f"[!] daily_memory: 이미지 준비 실패 — 건너뜁니다 (id={item.get('id')}, "
+                  f"{Path(src).name}): {type(exc).__name__}: {exc}", flush=True)
+            continue
+        prepared = dict(item)
+        prepared["source_path"] = src
+        prepared["path"] = str(dest)
+        prepared_list.append(prepared)
+    return prepared_list
+
+
 def _photo_chain(idx, dur, use_zoom):
     """사진 한 장 → (입력 옵션, 필터 목록). 줌은 프레임 번호에 비례하는 일정한 속도로 아주 약하게."""
     w, h, fps = OUTPUT_WIDTH, OUTPUT_HEIGHT, FPS
@@ -437,7 +499,11 @@ def build_ffmpeg_command(items, output_path, use_zoom=True, badge=True, font=Non
             src = video_clip_seconds(item)
             dur = max(src, CLIP_MIN_SECONDS) if transition else src
             inputs += ["-t", f"{src:.3f}", "-i", str(item["path"])]
-            chain = [
+            chain = []
+            rotation_filter = video_rotation_filter(item)
+            if rotation_filter:
+                chain.append(rotation_filter)
+            chain += [
                 f"scale={w}:{h}:force_original_aspect_ratio=decrease",
                 f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x111111",
                 "setsar=1",
@@ -791,21 +857,24 @@ def _generate_locked(now=None, reason="auto"):
                               error="ffmpeg 명령을 찾을 수 없습니다")
             return _finish_meta(meta)
 
-        # 깨진 파일 하나가 전체 생성을 막지 않도록 열 수 있는 것만 남깁니다
+        # ffmpeg 전에 이미지를 준비(HEIC·EXIF 방향·DB 회전 반영 JPEG)한 뒤,
+        # 깨진 파일 하나가 전체 생성을 막지 않도록 열 수 있는 것만 남깁니다.
+        # 임시 JPEG 폴더는 with 블록을 벗어날 때(성공·실패 모두) 반드시 지워집니다.
         playable = []
-        for item in items:
-            if _probe_item(item):
-                playable.append(item)
-        if not playable:
-            meta = _base_meta(today, "no_memories", attempts=attempts, now_iso=now_iso, reason=reason,
-                              error="읽을 수 있는 사진·동영상이 없습니다")
-            return _finish_meta(meta)
+        with tempfile.TemporaryDirectory(prefix="daily-memory-") as prep_dir:
+            for item in prepare_image_items(items, prep_dir):
+                if _probe_item(item):
+                    playable.append(item)
+            if not playable:
+                meta = _base_meta(today, "no_memories", attempts=attempts, now_iso=now_iso, reason=reason,
+                                  error="읽을 수 있는 사진·동영상이 없습니다")
+                return _finish_meta(meta)
 
-        font = find_font()
-        music, music_name = pick_music(day)
-        ok, planned, err, with_music = _render_video(playable, tmp, font=font, music=music)
-        if not ok:
-            raise DailyMemoryError(err or "ffmpeg 가 영상을 만들지 못했습니다")
+            font = find_font()
+            music, music_name = pick_music(day)
+            ok, planned, err, with_music = _render_video(playable, tmp, font=font, music=music)
+            if not ok:
+                raise DailyMemoryError(err or "ffmpeg 가 영상을 만들지 못했습니다")
 
         os.replace(tmp, _video_path())
         size_bytes = _video_path().stat().st_size
