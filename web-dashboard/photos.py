@@ -1534,47 +1534,68 @@ def api_photo_duplicates():
         conn.close()
 
 
+SIMILAR_VIEWS = ("all", "burst", "other")
+
+
 @bp.route("/api/photos/similar")
 def api_photo_similar():
-    """pHash 가 비슷한 사진 묶음."""
-    if not _auth["is_authenticated"]():
-        return _unauthorized()
+    """🪞 비슷한 사진 정리 (관리자): 이어서 찍은 사진과 그 밖의 비슷한 사진 묶음을 겹치지 않게 모아 줍니다.
+    ?view=all|burst|other &offset= &per_page= &max_distance= &max_gap=
+    burst 묶음의 photos 는 GIF 장면(frames 장, 촬영 순서대로) 다음에 딸린 비슷한 사진입니다.
+    skip 은 다른 날 찍어 처음에는 빼 두는 사진, best_id 는 추천 대표 사진, counts 는 view 별 묶음 수."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    view = request.args.get("view") or "all"
+    if view not in SIMILAR_VIEWS:
+        return jsonify({"error": f"view 는 {', '.join(SIMILAR_VIEWS)} 중 하나입니다"}), 400
+    try:
+        max_distance, max_gap = _burst_limits(request.args)
+    except (TypeError, ValueError):
+        return jsonify({"error": "max_distance, max_gap 은 숫자여야 합니다"}), 400
+    offset = max(0, request.args.get("offset", 0, type=int))
+    per_page = max(1, min(50, request.args.get("per_page", 15, type=int)))
     conn, cfg = _db()
     if conn is None:
-        return jsonify({"groups": [], "total": 0})
+        return jsonify({"groups": [], "total": 0, "offset": offset, "counts": dict.fromkeys(SIMILAR_VIEWS, 0)})
     try:
-        max_distance = min(pix.SIMILAR_MAX_DISTANCE, max(0, request.args.get("max_distance", 6, type=int)))
-        page = max(1, request.args.get("page", 1, type=int))
-        per_page = min(50, request.args.get("per_page", 20, type=int))
-        show = _show_sensitive()
-        pair_count = conn.execute("SELECT COUNT(*) FROM photo_similar_pairs").fetchone()[0]
-        flag_state = conn.execute("SELECT COUNT(*), MAX(updated_at) FROM photo_flags WHERE sensitive = 1").fetchone()
-        last_scan = conn.execute("SELECT MAX(last_scan_finished_at) FROM media").fetchone()[0]
-        key = (max_distance, show, _hidden_vis_sql(), _allowed_tags_sql("p"), pair_count, tuple(flag_state), last_scan)
+        state = conn.execute("""SELECT (SELECT COUNT(*) FROM photo_similar_pairs), (SELECT COUNT(*) FROM photo_files WHERE missing = 0),
+                                       (SELECT MAX(id) FROM photos), (SELECT MAX(last_scan_finished_at) FROM media),
+                                       (SELECT COUNT(*) || MAX(updated_at) FROM photo_flags WHERE sensitive = 1)""").fetchone()
+        key = (max_distance, max_gap, _visibility_clause(), tuple(state))
         groups = _similar_cache.get(key)
         if groups is None:
-            allowed = {r[0] for r in conn.execute(
-                f"""SELECT p.id FROM photos p WHERE {_visibility_clause()}
-                    AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)""")}
-            groups = pix.similar_groups(conn, max_distance, allowed)
+            allowed = {r[0] for r in conn.execute(f"SELECT p.id FROM photos p WHERE {_visibility_clause()}")}
+            groups = photo_burst.cleanup_groups(conn, max_distance, max_gap, allowed)
             _similar_cache.clear()
             _similar_cache[key] = groups
-        admin = _auth["is_admin"]()
+        counts = {"all": len(groups), "burst": sum(g["burst"] for g in groups)}
+        counts["other"] = counts["all"] - counts["burst"]
+        if view != "all":
+            groups = [g for g in groups if g["burst"] == (view == "burst")]
+        if view == "other":
+            groups.sort(key=lambda g: len(g["ids"]), reverse=True)   # 큰 묶음부터 (같으면 최근 것부터)
         out = []
-        for g in groups[(page - 1) * per_page: page * per_page]:
+        for g in groups[offset:offset + per_page]:
+            frames = g["ids"][:photo_burst.GIF_MAX_FRAMES]
+            ids = (frames + g["extra"])[:photo_burst.GIF_MAX_FRAMES]
             quality = conn.execute(
-                f"SELECT id, sharpness, clipped_ratio, width, height FROM photos WHERE id IN ({','.join('?' * len(g))})",
-                g).fetchall()
-            best = pix.best_in_group(quality)
-            ids = g[:24]
-            if best is not None and best not in ids:
-                ids = [best] + g[:23]
-            rows = conn.execute(f"{SUMMARY_SELECT} WHERE p.id IN ({','.join('?' * len(ids))}) ORDER BY p.taken_at",
-                                ids).fetchall()
-            photos = _photo_summaries(conn, rows, admin, cfg=cfg)
-            photos.sort(key=lambda it: it["id"] != best)  # 추천 사진을 맨 앞에
-            out.append({"count": len(g), "best_id": best, "photos": photos})
-        return jsonify({"total": len(groups), "page": page, "groups": out, "max_distance": max_distance})
+                f"""SELECT id, sharpness, clipped_ratio, width, height, {LIKED_SQL} AS liked FROM photos p
+                    WHERE id IN ({','.join('?' * len(frames))})""", frames).fetchall()
+            # 좋아요한 사진이 있으면 그 안에서 고릅니다
+            pool = [q for q in quality if q["liked"]] or quality
+            best = pool[0]["id"] if len(pool) == 1 else pix.best_in_group(pool)
+            rows = conn.execute(f"{SUMMARY_SELECT} WHERE p.id IN ({','.join('?' * len(ids))})", ids).fetchall()
+            photos = _photo_summaries(conn, rows, True, cfg=cfg)
+            photos.sort(key=lambda it: ids.index(it["id"]))
+            out.append({"burst": g["burst"], "count": len(g["ids"]) + len(g["extra"]), "frames": len(frames),
+                        "seconds": g["seconds"], "loose": g["loose"], "days": g["days"],
+                        "skip": [pid for pid in g["far"] if pid in ids],
+                        "best_id": best if best is not None else frames[0], "photos": photos})
+        return jsonify({"total": len(groups), "offset": offset, "per_page": per_page, "groups": out, "counts": counts,
+                        "max_distance": max_distance, "max_gap": max_gap})
+    except sqlite3.OperationalError as exc:
+        return _db_busy_response(exc)
     finally:
         conn.close()
 
@@ -1645,48 +1666,6 @@ def _burst_frame_ms(source):
     숫자가 아니거나 범위 밖이면 ValueError."""
     raw = source.get("frame_ms", source.get("duration_ms", source.get("delay_ms", photo_burst.GIF_DEFAULT_DELAY_MS)))
     return photo_burst.parse_frame_ms(raw)
-
-
-@bp.route("/api/photos/bursts")
-def api_photo_bursts():
-    """연속으로 찍은 비슷한 사진 묶음 (관리자). 사진은 촬영 순서대로, best_id 는 추천 대표 사진."""
-    denied = _require_admin()
-    if denied:
-        return denied
-    try:
-        max_distance, max_gap = _burst_limits(request.args)
-    except (TypeError, ValueError):
-        return jsonify({"error": "max_distance, max_gap 은 숫자여야 합니다"}), 400
-    page = max(1, request.args.get("page", 1, type=int))
-    per_page = max(1, min(50, request.args.get("per_page", 15, type=int)))
-    conn, cfg = _db()
-    if conn is None:
-        return jsonify({"groups": [], "total": 0, "page": page})
-    try:
-        allowed = {r[0] for r in conn.execute(f"SELECT p.id FROM photos p WHERE {_visibility_clause()}")}
-        groups = photo_burst.burst_groups(conn, max_distance, max_gap, allowed)
-        out = []
-        for g in groups[(page - 1) * per_page: page * per_page]:
-            ids = g["ids"][:photo_burst.GIF_MAX_FRAMES]
-            marks = ",".join("?" * len(ids))
-            liked = {r[0] for r in conn.execute(
-                f"SELECT p.id FROM photos p WHERE p.id IN ({marks}) AND {LIKED_SQL}", ids)}
-            quality = conn.execute(
-                f"SELECT id, sharpness, clipped_ratio, width, height FROM photos WHERE id IN ({marks})", ids).fetchall()
-            # 좋아요한 사진이 있으면 그 안에서 고릅니다
-            pool = [q for q in quality if q["id"] in liked] or quality
-            best = pool[0]["id"] if len(pool) == 1 else pix.best_in_group(pool)
-            rows = conn.execute(f"{SUMMARY_SELECT} WHERE p.id IN ({marks})", ids).fetchall()
-            photos = _photo_summaries(conn, rows, True, cfg=cfg)
-            photos.sort(key=lambda it: ids.index(it["id"]))
-            out.append({"count": len(g["ids"]), "copies": g["copies"], "seconds": g["seconds"], "loose": g["loose"],
-                        "best_id": best if best is not None else ids[0], "photos": photos})
-        return jsonify({"total": len(groups), "page": page, "groups": out,
-                        "max_distance": max_distance, "max_gap": max_gap})
-    except sqlite3.OperationalError as exc:
-        return _db_busy_response(exc)
-    finally:
-        conn.close()
 
 
 class BurstGifError(Exception):
@@ -3348,8 +3327,8 @@ def api_cleanup_duplicates():
 
 @bp.route("/api/photos/cleanup/similar", methods=["POST"])
 def api_cleanup_similar():
-    """비슷한 사진 정리. body: {keep_id, remove_ids: [...]}
-    남길 사진의 원본이 연결된 매체에 있어야 하고, 지울 사진은 모두 남길 사진과 같은 비슷한 묶음이어야 합니다.
+    """비슷한 사진 정리. body: {keep_id, remove_ids: [...], max_distance?, max_gap?}
+    남길 사진의 원본이 연결된 매체에 있어야 하고, 지울 사진은 모두 남길 사진과 비슷하거나 이어서 찍은 사진이어야 합니다.
     지울 사진은 연결된 모든 매체의 파일을 옮깁니다."""
     denied = _require_admin()
     if denied:
@@ -3358,6 +3337,7 @@ def api_cleanup_similar():
     try:
         keep_id = int(body.get("keep_id"))
         remove_ids = sorted({int(i) for i in body.get("remove_ids") or []} - {keep_id})
+        limits = _burst_limits(body)
     except (TypeError, ValueError):
         return jsonify({"error": "keep_id, remove_ids 가 필요합니다"}), 400
     if not remove_ids:
@@ -3368,8 +3348,7 @@ def api_cleanup_similar():
     try:
         if _source_path(conn, cfg, keep_id) is None:
             return jsonify({"error": "남길 사진의 원본이 연결된 매체에 없어 정리하지 않았습니다"}), 409
-        group = next((g for g in pix.similar_groups(conn, pix.SIMILAR_MAX_DISTANCE) if keep_id in g), [])
-        outside = [i for i in remove_ids if i not in group]
+        outside = photo_burst.unlinked_photos(conn, keep_id, remove_ids, *limits)
         if outside:
             return jsonify({"error": f"남길 사진과 비슷한 묶음이 아닌 사진이 있습니다: {outside[:5]}"}), 400
         keep_path = conn.execute("SELECT rel_path FROM photo_files WHERE photo_id = ? AND missing = 0 LIMIT 1",

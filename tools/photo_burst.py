@@ -342,6 +342,86 @@ def burst_groups(conn, max_distance=6, max_gap=DEFAULT_MAX_GAP, allowed_ids=None
     return groups
 
 
+class _Links:
+    """사진 id 묶음 (union-find)."""
+
+    def __init__(self):
+        self.parent = {}
+
+    def find(self, x):
+        while self.parent.setdefault(x, x) != x:
+            self.parent[x] = self.parent[self.parent[x]]
+            x = self.parent[x]
+        return x
+
+    def join(self, a, b):
+        self.parent[self.find(a)] = self.find(b)
+
+
+def cleanup_groups(conn, max_distance=6, max_gap=DEFAULT_MAX_GAP, allowed_ids=None):
+    """비슷한 사진 정리 화면의 묶음 (최근 것부터). 연속 촬영 묶음과 그 밖의 비슷한 사진을 겹치지 않게 모읍니다.
+
+    [{"burst": 연속 촬영인지, "ids": 사진 (연속 촬영이면 GIF 장면, 촬영 순서대로), "extra": 연속 촬영에 딸린 비슷한 사진,
+      "far": extra 가운데 연속 촬영과 다른 날(또는 모르는 날) 찍은 사진, "days": 찍은 날짜 수, "seconds", "loose"}]
+    사진 한 장은 한 묶음에만 들어갑니다. 연속 촬영 묶음을 먼저 만들고, 나머지는 가장 비슷한 쌍부터 이어 붙이되
+    서로 다른 연속 촬영 묶음은 합치지 않습니다."""
+    live = {r["id"]: r["taken_at"] or "" for r in conn.execute(
+        """SELECT p.id, p.taken_at FROM photos p
+           WHERE EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)""")}
+    if allowed_ids is not None:
+        live = {pid: t for pid, t in live.items() if pid in allowed_ids}
+    bursts = burst_groups(conn, max_distance, max_gap, live.keys())
+    links, burst_at = _Links(), {}
+    for b in bursts:
+        for pid in b["ids"][1:]:
+            links.join(pid, b["ids"][0])
+        burst_at[links.find(b["ids"][0])] = b
+    for a, b in conn.execute("SELECT a, b FROM photo_similar_pairs WHERE distance <= ? ORDER BY distance, a, b", (max_distance,)):
+        if a not in live or b not in live:
+            continue
+        ra, rb = links.find(a), links.find(b)
+        if ra == rb or (ra in burst_at and rb in burst_at):
+            continue
+        if ra in burst_at:
+            ra, rb = rb, ra
+        links.join(ra, rb)   # 연속 촬영 묶음 쪽이 항상 대표로 남습니다
+    members = defaultdict(list)
+    for pid in list(links.parent):
+        members[links.find(pid)].append(pid)
+    out = []
+    for root, pids in members.items():
+        burst = burst_at.get(root)
+        pids.sort(key=lambda pid: (live[pid] == "", live[pid], pid))
+        ids = burst["ids"] if burst else pids
+        frames = set(ids)
+        extra = [pid for pid in pids if pid not in frames]
+        days = {live[pid][:10] for pid in ids}
+        out.append({"burst": burst is not None, "ids": ids, "extra": extra,
+                    "far": [pid for pid in extra if live[pid][:10] not in days],
+                    "days": len(days), "seconds": burst["seconds"] if burst else None,
+                    "loose": bool(burst and burst["loose"]), "latest": max(live[pid] for pid in ids)})
+    out.sort(key=lambda g: (g["latest"], g["ids"][0]), reverse=True)
+    return out
+
+
+def unlinked_photos(conn, keep_id, ids, max_distance=6, max_gap=DEFAULT_MAX_GAP):
+    """ids 가운데 keep_id 와 비슷하지도, 이어서 찍지도 않은 사진 (정리할 사진이 맞는지 확인용).
+    화면의 묶음은 보기 설정에 따라 달라지므로 그보다 넓게 봅니다."""
+    links = _Links()
+    for a, b in conn.execute("SELECT a, b FROM photo_similar_pairs"):
+        links.join(a, b)
+
+    def outside():
+        root = links.find(keep_id)
+        return [pid for pid in ids if links.find(pid) != root]
+
+    if outside():   # 덜 비슷해도 몇 초 사이에 찍어 묶인 사진까지 봅니다 (느려서 필요할 때만)
+        for g in burst_groups(conn, max_distance, max_gap):
+            for pid in g["ids"][1:]:
+                links.join(pid, g["ids"][0])
+    return outside()
+
+
 def _tone(img):
     """방향 비교용 작은 회색조 배열 (평균 0, 크기 1). 무늬가 없으면 None."""
     import numpy as np

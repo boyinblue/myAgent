@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""🎞 연속 사진 → GIF 회귀 테스트
+"""🎞 연속 사진 → GIF · 🪞 비슷한 사진 정리 묶음 회귀 테스트
 
 - 묶음 기준: 촬영 간격·카메라·어둡거나 흐린 사진의 엄격한 기준·같은 컷 사본 제외.
 - POST /api/photos/bursts/gif: 촬영 순서, 민감·숨김 이어받기, 대표만 남기기(정리함), 실패하면 원본 유지.
@@ -243,6 +243,65 @@ class GifDirectionTest(unittest.TestCase):
         self.assertEqual(photo_burst.turn_to_match(self.scene(), self.scene(40)), 0)
 
 
+class CleanupGroupsTest(BurstTestCase):
+    """🪞 비슷한 사진 정리: 연속 촬영과 그 밖의 비슷한 사진을 한 목록으로."""
+
+    def merged(self):
+        return [(g["burst"], g["ids"], g["extra"], g["far"]) for g in photo_burst.cleanup_groups(self.conn)]
+
+    def get(self, query=""):
+        return self.call("get", "/api/photos/similar" + query).get_json()
+
+    def scene(self):
+        """연속 2장(+같은 날·다른 날 비슷한 사진) · 다른 연속 2장 · 시각이 먼 비슷한 2장"""
+        a = [self.add("2026-12-19T10:00:00"), self.add("2026-12-19T10:00:04")]
+        near, far = self.add("2026-12-19T15:00:00"), self.add("2026-11-01T10:00:00")
+        b = [self.add("2026-12-20T10:00:00"), self.add("2026-12-20T10:00:04")]
+        other = [self.add("2026-10-01T10:00:00"), self.add("2026-10-02T10:00:00")]
+        for x, y, d in ((*a, 2), (a[0], near, 3), (near, far, 5), (*b, 2), (a[1], b[0], 4), (*other, 1)):
+            self.pair(x, y, d)
+        return a, near, far, b, other
+
+    def test_each_photo_is_in_one_group_and_bursts_stay_apart(self):
+        a, near, far, b, other = self.scene()
+        self.assertEqual(self.merged(), [(True, b, [], []), (True, a, [far, near], [far]), (False, other, [], [])])
+
+    def test_api_views_offset_and_photo_order(self):
+        self.admin()
+        a, near, far, b, other = self.scene()
+        data = self.get()
+        self.assertEqual((data["total"], data["counts"]), (3, {"all": 3, "burst": 2, "other": 1}))
+        g = data["groups"][1]
+        self.assertEqual(([p["id"] for p in g["photos"]], g["frames"], g["count"], g["skip"]), ([*a, far, near], 2, 4, [far]))
+        self.assertIn(g["best_id"], a)                          # 대표는 GIF 장면 가운데서
+        self.assertEqual([x["burst"] for x in self.get("?view=burst")["groups"]], [True, True])
+        got = self.get("?view=other")["groups"][0]
+        self.assertEqual((got["burst"], got["days"], [p["id"] for p in got["photos"]]), (False, 2, other))
+        self.assertEqual([g["photos"][0]["id"] for g in self.get("?offset=1&per_page=1")["groups"]], [a[0]])
+        self.assertEqual(self.call("get", "/api/photos/similar?view=x").status_code, 400)
+
+    def test_list_is_fresh_after_cleanup(self):
+        self.admin()
+        a, near, far, b, other = self.scene()
+        self.assertEqual(self.get()["total"], 3)
+        res = self.call("post", "/api/photos/cleanup/similar", json={"keep_id": other[0], "remove_ids": [other[1]]}).get_json()
+        self.assertEqual((res["moved"], self.get()["counts"]["other"]), (1, 0))
+        res = self.call("post", "/api/photos/bulk/delete", json={"ids": b}).get_json()
+        self.assertEqual((res["moved"], self.get()["total"]), (2, 1))
+
+    def test_cleanup_accepts_less_similar_burst_but_not_unrelated(self):
+        self.admin()
+        a = self.add("2026-12-19T10:00:00")
+        b = self.add("2026-12-19T10:00:01", phash="0" * 13 + "fff", dhash="0" * 14 + "ff")   # 덜 비슷해 쌍 목록에는 없음
+        self.pair(self.add("2025-01-01T10:00:00"), self.add("2025-01-01T10:00:05"))
+        stranger = self.add("2024-01-01T10:00:00")
+        self.assertEqual(self.merged()[0][1], [a, b])
+        clean = lambda pid: self.call("post", "/api/photos/cleanup/similar", json={"keep_id": a, "remove_ids": [pid]})
+        self.assertEqual(clean(stranger).status_code, 400)
+        self.assertTrue(self.path_of(stranger).exists())
+        self.assertEqual(clean(b).get_json()["moved"], 1)
+
+
 class BurstGifApiTest(BurstTestCase):
     def burst(self, year=2026):
         # 등록 순서와 촬영 순서를 다르게
@@ -258,7 +317,7 @@ class BurstGifApiTest(BurstTestCase):
 
     def test_admin_only(self):
         ids = self.burst()
-        self.assertEqual(self.call("get", "/api/photos/bursts").status_code, 403)
+        self.assertEqual(self.call("get", "/api/photos/similar").status_code, 403)
         self.assertEqual(self.post(ids=ids, keep_id=ids[0]).status_code, 403)
 
     def test_list_prefers_liked_photo(self):
@@ -266,7 +325,7 @@ class BurstGifApiTest(BurstTestCase):
         red, green, blue = self.burst()
         self.conn.execute("INSERT INTO photo_flags (sha256, liked) SELECT sha256, 1 FROM photos WHERE id = ?", (blue,))
         self.conn.commit()
-        data = self.call("get", "/api/photos/bursts").get_json()
+        data = self.call("get", "/api/photos/similar?view=burst").get_json()
         self.assertEqual(data["total"], 1)
         self.assertEqual([p["id"] for p in data["groups"][0]["photos"]], [red, green, blue])
         self.assertEqual(data["groups"][0]["best_id"], blue)
