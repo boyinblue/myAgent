@@ -1047,9 +1047,18 @@ final class CleanupModel: ObservableObject {
         }
         let options = PHAssetResourceCreationOptions()
         options.uniformTypeIdentifier = UTType.gif.identifier
+        // 로컬에서 만든 GIF 는 파일 안에 EXIF 촬영일이 없어, 그대로 저장하면 사진 보관함이 저장한 시각(지금)을
+        // 촬영일로 기록해 원래 사진의 촬영일을 잃습니다. 대표 사진의 촬영일(없으면 포함한 사진 중 가장 이른
+        // 촬영일)과 위치를 그대로 물려받아 저장합니다 — 앱은 이 촬영일을 X-Created-At 으로 보내고, 서버는
+        // 그 값으로 GIF 의 촬영일(taken_at)을 채웁니다.
+        let keeperAsset = draft.assets.first(where: { $0.localIdentifier == draft.keeper })
+        let inheritedDate = keeperAsset?.creationDate ?? draft.assets.compactMap { $0.creationDate }.min()
+        let inheritedLocation = keeperAsset?.location
         try await PHPhotoLibrary.shared().performChanges {
             let request = PHAssetCreationRequest.forAsset()
             request.addResource(with: .photo, data: data, options: options)
+            if let inheritedDate { request.creationDate = inheritedDate }
+            if let inheritedLocation { request.location = inheritedLocation }
         }
         return String(format: "아이폰 사진 보관함에 GIF(%d장면 · %.2f초 간격)를 저장했습니다.", frames.count, delay)
     }
