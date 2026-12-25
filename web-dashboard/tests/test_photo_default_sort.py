@@ -115,7 +115,7 @@ class PhotoDefaultSortApiTest(unittest.TestCase):
         # 기존 정렬 옵션들은 그대로
         for opt in ('<option value="random">', '<option value="weight">', '<option value="updated">',
                     '<option value="taken_desc">최신 촬영순</option>', '<option value="taken_asc">오래된 촬영순</option>',
-                    '<option value="size_desc">큰 파일순</option>', '<option value="name_asc">',
+                    '<option value="size_desc">💾 큰 파일순</option>', '<option value="name_asc">',
                     '<option value="name_desc">'):
             self.assertIn(opt, select_html, opt)
         # 필터 초기화는 일반 목록에서 최근 업로드순, 하루씩 보기에서 오래된 촬영순

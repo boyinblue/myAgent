@@ -2711,10 +2711,40 @@
       flex-wrap: wrap;
     }
 
-    .calendar-title {
-      font-size: 16px;
+    .calendar-title-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+
+    /* 연·월 바로 이동 드롭다운 — 기존 '2026년 12월' 제목 자리에 놓여 2025년 2월 같은 먼 달로도 한 번에 이동합니다 */
+    .calendar-jump {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .calendar-jump-select {
+      padding: 7px 10px;
+      font-size: 15px;
       font-weight: 700;
-      color: var(--text);
+    }
+
+    .calendar-jump-select:hover {
+      border-color: var(--border-strong);
+    }
+
+    /* 주간 보기의 주 범위 (예: 2026-12-21 ~ 2026-12-27) — 월간 보기에서는 비어 있어 보이지 않습니다 */
+    .calendar-title {
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--text-muted);
+    }
+
+    .calendar-title:empty {
+      display: none;
     }
 
     .calendar-nav {
@@ -2796,13 +2826,18 @@
       margin-bottom: 4px;
     }
 
-    /* 달력 칸 대표 이미지 썸네일 — 날짜 숫자·개수·글 제목과 분리해 칸 안쪽 아래에 꽉 차게(object-fit: cover) */
+    /* 달력 칸 대표 이미지 썸네일 — 날짜 숫자·개수·글 제목과 분리해 칸 안쪽을 4:3 비율로 크게 채웁니다(object-fit: cover)
+       기존 56px 납작한 가로 띠에서 세로를 키우고(최소 100px), 얼굴이 덜 잘리도록 초점을 위쪽(20%)에 둡니다 */
     .calendar-day-cover {
       display: block;
       width: 100%;
-      height: 56px;
+      height: auto;
+      aspect-ratio: 4 / 3;
+      min-height: 100px;
+      max-height: 150px;
       margin: 2px 0 4px;
       object-fit: cover;
+      object-position: center 20%;
       border-radius: 5px;
       background: var(--bg-subtle);
       pointer-events: none;
@@ -3041,8 +3076,15 @@
         min-height: 64px;
       }
 
+      .calendar-jump-select {
+        padding: 6px 8px;
+        font-size: 16px;   /* iOS 는 16px 미만 입력칸에 포커스하면 화면을 확대합니다 */
+      }
+
+      /* 좁은 7열 화면: 세로는 키우되(38px → 64px) 과도하게 길어지지 않게 고정하고, 얼굴 초점은 위쪽 20% 유지 */
       .calendar-day-cover {
-        height: 38px;
+        height: 64px;
+        min-height: 64px;
       }
 
       /* 날짜 페이지: 날짜 제목 한 번 + 앞뒤 이동 버튼이 한 줄에 들어가도록 헤더를 줄입니다 */
@@ -3473,7 +3515,15 @@
 
       <div class="calendar-panel" id="calendarPanel" style="display:none;">
         <div class="calendar-header">
-          <div class="calendar-title" id="calendarTitle">-</div>
+          <div class="calendar-title-group">
+            <!-- 연·월 바로 이동: 2025년 2월처럼 먼 달도 드롭다운 한 번에 이동합니다 (달력을 옮길 때마다 선택값 자동 동기화) -->
+            <div class="calendar-jump" role="group" aria-label="연·월 바로 이동">
+              <select id="calendarYearSelect" class="calendar-jump-select" aria-label="연도 선택 (바로 이동)" onchange="jumpCalendarFromSelects()"></select>
+              <select id="calendarMonthSelect" class="calendar-jump-select" aria-label="월 선택 (바로 이동)" onchange="jumpCalendarFromSelects()"></select>
+            </div>
+            <!-- 주간 보기의 주 범위 (월간 보기에서는 드롭다운이 연·월 표시를 대신합니다) -->
+            <div class="calendar-title" id="calendarTitle"></div>
+          </div>
           <div class="calendar-nav">
             <div class="calendar-range-toggle">
               <button id="monthRangeBtn" class="active" onclick="switchCalendarRange('month')">월간</button>
@@ -3662,7 +3712,7 @@
           <select id="photoFolder" onchange="reloadPhotos()"><option value="">모든 폴더</option></select>
           <span class="photo-sort-group">
             <select id="photoSort" onchange="reloadPhotos()">
-              <option value="uploaded_desc" selected>⬆️ 최근 업로드순</option><option value="random">🔀 섞어서</option><option value="weight">⭐ 선호순</option><option value="updated">🆕 최근 업데이트순</option><option value="taken_desc">최신 촬영순</option><option value="taken_asc">오래된 촬영순</option><option value="size_desc">큰 파일순</option><option value="name_asc">파일명순 (ㄱ→ㅎ / A→Z)</option><option value="name_desc">파일명 역순 (ㅎ→ㄱ / Z→A)</option>
+              <option value="uploaded_desc" selected>⬆️ 최근 업로드순</option><option value="random">🔀 섞어서</option><option value="weight">⭐ 선호순</option><option value="updated">🆕 최근 업데이트순</option><option value="taken_desc">최신 촬영순</option><option value="taken_asc">오래된 촬영순</option><option value="size_desc">💾 큰 파일순</option><option value="name_asc">파일명순 (ㄱ→ㅎ / A→Z)</option><option value="name_desc">파일명 역순 (ㅎ→ㄱ / Z→A)</option>
             </select>
             <button type="button" onclick="reshufflePhotos()" title="다른 순서로 섞기">🔀</button>
           </span>
@@ -5228,6 +5278,7 @@
   let calendarMonth = today.getMonth() + 1;
   let calendarRange = 'month';
   let weekReferenceDate = formatYmd(today);
+  const CALENDAR_MIN_YEAR = 2000;   // 연·월 바로 이동 연도 드롭다운 시작 연도 (끝은 올해 + 1년)
   let calendarExtras = { photos: {}, notes: new Set(), links: new Set(), covers: {} };  // 달력 칸에 함께 보여줄 사진 수·기록·연결 글·대표 썸네일 있는 날
   let crawlStatusTimer = null;
   let crawlProgressTimer = null;
@@ -7222,7 +7273,57 @@
     }
   }
 
+  // 📅 연·월 바로 이동 드롭다운 — 연도는 2000년 ~ 올해+1년, 월은 1~12월 옵션을 채웁니다
+  function initCalendarJumpSelects() {
+    const yearSel = document.getElementById('calendarYearSelect');
+    const monthSel = document.getElementById('calendarMonthSelect');
+    if (!yearSel || !monthSel) return;
+    const maxYear = Math.max(today.getFullYear() + 1, calendarYear);
+    let years = '';
+    for (let y = CALENDAR_MIN_YEAR; y <= maxYear; y++) {
+      years += `<option value="${y}">${y}년</option>`;
+    }
+    yearSel.innerHTML = years;
+    let months = '';
+    for (let m = 1; m <= 12; m++) {
+      months += `<option value="${m}">${m}월</option>`;
+    }
+    monthSel.innerHTML = months;
+    syncCalendarJumpSelects(calendarYear, calendarMonth);
+  }
+
+  // 달력을 옮길 때마다(← 이전 · 오늘 · 다음 → · 주간 이동 · 날짜 페이지에서 돌아오기) 드롭다운 선택값을 현재 연·월에 맞춥니다
+  function syncCalendarJumpSelects(year, month) {
+    const yearSel = document.getElementById('calendarYearSelect');
+    const monthSel = document.getElementById('calendarMonthSelect');
+    if (!yearSel || !monthSel) return;
+    yearSel.value = String(year);
+    monthSel.value = String(month);
+  }
+
+  // 드롭다운에서 연·월을 고르면 그 달로 바로 이동합니다
+  // 월간 보기 → 고른 달을 바로 열고, 주간 보기 → 고른 달 1일이 속한 주(그 달 첫 주)를 엽니다
+  function jumpCalendarFromSelects() {
+    const yearSel = document.getElementById('calendarYearSelect');
+    const monthSel = document.getElementById('calendarMonthSelect');
+    const year = parseInt(yearSel ? yearSel.value : '', 10);
+    const month = parseInt(monthSel ? monthSel.value : '', 10);
+    if (!year || !month || month < 1 || month > 12) return;
+    calendarYear = year;
+    calendarMonth = month;
+    weekReferenceDate = `${year}-${String(month).padStart(2, '0')}-01`;
+    loadCalendar();
+  }
+
   function switchCalendarRange(range) {
+    // 월간에서 주간으로 바꿀 때 보던 달과 주간 기준 날짜의 달이 다르면 그 달 1일이 속한 주로 맞춥니다
+    if (range === 'week' && calendarRange !== 'week') {
+      const refYear = Number(weekReferenceDate.slice(0, 4));
+      const refMonth = Number(weekReferenceDate.slice(5, 7));
+      if (refYear !== calendarYear || refMonth !== calendarMonth) {
+        weekReferenceDate = `${calendarYear}-${String(calendarMonth).padStart(2, '0')}-01`;
+      }
+    }
     calendarRange = range;
     document.getElementById('monthRangeBtn').classList.toggle('active', range === 'month');
     document.getElementById('weekRangeBtn').classList.toggle('active', range === 'week');
@@ -7282,7 +7383,7 @@
         const resp = await fetch(`/api/calendar/week?${params}`);
         const data = await readApiJson(resp);
         if (data.error) throw new Error(data.error);
-        weekReferenceDate = data.week_start;
+        // weekReferenceDate 는 고른 날짜(기준일) 그대로 둡니다 — 주간 드롭다운이 기준일이 속한 연·월로 동기화됩니다
         await loadCalendarExtras(data.week_start, data.week_end);
         renderWeekCalendar(data.week_start, data.week_end, data.days || []);
       }
@@ -7308,7 +7409,11 @@
   function renderMonthCalendar(year, month, daysMap) {
     const title = document.getElementById('calendarTitle');
     const grid = document.getElementById('calendarGrid');
-    title.textContent = `${year}년 ${month}월`;
+    // 월간 보기의 연·월은 바로 이동 드롭다운이 보여 줍니다 (선택값을 현재 달에 동기화)
+    calendarYear = year;
+    calendarMonth = month;
+    title.textContent = '';
+    syncCalendarJumpSelects(year, month);
 
     const weekdays = ['일', '월', '화', '수', '목', '금', '토'];
     let html = weekdays.map(d => `<div class="calendar-weekday">${d}</div>`).join('');
@@ -7335,6 +7440,14 @@
     const title = document.getElementById('calendarTitle');
     const grid = document.getElementById('calendarGrid');
     title.textContent = `${weekStart} ~ ${weekEnd}`;
+    // 주간 보기의 드롭다운은 기준일(weekReferenceDate)이 속한 연·월로 동기화하고,
+    // 월간 보기로 돌아갈 때 같은 달이 열리도록 calendarYear·calendarMonth 도 맞춥니다
+    const ref = /^\d{4}-\d{2}-\d{2}$/.test(weekReferenceDate || '') ? weekReferenceDate : weekStart;
+    const refYear = Number(ref.slice(0, 4));
+    const refMonth = Number(ref.slice(5, 7));
+    calendarYear = refYear;
+    calendarMonth = refMonth;
+    syncCalendarJumpSelects(refYear, refMonth);
 
     const weekdays = ['월', '화', '수', '목', '금', '토', '일'];
     let html = weekdays.map(d => `<div class="calendar-weekday">${d}</div>`).join('');
@@ -18563,6 +18676,7 @@
   initServerGit();
   loadStats();
   setCrawlProgressCollapsed(localStorage.getItem('crawlProgressCollapsed') === 'true', false);
+  initCalendarJumpSelects();   // 📅 달력 연·월 바로 이동 드롭다운 옵션 채우기
   switchView('list');
   loadPosts(1);
   refreshCrawlPolling();

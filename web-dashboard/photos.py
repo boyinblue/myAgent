@@ -1226,7 +1226,10 @@ def api_photos():
             # 파일명순(오름·내림) — 대소문자 무시(LOWER), 같은 이름이면 id 로 순서를 고정해 페이지네이션이 흔들리지 않게 합니다
             "name_asc": f"LOWER({FILE_NAME_SQL}) ASC, p.id ASC",
             "name_desc": f"LOWER({FILE_NAME_SQL}) DESC, p.id DESC",
-            "size_desc": "p.size_bytes DESC",
+            # 💾 큰 파일순 — 살아 있는 파일(missing = 0) 중 가장 큰 파일 크기 내림차순(같으면 나중 id 먼저).
+            # 사본이 여러 개면 그중 큰 파일을, 모두 사라진 사진은 0으로 뒤로 밀립니다
+            "size_desc": ("COALESCE((SELECT MAX(f.size_bytes) FROM photo_files f "
+                          "WHERE f.photo_id = p.id AND f.missing = 0), 0) DESC, p.id DESC"),
             "updated": UPDATED_SQL,
             # 최근 업로드순 — 대시보드 기본 정렬 (sort 를 안 주면 이 순서)
             "uploaded_desc": UPLOADED_SQL,
