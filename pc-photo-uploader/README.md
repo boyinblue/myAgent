@@ -1,4 +1,4 @@
-# MyAgent 사진 업로더 (MyAgentUploader.exe) — v1.1.1
+# MyAgent 사진 업로더 (MyAgentUploader.exe) — v1.1.2
 
 Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 사진 보관함과 파일 내용(`sha256`)으로 대조해
 
@@ -9,12 +9,12 @@ Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 
 | **서버에서 지운 사진** | 서버 정리함(`photo_trash`)에서 지운 사진 | 다시 올리지 않도록 별도 표시 · **기본 체크 해제** |
 
 으로 나눠 보여 주는 가벼운 데스크톱 앱입니다. Python 표준 라이브러리(tkinter)만 써서 단일 `.exe`로 빌드합니다.
-현재 버전은 창 제목(`MyAgent 사진 업로더 v1.1.1`)과 상단 헤더에 표시되고, 새 버전은 앱 안에서 확인·교체합니다.
+현재 버전은 창 제목(`MyAgent 사진 업로더 v1.1.2`)과 상단 헤더에 표시되고, 새 버전은 앱 안에서 확인·교체합니다.
 버전의 단일 진실 공급원은 `version.py` 의 `APP_VERSION` 입니다.
 
 ## 받기 · 실행
 
-1. GitHub 저장소 → **Releases** 의 최신 릴리스(`v1.1.1` 이상)에서 `MyAgentUploader.exe` 를 내려받습니다.
+1. GitHub 저장소 → **Releases** 의 최신 릴리스(`v1.1.2` 이상)에서 `MyAgentUploader.exe` 를 내려받습니다.
    (Actions 실행의 아티팩트 **`MyAgentUploader-exe`** 에도 같은 파일이 올라옵니다 — 이쪽은 GitHub 로그인이 필요합니다.)
 2. `MyAgentUploader.exe` 를 두 번 눌러 실행합니다. 설치가 필요 없습니다. (Windows 10/11 64비트)
 3. 처음 실행하면 창이 열리고, 토큰·주소는 이 PC의 로컬 설정 파일에만 저장됩니다:
@@ -43,6 +43,8 @@ Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 
 - 파일마다 `sha256` 을 계산하고, 서버 `POST /api/phone/check-hashes` 에 **500개씩 배치**로 물어 세 목록으로 나눕니다.
   서버는 해시의 존재/삭제 여부만 돌려주며 경로·파일 이름·민감/숨김 정보는 보내지 않습니다.
 - **✕ 취소**로 언제든 중단할 수 있습니다.
+- **🧹 빈 폴더 정리** — 지금 고른 폴더 아래의 **빈 디렉토리**(파일·하위 폴더가 없고, 하위 빈 폴더를 함께 지우면 비게 되는 폴더)를 깊은 폴더부터(`os.rmdir`) 정리합니다. 개수와 샘플 경로를 확인 대화상자로 보여 주고, 확인해야만 지웁니다. 맨 위 폴더(루트)와 `$RECYCLE.BIN` · `System Volume Information` · `.Spotlight-V100` · `.Trashes` 같은 시스템 폴더는 건드리지 않습니다. 완료 후 `N개 빈 폴더 삭제 (실패 M개)` 를 표시합니다.
+- 목록(업로드 대상 · 삭제 가능 · 서버에서 지운 사진)의 **행을 더블클릭**하면 그 로컬 파일을 Windows 기본 연결 프로그램으로 엽니다 (사진·동영상 바로 보기). **‘선택’ 칸 더블클릭은 체크 토글**이며 파일을 열지 않습니다. 파일이 이미 없으면 안내만 띄웁니다.
 
 ### 3) 업로드
 
@@ -63,6 +65,7 @@ Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 
   2. 스캔한 폴더 안의 일반 파일인지 (폴더 밖 경로·심볼릭 링크 거부)
   3. 파일의 `sha256` 을 **다시 계산**해 스캔 때와 같을 때만 (스캔 뒤 내용이 바뀐 파일은 건너뜀)
 - 휴지통 이동은 Windows 휴지통을 비워야 디스크 공간이 완전히 회수됩니다.
+- **삭제한 항목은 성공하는 즉시** 메모리 목록 · 체크 집합 · 목록 화면 · 스캔 캐시(`scan_cache.db`)에서 빠집니다. 실패한 항목만 목록에 남고 사유가 결과 창에 나열됩니다.
 
 ### 5) 서버에서 지운 사진
 
@@ -85,7 +88,7 @@ Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 
 
 ### 7) 버전 표시 · 자동 업데이트
 
-- 현재 버전(`version.py` 의 `APP_VERSION`)을 **창 제목**과 **상단 헤더 라벨**(`v1.1.1`)에 표시합니다.
+- 현재 버전(`version.py` 의 `APP_VERSION`)을 **창 제목**과 **상단 헤더 라벨**(`v1.1.2`)에 표시합니다.
 - 최신 버전 소스는 공개 **GitHub Releases API** 입니다 (토큰 불필요):
   `https://api.github.com/repos/boyinblue/myAgent/releases/latest`
   — 릴리스 자산 `MyAgentUploader.exe` 와, 있으면 `latest.json`(`{"version", "sha256", "size", "notes"}`)을 읽습니다.
@@ -137,13 +140,14 @@ GitHub Actions `.github/workflows/build-pc-uploader-2.yml` 이 `windows-latest` 
 |---|---|
 | `myagent_uploader.py` | 진입점 (`MyAgentUploader.exe` 로 빌드되는 스크립트) |
 | `version.py` | 버전 단일 진실 공급원 (`APP_VERSION`, `window_title()`, 릴리스 저장소/자산 이름) |
-| `gui.py` | tkinter 한국어 GUI (버전 헤더 · 연결 설정 · 스캔/캐시 · 3개 목록 탭 · 업로드/삭제 진행률 · 업데이트 확인) |
+| `gui.py` | tkinter 한국어 GUI (버전 헤더 · 연결 설정 · 스캔/캐시 · 빈 폴더 정리 · 3개 목록 탭(더블클릭으로 열기) · 업로드/삭제 진행률 · 업데이트 확인) |
 | `scanner.py` | 재귀 스캔 · sha256 · 3분류 · 삭제 전 안전 검증 (순수 로직) |
 | `exif_time.py` | EXIF 촬영일 추출(JPEG·TIFF·PNG·WebP, 표준 라이브러리) → `X-Created-At` 값(ISO 8601), 없으면 mtime fallback |
 | `scan_cache.py` | SQLite 로컬 스캔 캐시 (`path+size+mtime` → sha256 · 마지막 분류/서버 상태, 복원·재사용·정리) |
 | `updater.py` | GitHub Releases 확인 · SHA-256 검증 다운로드 · `.bat` 교체 스크립트 |
 | `api_client.py` | `ping` · `check-hashes` · `upload` · `pairing/exchange` (Bearer 기기 토큰, 표준 라이브러리) |
 | `deleter.py` | 휴지통 이동(`SHFileOperationW` FOF_ALLOWUNDO / send2trash) · 영구 삭제 |
+| `empty_dirs.py` | 빈 디렉토리 bottom-up 탐색 · 시스템 폴더 제외 · `os.rmdir` 제거 (순수 로직) |
 | `settings_store.py` | 로컬 설정 파일 읽기/쓰기 (`%APPDATA%\MyAgentUploader\config.json`) |
 | `tests/test_scanner.py` | 로직 단위 테스트 (mock HTTP 서버 포함) |
 | `tests/test_exif_time.py` | EXIF 촬영일 추출 우선순위 · `0000:00:00`/미래 연도 무시 · 손상/미지원 파일 mtime fallback · `X-Created-At` 전달 테스트 |
@@ -151,3 +155,5 @@ GitHub Actions `.github/workflows/build-pc-uploader-2.yml` 이 `windows-latest` 
 | `tests/test_scan_cache.py` | 스캔 캐시 저장·복원·변경 감지·삭제 정리·상태 갱신 테스트 |
 | `tests/test_updater.py` | 버전 비교 · 릴리스 응답 해석 · 업데이트 확인 · 다운로드 검증 · `.bat` 테스트 |
 | `tests/test_gui_cache_update.py` | GUI 버전 표시 · 캐시 복원/갱신 · 업데이트 확인 대화 흐름 테스트 |
+| `tests/test_gui_delete_open.py` | 삭제 후 목록/체크/캐시 제거 · 실패 항목 유지 · 더블클릭 열기(체크 칸 제외) · 빈 폴더 정리 대화 테스트 |
+| `tests/test_empty_dirs.py` | 빈 폴더 bottom-up 탐색/제거 · 파일 있는 폴더·루트·시스템 폴더 보존 테스트 |

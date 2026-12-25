@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import os
 import queue
+import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -24,6 +26,7 @@ from tkinter import filedialog, font as tkfont, messagebox, simpledialog, ttk
 
 import api_client
 import deleter
+import empty_dirs
 import exif_time
 import scan_cache
 import scanner
@@ -33,10 +36,33 @@ from scanner import (CATEGORY_DELETE, CATEGORY_DELETED, CATEGORY_ERROR, CATEGORY
                      CancelledError as ScanCancelledError, ScannedFile)
 from version import APP_VERSION, window_title
 
-APP_TITLE = window_title()   # 'MyAgent 사진 업로더 v1.1.1' — 창 제목과 헤더에 함께 표시
+APP_TITLE = window_title()   # 'MyAgent 사진 업로더 v1.1.2' — 창 제목과 헤더에 함께 표시
 COLOR_OK = "#15803d"
 COLOR_ERR = "#dc2626"
 COLOR_MUTED = "#6b7280"
+
+
+def open_with_default_app(path) -> None:
+    """로컬 파일을 OS 기본 연결 프로그램으로 엽니다.
+
+    Windows: `os.startfile` · macOS: `open` · 그 밖(Linux): `xdg-open`.
+    """
+    target = str(path)
+    if os.name == "nt":
+        os.startfile(target)   # noqa: S606 — Windows 전용 API
+        return
+    cmd = ["open", target] if sys.platform == "darwin" else ["xdg-open", target]
+    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # noqa: S603
+
+
+def path_match_keys(path) -> set:
+    """같은 파일을 가리키는 표기 차이(Windows 대소문자 · 구분자)를 흡수하는 비교 키."""
+    text = str(path)
+    try:
+        normalized = os.path.normcase(os.path.normpath(text))
+    except (TypeError, ValueError):
+        normalized = text
+    return {text, normalized}
 
 
 def fmt_size(num) -> str:
@@ -171,6 +197,8 @@ class UploaderApp:
         self.folder_btn.pack(side="left", padx=(0, 6))
         self.scan_btn = ttk.Button(rowf, text="🔍 스캔 시작", command=self.start_scan)
         self.scan_btn.pack(side="left", padx=(0, 6))
+        self.empty_dirs_btn = ttk.Button(rowf, text="🧹 빈 폴더 정리", command=self.clean_empty_dirs)
+        self.empty_dirs_btn.pack(side="left", padx=(0, 6))
         self.cancel_btn = ttk.Button(rowf, text="✕ 취소", command=self.cancel_work, state="disabled")
         self.cancel_btn.pack(side="left")
 
@@ -458,7 +486,7 @@ class UploaderApp:
         self.busy = bool(on)
         state = "disabled" if on else "normal"
         for name in ("scan_btn", "test_btn", "pair_btn", "save_btn", "folder_btn",
-                     "upload_btn", "delete_btn", "deleted_upload_btn",
+                     "upload_btn", "delete_btn", "deleted_upload_btn", "empty_dirs_btn",
                      "cache_clear_btn", "cache_clear_scan_btn", "update_btn"):
             btn = getattr(self, name, None)
             if btn is not None:
@@ -568,9 +596,34 @@ class UploaderApp:
             tree.delete(*tree.get_children())
         self._update_counts()
 
+    @staticmethod
+    def _clear_tree(tree):
+        """Treeview 의 모든 행을 지웁니다 — 한 번에 지우기가 실패하면 한 줄씩 다시 시도합니다."""
+        try:
+            children = list(tree.get_children())
+        except tk.TclError:
+            return
+        if not children:
+            return
+        try:
+            tree.delete(*children)
+        except tk.TclError:
+            for iid in children:
+                try:
+                    tree.delete(iid)
+                except tk.TclError:
+                    pass
+
     def _render_trees(self):
-        for tree in (self.upload_tree, self.delete_tree, self.deleted_tree):
-            tree.delete(*tree.get_children())
+        """메모리 목록(self.files)을 그대로 세 Treeview 에 다시 그립니다.
+
+        한 행의 오류(이미 있는 iid 등)로 목록 전체 갱신이 조용히 멈추지 않도록
+        중복 iid 는 건너뛰고, insert 실패는 한 번 지우고 다시 넣어 봅니다.
+        """
+        trees = (self.upload_tree, self.delete_tree, self.deleted_tree)
+        for tree in trees:
+            self._clear_tree(tree)
+        seen = {id(tree): set() for tree in trees}
         for item in sorted(self.files, key=lambda f: str(f.path).lower()):
             if item.category == CATEGORY_UPLOAD:
                 tree, checked = self.upload_tree, self.upload_checked
@@ -581,9 +634,19 @@ class UploaderApp:
             else:
                 continue
             iid = str(item.path)
+            if iid in seen[id(tree)]:
+                continue
+            seen[id(tree)].add(iid)
             mark = "☑" if iid in checked else "☐"
-            tree.insert("", "end", iid=iid,
-                        values=(mark, item.name, str(item.path), fmt_size(item.size), fmt_date(item.mtime)))
+            values = (mark, item.name, str(item.path), fmt_size(item.size), fmt_date(item.mtime))
+            try:
+                tree.insert("", "end", iid=iid, values=values)
+            except tk.TclError:
+                try:
+                    tree.delete(iid)
+                    tree.insert("", "end", iid=iid, values=values)
+                except tk.TclError:
+                    continue
         self._update_counts()
 
     def _update_counts(self):
@@ -644,11 +707,40 @@ class UploaderApp:
         return None
 
     def _on_tree_double(self, tree, checked, event):
+        """행 더블클릭 — '선택' 칸은 체크 토글, 내용 칸(파일 이름·경로·크기·수정일)은 기본 뷰어로 열기."""
         iid = tree.identify_row(event.y)
-        if iid:
+        if not iid:
+            return None
+        column = tree.identify_column(event.x)
+        if column == "#1":
             self._toggle_checked(tree, checked, iid)
             return "break"
-        return None
+        self._open_row_file(iid)
+        return "break"
+
+    def _open_row_file(self, iid):
+        """목록 행의 iid(=파일 경로)를 로컬 기본 뷰어로 엽니다."""
+        item = self._by_path.get(iid) if isinstance(getattr(self, "_by_path", None), dict) else None
+        path = str(item.path) if item is not None else str(iid)
+        return self._open_local_path(path)
+
+    def _open_local_path(self, path):
+        """로컬 파일을 기본 연결 프로그램으로 엽니다. 파일이 없거나 열지 못하면 안내만 띄웁니다."""
+        target = Path(str(path))
+        try:
+            exists = target.is_file()
+        except OSError:
+            exists = False
+        if not exists:
+            messagebox.showwarning(APP_TITLE, f"파일이 없어 열 수 없습니다.\n{target}", parent=self.root)
+            return False
+        try:
+            open_with_default_app(target)
+        except Exception as exc:   # noqa: BLE001 — 연결 프로그램이 없거나 권한 문제
+            messagebox.showwarning(APP_TITLE, f"파일을 열지 못했습니다: {type(exc).__name__}: {exc}\n{target}",
+                                   parent=self.root)
+            return False
+        return True
 
     def _toggle_selected_rows(self, tree, checked):
         for iid in tree.selection():
@@ -950,14 +1042,50 @@ class UploaderApp:
                        failures + [f"{type(exc).__name__}: {exc}"], removed_paths, permanent)
 
     def _delete_finished(self, deleted_count, deleted_bytes, failures, removed_paths, permanent):
-        if removed_paths:
-            self.files = [f for f in self.files if str(f.path) not in removed_paths]
+        """삭제 결과 반영 — 실제로 지운 파일은 메모리 목록 · 체크 집합 · Treeview · 스캔 캐시에서 모두 즉시 제거합니다.
+
+        체크 집합은 절대 새 set 으로 바꾸지 않고 내용만 지웁니다(위젯 이벤트가 같은 객체를 봅니다).
+        실패한 항목은 self.files 에 그대로 남아 목록에 보이고, 사유를 결과 대화상자에 나열합니다.
+        """
+        removed = [str(p) for p in (removed_paths or ()) if p]
+        if removed:
+            removed_keys = set()
+            for path in removed:
+                removed_keys |= path_match_keys(path)
+
+            # 1) 메모리 목록 — 경로 표기 차이(Windows 대소문자·구분자)를 흡수해 비교
+            self.files = [f for f in self.files if not (path_match_keys(f.path) & removed_keys)]
             self._by_path = {str(f.path): f for f in self.files}
-            for path in removed_paths:
-                self.delete_checked.discard(path)
-            self._cache_remove_paths(removed_paths)   # 외장하드에서 지운 파일 → 캐시에서도 즉시 정리
+
+            # 2) 체크 집합 (내용만 제거 — 재할당 금지)
+            for checked in (self.upload_checked, self.delete_checked, self.deleted_checked):
+                for iid in list(checked):
+                    if path_match_keys(iid) & removed_keys:
+                        checked.discard(iid)
+
+            # 3) Treeview 행 — iid 표기가 조금 달라도 바로 지웁니다 (이어서 전체를 다시 그립니다)
+            for tree, checked in ((self.upload_tree, self.upload_checked),
+                                  (self.delete_tree, self.delete_checked),
+                                  (self.deleted_tree, self.deleted_checked)):
+                try:
+                    children = list(tree.get_children())
+                except tk.TclError:
+                    children = []
+                for iid in children:
+                    if path_match_keys(iid) & removed_keys:
+                        try:
+                            tree.delete(iid)
+                        except tk.TclError:
+                            pass
+                        checked.discard(iid)
+
+            # 4) SQLite 스캔 캐시
+            self._cache_remove_paths(removed)
             self._render_trees()
-        self._update_progress(100, "삭제 완료" if deleted_count else "삭제한 파일이 없습니다")
+        status = "삭제 완료" if deleted_count else "삭제한 파일이 없습니다"
+        if failures:
+            status += f" · 실패 {len(failures):,}건 (목록에 남아 있음)"
+        self._update_progress(100, status)
         self._set_busy(False)
         self._refresh_cache_info()
         action = "영구 삭제" if permanent else "휴지통으로 이동"
@@ -965,13 +1093,58 @@ class UploaderApp:
             lines = [f"{deleted_count:,}개 파일을 {action}했습니다.", f"줄어든 공간: {fmt_size(deleted_bytes)}"]
             if not permanent:
                 lines.append("(휴지통을 비우면 공간이 완전히 회수됩니다)")
+            lines.append("삭제한 파일은 목록에서 바로 뺐습니다.")
         else:
             lines = ["삭제한 파일이 없습니다."]
         if failures:
-            lines += ["", "건너뛴 파일:"] + failures[:10] + ([f"… 외 {len(failures) - 10}건"] if len(failures) > 10 else [])
+            lines += ["", f"실패한 {len(failures):,}개는 목록에 그대로 남아 있습니다:"] + failures[:10] + (
+                [f"… 외 {len(failures) - 10}건"] if len(failures) > 10 else [])
             messagebox.showwarning(APP_TITLE, "\n".join(lines), parent=self.root)
         else:
             messagebox.showinfo(APP_TITLE, "\n".join(lines), parent=self.root)
+
+    # ------------------------------------------------------------ 빈 폴더 정리
+    def clean_empty_dirs(self):
+        """`🧹 빈 폴더 정리` — 지금 고른 폴더 아래의 빈 디렉토리를 확인 후 bottom-up 으로 지웁니다."""
+        if self.busy:
+            return
+        folder = self.folder_var.get().strip()
+        if not folder or not Path(folder).is_dir():
+            messagebox.showwarning(APP_TITLE, "빈 폴더를 정리할 외장하드나 사진 폴더를 먼저 선택해 주세요.",
+                                   parent=self.root)
+            return
+        try:
+            targets = empty_dirs.find_empty_dirs(folder)
+        except Exception as exc:   # noqa: BLE001
+            messagebox.showwarning(APP_TITLE, f"빈 폴더를 찾지 못했습니다: {type(exc).__name__}: {exc}",
+                                   parent=self.root)
+            return
+        if not targets:
+            self.scan_status_var.set("빈 폴더가 없습니다.")
+            messagebox.showinfo(APP_TITLE, "빈 폴더가 없습니다.", parent=self.root)
+            return
+        samples = targets[:empty_dirs.SAMPLE_LIMIT]
+        lines = [f"'{folder}' 아래의 빈 폴더 {len(targets):,}개를 삭제할까요?", ""]
+        lines += [f"  · {path}" for path in samples]
+        if len(targets) > len(samples):
+            lines.append(f"  … 외 {len(targets) - len(samples):,}개")
+        lines += ["",
+                  "· 파일이 들어 있는 폴더와 맨 위 폴더(루트)는 지우지 않습니다.",
+                  "· $RECYCLE.BIN · System Volume Information 같은 시스템 폴더는 건너뜁니다.",
+                  "· 빈 폴더는 휴지통을 거치지 않고 바로 삭제됩니다."]
+        if not messagebox.askyesno("빈 폴더 정리", "\n".join(lines), icon="question", parent=self.root):
+            return
+        removed, failed, failures = empty_dirs.remove_empty_dirs(targets)
+        summary = empty_dirs.format_summary(removed, failed)
+        self.scan_status_var.set(summary)
+        if failures:
+            detail = [f"  · {path}: {reason}" for path, reason in failures[:10]]
+            if len(failures) > 10:
+                detail.append(f"  … 외 {len(failures) - 10:,}개")
+            messagebox.showwarning(APP_TITLE, summary + "\n\n" + "지우지 못한 폴더:\n" + "\n".join(detail),
+                                   parent=self.root)
+        else:
+            messagebox.showinfo(APP_TITLE, summary, parent=self.root)
 
     # ------------------------------------------------------------ 자동 업데이트
     def auto_check_update(self):
