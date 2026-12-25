@@ -1,4 +1,4 @@
-# MyAgent 사진 업로더 (MyAgentUploader.exe)
+# MyAgent 사진 업로더 (MyAgentUploader.exe) — v1.1.0
 
 Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 사진 보관함과 파일 내용(`sha256`)으로 대조해
 
@@ -9,15 +9,19 @@ Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 
 | **서버에서 지운 사진** | 서버 정리함(`photo_trash`)에서 지운 사진 | 다시 올리지 않도록 별도 표시 · **기본 체크 해제** |
 
 으로 나눠 보여 주는 가벼운 데스크톱 앱입니다. Python 표준 라이브러리(tkinter)만 써서 단일 `.exe`로 빌드합니다.
+현재 버전은 창 제목(`MyAgent 사진 업로더 v1.1.0`)과 상단 헤더에 표시되고, 새 버전은 앱 안에서 확인·교체합니다.
+버전의 단일 진실 공급원은 `version.py` 의 `APP_VERSION` 입니다.
 
 ## 받기 · 실행
 
-1. GitHub 저장소 → **Actions** → `PC 업로더 앱 빌드 (MyAgentUploader.exe)` 실행의 아티팩트 **`MyAgentUploader-exe`** 를 내려받습니다.
+1. GitHub 저장소 → **Releases** 의 최신 릴리스(`v1.1.0` 이상)에서 `MyAgentUploader.exe` 를 내려받습니다.
+   (Actions 실행의 아티팩트 **`MyAgentUploader-exe`** 에도 같은 파일이 올라옵니다 — 이쪽은 GitHub 로그인이 필요합니다.)
 2. `MyAgentUploader.exe` 를 두 번 눌러 실행합니다. 설치가 필요 없습니다. (Windows 10/11 64비트)
 3. 처음 실행하면 창이 열리고, 토큰·주소는 이 PC의 로컬 설정 파일에만 저장됩니다:
    `%APPDATA%\MyAgentUploader\config.json` (저장소에는 절대 올리지 않습니다)
 
 > Windows SmartScreen 이 "알 수 없는 앱" 경고를 띄우면 "추가 정보 → 실행"을 누르면 됩니다 (서명하지 않은 개인용 실행 파일).
+> 앱을 한 번 실행한 뒤부터는 시작할 때 최신 릴리스를 조용히 확인하고, 새 버전이 있으면 업데이트할지 물어봅니다.
 
 ## 사용법
 
@@ -65,6 +69,33 @@ Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 
   실수로 다시 올라와 되살아나지 않도록 별도로 보여 주고 **기본 체크 해제**합니다.
   (체크해서 올려도 서버가 거절합니다.)
 
+### 6) 로컬 스캔 캐시 (`scan_cache.db`)
+
+스캔 결과를 PC의 SQLite 파일 **`%APPDATA%\MyAgentUploader\scan_cache.db`** 에 저장합니다.
+
+- 파일별로 **경로 + 크기(size) + 수정시각(mtime) → `sha256`**, 마지막 분류·서버 상태를 기억합니다.
+- **앱을 다시 켜면** 직전 스캔 폴더의 캐시된 목록을 바로 복원해 보여 줍니다 (스캔 상태 줄에 복원된 항목 수 · 마지막 스캔 시각).
+- 다시 **🔍 스캔 시작** 을 누르면 `path + size + mtime` 이 바뀌지 않은 파일은 `sha256` 을 다시 계산하지 않고 캐시를 재사용합니다.
+  **새 파일 · 변경된 파일만** 해시합니다 (진행 문구에 `캐시 재사용 N개 · 새로 계산 M개` 표시).
+  삭제·이동된 파일(현재 스캔에 없는 경로)은 캐시에서 정리됩니다. 서버 대조(`check-hashes`)는 매번 새로 합니다.
+- **업로드 완료** 시 캐시의 해당 파일을 즉시 '삭제 가능'으로, **외장하드 삭제 완료** 시 캐시에서 즉시 제거합니다.
+- 작은 버튼: **🧹 캐시 지우고 다시 스캔** (캐시를 비우고 모든 파일 sha256 새로 계산) · **캐시 비우기** (목록과 캐시를 비움).
+- 캐시 파일을 못 열어도 앱은 캐시 없이 정상 동작합니다 (`캐시 비어 있음` 대신 안내 문구 표시).
+
+### 7) 버전 표시 · 자동 업데이트
+
+- 현재 버전(`version.py` 의 `APP_VERSION`)을 **창 제목**과 **상단 헤더 라벨**(`v1.1.0`)에 표시합니다.
+- 최신 버전 소스는 공개 **GitHub Releases API** 입니다 (토큰 불필요):
+  `https://api.github.com/repos/boyinblue/myAgent/releases/latest`
+  — 릴리스 자산 `MyAgentUploader.exe` 와, 있으면 `latest.json`(`{"version", "sha256", "size", "notes"}`)을 읽습니다.
+  (`latest.json` 이 없으면 자산의 `digest` 필드에서 sha256 을 읽습니다.)
+- **앱 시작 시** 백그라운드로 확인하고(네트워크 오류·릴리스 없음은 조용히 무시), **🔄 업데이트 확인** 버튼으로도 확인합니다.
+- 새 버전이 있으면 `새 버전 vX.Y.Z가 있습니다. 지금 업데이트할까요?` 확인 팝업 → 승인 시
+  1) `.exe` 를 임시 폴더(`%APPDATA%\MyAgentUploader\update`)로 내려받고
+  2) `sha256` 을 검증한 뒤 (제공된 경우)
+  3) 작은 `.bat` 도우미(`apply_update.bat`)로 현재 프로세스(PID) 종료를 기다렸다가 기존 `.exe` 를 교체하고 새 `.exe` 를 다시 실행합니다.
+- **PyInstaller `--onefile` 실행 파일일 때만** 교체합니다. 소스 실행(`python myagent_uploader.py`)에서는 안내만 표시합니다.
+
 ## ⚠ 안전 안내
 
 - **스캔하자마자 자동으로 지우는 일은 없습니다.** 목록 표시 → 사용자가 체크 → 확인 대화상자 → 삭제 순서입니다.
@@ -77,8 +108,8 @@ Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 
 ## 개발
 
 ```bash
-# 로직 테스트 (GUI 없이 — 스캔·해시·분류·삭제 전 안전 검증·mock 서버 API·설정 저장)
-python3 -m unittest discover -s pc-photo-uploader/tests -p test_scanner.py -v
+# 전체 로직 테스트 (GUI 없이 — 스캔·해시·분류·삭제 안전 검증·mock 서버 API·설정 저장·스캔 캐시·업데이트)
+python3 -m unittest discover -s pc-photo-uploader/tests -p "test_*.py" -v
 
 # 단일 exe 빌드 (Windows)
 pip install pyinstaller
@@ -87,17 +118,33 @@ pyinstaller --onefile --windowed --name MyAgentUploader --clean --noconfirm myag
 # → dist/MyAgentUploader.exe
 ```
 
-GitHub Actions `.github/workflows/build-pc-uploader.yml` 이 `windows-latest` 에서 테스트 → PyInstaller 빌드 → 아티팩트
+GitHub Actions `.github/workflows/build-pc-uploader-2.yml` 이 `windows-latest` 에서 테스트 → PyInstaller 빌드 → 아티팩트
 `MyAgentUploader-exe` 업로드를 자동으로 합니다 (`pc-photo-uploader/**` 푸시 시 또는 수동 실행).
+
+### 새 버전 내보내기 (릴리스)
+
+1. `pc-photo-uploader/version.py` 의 `APP_VERSION` 을 올립니다 (예: `1.1.0` → `1.2.0`).
+2. 커밋·푸시하면 `PC 업로더 앱 빌드` 워크플로가 테스트·빌드를 돌고 아티팩트 `MyAgentUploader-exe` 를 만듭니다.
+3. 아티팩트의 `MyAgentUploader.exe` 를 GitHub **Release** 태그 `vX.Y.Z` 에 자산으로 올립니다.
+   함께 `latest.json` 을 올리면 좋습니다:
+   `{"version": "X.Y.Z", "sha256": "<exe의 sha256>", "size": <바이트>, "notes": "변경 내용"}`
+4. 게시(publish)하면 이전 버전 앱의 시작 시 확인·🔄 업데이트 확인에서 새 버전을 찾습니다.
 
 ### 파일 구성
 
 | 파일 | 역할 |
 |---|---|
 | `myagent_uploader.py` | 진입점 (`MyAgentUploader.exe` 로 빌드되는 스크립트) |
-| `gui.py` | tkinter 한국어 GUI (연결 설정 · 스캔 · 3개 목록 탭 · 업로드/삭제 진행률) |
+| `version.py` | 버전 단일 진실 공급원 (`APP_VERSION`, `window_title()`, 릴리스 저장소/자산 이름) |
+| `gui.py` | tkinter 한국어 GUI (버전 헤더 · 연결 설정 · 스캔/캐시 · 3개 목록 탭 · 업로드/삭제 진행률 · 업데이트 확인) |
 | `scanner.py` | 재귀 스캔 · sha256 · 3분류 · 삭제 전 안전 검증 (순수 로직) |
+| `scan_cache.py` | SQLite 로컬 스캔 캐시 (`path+size+mtime` → sha256 · 마지막 분류/서버 상태, 복원·재사용·정리) |
+| `updater.py` | GitHub Releases 확인 · SHA-256 검증 다운로드 · `.bat` 교체 스크립트 |
 | `api_client.py` | `ping` · `check-hashes` · `upload` · `pairing/exchange` (Bearer 기기 토큰, 표준 라이브러리) |
 | `deleter.py` | 휴지통 이동(`SHFileOperationW` FOF_ALLOWUNDO / send2trash) · 영구 삭제 |
 | `settings_store.py` | 로컬 설정 파일 읽기/쓰기 (`%APPDATA%\MyAgentUploader\config.json`) |
 | `tests/test_scanner.py` | 로직 단위 테스트 (mock HTTP 서버 포함) |
+| `tests/test_gui_checked_sets.py` | GUI 체크 집합(전체 선택/해제·토글) 회귀 테스트 |
+| `tests/test_scan_cache.py` | 스캔 캐시 저장·복원·변경 감지·삭제 정리·상태 갱신 테스트 |
+| `tests/test_updater.py` | 버전 비교 · 릴리스 응답 해석 · 업데이트 확인 · 다운로드 검증 · `.bat` 테스트 |
+| `tests/test_gui_cache_update.py` | GUI 버전 표시 · 캐시 복원/갱신 · 업데이트 확인 대화 흐름 테스트 |

@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import queue
 import threading
+import time
 import traceback
 from datetime import datetime
 from pathlib import Path
@@ -23,12 +24,15 @@ from tkinter import filedialog, font as tkfont, messagebox, simpledialog, ttk
 
 import api_client
 import deleter
+import scan_cache
 import scanner
 import settings_store
+import updater
 from scanner import (CATEGORY_DELETE, CATEGORY_DELETED, CATEGORY_ERROR, CATEGORY_UPLOAD,
                      CancelledError as ScanCancelledError, ScannedFile)
+from version import APP_VERSION, window_title
 
-APP_TITLE = "MyAgent 사진 업로더"
+APP_TITLE = window_title()   # 'MyAgent 사진 업로더 v1.1.0' — 창 제목과 헤더에 함께 표시
 COLOR_OK = "#15803d"
 COLOR_ERR = "#dc2626"
 COLOR_MUTED = "#6b7280"
@@ -77,13 +81,18 @@ class UploaderApp:
         self.upload_checked = set()
         self.delete_checked = set()
         self.deleted_checked = set()
+        self.cache_path = (Path(config_path).with_name(scan_cache.CACHE_FILENAME) if config_path
+                           else scan_cache.default_cache_path())
+        self.cache = self._open_cache()
+        self._update_checking = False
         self._ui_queue = queue.Queue()   # 작업 스레드 → 화면 갱신 (Tk 위젯은 메인 스레드에서만 다룹니다)
         self._build_ui()
         self._apply_settings()
         self._update_counts()
+        self._restore_cached_scan()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._poll_ui()
-
+        self.root.after(900, self.auto_check_update)   # 시작할 때 백그라운드로 최신 버전 확인 (실패는 조용히 무시)
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
         self.root.title(APP_TITLE)
@@ -96,9 +105,23 @@ class UploaderApp:
         except tk.TclError:
             family = "TkDefaultFont"
         style.configure("Head.TLabel", font=(family, 10, "bold"))
+        style.configure("Title.TLabel", font=(family, 14, "bold"))
+        style.configure("Version.TLabel", font=(family, 10, "bold"), foreground="#2563eb")
+        style.configure("Small.TButton", padding=(4, 1))
 
         outer = ttk.Frame(self.root, padding=10)
         outer.pack(fill="both", expand=True)
+
+        # ---- 0. 헤더 (앱 이름 · 현재 버전 · 업데이트 확인) ----
+        header = ttk.Frame(outer)
+        header.pack(fill="x", pady=(0, 8))
+        ttk.Label(header, text="MyAgent 사진 업로더", style="Title.TLabel").pack(side="left")
+        self.version_label = ttk.Label(header, text=f"v{APP_VERSION}", style="Version.TLabel")
+        self.version_label.pack(side="left", padx=(8, 0))
+        self.update_status_var = tk.StringVar(value="")
+        ttk.Label(header, textvariable=self.update_status_var, style="Hint.TLabel").pack(side="left", padx=(12, 0))
+        self.update_btn = ttk.Button(header, text="🔄 업데이트 확인", command=self.manual_check_update)
+        self.update_btn.pack(side="right")
 
         # ---- 1. 서버 연결 ----
         conn = ttk.LabelFrame(outer, text="1. 서버 연결", padding=8)
@@ -158,6 +181,16 @@ class UploaderApp:
         ttk.Label(scan, textvariable=self.scan_status_var, style="Hint.TLabel").pack(fill="x", pady=(4, 0))
         self.summary_var = tk.StringVar(value="")
         ttk.Label(scan, textvariable=self.summary_var, style="Head.TLabel").pack(fill="x", pady=(4, 0))
+        crow = ttk.Frame(scan)
+        crow.pack(fill="x", pady=(6, 0))
+        self.cache_info_var = tk.StringVar(value="")
+        ttk.Label(crow, textvariable=self.cache_info_var, style="Hint.TLabel").pack(side="left")
+        self.cache_clear_scan_btn = ttk.Button(crow, text="🧹 캐시 지우고 다시 스캔", style="Small.TButton",
+                                               command=self.clear_cache_and_rescan)
+        self.cache_clear_scan_btn.pack(side="right")
+        self.cache_clear_btn = ttk.Button(crow, text="캐시 비우기", style="Small.TButton", command=self.clear_cache)
+        self.cache_clear_btn.pack(side="right", padx=(0, 6))
+        self._refresh_cache_info()
 
         # ---- 3. 목록 (탭 3개) ----
         self.notebook = ttk.Notebook(outer)
@@ -285,6 +318,119 @@ class UploaderApp:
             verify_tls=not bool(self.allow_self_signed_var.get()),
             timeout=timeout)
 
+    # ------------------------------------------------------- 로컬 스캔 캐시
+    def _open_cache(self):
+        """SQLite 스캔 캐시 (`%APPDATA%/MyAgentUploader/scan_cache.db`). 실패하면 캐시 없이 동작합니다."""
+        try:
+            return scan_cache.ScanCache(self.cache_path)
+        except Exception:   # noqa: BLE001 — 캐시를 못 열어도 앱은 정상 동작
+            return None
+
+    def _cache_load_root(self, folder):
+        cache = getattr(self, "cache", None)
+        if cache is None:
+            return {}
+        try:
+            return cache.load_root(folder)
+        except Exception:   # noqa: BLE001
+            return {}
+
+    def _cache_save_scan(self, folder, files, scanned_at=None):
+        cache = getattr(self, "cache", None)
+        if cache is None:
+            return
+        try:
+            cache.save_scan(folder, files, scanned_at=scanned_at)
+        except Exception:   # noqa: BLE001
+            pass
+
+    def _cache_mark_uploaded(self, hashes):
+        cache = getattr(self, "cache", None)
+        if cache is None or not hashes:
+            return
+        try:
+            cache.mark_uploaded(hashes)
+        except Exception:   # noqa: BLE001
+            pass
+
+    def _cache_remove_paths(self, paths):
+        cache = getattr(self, "cache", None)
+        if cache is None or not paths:
+            return
+        try:
+            cache.remove_paths(paths)
+        except Exception:   # noqa: BLE001
+            pass
+
+    def _clear_cache_data(self):
+        cache = getattr(self, "cache", None)
+        if cache is None:
+            return
+        try:
+            cache.clear()
+        except Exception:   # noqa: BLE001
+            pass
+
+    def _refresh_cache_info(self):
+        if not hasattr(self, "cache_info_var"):
+            return
+        cache = getattr(self, "cache", None)
+        if cache is None:
+            self.cache_info_var.set("로컬 캐시를 사용할 수 없습니다")
+            return
+        try:
+            st = cache.stats()
+        except Exception:   # noqa: BLE001
+            self.cache_info_var.set("로컬 캐시 상태를 읽지 못했습니다")
+            return
+        if not st.get("count"):
+            self.cache_info_var.set("캐시 비어 있음")
+        else:
+            self.cache_info_var.set(f"캐시 {int(st['count']):,}개 · 마지막 스캔 {st.get('last_scan_at') or '-'}")
+
+    def _restore_cached_scan(self):
+        """앱을 다시 켜면 직전 스캔 폴더의 캐시된 목록을 바로 복원해 보여 줍니다."""
+        cache = getattr(self, "cache", None)
+        restored = None
+        if cache is not None:
+            try:
+                restored = cache.restore_last()
+            except Exception:   # noqa: BLE001
+                restored = None
+        if restored is None or not restored.files:
+            self._refresh_cache_info()
+            return False
+        self.scan_root = Path(restored.root) if restored.root else None
+        self.files = list(restored.files)
+        self._by_path = {str(f.path): f for f in self.files}
+        self.uploaded_hashes = set(restored.uploaded_hashes)
+        self.deleted_hashes = set(restored.deleted_hashes)
+        groups = scanner.split_by_category(self.files)
+        self._replace_checked(self.upload_checked, (str(f.path) for f in groups[CATEGORY_UPLOAD]))
+        self._replace_checked(self.delete_checked, ())
+        self._replace_checked(self.deleted_checked, ())
+        self._render_trees()
+        when = restored.last_scan_at or "-"
+        missing = ""
+        if self.scan_root is not None and not self.scan_root.is_dir():
+            missing = f" · 폴더를 찾을 수 없습니다 ({self.scan_root})"
+        self._update_progress(100, f"캐시에서 복원 — {len(self.files):,}개 · 마지막 스캔 {when}{missing}")
+        self._refresh_cache_info()
+        return True
+
+    def clear_cache(self):
+        """캐시를 비우고 목록도 지웁니다 — 다음 스캔은 모든 파일을 새로 해시합니다."""
+        if self.busy:
+            return
+        self._clear_cache_data()
+        self._reset_lists()
+        self._update_progress(0, "로컬 스캔 캐시를 비웠습니다. 다음 스캔은 모든 파일의 sha256 을 새로 계산합니다.")
+        self._refresh_cache_info()
+
+    def clear_cache_and_rescan(self):
+        """캐시를 비우고 바로 다시 스캔합니다 (모든 파일 새로 계산)."""
+        self.start_scan(clear_cache=True)
+
     # -------------------------------------------------------- 스레드 → UI
     def _post(self, fn, *args, **kwargs):
         """작업 스레드에서 화면 갱신을 예약합니다 (실제 위젯 갱신은 메인 스레드의 _poll_ui 가 꺼내 실행)."""
@@ -311,7 +457,8 @@ class UploaderApp:
         self.busy = bool(on)
         state = "disabled" if on else "normal"
         for name in ("scan_btn", "test_btn", "pair_btn", "save_btn", "folder_btn",
-                     "upload_btn", "delete_btn", "deleted_upload_btn"):
+                     "upload_btn", "delete_btn", "deleted_upload_btn",
+                     "cache_clear_btn", "cache_clear_scan_btn", "update_btn"):
             btn = getattr(self, name, None)
             if btn is not None:
                 try:
@@ -544,7 +691,7 @@ class UploaderApp:
         if folder:
             self.folder_var.set(folder)
 
-    def start_scan(self):
+    def start_scan(self, clear_cache=False):
         if self.busy:
             return
         folder = self.folder_var.get().strip()
@@ -555,10 +702,13 @@ class UploaderApp:
             messagebox.showwarning(APP_TITLE, "기기 토큰이 없습니다. 토큰을 입력하거나 '페어링 코드로 연결'을 눌러 주세요.",
                                    parent=self.root)
             return
+        if clear_cache:
+            self._clear_cache_data()
         self.save_settings_from_ui(silent=True)
         self._reset_lists()
         self.scan_root = Path(folder)
-        self._update_progress(0, "스캔을 시작합니다…")
+        start_text = "스캔을 시작합니다…" + (" (캐시를 비우고 모든 파일을 새로 계산)" if clear_cache else "")
+        self._update_progress(0, start_text)
         self._start_worker(self._scan_worker, folder)
 
     def _scan_worker(self, folder):
@@ -568,17 +718,26 @@ class UploaderApp:
                 folder, cancel=self.cancel_event.is_set,
                 progress=lambda n, path: self._post(self._update_progress, 0, f"사진·동영상 파일 찾는 중… {n:,}개") if n % 50 == 0 else None)
             if not files:
+                self._cache_save_scan(folder, [], scanned_at=time.time())
                 self._post(self._scan_empty)
                 return
             total = len(files)
+            # path + size + mtime 이 그대로인 파일은 캐시의 sha256 을 재사용하고 새 파일·변경 파일만 해시합니다
+            cached = self._cache_load_root(folder)
+            reused, to_hash = scan_cache.apply_cached_hashes(files, cached)
+            if to_hash:
+                self._post(self._update_progress, 0.5,
+                           f"사진·동영상 {total:,}개 — 새 파일·변경 파일 {len(to_hash):,}개만 sha256 계산합니다 (캐시 재사용 {reused:,}개)")
 
-            def hash_progress(i, n, item):
-                if i == n or i % 5 == 1:
-                    self._post(self._update_progress, 70.0 * i / max(1, n),
-                               f"sha256 계산 중… {i:,}/{n:,} · {item.name}")
+                def hash_progress(i, n, item):
+                    if i == n or i % 5 == 1:
+                        self._post(self._update_progress, 70.0 * i / max(1, n),
+                                   f"sha256 계산 중 (새·변경 파일)… {i:,}/{n:,} · {item.name}")
 
-            self._post(self._update_progress, 0.5, f"사진·동영상 {total:,}개 — sha256 계산을 시작합니다…")
-            scanner.hash_files(files, progress=hash_progress, cancel=self.cancel_event.is_set)
+                scanner.hash_files(to_hash, progress=hash_progress, cancel=self.cancel_event.is_set)
+            else:
+                self._post(self._update_progress, 35.0,
+                           f"사진·동영상 {total:,}개 — 모두 캐시에서 sha256 을 재사용했습니다 ({reused:,}개)")
             hashes = [f.sha256 for f in files if f.sha256]
             self._post(self._update_progress, 70.0, f"서버에 이미 있는지 확인하는 중… ({len(hashes):,}개)")
             client = self._make_client(timeout=60)
@@ -591,7 +750,11 @@ class UploaderApp:
             self.files = files
             self.uploaded_hashes = set(uploaded)
             self.deleted_hashes = set(deleted)
-            self._post(self._scan_finished)
+            scanner.classify_files(self.files, self.uploaded_hashes, self.deleted_hashes)
+            scanned_at = time.time()
+            self._cache_save_scan(folder, self.files, scanned_at=scanned_at)
+            self._post(self._scan_finished, {"reused": reused, "hashed": len(to_hash), "total": total,
+                                              "scanned_at": scanned_at})
         except (ScanCancelledError, api_client.CancelledError):
             self._post(self._work_cancelled, "스캔을 취소했습니다.")
         except api_client.ApiError as exc:
@@ -602,8 +765,9 @@ class UploaderApp:
     def _scan_empty(self):
         self._update_progress(100, "이 폴더에는 사진·동영상 파일이 없습니다.")
         self._set_busy(False)
+        self._refresh_cache_info()
 
-    def _scan_finished(self):
+    def _scan_finished(self, scan_meta=None):
         self._by_path = {str(f.path): f for f in self.files}
         scanner.classify_files(self.files, self.uploaded_hashes, self.deleted_hashes)
         groups = scanner.split_by_category(self.files)
@@ -611,8 +775,13 @@ class UploaderApp:
         self._replace_checked(self.delete_checked, ())          # 삭제는 기본 체크 해제 — 사용자가 직접 고른 것만
         self._replace_checked(self.deleted_checked, ())         # 서버에서 지운 사진도 기본 체크 해제
         self._render_trees()
-        self._update_progress(100, f"완료 — 사진·동영상 {len(self.files):,}개를 서버와 대조했습니다.")
+        message = f"완료 — 사진·동영상 {len(self.files):,}개를 서버와 대조했습니다."
+        if isinstance(scan_meta, dict):
+            message += (f" (캐시 재사용 {int(scan_meta.get('reused') or 0):,}개 · "
+                        f"새로 계산 {int(scan_meta.get('hashed') or 0):,}개)")
+        self._update_progress(100, message)
         self._set_busy(False)
+        self._refresh_cache_info()
 
     def _work_cancelled(self, message):
         self._update_progress(0, message)
@@ -689,6 +858,7 @@ class UploaderApp:
 
     def _upload_finished(self, summary, errors, ok_hashes):
         self.uploaded_hashes |= set(ok_hashes or ())
+        self._cache_mark_uploaded(ok_hashes)   # 서버에 생긴 사진 → 캐시도 '삭제 가능'으로 즉시 갱신
         if self.files:
             scanner.classify_files(self.files, self.uploaded_hashes, self.deleted_hashes)
             groups = scanner.split_by_category(self.files)
@@ -698,6 +868,7 @@ class UploaderApp:
             self._render_trees()
         self._update_progress(100, "업로드 완료")
         self._set_busy(False)
+        self._refresh_cache_info()
         lines = ["업로드 결과", "",
                  f"신규 저장: {summary['saved']:,}장",
                  f"이미 서버에 있음(중복): {summary['duplicate']:,}장",
@@ -787,9 +958,11 @@ class UploaderApp:
             self._by_path = {str(f.path): f for f in self.files}
             for path in removed_paths:
                 self.delete_checked.discard(path)
+            self._cache_remove_paths(removed_paths)   # 외장하드에서 지운 파일 → 캐시에서도 즉시 정리
             self._render_trees()
         self._update_progress(100, "삭제 완료" if deleted_count else "삭제한 파일이 없습니다")
         self._set_busy(False)
+        self._refresh_cache_info()
         action = "영구 삭제" if permanent else "휴지통으로 이동"
         if deleted_count:
             lines = [f"{deleted_count:,}개 파일을 {action}했습니다.", f"줄어든 공간: {fmt_size(deleted_bytes)}"]
@@ -802,6 +975,112 @@ class UploaderApp:
             messagebox.showwarning(APP_TITLE, "\n".join(lines), parent=self.root)
         else:
             messagebox.showinfo(APP_TITLE, "\n".join(lines), parent=self.root)
+
+    # ------------------------------------------------------------ 자동 업데이트
+    def auto_check_update(self):
+        """앱 시작 시 백그라운드로 최신 버전을 확인합니다 (실패는 조용히 무시)."""
+        self._start_update_check(manual=False)
+
+    def manual_check_update(self):
+        """'🔄 업데이트 확인' 버튼 — 결과를 상태 라벨과 대화상자로 알려 줍니다."""
+        self._start_update_check(manual=True)
+
+    def _start_update_check(self, manual):
+        if getattr(self, "_update_checking", False):
+            if manual:
+                self.update_status_var.set("업데이트 확인 중…")
+            return
+        self._update_checking = True
+        self.update_status_var.set("업데이트 확인 중…" if manual else "")
+
+        def work():
+            try:
+                result = updater.check_for_update(APP_VERSION)
+            except Exception as exc:   # noqa: BLE001 — 확인 실패로 앱이 멈추지 않습니다
+                result = updater.UpdateCheck(updater.STATUS_ERROR, APP_VERSION, None,
+                                             f"{type(exc).__name__}: {exc}")
+            self._post(self._update_check_done, result, manual)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _update_check_done(self, result, manual=False):
+        self._update_checking = False
+        if result.status == updater.STATUS_UPDATE_AVAILABLE and result.release is not None:
+            self.update_status_var.set(f"새 버전 v{result.release.version} 있음")
+            if self.busy:
+                if manual:
+                    messagebox.showinfo(APP_TITLE,
+                                        f"새 버전 v{result.release.version}이(가) 있습니다.\n"
+                                        "진행 중인 작업이 끝난 뒤 '🔄 업데이트 확인'을 다시 눌러 주세요.",
+                                        parent=self.root)
+                return
+            self._prompt_update(result.release)
+        elif result.status == updater.STATUS_UP_TO_DATE:
+            self.update_status_var.set("" if not manual else f"최신 버전 v{APP_VERSION}")
+            if manual:
+                messagebox.showinfo(APP_TITLE, f"현재 최신 버전입니다 (v{APP_VERSION}).", parent=self.root)
+        else:
+            self.update_status_var.set("" if not manual else "업데이트 확인 실패")
+            if manual:
+                messagebox.showwarning(APP_TITLE,
+                                       f"업데이트를 확인하지 못했습니다.\n{result.error or '알 수 없는 오류'}",
+                                       parent=self.root)
+
+    def _prompt_update(self, release):
+        notes = (release.notes or "").strip()
+        if len(notes) > 500:
+            notes = notes[:500] + "…"
+        if not updater.is_frozen():
+            messagebox.showinfo(
+                APP_TITLE,
+                f"새 버전 v{release.version}이(가) 있습니다 (현재 v{APP_VERSION}).\n\n"
+                "소스 실행 중에는 자동 교체를 할 수 없습니다.\n"
+                "빌드된 MyAgentUploader.exe 에서만 자동 업데이트가 적용됩니다.\n\n"
+                f"릴리스 페이지: {release.page_url}", parent=self.root)
+            return
+        message = (f"새 버전 v{release.version}이(가) 있습니다. 지금 업데이트할까요?\n\n"
+                   f"현재 버전: v{APP_VERSION} → 새 버전: v{release.version}")
+        if release.size:
+            message += f" ({fmt_size(release.size)})"
+        if notes:
+            message += f"\n\n[변경 내용]\n{notes}"
+        message += "\n\n내려받은 뒤 앱을 닫고 새 버전으로 다시 시작합니다."
+        if not messagebox.askyesno("업데이트", message, parent=self.root):
+            return
+        self._update_progress(0, f"v{release.version} 내려받는 중…")
+        self._start_worker(self._update_worker, release)
+
+    def _update_worker(self, release):
+        try:
+            def dl_progress(done, total):
+                self._post(self._update_progress, 100.0 * done / max(1, total),
+                           f"업데이트 내려받는 중… {fmt_size(done)}/{fmt_size(total)}")
+
+            new_exe = updater.download_update(release, progress=dl_progress, cancel=self.cancel_event.is_set)
+            bat = updater.write_update_script(new_exe, updater.current_executable(), pid=os.getpid())
+            self._post(self._update_ready, release, new_exe, bat)
+        except updater.UpdateCancelled:
+            self._post(self._work_cancelled, "업데이트를 취소했습니다.")
+        except Exception as exc:   # noqa: BLE001
+            self._post(self._work_failed, f"업데이트에 실패했습니다: {exc}")
+
+    def _update_ready(self, release, new_exe, bat_path):
+        self._set_busy(False)
+        self._update_progress(100, f"v{release.version} 내려받았습니다. 앱을 닫고 새 버전으로 다시 시작합니다.")
+        messagebox.showinfo("업데이트",
+                            f"새 버전 v{release.version}을(를) 내려받았습니다.\n"
+                            "확인을 누르면 앱을 닫고 새 버전으로 다시 시작합니다.", parent=self.root)
+        try:
+            updater.launch_update_script(bat_path)
+        except Exception as exc:   # noqa: BLE001
+            messagebox.showwarning(APP_TITLE,
+                                   f"업데이트 스크립트를 실행하지 못했습니다: {exc}\n\n내려받은 파일: {new_exe}",
+                                   parent=self.root)
+            return
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
 
     # --------------------------------------------------------------- 종료
     def _on_close(self):
