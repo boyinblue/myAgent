@@ -5,6 +5,8 @@
 디스크로 마운트되어 있을 때만 실행하므로, 디스크가 빠져 있어도 빈 폴더를 원본으로 삼거나 SD카드 루트에 쓰지 않습니다.
 
 원본에서 지우거나 바꾼 파일은 바로 없애지 않고 Backup 디스크의 .backup_deleted/<시각>/ 에 30일 보관합니다.
+2차 백업까지 성공하면 이 보관분을 여유가 많은 2차 디스크로 넘겨 Backup 디스크의 공간을 비웁니다.
+원본에서 폴더 이름을 바꾸거나 파일을 옮긴 것은 지우고 다시 복사하지 않고, 대상에서도 위치만 바꿉니다.
 한 번에 너무 많이 지워지거나 공간이 모자라면 아무것도 바꾸지 않고 멈춥니다.
 
 photo_index.backup2 (MyPassport)가 있으면 위 백업이 성공한 뒤 Backup 디스크를 그 디스크의 myAgent_backup/ 폴더로
@@ -158,6 +160,72 @@ def prune(dst, now):
             say(f"[-] 보관 기간({KEEP_DAYS}일)이 지난 삭제분 정리: {path.name}")
 
 
+def find_moves(src, dst, plan):
+    """원본에서 위치만 바뀐 파일의 (대상의 지금 위치, 새 위치) 목록.
+    지워질 파일과 새로 복사할 파일 중 이름·크기·수정 시각이 모두 같고, 그런 짝이 하나뿐인 것만 고릅니다."""
+    def index(root, names):
+        found = {}
+        for rel in names:
+            path = Path(root, rel)
+            try:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                st = path.stat()
+            except OSError:
+                continue
+            found.setdefault((path.name, st.st_size, int(st.st_mtime)), []).append(rel)
+        return found
+
+    old = index(dst, plan["deleted"])
+    new = index(src, plan["copied"]) if old else {}
+    return [(old[key][0], rels[0]) for key, rels in new.items() if len(rels) == 1 and len(old.get(key, ())) == 1]
+
+
+def apply_moves(dst, moves):
+    """대상 안에서 이름만 바꿉니다. 새 위치에 이미 뭔가 있거나 옮기지 못하면 그대로 두고 rsync 에 맡깁니다."""
+    moved = 0
+    for old, new in moves:
+        target = dst / new
+        try:
+            if os.path.lexists(target):
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(dst / old, target)
+            moved += 1
+        except OSError:
+            continue
+    return moved
+
+
+def offload_deleted(src, dst):
+    """1차 디스크의 삭제 보관분을 2차 디스크의 같은 보관함으로 옮깁니다. 넘기지 못한 파일은 1차에 그대로 남습니다.
+    2차에도 같은 파일이 보관돼 있으면 하드 링크로 이어 붙여 공간을 더 쓰지 않습니다. 보관 기간은 2차에서 이어집니다."""
+    def stamps(root):
+        folder = root / DELETED_DIR
+        return sorted(p for p in (folder.iterdir() if folder.is_dir() else [])
+                      if re.fullmatch(r"\d{8}-\d{6}", p.name) and p.is_dir() and not p.is_symlink())
+
+    for path in stamps(src):
+        size = sum(f.lstat().st_size for f in path.rglob("*") if not f.is_dir())
+        if shutil.disk_usage(dst).free < size + RESERVE:
+            say(f"[!] 2차 디스크 공간이 모자라 삭제 보관분을 옮기지 않았습니다: {path.name}")
+            return
+        target = dst / DELETED_DIR / path.name
+        links = [f"--link-dest={p}" for p in stamps(dst) if p != target][-5:]
+        target.mkdir(parents=True, exist_ok=True)
+        r = subprocess.run(["rsync", "-a", "--remove-source-files", *links, f"{path}/", f"{target}/"],
+                           capture_output=True, text=True, errors="replace")
+        if r.returncode:
+            say(f"[!] 삭제 보관분을 다 옮기지 못했습니다 (rsync 코드 {r.returncode}): {path.name}")
+            return
+        for base, _, _ in os.walk(path, topdown=False):
+            try:
+                os.rmdir(base)   # 비어 있을 때만 지워짐
+            except OSError:
+                pass
+        say(f"[+] 삭제 보관분을 2차 디스크로 옮김: {path.name} ({size / 1e6:,.1f}MB)")
+
+
 def backup(src, dst, dry_run=False, force=False, now=None):
     now = now or datetime.now()
     skipped = unreadable_dirs(src)
@@ -166,11 +234,18 @@ def backup(src, dst, dry_run=False, force=False, now=None):
     excludes = EXCLUDES + [re.sub(r"([\\*?\[])", r"\\\1", rel) if re.search(r"[*?\[]", rel) else rel for rel in skipped]
 
     plan = rsync(src, dst, excludes, "--dry-run")
-    say(f"[*] {src} → {dst}: 복사 {len(plan['copied']):,}개 ({plan['bytes'] / 1e6:,.1f}MB), 삭제 반영 {len(plan['deleted']):,}개")
+    moves = find_moves(src, dst, plan)
+    if moves and dry_run:
+        say(f"[*] {dst}: 이 중 위치만 바뀐 {len(moves):,}개는 복사하지 않고 옮깁니다")
+    elif moves:
+        say(f"[*] {dst}: 위치만 바뀐 {apply_moves(dst, moves):,}개를 새 위치로 옮김")
+        plan = rsync(src, dst, excludes, "--dry-run")
+    removed = [x for x in plan["deleted"] if not x.endswith("/")]   # 빈 폴더는 세지 않음
+    say(f"[*] {src} → {dst}: 복사 {len(plan['copied']):,}개 ({plan['bytes'] / 1e6:,.1f}MB), 삭제 반영 {len(removed):,}개")
     if dry_run:
         return plan
-    if len(plan["deleted"]) > MAX_DELETE and not force:
-        raise BackupError(f"지워질 항목이 {len(plan['deleted']):,}개로 너무 많아 멈췄습니다. "
+    if len(removed) > MAX_DELETE and not force:
+        raise BackupError(f"지워질 파일이 {len(removed):,}개로 너무 많아 멈췄습니다. "
                           "맞다면 tools/disk_backup.py --force 로 실행하세요")
     if shutil.disk_usage(dst).free < plan["bytes"] + RESERVE:
         raise BackupError(f"백업 디스크({dst}) 공간이 모자랍니다 (필요 {plan['bytes'] / 1e9:.1f}GB + 여유 1GB)")
@@ -209,6 +284,7 @@ def run_second(force=False):
         src, dst = load_second()
         dst.mkdir(exist_ok=True)
         done = backup(src, dst, force=force)
+        offload_deleted(src, dst)
         finished = now_text()
         write_second(state="done", started_at=started, finished_at=finished, last_ok=finished, bytes=done["bytes"],
                      copied=len(done["copied"]), deleted=len(done["deleted"]), free=shutil.disk_usage(dst).free)

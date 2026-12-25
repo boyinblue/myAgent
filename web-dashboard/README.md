@@ -112,7 +112,8 @@ SSD 용량 막대는 90%부터 노란색, 95%부터 빨간색입니다. Health C
 
 `tools/disk_backup.py`가 Data 디스크를 Backup 디스크(`config.json`의 `photo_index.backup`)로 매일 05:30에 복사합니다
 (`myagent-disk-backup.timer`, 로그 `logs/disk_backup.log`). 두 디스크의 UUID가 설정과 맞게 마운트되어 있을 때만 실행합니다.
-Data에서 지우거나 바꾼 파일은 Backup 디스크의 `.backup_deleted/<시각>/`에 30일 보관합니다. 한 번에 2,000개 넘게 지워지거나
+Data에서 폴더 이름을 바꾸거나 옮긴 파일은 다시 복사하지 않고 Backup 디스크에서도 위치만 바꿉니다(이름·크기·수정 시각이 같고 짝이 하나뿐일 때).
+지우거나 바꾼 파일은 Backup 디스크의 `.backup_deleted/<시각>/`에 30일 보관하며, 2차 백업까지 성공하면 이 보관분을 2차 디스크로 넘겨 공간을 비웁니다. 한 번에 2,000개 넘게 지워지거나
 공간이 모자라면 멈추고 텔레그램으로 알립니다. 확인만 하려면 `--dry-run`, 많은 삭제가 맞다면 `--force`를 붙여 실행하세요.
 
 `photo_index.backup2`(MyPassport)를 설정하면 위 백업이 성공한 뒤 Backup 디스크를 그 디스크의 `myAgent_backup/`으로 한 번 더

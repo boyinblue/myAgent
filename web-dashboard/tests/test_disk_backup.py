@@ -4,7 +4,7 @@ import shutil
 import sys
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -50,6 +50,40 @@ class DiskBackupTest(unittest.TestCase):
             self.assertTrue((self.dst / "사진 1.jpg").exists())
             db.backup(self.src, self.dst, force=True)
         self.assertFalse((self.dst / "사진 1.jpg").exists())
+
+    def test_renamed_folder_is_moved_not_copied(self):
+        old = self.src / "17년도(일별정리)"
+        old.mkdir()
+        for i in range(3):
+            (old / f"{i}.jpg").write_text(f"내용{i}")
+        db.backup(self.src, self.dst)
+        inode = (self.dst / "17년도(일별정리)/0.jpg").stat().st_ino
+        old.rename(self.src / "17년도")
+        self.assertEqual(len(db.backup(self.src, self.dst, dry_run=True)["copied"]), 3)
+        self.assertTrue((self.dst / "17년도(일별정리)/0.jpg").exists())   # 확인만 할 때는 옮기지 않음
+        with mock.patch.object(db, "MAX_DELETE", 0):   # 이동은 삭제로 세지 않음
+            done = db.backup(self.src, self.dst)
+        self.assertEqual(done["copied"], [])
+        self.assertEqual((self.dst / "17년도/0.jpg").stat().st_ino, inode)
+        self.assertFalse((self.dst / "17년도(일별정리)").exists())
+
+    def test_ambiguous_or_changed_files_are_not_treated_as_moves(self):
+        import os
+        for folder in ("a", "b"):
+            (self.src / folder).mkdir()
+            (self.src / folder / "x.jpg").write_text(folder)
+            os.utime(self.src / folder / "x.jpg", (1e9, 1e9))   # 이름·크기·시각이 같은 서로 다른 사진 둘
+        (self.src / "c").mkdir()
+        (self.src / "c/y.jpg").write_text("c")
+        db.backup(self.src, self.dst)
+        (self.src / "a").rename(self.src / "a2")
+        (self.src / "b").rename(self.src / "b2")
+        (self.src / "c").rename(self.src / "c2")
+        (self.src / "c2/y.jpg").write_text("바뀐 내용")
+        plan = db.rsync(self.src, self.dst, db.EXCLUDES, "--dry-run")
+        self.assertEqual(db.find_moves(self.src, self.dst, plan), [])
+        db.backup(self.src, self.dst)
+        self.assertEqual([(self.dst / p).read_text() for p in ("a2/x.jpg", "b2/x.jpg", "c2/y.jpg")], ["a", "b", "바뀐 내용"])
 
     def test_no_space_stops(self):
         with mock.patch.object(db, "RESERVE", 10 ** 18), self.assertRaises(db.BackupError):
@@ -118,6 +152,35 @@ class DiskBackupTest(unittest.TestCase):
         self.assertFalse((disk / db.SECOND_DIR / db.DELETED_DIR).exists())
         status = db.read_status()
         self.assertEqual((status["state"], status["second"]["state"]), ("done", "done"))
+
+    def test_deleted_files_move_to_second_disk(self):
+        disk = self._second()
+        kept = self.dst / db.DELETED_DIR
+        stamp = Path((datetime.now() - timedelta(days=2)).strftime(db.STAMP_FORMAT))   # 보관 기간 안
+        db.run()
+        (self.src / "사진 1.jpg").unlink()
+        (kept / stamp / "폴더").mkdir(parents=True)
+        (kept / stamp / "폴더/예전.jpg").write_text("예전")
+        (kept / "메모").mkdir()
+        db.run()
+        second = disk / db.SECOND_DIR / db.DELETED_DIR
+        self.assertEqual([p.name for p in kept.iterdir()], ["메모"])
+        self.assertEqual((second / stamp / "폴더/예전.jpg").read_text(), "예전")
+        copies = list(second.glob("*/사진 1.jpg"))   # 2차가 따로 보관한 같은 파일과는 하드 링크
+        self.assertTrue(copies and all(p.read_text() == "a" for p in copies))
+        self.assertEqual(len({p.stat().st_ino for p in copies}), 1)
+
+    def test_deleted_files_stay_when_second_is_full_or_fails(self):
+        self._second()
+        kept = self.dst / db.DELETED_DIR / "20260301-053000/예전.jpg"
+        kept.parent.mkdir(parents=True)
+        kept.write_text("예전")
+        with mock.patch.object(db, "RESERVE", 10 ** 18):
+            db.offload_deleted(self.dst, self.dst.parent / "second")
+        self.assertTrue(kept.exists())
+        with mock.patch.object(db.subprocess, "run", return_value=mock.Mock(returncode=23)):
+            db.offload_deleted(self.dst, self.dst.parent / "second")
+        self.assertTrue(kept.exists())
 
     def test_second_failure_keeps_first_result(self):
         disk = self._second(state="absent")
