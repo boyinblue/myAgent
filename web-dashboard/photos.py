@@ -3539,6 +3539,38 @@ def api_photo_trash_restore():
         conn.close()
 
 
+@bp.route("/api/photos/trash/purge", methods=["GET", "POST"])
+def api_photo_trash_purge():
+    """휴지통 비우기 (되돌릴 수 없음).
+    GET ?days=N: 버린 지 N일 지난 파일(0 = 전부)의 개수·크기와 cutoff·max_id. 아무것도 지우지 않습니다.
+    POST {cutoff, max_id}: GET 에서 받은 값 그대로. 확인한 뒤에 새로 버린 파일은 지우지 않습니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    if request.method == "GET":
+        days = request.args.get("days", type=int)
+        if days is None or not 0 <= days <= 3650:
+            return jsonify({"error": "days 는 0~3650 이어야 합니다"}), 400
+    else:
+        body = _json_object()
+        cutoff, max_id = body.get("cutoff"), body.get("max_id")
+        if type(max_id) is not int or max_id <= 0 or not isinstance(cutoff, str) or not re.fullmatch(
+                r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00", cutoff):
+            return jsonify({"error": "cutoff, max_id 가 필요합니다"}), 400
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        if request.method == "GET":
+            return jsonify(pix.trash_purge_plan(conn, cfg, days))
+        res = pix.purge_trash(conn, cfg, cutoff, max_id)
+        _invalidate_caches()
+        return jsonify({"success": True, "purged": res["purged"], "bytes": res["bytes"],
+                        "disconnected": res["disconnected"], "failed": len(res["failed"])})
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------- 🗑 사라진 파일 (원본 없음) 현황 · DB 정리 (관리자 전용)
 # 스캔에서 파일이 보이지 않아 photo_files.missing = 1 로 남은 행(활성 정리함 photo_trash 파일은 제외)과, 남은 사본이 하나도 없어
 # 고아가 된 photos 행의 현황을 보여 주고, 관리자가 확인한 뒤 DB 행만 정리합니다 (디스크의 원본 파일은 건드리지 않음).

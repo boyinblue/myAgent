@@ -5199,34 +5199,78 @@ def cmd_trash(conn):
         print(f"- {r['batch']}: {r['n']}개 {(r['bytes'] or 0) / 1e6:.1f}MB (되돌림 {r['restored']}, 완전 삭제 {r['purged']})")
 
 
+def trash_purge_plan(conn, cfg, days):
+    """정리한 지 days 일이 지난(0 이면 전부) 정리함 파일을 완전히 지우면 어떻게 되는지. 아무것도 바꾸지 않습니다.
+
+    count·bytes 는 연결된 매체에서 지울 파일, disconnected 는 매체가 빠져 건너뛸 파일,
+    no_copy 는 같은 내용(sha256)의 사본이 사진 목록에 남아 있지 않은 파일 수입니다.
+    cutoff·max_id 를 purge_trash 에 그대로 주면 확인한 뒤에 새로 버린 파일은 지우지 않습니다."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+    rows = conn.execute(
+        """SELECT t.id, t.media_id, t.size_bytes, NOT EXISTS (
+                      SELECT 1 FROM photos p JOIN photo_files f ON f.photo_id = p.id AND f.missing = 0
+                      WHERE p.sha256 = t.sha256) AS no_copy
+           FROM photo_trash t WHERE t.restored_at IS NULL AND t.purged_at IS NULL AND t.moved_at <= ?""", (cutoff,)).fetchall()
+    roots = _media_roots(conn, cfg, [r["media_id"] for r in rows])
+    ready = [r for r in rows if roots.get(r["media_id"]) is not None]
+    return {"count": len(ready), "bytes": sum(r["size_bytes"] or 0 for r in ready),
+            "no_copy": sum(r["no_copy"] for r in ready), "disconnected": len(rows) - len(ready),
+            "cutoff": cutoff, "max_id": max((r["id"] for r in rows), default=0)}
+
+
+def purge_trash(conn, cfg, cutoff, max_id, chunk=100):
+    """cutoff 까지 버린 정리함 파일(id <= max_id)을 완전히 지웁니다 (되돌릴 수 없음).
+
+    정리함 기록은 purged_at 을 적어 남기므로 지운 사진의 재업로드 차단은 이어집니다. 연결 안 된 매체의 파일과
+    지우지 못한 파일은 정리함에 그대로 둡니다. 반환: {"purged", "bytes", "disconnected", "failed": [(경로, 사유)]}"""
+    active = "restored_at IS NULL AND purged_at IS NULL"
+    rows = conn.execute(f"SELECT id, media_id, batch FROM photo_trash WHERE {active} AND moved_at <= ? AND id <= ? ORDER BY id",
+                        (cutoff, max_id)).fetchall()
+    roots = _media_roots(conn, cfg, [r["media_id"] for r in rows])
+    ready = [r for r in rows if roots.get(r["media_id"]) is not None]
+    purged, size, failed = 0, 0, []
+    for i in range(0, len(ready), chunk):
+        ids = [r["id"] for r in ready[i:i + chunk]]
+
+        def purge_chunk(ids=ids):
+            done, done_bytes, errors = 0, 0, []
+            # 그 사이 되돌린 파일은 빠지도록 쓰기 잠금을 잡고 다시 읽습니다
+            for r in conn.execute(f"SELECT * FROM photo_trash WHERE {active} AND id IN ({','.join('?' * len(ids))})", ids).fetchall():
+                root = roots[r["media_id"]]
+                try:
+                    path = (root / r["trash_rel_path"]).resolve()
+                    if not _inside(root / TRASH_DIR, path):
+                        raise OSError("정리함 밖의 경로")
+                    path.unlink(missing_ok=True)
+                except OSError as exc:
+                    errors.append((r["rel_path"], str(exc)))
+                    continue
+                conn.execute("UPDATE photo_trash SET purged_at = ? WHERE id = ?", (now_iso(), r["id"]))
+                done += 1
+                done_bytes += r["size_bytes"] or 0
+            conn.commit()
+            return done, done_bytes, errors
+
+        done, done_bytes, errors = with_db_retry(conn, purge_chunk, immediate=True)
+        purged += done
+        size += done_bytes
+        failed += errors
+    for root, batch in {(roots[r["media_id"]], r["batch"]) for r in ready}:
+        _remove_empty_dirs(root / TRASH_DIR / batch)
+    return {"purged": purged, "bytes": size, "disconnected": len(rows) - len(ready), "failed": failed}
+
+
 def cmd_purge_trash(conn, cfg, days, yes):
     """정리한 지 days 일이 지난 파일을 정리함에서 완전히 지웁니다 (되돌릴 수 없음)."""
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
-    rows = conn.execute("""SELECT t.*, m.name AS media FROM photo_trash t JOIN media m ON m.id = t.media_id
-                           WHERE t.restored_at IS NULL AND t.purged_at IS NULL AND t.moved_at < ?""", (cutoff,)).fetchall()
-    total = sum(r["size_bytes"] or 0 for r in rows)
-    print(f"[*] {days}일 지난 정리 파일 {len(rows)}개 ({total / 1e6:.1f}MB)")
-    if not rows or not yes:
-        if rows:
+    plan = trash_purge_plan(conn, cfg, days)
+    print(f"[*] {days}일 지난 정리 파일 {plan['count']}개 ({plan['bytes'] / 1e6:.1f}MB), "
+          f"다른 사본이 없는 파일 {plan['no_copy']}개, 연결 안 된 매체 {plan['disconnected']}개")
+    if not plan["count"] or not yes:
+        if plan["count"]:
             print("[i] 실제로 지우려면 --yes 를 붙이세요.")
         return
-    roots = _media_roots(conn, cfg, [r["media_id"] for r in rows])
-    done = 0
-    batches = set()
-    for r in rows:
-        root = roots.get(r["media_id"])
-        if root is None:
-            continue
-        path = (root / r["trash_rel_path"]).resolve()
-        if _inside(root / TRASH_DIR, path) and path.is_file():
-            path.unlink()
-        conn.execute("UPDATE photo_trash SET purged_at = ? WHERE id = ?", (now_iso(), r["id"]))
-        batches.add((root, r["batch"]))
-        done += 1
-    conn.commit()
-    for root, batch in batches:
-        _remove_empty_dirs(root / TRASH_DIR / batch)
-    print(f"[+] {done}개 완전히 삭제 (연결 안 된 매체 {len(rows) - done}개는 건너뜀)")
+    res = purge_trash(conn, cfg, plan["cutoff"], plan["max_id"])
+    print(f"[+] {res['purged']}개 완전히 삭제 (연결 안 된 매체 {res['disconnected']}개, 실패 {len(res['failed'])}개는 건너뜀)")
 
 
 def cmd_reprocess_raw(conn, cfg, dry_run=False, limit=0):

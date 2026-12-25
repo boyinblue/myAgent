@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""🗑 휴지통(photo_trash) 파일 보기 · 동영상 재생 · 한 장씩 되돌리기
+"""🗑 휴지통(photo_trash) 파일 보기 · 동영상 재생 · 한 장씩 되돌리기 · 비우기
 
 실행: cd web-dashboard/tests && python3 -m unittest test_photo_trash_viewer -v
 """
@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -211,6 +212,82 @@ class PhotoTrashViewerTest(unittest.TestCase):
     def test_restore_rejects_bad_input(self):
         for body in ({}, {"ids": []}, {"ids": ["1"]}, {"ids": [True]}, {"ids": 3}, {"ids": [1], "batch": "x"}):
             self.assertEqual(self.restore(body).status_code, 400, body)
+
+    def purge(self, body):
+        return self.client.post("/api/photos/trash/purge", json=body, environ_base={"REMOTE_ADDR": "127.0.0.1"})
+
+    def plan(self, days=0):
+        return self.get(f"/purge?days={days}").get_json()
+
+    def age(self, trash_id, days):
+        old = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+        self.conn.execute("UPDATE photo_trash SET moved_at = ? WHERE id = ?", (old, trash_id))
+        self.conn.commit()
+
+    def trash_file(self, trash_id):
+        return self.root / self.conn.execute("SELECT trash_rel_path FROM photo_trash WHERE id = ?", (trash_id,)).fetchone()[0]
+
+    def test_purge_only_old_files_and_preview_changes_nothing(self):
+        old, new = self.add("a/1.jpg", "a/2.jpg")
+        self.age(old, 31)
+        plan = self.plan(30)
+        self.assertEqual((plan["count"], plan["no_copy"], plan["disconnected"]), (1, 1, 0))
+        self.assertEqual(plan["bytes"], self.trash_file(old).stat().st_size)
+        self.assertEqual(self.get("/files").get_json()["total"], 2)
+        out = self.purge({"cutoff": plan["cutoff"], "max_id": plan["max_id"]}).get_json()
+        self.assertEqual((out["purged"], out["failed"]), (1, 0))
+        self.assertFalse(self.trash_file(old).exists())
+        self.assertTrue(self.trash_file(new).is_file())
+        self.assertEqual([i["id"] for i in self.get("/files").get_json()["items"]], [new])
+        self.assertEqual(self.restore({"ids": [old]}).get_json()["restored"], 0)
+
+    def test_purge_all_skips_files_trashed_or_restored_after_preview(self):
+        a, b = self.add("a/1.jpg", "a/2.jpg")
+        plan = self.plan()
+        later, = self.add("b/3.jpg", batch="20261221-010203-manual")
+        self.restore({"ids": [b]})
+        self.assertEqual(self.purge({"cutoff": plan["cutoff"], "max_id": plan["max_id"]}).get_json()["purged"], 1)
+        self.assertTrue((self.root / "a/2.jpg").is_file())
+        self.assertTrue(self.trash_file(later).is_file())
+        self.assertFalse((self.root / pix.TRASH_DIR / "20261220-010203-manual").exists())
+
+    def test_purge_preview_counts_remaining_copy(self):
+        tid, = self.add("a/1.jpg")
+        self.conn.execute("INSERT INTO photo_files (photo_id, media_id, rel_path, file_name, size_bytes, missing) "
+                          "SELECT id, 1, 'copy/1.jpg', '1.jpg', size_bytes, 0 FROM photos")
+        self.conn.commit()
+        self.assertEqual((self.plan()["count"], self.plan()["no_copy"]), (1, 0))
+
+    def test_purge_keeps_disconnected_and_outside_paths(self):
+        a, b = self.add("a/1.jpg", "a/2.jpg")
+        plan = self.plan()
+        body = {"cutoff": plan["cutoff"], "max_id": plan["max_id"]}
+        media, self.cfg["media"] = self.cfg["media"], []
+        self.assertEqual((self.plan()["count"], self.plan()["disconnected"]), (0, 2))
+        out = self.purge(body).get_json()
+        self.assertEqual((out["purged"], out["disconnected"]), (0, 2))
+        self.assertTrue(self.trash_file(a).is_file())
+        self.cfg["media"] = media
+        (self.root / "live.mp4").write_bytes(b"live")
+        self.conn.execute("UPDATE photo_trash SET trash_rel_path = '.photo_trash/../live.mp4' WHERE id = ?", (b,))
+        self.conn.commit()
+        out = self.purge(body).get_json()
+        self.assertEqual((out["purged"], out["failed"]), (1, 1))
+        self.assertEqual((self.root / "live.mp4").read_bytes(), b"live")
+        self.assertEqual([i["id"] for i in self.get("/files").get_json()["items"]], [b])
+
+    def test_purge_rejects_bad_input_and_non_admin(self):
+        tid, = self.add("a/1.jpg")
+        plan = self.plan()
+        for q in ("", "?days=-1", "?days=x"):
+            self.assertEqual(self.get("/purge" + q).status_code, 400, q)
+        for body in ({}, {"cutoff": plan["cutoff"]}, {"max_id": 1}, {"cutoff": "zzz", "max_id": 1},
+                     {"cutoff": plan["cutoff"], "max_id": True}, {"cutoff": plan["cutoff"], "max_id": 0}):
+            self.assertEqual(self.purge(body).status_code, 400, body)
+        self.set_admin(False)
+        self.assertEqual(self.get("/purge?days=0").status_code, 403)
+        self.assertEqual(self.purge({"cutoff": plan["cutoff"], "max_id": plan["max_id"]}).status_code, 403)
+        self.assertTrue(self.trash_file(tid).is_file())
 
 
 if __name__ == "__main__":

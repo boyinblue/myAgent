@@ -369,6 +369,9 @@
     .photo-dup-files label { cursor: pointer; }
     .photo-trash-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; }
     .photo-trash-bar button, .photo-trash-more, .photo-trash-restore, .photo-trash-table button { padding: 5px 10px; font-size: 12px; font-family: inherit; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg-surface); color: var(--text); cursor: pointer; }
+    .photo-trash-bar select { padding: 5px 8px; font-size: 12px; font-family: inherit; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg-surface); color: var(--text); }
+    .photo-trash-bar button.danger { color: var(--danger); border-color: var(--danger); }
+    .photo-trash-bar button:disabled { opacity: 0.6; cursor: default; }
     .photo-trash-bar button.on { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); font-weight: 600; }
     .photo-trash-sep { width: 1px; height: 18px; background: var(--border-strong); margin: 0 4px; }
     .photo-trash-count { margin-left: auto; font-size: 12px; color: var(--text-muted); }
@@ -15371,8 +15374,10 @@
         ${files ? `<span class="photo-trash-sep"></span>${tab(!photoTrash.kind, '전체', "setTrashKind('')")}${tab(photoTrash.kind === 'image', '사진', "setTrashKind('image')")}${tab(photoTrash.kind === 'video', '동영상', "setTrashKind('video')")}` : ''}
         ${files && photoTrash.batch ? tab(true, '이 묶음만 보는 중 ✕', "openTrashBatch('')") : ''}
         <span id="photoTrashCount" class="photo-trash-count" aria-live="polite"></span></div>
-      <p class="photo-cleanup-note">정리한 파일은 각 매체의 <code>.photo_trash/</code> 폴더에 있습니다.
-      완전히 지우려면 <code>python tools/photo_index.py purge-trash --days 30 --yes</code> (30일 지난 것만).</p>
+      <div class="photo-trash-bar"><select id="photoTrashPurgeDays" aria-label="비울 범위">
+          <option value="30">버린 지 30일 지난 파일</option><option value="7">버린 지 7일 지난 파일</option><option value="0">휴지통 전체</option></select>
+        <button type="button" class="danger" id="photoTrashPurgeBtn" onclick="purgePhotoTrash()">🧹 휴지통 비우기</button></div>
+      <p class="photo-cleanup-note">정리한 파일은 각 매체의 <code>.photo_trash/</code> 폴더에 있습니다. 비운 파일은 되돌릴 수 없습니다.</p>
       <div id="photoTrashBody"></div>
       <button type="button" id="photoTrashMore" class="photo-trash-more" style="display:none;" onclick="loadTrashPage()">더 보기</button>`;
     await loadTrashPage(token);
@@ -15564,6 +15569,43 @@
     if (document.getElementById('trashViewer').style.display !== 'none') closeTrashViewer();
     if (data.unindexed) alert(restoreSummary(data));
     else showPhotoToast('↩ 원래 위치로 되돌렸습니다');
+  }
+
+  // 휴지통 비우기: 개수·크기를 먼저 보여 주고 '비우기'를 직접 입력해야 지웁니다. 보기 필터(사진·동영상·묶음)와는 상관없습니다
+  async function purgePhotoTrash() {
+    const select = document.getElementById('photoTrashPurgeDays');
+    const btn = document.getElementById('photoTrashPurgeBtn');
+    const label = select.selectedOptions[0].textContent;
+    const size = (b) => b >= 1e9 ? `${(b / 1e9).toFixed(1)}GB` : `${(b / 1e6).toFixed(1)}MB`;
+    const call = async (url, options) => {
+      const resp = await fetch(url, options);
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || resp.status);
+      return data;
+    };
+    btn.disabled = true;
+    try {
+      const plan = await call(`/api/photos/trash/purge?days=${Number(select.value)}`);
+      const off = plan.disconnected ? `\n매체가 연결되지 않은 ${plan.disconnected.toLocaleString()}개는 건너뜁니다.` : '';
+      if (!plan.count) { alert(`비울 파일이 없습니다 (${label}).${off}`); return; }
+      const typed = prompt(`${label} ${plan.count.toLocaleString()}개(${size(plan.bytes)})를 완전히 지웁니다. 되돌릴 수 없습니다.` +
+        '\n지금 보고 있는 사진·동영상·묶음 필터와 상관없이 모두 지웁니다.' +
+        (plan.no_copy ? `\n⚠️ 이 중 ${plan.no_copy.toLocaleString()}개는 사진 목록에 같은 사본이 없습니다.` : '') + off +
+        "\n\n계속하려면 '비우기'를 입력하세요.");
+      if (typed === null) return;
+      if (typed.trim() !== '비우기') { alert('입력한 글자가 달라 지우지 않았습니다.'); return; }
+      btn.textContent = '🧹 비우는 중…';
+      const res = await call('/api/photos/trash/purge', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cutoff: plan.cutoff, max_id: plan.max_id }) });
+      alert(`🧹 ${res.purged.toLocaleString()}개(${size(res.bytes)})를 완전히 지웠습니다.` +
+        (res.failed ? `\n${res.failed.toLocaleString()}개는 지우지 못해 휴지통에 남았습니다.` : ''));
+      if (document.getElementById('photoTrashBody')) renderPhotoTrash(photoResultsEl());
+    } catch (e) {
+      alert('❌ ' + e.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '🧹 휴지통 비우기';
+    }
   }
 
   async function restorePhotoBatch(batch) {
