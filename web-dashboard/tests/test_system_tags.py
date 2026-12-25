@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""🏷️ 정형 시스템 태그(파일손상·AI생성·인물라벨링금지) 회귀 테스트
+"""🏷️ 정형 시스템 태그(파일손상·AI생성·인물라벨링금지·주민번호) 회귀 테스트
 
 - 레지스트리(상수·별칭): 'ai생성' / 'AI 생성' → 'AI생성', '라벨링금지' / '인물 라벨링 금지' / '얼굴라벨링금지'
   → '인물라벨링금지', '파일 손상' → '파일손상'. 일반 태그는 예전처럼 소문자 정리 규칙 그대로.
@@ -10,7 +10,7 @@
   수동 '파일손상' 태그가 함께 연동됩니다.
 - 백필(별칭 병합·파일손상 부여)은 멱등·충돌 안전하고 '손상' 태그 건수를 바꾸지 않습니다.
 - 인물라벨링금지: 예전 이름 '라벨링금지' 행도 얼굴 스캔·통계·차단에서 정식 이름과 똑같이 동작합니다.
-- API: 상세 응답의 system_tags(3종 상태), 원클릭 토글 POST /api/photos/<id>/system-tag (관리자 전용,
+- API: 상세 응답의 system_tags(4종 상태), 원클릭 토글 POST /api/photos/<id>/system-tag (관리자 전용,
   비관리자 403). 설명·태그 저장(PUT notes)·일괄 태그(bulk/tags)도 별칭을 정식 이름으로 정규화합니다.
 - 템플릿: 사진 상세 뷰어의 시스템 태그 칩(관리자 토글 · 일반 사용자 읽기 전용)과 라이트/다크 테마 토큰.
 
@@ -46,6 +46,7 @@ ERR_IMG = "UnidentifiedImageError: cannot identify image file '/mnt/ssd/Pictures
 DAMAGED = "파일손상"
 AI = "AI생성"
 NOLABEL = "인물라벨링금지"
+RRN = "주민번호"
 
 
 def _fn(name):
@@ -60,8 +61,9 @@ class SystemTagRegistryTest(unittest.TestCase):
 
     def test_canonical_names(self):
         self.assertEqual(pst.CANONICAL_SYSTEM_TAGS, {
-            "damaged": "파일손상", "ai_generated": "AI생성", "no_face_label": "인물라벨링금지"})
-        self.assertEqual(pst.SYSTEM_TAGS, ("파일손상", "AI생성", "인물라벨링금지"))
+            "damaged": "파일손상", "ai_generated": "AI생성", "no_face_label": "인물라벨링금지",
+            "rrn": "주민번호"})
+        self.assertEqual(pst.SYSTEM_TAGS, ("파일손상", "AI생성", "인물라벨링금지", "주민번호"))
 
     def test_aliases_normalize_to_canonical(self):
         cases = {
@@ -69,6 +71,7 @@ class SystemTagRegistryTest(unittest.TestCase):
             "라벨링금지": NOLABEL, " #라벨링금지 ": NOLABEL, "인물 라벨링 금지": NOLABEL,
             "얼굴라벨링금지": NOLABEL, "인물라벨링금지": NOLABEL,
             "파일 손상": DAMAGED, "파일손상": DAMAGED,
+            "주민번호": RRN, "주민등록번호": RRN, " #주민 등록번호 ": RRN,
         }
         for raw, expected in cases.items():
             self.assertEqual(pst.normalize_tag(raw), expected, raw)
@@ -372,14 +375,15 @@ class SystemTagApiTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:200])
         return {it["id"] for it in resp.get_json()["items"]}
 
-    def test_detail_includes_three_system_tags_and_understands_legacy_alias(self):
+    def test_detail_includes_four_system_tags_and_understands_legacy_alias(self):
         p = self.add_photo(error=ERR_IMG, tags=[(DAMAGED, "system"), (AI, "ai"), ("라벨링금지", "user")])
         self.make_admin(True)
         resp = self.call("get", f"/api/photos/{p['id']}")
         self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:300])
         data = resp.get_json()
         by_key = {it["key"]: it for it in data["system_tags"]}
-        self.assertEqual([it["tag"] for it in data["system_tags"]], [DAMAGED, AI, NOLABEL])
+        self.assertEqual([it["tag"] for it in data["system_tags"]], [DAMAGED, AI, NOLABEL, RRN])
+        self.assertEqual((by_key["rrn"]["on"], by_key["rrn"]["source"]), (False, None))
         self.assertEqual((by_key["damaged"]["on"], by_key["damaged"]["source"]), (True, "system"))
         self.assertEqual((by_key["ai_generated"]["on"], by_key["ai_generated"]["source"]), (True, "ai"))
         # 예전 이름 '라벨링금지' 도 '인물라벨링금지' 가 켜진 것으로 봅니다
@@ -517,8 +521,8 @@ class SystemTagTemplateTest(unittest.TestCase):
             self.assertIn(needle, apply_fn, needle)
         open_fn = _fn("openPhotoViewer")
         self.assertIn("photoErrorNoticeHtml(d) + photoSystemTagsHtml(d)", open_fn)
-        # 세 정식 이름과 테마 토큰(라이트·다크 공용 변수)을 씁니다
-        for name in (DAMAGED, AI, NOLABEL):
+        # 네 정식 이름과 테마 토큰(라이트·다크 공용 변수)을 씁니다
+        for name in (DAMAGED, AI, NOLABEL, RRN):
             self.assertIn(name, TEMPLATE)
         for token in ("var(--danger-soft)", "var(--danger-border)", "var(--accent-soft)",
                       "var(--warning-soft)", "var(--warning-border)", "var(--text-muted)"):

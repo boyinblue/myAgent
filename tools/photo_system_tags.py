@@ -2,13 +2,16 @@
 # -*- coding: utf-8 -*-
 """🏷️ 정형 시스템 태그 레지스트리 (photo_system_tags.py)
 
-대시보드가 시스템 차원에서 붙이고 관리하는 정형 태그 3종의 이름·별칭·정규화 규칙을 한곳에 모읍니다.
+대시보드가 시스템 차원에서 붙이고 관리하는 정형 태그 4종의 이름·별칭·정규화 규칙을 한곳에 모읍니다.
 
 1. 파일손상         (key: damaged)         — photos.error 에 실제 오류가 있는 사진과 자동 동기화
                                              (source='system'). 수동으로 켜고 끌 수도 있습니다.
 2. AI생성           (key: ai_generated)    — AI 로 만든 이미지·동영상. 'ai생성' · 'AI 생성' 등은 같은 태그로 모읍니다.
 3. 인물라벨링금지   (key: no_face_label)   — 이 사진은 얼굴·인물 라벨링 대상에서 뺍니다 (사진 단위).
                                              예전 이름 '라벨링금지' 는 별칭으로 계속 호환합니다.
+4. 주민번호         (key: rrn)             — 사진 속 글자(OCR)·AI 설명에서 한국 주민등록번호 형식이 감지된 사진
+                                             (source='system'). contains_korean_rrn() 은 bool 만 돌려주며
+                                             번호 원문은 저장·출력하지 않습니다.
 
 - 사람이 직접 입력한 태그(대시보드 설명·태그 저장, 일괄 태그, API)는 normalize_tag 를 거쳐
   정형 태그는 위 정식 이름으로, 나머지 태그는 예전처럼 소문자·공백 정리 형태로 저장됩니다.
@@ -18,7 +21,9 @@
 """
 
 import argparse
+import calendar
 import json
+import re
 import sqlite3
 import sys
 
@@ -26,12 +31,14 @@ TAG_MAX = 40
 TAG_DAMAGED = "파일손상"
 TAG_AI_GENERATED = "AI생성"
 TAG_NO_FACE_LABEL = "인물라벨링금지"
+TAG_RRN = "주민번호"
 
 # 화면·API·필터가 공유하는 정식 이름 (key → 정식 태그)
 CANONICAL_SYSTEM_TAGS = {
     "damaged": TAG_DAMAGED,
     "ai_generated": TAG_AI_GENERATED,
     "no_face_label": TAG_NO_FACE_LABEL,
+    "rrn": TAG_RRN,
 }
 SYSTEM_TAGS = tuple(CANONICAL_SYSTEM_TAGS.values())
 SYSTEM_TAG_KEYS = tuple(CANONICAL_SYSTEM_TAGS.keys())
@@ -46,13 +53,15 @@ TAG_ALIASES = {
     "인물 라벨링 금지": TAG_NO_FACE_LABEL,
     "얼굴라벨링금지": TAG_NO_FACE_LABEL,
     "파일 손상": TAG_DAMAGED,
+    "주민등록번호": TAG_RRN,
 }
 
 # 손상 tag(사물 손상 사진)는 정형 태그가 아닙니다 — 절대 합치지 않습니다.
 UNTOUCHED_SIMILAR_TAG = "손상"
 
-# 파일손상 자동 태그의 출처
+# 자동 태그의 출처
 DAMAGED_SOURCE = "system"
+RRN_SOURCE = "system"
 
 
 def _squash(text):
@@ -141,7 +150,7 @@ def tag_rows_for_photo(conn, sha256):
 
 
 def tag_state_for_photo(conn, sha256):
-    """정형 시스템 태그 3종의 이 사진 상태 — 화면의 원클릭 토글 칩에 그대로 씁니다.
+    """정형 시스템 태그 4종의 이 사진 상태 — 화면의 원클릭 토글 칩에 그대로 씁니다.
     돌려줌: [{"key", "tag", "on", "source"}, ...] (정식 이름 순서)."""
     found = {}
     for tag, source in tag_rows_for_photo(conn, sha256):
@@ -205,6 +214,103 @@ def set_system_tag(conn, sha256, tag, enabled, source=None):
         f"DELETE FROM photo_tags WHERE sha256 = ? AND tag IN ({marks})",
         (sha256, *variants)).rowcount
     return {"changed": bool(removed), "on": False, "tag": canon}
+
+
+# ---------------------------------------------------------------- 🇰🇷 주민등록번호 판별 (bool 만 반환 · 원문 미저장)
+
+# 앞 6자리(YYMMDD) + 선택 구분자('-', 공백, 없음) + 뒤 7자리(성별코드 1자리 + 6자리), 앞뒤에 다른 숫자가 붙으면 제외
+_RRN_CANDIDATE_RE = re.compile(r"(?<!\d)(\d{6})(?:-| )?(\d)(\d{6})(?!\d)")
+# 체크섬이 안 맞아도 형식만으로 감지해도 되는 명시 라벨 (후보 번호 근처에 있을 때만)
+_RRN_LABEL_RE = re.compile(
+    r"(?:주민\s*등록\s*번호|주민\s*번호|resident\s+registration\s+number|\bRRN\b)", re.IGNORECASE)
+_RRN_LABEL_BEFORE = 30    # 라벨을 찾아볼 후보 앞 글자 수
+_RRN_LABEL_AFTER = 12     # 라벨을 찾아볼 후보 뒤 글자 수
+_RRN_WEIGHTS = (2, 3, 4, 5, 6, 7, 8, 9, 2, 3, 4, 5)
+
+
+def _rrn_century(gender):
+    """성별코드(7번째 자리) → 출생 연도 세기. 지원하지 않으면 None.
+    1·2=내국인 1900년대, 3·4=내국인 2000년대, 9·0=1800년대, 5·6=외국인 1900년대, 7·8=외국인 2000년대."""
+    if gender in ("1", "2"):
+        return 1900
+    if gender in ("3", "4"):
+        return 2000
+    if gender in ("9", "0"):
+        return 1800
+    if gender in ("5", "6"):
+        return 1900
+    if gender in ("7", "8"):
+        return 2000
+    return None
+
+
+def _rrn_valid_birth(digits13):
+    """앞 6자리가 성별코드로 유효한 YYMMDD 날짜인지 (월 1~12, 달력에 있는 날짜·윤년 포함)."""
+    century = _rrn_century(digits13[6])
+    if century is None:
+        return False
+    yy, mm, dd = int(digits13[0:2]), int(digits13[2:4]), int(digits13[4:6])
+    if not 1 <= mm <= 12:
+        return False
+    year = century + yy
+    try:
+        days_in_month = calendar.monthrange(year, mm)[1]
+    except ValueError:
+        return False
+    return 1 <= dd <= days_in_month
+
+
+def _rrn_checksum_ok(digits13):
+    """주민등록번호 13자리 검증 체크섬 (가중치 2~9,2~5 · mod 11).
+    2020년 10월 이후 발급분은 임의번호라 체크섬이 안 맞을 수 있습니다."""
+    total = sum(int(d) * w for d, w in zip(digits13[:12], _RRN_WEIGHTS))
+    return int(digits13[12]) == (11 - (total % 11)) % 10
+
+
+def contains_korean_rrn(text):
+    """텍스트에 한국 주민등록번호가 있는지만 bool 로 돌려줍니다.
+
+    - 앞 6자리가 성별코드로 유효한 YYMMDD 날짜이고, 뒤 7자리가 성별코드 + 6자리인 13자리만 봅니다.
+      (구분자 '-'·공백·없음 모두)
+    - 앞뒤가 다른 숫자에 붙어 있으면 보지 않습니다 ((?<!\\d)…(?!\\d)) — 14자리 숫자·바코드 조각 제외.
+    - 13자리 검증 체크섬이 맞으면 감지합니다.
+    - 체크섬이 안 맞아도 근처에 '주민등록번호'·'주민번호'·'RRN' 라벨이 있으면 형식+날짜 일치만으로 감지합니다.
+    - 번호 원문은 저장·출력하지 않고 오직 True/False 만 돌려줍니다."""
+    if not isinstance(text, str) or not text:
+        return False
+    for m in _RRN_CANDIDATE_RE.finditer(text):
+        digits13 = m.group(1) + m.group(2) + m.group(3)
+        if not _rrn_valid_birth(digits13):
+            continue
+        if _rrn_checksum_ok(digits13):
+            return True
+        start, end = m.span()
+        window = text[max(0, start - _RRN_LABEL_BEFORE): min(len(text), end + _RRN_LABEL_AFTER)]
+        if _RRN_LABEL_RE.search(window):
+            return True
+    return False
+
+
+def tag_rrn_if_found(conn, sha256, *texts, commit=False):
+    """texts 중 하나라도 한국 주민등록번호가 보이면 '주민번호'(source='system') 태그를 붙입니다.
+    번호 원문은 어디에도 저장하지 않으며, 돌려줌: {"tagged": bool, "added": bool}.
+    - 이미 'user'(사람이 직접 켠 표시)가 있으면 그대로 두고, 'ai' 로만 있으면 'system' 으로 올립니다."""
+    if not any(contains_korean_rrn(t) for t in texts):
+        return {"tagged": False, "added": False}
+    ensure_schema(conn)
+    existing = conn.execute(
+        "SELECT source FROM photo_tags WHERE sha256 = ? AND tag = ?", (sha256, TAG_RRN)).fetchone()
+    added = False
+    if existing is None:
+        conn.execute("INSERT INTO photo_tags (sha256, tag, source) VALUES (?, ?, ?)",
+                     (sha256, TAG_RRN, RRN_SOURCE))
+        added = True
+    elif existing[0] not in ("user", RRN_SOURCE):
+        conn.execute("UPDATE photo_tags SET source = ? WHERE sha256 = ? AND tag = ?",
+                     (RRN_SOURCE, sha256, TAG_RRN))
+    if commit:
+        conn.commit()
+    return {"tagged": True, "added": added}
 
 
 def sync_damaged_tag(conn, photo_id, *, commit=False):
@@ -354,9 +460,65 @@ def backfill(conn, *, dry_run=False, commit=True, manifest_path=None):
     return stats
 
 
+def backfill_rrn(conn, *, dry_run=False, commit=True, manifest_path=None):
+    """기존 AI 분석 글(photo_ai.text_in_image · caption)에서 한국 주민등록번호를 찾아
+    '주민번호'(source='system') 태그를 부여합니다.
+
+    번호 원문·글 본문은 저장하거나 반환하지 않고 건수와 photo_id 만 돌려줍니다 (manifest 도 같습니다).
+    돌려줌: {dry_run, scanned, matched, newly_tagged, already_tagged, by_field{text_in_image, caption}, photo_ids}."""
+    ensure_schema(conn)
+    rows = conn.execute(
+        "SELECT sha256, text_in_image, caption FROM photo_ai "
+        "WHERE (text_in_image IS NOT NULL AND TRIM(text_in_image) != '') "
+        "   OR (caption IS NOT NULL AND TRIM(caption) != '') ORDER BY sha256").fetchall()
+    stats = {"dry_run": bool(dry_run), "scanned": len(rows), "matched": 0,
+             "newly_tagged": 0, "already_tagged": 0,
+             "by_field": {"text_in_image": 0, "caption": 0}, "photo_ids": []}
+    conn.execute("SAVEPOINT backfill_rrn")
+    try:
+        for sha, text_in_image, caption in rows:
+            hit_text = contains_korean_rrn(text_in_image)
+            hit_caption = contains_korean_rrn(caption)
+            if not (hit_text or hit_caption):
+                continue
+            stats["matched"] += 1
+            if hit_text:
+                stats["by_field"]["text_in_image"] += 1
+            if hit_caption:
+                stats["by_field"]["caption"] += 1
+            res = tag_rrn_if_found(conn, sha, text_in_image, caption)
+            if res["added"]:
+                stats["newly_tagged"] += 1
+            else:
+                stats["already_tagged"] += 1
+            pids = [int(r[0]) for r in conn.execute(
+                "SELECT id FROM photos WHERE sha256 = ? ORDER BY id", (sha,))]
+            stats["photo_ids"].extend(pids)
+        stats["photo_ids"].sort()
+        if dry_run:
+            conn.execute("ROLLBACK TO backfill_rrn")
+            conn.execute("RELEASE backfill_rrn")
+        else:
+            conn.execute("RELEASE backfill_rrn")
+            if commit:
+                conn.commit()
+    except Exception:
+        try:
+            conn.execute("ROLLBACK TO backfill_rrn")
+            conn.execute("RELEASE backfill_rrn")
+        except sqlite3.Error:
+            pass
+        raise
+    if manifest_path:
+        with open(manifest_path, "w", encoding="utf-8") as fh:
+            json.dump(stats, fh, ensure_ascii=False, indent=2)
+    return stats
+
+
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="정형 시스템 태그(파일손상·AI생성·인물라벨링금지) 백필 도구")
-    ap.add_argument("command", choices=["backfill", "show"], help="backfill: 백필 실행, show: 지금 집계만")
+    ap = argparse.ArgumentParser(description="정형 시스템 태그(파일손상·AI생성·인물라벨링금지·주민번호) 백필 도구")
+    ap.add_argument("command", choices=["backfill", "show", "backfill-rrn"],
+                    help="backfill: 정형 태그 병합·파일손상 부여, show: 지금 집계만, backfill-rrn: AI 글에서 주민번호 태그 부여")
     ap.add_argument("--db", required=True, help="photo_index.db 경로")
     ap.add_argument("--dry-run", action="store_true", help="변경 없이 결과만 확인")
     ap.add_argument("--manifest", help="처리 내역 JSON 저장 경로")
@@ -367,11 +529,18 @@ def main(argv=None):
         if args.command == "show":
             print(json.dumps(_before_counts(conn), ensure_ascii=False, indent=2))
             for row in conn.execute(
-                    "SELECT tag, source, COUNT(*) FROM photo_tags WHERE tag IN (?, ?, ?, ?, ?, ?) "
+                    "SELECT tag, source, COUNT(*) FROM photo_tags WHERE tag IN (?, ?, ?, ?, ?, ?, ?) "
                     "GROUP BY tag, source ORDER BY tag, source",
-                    (TAG_DAMAGED, TAG_AI_GENERATED, TAG_NO_FACE_LABEL, "ai생성", "라벨링금지",
-                     UNTOUCHED_SIMILAR_TAG)):
+                    (TAG_DAMAGED, TAG_AI_GENERATED, TAG_NO_FACE_LABEL, TAG_RRN,
+                     "ai생성", "라벨링금지", UNTOUCHED_SIMILAR_TAG)):
                 print(f"  {row[0]} | {row[1]} | {row[2]}")
+            return 0
+        if args.command == "backfill-rrn":
+            stats = backfill_rrn(conn, dry_run=args.dry_run, commit=not args.dry_run,
+                                 manifest_path=args.manifest)
+            print(json.dumps(stats, ensure_ascii=False, indent=2))
+            if not args.dry_run:
+                print("quick_check:", conn.execute("PRAGMA quick_check").fetchone()[0])
             return 0
         stats = backfill(conn, dry_run=args.dry_run, commit=not args.dry_run, manifest_path=args.manifest)
         print(json.dumps(stats, ensure_ascii=False, indent=2))

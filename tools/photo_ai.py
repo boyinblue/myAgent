@@ -55,7 +55,7 @@ from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import photo_index as pix  # noqa: E402
-import photo_system_tags as pst  # noqa: E402  정형 시스템 태그(파일손상·AI생성·인물라벨링금지)
+import photo_system_tags as pst  # noqa: E402  정형 시스템 태그(파일손상·AI생성·인물라벨링금지·주민번호)
 import staff_hold  # noqa: E402  사무실 일시 정지·퇴근
 import wol  # noqa: E402  PC Wake-on-LAN (config.json llm_wol)
 import llm_health  # noqa: E402  LLM 서버 마지막 성공·끊김 기록
@@ -1068,6 +1068,14 @@ def _save_result_body(conn, sha256, model, result=None, error=None, photo_id=Non
         conn.execute("DELETE FROM photo_tags WHERE sha256 = ? AND source = 'ai'", (sha256,))
         conn.executemany("INSERT OR IGNORE INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'ai')",
                          [(sha256, pst.normalize_tag(t)) for t in tags if pst.normalize_tag(t)])
+        # 🇰🇷 사진 속 글자·AI 설명에서 한국 주민등록번호 형식이 보이면 '주민번호' 시스템 태그를 붙입니다.
+        #   번호 원문은 태그·기록에 남기지 않습니다 (bool 판별만).
+        rrn = pst.tag_rrn_if_found(conn, sha256, result.get("text"), result.get("caption"))
+        if rrn["added"]:
+            rrn_pid, _ = _photo_ref(conn, sha256, photo_id)
+            if rrn_pid:
+                pix.record_photo_history(conn, rrn_pid, "auto_tagged", actor="AI", model=model,
+                                         detail="주민등록번호 형식 감지 — #주민번호 (시스템 태그)")
         # 나체 사진으로 나오면 민감 사진으로 표시해 목록·썸네일에서 숨깁니다 (관리자 2차 비밀번호로만 보임).
         # 민감 표시를 붙이는 것만 자동으로 합니다 — 1 → 0 으로 자동으로 푸는 일은 하지 않습니다.
         # 사람이 안 찍혔다고 AI 가 본 민감 사진은 대시보드 🛠 사진 관리 → 🛡️ 민감 사진 검토에 추천으로 올라가고,
