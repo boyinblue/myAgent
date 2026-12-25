@@ -367,6 +367,31 @@
     .photo-dup-files { list-style: none; margin-left: 0 !important; }
     .photo-dup-ai { font-size: 12px; color: var(--accent); background: var(--accent-soft); border-radius: 6px; padding: 4px 8px; margin-top: 6px; }
     .photo-dup-files label { cursor: pointer; }
+    .photo-trash-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; }
+    .photo-trash-bar button, .photo-trash-more, .photo-trash-restore, .photo-trash-table button { padding: 5px 10px; font-size: 12px; font-family: inherit; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg-surface); color: var(--text); cursor: pointer; }
+    .photo-trash-bar button.on { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); font-weight: 600; }
+    .photo-trash-sep { width: 1px; height: 18px; background: var(--border-strong); margin: 0 4px; }
+    .photo-trash-count { margin-left: auto; font-size: 12px; color: var(--text-muted); }
+    .photo-trash-more { display: block; margin: 14px auto; padding: 8px 22px; }
+    .photo-trash-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
+    .photo-trash-card { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 6px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-surface); }
+    .photo-trash-thumb { position: relative; width: 100%; aspect-ratio: 1; padding: 0; border: none; border-radius: 6px; overflow: hidden; background: var(--bg-inset); color: var(--text-muted); cursor: zoom-in; }
+    .photo-trash-thumb:disabled { cursor: default; }
+    .photo-trash-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .photo-trash-none { font-size: 12px; }
+    .photo-trash-badge { position: absolute; right: 5px; bottom: 5px; padding: 2px 6px; border-radius: 5px; background: rgba(0,0,0,0.65); color: #fff; font-size: 11px; }
+    .photo-trash-name { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .photo-trash-meta { font-size: 11px; color: var(--text-muted); }
+    .trash-viewer { position: fixed; inset: 0; z-index: 1200; display: flex; flex-direction: column; gap: 10px; padding: 12px; box-sizing: border-box; background: rgba(2,6,23,0.94); color: #e2e8f0; }
+    .trash-viewer-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .trash-viewer-head b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .trash-viewer-stage { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; }
+    .trash-viewer-stage img, .trash-viewer-stage video { max-width: 100%; max-height: 100%; min-height: 0; object-fit: contain; }
+    .trash-viewer-note { flex: none; margin: 0; font-size: 13px; }
+    .trash-viewer-meta { font-size: 12px; color: #cbd5e1; text-align: center; word-break: break-all; }
+    .trash-viewer-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+    .trash-viewer button, .trash-viewer-actions a { padding: 8px 12px; font-size: 13px; font-family: inherit; line-height: 1.2; border: 1px solid rgba(148,163,184,0.45); border-radius: 8px; background: rgba(30,41,59,0.9); color: #f8fafc; text-decoration: none; cursor: pointer; }
+    .trash-viewer button:disabled { opacity: 0.35; cursor: default; }
     .photo-trash-table { width: 100%; border-collapse: collapse; font-size: 13px; }
     .photo-trash-table th, .photo-trash-table td { border-bottom: 1px solid var(--border); padding: 6px 8px; text-align: left; }
     /* 하루씩 보기: 일→토 달력형 7칸 그리드. 요일 머리글은 위에 고정(sticky)되고,
@@ -3849,6 +3874,17 @@
     </div>
 
     <!-- 👤 얼굴 확대·원본 보기 모달: 인물 라벨링의 얼굴 썸네일을 누르면 크게 보이고, 원본 사진 위에 얼굴 박스를 그립니다 -->
+    <div id="trashViewer" class="trash-viewer" style="display:none;" onclick="if(event.target===this) closeTrashViewer()" role="dialog" aria-modal="true" aria-labelledby="trashViewerTitle">
+      <div class="trash-viewer-head"><b id="trashViewerTitle"></b><button type="button" onclick="closeTrashViewer()" aria-label="닫기">✕</button></div>
+      <div id="trashViewerStage" class="trash-viewer-stage"></div>
+      <div id="trashViewerMeta" class="trash-viewer-meta"></div>
+      <div class="trash-viewer-actions">
+        <button type="button" id="trashViewerPrev" onclick="stepTrashViewer(-1)">‹ 이전</button>
+        <button type="button" onclick="restoreTrashFile(photoTrash.items[photoTrash.index].id, this)">↩ 되돌리기</button>
+        <a id="trashViewerDownload" href="#">⬇ 내려받기</a>
+        <button type="button" id="trashViewerNext" onclick="stepTrashViewer(1)">다음 ›</button>
+      </div>
+    </div>
     <div id="facePreviewModal" class="face-preview-modal" style="display:none;" onclick="if(event.target===this) closeFacePreview()" role="dialog" aria-modal="true" aria-label="얼굴 확대·원본 보기">
       <div class="face-preview-body">
         <button type="button" class="face-preview-close" onclick="closeFacePreview()" aria-label="닫기" title="닫기 (Esc)">✕</button>
@@ -11308,6 +11344,15 @@
 
   function onPhotoKeydown(ev) {
     if (ev.defaultPrevented || ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    const trashViewer = document.getElementById('trashViewer');
+    if (trashViewer && trashViewer.style.display !== 'none') {
+      if (ev.key === 'Escape') { ev.preventDefault(); closeTrashViewer(); }
+      else if ((ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') && !ev.target.closest?.('video')) {
+        ev.preventDefault();
+        stepTrashViewer(ev.key === 'ArrowLeft' ? -1 : 1);
+      }
+      return;
+    }
     if (ev.target.closest?.('input, textarea, select, video, [contenteditable]') || ev.target.isContentEditable) return;
     const shown = (id) => { const el = document.getElementById(id); return !!(el && el.style.display !== 'none'); };
     if (shown('faceGroupModal') && !shown('facePreviewModal')) {
@@ -15302,27 +15347,230 @@
     cleanupDuplicateGroups(pids);
   }
 
+  // ---- 🗑 휴지통 (관리자): 파일 보기(썸네일·크게 보기·재생·한 장씩 되돌리기)와 묶음 보기
+  const TRASH_REASONS = { similar: '비슷한 사진', duplicate: '같은 사진', gif: '연속 사진 GIF', manual: '직접 삭제' };
+  const photoTrash = { view: 'files', kind: '', batch: '', items: [], total: 0, next: null, batches: [], token: 0, index: -1, playToken: 0 };
+
+  function trashTime(iso) {
+    const d = new Date(iso);
+    return isNaN(d) ? String(iso || '') : d.toLocaleString('ko-KR', { dateStyle: 'medium', timeStyle: 'short' });
+  }
+
+  function trashUrl(id, path, extra = '') {
+    return `/api/photos/trash/${Number(id)}/${path}?x=1${extra}${photoSensitiveOn() ? '&show_sensitive=1' : ''}`;
+  }
+
   async function renderPhotoTrash(results) {
-    const data = await readApiJson(await fetch('/api/photos/trash'));
-    if (data.error) { results.innerHTML = `<p style="color:var(--danger);">${escapeHtml(data.error)}</p>`; return; }
-    const reason = { similar: '비슷한 사진', duplicate: '같은 사진', gif: '연속 사진 GIF', manual: '직접 삭제' };
-    const rows = (data.batches || []).map((b) => `<tr>
-        <td>${escapeHtml(b.moved_at.replace('T', ' ').slice(0, 19))}</td><td>${reason[b.reason] || escapeHtml(b.reason)}</td>
+    const token = ++photoTrash.token;
+    photoTrash.items = [];
+    photoTrash.batches = [];
+    const tab = (on, label, call) => `<button type="button" class="${on ? 'on' : ''}" aria-pressed="${on}" onclick="${call}">${label}</button>`;
+    const files = photoTrash.view === 'files';
+    results.innerHTML = `<div class="photo-trash-bar">
+        ${tab(files, '🖼 파일 보기', "setTrashView('files')")}${tab(!files, '📦 묶음 보기', "setTrashView('batches')")}
+        ${files ? `<span class="photo-trash-sep"></span>${tab(!photoTrash.kind, '전체', "setTrashKind('')")}${tab(photoTrash.kind === 'image', '사진', "setTrashKind('image')")}${tab(photoTrash.kind === 'video', '동영상', "setTrashKind('video')")}` : ''}
+        ${files && photoTrash.batch ? tab(true, '이 묶음만 보는 중 ✕', "openTrashBatch('')") : ''}
+        <span id="photoTrashCount" class="photo-trash-count" aria-live="polite"></span></div>
+      <p class="photo-cleanup-note">정리한 파일은 각 매체의 <code>.photo_trash/</code> 폴더에 있습니다.
+      완전히 지우려면 <code>python tools/photo_index.py purge-trash --days 30 --yes</code> (30일 지난 것만).</p>
+      <div id="photoTrashBody"></div>
+      <button type="button" id="photoTrashMore" class="photo-trash-more" style="display:none;" onclick="loadTrashPage()">더 보기</button>`;
+    await loadTrashPage(token);
+  }
+
+  function setTrashView(view) { photoTrash.view = view; photoTrash.batch = ''; renderPhotoTrash(photoResultsEl()); }
+  function setTrashKind(kind) { photoTrash.kind = kind; renderPhotoTrash(photoResultsEl()); }
+  function openTrashBatch(batch) { photoTrash.view = 'files'; photoTrash.kind = ''; photoTrash.batch = batch; renderPhotoTrash(photoResultsEl()); }
+
+  async function loadTrashPage(token = photoTrash.token) {
+    const files = photoTrash.view === 'files';
+    const first = files ? !photoTrash.items.length : !photoTrash.batches.length;
+    const q = new URLSearchParams();
+    if (!first && photoTrash.next != null) q.set('before', photoTrash.next);
+    if (files && photoTrash.kind) q.set('kind', photoTrash.kind);
+    if (files && photoTrash.batch) q.set('batch', photoTrash.batch);
+    if (photoSensitiveOn()) q.set('show_sensitive', '1');
+    const more = document.getElementById('photoTrashMore');
+    if (more) more.disabled = true;
+    let data;
+    try { data = await readApiJson(await fetch(`/api/photos/trash${files ? '/files' : ''}?${q}`)); } catch (e) { data = { error: e.message }; }
+    const body = document.getElementById('photoTrashBody');
+    if (token !== photoTrash.token || !body) return;   // 그 사이 다른 화면으로 바뀜
+    if (more) more.disabled = false;
+    if (data.error) {
+      if (first) body.innerHTML = `<p style="color:var(--danger);">${escapeHtml(data.error)}</p>`;
+      else showPhotoToast('❌ ' + data.error);
+      return;
+    }
+    photoTrash.next = data.next;
+    if (more) more.style.display = data.next != null ? '' : 'none';
+    if (files) {
+      const start = photoTrash.items.length;
+      photoTrash.items.push(...data.items);
+      photoTrash.total = data.total;
+      updateTrashCount();
+      if (first) body.innerHTML = data.items.length ? '<div class="photo-trash-grid" id="photoTrashGrid"></div>' : '<p style="color:var(--text-muted);">휴지통에 파일이 없습니다.</p>';
+      const grid = document.getElementById('photoTrashGrid');
+      if (grid) grid.insertAdjacentHTML('beforeend', data.items.map((it, i) => trashCard(it, start + i)).join(''));
+    } else {
+      photoTrash.batches.push(...data.batches);
+      const rows = photoTrash.batches.map((b) => `<tr>
+        <td>${escapeHtml(trashTime(b.moved_at))}</td><td>${escapeHtml(TRASH_REASONS[b.reason] || b.reason)}</td>
         <td style="text-align:right;">${b.count}개</td><td style="text-align:right;">${((b.bytes || 0) / 1e6).toFixed(1)}MB</td>
         <td>${b.in_trash ? `정리함에 ${b.in_trash}개` : ''}${b.restored ? ` 되돌림 ${b.restored}` : ''}${b.purged ? ` 완전 삭제 ${b.purged}` : ''}</td>
-        <td>${b.in_trash ? `<button type="button" onclick="restorePhotoBatch('${escapeHtml(b.batch)}')">↩ 되돌리기</button>` : ''}</td></tr>`).join('');
-    results.innerHTML = `<p class="photo-cleanup-note">정리한 파일은 각 매체의 <code>.photo_trash/</code> 폴더에 있습니다.
-      완전히 지우려면 <code>python tools/photo_index.py purge-trash --days 30 --yes</code> (30일 지난 것만).</p>` +
-      (rows ? `<table class="photo-trash-table"><thead><tr><th>정리한 시각</th><th>종류</th><th>파일</th><th>크기</th><th>상태</th><th></th></tr></thead><tbody>${rows}</tbody></table>`
-            : '<p style="color:var(--text-muted);">정리한 사진이 없습니다.</p>');
+        <td>${b.in_trash ? `<button type="button" onclick="openTrashBatch('${escapeHtml(b.batch)}')">🖼 보기</button> <button type="button" onclick="restorePhotoBatch('${escapeHtml(b.batch)}')">↩ 되돌리기</button>` : ''}</td></tr>`).join('');
+      body.innerHTML = rows ? `<div style="overflow-x:auto;"><table class="photo-trash-table"><thead><tr><th>정리한 시각</th><th>종류</th><th>파일</th><th>크기</th><th>상태</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
+        : '<p style="color:var(--text-muted);">정리한 사진이 없습니다.</p>';
+    }
+  }
+
+  function updateTrashCount() {
+    const el = document.getElementById('photoTrashCount');
+    if (el) el.textContent = `${Number(photoTrash.total).toLocaleString()}개`;
+  }
+
+  function trashCard(it, i) {
+    const name = it.locked ? '🔒 민감 사진' : it.name;
+    const thumb = it.locked ? '<span class="photo-trash-none">🔒<br>민감 사진 보기를 켜면 보입니다</span>'
+      : `<img src="${trashUrl(it.id, 'image', '&size=s')}" loading="lazy" alt="" onerror="this.replaceWith(Object.assign(document.createElement('span'), { className: 'photo-trash-none', textContent: '미리보기 없음' }))">`;
+    const badge = it.media_type === 'video' ? `<span class="photo-trash-badge">▶ ${escapeHtml(formatDuration(it.duration))}</span>` : '';
+    return `<div class="photo-trash-card" data-trash-id="${Number(it.id)}">
+      <button type="button" class="photo-trash-thumb" ${it.locked ? 'disabled' : ''} onclick="openTrashViewer(${i})" aria-label="${escapeHtml(name)} 크게 보기">${thumb}${badge}</button>
+      <div class="photo-trash-name" title="${escapeHtml(it.rel_path || name)}">${escapeHtml(name)}</div>
+      <div class="photo-trash-meta">${escapeHtml(TRASH_REASONS[it.reason] || it.reason)} · ${escapeHtml(formatScanTime(it.moved_at))}</div>
+      <button type="button" class="photo-trash-restore" onclick="restoreTrashFile(${Number(it.id)}, this)">↩ 되돌리기</button></div>`;
+  }
+
+  function openTrashViewer(i) {
+    const it = photoTrash.items[i];
+    if (!it || it.locked) return;
+    photoTrash.index = i;
+    const token = ++photoTrash.playToken;
+    const modal = document.getElementById('trashViewer');
+    modal.style.display = 'flex';
+    document.getElementById('trashViewerTitle').textContent = it.name;
+    document.getElementById('trashViewerMeta').textContent = [it.media, it.rel_path, `${((it.size_bytes || 0) / 1e6).toFixed(1)}MB`,
+      it.taken_at ? `촬영 ${it.taken_at.replace('T', ' ').slice(0, 16)}` : '', `버린 시각 ${trashTime(it.moved_at)}`, it.connected ? '' : '⚠️ 매체 연결 끊김'].filter(Boolean).join(' · ');
+    document.getElementById('trashViewerDownload').href = trashUrl(it.id, 'file', '&download=1');
+    document.getElementById('trashViewerPrev').disabled = nextTrashIndex(-1) < 0;
+    document.getElementById('trashViewerNext').disabled = nextTrashIndex(1) < 0;
+    const stage = document.getElementById('trashViewerStage');
+    stopTrashVideo();
+    stage.replaceChildren();
+    const note = (msg) => {
+      let el = stage.querySelector('.trash-viewer-note');
+      if (!el) { el = document.createElement('p'); el.className = 'trash-viewer-note'; stage.appendChild(el); }
+      el.textContent = msg;
+    };
+    if (it.media_type === 'video' && it.connected) { playTrashVideo(it, stage, note, token); return; }
+    const img = document.createElement('img');
+    img.alt = it.name;
+    img.onerror = () => { img.remove(); note('미리보기를 열 수 없습니다.'); };
+    img.src = /\.gif$/i.test(it.name) && it.connected ? trashUrl(it.id, 'file') : trashUrl(it.id, 'image', '&size=l');
+    stage.appendChild(img);
+    if (it.media_type === 'video') note('매체가 연결되어 있지 않아 재생할 수 없습니다.');
+  }
+
+  // 원본을 바로 재생하고, 브라우저가 못 여는 형식이면 H.264 변환본을 기다렸다 재생합니다 (사진 뷰어와 같은 방식)
+  function playTrashVideo(it, stage, note, token) {
+    const live = () => token === photoTrash.playToken;
+    const v = document.createElement('video');
+    v.controls = true;
+    v.playsInline = true;
+    v.preload = 'metadata';
+    v.poster = trashUrl(it.id, 'image', '&size=l');
+    stage.appendChild(v);
+    const compat = async () => {
+      v.onerror = null;
+      v.removeAttribute('src');
+      v.load();
+      while (live()) {
+        let s;
+        try { s = await readApiJson(await fetch(trashUrl(it.id, 'compat/status'))); } catch (e) { s = { error: e.message }; }
+        if (!live()) return;
+        if (s.ready) {
+          stage.querySelector('.trash-viewer-note')?.remove();
+          v.onerror = () => note('동영상을 재생할 수 없습니다. 내려받아 확인해 주세요.');
+          v.src = trashUrl(it.id, 'compat');
+          return;
+        }
+        if (s.error || s.state === 'error') { note(`변환하지 못했습니다: ${s.error || ''}`); return; }
+        note(s.state === 'queued' ? '다른 동영상 변환을 기다리는 중…' : `이 브라우저용으로 변환하는 중… ${Math.round((s.progress || 0) * 100)}%`);
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    };
+    const codec = { hevc: 'video/mp4; codecs="hvc1.1.6.L93.B0"', h264: 'video/mp4; codecs="avc1.42E01E"' }[it.video_codec];
+    if (!/\.(mp4|mov|m4v|webm)$/i.test(it.name) || (codec && !v.canPlayType(codec))) { compat(); return; }
+    v.onerror = compat;
+    v.src = trashUrl(it.id, 'file');
+  }
+
+  function stopTrashVideo() {
+    const v = document.querySelector('#trashViewerStage video');
+    if (!v) return;
+    v.onerror = null;
+    v.pause();
+    v.removeAttribute('src');
+    v.load();
+  }
+
+  function nextTrashIndex(step) {
+    for (let i = photoTrash.index + step; i >= 0 && i < photoTrash.items.length; i += step) {
+      if (photoTrash.items[i] && !photoTrash.items[i].locked) return i;
+    }
+    return -1;
+  }
+
+  function stepTrashViewer(step) {
+    const i = nextTrashIndex(step);
+    if (i >= 0) openTrashViewer(i);
+  }
+
+  function closeTrashViewer() {
+    photoTrash.playToken++;
+    stopTrashVideo();
+    document.getElementById('trashViewerStage').replaceChildren();
+    document.getElementById('trashViewer').style.display = 'none';
+  }
+
+  function restoreSummary(data) {
+    return cleanupSummary(data, '원래 위치로 되돌렸습니다')
+      + (data.unindexed ? `\n\n${data.unindexed}개는 사진 기록이 지워진 파일이라 다음 스캔 뒤에 사진 목록에 보입니다.` : '');
+  }
+
+  async function postTrashRestore(body) {
+    let data;
+    try {
+      const resp = await fetch('/api/photos/trash/restore', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || resp.status);
+    } catch (e) { alert('❌ ' + e.message); return null; }
+    return data;
+  }
+
+  async function restoreTrashFile(id, btn) {
+    if (!confirm('이 파일을 원래 위치로 되돌릴까요?')) return;
+    btn.disabled = true;
+    const data = await postTrashRestore({ ids: [id] });
+    btn.disabled = false;
+    if (!data) return;
+    if (!data.restored) { alert(data.skipped.length ? restoreSummary(data) : '이미 되돌렸거나 정리함에 없는 파일입니다.'); return; }
+    // 목록 순번을 유지하려고 자리만 비웁니다 (이전/다음은 빈 자리를 건너뜀)
+    const i = photoTrash.items.findIndex((it) => it && it.id === id);
+    if (i >= 0) photoTrash.items[i] = null;
+    document.querySelector(`.photo-trash-card[data-trash-id="${id}"]`)?.remove();
+    photoTrash.total = Math.max(0, photoTrash.total - 1);
+    updateTrashCount();
+    if (document.getElementById('trashViewer').style.display !== 'none') closeTrashViewer();
+    if (data.unindexed) alert(restoreSummary(data));
+    else showPhotoToast('↩ 원래 위치로 되돌렸습니다');
   }
 
   async function restorePhotoBatch(batch) {
     if (!confirm('이 묶음의 파일을 원래 위치로 되돌릴까요?')) return;
-    const resp = await fetch('/api/photos/trash/restore', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ batch }) });
-    const data = await readApiJson(resp);
-    if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
-    alert(cleanupSummary(data, '원래 위치로 되돌렸습니다'));
+    const data = await postTrashRestore({ batch });
+    if (!data) return;
+    alert(restoreSummary(data));
     reloadPhotos();
   }
 

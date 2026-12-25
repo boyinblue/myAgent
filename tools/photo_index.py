@@ -4587,8 +4587,24 @@ def restore_batch(conn, cfg, batch):
     """정리 묶음을 원래 위치로 되돌립니다. 원래 위치에 이미 파일이 있으면 건너뜁니다."""
     rows = conn.execute("""SELECT t.*, m.name AS media FROM photo_trash t JOIN media m ON m.id = t.media_id
                            WHERE t.batch = ? AND t.restored_at IS NULL AND t.purged_at IS NULL""", (batch,)).fetchall()
+    return _restore_rows(conn, cfg, rows)
+
+
+def restore_trash_files(conn, cfg, trash_ids):
+    """정리함 파일(photo_trash.id)을 골라서 원래 위치로 되돌립니다. 묶음의 나머지 파일은 정리함에 그대로 둡니다."""
+    ids = list(trash_ids)
+    if not ids:
+        return {"restored": 0, "unindexed": 0, "skipped": []}
+    rows = conn.execute(f"""SELECT t.*, m.name AS media FROM photo_trash t JOIN media m ON m.id = t.media_id
+                            WHERE t.id IN ({','.join('?' * len(ids))})
+                              AND t.restored_at IS NULL AND t.purged_at IS NULL""", ids).fetchall()
+    return _restore_rows(conn, cfg, rows)
+
+
+def _restore_rows(conn, cfg, rows):
+    """반환: restored(되돌린 수), unindexed(되돌렸지만 사진 기록이 지워져 다음 스캔 뒤에 보이는 수), skipped."""
     roots = _media_roots(conn, cfg, [r["media_id"] for r in rows])
-    restored, skipped = 0, []
+    restored, unindexed, skipped = 0, 0, []
     for r in rows:
         label = f"{r['media']}:{r['rel_path']}"
         root = roots.get(r["media_id"])
@@ -4612,15 +4628,19 @@ def restore_batch(conn, cfg, batch):
 
         def record_restore(r=r, now=now):
             conn.execute("UPDATE photo_trash SET restored_at = ? WHERE id = ?", (now, r["id"]))
-            conn.execute("UPDATE photo_files SET missing = 0, last_seen_at = ? WHERE media_id = ? AND rel_path = ?",
-                         (now, r["media_id"], r["rel_path"]))
+            revived = conn.execute(
+                "UPDATE photo_files SET missing = 0, last_seen_at = ? WHERE media_id = ? AND rel_path = ?",
+                (now, r["media_id"], r["rel_path"])).rowcount
             conn.commit()
+            return revived
 
-        with_db_retry(conn, record_restore, immediate=True)
+        if not with_db_retry(conn, record_restore, immediate=True):
+            unindexed += 1
         restored += 1
-    for root in {r for r in roots.values() if r}:
-        _remove_empty_dirs(root / TRASH_DIR / batch)
-    return {"restored": restored, "skipped": skipped}
+    for root, batch in {(roots.get(r["media_id"]), r["batch"]) for r in rows}:
+        if root:
+            _remove_empty_dirs(root / TRASH_DIR / batch)
+    return {"restored": restored, "unindexed": unindexed, "skipped": skipped}
 
 
 def _remove_empty_dirs(top):

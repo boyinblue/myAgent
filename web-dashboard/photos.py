@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
-from flask import Blueprint, Response, has_request_context, jsonify, request, send_file, session
+from flask import Blueprint, Response, has_request_context, jsonify, make_response, request, send_file, session
 
 import photo_ai
 import photo_burst
@@ -3334,40 +3334,206 @@ def api_cleanup_similar():
 
 @bp.route("/api/photos/trash")
 def api_photo_trash():
-    """정리한 묶음 목록 (최근 50개)."""
+    """정리한 묶음 목록 (최근 것부터 50개씩, ?before=<이전 응답의 next>)."""
     denied = _require_admin()
     if denied:
         return denied
     conn, _ = _db()
     if conn is None:
-        return jsonify({"batches": []})
+        return jsonify({"batches": [], "next": None})
+    before = request.args.get("before") or ""
     try:
         rows = conn.execute(
             """SELECT batch, reason, COUNT(*) AS count, SUM(size_bytes) AS bytes, MIN(moved_at) AS moved_at,
                       SUM(restored_at IS NULL AND purged_at IS NULL) AS in_trash,
                       SUM(restored_at IS NOT NULL) AS restored, SUM(purged_at IS NOT NULL) AS purged,
                       MIN(photo_id) AS sample_photo
-               FROM photo_trash GROUP BY batch ORDER BY batch DESC LIMIT 50""").fetchall()
-        return jsonify({"batches": [dict(r) for r in rows]})
+               FROM photo_trash WHERE ? = '' OR batch < ? GROUP BY batch ORDER BY batch DESC LIMIT 51""",
+            (before, before)).fetchall()
+        return jsonify({"batches": [dict(r) for r in rows[:50]], "next": rows[49]["batch"] if len(rows) > 50 else None})
     finally:
         conn.close()
 
 
-@bp.route("/api/photos/trash/restore", methods=["POST"])
-def api_photo_trash_restore():
+# 정리함 파일의 종류: 사진 기록(photos)이 지워진 파일도 있어 그때는 확장자로 판단합니다
+TRASH_VIDEO_SQL = ("COALESCE(p.media_type = 'video', " + " OR ".join(
+    f"lower(t.rel_path) LIKE '%{ext}'" for ext in sorted(pix.VIDEO_EXTENSIONS)) + ")")
+TRASH_SELECT_SQL = f"""
+    SELECT t.id, t.batch, t.reason, t.sha256, t.media_id, t.rel_path, t.trash_rel_path, t.size_bytes, t.moved_at,
+           m.name AS name, p.taken_at, p.duration, p.video_codec, p.mime_type,
+           {TRASH_VIDEO_SQL} AS is_video,
+           COALESCE(fl.sensitive, 0) AS sensitive, COALESCE(fl.hidden, 0) AS hidden, COALESCE(fl.rotation, 0) AS rotation
+    FROM photo_trash t JOIN media m ON m.id = t.media_id
+    LEFT JOIN photos p ON p.sha256 = t.sha256
+    LEFT JOIN photo_flags fl ON fl.sha256 = t.sha256
+    WHERE t.restored_at IS NULL AND t.purged_at IS NULL"""
+TRASH_PAGE_MAX = 200
+
+
+@bp.route("/api/photos/trash/files")
+def api_photo_trash_files():
+    """정리함에 있는 파일 목록 (최근에 버린 것부터). ?kind=image|video &batch= &before=<이전 응답의 next> &limit=
+    민감 사진은 '민감 사진 보기'(show_sensitive=1)를 켜지 않으면 이름 없이 locked 로만 알려 줍니다."""
     denied = _require_admin()
     if denied:
         return denied
-    batch = str((_json_object()).get("batch") or "")
-    if not batch:
-        return jsonify({"error": "batch 가 필요합니다"}), 400
+    where, params = "", []
+    if request.args.get("batch"):
+        where += " AND t.batch = ?"
+        params.append(request.args["batch"])
+    kind = request.args.get("kind")
+    if kind in ("image", "video"):
+        where += f" AND {'' if kind == 'video' else 'NOT '}({TRASH_VIDEO_SQL})"
+    limit = max(1, min(request.args.get("limit", 60, type=int), TRASH_PAGE_MAX))
+    before = request.args.get("before", type=int)
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"items": [], "total": 0, "next": None})
+    try:
+        total = conn.execute(f"SELECT COUNT(*) FROM ({TRASH_SELECT_SQL}{where})", params).fetchone()[0]
+        page_where, page_params = (" AND t.id < ?", [before]) if before else ("", [])
+        rows = conn.execute(f"{TRASH_SELECT_SQL}{where}{page_where} ORDER BY t.id DESC LIMIT ?",
+                            [*params, *page_params, limit + 1]).fetchall()
+        more, rows = len(rows) > limit, rows[:limit]
+        show_sensitive = _show_sensitive()
+        items = []
+        for r in rows:
+            locked = bool(r["sensitive"]) and not show_sensitive
+            item = {"id": r["id"], "batch": r["batch"], "reason": r["reason"], "moved_at": r["moved_at"],
+                    "size_bytes": r["size_bytes"], "media_type": "video" if r["is_video"] else "image", "locked": locked}
+            if not locked:
+                item.update(name=r["rel_path"].rsplit("/", 1)[-1], rel_path=r["rel_path"], media=r["name"],
+                            taken_at=r["taken_at"], duration=r["duration"], video_codec=r["video_codec"],
+                            rotation=r["rotation"], connected=_media_root(cfg, r) is not None)
+            items.append(item)
+        return jsonify({"items": items, "total": total, "next": rows[-1]["id"] if more else None})
+    finally:
+        conn.close()
+
+
+def _trash_file(conn, cfg, trash_id):
+    """볼 수 있는 정리함 파일 (행, 실제 경로 또는 None). 없거나 민감 사진 보기가 꺼져 있으면 (None, None).
+    경로는 그 매체의 .photo_trash 안에 있을 때만 돌려줍니다."""
+    r = conn.execute(f"{TRASH_SELECT_SQL} AND t.id = ?", (trash_id,)).fetchone()
+    if r is None or (r["sensitive"] and not _show_sensitive()):
+        return None, None
+    root = _media_root(cfg, r)
+    if root is None:
+        return r, None
+    try:
+        path = (root / r["trash_rel_path"]).resolve()
+        if (root / pix.TRASH_DIR) in path.parents and path.is_file():
+            return r, path
+    except (OSError, ValueError):
+        pass
+    return r, None
+
+
+def _with_trash_file(trash_id, respond):
+    """관리자 확인 → 파일 찾기 → respond(row, path) → 캐시하지 않는 응답."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"error": "not found"}), 404
+    try:
+        row, path = _trash_file(conn, cfg, trash_id)
+    finally:
+        conn.close()
+    if row is None:
+        return jsonify({"error": "정리함에 없는 파일입니다"}), 404
+    resp = make_response(respond(row, path))
+    resp.headers["Cache-Control"] = "no-store" if (row["sensitive"] or row["hidden"]) else "private, max-age=3600"
+    if resp.status_code >= 400 or resp.mimetype == "application/json":
+        resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+TRASH_SOURCE_MISSING = "매체가 연결되어 있지 않거나 정리함에 파일이 없습니다"
+
+
+@bp.route("/api/photos/trash/<int:trash_id>/image")
+def api_photo_trash_image(trash_id):
+    """정리함 파일의 미리보기 (size=s|l). 이미 만들어 둔 미리보기가 있으면 매체가 꺼져 있어도 보여 줍니다."""
+    size_key = request.args.get("size", "s")
+    if size_key not in THUMB_SIZES:
+        size_key = "s"
+
+    def respond(row, path):
+        rotation = (row["rotation"] or 0) % 360
+        cache = pix.thumb_path(row["sha256"], size_key, rotation)
+        try:
+            if not cache.exists():
+                if path is not None:
+                    pix.make_thumbnail(_preview_source_for(path), cache, size_key, rotation)
+                else:
+                    made = _thumb_without_source(row["sha256"], size_key, rotation, cache)
+                    if made is None:
+                        return jsonify({"error": TRASH_SOURCE_MISSING}), 404
+                    if isinstance(made, bytes):
+                        return Response(made, mimetype="image/jpeg")
+            return send_file(cache, mimetype="image/jpeg")
+        except Exception as exc:
+            return jsonify({"error": f"이미지를 열 수 없습니다: {type(exc).__name__}"}), 415
+    return _with_trash_file(trash_id, respond)
+
+
+@bp.route("/api/photos/trash/<int:trash_id>/file")
+def api_photo_trash_file(trash_id):
+    """정리함 원본. 브라우저가 재생하는 동영상·GIF 는 그대로(Range 지원), 나머지와 download=1 은 내려받기."""
+    def respond(row, path):
+        if path is None:
+            return jsonify({"error": TRASH_SOURCE_MISSING}), 404
+        inline = {**PLAYABLE_VIDEO, ".gif": "image/gif"}.get(path.suffix.lower())
+        download = inline is None or request.args.get("download") == "1"
+        try:
+            return send_file(path, mimetype=inline or _download_mimetype(path, row), conditional=True,
+                             as_attachment=download, download_name=path.name)
+        except OSError:
+            return jsonify({"error": "파일을 읽지 못했습니다"}), 404
+    return _with_trash_file(trash_id, respond)
+
+
+@bp.route("/api/photos/trash/<int:trash_id>/compat/status")
+def api_photo_trash_compat_status(trash_id):
+    """브라우저가 못 여는 정리함 동영상의 H.264 변환본 상태 (없으면 변환 시작)."""
+    return _with_trash_file(trash_id, lambda row, path: (
+        _compat_status(row["sha256"], path, row["duration"]) if row["is_video"]
+        else (jsonify({"error": "not found"}), 404)))
+
+
+@bp.route("/api/photos/trash/<int:trash_id>/compat")
+def api_photo_trash_compat(trash_id):
+    def respond(row, path):
+        compat = pix.compat_path(row["sha256"])
+        if not row["is_video"] or not compat.exists():
+            return jsonify({"error": "변환본이 아직 없습니다"}), 404
+        return send_file(compat, mimetype="video/mp4", conditional=True)
+    return _with_trash_file(trash_id, respond)
+
+
+@bp.route("/api/photos/trash/restore", methods=["POST"])
+def api_photo_trash_restore():
+    """body: {batch} 묶음 전체 또는 {ids: [정리함 파일 id, ...]} 고른 파일만."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = _json_object()
+    batch = str(body.get("batch") or "")
+    ids = body.get("ids")
+    if ids is not None and (not isinstance(ids, list) or not 0 < len(ids) <= 500
+                            or not all(type(i) is int for i in ids)):
+        return jsonify({"error": "ids 는 정리함 파일 id 목록(최대 500개)이어야 합니다"}), 400
+    if bool(batch) == bool(ids):
+        return jsonify({"error": "batch 또는 ids 중 하나가 필요합니다"}), 400
     conn, cfg = _db()
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
-        res = pix.restore_batch(conn, cfg, batch)
+        res = pix.restore_trash_files(conn, cfg, ids) if ids else pix.restore_batch(conn, cfg, batch)
         _invalidate_caches()
-        return jsonify({"success": True, "restored": res["restored"],
+        return jsonify({"success": True, "restored": res["restored"], "unindexed": res["unindexed"],
                         "skipped": [{"path": p, "reason": r} for p, r in res["skipped"]]})
     finally:
         conn.close()
@@ -5880,7 +6046,10 @@ def api_photo_video_compat_status(photo_id):
     row, src, _ = _compat_row(photo_id)
     if row is None:
         return jsonify({"error": "not found"}), 404
-    sha = row["sha256"]
+    return _compat_status(row["sha256"], src, row["duration"])
+
+
+def _compat_status(sha, src, duration):
     if pix.compat_path(sha).exists():
         return jsonify({"ready": True, "state": "ready", "progress": 1})
     with _compat_lock:
@@ -5889,7 +6058,7 @@ def api_photo_video_compat_status(photo_id):
             if src is None:
                 return jsonify({"ready": False, "state": "error", "error": "원본이 있는 매체가 연결되어 있지 않습니다"})
             job = _compat_jobs[sha] = {"state": "queued", "progress": 0, "error": None}
-            threading.Thread(target=_run_compat_job, args=(sha, src, row["duration"]), daemon=True).start()
+            threading.Thread(target=_run_compat_job, args=(sha, src, duration), daemon=True).start()
     return jsonify({"ready": False, **job})
 
 
