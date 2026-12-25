@@ -198,6 +198,9 @@ DEFAULT_EXTENSIONS = [
 RAW_EXTENSIONS = set(raw_preview.RAW_EXTENSIONS)
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".3gp", ".avi", ".mkv", ".mts", ".m2ts", ".wmv", ".mpg", ".mpeg", ".webm"}
 SIMILAR_MAX_DISTANCE = 10
+# 휴지통의 '유사한 사진 있음' 기준. 완전 삭제해도 되는지 판단하는 근거라서 엄격하게 봅니다
+# (실제 휴지통에서 거리 6 이상은 거의 다 회전·반전 비교에서 우연히 맞은 무관한 사진이었음)
+TRASH_SIMILAR_MAX_DISTANCE = 4
 DEFAULT_EXCLUDES = ["$RECYCLE.BIN", "System Volume Information", ".Trash-1000", ".Trashes", "lost+found"]
 
 SCHEMA = """
@@ -5202,14 +5205,14 @@ def cmd_trash(conn):
 # 정리함 파일(t)과 그 사진 기록(p, 없을 수 있음)에 대한 판정. LEFT JOIN photos p ON p.sha256 = t.sha256 와 함께 씁니다
 # 사본: 같은 내용(sha256)의 파일이 사진 목록에 살아 있음 (그중 한 경로, 없으면 NULL)
 TRASH_COPY_SQL = "(SELECT cf.rel_path FROM photo_files cf WHERE cf.photo_id = p.id AND cf.missing = 0 ORDER BY cf.id LIMIT 1)"
-# 유사: 살아 있는 비슷한 사진의 id (없으면 NULL). 정리할 때 대신 남긴 사진이 먼저이고, 없으면 pHash 가 가장 가까운 사진.
+# 유사: 살아 있는 비슷한 사진의 id (없으면 NULL). 정리할 때 대신 남긴 사진이 먼저이고, 없으면 pHash 거리가 TRASH_SIMILAR_MAX_DISTANCE 이하인 가장 가까운 사진.
 # GIF 로 묶은 파일의 kept_photo_id 는 새로 만든 GIF 라서 비슷한 사진으로 치지 않습니다
-TRASH_SIMILAR_SQL = """COALESCE(
+TRASH_SIMILAR_SQL = f"""COALESCE(
     (SELECT k.id FROM photos k WHERE t.reason != 'gif' AND k.id = t.kept_photo_id AND k.sha256 != t.sha256
         AND EXISTS (SELECT 1 FROM photo_files kf WHERE kf.photo_id = k.id AND kf.missing = 0)),
     (SELECT s.o FROM (SELECT b AS o, distance FROM photo_similar_pairs WHERE a = p.id
                       UNION ALL SELECT a, distance FROM photo_similar_pairs WHERE b = p.id) s
-        WHERE EXISTS (SELECT 1 FROM photo_files sf WHERE sf.photo_id = s.o AND sf.missing = 0)
+        WHERE s.distance <= {TRASH_SIMILAR_MAX_DISTANCE} AND EXISTS (SELECT 1 FROM photo_files sf WHERE sf.photo_id = s.o AND sf.missing = 0)
         ORDER BY s.distance, s.o LIMIT 1))"""
 
 

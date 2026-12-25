@@ -303,7 +303,8 @@ class PhotoTrashViewerTest(unittest.TestCase):
         dead = self.conn.execute("INSERT INTO photos (sha256, media_type) VALUES ('dead', 'image')").lastrowid
         self.live(other, "live/o.jpg")
         self.live(self.photo(copied), "live/c.jpg")
-        self.conn.execute("INSERT INTO photo_similar_pairs VALUES (?, ?, 3)", (self.photo(by_hash), other))
+        self.conn.execute("INSERT INTO photo_similar_pairs VALUES (?, ?, 4)", (self.photo(by_hash), other))
+        self.conn.execute("INSERT INTO photo_similar_pairs VALUES (?, ?, 6)", (self.photo(plain), other))   # 우연히 비슷한 무관한 사진
         self.conn.execute("INSERT INTO photo_similar_pairs VALUES (?, ?, 1)", (self.photo(gone), dead))   # 살아 있지 않은 사진
         self.conn.execute("UPDATE photo_trash SET kept_photo_id = ?, reason = 'similar' WHERE id = ?", (other, by_kept))
         self.conn.execute("UPDATE photo_trash SET kept_photo_id = ?, reason = 'gif' WHERE id = ?", (other, gif))
