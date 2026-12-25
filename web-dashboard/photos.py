@@ -3453,7 +3453,7 @@ TRASH_VIDEO_SQL = ("COALESCE(p.media_type = 'video', " + " OR ".join(
     f"lower(t.rel_path) LIKE '%{ext}'" for ext in sorted(pix.VIDEO_EXTENSIONS)) + ")")
 TRASH_SELECT_SQL = f"""
     SELECT t.id, t.batch, t.reason, t.sha256, t.media_id, t.rel_path, t.trash_rel_path, t.size_bytes, t.moved_at,
-           m.name AS name, p.taken_at, p.duration, p.video_codec, p.mime_type,
+           m.name AS name, p.taken_at, p.width, p.height, p.duration, p.video_codec, p.mime_type,
            {TRASH_VIDEO_SQL} AS is_video, {pix.TRASH_COPY_SQL} AS copy_path, {pix.TRASH_SIMILAR_SQL} AS similar_id,
            p.phash IS NOT NULL AS similar_known,
            COALESCE(fl.sensitive, 0) AS sensitive, COALESCE(fl.hidden, 0) AS hidden, COALESCE(fl.rotation, 0) AS rotation
@@ -3516,7 +3516,8 @@ def api_photo_trash_files():
                     "similar_known": bool(r["similar_known"]) or r["similar_id"] is not None}
             if not locked:
                 item.update(name=r["rel_path"].rsplit("/", 1)[-1], rel_path=r["rel_path"], media=r["name"],
-                            taken_at=r["taken_at"], duration=r["duration"], video_codec=r["video_codec"],
+                            taken_at=r["taken_at"], width=r["width"], height=r["height"],
+                            duration=r["duration"], video_codec=r["video_codec"],
                             copy_path=r["copy_path"],
                             rotation=r["rotation"], connected=_media_root(cfg, r) is not None)
             items.append(item)

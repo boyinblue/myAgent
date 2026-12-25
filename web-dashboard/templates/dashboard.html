@@ -409,11 +409,19 @@
     .photo-trash-badge { position: absolute; right: 5px; bottom: 5px; padding: 2px 6px; border-radius: 5px; background: rgba(0,0,0,0.65); color: #fff; font-size: 11px; }
     .photo-trash-name { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .photo-trash-meta { font-size: 11px; color: var(--text-muted); }
-    .trash-viewer { position: fixed; inset: 0; z-index: 1200; display: flex; flex-direction: column; gap: 10px; padding: 12px; box-sizing: border-box; background: rgba(2,6,23,0.94); color: #e2e8f0; }
+    .trash-viewer { position: fixed; inset: 0; z-index: 1199; display: flex; flex-direction: column; gap: 10px; padding: 12px; box-sizing: border-box; background: rgba(2,6,23,0.94); color: #e2e8f0; }
     .trash-viewer-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
     .trash-viewer-head b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .trash-viewer-stage { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; }
     .trash-viewer-stage img, .trash-viewer-stage video { max-width: 100%; max-height: 100%; min-height: 0; object-fit: contain; }
+    .trash-viewer-stage.compare { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: minmax(0, 1fr); align-items: stretch; gap: 12px; }
+    .trash-viewer-stage.compare figure { margin: 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 6px; }
+    .trash-compare-img { flex: 1 1 0; min-height: 0; display: flex; align-items: center; justify-content: center; font-size: 13px; }
+    .trash-viewer .trash-compare-open { width: 100%; height: 100%; padding: 0; border: 0; background: none; display: flex; align-items: center; justify-content: center; cursor: zoom-in; }
+    .trash-viewer-stage figcaption { flex: none; font-size: 12px; line-height: 1.45; text-align: center; color: #cbd5e1; overflow-wrap: anywhere; }
+    .trash-viewer-stage figcaption b { color: #f8fafc; }
+    @media (max-width: 640px) and (orientation: portrait) { .trash-viewer-stage.compare { grid-template-columns: minmax(0, 1fr); grid-template-rows: repeat(2, minmax(0, 1fr)); } }
+    .photo-trash-tag.similar:disabled { cursor: default; }
     .trash-viewer-note { flex: none; margin: 0; font-size: 13px; }
     .trash-viewer-meta { font-size: 12px; color: #cbd5e1; text-align: center; word-break: break-all; }
     .trash-viewer-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
@@ -3907,6 +3915,7 @@
       <div id="trashViewerMeta" class="trash-viewer-meta"></div>
       <div class="trash-viewer-actions">
         <button type="button" id="trashViewerPrev" onclick="stepTrashViewer(-1)">‹ 이전</button>
+        <button type="button" id="trashViewerCompare" onclick="toggleTrashCompare()"></button>
         <button type="button" onclick="restoreTrashFile(photoTrash.items[photoTrash.index].id, this)">↩ 되돌리기</button>
         <a id="trashViewerDownload" href="#">⬇ 내려받기</a>
         <button type="button" id="trashViewerNext" onclick="stepTrashViewer(1)">다음 ›</button>
@@ -11385,7 +11394,8 @@
   function onPhotoKeydown(ev) {
     if (ev.defaultPrevented || ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey) return;
     const trashViewer = document.getElementById('trashViewer');
-    if (trashViewer && trashViewer.style.display !== 'none') {
+    // 비교 화면에서 연 사진 상세보기가 위에 떠 있으면 키는 상세보기가 받습니다
+    if (trashViewer && trashViewer.style.display !== 'none' && document.getElementById('photoViewer').style.display === 'none') {
       if (ev.key === 'Escape') { ev.preventDefault(); closeTrashViewer(); }
       else if ((ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') && !ev.target.closest?.('video')) {
         ev.preventDefault();
@@ -15485,6 +15495,7 @@
     photoTrash.items = [];
     photoTrash.batches = [];
     photoTrash.anchor = null;
+    photoTrash.compare = false;
     photoTrash.selected.clear();   // 화면에서 사라진 파일이 선택된 채 지워지지 않게 합니다
     const tab = (on, label, call) => `<button type="button" class="${on ? 'on' : ''}" aria-pressed="${on}" onclick="${call}">${label}</button>`;
     const files = photoTrash.view === 'files';
@@ -15590,6 +15601,12 @@
     const stage = document.getElementById('trashViewerStage');
     stopTrashVideo();
     stage.replaceChildren();
+    const comparing = photoTrash.compare && !!it.similar_id;
+    const compareBtn = document.getElementById('trashViewerCompare');
+    compareBtn.style.display = it.similar_id ? '' : 'none';
+    compareBtn.textContent = comparing ? '🖼 버린 사진만 보기' : '🪞 유사한 사진과 비교';
+    stage.classList.toggle('compare', comparing);
+    if (comparing) { showTrashCompare(it, stage, token); return; }
     const note = (msg) => {
       let el = stage.querySelector('.trash-viewer-note');
       if (!el) { el = document.createElement('p'); el.className = 'trash-viewer-note'; stage.appendChild(el); }
@@ -15602,6 +15619,57 @@
     img.src = /\.gif$/i.test(it.name) && it.connected ? trashUrl(it.id, 'file') : trashUrl(it.id, 'image', '&size=l');
     stage.appendChild(img);
     if (it.media_type === 'video') note('매체가 연결되어 있지 않아 재생할 수 없습니다.');
+  }
+
+  // 🪞 버린 사진과 남아 있는 유사한 사진을 나란히 봅니다. 이전/다음으로 넘겨도 비교 보기가 이어집니다
+  function openTrashCompare(id) {
+    photoTrash.compare = true;
+    openTrashViewer(photoTrash.items.findIndex((it) => it && it.id === id));
+  }
+
+  function toggleTrashCompare() {
+    photoTrash.compare = !photoTrash.compare;
+    openTrashViewer(photoTrash.index);
+  }
+
+  async function showTrashCompare(it, stage, token) {
+    const facts = (p) => [p.width && p.height ? `${p.width}×${p.height}` : '', `${((p.size_bytes || 0) / 1e6).toFixed(1)}MB`,
+      p.taken_at ? `촬영 ${p.taken_at.replace('T', ' ').slice(0, 19)}` : '촬영일 없음'].filter(Boolean).join(' · ');
+    const side = (label) => {
+      const fig = document.createElement('figure');
+      fig.innerHTML = '<div class="trash-compare-img"></div><figcaption><b></b><br><span></span></figcaption>';
+      fig.querySelector('b').textContent = label;
+      stage.appendChild(fig);
+      return { box: fig.querySelector('.trash-compare-img'), text: fig.querySelector('span') };
+    };
+    const show = (box, src, alt) => {
+      const img = document.createElement('img');
+      img.alt = alt;
+      img.onerror = () => { box.textContent = '미리보기를 열 수 없습니다.'; };
+      img.src = src;
+      box.replaceChildren(img);
+      return img;
+    };
+    const old = side('🗑 버린 사진');
+    old.text.textContent = `${it.rel_path} · ${facts(it)}`;
+    show(old.box, trashUrl(it.id, 'image', '&size=l'), it.name);
+    const kept = side('🪞 남아 있는 사진 — 누르면 크게 열립니다');
+    kept.box.textContent = '불러오는 중…';
+    let d;
+    try { d = await readApiJson(await fetch(`/api/photos/${Number(it.similar_id)}${photoSensitiveOn() ? '?show_sensitive=1' : ''}`)); } catch (e) { d = { error: e.message }; }
+    if (token !== photoTrash.playToken) return;   // 그 사이 다른 사진으로 넘어감
+    if (d.error) { kept.box.textContent = d.error; return; }
+    photoState.rot[d.id] = d.rotation || 0;
+    const file = (d.files || []).find((f) => !f.missing) || {};
+    kept.text.textContent = [file.rel_path || file.path || '', facts(d)].filter(Boolean).join(' · ');
+    const img = show(kept.box, photoImgUrl(d.id, 'l', d.rotation || 0, d.edit_sig || ''), '남아 있는 유사한 사진');
+    const open = document.createElement('button');
+    open.type = 'button';
+    open.className = 'trash-compare-open';
+    open.setAttribute('aria-label', '남아 있는 사진 크게 보기');
+    open.onclick = () => openPhotoViewer(d.id);
+    open.appendChild(img);
+    kept.box.replaceChildren(open);
   }
 
   // 원본을 바로 재생하고, 브라우저가 못 여는 형식이면 H.264 변환본을 기다렸다 재생합니다 (사진 뷰어와 같은 방식)
@@ -15828,7 +15896,7 @@
   function trashMatchTags(it) {
     const tags = [];
     if (it.copy) tags.push(`<span class="photo-trash-tag copy" title="${escapeHtml(it.copy_path ? `남아 있는 사본: ${it.copy_path}` : '같은 내용의 사본이 사진 목록에 있습니다')}">✅ 사본 있음</span>`);
-    if (it.similar_id) tags.push(`<button type="button" class="photo-trash-tag similar" title="유사한 사진을 엽니다" onclick="openPhotoViewer(${Number(it.similar_id)})">🪞 유사한 사진 있음</button>`);
+    if (it.similar_id) tags.push(`<button type="button" class="photo-trash-tag similar" title="버린 사진과 나란히 비교합니다" onclick="openTrashCompare(${Number(it.id)})"${it.locked ? ' disabled' : ''}>🪞 유사한 사진 있음</button>`);
     if (!tags.length) {
       tags.push(it.similar_known ? '<span class="photo-trash-tag" title="같은 사본도 유사한 사진도 사진 목록에 없습니다">사본·유사 없음</span>'
         : '<span class="photo-trash-tag" title="사본은 없고, 비교할 정보가 없는 파일(동영상 등)이라 유사한 사진이 있는지 알 수 없습니다">사본 없음 · 유사 여부 모름</span>');
