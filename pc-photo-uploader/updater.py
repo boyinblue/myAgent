@@ -303,46 +303,116 @@ def _bat_encoding() -> str:
     return "mbcs" if os.name == "nt" else "utf-8"
 
 
+# PyInstaller --onefile 부모 프로세스가 물려주는 런타임 환경변수 — 새 .exe 는 이 값이 없어야
+# 자기만의 새 임시 폴더(_MEIxxxxx)를 만들고 정상으로 시작합니다.
+_PYINSTALLER_ENV_VARS = frozenset({
+    "_MEIPASS2",
+    "_MEIPASS",
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "TCL_LIBRARY",
+    "TK_LIBRARY",
+    "PYINSTALLER_RESET_ENVIRONMENT",
+})
+_PYINSTALLER_ENV_PREFIXES = ("_PYI_", "PYINSTALLER_")
+_MEI_PATH_MARKER = "_mei"   # _MEIxxxxx 임시 폴더 조각
+
+
+def clean_relaunch_env(env=None) -> dict:
+    """새 `.exe` 를 다시 띄울 때 넘길 환경변수 사본 — PyInstaller 런타임 값을 걷어냅니다.
+
+    · `_MEIPASS2` · `_PYI_*` · `PYINSTALLER_*` · `PYTHONHOME` · `PYTHONPATH` · `TCL_LIBRARY` · `TK_LIBRARY` 제거
+    · `PATH` 에서 `_MEIxxxxx` 임시 폴더 항목 제거 (나머지 항목과 순서는 그대로)
+    · 그 밖의 일반 환경변수는 값 그대로 유지
+    """
+    source = os.environ if env is None else env
+    cleaned = {}
+    for key, value in source.items():
+        upper = str(key).upper()
+        if upper in _PYINSTALLER_ENV_VARS or upper.startswith(_PYINSTALLER_ENV_PREFIXES):
+            continue
+        if upper == "PATH" and isinstance(value, str):
+            parts = [part for part in value.split(os.pathsep)
+                     if part and _MEI_PATH_MARKER not in part.lower()]
+            cleaned[key] = os.pathsep.join(parts)
+            continue
+        cleaned[key] = value
+    return cleaned
+
+
 def write_update_script(new_exe, target_exe, *, pid=None, restart=True, bat_path=None) -> Path:
-    """현재 프로세스(PID) 종료를 기다렸다가 기존 .exe 를 새 .exe 로 바꾸고 다시 실행하는 .bat 을 만듭니다."""
+    """현재 프로세스(PID) 종료를 기다렸다가 기존 .exe 를 새 .exe 로 바꾸고 다시 실행하는 .bat 을 만듭니다.
+
+    · .bat 스스로 PyInstaller --onefile 런타임 환경변수(_MEIPASS2·PYTHONHOME·TCL_LIBRARY 등)를 지웁니다.
+    · PID 종료 대기는 최대 30회(약 30초)까지만 기다리고 교체로 넘어갑니다.
+    · 교체 성공 후 1초 쉬었다가 새 실행 파일의 폴더(/D)를 작업 디렉터리로 새 .exe 를 띄웁니다.
+    · 시작·대기·교체·재실행 결과는 같은 폴더의 apply_update.log 에 시각과 함께 남습니다.
+    """
     new_exe = Path(new_exe)
     target_exe = Path(target_exe)
+    target_dir = target_exe.parent
     bat = Path(bat_path) if bat_path else new_exe.with_name("apply_update.bat")
     pid_text = str(int(pid)) if pid else ""
     lines = [
         "@echo off",
-        "setlocal",
+        "setlocal EnableExtensions",
+        "rem - do not inherit PyInstaller --onefile runtime env from the parent process",
+        'set "_MEIPASS2="',
+        'set "PYTHONHOME="',
+        'set "PYTHONPATH="',
+        'set "TCL_LIBRARY="',
+        'set "TK_LIBRARY="',
         f'set "NEW={new_exe}"',
         f'set "TARGET={target_exe}"',
+        f'set "TARGET_DIR={target_dir}"',
+        'set "LOG=%~dp0apply_update.log"',
+        f'>>"%LOG%" echo [%DATE% %TIME%] start: PID={pid_text or "-"} TARGET="%TARGET%"',
     ]
     if pid_text:
         lines += [
             f'set "OLD_PID={pid_text}"',
+            "set /a WAIT_TRIES=0",
             ":waitloop",
-            'tasklist /FI "PID eq %OLD_PID%" 2>nul | find /I "%OLD_PID%" >nul',
-            "if not errorlevel 1 (",
-            "  ping -n 2 127.0.0.1 >nul",
-            "  goto waitloop",
-            ")",
+            'tasklist /FI "PID eq %OLD_PID%" /NH 2>nul | find /I " %OLD_PID% " >nul',
+            "if errorlevel 1 goto process_exited",
+            "set /a WAIT_TRIES+=1",
+            "if %WAIT_TRIES% GEQ 30 goto wait_timeout",
+            "ping -n 2 127.0.0.1 >nul",
+            "goto waitloop",
+            ":wait_timeout",
+            '>>"%LOG%" echo [%DATE% %TIME%] wait timeout: PID %OLD_PID% still running after 30 tries, continue replace',
+            "goto copy_start",
+            ":process_exited",
+            '>>"%LOG%" echo [%DATE% %TIME%] old process exited: PID %OLD_PID% (waited %WAIT_TRIES%)',
+            ":copy_start",
         ]
     lines += [
         "set /a TRIES=0",
         ":copyloop",
         'move /Y "%NEW%" "%TARGET%" >nul 2>&1',
-        "if not errorlevel 1 goto launched",
+        "if not errorlevel 1 goto replaced",
         'copy /Y "%NEW%" "%TARGET%" >nul 2>&1',
-        "if not errorlevel 1 goto launched",
+        "if not errorlevel 1 goto replaced",
         "set /a TRIES+=1",
-        "if %TRIES% GEQ 30 goto cleanup",
+        "if %TRIES% GEQ 30 goto copy_failed",
         "ping -n 2 127.0.0.1 >nul",
         "goto copyloop",
-        ":launched",
+        ":replaced",
+        '>>"%LOG%" echo [%DATE% %TIME%] replaced: "%TARGET%" (try %TRIES%)',
     ]
     if restart:
-        lines.append('start "" "%TARGET%"')
+        lines += [
+            "ping -n 2 127.0.0.1 >nul",
+            'start "" /D "%TARGET_DIR%" "%TARGET%"',
+            '>>"%LOG%" echo [%DATE% %TIME%] launch: "%TARGET%"',
+        ]
     lines += [
+        "goto cleanup",
+        ":copy_failed",
+        '>>"%LOG%" echo [%DATE% %TIME%] replace failed: "%NEW%" -> "%TARGET%" (30 tries)',
         ":cleanup",
         'if exist "%NEW%" del "%NEW%" >nul 2>&1',
+        '>>"%LOG%" echo [%DATE% %TIME%] done',
         'del "%~f0" >nul 2>&1',
         "exit /b 0",
     ]
@@ -367,8 +437,22 @@ def current_executable() -> Path:
 
 
 def launch_update_script(bat_path) -> None:
-    """업데이트 .bat 을 창 없이 떼어 실행합니다 (앱은 바로 종료합니다)."""
+    """업데이트 .bat 을 창 없이 떼어 실행합니다 (앱은 바로 종료합니다).
+
+    부모 .exe(PyInstaller --onefile)의 런타임 환경변수 · 작업 디렉터리 · 표준 입출력 핸들을
+    물려주지 않도록 정리된 환경(clean_relaunch_env) · .bat 이 있는 폴더(cwd) · DEVNULL 로 띄웁니다.
+    """
+    bat = Path(bat_path)
     flags = 0
     if os.name == "nt":
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-    subprocess.Popen(["cmd.exe", "/c", str(bat_path)], creationflags=flags, close_fds=True)
+    subprocess.Popen(
+        ["cmd.exe", "/c", str(bat)],
+        creationflags=flags,
+        close_fds=True,
+        env=clean_relaunch_env(),
+        cwd=str(bat.parent),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )

@@ -36,7 +36,7 @@ from scanner import (CATEGORY_DELETE, CATEGORY_DELETED, CATEGORY_ERROR, CATEGORY
                      CancelledError as ScanCancelledError, ScannedFile)
 from version import APP_VERSION, window_title
 
-APP_TITLE = window_title()   # 'MyAgent 사진 업로더 v1.1.2' — 창 제목과 헤더에 함께 표시
+APP_TITLE = window_title()   # 'MyAgent 사진 업로더 v1.1.3' — 창 제목과 헤더에 함께 표시
 COLOR_OK = "#15803d"
 COLOR_ERR = "#dc2626"
 COLOR_MUTED = "#6b7280"

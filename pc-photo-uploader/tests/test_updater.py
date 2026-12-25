@@ -8,6 +8,8 @@ SHA-256 검증 다운로드 · 교체 .bat 스크립트.
 
 import hashlib
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -291,9 +293,63 @@ class UpdateScriptTest(unittest.TestCase):
         self.assertIn(":waitloop", text)
         self.assertIn('move /Y "%NEW%" "%TARGET%"', text)
         self.assertIn('copy /Y "%NEW%" "%TARGET%"', text)
-        self.assertIn('start "" "%TARGET%"', text)
+        self.assertIn('start "" /D "%TARGET_DIR%" "%TARGET%"', text)
         self.assertIn('del "%~f0"', text)
         self.assertIn("\r\n", text)
+
+    def test_script_clears_pyinstaller_runtime_env(self):
+        bat = updater.write_update_script(self.new, self.target, pid=4321)
+        text = self.read_bat(bat)
+        for var in ("_MEIPASS2", "PYTHONHOME", "PYTHONPATH", "TCL_LIBRARY", "TK_LIBRARY"):
+            self.assertIn(f'set "{var}="', text)
+        # 환경변수 초기화는 스크립트 맨 위에서, 새 파일을 건드리기 전에 합니다
+        self.assertLess(text.index('set "_MEIPASS2="'), text.index('move /Y'))
+        self.assertLess(text.index('set "TCL_LIBRARY="'), text.index('start "" /D'))
+
+    def test_script_uses_target_dir_and_delayed_start(self):
+        bat = updater.write_update_script(self.new, self.target, pid=4321)
+        text = self.read_bat(bat)
+        self.assertIn(f'set "TARGET_DIR={self.target.parent}"', text)
+        self.assertIn('start "" /D "%TARGET_DIR%" "%TARGET%"', text)
+        replaced_at = text.index(":replaced")
+        wait_at = text.index("ping -n 2 127.0.0.1 >nul", replaced_at)
+        start_at = text.index('start "" /D "%TARGET_DIR%" "%TARGET%"')
+        self.assertLess(replaced_at, wait_at)
+        self.assertLess(wait_at, start_at)
+
+    def test_script_waitloop_has_upper_bound_and_exact_pid_match(self):
+        bat = updater.write_update_script(self.new, self.target, pid=4321)
+        text = self.read_bat(bat)
+        self.assertIn("set /a WAIT_TRIES=0", text)
+        self.assertIn("set /a WAIT_TRIES+=1", text)
+        self.assertIn("if %WAIT_TRIES% GEQ 30 goto wait_timeout", text)
+        self.assertIn(':waitloop', text)
+        self.assertIn('tasklist /FI "PID eq %OLD_PID%" /NH', text)
+        self.assertIn('find /I " %OLD_PID% " >nul', text)
+        self.assertIn(":wait_timeout", text)
+
+    def test_script_logs_progress_to_apply_update_log(self):
+        bat = updater.write_update_script(self.new, self.target, pid=4321)
+        text = self.read_bat(bat)
+        self.assertIn('set "LOG=%~dp0apply_update.log"', text)
+        self.assertIn('>>"%LOG%" echo [%DATE% %TIME%]', text)
+        for label in ("start:", "old process exited:", "wait timeout:", "replaced:", "replace failed:", "launch:"):
+            self.assertIn(label, text)
+        # 로그는 교체·재실행 뒤 정리 단계보다 앞에 남습니다
+        self.assertLess(text.index("launch:"), text.index(":cleanup"))
+
+    def test_script_starts_new_exe_before_cleaning_up_and_self_deleting(self):
+        bat = updater.write_update_script(self.new, self.target, pid=4321)
+        text = self.read_bat(bat)
+        start_at = text.index('start "" /D "%TARGET_DIR%" "%TARGET%"')
+        log_at = text.index("launch:")
+        cleanup_at = text.index(":cleanup")
+        del_new_at = text.index('if exist "%NEW%" del "%NEW%"')
+        del_self_at = text.index('del "%~f0"')
+        self.assertLess(start_at, log_at)
+        self.assertLess(log_at, cleanup_at)
+        self.assertLess(cleanup_at, del_new_at)
+        self.assertLess(del_new_at, del_self_at)
 
     def test_script_without_pid_or_restart(self):
         bat = updater.write_update_script(self.new, self.target, pid=None, restart=False)
@@ -301,6 +357,7 @@ class UpdateScriptTest(unittest.TestCase):
         self.assertNotIn(":waitloop", text)
         self.assertNotIn('start ""', text)
         self.assertIn('move /Y "%NEW%" "%TARGET%"', text)
+        self.assertIn('set "_MEIPASS2="', text)
 
     def test_is_frozen_reflects_sys_frozen(self):
         with mock.patch.object(updater.sys, "frozen", True, create=True):
@@ -318,6 +375,89 @@ class UpdateScriptTest(unittest.TestCase):
         self.assertEqual(args[0][0], "cmd.exe")
         self.assertEqual(args[0][1], "/c")
         self.assertEqual(Path(args[0][2]), bat)
+
+    def test_launch_update_script_passes_clean_env_cwd_and_devnull(self):
+        bat = self.tmp / "upd" / "apply_update.bat"
+        bat.parent.mkdir(parents=True, exist_ok=True)
+        bat.write_text("@echo off\r\n", encoding="utf-8")
+        env = {
+            "_MEIPASS2": r"C:\Temp\_MEI12345",
+            "PYTHONHOME": r"C:\Temp\_MEI12345",
+            "TCL_LIBRARY": r"C:\Temp\_MEI12345\tcl",
+            "TK_LIBRARY": r"C:\Temp\_MEI12345\tcl\tk",
+            "PATH": os.pathsep.join(["/tmp/_MEI12345", "/usr/bin"]),
+            "USERNAME": "sejin",
+        }
+        with mock.patch.object(updater.subprocess, "Popen") as popen, \
+                mock.patch.object(updater.os, "environ", env):
+            updater.launch_update_script(bat)
+        args, kwargs = popen.call_args
+        self.assertEqual(args[0], ["cmd.exe", "/c", str(bat)])
+        passed_env = kwargs["env"]
+        for key in ("_MEIPASS2", "PYTHONHOME", "TCL_LIBRARY", "TK_LIBRARY"):
+            self.assertNotIn(key, passed_env)
+        self.assertEqual(passed_env["PATH"], "/usr/bin")
+        self.assertEqual(passed_env["USERNAME"], "sejin")
+        self.assertEqual(Path(kwargs["cwd"]), bat.parent)
+        self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
+        self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
+        self.assertTrue(kwargs["close_fds"])
+        if os.name == "nt":
+            self.assertNotEqual(kwargs["creationflags"], 0)
+
+
+class CleanRelaunchEnvTest(unittest.TestCase):
+    def test_removes_pyinstaller_runtime_vars_and_keeps_ordinary_vars(self):
+        env = {
+            "_MEIPASS2": r"C:\Users\me\AppData\Local\Temp\_MEI12345",
+            "PYTHONHOME": r"C:\Temp\_MEI12345",
+            "PYTHONPATH": r"C:\Temp\_MEI12345\lib",
+            "TCL_LIBRARY": r"C:\Temp\_MEI12345\tcl",
+            "TK_LIBRARY": r"C:\Temp\_MEI12345\tcl\tk",
+            "_PYI_ARCHIVE_FILE": r"C:\Apps\MyAgentUploader.exe",
+            "_PYI_PARENT_PROCESS_LEVEL": "1",
+            "PYINSTALLER_RESET_ENVIRONMENT": "1",
+            "PATH": os.pathsep.join([
+                "/tmp/_MEI12345",
+                "/usr/bin",
+                "/opt/_MEI999/bin",
+                "/usr/local/bin",
+            ]),
+            "USERNAME": "sejin",
+            "APPDATA": r"C:\Users\sejin\AppData\Roaming",
+            "TEMP": r"C:\Users\sejin\AppData\Local\Temp",
+        }
+        cleaned = updater.clean_relaunch_env(env)
+        for key in ("_MEIPASS2", "PYTHONHOME", "PYTHONPATH", "TCL_LIBRARY", "TK_LIBRARY",
+                    "_PYI_ARCHIVE_FILE", "_PYI_PARENT_PROCESS_LEVEL", "PYINSTALLER_RESET_ENVIRONMENT"):
+            self.assertNotIn(key, cleaned)
+        self.assertEqual(cleaned["PATH"].split(os.pathsep), ["/usr/bin", "/usr/local/bin"])
+        self.assertNotIn("_MEI", cleaned["PATH"])
+        self.assertEqual(cleaned["USERNAME"], "sejin")
+        self.assertEqual(cleaned["APPDATA"], r"C:\Users\sejin\AppData\Roaming")
+        self.assertEqual(cleaned["TEMP"], r"C:\Users\sejin\AppData\Local\Temp")
+        # 원본은 건드리지 않습니다
+        self.assertIn("_MEIPASS2", env)
+        self.assertIn("_MEI12345", env["PATH"])
+
+    def test_defaults_to_os_environ(self):
+        with mock.patch.dict(os.environ, {
+            "_MEIPASS2": r"C:\Temp\_MEI77777",
+            "TCL_LIBRARY": r"C:\Temp\_MEI77777\tcl",
+            "PATH": os.pathsep.join(["/tmp/_MEI77777", "/usr/bin"]),
+            "MYAGENT_TEST_KEEP": "kept",
+        }, clear=True):
+            cleaned = updater.clean_relaunch_env()
+        self.assertNotIn("_MEIPASS2", cleaned)
+        self.assertNotIn("TCL_LIBRARY", cleaned)
+        self.assertEqual(cleaned["PATH"], "/usr/bin")
+        self.assertEqual(cleaned["MYAGENT_TEST_KEEP"], "kept")
+
+    def test_empty_path_entries_are_dropped(self):
+        cleaned = updater.clean_relaunch_env({"PATH": os.pathsep.join(["", "/usr/bin", ""]), "KEEP": "1"})
+        self.assertEqual(cleaned["PATH"], "/usr/bin")
+        self.assertEqual(cleaned["KEEP"], "1")
 
 
 if __name__ == "__main__":
