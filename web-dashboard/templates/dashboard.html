@@ -1004,7 +1004,19 @@
     .day-section h3 .count { color: var(--text-muted); font-size: 13px; font-weight: normal; }
     /* 그날의 사진 헤더: 날짜별 전체 선택/해제 버튼 + 자물쇠 */
     .day-photo-head-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; flex: none; }
-    .day-photo-head-actions .photo-lock { margin-left: 0; }
+    /* 그날보기 사진 헤더의 🔒 민감 · 🙈 숨김 토글: 같은 크기·모양의 아이콘 버튼으로 통일
+       (🙈 숨김 버튼이 글자 라벨 때문에 가로로 길어지던 문제 — 아이콘만 두고 라벨은 title/aria-label 로) */
+    .day-photo-head-actions .photo-lock,
+    .day-photo-head-actions .photo-hidden-view { margin-left: 0; flex: none; display: inline-flex; align-items: center; justify-content: center;
+      box-sizing: border-box; width: 32px; height: 30px; padding: 0; font-size: 16px; font-weight: normal; line-height: 1; white-space: nowrap;
+      background: var(--bg-surface); color: var(--text); border: 1px solid var(--border-strong); border-radius: 6px; cursor: pointer;
+      transition: background 0.15s, border-color 0.15s, color 0.15s; }
+    .day-photo-head-actions .photo-lock:hover,
+    .day-photo-head-actions .photo-hidden-view:hover { background: var(--bg-inset); }
+    .day-photo-head-actions .photo-lock:active,
+    .day-photo-head-actions .photo-hidden-view:active { transform: translateY(1px); }
+    .day-photo-head-actions .photo-lock.on { background: var(--warning-soft); border-color: var(--warning-border); }
+    .day-photo-head-actions .photo-hidden-view.on { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); font-weight: normal; }
     .day-photo-select-all { font-size: 12px; font-weight: 600; padding: 3px 9px; border: 1px solid var(--border-strong); border-radius: 999px; background: var(--bg-surface); color: var(--text); cursor: pointer; white-space: nowrap; }
     .day-photo-select-all:hover { background: var(--bg-inset); }
     .day-photo-select-all[aria-pressed="true"] { background: #2563eb; border-color: #2563eb; color: #fff; }
@@ -3455,8 +3467,8 @@
           <span class="day-photo-head-actions">
             <select id="dayPhotoSort" class="day-photo-sort" onchange="onDayPhotoSortChange(this.value)" title="그날 사진 정렬" aria-label="그날 사진 정렬"><option value="taken_asc">촬영순</option><option value="name_asc">파일명순</option><option value="name_desc">파일명 역순</option></select>
             <button type="button" class="day-photo-select-all day-btn" id="dayPhotoSelectAllBtn" onclick="toggleDayPhotosSelection()" title="이 날 사진 전체 선택/해제" aria-pressed="false">전체</button>
-            {% if is_admin_user %}<button type="button" class="photo-lock" onclick="togglePhotoSensitive()">🔒</button>{% endif %}
-            {% if is_admin_user %}<button type="button" class="photo-hidden-view" id="dayHiddenBtn" onclick="toggleDayHiddenView()" title="그날의 숨김 사진도 함께 보기 (관리자)" aria-pressed="false">🙈 숨김 사진 보기</button>{% endif %}
+            {% if is_admin_user %}<button type="button" class="photo-lock" id="daySensitiveBtn" onclick="togglePhotoSensitive()" title="민감 사진은 숨겨져 있습니다 — 누르면 함께 봅니다 (관리자)" aria-label="민감 사진 보기" aria-pressed="false">🔒</button>{% endif %}
+            {% if is_admin_user %}<button type="button" class="photo-hidden-view" id="dayHiddenBtn" onclick="toggleDayHiddenView()" title="그날의 숨김 사진도 함께 보기 (관리자)" aria-label="숨김 사진 보기" aria-pressed="false">🙈</button>{% endif %}
           </span></h3>
         <div class="day-tags" id="dayTags"></div>
         {% if is_admin_user %}<div class="day-hidden-bar" id="dayHiddenBar" style="display:none;"></div>{% endif %}
@@ -8425,7 +8437,8 @@
     const on = photoState.admin && !!dayState.showHidden;
     btn.classList.toggle('on', on);
     btn.setAttribute('aria-pressed', on ? 'true' : 'false');
-    btn.textContent = on ? '🙈 숨김 사진 보는 중' : '🙈 숨김 사진 보기';
+    btn.textContent = '🙈';   // 🔒 버튼과 같은 아이콘 전용 크기 — 문구는 aria-label·title 로 유지
+    btn.setAttribute('aria-label', on ? '숨김 사진 보는 중' : '숨김 사진 보기');
     btn.title = on ? '그날의 숨김 사진도 함께 보는 중 — 누르면 다시 숨깁니다 (관리자)'
       : '그날의 숨김 사진도 함께 보기 (관리자)';
   }
@@ -9267,6 +9280,8 @@
     document.querySelectorAll('.photo-lock').forEach((b) => {
       b.textContent = on ? '🔓' : '🔒';
       b.classList.toggle('on', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      b.setAttribute('aria-label', on ? '민감 사진 보는 중' : '민감 사진 보기');
       b.title = on ? '민감 사진도 보는 중 — 누르면 다시 숨깁니다'
         : '민감 사진은 숨겨져 있습니다 — 누르면 함께 봅니다 (관리자)';
     });
