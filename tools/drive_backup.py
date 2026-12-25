@@ -477,13 +477,22 @@ def open_ro(path):
     return sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=60)
 
 
+DB_LOCK_WAIT = 120   # 다른 프로그램이 DB 를 붙잡고 있을 때 기다리는 시간(초)
+
+
 def copy_db(src, dest):
     """쓰는 중인 DB 도 안전하게 복사합니다. dest 가 쓰이고 있는 DB 여도 한 트랜잭션으로 바꿉니다."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    until = time.time() + 120
+    locked_since = None
 
-    def check(_status, _remaining, _total):
-        if time.time() > until:
+    def check(status, _remaining, _total):
+        # 잠겨서 진행하지 못한 시간만 잽니다. 큰 DB 는 복사 자체가 오래 걸리고, 다 끝난 뒤에도 한 번 불립니다
+        nonlocal locked_since
+        if status not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            locked_since = None
+            return
+        locked_since = locked_since or time.time()
+        if time.time() - locked_since > DB_LOCK_WAIT:
             raise BackupError(f"{dest.name} 을 다른 프로그램이 계속 쓰고 있어 바꾸지 못했습니다.")
     a, b = open_ro(src), sqlite3.connect(dest, timeout=30)
     try:
