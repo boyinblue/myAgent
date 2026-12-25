@@ -280,7 +280,8 @@ def api_phone_known():
 
 @bp.route("/api/phone/upload", methods=["PUT", "POST"])
 def api_phone_upload():
-    """본문 = 파일 그대로. 헤더: X-Device-Id, X-Device-Name, X-Asset-Id, X-File-Name, X-Created-At (ISO8601),
+    """본문 = 파일 그대로. 헤더: X-Device-Id, X-Device-Name, X-Asset-Id, X-File-Name,
+    X-Created-At (ISO8601 — 파일에 EXIF 촬영일이 없을 때만 저장 폴더·촬영 시각에 씁니다),
     X-Content-Sha256(선택, 있으면 받은 내용과 비교), X-Force-Upload(선택, '1' 이면 정리함에서 지운 사진도 다시 저장).
     이름·ID 헤더는 퍼센트 인코딩해도 됩니다.
     응답 status: saved(새로 저장) | duplicate(같은 내용이 이미 있음) | already(이 사진은 전에 받음).
@@ -352,7 +353,8 @@ def api_phone_upload():
                 if size == 0:
                     raise ValueError("빈 파일입니다")
 
-                created = _parse_time(_header("X-Created-At"))
+                # 파일의 EXIF 촬영일을 먼저 믿습니다. 앱이 보낸 값은 PC 파일 수정시각이라 9시간(UTC↔KST) 밀려 있기도 합니다.
+                created = _upload_created_time(tmp) or _parse_time(_header("X-Created-At"))
                 file_name = _clean(_header("X-File-Name"), f"IMG_{digest[:8]}")
                 now = pix.now_iso()
                 with _save_lock:
@@ -369,7 +371,7 @@ def api_phone_upload():
                         # 정리함(photo_trash) 기록이 있어도 다시 저장하고 그 기록을 되돌림으로 닫습니다.
                         live = _sha_is_live(conn, digest)
                         if not live:
-                            # 저장 위치는 기기 이름과 상관없이 <dir>/<YY>년도/<YYYYMM>/ (촬영 시각 X-Created-At 기준)
+                            # 저장 위치는 기기 이름과 상관없이 <dir>/<YY>년도/<YYYYMM>/ (촬영 시각 기준: EXIF → X-Created-At)
                             _, rel = store_uploaded_file(tmp, digest=digest, size=size, file_name=file_name, created=created,
                                                          root=root, sub=sub, target_root=target_root, overflowed=overflowed)
                         _close_trash_for_force_upload(conn, digest, now)
@@ -383,7 +385,7 @@ def api_phone_upload():
                         # 기록은 restored_at 이 비어 있으므로 계속 차단됩니다.
                         deleted_in_trash = bool(not dup and _deleted_in_trash(conn, digest))
                         if not dup and not deleted_in_trash:
-                            # 저장 위치는 기기 이름과 상관없이 <dir>/<YY>년도/<YYYYMM>/ (촬영 시각 X-Created-At 기준)
+                            # 저장 위치는 기기 이름과 상관없이 <dir>/<YY>년도/<YYYYMM>/ (촬영 시각 기준: EXIF → X-Created-At)
                             _, rel = store_uploaded_file(tmp, digest=digest, size=size, file_name=file_name, created=created,
                                                          root=root, sub=sub, target_root=target_root, overflowed=overflowed)
                         record_phone_upload(conn, device_id, asset_id, digest, rel, file_name, size, created, now)
@@ -1094,12 +1096,16 @@ WEB_UPLOAD_MAX_TOTAL_BYTES = 2 * 1024 ** 3    # 한 요청 전체 최대 2GB (mu
 
 
 def _upload_created_time(path):
-    """사진 EXIF 촬영 시각(있으면) → 저장 폴더를 촬영 달로 정합니다. 없으면 None(지금 달)."""
+    """사진 EXIF 촬영 시각(있으면) → 저장 폴더를 촬영 달로 정합니다.
+    없거나 못 읽거나(동영상 등) 비정상 연도(1900년 이전·하루 넘게 미래)면 None — 호출 쪽이 다른 시각으로 넘어갑니다."""
     try:
         info = pix.exif_taken_at(path)
+        created = _parse_time(info.get("taken_at")) if isinstance(info, dict) else None
+        if created is None or created.year < 1900 or created.timestamp() > time.time() + 86400:
+            return None
     except Exception:
         return None
-    return _parse_time(info.get("taken_at")) if isinstance(info, dict) else None
+    return created
 
 
 @bp.route("/api/photos/upload", methods=["POST"])
