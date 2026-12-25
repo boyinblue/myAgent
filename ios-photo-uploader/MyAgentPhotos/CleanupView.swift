@@ -208,7 +208,16 @@ final class CleanupModel: ObservableObject {
     private static let maxGIF = 60
 
     var duplicateGroups: [CleanupGroup] { groups.filter { $0.kind != .burst } }
-    var burstGroups: [CleanupGroup] { groups.filter { $0.kind == .burst } }
+    /// 연속 사진 묶음 — 장수가 많은 순서(동수면 최신 촬영 순)로 보여 줍니다.
+    var burstGroups: [CleanupGroup] {
+        groups.filter { $0.kind == .burst }.sorted { lhs, rhs in
+            if lhs.assets.count != rhs.assets.count { return lhs.assets.count > rhs.assets.count }
+            let ld = lhs.assets.compactMap { $0.creationDate }.max() ?? .distantPast
+            let rd = rhs.assets.compactMap { $0.creationDate }.max() ?? .distantPast
+            if ld != rd { return ld > rd }
+            return lhs.id < rhs.id
+        }
+    }
 
     var allScreenshotsSelected: Bool {
         !screenshotAssets.isEmpty && screenshotAssets.allSatisfy { screenshotSelection.contains($0.localIdentifier) }
@@ -504,12 +513,16 @@ final class CleanupModel: ObservableObject {
     func reloadScreenshots() {
         guard Uploader.shared.isAuthorized else { return }
         let options = PHFetchOptions()
-        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
         options.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
         let result = PHAsset.fetchAssets(with: options)
         var list: [PHAsset] = []
         result.enumerateObjects { asset, _, _ in
             if Self.isScreenshot(asset) { list.append(asset) }
+        }
+        // 오래된 사진이 먼저, 촬영일이 없는 사진은 뒤로
+        list.sort { lhs, rhs in
+            Self.oldestFirst(lhs.creationDate, lhs.localIdentifier, rhs.creationDate, rhs.localIdentifier)
         }
         screenshotAssets = list
         screenshotSelection = screenshotSelection.intersection(Set(list.map { $0.localIdentifier }))
@@ -566,6 +579,21 @@ final class CleanupModel: ObservableObject {
 
     private static func isScreenshot(_ asset: PHAsset) -> Bool {
         asset.mediaSubtypes.contains(.photoScreenshot)
+    }
+
+    /// 정리 탭 목록 정렬 — 오래된 사진이 먼저, 촬영일이 없는 사진은 뒤로(같은 시각이면 id 순).
+    private static func oldestFirst(_ lhsDate: Date?, _ lhsId: String, _ rhsDate: Date?, _ rhsId: String) -> Bool {
+        switch (lhsDate, rhsDate) {
+        case let (l?, r?):
+            if l != r { return l < r }
+            return lhsId < rhsId
+        case (.some, nil):
+            return true
+        case (nil, .some):
+            return false
+        default:
+            return lhsId < rhsId
+        }
     }
 
     private static func sameModification(_ cached: Double, _ current: Double) -> Bool {
@@ -681,11 +709,9 @@ final class CleanupModel: ObservableObject {
         let visible = documentHitById.values.filter { item in
             excludeScreenshotsFromDocuments ? !Self.isScreenshot(item.asset) : true
         }
+        // 오래된 사진이 먼저, 촬영일이 없는 사진은 뒤로
         documentItems = visible.sorted { lhs, rhs in
-            let ld = lhs.takenAt ?? .distantPast
-            let rd = rhs.takenAt ?? .distantPast
-            if ld != rd { return ld > rd }
-            return lhs.id < rhs.id
+            Self.oldestFirst(lhs.takenAt, lhs.id, rhs.takenAt, rhs.id)
         }
     }
 

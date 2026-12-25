@@ -30,6 +30,7 @@ private enum CleanupDateFormat {
 struct ScreenshotCleanupView: View {
     @ObservedObject var model: CleanupModel
     @State private var pending: CleanupBatchConfirm?
+    @State private var preview: CleanupPreviewItem?
     private let columns = [GridItem(.adaptive(minimum: 86), spacing: 6)]
 
     var body: some View {
@@ -41,6 +42,9 @@ struct ScreenshotCleanupView: View {
                           Task { await model.deleteSelectedScreenshots() }
                       },
                       secondaryButton: .cancel(Text("취소")))
+            }
+            .fullScreenCover(item: $preview) { item in
+                CleanupAssetPreview(item: item)
             }
     }
 
@@ -65,7 +69,7 @@ struct ScreenshotCleanupView: View {
         ContentUnavailableView {
             Label("스크린샷이 없어요", systemImage: "camera.viewfinder")
         } description: {
-            Text("아이폰이 스크린샷으로 분류한 사진이 있으면 여기에 최신순으로 바로 보여 줍니다.")
+            Text("아이폰이 스크린샷으로 분류한 사진이 있으면 여기에 오래된 순으로 바로 보여 줍니다.")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -107,16 +111,20 @@ struct ScreenshotCleanupView: View {
         LazyVGrid(columns: columns, spacing: 8) {
             ForEach(model.screenshotAssets, id: \.localIdentifier) { asset in
                 ScreenshotCell(asset: asset,
-                               selected: model.screenshotSelection.contains(asset.localIdentifier)) {
-                    model.toggleScreenshotSelection(asset.localIdentifier)
-                }
+                               selected: model.screenshotSelection.contains(asset.localIdentifier),
+                               onTap: { model.toggleScreenshotSelection(asset.localIdentifier) },
+                               onPreview: {
+                                   preview = CleanupPreviewItem(
+                                       id: asset.localIdentifier, asset: asset,
+                                       caption: "스크린샷 · \(CleanupDateFormat.text(asset.creationDate))")
+                               })
             }
         }
         .padding(.horizontal, 12)
     }
 
     private var footnote: some View {
-        Text("아이폰이 스크린샷으로 분류한 사진만 보여 줍니다(서버·네트워크 사용 없음). 삭제한 사진은 ‘최근 삭제된 항목’으로 옮겨져 30일 안에 되돌릴 수 있습니다.")
+        Text("아이폰이 스크린샷으로 분류한 사진만 오래된 순으로 보여 줍니다(서버·네트워크 사용 없음). 사진을 한 번 누르면 선택, 두 번 탭하면 크게 볼 수 있습니다. 삭제한 사진은 ‘최근 삭제된 항목’으로 옮겨져 30일 안에 되돌릴 수 있습니다.")
             .font(.footnote)
             .foregroundStyle(.secondary)
             .padding(.horizontal, 16)
@@ -137,19 +145,29 @@ private struct ScreenshotCell: View {
     let asset: PHAsset
     let selected: Bool
     let onTap: () -> Void
+    let onPreview: () -> Void
 
     var body: some View {
-        Button(action: onTap) {
-            VStack(alignment: .leading, spacing: 3) {
-                PickThumb(asset: asset, selected: selected)
-                Text(CleanupDateFormat.text(asset.creationDate))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+        VStack(alignment: .leading, spacing: 3) {
+            PickThumb(asset: asset, selected: selected)
+            Text(CleanupDateFormat.text(asset.creationDate))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .contentShape(Rectangle())
+        .cleanupTapOrDoubleTap(onTap: onTap, onDoubleTap: onPreview)
+        .contextMenu {
+            Button {
+                onPreview()
+            } label: {
+                Label("크게 보기", systemImage: "arrow.up.left.and.arrow.down.right")
             }
         }
-        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
         .accessibilityLabel(selected ? "스크린샷 선택됨" : "스크린샷")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction(named: Text("크게 보기")) { onPreview() }
     }
 }
 
@@ -160,6 +178,7 @@ private struct ScreenshotCell: View {
 struct DocumentCleanupView: View {
     @ObservedObject var model: CleanupModel
     @State private var pending: CleanupBatchConfirm?
+    @State private var preview: CleanupPreviewItem?
     private let columns = [GridItem(.adaptive(minimum: 118), spacing: 8)]
 
     var body: some View {
@@ -176,6 +195,9 @@ struct DocumentCleanupView: View {
                 if !exclude && !model.isDocumentScanning {
                     Task { await model.startDocumentScan() }
                 }
+            }
+            .fullScreenCover(item: $preview) { item in
+                CleanupAssetPreview(item: item)
             }
     }
 
@@ -337,16 +359,25 @@ struct DocumentCleanupView: View {
     private var grid: some View {
         LazyVGrid(columns: columns, spacing: 10) {
             ForEach(model.documentItems) { item in
-                DocumentCell(item: item, selected: model.documentSelection.contains(item.id)) {
-                    model.toggleDocumentSelection(item.id)
-                }
+                DocumentCell(item: item,
+                             selected: model.documentSelection.contains(item.id),
+                             onTap: { model.toggleDocumentSelection(item.id) },
+                             onPreview: { preview = previewItem(for: item) })
             }
         }
         .padding(.horizontal, 12)
     }
 
+    private func previewItem(for item: CleanupPickItem) -> CleanupPreviewItem {
+        let caption = ["문서 · \(CleanupDateFormat.text(item.takenAt)) · \(item.lineCount)줄 \(item.charCount)자",
+                       item.preview]
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        return CleanupPreviewItem(id: item.id, asset: item.asset, caption: caption)
+    }
+
     private var footnote: some View {
-        Text("아이폰 안에서 Vision으로 글자를 읽어 서류·영수증·메모 사진을 찾습니다(서버·네트워크 사용 없음). 간판·TV 화면·책 표지 같은 오탐을 줄이려고 글자 10줄·120자 이상(또는 6줄·200자 이상)이면서 인식 신뢰도가 높고 글자 영역이 화면 가운데에 넓게 퍼진 사진만 문서로 셉니다. 결과는 이 기기에 저장되어 다음에는 새 사진만 다시 읽습니다. iCloud에만 있는 사진은 건너뜁니다.")
+        Text("아이폰 안에서 Vision으로 글자를 읽어 서류·영수증·메모 사진을 찾습니다(서버·네트워크 사용 없음). 간판·TV 화면·책 표지 같은 오탐을 줄이려고 글자 10줄·120자 이상(또는 6줄·200자 이상)이면서 인식 신뢰도가 높고 글자 영역이 화면 가운데에 넓게 퍼진 사진만 문서로 셉니다. 오래된 사진부터 보여 주며, 사진을 한 번 누르면 선택, 두 번 탭하면 크게 볼 수 있습니다. 결과는 이 기기에 저장되어 다음에는 새 사진만 다시 읽습니다. iCloud에만 있는 사진은 건너뜁니다.")
             .font(.footnote)
             .foregroundStyle(.secondary)
             .padding(.horizontal, 16)
@@ -367,24 +398,34 @@ private struct DocumentCell: View {
     let item: CleanupPickItem
     let selected: Bool
     let onTap: () -> Void
+    let onPreview: () -> Void
 
     var body: some View {
-        Button(action: onTap) {
-            VStack(alignment: .leading, spacing: 3) {
-                PickThumb(asset: item.asset, selected: selected)
-                Text("\(CleanupDateFormat.text(item.takenAt)) · \(item.lineCount)줄 \(item.charCount)자")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Text(item.preview.isEmpty ? "텍스트 미리보기 없음" : item.preview)
-                    .font(.caption2)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+        VStack(alignment: .leading, spacing: 3) {
+            PickThumb(asset: item.asset, selected: selected)
+            Text("\(CleanupDateFormat.text(item.takenAt)) · \(item.lineCount)줄 \(item.charCount)자")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Text(item.preview.isEmpty ? "텍스트 미리보기 없음" : item.preview)
+                .font(.caption2)
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .contentShape(Rectangle())
+        .cleanupTapOrDoubleTap(onTap: onTap, onDoubleTap: onPreview)
+        .contextMenu {
+            Button {
+                onPreview()
+            } label: {
+                Label("크게 보기", systemImage: "arrow.up.left.and.arrow.down.right")
             }
         }
-        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
         .accessibilityLabel(selected ? "문서 사진 선택됨" : "문서 사진")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction(named: Text("크게 보기")) { onPreview() }
     }
 }
 
@@ -470,5 +511,232 @@ private struct CleanupDeleteBar: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .background(.ultraThinMaterial)
+    }
+}
+
+// MARK: - 크게 보기 (더블탭 미리보기)
+
+/// 정리 탭 썸네일을 크게 볼 때 넘기는 대상
+struct CleanupPreviewItem: Identifiable {
+    let id: String
+    let asset: PHAsset
+    let caption: String
+}
+
+/// 썸네일 한 번 탭 = 선택 토글, 두 번 탭 = 크게 보기.
+/// ExclusiveGesture라서 두 번 탭이면 한 번 탭(선택)은 실행되지 않습니다.
+private struct CleanupTapModifier: ViewModifier {
+    let onTap: () -> Void
+    let onDoubleTap: () -> Void
+
+    func body(content: Content) -> some View {
+        content.gesture(
+            ExclusiveGesture(TapGesture(count: 2), TapGesture(count: 1))
+                .onEnded { value in
+                    switch value {
+                    case .first: onDoubleTap()
+                    case .second: onTap()
+                    }
+                }
+        )
+    }
+}
+
+private extension View {
+    func cleanupTapOrDoubleTap(onTap: @escaping () -> Void, onDoubleTap: @escaping () -> Void) -> some View {
+        modifier(CleanupTapModifier(onTap: onTap, onDoubleTap: onDoubleTap))
+    }
+}
+
+/// 스크린샷·문서 썸네일을 크게 여는 전체 화면 미리보기.
+/// 핀치로 확대(최대 6배)·이동, 두 번 탭으로 확대/원래 크기 전환, 오른쪽 위 닫기 버튼으로 닫습니다.
+/// 기기에 있는 원본에서 고화질로 불러오며(iCloud 내려받기 없음) 서버·네트워크를 쓰지 않습니다.
+struct CleanupAssetPreview: View {
+    let item: CleanupPreviewItem
+    @Environment(\.dismiss) private var dismiss
+    @State private var image: UIImage?
+    @State private var inCloud = false
+    @State private var failed = false
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            if let image {
+                ZoomingImageView(image: image)
+                    .ignoresSafeArea()
+            } else if failed {
+                VStack(spacing: 10) {
+                    Image(systemName: inCloud ? "icloud.slash" : "photo.badge.exclamationmark")
+                        .font(.largeTitle)
+                    Text(inCloud ? "이 사진은 iCloud에만 있어 기기에서 불러올 수 없습니다." : "사진을 불러올 수 없습니다.")
+                        .font(.subheadline)
+                        .multilineTextAlignment(.center)
+                }
+                .foregroundStyle(.white.opacity(0.85))
+                .padding(.horizontal, 32)
+            } else {
+                ProgressView()
+                    .controlSize(.large)
+                    .tint(.white)
+            }
+
+            VStack(spacing: 0) {
+                HStack {
+                    Spacer()
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 40, height: 40)
+                            .background(.black.opacity(0.55), in: Circle())
+                    }
+                    .accessibilityLabel("닫기")
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+
+                Spacer()
+
+                if !item.caption.isEmpty {
+                    Text(item.caption)
+                        .font(.footnote)
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(3)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 12))
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 20)
+                }
+            }
+        }
+        .task(id: item.id) { await load() }
+        .statusBarHidden(true)
+    }
+
+    private func load() async {
+        image = nil
+        failed = false
+        inCloud = false
+        let loaded = await PreviewImageLoader.load(item.asset)
+        image = loaded.image
+        inCloud = loaded.inCloud
+        failed = loaded.image == nil
+    }
+}
+
+/// 크게 보기용 고화질 이미지 — 기기에 있는 자산만 불러옵니다(iCloud 내려받기 안 함, 네트워크 0).
+private enum PreviewImageLoader {
+    static func load(_ asset: PHAsset) async -> (image: UIImage?, inCloud: Bool) {
+        await withCheckedContinuation { (continuation: CheckedContinuation<(image: UIImage?, inCloud: Bool), Never>) in
+            let options = PHImageRequestOptions()
+            options.deliveryMode = .highQualityFormat
+            options.resizeMode = .none
+            options.isNetworkAccessAllowed = false
+            options.isSynchronous = false
+            let once = ResumeOnce()
+            PHImageManager.default().requestImage(
+                for: asset, targetSize: PHImageManagerMaximumSize,
+                contentMode: .aspectFit, options: options
+            ) { image, info in
+                let degraded = info?[PHImageResultIsDegradedKey] as? Bool ?? false
+                if degraded { return }
+                let inCloud = info?[PHImageResultIsInCloudKey] as? Bool ?? false
+                if once.claim() {
+                    continuation.resume(returning: (image, inCloud))
+                }
+            }
+        }
+    }
+}
+
+/// 핀치 확대·이동·두 번 탭 확대를 지원하는 UIKit 스크롤 뷰 래퍼
+private struct ZoomingImageView: UIViewRepresentable {
+    let image: UIImage
+
+    func makeUIView(context: Context) -> ZoomingScrollView {
+        let view = ZoomingScrollView()
+        view.display(image)
+        return view
+    }
+
+    func updateUIView(_ uiView: ZoomingScrollView, context: Context) {
+        uiView.display(image)
+    }
+}
+
+final class ZoomingScrollView: UIScrollView, UIScrollViewDelegate {
+    private let imageView = UIImageView()
+    private var shownImage: UIImage?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        configure()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configure()
+    }
+
+    private func configure() {
+        delegate = self
+        backgroundColor = .black
+        showsVerticalScrollIndicator = false
+        showsHorizontalScrollIndicator = false
+        contentInsetAdjustmentBehavior = .never
+        bouncesZoom = true
+        minimumZoomScale = 1
+        maximumZoomScale = 6
+        imageView.contentMode = .scaleAspectFit
+        addSubview(imageView)
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        addGestureRecognizer(doubleTap)
+    }
+
+    /// 같은 이미지면 그대로 두고, 새 이미지면 1배·원위치로 다시 보여 줍니다.
+    func display(_ image: UIImage) {
+        if shownImage === image { return }
+        shownImage = image
+        imageView.image = image
+        zoomScale = 1
+        contentInset = .zero
+        contentOffset = .zero
+        setNeedsLayout()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if zoomScale <= 1 {
+            imageView.frame = CGRect(origin: .zero, size: bounds.size)
+            contentSize = bounds.size
+        }
+    }
+
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
+
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        // 축소된 이미지가 화면보다 작을 때 가운데에 둡니다.
+        let insetX = max(0, (bounds.width - contentSize.width) / 2)
+        let insetY = max(0, (bounds.height - contentSize.height) / 2)
+        contentInset = UIEdgeInsets(top: insetY, left: insetX, bottom: insetY, right: insetX)
+    }
+
+    @objc private func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
+        if zoomScale > 1.01 {
+            setZoomScale(1, animated: true)
+            return
+        }
+        let point = recognizer.location(in: imageView)
+        let scale = min(maximumZoomScale, 2.5)
+        let size = CGSize(width: bounds.width / scale, height: bounds.height / scale)
+        let rect = CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2,
+                          width: size.width, height: size.height)
+        zoom(to: rect, animated: true)
     }
 }
