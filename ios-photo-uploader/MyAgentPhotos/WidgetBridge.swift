@@ -9,8 +9,13 @@ enum WidgetBridge {
 
     /// AppSettings 의 서버 설정을 App Group(config.json)에 씁니다. (위젯 TimelineProvider 가 읽음)
     static func syncSettings() {
+        WidgetDataStore.saveConfig(currentConfig())
+    }
+
+    /// 지금 설정을 위젯용 값으로 꺼냅니다. 메인 스레드에서 읽어 두고 파일 쓰기만 백그라운드로 보낼 때 씁니다.
+    static func currentConfig() -> SharedWidgetConfig {
         let settings = AppSettings.shared
-        let config = SharedWidgetConfig(
+        return SharedWidgetConfig(
             localURL: settings.serverURL.trimmingCharacters(in: .whitespacesAndNewlines),
             externalURL: settings.externalURL.trimmingCharacters(in: .whitespacesAndNewlines),
             token: settings.token.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -18,7 +23,6 @@ enum WidgetBridge {
             allowCellular: settings.allowCellular,
             updatedAt: Date()
         )
-        WidgetDataStore.saveConfig(config)
     }
 
     /// 사무실·추천 사진을 받아 App Group 에 저장하고 홈 화면 위젯을 다시 그립니다.

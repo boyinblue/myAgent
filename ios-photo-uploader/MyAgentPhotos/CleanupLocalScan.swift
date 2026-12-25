@@ -61,6 +61,14 @@ enum DocumentOCRStore {
         guard let url = fileURL, let data = try? JSONEncoder().encode(file) else { return }
         try? data.write(to: url, options: .atomic)
     }
+
+    /// JSON 인코딩·파일 쓰기를 별도 직렬 큐에서 합니다 (메인 스레드에서 큰 캐시 저장을 기다리지 않도록).
+    /// 직렬 큐라 저장 순서는 부른 순서를 그대로 따릅니다.
+    private static let saveQueue = DispatchQueue(label: "com.myagent.photos.ocrcache", qos: .utility)
+
+    static func saveInBackground(_ records: [String: DocumentOCRRecord]) {
+        saveQueue.async { save(records) }
+    }
 }
 
 struct DocumentOCRResult {

@@ -83,7 +83,8 @@ struct BurstGIFWizardView: View {
 
     private var keeperName: String {
         guard let asset = keeperAsset else { return "대표 없음" }
-        return PHAssetResource.assetResources(for: asset).first?.originalFilename ?? "대표 사진"
+        let name = CleanupAssetSort.fileName(asset)
+        return name.isEmpty ? "대표 사진" : name
     }
 
     private var frameSeconds: Double { Double(frameMs) / 1000 }

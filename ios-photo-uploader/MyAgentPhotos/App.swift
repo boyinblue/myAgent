@@ -32,7 +32,9 @@ struct MyAgentPhotosApp: App {
 final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
-        WidgetBridge.syncSettings()   // 위젯이 읽을 서버 설정을 App Group 에 넘겨 둡니다
+        // 위젯이 읽을 서버 설정을 App Group 에 넘겨 둡니다 — 설정 읽기는 메인에서, 파일 쓰기는 백그라운드에서
+        let widgetConfig = WidgetBridge.currentConfig()
+        DispatchQueue.global(qos: .utility).async { WidgetDataStore.saveConfig(widgetConfig) }
         BackgroundScheduler.register()
         Uploader.shared.start()
         return true

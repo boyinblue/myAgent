@@ -5,9 +5,29 @@ import Photos
 /// 파일명을 자연 숫자 비교(`localizedStandardCompare`, IMG_9 < IMG_10)로 가려 연속 촬영 사진의 순서가 뒤집히지 않게 합니다.
 /// 파일명이 없는 항목은 기존처럼 `localIdentifier` 순으로 폴백하고, 날짜가 없는 사진은 오래된 순·최신 순 모두 뒤로 보냅니다.
 enum CleanupAssetSort {
-    /// 사진의 원본 파일명 (없으면 빈 문자열)
+    /// 파일 이름 조회 캐시.
+    /// `PHAssetResource.assetResources(for:)` 는 에셋마다 사진 보관함 DB 를 읽는 비싼 조회라
+    /// 정렬 비교·화면 그리기마다 부르면 메인 스레드가 오래 막힙니다. 한 번 읽은 이름은 기기 안에서 기억합니다.
+    private final class FileNameCache {
+        private let cache = NSCache<NSString, NSString>()
+        init() { cache.countLimit = 60_000 }
+
+        func fileName(for asset: PHAsset, compute: () -> String) -> String {
+            let key = asset.localIdentifier as NSString
+            if let hit = cache.object(forKey: key) { return hit as String }
+            let value = compute()
+            cache.setObject(value as NSString, forKey: key)
+            return value
+        }
+    }
+
+    private static let fileNameCache = FileNameCache()
+
+    /// 사진의 원본 파일명 (없으면 빈 문자열). 같은 사진은 캐시에서 바로 돌려줍니다.
     static func fileName(_ asset: PHAsset) -> String {
-        PHAssetResource.assetResources(for: asset).first?.originalFilename ?? ""
+        fileNameCache.fileName(for: asset) {
+            PHAssetResource.assetResources(for: asset).first?.originalFilename ?? ""
+        }
     }
 
     /// 오래된 순(오름차순) — 촬영 시각 → 파일명(자연 숫자 비교, .orderedAscending) → localIdentifier
@@ -30,16 +50,21 @@ enum CleanupAssetSort {
         comesBefore(lhsDate, lhsAsset, rhsDate, rhsAsset, newestFirst: true)
     }
 
+    /// 파일 이름 문자열 두 개를 자연 숫자 비교합니다. 어느 한쪽이 비어 있거나 같으면 `.orderedSame`
+    /// (호출부가 기존 id/localIdentifier 순으로 폴백합니다).
+    /// - Parameter newestFirst: true 면 최신 순이므로 `.orderedDescending` 쪽이 먼저 옵니다.
+    static func compareNames(_ lhs: String, _ rhs: String, newestFirst: Bool) -> ComparisonResult {
+        guard !lhs.isEmpty, !rhs.isEmpty else { return .orderedSame }
+        let order = lhs.localizedStandardCompare(rhs)
+        guard order != .orderedSame else { return .orderedSame }
+        return newestFirst ? flipped(order) : order
+    }
+
     /// 파일명만 자연 숫자 비교합니다. 어느 한쪽에 파일명이 없거나 파일명이 같으면 `.orderedSame`
     /// (호출부가 기존 id/localIdentifier 순으로 폴백합니다).
     /// - Parameter newestFirst: true 면 최신 순이므로 `.orderedDescending` 쪽이 먼저 옵니다.
     static func compareFileNames(_ lhs: PHAsset, _ rhs: PHAsset, newestFirst: Bool) -> ComparisonResult {
-        let lName = fileName(lhs)
-        let rName = fileName(rhs)
-        guard !lName.isEmpty, !rName.isEmpty else { return .orderedSame }
-        let order = lName.localizedStandardCompare(rName)
-        guard order != .orderedSame else { return .orderedSame }
-        return newestFirst ? flipped(order) : order
+        compareNames(fileName(lhs), fileName(rhs), newestFirst: newestFirst)
     }
 
     /// 묶음 안에서 가장 늦게 찍은 사진 (같은 시각이면 파일명이 가장 뒤인 사진, 날짜가 있는 사진 우선)

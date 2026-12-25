@@ -629,7 +629,8 @@ struct CleanupAssetPreview: View {
 
     private var fileTitle: String {
         guard let asset = currentAsset else { return "사진" }
-        return PHAssetResource.assetResources(for: asset).first?.originalFilename ?? "파일 이름 없음"
+        let name = CleanupAssetSort.fileName(asset)
+        return name.isEmpty ? "파일 이름 없음" : name
     }
 
     private var subtitleText: String {

@@ -24,11 +24,12 @@ enum UploadError: LocalizedError {
 /// 사진 보관함의 원본 파일(HEIC/JPG/DNG/MOV …)을 앱의 임시 폴더(Outbox)로 꺼냅니다.
 /// 편집한 사진도 원본을 보냅니다. 라이브 포토는 사진 부분만 보냅니다.
 enum PhotoExporter {
-    static var outbox: URL {
+    /// 앱 임시 폴더(Outbox) — 한 번만 찾아 두어 잦은 호출에서도 파일 시스템을 보지 않습니다
+    static let outbox: URL = {
         let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("Outbox")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
-    }
+    }()
 
     static func primaryResource(for asset: PHAsset) -> PHAssetResource? {
         let resources = PHAssetResource.assetResources(for: asset)

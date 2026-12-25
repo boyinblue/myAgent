@@ -316,7 +316,7 @@ final class CleanupModel: ObservableObject {
 
     /// 묶음 정렬(최신 순) — 촬영 시각이 같은 초로 동률이면 최신 사진의 파일명을 자연 숫자 비교(최신 순)로 가리고,
     /// 파일명이 없으면 기존처럼 묶음 id 순으로 폴백합니다.
-    private static func newestGroupFirst(_ lhs: CleanupGroup, _ rhs: CleanupGroup) -> Bool {
+    private nonisolated static func newestGroupFirst(_ lhs: CleanupGroup, _ rhs: CleanupGroup) -> Bool {
         let ld = lhs.assets.compactMap { $0.creationDate }.max() ?? .distantPast
         let rd = rhs.assets.compactMap { $0.creationDate }.max() ?? .distantPast
         if ld != rd { return ld > rd }
@@ -362,17 +362,22 @@ final class CleanupModel: ObservableObject {
             progressText = ""
         }
 
-        let snaps = Self.loadSnaps()
         progressText = "서버 분석 결과를 확인하는 중…"
         let hadServerConfig = AppSettings.shared.apiRoutes != nil
         let server = await CleanupAPI.fetchGroups(deviceId: AppSettings.shared.deviceId)
         if server == nil && hadServerConfig {
             lastError = "서버 분석 결과를 불러오지 못했습니다. 기기에서 찾은 후보만 보여 드려요."
         }
-        let bursts = Self.buildBurstGroups(from: snaps, assetPhotoIds: server?.assetPhotoIds ?? [:])
-        let duplicates = Self.buildDuplicateGroups(from: snaps, server: server)
-        // 최신 촬영 순 — 같은 초로 동률이면 최신 사진의 파일명(자연 숫자 비교)으로 가립니다
-        let all = (duplicates + bursts).sorted { Self.newestGroupFirst($0, $1) }
+        progressText = "사진 보관함을 살펴보는 중…"
+        // 사진 보관함 전체 열거·묶음 만들기는 사진이 많으면 오래 걸려 화면을 막으므로 메인 스레드 밖에서 합니다
+        let computed = await Task.detached(priority: .userInitiated) { () -> [CleanupGroup] in
+            let snaps = CleanupModel.loadSnaps()
+            let bursts = CleanupModel.buildBurstGroups(from: snaps, assetPhotoIds: server?.assetPhotoIds ?? [:])
+            let duplicates = CleanupModel.buildDuplicateGroups(from: snaps, server: server)
+            // 최신 촬영 순 — 같은 초로 동률이면 최신 사진의 파일명(자연 숫자 비교)으로 가립니다
+            return (duplicates + bursts).sorted { CleanupModel.newestGroupFirst($0, $1) }
+        }.value
+        let all = computed
         groups = all
         var next: [String: String] = [:]
         for group in all {
@@ -386,7 +391,7 @@ final class CleanupModel: ObservableObject {
         scanned = true
     }
 
-    static func loadSnaps() -> [Snap] {
+    nonisolated static func loadSnaps() -> [Snap] {
         let options = PHFetchOptions()
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
         options.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
@@ -400,7 +405,7 @@ final class CleanupModel: ObservableObject {
         return snaps
     }
 
-    static func snapOrder(_ a: Snap, _ b: Snap) -> Bool {
+    nonisolated static func snapOrder(_ a: Snap, _ b: Snap) -> Bool {
         let da = a.date ?? .distantPast
         let db = b.date ?? .distantPast
         if da != db { return da < db }
@@ -411,7 +416,7 @@ final class CleanupModel: ObservableObject {
     }
 
     /// 긴 연속 촬영은 GIF 최대 장수(60장)마다 나눕니다
-    static func chunked(_ list: [Snap]) -> [[Snap]] {
+    nonisolated static func chunked(_ list: [Snap]) -> [[Snap]] {
         var out: [[Snap]] = []
         var start = 0
         while start < list.count {
@@ -424,7 +429,7 @@ final class CleanupModel: ObservableObject {
     }
 
     /// 연속 사진 묶음 — 같은 burstIdentifier 또는 2초 이내 · 같은 화소 크기로 이어진 촬영
-    static func buildBurstGroups(from snaps: [Snap], assetPhotoIds: [String: Int] = [:]) -> [CleanupGroup] {
+    nonisolated static func buildBurstGroups(from snaps: [Snap], assetPhotoIds: [String: Int] = [:]) -> [CleanupGroup] {
         var byBurst: [String: [Snap]] = [:]
         var singles: [Snap] = []
         for snap in snaps {
@@ -489,7 +494,7 @@ final class CleanupModel: ObservableObject {
     }
 
     /// 중복·유사 묶음 — 서버 분석(같은 SHA-256 · pHash 유사) 우선 + 기기에서 찾은 후보(같은 시각·같은 화소 크기)
-    static func buildDuplicateGroups(from snaps: [Snap], server: ServerCleanupGroups?) -> [CleanupGroup] {
+    nonisolated static func buildDuplicateGroups(from snaps: [Snap], server: ServerCleanupGroups?) -> [CleanupGroup] {
         var assetById: [String: PHAsset] = [:]
         for snap in snaps {
             let id = snap.asset.localIdentifier
@@ -552,7 +557,7 @@ final class CleanupModel: ObservableObject {
         return groups
     }
 
-    private static func formatSnapshot(_ date: Date) -> String {
+    private nonisolated static func formatSnapshot(_ date: Date) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "ko_KR")
         formatter.dateFormat = "M월 d일 HH:mm"
@@ -614,7 +619,7 @@ final class CleanupModel: ObservableObject {
         case .duplicates, .bursts:
             await scan()
         case .screenshots:
-            reloadScreenshots()
+            await reloadScreenshotsNow()
         case .documents:
             await startDocumentScan()
         }
@@ -627,18 +632,34 @@ final class CleanupModel: ObservableObject {
         reloadScreenshots()
     }
 
+    /// 스크린샷 목록을 새로 읽습니다 (보관함 열거는 메인 스레드 밖에서).
     func reloadScreenshots() {
         guard Uploader.shared.isAuthorized else { return }
+        Task { await reloadScreenshotsNow() }
+    }
+
+    /// 스크린샷 목록을 기다려 새로 읽습니다 (툴바 ‘다시 찾기’·당김 새로고침).
+    func reloadScreenshotsNow() async {
+        guard Uploader.shared.isAuthorized else { return }
+        let list = await Task.detached(priority: .userInitiated) { CleanupModel.loadScreenshotAssets() }.value
+        applyScreenshots(list)
+    }
+
+    nonisolated static func loadScreenshotAssets() -> [PHAsset] {
         let options = PHFetchOptions()
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
         options.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
         let result = PHAsset.fetchAssets(with: options)
         var list: [PHAsset] = []
         result.enumerateObjects { asset, _, _ in
-            if Self.isScreenshot(asset) { list.append(asset) }
+            if isScreenshot(asset) { list.append(asset) }
         }
         // 오래된 사진이 먼저, 촬영일이 없는 사진은 뒤로 — 같은 초로 동률이면 파일명 자연 숫자 비교
         list.sort { CleanupAssetSort.oldestFirst($0, $1) }
+        return list
+    }
+
+    private func applyScreenshots(_ list: [PHAsset]) {
         screenshotAssets = list
         screenshotSelection = screenshotSelection.intersection(Set(list.map { $0.localIdentifier }))
         screenshotLoaded = true
@@ -692,7 +713,7 @@ final class CleanupModel: ObservableObject {
         documentStopRequested = true
     }
 
-    private static func isScreenshot(_ asset: PHAsset) -> Bool {
+    private nonisolated static func isScreenshot(_ asset: PHAsset) -> Bool {
         asset.mediaSubtypes.contains(.photoScreenshot)
     }
 
@@ -700,7 +721,7 @@ final class CleanupModel: ObservableObject {
         abs(cached - current) < 0.001
     }
 
-    private static func loadImageAssetsNewestFirst() -> [PHAsset] {
+    private nonisolated static func loadImageAssetsNewestFirst() -> [PHAsset] {
         let options = PHFetchOptions()
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
         options.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
@@ -725,12 +746,12 @@ final class CleanupModel: ObservableObject {
         defer { isDocumentScanning = false }
 
         if !ocrCacheLoaded {
-            ocrCache = DocumentOCRStore.load()
+            ocrCache = await Task.detached(priority: .userInitiated) { DocumentOCRStore.load() }.value
             ocrCacheLoaded = true
         }
 
         let includeScreenshots = !excludeScreenshotsFromDocuments
-        let allAssets = Self.loadImageAssetsNewestFirst()
+        let allAssets = await Task.detached(priority: .userInitiated) { CleanupModel.loadImageAssetsNewestFirst() }.value
         let candidates = (includeScreenshots ? allAssets : allAssets.filter { !Self.isScreenshot($0) })
             .filter { !deletedAssetIds.contains($0.localIdentifier) }
         documentTotal = candidates.count
@@ -824,7 +845,8 @@ final class CleanupModel: ObservableObject {
 
     private func saveOCRCache() {
         guard ocrCacheLoaded else { return }
-        DocumentOCRStore.save(ocrCache)
+        let snapshot = ocrCache
+        DocumentOCRStore.saveInBackground(snapshot)   // JSON 인코딩·파일 쓰기는 별도 직렬 큐에서 (메인 스레드 보호)
     }
 
     // MARK: 스크린샷 · 문서 일괄 삭제 (최근 삭제된 항목으로)

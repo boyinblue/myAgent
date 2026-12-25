@@ -112,7 +112,7 @@ final class OriginalNameSyncer: ObservableObject {
             return
         }
 
-        let assets = candidateAssets(uploadedIds)
+        let assets = await Task.detached(priority: .userInitiated) { OriginalNameSyncer.candidateAssets(uploadedIds) }.value
         total = assets.count
         var result = OriginalNameSyncSummary()
         guard !assets.isEmpty else {
@@ -168,8 +168,8 @@ final class OriginalNameSyncer: ObservableObject {
         status = result.cancelled ? "취소됨 — 여기까지 처리한 결과입니다" : "완료"
     }
 
-    /// 이미 서버에 올라간(전송 완료 기록이 있는) 사진만 골라 최신 촬영일순으로 돌려줍니다.
-    private func candidateAssets(_ ids: Set<String>) -> [PHAsset] {
+    /// 이미 서버에 올라간(전송 완료 기록이 있는) 사진만 골라 최신 촬영일순으로 돌려줍니다. (메인 스레드 밖에서 실행)
+    private nonisolated static func candidateAssets(_ ids: Set<String>) -> [PHAsset] {
         let options = PHFetchOptions()
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
         let result = PHAsset.fetchAssets(with: options)

@@ -193,7 +193,7 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         cancelRetry()
 
         await restoreTasks()
-        rebuildQueue()
+        await rebuildQueue()
         guard NetworkMonitor.shared.allows(cellular: cfg.allowCellular) else {
             message = cfg.allowCellular ? "인터넷 연결을 기다리는 중" : "와이파이 연결을 기다리는 중 (설정에서 데이터 전송을 켤 수 있어요)"
             return
@@ -206,7 +206,7 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
             }
             if !UserDefaults.standard.bool(forKey: serverRestoreKey(cfg.deviceId)) {
                 guard await restoreFromServer(cfg, endpoint) else { return }
-                rebuildQueue()
+                await rebuildQueue()
             }
             message = "\(routeLabel) 연결 · " + (queue.isEmpty && inFlight.isEmpty ? finishedMessage : "전송 중")
             fill()
@@ -268,26 +268,31 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         return ServerKnownResult(known: known, totalForDevice: totalForDevice)
     }
 
-    /// 아직 기록되지 않고 전송 중이지도 않은 보관함 사진·동영상의 asset ID
-    private func pendingCandidateIds() -> [String] {
-        let result = PHAsset.fetchAssets(with: nil)
+    /// 아직 기록되지 않고 전송 중이지도 않은 보관함 사진·동영상의 asset ID.
+    /// 보관함 전체 열거는 사진이 많으면 오래 걸려 화면을 막으므로 백그라운드에서 돌립니다.
+    private func pendingCandidateIds() async -> [String] {
         let sent = ledger.ids, flying = inFlight
-        var ids: [String] = []
-        ids.reserveCapacity(result.count)
-        result.enumerateObjects { asset, _, _ in
-            let id = asset.localIdentifier
-            if !sent.contains(id), !flying.contains(id) { ids.append(id) }
-        }
-        return ids
+        return await Task.detached(priority: .userInitiated) { () -> [String] in
+            let result = PHAsset.fetchAssets(with: nil)
+            var ids: [String] = []
+            ids.reserveCapacity(result.count)
+            result.enumerateObjects { asset, _, _ in
+                let id = asset.localIdentifier
+                if !sent.contains(id), !flying.contains(id) { ids.append(id) }
+            }
+            return ids
+        }.value
     }
 
     /// 보관함의 모든 사진·동영상 asset ID (동영상 전송 설정과 관계없이 기록 복구에 씀)
-    private func allLibraryAssetIds() -> [String] {
-        let result = PHAsset.fetchAssets(with: nil)
-        var ids: [String] = []
-        ids.reserveCapacity(result.count)
-        result.enumerateObjects { asset, _, _ in ids.append(asset.localIdentifier) }
-        return ids
+    private func allLibraryAssetIds() async -> [String] {
+        await Task.detached(priority: .userInitiated) { () -> [String] in
+            let result = PHAsset.fetchAssets(with: nil)
+            var ids: [String] = []
+            ids.reserveCapacity(result.count)
+            result.enumerateObjects { asset, _, _ in ids.append(asset.localIdentifier) }
+            return ids
+        }.value
     }
 
     /// 설정 화면의 “서버 기록과 다시 맞추기” — 로컬 기록은 그대로 두고,
@@ -314,7 +319,7 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
             recordSyncError = "서버 주소를 확인할 수 없습니다"
             return
         }
-        let candidates = pendingCandidateIds()
+        let candidates = await pendingCandidateIds()
         do {
             let result = try await queryServerKnown(cfg, endpoint, assetIds: candidates) { done, total in
                 self.recordSyncStatus = "서버 기록을 확인하는 중… (\(done)/\(total))"
@@ -322,7 +327,7 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
             ledger.add(result.known)
             uploadedCount = ledger.count
             UserDefaults.standard.set(true, forKey: serverRestoreKey(cfg.deviceId))
-            rebuildQueue()
+            await rebuildQueue()
             recordSyncStatus = result.known.isEmpty
                 ? "서버 기록과 맞췄습니다 · 새로 추가할 기록이 없습니다 (전송 완료 \(ledger.count)개)"
                 : "서버 기록과 맞췄습니다 · 서버에 이미 있던 사진 \(result.known.count)개를 기록에 추가했습니다 (전송 완료 \(ledger.count)개)"
@@ -366,18 +371,18 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         ledger.reset()
         uploadedCount = 0
         UserDefaults.standard.removeObject(forKey: serverRestoreKey(cfg.deviceId))
-        rebuildQueue()
+        await rebuildQueue()
         recordSyncStatus = "서버 기록을 다시 받는 중…"
         do {
-            // 2) 보관함 전체를 서버 기록과 대조해 다시 채웁니다
-            let ids = allLibraryAssetIds()
+            // 2) 보관함 전체를 서버 기록과 대조해 다시 채웁니다 (열거는 백그라운드에서)
+            let ids = await allLibraryAssetIds()
             let result = try await queryServerKnown(cfg, endpoint, assetIds: ids) { done, total in
                 self.recordSyncStatus = "서버 기록을 다시 받는 중… (\(done)/\(total))"
             }
             ledger.add(result.known)
             uploadedCount = ledger.count
             UserDefaults.standard.set(true, forKey: serverRestoreKey(cfg.deviceId))
-            rebuildQueue()
+            await rebuildQueue()
             var summary = "로컬 기록을 비우고 서버 기록 \(result.known.count)개로 다시 맞췄습니다"
             if let totalForDevice = result.totalForDevice, totalForDevice > result.known.count {
                 summary += " (서버 전체 \(totalForDevice)개 중 이 아이폰 보관함에 남은 사진 기준)"
@@ -398,18 +403,25 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         var files = Set<String>()
         for task in tasks {
             guard let desc = task.taskDescription, let info = decode(desc) else { continue }
-            if task.state == .running || task.state == .suspended {
-                inFlight.insert(info.assetId)
-                inFlightNames[info.assetId] = info.fileName
-                report(info.assetId, sent: task.countOfBytesSent, total: task.countOfBytesExpectedToSend)
-                files.insert(info.file)
+            guard task.state == .running || task.state == .suspended else { continue }
+            if ledger.contains(info.assetId) {
+                // 예전 버전(예: 15·24)에서 남은 백그라운드 작업인데 그사이 다른 업로드로 이미 전송 완료된 사진 —
+                // 보내는 중 자리를 차지하지 않도록 취소합니다 (곧바로 requeue 되지만 기록에 있어 다시 보내지 않음)
+                task.cancel()
+                continue
             }
+            inFlight.insert(info.assetId)
+            inFlightNames[info.assetId] = info.fileName
+            report(info.assetId, sent: task.countOfBytesSent, total: task.countOfBytesExpectedToSend)
+            files.insert(info.file)
         }
-        // 작업에 연결되지 않은 임시 파일(내보내다 앱이 꺼진 것)은 지웁니다
+        // 작업에 연결되지 않은 임시 파일(내보내다 앱이 꺼진 것)은 지웁니다 — 폴더 훑기는 메인 스레드 밖에서
         let outbox = PhotoExporter.outbox
-        for name in (try? FileManager.default.contentsOfDirectory(atPath: outbox.path)) ?? [] where !files.contains(name) {
-            try? FileManager.default.removeItem(at: outbox.appendingPathComponent(name))
-        }
+        await Task.detached(priority: .utility) {
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: outbox.path)) ?? [] where !files.contains(name) {
+                try? FileManager.default.removeItem(at: outbox.appendingPathComponent(name))
+            }
+        }.value
         tasksRestored = true
     }
 
@@ -426,35 +438,77 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         return PHAsset.fetchAssets(with: options)
     }
 
-    private func rebuildQueue() {
-        let result = fetchLibrary()
+    /// 전송 큐 계산 결과
+    struct QueueComputation {
+        let ids: [String]
+        let total: Int
+    }
+
+    /// 전송 큐를 다시 만듭니다. 보관함 전체를 훑는 PhotoKit 열거·정렬은 사진이 많으면 수십 초가 걸려
+    /// 메인 스레드를 막으므로(화면은 뜨는데 터치가 안 먹는 원인) 백그라운드에서 계산하고 결과만 반영합니다.
+    private func rebuildQueue() async {
         let sent = ledger.ids, flying = inFlight, failed = failures
-        // PHFetchResult 는 이미 creationDate 내림차순이지만, 촬영일이 같은 사진·촬영일이 없는 사진까지
-        // 순서를 확정하기 위해 Swift 에서 한 번 더 최신 촬영일순(creationDate DESC)으로 정렬합니다.
-        var candidates: [(id: String, date: Date?, name: String, order: Int)] = []
+        let includeVideos = AppSettings.shared.includeVideos
+        let computed = await Task.detached(priority: .userInitiated) { () -> QueueComputation in
+            Uploader.computeQueue(sent: sent, flying: flying, failed: failed, includeVideos: includeVideos)
+        }.value
+        totalAssets = computed.total
+        queue = computed.ids
+        uploadedCount = ledger.count
+        updatePending()
+    }
+
+    /// 보낼 대상인 사진·동영상 asset ID 를 최신 촬영일순(creationDate DESC)으로 추립니다. (메인 스레드 밖에서 실행)
+    /// 파일 이름 조회(`PHAssetResource.assetResources`)는 에셋마다 비싼 조회라
+    /// 촬영 시각이 같은 초로 동률인 사진에만 부릅니다.
+    nonisolated static func computeQueue(sent: Set<String>, flying: Set<String>, failed: [String: Int],
+                                         includeVideos: Bool) -> QueueComputation {
+        let options = PHFetchOptions()
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+        options.predicate = includeVideos
+            ? NSPredicate(format: "mediaType == %d OR mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
+            : NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
+        let result = PHAsset.fetchAssets(with: options)
+        var candidates: [(id: String, date: Date?, order: Int, asset: PHAsset)] = []
+        candidates.reserveCapacity(result.count)
         result.enumerateObjects { asset, index, _ in
             let id = asset.localIdentifier
             guard !sent.contains(id), !flying.contains(id), (failed[id] ?? 0) < 3 else { return }
-            candidates.append((id: id, date: asset.creationDate, name: CleanupAssetSort.fileName(asset), order: index))
+            candidates.append((id: id, date: asset.creationDate, order: index, asset: asset))
         }
+        // PHFetchResult 는 이미 creationDate 내림차순이지만, 촬영일이 같은 사진·촬영일이 없는 사진까지
+        // 순서를 확정하기 위해 Swift 에서 한 번 더 최신 촬영일순(creationDate DESC)으로 정렬합니다.
         candidates.sort { a, b in
             switch (a.date, b.date) {
             case let (da?, db?) where da != db: return da > db
             case (_?, nil): return true
             case (nil, _?): return false
-            default: break
+            default: return a.order < b.order   // 같은 촬영 시각이면 보관함(최신) 순서 — 아래에서 파일명으로 다시 가립니다
             }
-            // 촬영일이 같은 초로 동률이면 파일명 자연 숫자 비교(최신 순)로 가립니다
-            if !a.name.isEmpty && !b.name.isEmpty {
-                let byName = a.name.localizedStandardCompare(b.name)
-                if byName != .orderedSame { return byName == .orderedDescending }
-            }
-            return a.order < b.order   // 파일명이 없으면 보관함(최신) 순서 그대로
         }
-        totalAssets = result.count
-        queue = candidates.map { $0.id }
-        uploadedCount = ledger.count
-        updatePending()
+        var ids: [String] = []
+        ids.reserveCapacity(candidates.count)
+        var start = 0
+        while start < candidates.count {
+            // 같은 촬영 시각(촬영일이 없는 사진은 서로 같음)이 이어지는 구간을 찾습니다
+            var end = start + 1
+            while end < candidates.count, candidates[end].date == candidates[start].date { end += 1 }
+            if end - start == 1 {
+                ids.append(candidates[start].id)
+            } else {
+                // 촬영일이 같은 초로 동률이면 파일명 자연 숫자 비교(최신 순)로 가립니다
+                let tied = candidates[start..<end].map { item -> (id: String, order: Int, name: String) in
+                    (id: item.id, order: item.order, name: CleanupAssetSort.fileName(item.asset))
+                }.sorted { a, b in
+                    let byName = CleanupAssetSort.compareNames(a.name, b.name, newestFirst: true)
+                    if byName != .orderedSame { return byName == .orderedDescending }
+                    return a.order < b.order   // 파일명이 없으면 보관함(최신) 순서 그대로
+                }
+                ids.append(contentsOf: tied.map { $0.id })
+            }
+            start = end
+        }
+        return QueueComputation(ids: ids, total: result.count)
     }
 
     private func fill() {
@@ -522,7 +576,9 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
     private func finished(info desc: String?, status: Int, body: Data, errorText: String?, cancelled: Bool,
                           unreachable: Bool) {
         guard let desc, let info = decode(desc) else { return }
-        try? FileManager.default.removeItem(at: PhotoExporter.outbox.appendingPathComponent(info.file))
+        // 업로드가 끝난 임시 파일은 백그라운드에서 지웁니다 (메인 스레드에서 큰 파일 삭제를 기다리지 않도록)
+        let fileURL = PhotoExporter.outbox.appendingPathComponent(info.file)
+        Task.detached(priority: .utility) { _ = try? FileManager.default.removeItem(at: fileURL) }
         let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
         let result = json?["status"] as? String
         if errorText == nil, status == 200, let result, ["saved", "duplicate", "already"].contains(result) {
