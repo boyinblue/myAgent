@@ -484,6 +484,8 @@
       align-items: center; gap: 6px; background: var(--bg-inverse); color: #fff; padding: 8px 12px; border-radius: 14px; box-shadow: 0 8px 24px rgba(0,0,0,0.35);
       max-width: calc(100vw - 24px); font-size: 13px; }
     .photo-sel-bar.show { display: flex; }
+    /* 우클릭 사진 메뉴(#photoMenu)가 열려 있는 동안에는 하단 선택 메뉴 막대(#photoSelBar)를 숨겨 두 메뉴가 겹치지 않게 합니다. 메뉴를 닫으면 선택이 남아 있을 때 늘 그대로 다시 보입니다 */
+    body.photo-menu-open #photoSelBar { display: none; }
     .photo-sel-bar b { margin-right: 6px; }
     .photo-sel-bar button { background: var(--bg-inverse); color: #fff; border: 1px solid #334155; border-radius: 8px; padding: 5px 10px; font-size: 13px; cursor: pointer; }
     .photo-sel-bar button:hover { background: var(--bg-inverse); }
@@ -1083,7 +1085,8 @@
       color: var(--accent); font: inherit; font-weight: 600; line-height: inherit; text-decoration: none; cursor: pointer; }
     .photo-viewer-info button.photo-camera-link:hover, .photo-viewer-info button.photo-camera-link:focus-visible { text-decoration: underline; background: var(--accent-soft); border-color: var(--accent-border); }
     /* 사진 오른쪽 클릭 메뉴. 사본이 여러 개일 때 어느 파일인지 고르는 목록으로도 씁니다 */
-    .photo-menu { position: fixed; z-index: 1260; min-width: 190px; max-width: min(420px, calc(100vw - 12px)); max-height: calc(100vh - 12px); overflow-y: auto; box-sizing: border-box;
+    /* z-index 1260 > #photoSelBar(900) · #photoTip(1250) 보다 위에 뜨고, 작은 화면에서도 맨 아래 삭제까지 보이게 스크롤합니다 */
+    .photo-menu { position: fixed; z-index: 1260; min-width: 190px; max-width: min(420px, calc(100vw - 12px)); max-height: calc(100vh - 16px); overflow-y: auto; box-sizing: border-box;
       padding: 5px; background: var(--bg-surface); border: 1px solid var(--border-strong); border-radius: 10px; box-shadow: 0 10px 28px rgba(15,23,42,0.3); outline: none; font-size: 13px; }
     .photo-menu .head { padding: 5px 10px 6px; color: var(--text-muted); font-size: 12px; font-weight: 600; }
     .photo-menu hr { border: none; border-top: 1px solid var(--border); margin: 4px 6px; }
@@ -11077,13 +11080,17 @@
       btns[(next + btns.length) % btns.length].focus();
     });
     document.body.appendChild(menu);
+    document.body.classList.add('photo-menu-open');   // 메뉴가 열려 있는 동안 하단 선택 막대(#photoSelBar)를 숨깁니다
     const r = menu.getBoundingClientRect();
     menu.style.left = `${Math.max(6, Math.min(at.x, document.documentElement.clientWidth - r.width - 6))}px`;
     menu.style.top = `${Math.max(6, Math.min(at.y, window.innerHeight - r.height - 6))}px`;
     menu.focus({ preventScroll: true });
   }
 
-  function closePhotoMenu() { document.getElementById('photoMenu')?.remove(); }
+  function closePhotoMenu() {
+    document.getElementById('photoMenu')?.remove();
+    document.body.classList.remove('photo-menu-open');   // 선택이 남아 있으면 #photoSelBar 는 자연스럽게 다시 보입니다
+  }
 
   // 사진을 민감·숨김 처리하거나 삭제해 목록으로 돌아갈 때, 리스트 위에 떠 있던 사진 메뉴(#photoMenu)와
   // 버튼 툴팁(#photoTip)을 함께 닫습니다 (뷰어가 닫히거나 사진이 목록에서 빠질 때 잔류 방지)
