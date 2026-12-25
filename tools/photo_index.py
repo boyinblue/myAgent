@@ -298,6 +298,8 @@ CREATE TABLE IF NOT EXISTS photo_flags (
     low_priority INTEGER DEFAULT 0,     -- 1이면 노출 우선순위 낮춤 (폴더 키워드 규칙 low_priority · 숨김과 별개)
     note TEXT,                          -- 사람이 쓴 설명 (대시보드 사진 보기에서 입력)
     user_title TEXT,                    -- 사람이 직접 붙인 사진 제목 (목록·뷰어에서 가장 먼저 표시, AI 재분석에도 유지)
+    crop_json TEXT,                     -- ✂️ 비파괴 크롭: {x,y,w,h} 0~1 정규화 (회전 적용 후 이미지 기준). NULL 이면 크롭 없음. 원본 파일은 그대로
+    highlights_json TEXT,               -- 🔲 비파괴 강조 박스: [{id,x,y,w,h,color,label}] 정규화 배열. NULL/빈 배열이면 없음. 원본 파일은 그대로
     view_count INTEGER DEFAULT 0,       -- 사진 목록에서 노출된 횟수 (선호도 가중치)
     click_count INTEGER DEFAULT 0,      -- 상세보기를 연 횟수 (선호도 가중치)
     updated_at TEXT
@@ -580,6 +582,8 @@ PHOTO_HISTORY_LABELS = {
     "moved": ("이동", "📁"),
     "renamed": ("이름 변경", "✏️"),
     "rotated": ("회전", "🔄"),
+    "cropped": ("크롭", "✂️"),
+    "highlighted": ("강조 박스", "🔲"),
     "date_changed": ("촬영일 수정", "📅"),
     "memo_updated": ("메모·제목 수정", "✏️"),
     "tag_updated": ("태그 수정", "🏷"),
@@ -778,6 +782,10 @@ def migrate(conn):
     # 사람이 직접 붙인 사진 제목 (빈 문자열·NULL 이면 설명·폴더·태그에서 만든 기본 제목을 씁니다)
     if flag_cols and "user_title" not in flag_cols:
         conn.execute("ALTER TABLE photo_flags ADD COLUMN user_title TEXT")
+    # ✂️ 비파괴 크롭·🔲 강조 박스 (정규화 좌표 JSON — 원본 파일·sha256 은 바꾸지 않습니다)
+    for col in ("crop_json", "highlights_json"):
+        if flag_cols and col not in flag_cols:
+            conn.execute(f"ALTER TABLE photo_flags ADD COLUMN {col} TEXT")
     ai_cols = {r[1] for r in conn.execute("PRAGMA table_info(photo_ai)")}
     for col in ("hints", "comment", "location"):
         if ai_cols and col not in ai_cols:
@@ -4672,15 +4680,213 @@ def folder_overlaps(conn, allowed_ids=None, limit=50):
     return out[:limit]
 
 
+# ---------------------------------------------------------------- 비파괴 편집(크롭 · 강조 박스)
+# 원본 파일과 sha256 은 절대 바꾸지 않고, photo_flags 에 정규화 좌표(0~1)만 저장합니다.
+#  - crop_json: 회전 적용 후 '전체' 이미지 기준 {x,y,w,h}
+#  - highlights_json: 크롭까지 적용한 '보여 주는' 이미지 기준 사각형 배열 (최대 20개)
+EDIT_MIN_CROP = 0.02          # 크롭 최소 크기 (가로·세로 각각 2%)
+EDIT_MIN_HIGHLIGHT = 0.005    # 강조 박스 최소 크기 (0.5%)
+EDIT_MAX_HIGHLIGHTS = 20
+EDIT_LABEL_MAX = 80
+EDIT_COLORS = ("#ef4444", "#facc15", "#22c55e", "#3b82f6")   # 빨강 · 노랑 · 초록 · 파랑
+
+
+def _finite_float(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    v = float(v)
+    if v != v or v in (float("inf"), float("-inf")):
+        return None
+    return v
+
+
+def parse_crop(raw):
+    """crop_json(문자열/객체)을 정규화 dict 로 돌려줍니다. 잘못된 값이면 None.
+    x,y 는 0~1 로 클램핑, w,h 는 최소 EDIT_MIN_CROP 이상으로 클램핑하며 이미지 밖으로 나가지 않게 맞춥니다."""
+    if not raw:
+        return None
+    try:
+        d = json.loads(raw) if isinstance(raw, str) else raw
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(d, dict):
+        return None
+    vals = [_finite_float(d.get(k)) for k in ("x", "y", "w", "h")]
+    if any(v is None for v in vals):
+        return None
+    x, y, w, h = vals
+    if w <= 0 or h <= 0:
+        return None
+    w = min(max(w, EDIT_MIN_CROP), 1.0)
+    h = min(max(h, EDIT_MIN_CROP), 1.0)
+    x = min(max(x, 0.0), 1.0 - w)
+    y = min(max(y, 0.0), 1.0 - h)
+    return {"x": round(x, 6), "y": round(y, 6), "w": round(w, 6), "h": round(h, 6)}
+
+
+def parse_highlights(raw):
+    """highlights_json(문자열/리스트)을 정규화 목록으로 돌려줍니다. 잘못된 항목은 건너뛰고 최대 EDIT_MAX_HIGHLIGHTS 개."""
+    if not raw:
+        return []
+    try:
+        arr = json.loads(raw) if isinstance(raw, str) else raw
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(arr, list):
+        return []
+    out = []
+    for i, b in enumerate(arr[:EDIT_MAX_HIGHLIGHTS]):
+        if not isinstance(b, dict):
+            continue
+        vals = [_finite_float(b.get(k)) for k in ("x", "y", "w", "h")]
+        if any(v is None for v in vals):
+            continue
+        x, y, w, h = vals
+        if w <= 0 or h <= 0:
+            continue
+        w = min(max(w, EDIT_MIN_HIGHLIGHT), 1.0)
+        h = min(max(h, EDIT_MIN_HIGHLIGHT), 1.0)
+        x = min(max(x, 0.0), 1.0 - w)
+        y = min(max(y, 0.0), 1.0 - h)
+        color = str(b.get("color") or EDIT_COLORS[0]).strip().lower()
+        if not re.fullmatch(r"#[0-9a-f]{6}", color):
+            color = EDIT_COLORS[0]
+        label = b.get("label") if isinstance(b.get("label"), str) else ""
+        bid = b.get("id")
+        bid = str(bid).strip()[:64] if bid is not None and str(bid).strip() else f"hl-{i + 1}"
+        out.append({"id": bid, "x": round(x, 6), "y": round(y, 6), "w": round(w, 6), "h": round(h, 6),
+                    "color": color, "label": label.strip()[:EDIT_LABEL_MAX]})
+    return out
+
+
+def edit_signature(crop=None, highlights=None):
+    """썸네일 캐시 파일 이름에 붙일 짧은 편집 서명. 크롭·강조가 모두 없으면 '' (기존 캐시 파일 이름 유지)."""
+    c = parse_crop(crop)
+    hl = parse_highlights(highlights)
+    if not c and not hl:
+        return ""
+    a = json.dumps(c, sort_keys=True, separators=(",", ":")) if c else ""
+    b = json.dumps(hl, sort_keys=True, separators=(",", ":"), ensure_ascii=False) if hl else ""
+    return hashlib.sha256((a + "|" + b).encode("utf-8")).hexdigest()[:10]
+
+
+def _hex_rgb(color):
+    try:
+        c = str(color).strip().lower()
+        if re.fullmatch(r"#[0-9a-f]{6}", c):
+            return int(c[1:3], 16), int(c[3:5], 16), int(c[5:7], 16)
+    except (ValueError, TypeError):
+        pass
+    return 239, 68, 68
+
+
+_HIGHLIGHT_FONT_CANDIDATES = (
+    "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
+    "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/pickle-hwp/NotoSansCJKkr-Regular.otf",
+)
+
+
+def _highlight_font(size):
+    """한글 메모를 그릴 수 있는 글꼴 (없으면 None → 라벨 없이 박스만 그립니다)."""
+    from PIL import ImageFont
+    for path in _HIGHLIGHT_FONT_CANDIDATES:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size)
+            except Exception:
+                continue
+    return None
+
+
+def _apply_crop(img, crop=None):
+    crop = parse_crop(crop)
+    if not crop:
+        return img
+    W, H = img.size
+    left = int(round(crop["x"] * W))
+    top = int(round(crop["y"] * H))
+    right = int(round((crop["x"] + crop["w"]) * W))
+    bottom = int(round((crop["y"] + crop["h"]) * H))
+    left = max(0, min(W - 1, left))
+    top = max(0, min(H - 1, top))
+    right = max(left + 1, min(W, right))
+    bottom = max(top + 1, min(H, bottom))
+    return img.crop((left, top, right, bottom))
+
+
+def _draw_highlights(img, highlights=None):
+    highlights = parse_highlights(highlights)
+    if not highlights:
+        return img
+    from PIL import ImageDraw
+    W, H = img.size
+    draw = ImageDraw.Draw(img)
+    lw = max(2, int(round(min(W, H) * 0.006)))
+    font_size = max(11, int(round(min(W, H) * 0.035)))
+    font = None
+    for b in highlights:
+        rgb = _hex_rgb(b.get("color"))
+        x0 = max(0, min(W - 1, int(round(b["x"] * W))))
+        y0 = max(0, min(H - 1, int(round(b["y"] * H))))
+        x1 = max(x0 + 1, min(W - 1, int(round((b["x"] + b["w"]) * W)) - 1))
+        y1 = max(y0 + 1, min(H - 1, int(round((b["y"] + b["h"]) * H)) - 1))
+        draw.rectangle([x0, y0, x1, y1], outline=rgb, width=lw)
+        label = (b.get("label") or "").strip()
+        if not label:
+            continue
+        if font is None:
+            font = _highlight_font(font_size)
+        if font is None:
+            continue
+        try:
+            while len(label) > 1:
+                tb = draw.textbbox((0, 0), label, font=font)
+                if tb[2] - tb[0] <= max(40, int(W * 0.6)):
+                    break
+                label = label[:-1]
+            tw, th = tb[2] - tb[0], tb[3] - tb[1]
+            pad = max(2, lw)
+            bx = max(0, min(W - tw - 2 * pad, x0))
+            by = y0 - th - 2 * pad
+            if by < 0:
+                by = min(max(0, H - th - 2 * pad), y0 + lw)
+            lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
+            txt = (0, 0, 0) if lum > 150 else (255, 255, 255)
+            draw.rectangle([bx, by, bx + tw + 2 * pad, by + th + 2 * pad], fill=rgb)
+            draw.text((bx + pad - tb[0], by + pad - tb[1]), label, font=font, fill=txt)
+        except Exception:
+            pass   # 글꼴·그리기 문제로 본체 미리보기를 깨뜨리지 않습니다
+    return img
+
+
+def apply_thumbnail_edits(img, crop=None, highlights=None):
+    """이미 만들어진 미리보기(PIL Image)에 크롭·강조를 적용합니다 (원본이 연결 안 됐을 때의 폴백용)."""
+    img = _apply_crop(img, crop)
+    img = _draw_highlights(img, highlights)
+    return img
+
+
 # ---------------------------------------------------------------- 미리보기(썸네일)
 
-def thumb_path(sha256, size_key, rotation=0):
+def thumb_path(sha256, size_key, rotation=0, sig=""):
+    """썸네일 캐시 경로. 편집 서명(sig)이 없으면 예전과 똑같은 파일 이름을 그대로 씁니다.
+    (crop=null·highlights=null 인 기존 사진은 수만 장의 캐시를 다시 만들지 않게 하기 위함입니다)"""
     rotation = (rotation or 0) % 360
-    return THUMB_DIR / size_key / (f"{sha256}.jpg" if not rotation else f"{sha256}_r{rotation}.jpg")
+    name = f"{sha256}"
+    if rotation:
+        name += f"_r{rotation}"
+    if sig:
+        name += f"_c{sig}"
+    return THUMB_DIR / size_key / f"{name}.jpg"
 
 
-def make_thumbnail(src, dest, size_key, rotation=0):
-    """원본에서 미리보기 JPEG 를 만들어 dest 에 저장 (EXIF 방향 + 보기 회전 반영). 동시에 만들어도 안전하게 임시 파일 후 교체."""
+def make_thumbnail(src, dest, size_key, rotation=0, crop=None, highlights=None):
+    """원본에서 미리보기 JPEG 를 만들어 dest 에 저장 (EXIF 방향 + 보기 회전 + 비파괴 크롭·강조 반영).
+    원본 파일은 읽기만 하며 동시에 만들어도 안전하게 임시 파일 후 교체합니다."""
     from PIL import Image, ImageOps
     try:
         import pillow_heif
@@ -4697,23 +4903,26 @@ def make_thumbnail(src, dest, size_key, rotation=0):
         img = ImageOps.exif_transpose(img)
         if rotation:
             img = img.rotate(-rotation, expand=True)  # rotate()는 반시계 방향
+        img = _apply_crop(img, crop)
         img.thumbnail((target, target))
+        img = img.convert("RGB")
+        img = _draw_highlights(img, highlights)
         dest = Path(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_name(f"{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        img.convert("RGB").save(tmp, "JPEG", quality=THUMB_QUALITY[size_key])
+        img.save(tmp, "JPEG", quality=THUMB_QUALITY[size_key])
     os.replace(tmp, dest)
     return dest
 
 
 def _thumb_job(args):
-    src, dest, size_key, rotation = args
+    src, dest, size_key, rotation, crop, highlights = args
     try:
         os.nice(5)
     except (AttributeError, OSError):
         pass
     try:
-        make_thumbnail(src, dest, size_key, rotation)
+        make_thumbnail(src, dest, size_key, rotation, crop, highlights)
         return None
     except Exception as exc:
         return f"{src}: {type(exc).__name__}: {exc}"
@@ -4724,20 +4933,23 @@ def cmd_thumbs(conn, cfg, workers=3, limit=0, quiet=False):
     from concurrent.futures import ProcessPoolExecutor
     roots = _connected_roots(cfg)
     rows = conn.execute(
-        """SELECT p.id, p.sha256, COALESCE(fl.rotation, 0) AS rotation FROM photos p
+        """SELECT p.id, p.sha256, COALESCE(fl.rotation, 0) AS rotation, fl.crop_json, fl.highlights_json FROM photos p
            LEFT JOIN photo_flags fl ON fl.sha256 = p.sha256
            WHERE p.error IS NULL AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
            ORDER BY p.taken_at DESC""").fetchall()
     jobs, no_source = [], 0
     for r in rows:
-        dest = thumb_path(r["sha256"], "s", r["rotation"])
+        crop = parse_crop(r["crop_json"])
+        highlights = parse_highlights(r["highlights_json"])
+        sig = edit_signature(crop, highlights)
+        dest = thumb_path(r["sha256"], "s", r["rotation"], sig)
         if dest.exists():
             continue
         src = _find_source(conn, roots, r["id"])
         if src is None:
             no_source += 1
             continue
-        jobs.append((str(src), str(dest), "s", r["rotation"]))
+        jobs.append((str(src), str(dest), "s", r["rotation"], crop, highlights))
         if limit and len(jobs) >= limit:
             break
     if not jobs:

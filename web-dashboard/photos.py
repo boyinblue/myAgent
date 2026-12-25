@@ -14,6 +14,7 @@
 import hashlib
 import io
 import json
+import math
 import mimetypes
 import os
 import re
@@ -141,6 +142,9 @@ _DAMAGED_TAG_IN = pst.sql_in_list(pst.tag_variants(pst.TAG_DAMAGED))
 DAMAGED_PHOTO_SQL = (f"({ERROR_PHOTO_SQL} OR EXISTS (SELECT 1 FROM photo_tags dtag WHERE dtag.sha256 = p.sha256 "
                      f"AND dtag.tag IN ({_DAMAGED_TAG_IN})))")
 ROTATION_SQL = "COALESCE((SELECT fl.rotation FROM photo_flags fl WHERE fl.sha256 = p.sha256), 0)"
+# ✂️ 비파괴 크롭 · 🔲 강조 박스 (photo_flags 에 정규화 좌표 JSON 으로만 저장 — 원본 파일·sha256 불변)
+CROP_SQL = "(SELECT fl.crop_json FROM photo_flags fl WHERE fl.sha256 = p.sha256)"
+HIGHLIGHTS_SQL = "(SELECT fl.highlights_json FROM photo_flags fl WHERE fl.sha256 = p.sha256)"
 SIMILAR_FILTER_DISTANCE = 6   # '비슷한 사진 있음' 필터 기준 (비슷한 사진 화면의 기본값과 같음)
 # 최근 업데이트: 파일이 외장하드에 들어오거나 옮겨지거나 이름이 바뀐 때 (파일 ctime) 가 최근인 것부터
 UPDATED_SQL = ("(SELECT MAX(fu.changed_at) FROM photo_files fu WHERE fu.photo_id = p.id AND fu.missing = 0) DESC, p.id DESC")
@@ -216,7 +220,8 @@ SCHEMA_REQUIRED_TABLES = ("media", "photos", "photo_files", "photo_flags", "phot
 SCHEMA_REQUIRED_COLUMNS = {
     "photos": ("phash_variants", "sharpness", "clipped_ratio", "brightness", "media_type", "duration",
                "video_codec", "subtitle", "subtitle_model", "subtitle_error", "subtitle_at"),
-    "photo_flags": ("rotation", "liked", "disliked", "view_count", "click_count", "hidden", "low_priority", "user_title"),
+    "photo_flags": ("rotation", "liked", "disliked", "view_count", "click_count", "hidden", "low_priority", "user_title",
+                    "crop_json", "highlights_json"),
     "photo_ai": ("hints", "comment", "location"),
     "hidden_folder_rules": ("action",),
     "photo_faces": ("ignored", "source", "updated_at", "cluster_excluded"),
@@ -792,6 +797,7 @@ def _photo_summaries(conn, rows, admin, weights=None, cfg=None):
         label = _label_from(notes.get(row["sha256"]), label_rel, tags.get(row["sha256"]), user_title)
         file_name = label_rel.rsplit("/", 1)[-1] if label_rel else None
         display_title = user_title or (label["text"] if label else (file_name or ""))
+        edit_sig = pix.edit_signature(_row_get(row, "crop_json"), _row_get(row, "highlights_json"))
         item = {
             "id": row["id"],
             "taken_at": row["taken_at"],
@@ -825,6 +831,8 @@ def _photo_summaries(conn, rows, admin, weights=None, cfg=None):
             "title": display_title,
             "user_title": (user_title or None),
         }
+        if edit_sig:
+            item["edit_sig"] = edit_sig
         if admin:
             item["sensitive"] = bool(row["sensitive"])
             item["hidden"] = bool(row["hidden"])
@@ -845,7 +853,8 @@ SUMMARY_SELECT = f"""
            COALESCE(p.is_animated, 0) AS is_animated,
            (SELECT COUNT(*) FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0) AS file_count,
            {SENSITIVE_SQL} AS sensitive, {HIDDEN_SQL} AS hidden, {ROTATION_SQL} AS rotation, {LIKED_SQL} AS liked,
-           {DISLIKED_SQL} AS disliked, {LOW_PRIORITY_SQL} AS low_priority
+           {DISLIKED_SQL} AS disliked, {LOW_PRIORITY_SQL} AS low_priority,
+           {CROP_SQL} AS crop_json, {HIGHLIGHTS_SQL} AS highlights_json
     FROM photos p
 """
 
@@ -1883,7 +1892,8 @@ def _get_visible_photo(conn, photo_id, allow_sensitive=False):
     allow_sensitive=True 는 관리자 전용 변경 API(회전·투표·메모·촬영일·AI 분석)에서
     민감 사진도 show_sensitive=1 없이 다루게 합니다 (관리자가 아니면 여전히 None → 404)."""
     row = conn.execute(f"SELECT p.*, {SENSITIVE_SQL} AS sensitive, {HIDDEN_SQL} AS hidden, {ROTATION_SQL} AS rotation, {LIKED_SQL} AS liked, "
-                       f"{DISLIKED_SQL} AS disliked FROM photos p WHERE p.id = ?",
+                       f"{DISLIKED_SQL} AS disliked, {CROP_SQL} AS crop_json, {HIGHLIGHTS_SQL} AS highlights_json "
+                       f"FROM photos p WHERE p.id = ?",
                        (photo_id,)).fetchone()
     if row is None:
         return None
@@ -1913,7 +1923,10 @@ def api_photo_detail(photo_id):
             return jsonify({"error": "not found"}), 404
         # photos.error(파일을 읽지 못한 사유)는 API 오류 응답의 "error" 키와 이름이 겹쳐 뷰어가 오류로
         # 오인하므로(d.error → 안내만 남기고 멈춤) photo_error 로 내려 줍니다.
-        detail = {k: row[k] for k in row.keys() if k not in ("exif_json", "sensitive", "hidden", "error")}
+        detail = {k: row[k] for k in row.keys() if k not in ("exif_json", "sensitive", "hidden", "error", "crop_json", "highlights_json")}
+        detail["crop"] = pix.parse_crop(row["crop_json"])
+        detail["highlights"] = pix.parse_highlights(row["highlights_json"])
+        detail["edit_sig"] = pix.edit_signature(row["crop_json"], row["highlights_json"])
         detail["photo_error"] = (row["error"] or "").strip() or None
         detail["liked"] = bool(row["liked"])
         detail["disliked"] = bool(row["disliked"])
@@ -2161,20 +2174,22 @@ def _source_path(conn, cfg, photo_id):
     return None
 
 
-def _cached_thumb_candidates(sha256, size_key):
+def _cached_thumb_candidates(sha256, size_key, sig=""):
     """같은 사진(sha256)으로 이미 만들어 둔 미리보기 파일들을 고를 순서대로 돌려줍니다.
-    요청한 크기를 먼저 보고, 그다음 큰 것(l, x) → 작은 것(s) 순서입니다."""
+    요청한 크기를 먼저 보고, 그다음 큰 것(l, x) → 작은 것(s) 순서입니다.
+    편집 서명(sig)이 있는 사진은 같은 편집 캐시를 먼저, 없으면 편집 전 캐시(서명 없음)를 고릅니다."""
     seen = set()
-    for base_key in [size_key] + [k for k in ("l", "x", "s") if k != size_key]:
-        if base_key not in THUMB_SIZES:
-            continue
-        for base_rot in (0, 90, 270, 180):
-            path = pix.thumb_path(sha256, base_key, base_rot)
-            if path in seen:
+    for sig_key in ([sig] + ([""] if sig else [])):
+        for base_key in [size_key] + [k for k in ("l", "x", "s") if k != size_key]:
+            if base_key not in THUMB_SIZES:
                 continue
-            seen.add(path)
-            if path.exists():
-                yield base_key, base_rot, path
+            for base_rot in (0, 90, 270, 180):
+                path = pix.thumb_path(sha256, base_key, base_rot, sig_key)
+                if path in seen:
+                    continue
+                seen.add(path)
+                if path.exists():
+                    yield base_key, base_rot, path, sig_key
 
 
 def _render_thumb_from(base, base_rot, size_key, rotation):
@@ -2192,16 +2207,19 @@ def _render_thumb_from(base, base_rot, size_key, rotation):
     return img
 
 
-def _thumb_without_source(sha256, size_key, rotation, dest):
+def _thumb_without_source(sha256, size_key, rotation, dest, sig="", crop=None, highlights=None):
     """원본이 있는 매체(외장하드 등)가 연결돼 있지 않을 때, 이미 만들어 둔 미리보기에서 새 미리보기를 만듭니다.
     dest 에 저장하고 그 경로를 돌려줍니다. 더 작은 미리보기밖에 없으면 dest 에 굳히지 않고 JPEG 바이트를,
-    쓸 만한 미리보기가 하나도 없으면 None 을 돌려줍니다."""
+    쓸 만한 미리보기가 하나도 없으면 None 을 돌려줍니다.
+    크롭·강조 편집이 있으면 같은 편집 캐시를 먼저 보고, 없으면 편집 전 캐시에 크롭·강조를 적용합니다."""
     quality = pix.THUMB_QUALITY[size_key]
     out = Path(dest)
-    for base_key, base_rot, base in _cached_thumb_candidates(sha256, size_key):
+    for base_key, base_rot, base, base_sig in _cached_thumb_candidates(sha256, size_key, sig):
         try:
             img = _render_thumb_from(base, base_rot, size_key, rotation)
             try:
+                if base_sig != sig:
+                    img = pix.apply_thumbnail_edits(img, crop, highlights)
                 if THUMB_SIZES[base_key] < THUMB_SIZES[size_key]:
                     # 작은 미리보기로는 큰 미리보기를 채울 수 없으니 캐시에 굳히지 않고 그때그때 만들어 보냅니다
                     buf = io.BytesIO()
@@ -2245,7 +2263,8 @@ def _preview_source_for(src):
 
 @bp.route("/api/photos/<int:photo_id>/image")
 def api_photo_image(photo_id):
-    """썸네일(size=s) 또는 크게 보기(size=l). 처음 요청 때 만들어 .runtime/photo_thumbs 에 보관."""
+    """썸네일(size=s) 또는 크게 보기(size=l). 처음 요청 때 만들어 .runtime/photo_thumbs 에 보관.
+    기본은 비파괴 크롭·강조를 반영한 미리보기이고, raw=1 이면 크롭 전 전체(회전만), crop_only=1 이면 크롭만 적용한 이미지입니다."""
     if not _auth["is_authenticated"]():
         return _unauthorized()
     size_key = request.args.get("size", "s")
@@ -2260,8 +2279,27 @@ def api_photo_image(photo_id):
             return jsonify({"error": "not found"}), 404
         sensitive = bool(row["sensitive"]) or bool(row["hidden"])
         rotation = (row["rotation"] or 0) % 360
-        cache = pix.thumb_path(row["sha256"], size_key, rotation)
-        cache_control = "no-store" if sensitive else "private, max-age=86400"
+        # ✂️🔲 비파괴 편집 — 기본은 크롭·강조를 반영한 미리보기.
+        # raw=1 : 편집 전 전체 이미지(회전만 적용, 크롭 편집 배경) / crop_only=1 : 크롭만 적용(강조 편집 배경)
+        raw = (request.args.get("raw") or "").strip().lower() in ("1", "true", "yes")
+        crop_only = (request.args.get("crop_only") or "").strip().lower() in ("1", "true", "yes")
+        crop = pix.parse_crop(row["crop_json"])
+        highlights = pix.parse_highlights(row["highlights_json"])
+        if raw:
+            use_crop, use_highlights = None, []
+        elif crop_only:
+            use_crop, use_highlights = crop, []
+        else:
+            use_crop, use_highlights = crop, highlights
+        sig = pix.edit_signature(use_crop, use_highlights)
+        cache = pix.thumb_path(row["sha256"], size_key, rotation, sig)
+        if sensitive:
+            cache_control = "no-store"
+        elif sig:
+            # 편집한 사진은 같은 주소로 다시 받아도 바뀐 크롭·강조를 바로 보도록 재검증합니다
+            cache_control = "private, max-age=0, must-revalidate"
+        else:
+            cache_control = "private, max-age=86400"
         try:
             cache_exists = cache.exists()
         except OSError:
@@ -2270,7 +2308,7 @@ def api_photo_image(photo_id):
             src = _source_path(conn, cfg, photo_id)
             if src is None:
                 # 원본이 있는 매체가 꺼져 있어도 이미 만들어 둔 미리보기에서 돌려 미리보기가 사라지지 않게 합니다.
-                made = _thumb_without_source(row["sha256"], size_key, rotation, cache)
+                made = _thumb_without_source(row["sha256"], size_key, rotation, cache, sig, use_crop, use_highlights)
                 if made is None:
                     return jsonify({"error": "원본이 있는 매체가 연결되어 있지 않습니다"}), 404
                 if isinstance(made, bytes):
@@ -2279,7 +2317,7 @@ def api_photo_image(photo_id):
                     return resp
             else:
                 try:
-                    pix.make_thumbnail(_preview_source_for(src), cache, size_key, rotation)
+                    pix.make_thumbnail(_preview_source_for(src), cache, size_key, rotation, use_crop, use_highlights)
                 except Exception as exc:
                     return jsonify({"error": f"이미지를 열 수 없습니다: {type(exc).__name__}"}), 415
         try:
@@ -2347,9 +2385,11 @@ def _download_zip_ids(body):
 @bp.route("/api/photos/<int:photo_id>/download")
 def api_photo_download(photo_id):
     """사진·동영상의 원본 파일을 내려받습니다 (Content-Disposition: attachment).
+    기본·orig=1 은 원본 파일 그대로(비파괴 편집은 원본에 새기지 않음)이고, rendered=1 이면 크롭·강조를 반영한 JPEG 를 내려받습니다.
     볼 수 없는 사진(민감·숨김·허용 태그 밖)은 404, 원본이 있는 매체가 꺼져 있으면 404 입니다."""
     if not _auth["is_authenticated"]():
         return _unauthorized()
+    rendered = (request.args.get("rendered") or "").strip().lower() in ("1", "true", "yes")
     conn, cfg = _db()
     if conn is None:
         return jsonify({"error": "not found"}), 404
@@ -2357,6 +2397,43 @@ def api_photo_download(photo_id):
         row = _get_visible_photo(conn, photo_id)
         if row is None:
             return jsonify({"error": "not found"}), 404
+        if rendered:
+            if (row["media_type"] or "image") == "video":
+                return jsonify({"error": "동영상은 편집 반영본 다운로드를 지원하지 않습니다"}), 400
+            rotation = (row["rotation"] or 0) % 360
+            crop = pix.parse_crop(row["crop_json"])
+            highlights = pix.parse_highlights(row["highlights_json"])
+            sig = pix.edit_signature(crop, highlights)
+            cache = pix.thumb_path(row["sha256"], "x", rotation, sig)
+            src = _source_path(conn, cfg, photo_id)
+            try:
+                cache_exists = cache.exists()
+            except OSError:
+                cache_exists = False
+            if not cache_exists:
+                if src is None:
+                    made = _thumb_without_source(row["sha256"], "x", rotation, cache, sig, crop, highlights)
+                    if made is None:
+                        return jsonify({"error": "원본이 있는 매체가 연결되어 있지 않습니다"}), 404
+                    if isinstance(made, bytes):
+                        resp = Response(made, mimetype="image/jpeg")
+                    else:
+                        resp = send_file(cache, mimetype="image/jpeg", conditional=True)
+                else:
+                    try:
+                        pix.make_thumbnail(_preview_source_for(src), cache, "x", rotation, crop, highlights)
+                    except Exception as exc:
+                        return jsonify({"error": f"이미지를 열 수 없습니다: {type(exc).__name__}"}), 415
+                    resp = send_file(cache, mimetype="image/jpeg", conditional=True)
+            else:
+                try:
+                    resp = send_file(cache, mimetype="image/jpeg", conditional=True)
+                except OSError:
+                    return jsonify({"error": "편집 반영본을 읽지 못했습니다"}), 404
+            stem = src.stem if src is not None else f"photo_{photo_id}"
+            resp.headers["Content-Disposition"] = _download_content_disposition(f"{stem}_edited.jpg")
+            resp.headers["Cache-Control"] = "no-store" if (row["sensitive"] or row["hidden"]) else "private, max-age=0, must-revalidate"
+            return resp
         src = _source_path(conn, cfg, photo_id)
         if src is None:
             return jsonify({"error": "원본이 있는 매체가 연결되어 있지 않습니다"}), 404
@@ -3636,10 +3713,27 @@ def api_photo_absent_purge():
                     "remaining_orphan_photos": remaining_orphan})
 
 
+def _rotate_norm_rect(rect, degrees):
+    """정규화 사각형(x,y,w,h)을 시계 방향 degrees(90·180·270)만큼 돌린 좌표."""
+    x, y, w, h = rect["x"], rect["y"], rect["w"], rect["h"]
+    deg = degrees % 360
+    if deg == 90:
+        nx, ny, nw, nh = 1.0 - (y + h), x, h, w
+    elif deg == 180:
+        nx, ny, nw, nh = 1.0 - x - w, 1.0 - y - h, w, h
+    elif deg == 270:
+        nx, ny, nw, nh = y, 1.0 - (x + w), h, w
+    else:
+        nx, ny, nw, nh = x, y, w, h
+    nx = round(min(max(nx, 0.0), max(0.0, 1.0 - nw)), 6)
+    ny = round(min(max(ny, 0.0), max(0.0, 1.0 - nh)), 6)
+    return {"x": nx, "y": ny, "w": round(nw, 6), "h": round(nh, 6)}
+
+
 @bp.route("/api/photos/<int:photo_id>/rotate", methods=["POST"])
 def api_photo_rotate(photo_id):
     """보기 회전 (관리자). body: {degrees: 90 | -90 | 180}. 원본 파일은 바꾸지 않고 사진 내용(sha256)에 저장하므로
-    다른 매체의 같은 사진에도 적용됩니다."""
+    다른 매체의 같은 사진에도 적용됩니다. 크롭·강조 좌표도 표시 이미지 기준이라 함께 돌려 줍니다."""
     denied = _require_admin()
     if denied:
         return denied
@@ -3659,21 +3753,198 @@ def api_photo_rotate(photo_id):
         rotation = ((row["rotation"] or 0) + degrees) % 360
         label = "오른쪽 90°" if degrees == 90 else ("왼쪽 90°" if degrees == -90 else "180°")
         detail = f"{label} 회전 ({row['rotation'] or 0}° → {rotation}°)"
+        # ✂️🔲 비파괴 크롭·강조 좌표도 표시 이미지 기준이므로 사진과 같은 방향으로 함께 돌립니다
+        crop = pix.parse_crop(row["crop_json"])
+        new_crop = _rotate_norm_rect(crop, degrees) if crop else None
+        crop_json = (json.dumps(new_crop, separators=(",", ":")) if new_crop else None)
+        boxes = pix.parse_highlights(row["highlights_json"])
+        new_boxes = [dict(b, **_rotate_norm_rect(b, degrees)) for b in boxes] if boxes else []
+        highlights_json = (json.dumps(new_boxes, separators=(",", ":"), ensure_ascii=False) if new_boxes else None)
+        edit_turned = bool(crop or boxes)
 
         def write_rotation():
             conn.execute(
-                """INSERT INTO photo_flags (sha256, rotation, updated_at) VALUES (?, ?, ?)
-                   ON CONFLICT(sha256) DO UPDATE SET rotation = excluded.rotation, updated_at = excluded.updated_at""",
-                (row["sha256"], rotation, datetime.now(timezone.utc).isoformat(timespec="seconds")))
+                """INSERT INTO photo_flags (sha256, rotation, crop_json, highlights_json, updated_at) VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(sha256) DO UPDATE SET rotation = excluded.rotation, crop_json = excluded.crop_json,
+                       highlights_json = excluded.highlights_json, updated_at = excluded.updated_at""",
+                (row["sha256"], rotation, crop_json, highlights_json,
+                 datetime.now(timezone.utc).isoformat(timespec="seconds")))
             # 얼굴 박스(photo_faces.bbox)는 검출 당시 보이던 방향 기준이므로 사진과 같은 방향으로 함께 돌립니다
             rotated_faces = pf.rotate_face_boxes(conn, row["sha256"], degrees)
             note = detail + (f" · 얼굴 박스 {rotated_faces}개 함께 회전" if rotated_faces else "")
+            if edit_turned:
+                note += " · 크롭·강조 함께 회전"
             pix.record_photo_history(conn, photo_id, "rotated", actor="관리자", detail=note)
             conn.commit()
 
         with_db_retry(conn, write_rotation, immediate=True)
         _invalidate_caches()
-        return jsonify({"success": True, "rotation": rotation})
+        return jsonify({"success": True, "rotation": rotation, "crop": new_crop if crop else None,
+                        "highlights": new_boxes if boxes else [],
+                        "edit_sig": pix.edit_signature(crop_json, highlights_json)})
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- ✂️ 비파괴 크롭 · 🔲 강조 박스 (관리자)
+# 원본 파일과 sha256 은 절대 수정하지 않고 photo_flags 에 정규화 좌표(0~1)만 저장합니다.
+# rotation 과 같은 철학이라 언제든 해제(원복)할 수 있고, 같은 사진(sha256)의 다른 매체 사본에도 그대로 적용됩니다.
+
+def _validate_crop_coords(data, *, min_size):
+    """{x,y,w,h} 정규화 좌표 검사·클램핑. 잘못된 값이면 (None, 오류 메시지)."""
+    if not isinstance(data, dict):
+        return None, "좌표를 {x,y,w,h} 객체로 보내 주세요"
+    vals = {}
+    for key in ("x", "y", "w", "h"):
+        if key not in data:
+            return None, f"{key} 값이 필요합니다"
+        v = data[key]
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None, f"{key} 는 숫자여야 합니다"
+        v = float(v)
+        if not math.isfinite(v):
+            return None, f"{key} 는 유한한 숫자여야 합니다"
+        vals[key] = v
+    if vals["w"] <= 0 or vals["h"] <= 0:
+        return None, "w, h 는 0보다 커야 합니다"
+    w = min(max(vals["w"], min_size), 1.0)
+    h = min(max(vals["h"], min_size), 1.0)
+    x = min(max(vals["x"], 0.0), 1.0 - w)
+    y = min(max(vals["y"], 0.0), 1.0 - h)
+    out = {"x": round(x, 6), "y": round(y, 6), "w": round(w, 6), "h": round(h, 6)}
+    if out["x"] + out["w"] > 1.0:
+        out["w"] = round(1.0 - out["x"], 6)
+    if out["y"] + out["h"] > 1.0:
+        out["h"] = round(1.0 - out["y"], 6)
+    return out, None
+
+
+def _validate_highlight_boxes(items):
+    """강조 박스 목록 검사·정리. 최대 20개, 색상 #rrggbb, 라벨 80자까지."""
+    if not isinstance(items, list):
+        return None, "boxes 는 목록이어야 합니다"
+    if len(items) > pix.EDIT_MAX_HIGHLIGHTS:
+        return None, f"강조 박스는 최대 {pix.EDIT_MAX_HIGHLIGHTS}개까지 저장할 수 있습니다"
+    out = []
+    for i, item in enumerate(items):
+        box, err = _validate_crop_coords(item, min_size=pix.EDIT_MIN_HIGHLIGHT)
+        if err:
+            return None, f"{i + 1}번째 강조 박스: {err}"
+        color = item.get("color")
+        if color in (None, ""):
+            color = pix.EDIT_COLORS[0]
+        if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color.strip()):
+            return None, f"{i + 1}번째 강조 박스: color 는 #rrggbb 형식이어야 합니다"
+        color = color.strip().lower()
+        label = item.get("label")
+        if label is None:
+            label = ""
+        if not isinstance(label, str):
+            return None, f"{i + 1}번째 강조 박스: label 은 문자열이어야 합니다"
+        label = label.strip()[:pix.EDIT_LABEL_MAX]
+        bid = item.get("id")
+        if bid is None or bid == "":
+            bid = f"hl-{uuid.uuid4().hex[:10]}"
+        if not isinstance(bid, str):
+            return None, f"{i + 1}번째 강조 박스: id 는 문자열이어야 합니다"
+        bid = bid.strip()[:64] or f"hl-{uuid.uuid4().hex[:10]}"
+        out.append({**box, "id": bid, "color": color, "label": label})
+    return out, None
+
+
+@bp.route("/api/photos/<int:photo_id>/crop", methods=["POST"])
+def api_photo_crop(photo_id):
+    """✂️ 비파괴 크롭 저장/해제 (관리자).
+    body: {x,y,w,h} (0~1 정규화, 회전 적용 후 전체 이미지 기준) | {reset:true} | {"crop": null} | JSON null.
+    원본 파일·sha256 은 바꾸지 않고 photo_flags.crop_json 만 저장하며 photo_history 에 'cropped' 를 남깁니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    raw_text = (request.get_data(as_text=True) or "").strip()
+    body = request.get_json(silent=True)
+    reset = False
+    crop = None
+    if raw_text == "null":
+        reset = True
+    elif isinstance(body, dict):
+        if body.get("reset") is True or ("crop" in body and body.get("crop") is None):
+            reset = True
+        elif body.get("crop") is None and not any(k in body for k in ("x", "y", "w", "h")):
+            return jsonify({"error": "crop 좌표 {x,y,w,h} 또는 {reset:true} 가 필요합니다"}), 400
+        else:
+            src = body.get("crop") if isinstance(body.get("crop"), dict) else body
+            crop, err = _validate_crop_coords(src, min_size=pix.EDIT_MIN_CROP)
+            if err:
+                return jsonify({"error": err}), 400
+    else:
+        return jsonify({"error": "요청 본문은 JSON 객체 또는 null 이어야 합니다"}), 400
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        row = _get_visible_photo(conn, photo_id, allow_sensitive=True)
+        if row is None:
+            return jsonify({"error": "not found"}), 404
+        crop_json = None if reset else json.dumps(crop, separators=(",", ":"), ensure_ascii=False)
+        if reset:
+            detail = "크롭 해제"
+        else:
+            detail = (f"크롭 적용 (x {crop['x']:.2f}, y {crop['y']:.2f}, "
+                      f"w {crop['w']:.2f}, h {crop['h']:.2f})")
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+        def write_crop():
+            conn.execute(
+                """INSERT INTO photo_flags (sha256, crop_json, updated_at) VALUES (?, ?, ?)
+                   ON CONFLICT(sha256) DO UPDATE SET crop_json = excluded.crop_json, updated_at = excluded.updated_at""",
+                (row["sha256"], crop_json, now))
+            pix.record_photo_history(conn, photo_id, "cropped", actor=_current_actor(), detail=detail)
+            conn.commit()
+
+        with_db_retry(conn, write_crop, immediate=True)
+        _invalidate_caches()
+        return jsonify({"success": True, "crop": None if reset else crop,
+                        "edit_sig": pix.edit_signature(crop_json, row["highlights_json"])})
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/<int:photo_id>/highlights", methods=["POST"])
+def api_photo_highlights(photo_id):
+    """🔲 비파괴 강조 박스 전체 교체 저장 (관리자). body: {boxes: [...]} — 빈 배열이면 모두 해제.
+    좌표는 크롭까지 적용한 '지금 보이는' 이미지 기준 0~1 정규화 값. photo_history 에 'highlighted' 를 남깁니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or "boxes" not in body:
+        return jsonify({"error": "boxes 목록이 필요합니다"}), 400
+    boxes, err = _validate_highlight_boxes(body.get("boxes") if body.get("boxes") is not None else [])
+    if err:
+        return jsonify({"error": err}), 400
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        row = _get_visible_photo(conn, photo_id, allow_sensitive=True)
+        if row is None:
+            return jsonify({"error": "not found"}), 404
+        highlights_json = json.dumps(boxes, separators=(",", ":"), ensure_ascii=False) if boxes else None
+        detail = f"강조 박스 {len(boxes)}개 저장" if boxes else "강조 박스 모두 해제"
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+        def write_highlights():
+            conn.execute(
+                """INSERT INTO photo_flags (sha256, highlights_json, updated_at) VALUES (?, ?, ?)
+                   ON CONFLICT(sha256) DO UPDATE SET highlights_json = excluded.highlights_json, updated_at = excluded.updated_at""",
+                (row["sha256"], highlights_json, now))
+            pix.record_photo_history(conn, photo_id, "highlighted", actor=_current_actor(), detail=detail)
+            conn.commit()
+
+        with_db_retry(conn, write_highlights, immediate=True)
+        _invalidate_caches()
+        return jsonify({"success": True, "highlights": boxes,
+                        "edit_sig": pix.edit_signature(row["crop_json"], highlights_json)})
     finally:
         conn.close()
 
@@ -5039,22 +5310,25 @@ def api_photo_daily_covers():
                           {low_priority_sql} AS low_priority, {person_sql} AS has_person,
                           COALESCE(p.media_type, 'image') AS media_type, p.sharpness, p.taken_at,
                           p.format, COALESCE(p.is_animated, 0) AS is_animated, p.size_bytes,
-                          {ROTATION_SQL} AS rotation
+                          {ROTATION_SQL} AS rotation, {CROP_SQL} AS crop_json, {HIGHLIGHTS_SQL} AS highlights_json
                    FROM photos p WHERE {_visibility_clause()} AND {LIVE_FILE_SQL}"""
         rows = conn.execute(
-            f"""SELECT d, id, rotation, format, is_animated, size_bytes FROM (
-                    SELECT d, id, rotation, format, is_animated, size_bytes,
+            f"""SELECT d, id, rotation, format, is_animated, size_bytes, crop_json, highlights_json FROM (
+                    SELECT d, id, rotation, format, is_animated, size_bytes, crop_json, highlights_json,
                            ROW_NUMBER() OVER (PARTITION BY d ORDER BY liked DESC, disliked ASC, low_priority ASC,
                                               has_person DESC, media_type = 'video', sharpness IS NULL, sharpness DESC,
                                               taken_at, id) AS rn
                     FROM ({base}) WHERE d BETWEEN ? AND ?)
                 WHERE rn = 1""", (start.isoformat(), end.isoformat())).fetchall()
         sens = "&show_sensitive=1" if _show_sensitive() else ""
-        return jsonify({"days": {r["d"]: {"photo_id": r["id"], "rotation": r["rotation"] or 0,
-                                       "format": r["format"], "is_animated": bool(r["is_animated"] or 0),
-                                       "size_bytes": r["size_bytes"],
-                                       "thumb_url": f"/api/photos/{r['id']}/image?size=s{sens}"}
-                                 for r in rows}})
+
+        def _day_cover(r):
+            sig = pix.edit_signature(r["crop_json"], r["highlights_json"])
+            return {"photo_id": r["id"], "rotation": r["rotation"] or 0,
+                    "format": r["format"], "is_animated": bool(r["is_animated"] or 0),
+                    "size_bytes": r["size_bytes"], "edit_sig": sig,
+                    "thumb_url": f"/api/photos/{r['id']}/image?size=s{sens}{f'&c={sig}' if sig else ''}"}
+        return jsonify({"days": {r["d"]: _day_cover(r) for r in rows}})
     finally:
         conn.close()
 
@@ -5247,12 +5521,12 @@ def api_photo_days():
                           {low_priority_sql} AS low_priority,
                           {person_sql} AS has_person, COALESCE(p.media_type, 'image') AS media_type,
                           p.sharpness, p.taken_at, p.format, COALESCE(p.is_animated, 0) AS is_animated,
-                          p.size_bytes, {ROTATION_SQL} AS rotation
+                          p.size_bytes, {ROTATION_SQL} AS rotation, {CROP_SQL} AS crop_json, {HIGHLIGHTS_SQL} AS highlights_json
                    FROM photos p WHERE {" AND ".join(where)}"""
         total = conn.execute(f"SELECT COUNT(DISTINCT d) FROM ({base}) WHERE d IS NOT NULL", params).fetchone()[0]
         rows = conn.execute(
-            f"""SELECT d, count, id, rotation, media_type, format, is_animated, size_bytes FROM (
-                    SELECT d, id, rotation, media_type, format, is_animated, size_bytes,
+            f"""SELECT d, count, id, rotation, media_type, format, is_animated, size_bytes, crop_json, highlights_json FROM (
+                    SELECT d, id, rotation, media_type, format, is_animated, size_bytes, crop_json, highlights_json,
                            COUNT(*) OVER (PARTITION BY d) AS count,
                            ROW_NUMBER() OVER (PARTITION BY d ORDER BY liked DESC, disliked ASC, low_priority ASC,
                                               has_person DESC, media_type = 'video', sharpness IS NULL, sharpness DESC,
@@ -5263,7 +5537,8 @@ def api_photo_days():
         return jsonify({"total": total, "page": page, "per_page": per_page, "years": years,
                         "days": [{"date": r["d"], "count": r["count"], "cover": r["id"], "rotation": r["rotation"] or 0,
                                   "video": r["media_type"] == "video", "format": r["format"],
-                                  "is_animated": bool(r["is_animated"] or 0), "size_bytes": r["size_bytes"]}
+                                  "is_animated": bool(r["is_animated"] or 0), "size_bytes": r["size_bytes"],
+                                  "edit_sig": pix.edit_signature(r["crop_json"], r["highlights_json"])}
                                  for r in rows]})
     finally:
         conn.close()

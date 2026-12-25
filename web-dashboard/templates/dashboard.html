@@ -1294,6 +1294,35 @@
     @media (max-width: 900px) { .day-notes-grid { grid-template-columns: 1fr; gap: 12px; } }
     .copy-icon { width: 20px; height: 20px; display: block; fill: none; stroke: currentColor; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
     .photo-viewer-image img { width: 100%; height: 100%; object-fit: contain; }
+    /* ✂️ 크롭 · 🔲 강조 박스 편집 레이어 */
+    .photo-viewer-image.viewer-editing .photo-face-overlay,
+    .photo-viewer-image.viewer-editing .photo-zoom-ctl,
+    .photo-viewer-image.viewer-editing .photo-viewer-nav { display: none !important; }
+    .photo-edit-layer { position: absolute; z-index: 4; overflow: hidden; cursor: crosshair; touch-action: none; user-select: none; -webkit-user-select: none; background: rgba(15,23,42,0.08); }
+    .photo-edit-layer[hidden] { display: none; }
+    .photo-edit-rect { position: absolute; box-sizing: border-box; border: 2px solid #38bdf8; background: rgba(56,189,248,0.16); box-shadow: 0 0 0 9999px rgba(15,23,42,0.5); pointer-events: none; }
+    .photo-edit-box { position: absolute; box-sizing: border-box; border: 2px solid #ef4444; background: rgba(239,68,68,0.15); cursor: pointer; }
+    .photo-edit-box.selected { box-shadow: 0 0 0 2px #fff, 0 0 0 4px #38bdf8; z-index: 2; }
+    .photo-edit-box.dragging { opacity: 0.85; pointer-events: none; }
+    .photo-edit-box-label { position: absolute; left: -2px; bottom: 100%; max-width: 90%; padding: 1px 5px; border-radius: 4px 4px 0 0; font-size: 11px; line-height: 1.35; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
+    .photo-edit-box-del { position: absolute; right: -10px; top: -10px; width: 20px; height: 20px; padding: 0; border-radius: 50%; border: 1px solid #fff; background: #ef4444; color: #fff; font-size: 11px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+    .photo-edit-bar { position: absolute; left: 50%; top: 10px; transform: translateX(-50%); z-index: 6; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px; max-width: calc(100% - 16px); padding: 6px 8px; border-radius: 10px; background: rgba(15,23,42,0.88); color: #fff; font-size: 12px; box-shadow: 0 2px 10px rgba(0,0,0,0.35); }
+    .photo-edit-bar[hidden] { display: none; }
+    .photo-edit-bar .photo-edit-info { opacity: 0.9; white-space: nowrap; }
+    .photo-edit-bar button { width: auto !important; height: auto !important; padding: 5px 9px !important; font-size: 12px !important; line-height: 1.2 !important; border-radius: 8px; border: 1px solid rgba(255,255,255,0.3); background: rgba(255,255,255,0.1); color: #fff; cursor: pointer; }
+    .photo-edit-bar button:hover { background: rgba(255,255,255,0.22); }
+    .photo-edit-bar button:disabled { opacity: 0.4; cursor: default; }
+    .photo-edit-bar button.primary { background: #2563eb; border-color: #60a5fa; font-weight: 700; }
+    .photo-edit-bar button.color-dot { width: 22px !important; height: 22px !important; padding: 0 !important; border-radius: 50%; border: 2px solid transparent; }
+    .photo-edit-bar button.color-dot.active { border-color: #fff; box-shadow: 0 0 0 2px #38bdf8; }
+    .photo-edit-bar input { width: 132px; padding: 4px 6px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.35); background: rgba(255,255,255,0.92); color: #0f172a; font: inherit; font-size: 12px; }
+    .photo-edit-bar input:disabled { opacity: 0.5; }
+    .photo-edit-status { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; }
+    .photo-edit-status:empty { display: none; }
+    .photo-edit-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--accent-border); background: var(--accent-soft); color: var(--accent); font-size: 12px; font-weight: 600; }
+    .photo-edit-badge.orig { border-color: var(--border-strong); background: var(--bg-inset); color: var(--text-muted); }
+    .photo-viewer-info .photo-edit-status button { padding: 3px 8px; font-size: 12px; }
+    .photo-viewer-info .photo-edit-status button.is-on { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
     /* ⚠️ 미리보기 없음 · 손상 사진 안내줄 (사진 뷰어) — 라이트·다크 테마 색 토큰 사용 */
     .photo-error-notice { margin: 0 0 10px; padding: 8px 10px; border: 1px solid var(--danger-border); border-radius: 8px; background: var(--danger-soft); color: var(--danger); font-size: 12px; line-height: 1.45; word-break: break-word; }
     /* 🏷️ 정형 시스템 태그 5종(파일손상·AI생성·인물라벨링금지·주민번호·날짜미상) — 사진 뷰어 원클릭 토글 칩. 라이트·다크 테마 토큰만 사용 */
@@ -3811,7 +3840,9 @@
             <button type="button" onclick="zoomViewerBy(1.5)" title="확대 (+)" aria-label="확대">＋</button>
             <button type="button" onclick="resetViewerZoom()" title="화면에 맞추기 (0)" aria-label="화면에 맞추기">⤢</button>
           </div>
-          <video id="photoViewerVideo" controls playsinline preload="metadata" style="display:none;"></video></div>
+          <video id="photoViewerVideo" controls playsinline preload="metadata" style="display:none;"></video>
+          <div id="photoEditLayer" class="photo-edit-layer" hidden></div>
+          <div id="photoEditBar" class="photo-edit-bar" hidden role="toolbar" aria-label="사진 편집 도구"></div></div>
         <div class="photo-viewer-strip" id="photoViewerStrip" role="group" aria-label="앞뒤 사진 미리보기"></div>
         <div class="photo-viewer-info" id="photoViewerInfo"></div>
       </div>
@@ -7471,7 +7502,7 @@
     const hasNote = calendarExtras.notes.has(dateKey);
     const hasLink = calendarExtras.links && calendarExtras.links.has(dateKey);
     const cover = calendarExtras.covers && calendarExtras.covers[dateKey];
-    const coverGif = cover ? { id: cover.photo_id, format: cover.format, is_animated: cover.is_animated, rotation: cover.rotation, size_bytes: cover.size_bytes } : null;
+    const coverGif = cover ? { id: cover.photo_id, format: cover.format, is_animated: cover.is_animated, rotation: cover.rotation, size_bytes: cover.size_bytes, edit_sig: cover.edit_sig || '' } : null;
     const coverHtml = cover && cover.thumb_url
       ? `<img class="calendar-day-cover" src="${escapeHtml(cover.thumb_url)}"${photoGifPreviewAttrs(coverGif)} alt="" loading="lazy" onerror="this.remove()">`
       : '';
@@ -9295,7 +9326,7 @@
   }
 
   // ---------------- Photos 탭 ----------------
-  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], items: {}, total: 0, rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, personTag: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null, viewerFaces: null, viewerTagSources: {}, liked: {}, disliked: {}, enhance: null, enhanceMode: 'auto', showHidden: false, dayLinkDates: null, dayMonth: '', perRow: 0, viewerVoice: null, autoplayOnOpen: false };
+  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], items: {}, total: 0, rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, personTag: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null, viewerFaces: null, viewerTagSources: {}, liked: {}, disliked: {}, enhance: null, enhanceMode: 'auto', showHidden: false, dayLinkDates: null, dayMonth: '', perRow: 0, viewerVoice: null, autoplayOnOpen: false, viewerEdit: null, viewerShowOriginal: false };
 
   // 사진은 두 곳에 그립니다. 사진 탭(#tab-photos)은 보기(전체·하루씩·폴더·태그·지도),
   // 설정 탭의 🛠 사진 관리 카드(#settingsPhotoManageGroup)는 정리(같은 사진·비슷한 사진·휴지통)와 민감 사진만 보기. 지금 보이는 쪽에만 그립니다
@@ -9539,9 +9570,15 @@
   }
   document.addEventListener('visibilitychange', expireSensitive);
 
-  function photoImgUrl(id, size = 's', rotation = 0) {
+  function photoImgUrl(id, size = 's', rotation = 0, editSig = null) {
     const sens = photoSensitiveOn() ? '&show_sensitive=1' : '';
-    return `/api/photos/${id}/image?size=${size}${sens}${rotation ? `&r=${rotation}` : ''}`;
+    // ✂️🔲 편집 서명을 주소에 붙여 크롭·강조가 바뀌면 바로 새 썸네일을 받게 합니다 (없으면 예전과 같은 주소)
+    let sig = editSig;
+    if (sig == null) {
+      const it = (typeof photoState !== 'undefined' && photoState && photoState.items) ? photoState.items[id] : null;
+      sig = it && it.edit_sig ? it.edit_sig : '';
+    }
+    return `/api/photos/${id}/image?size=${size}${sens}${rotation ? `&r=${rotation}` : ''}${sig ? `&c=${encodeURIComponent(sig)}` : ''}`;
   }
 
   // 관리자 상태 다시 읽기: 403 을 여러 요청이 한꺼번에 맞아도 상태 확인은 한 번만 나가게 겹침을 막습니다
@@ -10504,7 +10541,7 @@
     const disconnectedBadge = disconnected
       ? `<span class="photo-disconnected-badge" title="${disconnectedTitle}">🔌 Disconnected</span>`
       : (missingN > 0 ? `<span class="photo-missing-inline-badge" title="사라진 파일 ${missingN}개 · 다른 사본은 연결되어 있습니다">⚠ ${missingN}</span>` : '');
-    const gifItem = { id: item.id, format: item.format, is_animated: item.is_animated, rotation: item.rotation, size_bytes: item.size_bytes };
+    const gifItem = { id: item.id, format: item.format, is_animated: item.is_animated, rotation: item.rotation, size_bytes: item.size_bytes, edit_sig: item.edit_sig || '' };
     const gifBadge = photoGifBadgeHtml(gifItem);
     const badge = (photoState.admin && item.hidden ? `<span class="photo-hidden-badge" title="숨김 사진">🙈</span>` : '') +
       disconnectedBadge +
@@ -10610,8 +10647,8 @@
           if (reset) results.innerHTML = `<p style="color:var(--danger);">${escapeHtml(data.error || '사진을 불러오지 못했습니다')}</p>`;
           return;
         }
+        data.items.forEach((it) => { photoState.items[it.id] = it; photoState.rot[it.id] = it.rotation || 0; });   // 편집 서명을 썸네일 주소에 쓰기 전에 먼저 담습니다
         html = data.items.map((it) => photoCell(it)).join('');
-        data.items.forEach((it) => { photoState.items[it.id] = it; photoState.rot[it.id] = it.rotation || 0; });
         if (reset) photoState.total = Number(data.total) || 0;
         if (reset) results.innerHTML = `<p class="photo-result-count" style="color:var(--text-muted);font-size:13px;margin-bottom:8px;">${data.total.toLocaleString()}장</p><div class="photo-grid" id="photoGrid"></div>`;
         if (reset) updatePhotoMobileCount();
@@ -10666,8 +10703,8 @@
           if (reset) results.innerHTML = `<p style="color:var(--danger);">${escapeHtml(data.error || '민감 사진을 불러오지 못했습니다')}</p>`;
           return;
         }
-        html = data.items.map((it) => photoCell(it)).join('');
         data.items.forEach((it) => { photoState.items[it.id] = it; photoState.rot[it.id] = it.rotation || 0; });
+        html = data.items.map((it) => photoCell(it)).join('');
         if (reset) photoState.total = Number(data.total) || 0;
         if (reset) results.innerHTML = `<p style="color:var(--text-muted);font-size:13px;margin-bottom:8px;">🔒 민감 사진 ${data.total.toLocaleString()}장 — 최신 촬영 순.</p><div class="photo-grid" id="photoGrid"></div>`;
         document.getElementById('photoGrid').insertAdjacentHTML('beforeend', html);
@@ -10894,10 +10931,10 @@
 
   function photoDayCell(d, wd) {
     const hasBlogLink = !!(photoState.dayLinkDates && photoState.dayLinkDates.has(d.date));
-    const gifCover = { id: d.cover, format: d.format, is_animated: d.is_animated, rotation: d.rotation, size_bytes: d.size_bytes };
+    const gifCover = { id: d.cover, format: d.format, is_animated: d.is_animated, rotation: d.rotation, size_bytes: d.size_bytes, edit_sig: d.edit_sig || '' };
     const gifOn = photoIsAnimatedGif(gifCover);
     return `<div class="photo-day-cell" onclick="openDayPage('${d.date}')" title="${d.date} · ${d.count.toLocaleString()}장" data-date="${d.date}" data-cover-id="${Number(d.cover) || ''}">
-      <img loading="lazy" src="${photoImgUrl(d.cover, 's', d.rotation)}"${photoGifPreviewAttrs(gifCover)} alt="" onerror="this.remove()">
+      <img loading="lazy" src="${photoImgUrl(d.cover, 's', d.rotation, d.edit_sig || '')}"${photoGifPreviewAttrs(gifCover)} alt="" onerror="this.remove()">
       ${d.video ? '<span class="photo-day-video">▶</span>' : ''}
       ${gifOn ? '<span class="photo-day-gif" title="움직이는 GIF">GIF</span>' : ''}
       ${hasBlogLink ? `<span class="photo-day-blog${d.video || gifOn ? ' with-video' : ''}" title="이 날 연결된 블로그 글">📝</span>` : ''}
@@ -11287,6 +11324,12 @@
     }
     if (['photoShare', 'historyModal', 'crawlModal', 'adminLoginModal', 'vocModal'].some(shown)) return;
     if (shown('photoViewer')) {
+      // ✂️🔲 편집 모드: 화살표·Delete·Enter 는 막고 Esc 는 편집 취소만 합니다
+      if (photoState.viewerEdit) {
+        if (ev.key === 'Escape') { ev.preventDefault(); cancelViewerEdit(); }
+        else if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Delete', 'Backspace', 'Enter'].includes(ev.key)) ev.preventDefault();
+        return;
+      }
       if (ev.key === 'Escape') closePhotoViewer();
       else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
         ev.preventDefault();
@@ -11860,6 +11903,7 @@
 
   function openViewerStripPhoto(id) {
     if (id === photoState.viewerId) return;
+    if (photoState.viewerEdit) return;   // 편집 중에는 다른 사진으로 넘어가지 않습니다 (취소/저장 먼저)
     hidePhotoTip();
     openPhotoViewer(id);
   }
@@ -11895,6 +11939,7 @@
 
   function stepPhotoViewer(delta) {
     if (document.getElementById('photoViewer').style.display === 'none') return;
+    if (photoState.viewerEdit) return;   // 편집 중에는 화살표로 넘기지 않습니다
     const nav = photoState.viewerNav;
     if (nav && nav.id === photoState.viewerId && nav.pending) return;   // 이웃을 알아내는 중
     const targets = viewerNavTargets();
@@ -12583,6 +12628,9 @@
     const autoplay = !!photoState.autoplayOnOpen;
     photoState.autoplayOnOpen = false;
     const info = document.getElementById('photoViewerInfo');
+    exitViewerEdit(false);   // 다른 사진을 열 때는 편집 모드를 정리합니다
+    photoState.viewerShowOriginal = false;
+    const sigBefore = (photoState.items[id] && photoState.items[id].edit_sig) || '';
     cancelPhotoVoiceOnLeave();   // 녹음 중이던 음성 메모는 버리고(저장 안 함) 정리합니다
     photoState.viewerVoice = null;
     photoState.viewerId = id;
@@ -12598,9 +12646,17 @@
     const d = await readApiJson(await fetch(`/api/photos/${id}${sens}`));
     if (token !== photoState.viewerToken) return;   // 그사이 이전/다음으로 다른 사진을 열었음
     if (d.error) { info.textContent = d.error; updateViewerNav(); return; }
+    // 상세를 읽은 뒤 목록의 편집 서명이 낡았으면 새 크롭·강조로 다시 그립니다 (로그인 직후 등)
+    const sigChanged = (d.edit_sig || '') !== sigBefore;
+    photoState.items[id] = Object.assign({}, photoState.items[id] || {}, {
+      id: d.id, rotation: d.rotation || 0, edit_sig: d.edit_sig || '',
+      crop: d.crop || null, highlights: d.highlights || [], media_type: d.media_type || 'image',
+    });
     if ((photoState.rot[id] || 0) !== (d.rotation || 0)) {
       photoState.rot[id] = d.rotation || 0;
       showViewerImage(id, photoState.rot[id]);
+    } else if (sigChanged && !photoState.viewerEdit) {
+      showViewerImage(id, photoState.rot[id] || 0);
     }
     const row = (k, v) => (v === null || v === undefined || v === '') ? '' : `<dt>${k}</dt><dd>${escapeHtml(String(v))}</dd>`;
     const gps = d.gps_latitude != null ? `${d.gps_latitude.toFixed(6)}, ${d.gps_longitude.toFixed(6)}` : null;
@@ -12612,10 +12668,14 @@
     // 모든 로그인 사용자: 원본 파일 내려받기 · 스마트폰 공유 시트로 내보내기 (공유 시트를 지원하는 기기에서만 보입니다)
     // 원본 매체가 연결되어 있고 파일이 실제로 있을 때만 활성화 — 아니면(Disconnected) 비활성화 + 안내 툴팁
     const canDownload = d.has_live_file != null ? !!d.has_live_file : (d.files || []).some((f) => !f.missing);
-    const downloadTipSub = d.media_type === 'video' ? '동영상 원본 파일을 그대로 내려받습니다' : '원본 사진 파일을 그대로 내려받습니다';
+    const edited = photoHasEdits(d);
+    const downloadTipSub = d.media_type === 'video' ? '동영상 원본 파일을 그대로 내려받습니다'
+      : (edited ? '원본 파일을 그대로 내려받습니다 (크롭·강조는 원본에 새기지 않음)' : '원본 사진 파일을 그대로 내려받습니다');
     const downloadBtn = canDownload
       ? `<button type="button" id="photoViewerDownload" onclick="downloadViewerPhoto(${d.id}, this)" aria-label="원본 다운로드" data-tip="⬇️ 원본 파일 다운로드" data-tip-sub="${downloadTipSub}">⬇️</button>`
       : `<button type="button" id="photoViewerDownload" disabled aria-disabled="true" aria-label="원본 다운로드" data-tip="⬇️ 원본 파일 다운로드" data-tip-sub="원본 파일이 연결되어 있지 않아 내려받을 수 없습니다">⬇️</button>`;
+    const renderedDownloadBtn = edited && canDownload
+      ? `<button type="button" id="photoViewerDownloadEdited" onclick="downloadViewerRendered(${d.id}, this)" aria-label="편집 반영본 다운로드" data-tip="⬇️ 편집 반영본 다운로드" data-tip-sub="크롭·강조를 적용한 JPEG 로 내려받습니다 (원본 파일은 그대로)">✂️⬇️</button>` : '';
     const exportBtn = photoShareFilesSupported()
       ? `<button type="button" id="photoViewerExport" onclick="exportViewerPhoto(${d.id})" aria-label="스마트폰으로 내보내기" data-tip="📤 내보내기" data-tip-sub="공유 시트에서 사진에 저장 · AirDrop · 카카오톡 · 메시지로 보냅니다">📤</button>` : '';
     // 동영상은 대표 장면(미리보기 이미지)을 복사합니다
@@ -12637,14 +12697,19 @@
       ? `<button type="button" class="photo-sensitive-toggle${d.sensitive ? ' is-on' : ''}" onclick="toggleSensitive(${d.id})" aria-label="${d.sensitive ? '민감 해제' : '민감'}" aria-pressed="${d.sensitive ? 'true' : 'false'}" data-tip="${d.sensitive ? '민감 해제' : '민감'}" data-tip-sub="${d.sensitive ? '누르면 일반 사진으로 돌립니다' : '민감 사진으로 지정'}">${d.sensitive ? '🔓' : '🔒'}</button>`
         + `<button type="button" class="photo-hidden-toggle${d.hidden ? ' is-on' : ''}" onclick="toggleHidden(${d.id})" aria-label="${d.hidden ? '숨김 해제' : '숨김'}" aria-pressed="${d.hidden ? 'true' : 'false'}" data-tip="${d.hidden ? '숨김 해제' : '숨김'}" data-tip-sub="숨김 사진과 별개">${d.hidden ? '👁' : '🙈'}</button>`
       : '';
+    const editBtns = photoState.admin && d.media_type !== 'video'
+      ? iconBtn('✂️', '크롭', `startCropEdit(${d.id})`, '드래그해서 보여 줄 영역만 남깁니다 (원본은 그대로)')
+        + iconBtn('🔲', '강조 박스', `startHighlightEdit(${d.id})`, '드래그로 강조 박스와 메모를 그립니다 (원본은 그대로)')
+      : '';
     const adminBtns = iconBtn('⟲', '왼쪽으로 90° 돌리기', `rotatePhoto(${d.id}, -90)`, '원본 파일은 그대로')
       + iconBtn('⟳', '오른쪽으로 90° 돌리기', `rotatePhoto(${d.id}, 90)`, '원본 파일은 그대로')
       + iconBtn('⇅', '180° 돌리기', `rotatePhoto(${d.id}, 180)`, '원본 파일은 그대로')
+      + editBtns
       + (hasFile ? iconBtn('✏️', '이름 변경', "viewerFileAction(this, 'rename')", '파일 이름을 바꿉니다')
         + iconBtn('📂', '폴더 이동', "viewerFileAction(this, 'move')", '같은 저장장치 안의 다른 폴더로 옮깁니다') : '')
       + (hasFile ? iconBtn('🗑', '삭제', "viewerFileAction(this, 'delete')", '파일을 정리함으로 옮깁니다 (되돌릴 수 있음)', 'danger') : '');
     const actions = `<div class="photo-viewer-actions">
-        <button type="button" id="photoViewerLike" class="photo-viewer-like${d.liked ? ' on' : ''}" onclick="toggleLike(${d.id})" aria-label="좋아요" data-tip="좋아요" aria-pressed="${d.liked ? 'true' : 'false'}">👍</button><button type="button" id="photoViewerDislike" class="photo-viewer-dislike${d.disliked ? ' on' : ''}" onclick="toggleDislike(${d.id})" aria-label="비추천" data-tip="비추천" aria-pressed="${d.disliked ? 'true' : 'false'}">👎</button>${adminVoteBtns}${copyBtn}${folderBtn}${dateBtn}${downloadBtn}${exportBtn}<button type="button" id="photoViewerShare" onclick="openPhotoShare([${d.id}])" aria-label="텔레그램으로 보내기" data-tip="✈️ 텔레그램으로 보내기"${d.sensitive ? ' style="display:none;"' : ''}>✈️</button><button type="button" id="photoViewerHistory" onclick="closePhotoViewer(); historyTab.add({ date: '${shotDate || ''}', photo: { id: ${d.id}, rotation: ${d.rotation || 0} } })" aria-label="History에 등록" data-tip="History에 등록" data-tip-sub="이 사진을 대표사진으로 가족 연표에 등록"${d.sensitive ? ' style="display:none;"' : ''}>📍</button>${adminBtns}</div>`;
+        <button type="button" id="photoViewerLike" class="photo-viewer-like${d.liked ? ' on' : ''}" onclick="toggleLike(${d.id})" aria-label="좋아요" data-tip="좋아요" aria-pressed="${d.liked ? 'true' : 'false'}">👍</button><button type="button" id="photoViewerDislike" class="photo-viewer-dislike${d.disliked ? ' on' : ''}" onclick="toggleDislike(${d.id})" aria-label="비추천" data-tip="비추천" aria-pressed="${d.disliked ? 'true' : 'false'}">👎</button>${adminVoteBtns}${copyBtn}${folderBtn}${dateBtn}${downloadBtn}${exportBtn}${renderedDownloadBtn}<button type="button" id="photoViewerShare" onclick="openPhotoShare([${d.id}])" aria-label="텔레그램으로 보내기" data-tip="✈️ 텔레그램으로 보내기"${d.sensitive ? ' style="display:none;"' : ''}>✈️</button><button type="button" id="photoViewerHistory" onclick="closePhotoViewer(); historyTab.add({ date: '${shotDate || ''}', photo: { id: ${d.id}, rotation: ${d.rotation || 0} } })" aria-label="History에 등록" data-tip="History에 등록" data-tip-sub="이 사진을 대표사진으로 가족 연표에 등록"${d.sensitive ? ' style="display:none;"' : ''}>📍</button>${adminBtns}</div>`;
     photoState.liked = photoState.liked || {};
     photoState.liked[d.id] = !!d.liked;
     photoState.disliked = photoState.disliked || {};
@@ -12660,7 +12725,7 @@
     photoState.viewerTakenAt = d.taken_at || '';
     showViewerVideo(d, autoplay);
     showViewerAnimation(d);
-    info.innerHTML = actions + photoErrorNoticeHtml(d) + photoSystemTagsHtml(d) + photoMissingNoticeHtml(d) + photoTitleRowHtml(d) + photoEnhanceHtml(d) + photoNotesHtml(photoState.viewerNotes) + photoVoiceBoxHtml(d.id) + photoFacesBoxHtml(d) + photoAiHtml(d) + photoSubtitleHtml(d) + `<dl>
+    info.innerHTML = actions + `<div class="photo-edit-status" id="photoViewerEditStatus">${photoEditStatusInnerHtml(d)}</div>` + photoErrorNoticeHtml(d) + photoSystemTagsHtml(d) + photoMissingNoticeHtml(d) + photoTitleRowHtml(d) + photoEnhanceHtml(d) + photoNotesHtml(photoState.viewerNotes) + photoVoiceBoxHtml(d.id) + photoFacesBoxHtml(d) + photoAiHtml(d) + photoSubtitleHtml(d) + `<dl>
       ${takenAtRowHtml(d.id)}${d.media_type === 'video' ? row('길이', formatDuration(d.duration)) + row('코덱', d.video_codec) : ''}${row('크기', d.width && `${d.width} × ${d.height}`)}${row('파일 크기', d.size_bytes && `${(d.size_bytes / 1e6).toFixed(2)}MB`)}
       ${row('형식', d.format)}${cameraRow}${row('렌즈', d.lens_model)}
       ${row('노출', [d.exposure_time && d.exposure_time + 's', d.f_number && 'f/' + d.f_number, d.iso && 'ISO ' + d.iso, d.focal_length && d.focal_length + 'mm'].filter(Boolean).join(' · '))}
@@ -13386,7 +13451,8 @@
   const photoGifPreview = { observer: null, autoBytes: 0, mo: null };
 
   function photoIsAnimatedGif(item) {
-    return !!(item && item.format === 'GIF' && Number(item.is_animated) > 0 && !Number(item.rotation || 0));
+    // 회전·크롭·강조가 걸린 GIF 는 편집이 반영된 정지 썸네일로 보여 줍니다 (/animation 은 편집을 적용하지 않음)
+    return !!(item && item.format === 'GIF' && Number(item.is_animated) > 0 && !Number(item.rotation || 0) && !item.edit_sig);
   }
 
   // 썸네일 <img> 에 붙는 속성: 원본 GIF 주소(data-gif-src) · 자동 재생 여부(data-gif-auto) · 크기(data-gif-bytes)
@@ -13475,6 +13541,7 @@
   // 움직이는 GIF 는 미리보기(JPEG) 대신 원본을 보여 줍니다. 돌려 보는 중이면 미리보기를 그대로 둡니다
   function showViewerAnimation(d) {
     if (d.format !== 'GIF' || !d.is_animated || d.rotation || enhanceIsShowing(d.id)) return;
+    if (photoHasEdits(d) || photoState.viewerShowOriginal || photoState.viewerEdit) return;
     const img = document.getElementById('photoViewerImg');
     const token = img.dataset.token = `gif:${d.id}:${Date.now()}`;
     const gif = new Image();
@@ -13486,7 +13553,24 @@
     gif.src = photoAnimationUrl(d.id);
   }
 
-  function showViewerImage(id, rotation) {
+  // 상세보기 사진 주소 — mode: 'normal'(크롭·강조 반영) | 'raw'(편집 전 전체, 회전만) | 'crop_only'(크롭만)
+  function photoViewerImageUrl(id, size, rotation, mode) {
+    if (mode === 'raw' || mode === 'crop_only') {
+      const sens = photoSensitiveOn() ? '&show_sensitive=1' : '';
+      const extra = mode === 'raw' ? '&raw=1' : '&crop_only=1';
+      return `/api/photos/${id}/image?size=${size}${sens}${rotation ? `&r=${rotation}` : ''}${extra}`;
+    }
+    return photoImgUrl(id, size, rotation);
+  }
+
+  function viewerCurrentImageMode() {
+    const ed = photoState.viewerEdit;
+    if (ed) return ed.mode === 'crop' ? 'raw' : 'crop_only';
+    return photoState.viewerShowOriginal ? 'raw' : 'normal';
+  }
+
+  function showViewerImage(id, rotation, opts) {
+    opts = opts || {};
     const img = document.getElementById('photoViewerImg');
     const noImg = document.getElementById('photoViewerNoImg');
     resetViewerZoom();
@@ -13508,11 +13592,14 @@
       if (img.dataset.token !== token) return;
       img.style.visibility = '';
       if (noImg) noImg.hidden = true;
+      positionPhotoEditLayer();
     };
-    img.src = photoImgUrl(id, 's', rotation);
+    const mode = opts.mode || viewerCurrentImageMode();
+    const bust = opts.bust ? `&v=${Date.now()}` : '';
+    img.src = photoViewerImageUrl(id, 's', rotation, mode) + bust;
     const big = new Image();
     big.onload = () => { if (img.dataset.token === token && !viewerZoom.sharp) img.src = big.src; };
-    big.src = photoImgUrl(id, 'l', rotation);
+    big.src = photoViewerImageUrl(id, 'l', rotation, mode) + bust;
   }
 
   // 아이콘 버튼의 이름 팝업. 정보 패널·사진 틀은 넘치는 부분을 자르므로 body 에 띄우고 화면 안으로 맞춥니다
@@ -13664,7 +13751,8 @@
     const z = viewerZoom;
     // 사진 둘레의 빈 곳에서 휠을 돌리거나 손가락을 벌려도 되도록 틀 전체에서 받습니다
     const area = img.parentElement;
-    const usable = (ev) => !area.classList.contains('video') && !ev.target.closest('.photo-zoom-ctl, .photo-viewer-nav');
+    const usable = (ev) => !area.classList.contains('video') && !photoState.viewerEdit
+      && !ev.target.closest('.photo-zoom-ctl, .photo-viewer-nav, .photo-edit-layer, .photo-edit-bar');
     area.addEventListener('wheel', (ev) => {
       if (!usable(ev)) return;
       ev.preventDefault();
@@ -13713,6 +13801,7 @@
     area.addEventListener('pointercancel', end);
     document.addEventListener('keydown', (ev) => {
       if (document.getElementById('photoViewer').style.display === 'none') return;
+      if (photoState.viewerEdit) return;   // 편집 중에는 확대 단축키를 막습니다
       if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '')) return;
       if (ev.key === '+' || ev.key === '=') zoomViewerBy(1.5);
       else if (ev.key === '-') zoomViewerBy(1 / 1.5);
@@ -13724,14 +13813,14 @@
         applyViewerVideoRotation(viewerVideoRotation(photoState.viewerDetail || {}));
       }
     };
-    window.addEventListener('resize', () => { applyViewerZoom(); reapplyVideoRotation(); });
+    window.addEventListener('resize', () => { applyViewerZoom(); reapplyVideoRotation(); positionPhotoFaceOverlay(); positionPhotoEditLayer(); });
     document.addEventListener('fullscreenchange', reapplyVideoRotation);
   }
   setupViewerZoom();
   setupPhotoTips();
   (function setupPhotoFaceOverlay() {
     const img = document.getElementById('photoViewerImg');
-    if (img) img.addEventListener('load', () => positionPhotoFaceOverlay());
+    if (img) img.addEventListener('load', () => { positionPhotoFaceOverlay(); positionPhotoEditLayer(); });
   })();
 
   // 👍 좋아요 · 👎 비추천 투표: 같은 버튼을 다시 누르면 해제(0), 반대 버튼을 누르면 그것만 켜집니다 (서버가 배타적으로 저장)
@@ -13913,7 +14002,446 @@
     btn.classList.add('pop');
   }
 
+  // ---------------- ✂️ 비파괴 크롭 · 🔲 강조 박스 (관리자) ----------------
+  // 원본 파일·sha256 은 그대로 두고 photo_flags 에 정규화 좌표만 저장합니다 (rotation 과 같은 철학).
+  function round6(v) { return Math.round(Number(v) * 1e6) / 1e6; }
+
+  function photoHasEdits(d) {
+    if (!d) return false;
+    const crop = d.crop && Number(d.crop.w) > 0 && Number(d.crop.h) > 0;
+    const hl = Array.isArray(d.highlights) && d.highlights.length > 0;
+    return !!(crop || hl);
+  }
+
+  function photoEditStatusInnerHtml(d) {
+    if (!photoHasEdits(d)) return '';
+    const parts = [];
+    if (d.crop) parts.push('✂️ 크롭');
+    if (Array.isArray(d.highlights) && d.highlights.length) parts.push(`🔲 강조 ${d.highlights.length}`);
+    const orig = !!photoState.viewerShowOriginal;
+    return `<span class="photo-edit-badge${orig ? ' orig' : ''}">${parts.join(' · ')}${orig ? ' · 원본' : ''}</span>`
+      + `<button type="button" id="photoViewerOrigToggle" class="${orig ? 'is-on' : ''}" onclick="toggleViewerOriginal()" aria-pressed="${orig ? 'true' : 'false'}" title="편집 없이 원본을 잠시 확인합니다">${orig ? '편집본 보기' : '원본 보기'}</button>`;
+  }
+
+  function refreshViewerEditStatus() {
+    const box = document.getElementById('photoViewerEditStatus');
+    const d = photoState.viewerDetail;
+    if (!box || !d || d.id !== photoState.viewerId) return;
+    box.innerHTML = photoEditStatusInnerHtml(d);
+  }
+
+  function toggleViewerOriginal() {
+    if (photoState.viewerEdit) return;
+    const id = photoState.viewerId;
+    if (id == null) return;
+    photoState.viewerShowOriginal = !photoState.viewerShowOriginal;
+    showViewerImage(id, photoState.rot[id] || 0);
+    refreshViewerEditStatus();
+    if (typeof showViewerAnimation === 'function' && photoState.viewerDetail) showViewerAnimation(photoState.viewerDetail);
+  }
+
+  function clearViewerEditDom() {
+    const layer = document.getElementById('photoEditLayer');
+    if (layer) {
+      layer.hidden = true;
+      layer.innerHTML = '';
+      layer.onpointerdown = null; layer.onpointermove = null; layer.onpointerup = null; layer.onpointercancel = null;
+    }
+    const bar = document.getElementById('photoEditBar');
+    if (bar) { bar.hidden = true; bar.innerHTML = ''; }
+    const area = document.getElementById('photoViewerImg') && document.getElementById('photoViewerImg').parentElement;
+    if (area) area.classList.remove('viewer-editing');
+  }
+
+  function exitViewerEdit(redraw = true) {
+    const wasEditing = !!photoState.viewerEdit;
+    photoState.viewerEdit = null;
+    if (wasEditing) clearViewerEditDom();
+    if (wasEditing && redraw && photoState.viewerId != null && document.getElementById('photoViewer').style.display !== 'none') {
+      showViewerImage(photoState.viewerId, photoState.rot[photoState.viewerId] || 0);
+    }
+  }
+
+  function cancelViewerEdit() {
+    exitViewerEdit(true);
+    refreshViewerEditStatus();
+  }
+
+  function positionPhotoEditLayer() {
+    const layer = document.getElementById('photoEditLayer');
+    const img = document.getElementById('photoViewerImg');
+    if (!layer || !img || layer.hidden || !photoState.viewerEdit) return;
+    if (!img.offsetWidth || !img.offsetHeight || !img.naturalWidth || !img.naturalHeight) return;
+    const boxW = img.offsetWidth, boxH = img.offsetHeight;
+    const ratio = img.naturalWidth / img.naturalHeight;
+    const picW = Math.min(boxW, boxH * ratio);
+    const picH = Math.min(boxH, boxW / ratio);
+    layer.style.left = `${img.offsetLeft + (boxW - picW) / 2}px`;
+    layer.style.top = `${img.offsetTop + (boxH - picH) / 2}px`;
+    layer.style.width = `${picW}px`;
+    layer.style.height = `${picH}px`;
+  }
+
+  function applyViewerEditsResult(id, data) {
+    const d = photoState.viewerDetail && photoState.viewerDetail.id === id ? photoState.viewerDetail : null;
+    if (d) {
+      if ('crop' in data) d.crop = data.crop;
+      if ('highlights' in data) d.highlights = data.highlights || [];
+      d.edit_sig = data.edit_sig || '';
+    }
+    const it = photoState.items[id] || (photoState.items[id] = { id });
+    if ('crop' in data) it.crop = data.crop;
+    if ('highlights' in data) it.highlights = data.highlights || [];
+    it.edit_sig = data.edit_sig || '';
+  }
+
+  function bustPhotoThumbnails(id) {
+    const it = photoState.items[id] || {};
+    const rot = photoState.rot[id] != null ? photoState.rot[id] : (it.rotation || 0);
+    const src = photoImgUrl(id, 's', rot, it.edit_sig || '') + `&v=${Date.now()}`;
+    document.querySelectorAll(`.photo-cell[data-id="${id}"] img, .strip-item[data-id="${id}"] img`).forEach((img) => { img.src = src; });
+    document.querySelectorAll(`.photo-day-cell[data-cover-id="${id}"] img`).forEach((img) => { img.src = src; });
+    document.querySelectorAll(`.calendar-day img[src*="/api/photos/${id}/image"]`).forEach((img) => { img.src = src; });
+  }
+
+  function viewerEditNorm(ev, layer) {
+    const r = layer.getBoundingClientRect();
+    return {
+      x: Math.min(1, Math.max(0, (ev.clientX - r.left) / Math.max(1, r.width))),
+      y: Math.min(1, Math.max(0, (ev.clientY - r.top) / Math.max(1, r.height))),
+    };
+  }
+
+  // ---- ✂️ 크롭 ----
+  function startCropEdit(id) {
+    if (!photoState.admin) return;
+    const d = photoState.viewerDetail && photoState.viewerDetail.id === id ? photoState.viewerDetail : null;
+    if (!d) return;
+    const cur = d.crop ? { x: d.crop.x, y: d.crop.y, w: d.crop.w, h: d.crop.h } : null;
+    photoState.viewerShowOriginal = false;
+    photoState.viewerEdit = { mode: 'crop', id, rect: cur ? { ...cur } : null, startRect: cur ? { ...cur } : null };
+    const area = document.getElementById('photoViewerImg').parentElement;
+    area.classList.add('viewer-editing');
+    resetViewerZoom();
+    clearPhotoFaceOverlay();
+    showViewerImage(id, photoState.rot[id] || 0, { mode: 'raw' });
+    setupCropLayer();
+    renderCropEditBar();
+    renderCropLayerRect();
+    refreshViewerEditStatus();
+  }
+
+  function renderCropEditBar() {
+    const bar = document.getElementById('photoEditBar');
+    const ed = photoState.viewerEdit;
+    if (!bar || !ed || ed.mode !== 'crop') return;
+    bar.innerHTML = `<span class="photo-edit-info">✂️ 보여 줄 영역을 드래그하세요 (원본은 그대로)</span>`
+      + `<button type="button" class="primary" id="photoEditApplyBtn" onclick="applyCropEdit()" ${ed.rect ? '' : 'disabled'}>적용</button>`
+      + `<button type="button" id="photoEditResetCropBtn" onclick="resetCropEdit()">크롭 해제</button>`
+      + `<button type="button" onclick="cancelViewerEdit()">취소</button>`;
+    bar.hidden = false;
+  }
+
+  function renderCropLayerRect() {
+    const layer = document.getElementById('photoEditLayer');
+    const ed = photoState.viewerEdit;
+    if (!layer || !ed || ed.mode !== 'crop') return;
+    const r = ed.rect;
+    layer.innerHTML = r
+      ? `<div class="photo-edit-rect" style="left:${r.x * 100}%;top:${r.y * 100}%;width:${r.w * 100}%;height:${r.h * 100}%;"></div>`
+      : '';
+  }
+
+  function setupCropLayer() {
+    const layer = document.getElementById('photoEditLayer');
+    if (!layer) return;
+    layer.hidden = false;
+    positionPhotoEditLayer();
+    let drag = null;
+    const updateApply = () => {
+      const b = document.getElementById('photoEditApplyBtn');
+      if (b) b.disabled = !(photoState.viewerEdit && photoState.viewerEdit.rect);
+    };
+    layer.onpointerdown = (ev) => {
+      if (ev.button !== undefined && ev.button !== 0) return;
+      const ed = photoState.viewerEdit;
+      if (!ed || ed.mode !== 'crop') return;
+      ev.preventDefault(); ev.stopPropagation();
+      try { layer.setPointerCapture(ev.pointerId); } catch (e) {}
+      const p = viewerEditNorm(ev, layer);
+      drag = { x0: p.x, y0: p.y };
+      ed.rect = { x: p.x, y: p.y, w: 0, h: 0 };
+      renderCropLayerRect();
+    };
+    layer.onpointermove = (ev) => {
+      if (!drag) return;
+      const ed = photoState.viewerEdit;
+      if (!ed || ed.mode !== 'crop') return;
+      const p = viewerEditNorm(ev, layer);
+      const x = Math.min(drag.x0, p.x), y = Math.min(drag.y0, p.y);
+      ed.rect = { x, y, w: Math.abs(p.x - drag.x0), h: Math.abs(p.y - drag.y0) };
+      renderCropLayerRect();
+    };
+    const end = () => {
+      if (!drag) return;
+      drag = null;
+      const ed = photoState.viewerEdit;
+      if (!ed || ed.mode !== 'crop') return;
+      if (ed.rect && (ed.rect.w < 0.02 || ed.rect.h < 0.02)) {
+        ed.rect = ed.startRect ? { ...ed.startRect } : null;   // 너무 작게 눌린 선택은 되돌립니다
+        renderCropLayerRect();
+      }
+      updateApply();
+    };
+    layer.onpointerup = end;
+    layer.onpointercancel = end;
+  }
+
+  async function applyCropEdit() {
+    const ed = photoState.viewerEdit;
+    const id = photoState.viewerId;
+    if (!ed || ed.mode !== 'crop' || id == null) return;
+    if (!ed.rect) { alert('보여 줄 영역을 먼저 드래그하세요.'); return; }
+    if (!(await ensurePhotoAdmin())) return;
+    const payload = { x: round6(ed.rect.x), y: round6(ed.rect.y), w: round6(ed.rect.w), h: round6(ed.rect.h) };
+    const sens = photoSensitiveOn() ? '?show_sensitive=1' : '';
+    const { resp, data } = await adminSend(`/api/photos/${id}/crop${sens}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+    });
+    if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
+    applyViewerEditsResult(id, data);
+    exitViewerEdit(true);
+    refreshViewerEditStatus();
+    bustPhotoThumbnails(id);
+    refreshViewerHistory(id);
+    showPhotoToast('✂️ 크롭을 적용했어요 (원본 파일은 그대로)');
+  }
+
+  async function resetCropEdit() {
+    const id = photoState.viewerId;
+    if (id == null) return;
+    if (!(await ensurePhotoAdmin())) return;
+    const sens = photoSensitiveOn() ? '?show_sensitive=1' : '';
+    const { resp, data } = await adminSend(`/api/photos/${id}/crop${sens}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reset: true }),
+    });
+    if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
+    applyViewerEditsResult(id, data);
+    exitViewerEdit(true);
+    refreshViewerEditStatus();
+    bustPhotoThumbnails(id);
+    refreshViewerHistory(id);
+    showPhotoToast('✂️ 크롭을 해제했어요');
+  }
+
+  // ---- 🔲 강조 박스 ----
+  function highlightColorRgba(hex, alpha) {
+    const m = /^#([0-9a-f]{6})$/i.exec(String(hex || ''));
+    if (!m) return `rgba(239,68,68,${alpha})`;
+    const n = parseInt(m[1], 16);
+    return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${alpha})`;
+  }
+
+  function startHighlightEdit(id) {
+    if (!photoState.admin) return;
+    const d = photoState.viewerDetail && photoState.viewerDetail.id === id ? photoState.viewerDetail : null;
+    if (!d) return;
+    const boxes = (Array.isArray(d.highlights) ? d.highlights : []).map((b) => Object.assign({}, b));
+    photoState.viewerShowOriginal = false;
+    photoState.viewerEdit = { mode: 'highlight', id, boxes, selected: null, color: '#ef4444', dragBox: null };
+    const area = document.getElementById('photoViewerImg').parentElement;
+    area.classList.add('viewer-editing');
+    resetViewerZoom();
+    clearPhotoFaceOverlay();
+    showViewerImage(id, photoState.rot[id] || 0, { mode: 'crop_only', bust: true });
+    setupHighlightLayer();
+    renderHighlightEditUI();
+    refreshViewerEditStatus();
+  }
+
+  function renderHighlightBoxes() {
+    const layer = document.getElementById('photoEditLayer');
+    const ed = photoState.viewerEdit;
+    if (!layer || !ed || ed.mode !== 'highlight') return;
+    const boxes = ed.boxes.concat(ed.dragBox ? [ed.dragBox] : []);
+    layer.innerHTML = boxes.map((b) => {
+      const sel = ed.selected && b.id === ed.selected;
+      const col = String(b.color || ed.color || '#ef4444').replace(/[^#0-9a-fA-F]/g, '') || '#ef4444';
+      const lbl = String(b.label || '').trim();
+      return `<div class="photo-edit-box${sel ? ' selected' : ''}${b.id === 'tmp' ? ' dragging' : ''}" data-id="${escapeHtml(b.id)}" style="left:${b.x * 100}%;top:${b.y * 100}%;width:${b.w * 100}%;height:${b.h * 100}%;border-color:${col};background:${highlightColorRgba(col, 0.16)};" onpointerdown="event.stopPropagation(); selectHighlightBox(this.closest('.photo-edit-box').dataset.id)">`
+        + (lbl ? `<span class="photo-edit-box-label" style="background:${col};">${escapeHtml(lbl)}</span>` : '')
+        + (b.id !== 'tmp' ? `<button type="button" class="photo-edit-box-del" onpointerdown="event.stopPropagation()" onclick="event.stopPropagation(); removeHighlightBox(this.closest('.photo-edit-box').dataset.id)" title="이 강조 박스 삭제" aria-label="강조 박스 삭제">✕</button>` : '')
+        + `</div>`;
+    }).join('');
+  }
+
+  function setupHighlightLayer() {
+    const layer = document.getElementById('photoEditLayer');
+    if (!layer) return;
+    layer.hidden = false;
+    positionPhotoEditLayer();
+    let drag = null;
+    layer.onpointerdown = (ev) => {
+      if (ev.target.closest && ev.target.closest('.photo-edit-box')) return;
+      if (ev.button !== undefined && ev.button !== 0) return;
+      const ed = photoState.viewerEdit;
+      if (!ed || ed.mode !== 'highlight') return;
+      ev.preventDefault(); ev.stopPropagation();
+      try { layer.setPointerCapture(ev.pointerId); } catch (e) {}
+      const p = viewerEditNorm(ev, layer);
+      ed.selected = null;
+      drag = { x0: p.x, y0: p.y };
+      ed.dragBox = { id: 'tmp', x: p.x, y: p.y, w: 0, h: 0, color: ed.color, label: '' };
+      renderHighlightBoxes();
+    };
+    layer.onpointermove = (ev) => {
+      if (!drag) return;
+      const ed = photoState.viewerEdit;
+      if (!ed || ed.mode !== 'highlight' || !ed.dragBox) return;
+      const p = viewerEditNorm(ev, layer);
+      const x = Math.min(drag.x0, p.x), y = Math.min(drag.y0, p.y);
+      ed.dragBox.x = x; ed.dragBox.y = y;
+      ed.dragBox.w = Math.abs(p.x - drag.x0); ed.dragBox.h = Math.abs(p.y - drag.y0);
+      renderHighlightBoxes();
+    };
+    const end = () => {
+      if (!drag) return;
+      drag = null;
+      const ed = photoState.viewerEdit;
+      if (!ed || ed.mode !== 'highlight') return;
+      const b = ed.dragBox;
+      ed.dragBox = null;
+      if (b && b.w >= 0.005 && b.h >= 0.005) {
+        if (ed.boxes.length >= 20) {
+          alert('강조 박스는 최대 20개까지 추가할 수 있습니다.');
+        } else {
+          const box = { id: 'hl-' + Math.random().toString(36).slice(2, 10), x: round6(b.x), y: round6(b.y), w: round6(b.w), h: round6(b.h), color: ed.color, label: '' };
+          ed.boxes.push(box);
+          ed.selected = box.id;
+        }
+      }
+      renderHighlightEditUI();
+    };
+    layer.onpointerup = end;
+    layer.onpointercancel = end;
+  }
+
+  function renderHighlightEditUI() {
+    const ed = photoState.viewerEdit;
+    const bar = document.getElementById('photoEditBar');
+    if (!bar || !ed || ed.mode !== 'highlight') return;
+    const sel = ed.boxes.find((b) => b.id === ed.selected) || null;
+    const activeColor = sel ? sel.color : ed.color;
+    const colors = ['#ef4444', '#facc15', '#22c55e', '#3b82f6'];
+    bar.innerHTML = `<span class="photo-edit-info">🔲 드래그로 강조 박스 추가 (${ed.boxes.length}/20)</span>`
+      + colors.map((c) => `<button type="button" class="color-dot${c === activeColor ? ' active' : ''}" style="background:${c};" onclick="setHighlightColor('${c}')" title="강조 색상 ${c}" aria-label="강조 색상 ${c}"></button>`).join('')
+      + `<input type="text" id="photoHighlightLabel" maxlength="80" placeholder="선택한 박스 메모" value="${escapeHtml(sel ? (sel.label || '') : '')}" oninput="updateHighlightLabel(this.value)" ${sel ? '' : 'disabled'}>`
+      + `<button type="button" onclick="removeSelectedHighlightBox()" ${sel ? '' : 'disabled'}>삭제</button>`
+      + `<button type="button" onclick="clearHighlightBoxes()" ${ed.boxes.length ? '' : 'disabled'}>모두 지우기</button>`
+      + `<button type="button" class="primary" onclick="saveHighlightEdit()">저장</button>`
+      + `<button type="button" onclick="cancelViewerEdit()">취소</button>`;
+    bar.hidden = false;
+    renderHighlightBoxes();
+    positionPhotoEditLayer();
+  }
+
+  function selectHighlightBox(id) {
+    const ed = photoState.viewerEdit;
+    if (!ed || ed.mode !== 'highlight') return;
+    ed.selected = id;
+    renderHighlightEditUI();
+  }
+
+  function setHighlightColor(color) {
+    const ed = photoState.viewerEdit;
+    if (!ed || ed.mode !== 'highlight') return;
+    ed.color = color;
+    const sel = ed.boxes.find((b) => b.id === ed.selected);
+    if (sel) sel.color = color;
+    renderHighlightEditUI();
+  }
+
+  function updateHighlightLabel(value) {
+    const ed = photoState.viewerEdit;
+    if (!ed || ed.mode !== 'highlight') return;
+    const sel = ed.boxes.find((b) => b.id === ed.selected);
+    if (!sel) return;
+    sel.label = String(value || '').slice(0, 80);
+    renderHighlightBoxes();
+  }
+
+  function removeHighlightBox(id) {
+    const ed = photoState.viewerEdit;
+    if (!ed || ed.mode !== 'highlight') return;
+    ed.boxes = ed.boxes.filter((b) => b.id !== id);
+    if (ed.selected === id) ed.selected = null;
+    renderHighlightEditUI();
+  }
+
+  function removeSelectedHighlightBox() {
+    const ed = photoState.viewerEdit;
+    if (!ed || !ed.selected) return;
+    removeHighlightBox(ed.selected);
+  }
+
+  function clearHighlightBoxes() {
+    const ed = photoState.viewerEdit;
+    if (!ed || ed.mode !== 'highlight') return;
+    ed.boxes = [];
+    ed.selected = null;
+    renderHighlightEditUI();
+  }
+
+  async function saveHighlightEdit() {
+    const ed = photoState.viewerEdit;
+    const id = photoState.viewerId;
+    if (!ed || ed.mode !== 'highlight' || id == null) return;
+    if (!(await ensurePhotoAdmin())) return;
+    const boxes = ed.boxes.map((b) => ({
+      id: b.id, x: round6(b.x), y: round6(b.y), w: round6(b.w), h: round6(b.h),
+      color: b.color || '#ef4444', label: String(b.label || '').trim().slice(0, 80),
+    }));
+    const sens = photoSensitiveOn() ? '?show_sensitive=1' : '';
+    const { resp, data } = await adminSend(`/api/photos/${id}/highlights${sens}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ boxes }),
+    });
+    if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
+    applyViewerEditsResult(id, data);
+    exitViewerEdit(true);
+    refreshViewerEditStatus();
+    bustPhotoThumbnails(id);
+    refreshViewerHistory(id);
+    showPhotoToast(boxes.length ? `🔲 강조 박스 ${boxes.length}개를 저장했어요 (원본 파일은 그대로)` : '🔲 강조 박스를 모두 지웠어요');
+  }
+
+  async function downloadViewerRendered(id, btn) {
+    const sens = photoSensitiveOn() ? 'show_sensitive=1' : '';
+    const url = `/api/photos/${id}/download?rendered=1${sens ? '&' + sens : ''}`;
+    if (btn) btn.disabled = true;
+    try {
+      const head = await fetch(url, { method: 'HEAD' });
+      if (!head.ok) {
+        let msg = String(head.status);
+        try { msg = (await (await fetch(url)).json()).error || msg; } catch (e) {}
+        throw new Error(msg);
+      }
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = photoFilenameFromDisposition(head.headers.get('Content-Disposition'), '');
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      showPhotoToast('⬇️ 편집 반영본을 내려받는 중…');
+    } catch (e) {
+      alert('❌ 다운로드 실패: ' + ((e && e.message) || e));
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   async function rotatePhoto(id, degrees) {
+    if (photoState.viewerEdit) { alert('편집 중에는 회전할 수 없습니다. 편집을 저장하거나 취소한 뒤 다시 시도해 주세요.'); return; }
     if (!(await ensurePhotoAdmin())) return;   // 로그인 전이면 관리자 로그인 창부터 띄웁니다
     // 민감 사진은 화면이 🔒 보기(show_sensitive=1)일 때 회전하므로 주소에도 함께 넘깁니다 (서버는 관리자면 없어도 허용)
     const sens = photoSensitiveOn() ? '?show_sensitive=1' : '';
@@ -13921,10 +14449,19 @@
     const data = await readApiJson(resp);
     if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
     photoState.rot[id] = data.rotation;
-    if (photoState.items[id]) photoState.items[id].rotation = data.rotation;
+    if (photoState.items[id]) {
+      photoState.items[id].rotation = data.rotation;
+      if (data.edit_sig != null) photoState.items[id].edit_sig = data.edit_sig;
+    }
     const viewed = photoState.viewerDetail && photoState.viewerDetail.id === id ? photoState.viewerDetail : null;
     const viewerOpen = document.getElementById('photoViewer').style.display !== 'none';
-    if (viewed) viewed.rotation = data.rotation;
+    if (viewed) {
+      viewed.rotation = data.rotation;
+      if (data.edit_sig != null) viewed.edit_sig = data.edit_sig;
+      if ('crop' in data) viewed.crop = data.crop;
+      if ('highlights' in data) viewed.highlights = data.highlights || [];
+    }
+    refreshViewerEditStatus();
     // 보정본을 보고 있었다면 회전 뒤에는 원본 보기로 되돌립니다 (보정 캐시는 회전별로 따로입니다)
     if (viewerOpen && photoState.enhance && photoState.enhance.id === id && photoState.enhance.showing) {
       photoState.enhance.showing = false;
@@ -13950,8 +14487,9 @@
     }
     // 목록 카드·하루짌 보기 날짜 카드의 그 사진 썸네일만 즉시 바꿉니다 (전체 재로딩 없음)
     const bust = `&v=${Date.now()}`;
-    document.querySelectorAll(`.photo-cell[data-id="${id}"] img, .strip-item[data-id="${id}"] img`).forEach((img) => { img.src = photoImgUrl(id, 's', data.rotation) + bust; });
-    document.querySelectorAll(`.photo-day-cell[data-cover-id="${id}"] img`).forEach((img) => { img.src = photoImgUrl(id, 's', data.rotation) + bust; });
+    const sigNow = data.edit_sig != null ? data.edit_sig : ((photoState.items[id] && photoState.items[id].edit_sig) || '');
+    document.querySelectorAll(`.photo-cell[data-id="${id}"] img, .strip-item[data-id="${id}"] img`).forEach((img) => { img.src = photoImgUrl(id, 's', data.rotation, sigNow) + bust; });
+    document.querySelectorAll(`.photo-day-cell[data-cover-id="${id}"] img`).forEach((img) => { img.src = photoImgUrl(id, 's', data.rotation, sigNow) + bust; });
     // 회전을 건 움직이는 GIF 는 정지 썸네일로 유지합니다 (0도로 되돌리면 목록을 새로 그릴 때 다시 재생)
     if (Number(data.rotation || 0)) {
       document.querySelectorAll(`.photo-cell[data-id="${id}"], .photo-day-cell[data-cover-id="${id}"]`).forEach((cell) => {
@@ -18151,9 +18689,12 @@
   }
 
   function closePhotoViewer() {
+    if (photoState.viewerEdit) { cancelViewerEdit(); return; }   // 편집 중이면 먼저 편집만 취소합니다 (바깥 클릭·✕)
     const lastViewed = photoState.viewerId;
     resetViewerZoom();
     clearPhotoFaceOverlay();
+    exitViewerEdit(false);
+    photoState.viewerShowOriginal = false;   // 닫으면 '원본 보기' 토글 초기화
     document.getElementById('photoViewer').style.display = 'none';
     setPhotoViewerScrollLock(false);   // 상세보기 스크롤 잠금 해제 (어떤 경로로 닫혀도 여기서 풀림)
     document.getElementById('photoViewerImg').src = '';
