@@ -1,33 +1,58 @@
 import Foundation
 import Photos
+import UniformTypeIdentifiers
 
 /// 촬영 시각(`creationDate` · `takenAt`)으로 사진을 정렬할 때 같은 초로 동률이 된 항목을 가리는 공용 도우미.
 /// 파일명을 자연 숫자 비교(`localizedStandardCompare`, IMG_9 < IMG_10)로 가려 연속 촬영 사진의 순서가 뒤집히지 않게 합니다.
 /// 파일명이 없는 항목은 기존처럼 `localIdentifier` 순으로 폴백하고, 날짜가 없는 사진은 오래된 순·최신 순 모두 뒤로 보냅니다.
 enum CleanupAssetSort {
-    /// 파일 이름 조회 캐시.
+    /// 사진 리소스 정보(원본 파일명 · GIF 여부) 캐시.
     /// `PHAssetResource.assetResources(for:)` 는 에셋마다 사진 보관함 DB 를 읽는 비싼 조회라
-    /// 정렬 비교·화면 그리기마다 부르면 메인 스레드가 오래 막힙니다. 한 번 읽은 이름은 기기 안에서 기억합니다.
-    private final class FileNameCache {
-        private let cache = NSCache<NSString, NSString>()
+    /// 정렬 비교·화면 그리기마다 부르면 메인 스레드가 오래 막힙니다. 한 번 읽은 정보는 기기 안에서 기억합니다.
+    private final class ResourceMeta: NSObject {
+        let fileName: String
+        let isGIF: Bool
+        init(fileName: String, isGIF: Bool) {
+            self.fileName = fileName
+            self.isGIF = isGIF
+        }
+    }
+
+    private final class ResourceMetaCache {
+        private let cache = NSCache<NSString, ResourceMeta>()
         init() { cache.countLimit = 60_000 }
 
-        func fileName(for asset: PHAsset, compute: () -> String) -> String {
+        func meta(for asset: PHAsset, compute: () -> ResourceMeta) -> ResourceMeta {
             let key = asset.localIdentifier as NSString
-            if let hit = cache.object(forKey: key) { return hit as String }
+            if let hit = cache.object(forKey: key) { return hit }
             let value = compute()
-            cache.setObject(value as NSString, forKey: key)
+            cache.setObject(value, forKey: key)
             return value
         }
     }
 
-    private static let fileNameCache = FileNameCache()
+    private static let resourceMetaCache = ResourceMetaCache()
+
+    private static func resourceMeta(_ asset: PHAsset) -> ResourceMeta {
+        resourceMetaCache.meta(for: asset) {
+            let first = PHAssetResource.assetResources(for: asset).first
+            let name = first?.originalFilename ?? ""
+            // GIF(움짤) — 파일명이 .gif 로 끝나거나 첫 리소스의 형식(UTI)이 GIF 이면 true
+            let gif = name.lowercased().hasSuffix(".gif")
+                || first?.uniformTypeIdentifier == UTType.gif.identifier
+            return ResourceMeta(fileName: name, isGIF: gif)
+        }
+    }
 
     /// 사진의 원본 파일명 (없으면 빈 문자열). 같은 사진은 캐시에서 바로 돌려줍니다.
     static func fileName(_ asset: PHAsset) -> String {
-        fileNameCache.fileName(for: asset) {
-            PHAssetResource.assetResources(for: asset).first?.originalFilename ?? ""
-        }
+        resourceMeta(asset).fileName
+    }
+
+    /// GIF(움짤) 사진인지 — 이미 GIF 로 변환된 파일은 연속 사진·중복 후보에서 뺍니다.
+    /// 같은 사진은 한 번만 조회한 결과를 캐시에서 바로 돌려줍니다.
+    static func isGIF(_ asset: PHAsset) -> Bool {
+        resourceMeta(asset).isGIF
     }
 
     /// 오래된 순(오름차순) — 촬영 시각 → 파일명(자연 숫자 비교, .orderedAscending) → localIdentifier

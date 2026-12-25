@@ -302,8 +302,8 @@ final class CleanupModel: ObservableObject {
     private var deletedAssetIds = Set<String>()
     private var ocrCache: [String: DocumentOCRRecord] = [:]
     private var ocrCacheLoaded = false
-    private static let burstGap: TimeInterval = 2.0
-    private static let maxGIF = 60
+    private nonisolated static let burstGap: TimeInterval = 2.0
+    private nonisolated static let maxGIF = 60
 
     var duplicateGroups: [CleanupGroup] { groups.filter { $0.kind != .burst } }
     /// 연속 사진 묶음 — 장수가 많은 순서(동수면 최신 촬영 순)로 보여 줍니다.
@@ -429,6 +429,7 @@ final class CleanupModel: ObservableObject {
     }
 
     /// 연속 사진 묶음 — 같은 burstIdentifier 또는 2초 이내 · 같은 화소 크기로 이어진 촬영
+    /// 이미 GIF 로 변환된 파일(`CleanupAssetSort.isGIF`)은 묶음에서 뺍니다.
     nonisolated static func buildBurstGroups(from snaps: [Snap], assetPhotoIds: [String: Int] = [:]) -> [CleanupGroup] {
         var byBurst: [String: [Snap]] = [:]
         var singles: [Snap] = []
@@ -442,12 +443,20 @@ final class CleanupModel: ObservableObject {
         var chains: [[Snap]] = []
         for (_, list) in byBurst {
             if list.count >= 2 {
-                chains.append(contentsOf: chunked(list.sorted(by: snapOrder)))
+                // burst 후보 중 GIF 는 뺍니다 (GIF 여부는 burst 로 묶인 사진에만 확인 — 보관함 전체를 훑지 않음)
+                let original = list.filter { !CleanupAssetSort.isGIF($0.asset) }
+                if original.count >= 2 {
+                    chains.append(contentsOf: chunked(original.sorted(by: snapOrder)))
+                } else if let one = original.first {
+                    singles.append(one)
+                }
             } else {
                 singles.append(contentsOf: list)
             }
         }
         singles.sort(by: snapOrder)
+        // 1단계: 2초 이내 · 같은 화소 크기로 이어지는 후보 사슬 (GIF 여부를 아직 보지 않음)
+        var rawChains: [[Snap]] = []
         var current: [Snap] = []
         var previous: Snap?
         for snap in singles {
@@ -456,12 +465,30 @@ final class CleanupModel: ObservableObject {
                snap.width > 0 {
                 current.append(snap)
             } else {
-                if current.count >= 2 { chains.append(current) }
+                if current.count >= 2 { rawChains.append(current) }
                 current = [snap]
             }
             previous = snap
         }
-        if current.count >= 2 { chains.append(current) }
+        if current.count >= 2 { rawChains.append(current) }
+
+        // 2단계: 사슬에 묶인 후보 중 GIF 는 빼고, 빠진 자리에서 2초 넘게 벌어지면 다시 끊습니다.
+        // GIF 여부는 사슬에 묶인 소수 후보에만 확인하므로 보관함 전체를 assetResources 로 훑지 않습니다.
+        for raw in rawChains {
+            var part: [Snap] = []
+            func flush() {
+                if part.count >= 2 { chains.append(part) }
+                part.removeAll(keepingCapacity: true)
+            }
+            for snap in raw {
+                if CleanupAssetSort.isGIF(snap.asset) { continue }
+                if let prev = part.last, let a = prev.date, let b = snap.date, b.timeIntervalSince(a) > burstGap {
+                    flush()
+                }
+                part.append(snap)
+            }
+            flush()
+        }
 
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "ko_KR")
@@ -504,7 +531,11 @@ final class CleanupModel: ObservableObject {
         var covered = Set<String>()
 
         func mappedAssets(_ ids: [String], skippingCovered: Bool) -> [PHAsset] {
-            let filtered = ids.filter { assetById[$0] != nil && !(skippingCovered && covered.contains($0)) }
+            let filtered = ids.filter { id in
+                guard let asset = assetById[id], !(skippingCovered && covered.contains(id)) else { return false }
+                // 이미 GIF 로 변환된 파일은 중복·유사 묶음에서 뺍니다 (서버가 보내 준 후보만 확인)
+                return !CleanupAssetSort.isGIF(asset)
+            }
             // 오래된 순 — 같은 초로 동률이면 파일명 자연 숫자 비교
             return filtered.compactMap { assetById[$0] }.sorted { CleanupAssetSort.oldestFirst($0, $1) }
         }
@@ -543,7 +574,9 @@ final class CleanupModel: ObservableObject {
             buckets[key, default: []].append(snap)
         }
         for (_, bucket) in buckets where bucket.count >= 2 {
-            let sorted = bucket.sorted(by: snapOrder)
+            // 후보 묶음에 들어간 사진 중 GIF 는 뺍니다 (같은 시각·같은 크기 후보에만 확인 — 보관함 전체를 훑지 않음)
+            let sorted = bucket.filter { !CleanupAssetSort.isGIF($0.asset) }.sorted(by: snapOrder)
+            guard sorted.count >= 2 else { continue }
             let bucketAssets = sorted.map { $0.asset }
             let ids = bucketAssets.map { $0.localIdentifier }
             guard ids.allSatisfy({ !covered.contains($0) }) else { continue }
