@@ -155,7 +155,8 @@ private struct ScreenshotCell: View {
 
 // MARK: - 문서 탭
 
-/// 온디바이스 Vision OCR로 글자가 많은 사진(서류·영수증·메모)을 점진 스캔해 골라 삭제합니다.
+/// 온디바이스 Vision OCR로 문서 기준(글자 10줄·120자 이상, 화면 가운데 넓게 퍼진 높은 신뢰도 글자)을
+/// 통과한 사진(서류·영수증·메모)만 점진 스캔해 골라 삭제합니다. 간판·배경 글자는 제외합니다.
 struct DocumentCleanupView: View {
     @ObservedObject var model: CleanupModel
     @State private var pending: CleanupBatchConfirm?
@@ -296,10 +297,17 @@ struct DocumentCleanupView: View {
                 .frame(maxWidth: .infinity, alignment: .center)
                 .padding(.vertical, 24)
         } else if model.documentScanned >= model.documentTotal && model.documentTotal > 0 {
-            Text("텍스트가 많은 문서 사진이 없어요 🎉")
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.vertical, 24)
+            VStack(spacing: 4) {
+                Text("기준에 맞는 문서 사진이 없어요 🎉")
+                    .foregroundStyle(.secondary)
+                Text("글자 10줄·120자 이상(또는 6줄·200자 이상)이면서 화면 가운데에 넓게 퍼진 글자만 문서로 셉니다.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity, alignment: .center)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 24)
         } else if model.documentScanned > 0 {
             Text("중지된 곳까지는 문서가 없었어요. ‘계속 스캔’을 누르면 이어서 찾습니다.")
                 .font(.footnote)
@@ -338,7 +346,7 @@ struct DocumentCleanupView: View {
     }
 
     private var footnote: some View {
-        Text("아이폰 안에서 Vision으로 글자를 읽어 서류·영수증·메모 사진을 찾습니다(서버·네트워크 사용 없음). 결과는 이 기기에 저장되어 다음에는 새 사진만 다시 읽습니다. iCloud에만 있는 사진은 건너뜁니다.")
+        Text("아이폰 안에서 Vision으로 글자를 읽어 서류·영수증·메모 사진을 찾습니다(서버·네트워크 사용 없음). 간판·TV 화면·책 표지 같은 오탐을 줄이려고 글자 10줄·120자 이상(또는 6줄·200자 이상)이면서 인식 신뢰도가 높고 글자 영역이 화면 가운데에 넓게 퍼진 사진만 문서로 셉니다. 결과는 이 기기에 저장되어 다음에는 새 사진만 다시 읽습니다. iCloud에만 있는 사진은 건너뜁니다.")
             .font(.footnote)
             .foregroundStyle(.secondary)
             .padding(.horizontal, 16)
@@ -364,7 +372,7 @@ private struct DocumentCell: View {
         Button(action: onTap) {
             VStack(alignment: .leading, spacing: 3) {
                 PickThumb(asset: item.asset, selected: selected)
-                Text("\(CleanupDateFormat.text(item.takenAt)) · \(item.lineCount)줄")
+                Text("\(CleanupDateFormat.text(item.takenAt)) · \(item.lineCount)줄 \(item.charCount)자")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
