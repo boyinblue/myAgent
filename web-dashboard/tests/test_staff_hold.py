@@ -172,6 +172,7 @@ class OfficeHoldTest(HoldBase):
                   if k != "porter" else (k, n, r, p) for k, n, r, p in office.STAFF]
         for p in (
             mock.patch.object(office, "STAFF", probes),
+            mock.patch.object(office.photos, "_db", return_value=(None, {})),   # 실제 사진 DB 를 열지 않음
             mock.patch.object(office, "_porter_flow", return_value=(False, 0.0, "", [], [])),
             mock.patch.object(office, "_storage", return_value=[]),
             mock.patch.object(office, "_uploads", return_value={}),

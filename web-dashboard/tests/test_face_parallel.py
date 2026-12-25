@@ -488,8 +488,9 @@ class ParallelStatusDisplayTest(unittest.TestCase):
                     "engine": pf.PARALLEL_ENGINE, "workers": {"remote": 6, "local": 4}}
 
         with mock.patch.object(faces_api, "_execute_scan", side_effect=fake_scan), \
-                mock.patch.object(faces_api, "_schedule_background_cluster", return_value=""):
+                mock.patch.object(faces_api, "_auto_cluster_after_scan", return_value=None) as cluster:
             faces_api._scan_worker(10, False, False, auto=False)
+        cluster.assert_called_once_with(7)   # 수동 스캔은 바로 묶습니다 (가짜로 바꿔 실제 사진 DB 를 건드리지 않음)
         st = faces_api.get_scan_state()
         self.assertEqual(st["engine"], pf.PARALLEL_ENGINE)
         self.assertEqual(st["workers"], {"remote": 6, "local": 4})

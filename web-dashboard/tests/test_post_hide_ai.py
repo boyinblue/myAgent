@@ -370,6 +370,12 @@ class PostHideAiModuleTest(ArchiveDbCase):
 class AskTextTest(unittest.TestCase):
     """photo_ai.ask_text: Gemini 는 글만 보내고, local 은 /chat/completions 를 씁니다."""
 
+    def setUp(self):
+        # 가짜 호출이 실제 사진 DB 의 Gemini 사용량 기록에 남지 않게 합니다
+        p = mock.patch("gemini_usage.record_gemini_usage", return_value=True)
+        self.usage = p.start()
+        self.addCleanup(p.stop)
+
     def test_gemini_text_call(self):
         cfg = {"gemini_models": ["gemini-test", "gemini-backup"], "base_url": "http://llm/v1", "token": "t"}
         resp = mock.Mock(status_code=200)
@@ -389,6 +395,7 @@ class AskTextTest(unittest.TestCase):
         self.assertEqual(body["generationConfig"]["responseMimeType"], "application/json")
         self.assertNotIn("inlineData", json.dumps(body))
         self.assertTrue(gs.called)
+        self.usage.assert_called_once()
 
     def test_gemini_missing_key_raises_fatal(self):
         cfg = {"gemini_models": ["gemini-test"]}
