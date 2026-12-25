@@ -46,6 +46,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.myagent.photos   # 겹치면 com.<본인>.myagentphotos 처럼 바꾸기
         TARGETED_DEVICE_FAMILY: "1"
         GENERATE_INFOPLIST_FILE: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon   # MyAgentPhotos/Assets.xcassets/AppIcon.appiconset (1024×1024 단일 사이즈)
         CODE_SIGN_ENTITLEMENTS: MyAgentPhotos/MyAgentPhotos.entitlements   # App Group group.com.myagent.photos (위젯과 공유)
     info:
       path: MyAgentPhotos/Info.plist
