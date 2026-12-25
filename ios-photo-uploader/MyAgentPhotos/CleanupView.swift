@@ -15,6 +15,7 @@ struct CleanupGroup: Identifiable {
     let source: String
     let subtitle: String
     let keeperDefault: String?   // 서버가 추천한 대표 asset_id (없으면 해상도로 고름)
+    var serverPhotoIds: [String: Int] = [:]   // 서버 사진 id (asset_id → photo_id). 서버가 알려 준 사진만 들어 있음
 }
 
 /// 실행 전 확인 Alert 에 담을 내용
@@ -24,6 +25,22 @@ struct CleanupConfirm: Identifiable {
     let title: String
     let message: String
     let button: String
+}
+
+/// GIF 마법사(4단계)에서 고른 값
+struct BurstGIFDraft {
+    let group: CleanupGroup
+    let assets: [PHAsset]     // GIF에 넣을 사진(촬영 순서)
+    let keeper: String        // 대표 asset_id (GIF에 반드시 포함)
+    let frameMs: Int          // 사진 간격(ms)
+    let outputDir: String?    // 서버 저장 위치(사진 폴더 기준 상대 경로). nil 이면 대표 사진과 같은 폴더
+}
+
+/// GIF 생성 결과 — 결과 문구 · 서버 저장 여부 · 아이폰에서 정리할 사진(포함 − 대표)
+struct BurstGIFResult {
+    let note: String
+    let usedServer: Bool
+    let cleanupAssets: [PHAsset]
 }
 
 struct CleanupError: LocalizedError {
@@ -46,6 +63,8 @@ struct ServerCleanupGroups {
     }
     var duplicates: [Duplicate] = []
     var similar: [Similar] = []
+    /// asset_id → 서버 사진(photo_id). GIF 마법사가 keep_id 로 보낼 수 있게 모아 둡니다.
+    var assetPhotoIds: [String: Int] = [:]
 }
 
 // MARK: - 서버 API (기기 토큰 Bearer · 집 LAN → 외부 ngrok 자동 전환)
@@ -128,6 +147,21 @@ enum CleanupAPI {
                 let ids = item["asset_ids"] as? [String] ?? []
                 out.similar.append(.init(assetIds: ids, bestAssetId: item["best_asset_id"] as? String, detail: ""))
             }
+            // 사진 id — 중복 묶음은 photo_id 하나, 비슷한 묶음·연속 묶음(서버가 보내 줄 때)은 photos[].id
+            let dupItems = json["duplicates"] as? [[String: Any]] ?? []
+            let simItems = json["similar"] as? [[String: Any]] ?? []
+            let burstItems = json["bursts"] as? [[String: Any]] ?? []
+            for item in dupItems + simItems + burstItems {
+                let ids = item["asset_ids"] as? [String] ?? []
+                if let pid = item["photo_id"] as? Int {
+                    for id in ids { out.assetPhotoIds[id] = pid }
+                }
+                for photo in item["photos"] as? [[String: Any]] ?? [] {
+                    let pid = (photo["id"] as? Int) ?? (photo["photo_id"] as? Int)
+                    guard let pid else { continue }
+                    for id in photo["asset_ids"] as? [String] ?? [] { out.assetPhotoIds[id] = pid }
+                }
+            }
             return out
         } catch {
             return nil
@@ -135,14 +169,31 @@ enum CleanupAPI {
     }
 
     /// 서버에 GIF 움짤을 만듭니다 (POST /api/phone/bursts/gif). 성공하면 저장된 경로를 돌려줍니다.
-    static func createBurstGIF(deviceId: String, assetIds: [String], keepAssetId: String) async -> Result<String, APIError> {
+    /// frameMs(사진 간격)·keepId(서버 사진 id)·outputDir(미디어 폴더 기준 상대 경로)는 선택 파라미터라
+    /// 구버전 서버가 무시해도 기존 방식(delay_ms·대표 사진과 같은 폴더)으로 동작합니다.
+    static func createBurstGIF(deviceId: String, assetIds: [String], keepAssetId: String,
+                               frameMs: Int? = nil, keepId: Int? = nil,
+                               outputDir: String? = nil) async -> Result<String, APIError> {
         guard let routes = AppSettings.shared.apiRoutes, routes.hasAnyURL,
               let endpoint = await resolveEndpoint(routes) else {
             return .failure(APIError(message: "서버 설정이 없습니다", code: "no_config"))
         }
         let url = endpoint.serverURL.appendingPathComponent("api/phone/bursts/gif")
-        let body: [String: Any] = ["device_id": deviceId, "asset_ids": assetIds, "keep_asset_id": keepAssetId,
+        var body: [String: Any] = ["device_id": deviceId, "asset_ids": assetIds, "keep_asset_id": keepAssetId,
                                    "max_distance": 6, "max_gap": 30, "size": 800, "delay_ms": 300]
+        if let frameMs {
+            let ms = min(2000, max(80, frameMs))
+            body["frame_ms"] = ms
+            body["duration_ms"] = ms
+            // 구버전 서버는 delay_ms 를 150/300/600 만 받습니다 — 가장 가까운 값으로 보내고, 새 서버는 frame_ms 를 씁니다
+            let legacy = [150, 300, 600].min { abs($0 - ms) < abs($1 - ms) } ?? 300
+            body["delay_ms"] = legacy
+        }
+        if let keepId { body["keep_id"] = keepId }
+        if let outputDir {
+            let path = outputDir.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !path.isEmpty { body["output_dir"] = path }
+        }
         do {
             let json = try await send(endpoint, url: url, method: "POST", body: body)
             return .success(json["path"] as? String ?? "")
@@ -254,7 +305,7 @@ final class CleanupModel: ObservableObject {
         }
 
         let snaps = Self.loadSnaps()
-        let bursts = Self.buildBurstGroups(from: snaps)
+        let bursts = Self.buildBurstGroups(from: snaps, assetPhotoIds: server?.assetPhotoIds ?? [:])
         progressText = "서버 분석 결과를 확인하는 중…"
         let hadServerConfig = AppSettings.shared.apiRoutes != nil
         let server = await CleanupAPI.fetchGroups(deviceId: AppSettings.shared.deviceId)
@@ -315,7 +366,7 @@ final class CleanupModel: ObservableObject {
     }
 
     /// 연속 사진 묶음 — 같은 burstIdentifier 또는 2초 이내 · 같은 화소 크기로 이어진 촬영
-    static func buildBurstGroups(from snaps: [Snap]) -> [CleanupGroup] {
+    static func buildBurstGroups(from snaps: [Snap], assetPhotoIds: [String: Int] = [:]) -> [CleanupGroup] {
         var byBurst: [String: [Snap]] = [:]
         var singles: [Snap] = []
         for snap in snaps {
@@ -360,9 +411,11 @@ final class CleanupModel: ObservableObject {
             if let start = chain.first?.date, let end = chain.last?.date {
                 subtitle += String(format: " · %.1f초 사이", max(0, end.timeIntervalSince(start)))
             }
+            var serverIds: [String: Int] = [:]
+            for id in ids { if let pid = assetPhotoIds[id] { serverIds[id] = pid } }
             return CleanupGroup(id: "burst|" + ids.joined(separator: ","), kind: .burst, assets: assets,
                                 title: "연속 사진 \(assets.count)장", source: "연속 촬영", subtitle: subtitle,
-                                keeperDefault: nil)
+                                keeperDefault: nil, serverPhotoIds: serverIds)
         }
         return built.sorted { lhs, rhs in
             (lhs.assets.first?.creationDate ?? .distantPast) > (rhs.assets.first?.creationDate ?? .distantPast)
@@ -773,11 +826,6 @@ final class CleanupModel: ObservableObject {
 
     func confirmation(for group: CleanupGroup) -> CleanupConfirm {
         let count = group.assets.count
-        if group.kind == .burst {
-            return CleanupConfirm(group: group, title: "GIF로 만들고 정리할까요?",
-                                  message: "연속 사진 \(count)장으로 GIF를 만든 뒤, 대표 1장만 남기고 \(count - 1)장을 아이폰 '최근 삭제된 항목'으로 옮깁니다.\n30일 안에 복구할 수 있고, 서버에 이미 올라간 파일은 서버에 그대로 남습니다.",
-                                  button: "GIF 만들고 정리")
-        }
         return CleanupConfirm(group: group, title: "\(count - 1)장을 정리할까요?",
                               message: "대표로 고른 1장만 남기고 나머지 \(count - 1)장을 아이폰 '최근 삭제된 항목'으로 옮깁니다.\n30일 안에 복구할 수 있고, 서버 파일은 그대로 남습니다.",
                               button: "선택 외 정리")
@@ -790,17 +838,11 @@ final class CleanupModel: ObservableObject {
         guard !remove.isEmpty else { return }
         workingGroupId = group.id
         lastError = nil
-        message = group.kind == .burst ? "GIF를 만드는 중…" : "정리하는 중…"
+        message = "정리하는 중…"
         defer { workingGroupId = nil }
         do {
-            if group.kind == .burst {
-                let note = try await makeGIF(for: group, keeper: chosen)
-                try await deleteAssets(remove, in: group)
-                message = "\(note) \(remove.count)장을 최근 삭제된 항목으로 옮겼습니다."
-            } else {
-                try await deleteAssets(remove, in: group)
-                message = "\(remove.count)장을 최근 삭제된 항목으로 옮겼습니다. 서버 파일은 그대로 남아 있어요."
-            }
+            try await deleteAssets(remove, in: group)
+            message = "\(remove.count)장을 최근 삭제된 항목으로 옮겼습니다. 서버 파일은 그대로 남아 있어요."
         } catch {
             message = ""
             lastError = "\(error.localizedDescription) — 사진은 지우지 않았습니다."
@@ -818,31 +860,93 @@ final class CleanupModel: ObservableObject {
 
     // MARK: GIF 만들기 — 서버 우선, 안 되면 아이폰 안에서 만들어 사진 보관함에 저장
 
-    private func makeGIF(for group: CleanupGroup, keeper: String) async throws -> String {
-        let ids = group.assets.map { $0.localIdentifier }
+    /// GIF 마법사 4단계에서 고른 값으로 GIF를 만듭니다. 성공하면 결과 문구와 정리할 사진(포함 − 대표)을 돌려줍니다.
+    func createBurstGIF(_ draft: BurstGIFDraft) async -> Result<BurstGIFResult, CleanupError> {
+        guard workingGroupId == nil else {
+            return .failure(CleanupError("다른 작업을 처리하고 있어요. 잠시 뒤 다시 시도해 주세요."))
+        }
+        guard draft.assets.count >= 2, draft.assets.contains(where: { $0.localIdentifier == draft.keeper }) else {
+            return .failure(CleanupError("대표 사진을 포함해 두 장 이상 골라야 GIF를 만들 수 있어요."))
+        }
+        workingGroupId = draft.group.id
+        lastError = nil
+        defer { workingGroupId = nil }
+        do {
+            let made = try await makeGIF(for: draft)
+            message = made.note
+            let remove = draft.assets.filter { $0.localIdentifier != draft.keeper }
+            return .success(BurstGIFResult(note: made.note, usedServer: made.usedServer, cleanupAssets: remove))
+        } catch {
+            lastError = "\(error.localizedDescription) — 사진은 지우지 않았습니다."
+            return .failure(CleanupError(error.localizedDescription))
+        }
+    }
+
+    /// GIF를 만든 뒤 확인 Alert 에서 허락한 경우에만: 포함한 사진 중 대표 1장만 남기고 '최근 삭제된 항목'으로 옮깁니다.
+    @discardableResult
+    func cleanupAfterBurstGIF(group: CleanupGroup, keeper: String, remove: [PHAsset], gifNote: String) async -> Bool {
+        guard !remove.isEmpty else { return true }
+        isBatchDeleting = true
+        lastError = nil
+        defer { isBatchDeleting = false }
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.deleteAssets(remove as NSArray)
+            }
+            let removed = Set(remove.map { $0.localIdentifier })
+            if let index = groups.firstIndex(where: { $0.id == group.id }) {
+                let old = groups[index]
+                let remaining = old.assets.filter { !removed.contains($0.localIdentifier) }
+                if remaining.count >= 2 {
+                    groups[index] = CleanupGroup(id: old.id, kind: old.kind, assets: remaining,
+                                                 title: "연속 사진 \(remaining.count)장", source: old.source,
+                                                 subtitle: old.subtitle, keeperDefault: old.keeperDefault,
+                                                 serverPhotoIds: old.serverPhotoIds)
+                    keepers[old.id] = keeper
+                } else {
+                    groups.remove(at: index)
+                    keepers.removeValue(forKey: old.id)
+                }
+            }
+            message = "\(gifNote) \(remove.count)장을 최근 삭제된 항목으로 옮겼습니다."
+            return true
+        } catch {
+            message = gifNote
+            lastError = "사진을 정리하지 못했습니다: \(error.localizedDescription) — GIF는 만들었고 사진은 지우지 않았습니다."
+            return false
+        }
+    }
+
+    private func makeGIF(for draft: BurstGIFDraft) async throws -> (note: String, usedServer: Bool) {
+        let ids = draft.assets.map { $0.localIdentifier }
         let allSent = ids.allSatisfy { Uploader.shared.sentIds.contains($0) }
         var serverFailure: String?
         if allSent && AppSettings.shared.apiRoutes != nil {
             let result = await CleanupAPI.createBurstGIF(deviceId: AppSettings.shared.deviceId,
-                                                         assetIds: ids, keepAssetId: keeper)
+                                                         assetIds: ids, keepAssetId: draft.keeper,
+                                                         frameMs: draft.frameMs,
+                                                         keepId: draft.group.serverPhotoIds[draft.keeper],
+                                                         outputDir: draft.outputDir)
             switch result {
             case .success(let path):
-                return path.isEmpty ? "서버 사진 목록에 GIF를 저장했습니다." : "서버 사진 목록에 GIF를 저장했습니다(\(path))."
+                let note = path.isEmpty ? "서버 사진 목록에 GIF를 저장했습니다."
+                                        : "서버 사진 목록에 GIF를 저장했습니다(\(path))."
+                return (note, true)
             case .failure(let error):
                 serverFailure = error.message
             }
         }
-        let local = try await makeLocalGIF(for: group, keeperAssetId: keeper)
+        let local = try await makeLocalGIF(for: draft)
         if let serverFailure {
-            return "\(local) (서버 GIF: \(serverFailure))"
+            return ("\(local) (서버 GIF: \(serverFailure))", false)
         }
-        return local
+        return (local, false)
     }
 
-    private func makeLocalGIF(for group: CleanupGroup, keeperAssetId: String) async throws -> String {
+    private func makeLocalGIF(for draft: BurstGIFDraft) async throws -> String {
         let target = CGSize(width: 800, height: 800)
         var loaded: [(id: String, image: UIImage)] = []
-        for asset in group.assets {
+        for asset in draft.assets {
             if let image = await Self.loadImage(for: asset, target: target) {
                 loaded.append((asset.localIdentifier, image))
             }
@@ -850,7 +954,7 @@ final class CleanupModel: ObservableObject {
         guard loaded.count >= 2 else {
             throw CleanupError("사진을 불러오지 못해 GIF를 만들지 못했습니다 (iCloud에만 있는 사진일 수 있어요)")
         }
-        let keeperImage = loaded.first(where: { $0.id == keeperAssetId })?.image ?? loaded[0].image
+        let keeperImage = loaded.first(where: { $0.id == draft.keeper })?.image ?? loaded[0].image
         let width = max(keeperImage.size.width, 1)
         let height = max(keeperImage.size.height, 1)
         let aspect = width / height
@@ -858,7 +962,8 @@ final class CleanupModel: ObservableObject {
             ? CGSize(width: 800, height: max(2, (800 / aspect).rounded()))
             : CGSize(width: max(2, (800 * aspect).rounded()), height: 800)
         let frames = loaded.compactMap { Self.gifFrame($0.image, canvas: canvas) }
-        guard frames.count >= 2, let data = Self.encodeGIF(frames: frames, delay: 0.3) else {
+        let delay = Double(min(2000, max(80, draft.frameMs))) / 1000
+        guard frames.count >= 2, let data = Self.encodeGIF(frames: frames, delay: delay) else {
             throw CleanupError("GIF를 만들지 못했습니다")
         }
         let options = PHAssetResourceCreationOptions()
@@ -867,10 +972,10 @@ final class CleanupModel: ObservableObject {
             let request = PHAssetCreationRequest.forAsset()
             request.addResource(with: .photo, data: data, options: options)
         }
-        return "아이폰 사진 보관함에 GIF(\(frames.count)장면)를 저장했습니다."
+        return String(format: "아이폰 사진 보관함에 GIF(%d장면 · %.2f초 간격)를 저장했습니다.", frames.count, delay)
     }
 
-    private static func loadImage(for asset: PHAsset, target: CGSize) async -> UIImage? {
+    static func loadImage(for asset: PHAsset, target: CGSize) async -> UIImage? {
         await withCheckedContinuation { (continuation: CheckedContinuation<UIImage?, Never>) in
             let options = PHImageRequestOptions()
             options.deliveryMode = .highQualityFormat
@@ -914,7 +1019,10 @@ final class CleanupModel: ObservableObject {
         ]
         CGImageDestinationSetProperties(dest, fileProps as CFDictionary)
         let frameProps: [String: Any] = [
-            kCGImagePropertyGIFDictionary as String: [kCGImagePropertyGIFDelayTime as String: delay],
+            kCGImagePropertyGIFDictionary as String: [
+                kCGImagePropertyGIFDelayTime as String: delay,
+                kCGImagePropertyGIFUnclampedDelayTime as String: delay,
+            ],
         ]
         for frame in frames {
             CGImageDestinationAddImage(dest, frame, frameProps as CFDictionary)
@@ -930,6 +1038,7 @@ struct CleanupView: View {
     @EnvironmentObject var uploader: Uploader
     @StateObject private var model = CleanupModel()
     @State private var confirm: CleanupConfirm?
+    @State private var gifGroup: CleanupGroup?
 
     var body: some View {
         NavigationStack {
@@ -972,6 +1081,11 @@ struct CleanupView: View {
             }
             .onChange(of: model.segment) { _, newValue in
                 model.segmentChanged(to: newValue)
+            }
+            .sheet(item: $gifGroup) { group in
+                BurstGIFWizardView(group: group,
+                                   keeper: model.keeper(for: group) ?? group.assets.first?.localIdentifier ?? "",
+                                   model: model)
             }
         }
     }
@@ -1036,7 +1150,9 @@ struct CleanupView: View {
             }
 
             Section {
-                Text("사진을 누르면 대표 사진이 바뀝니다. 정리한 사진은 아이폰의 '최근 삭제된 항목'으로 옮겨져 30일 안에 되돌릴 수 있습니다. 서버에 이미 올라간 파일은 서버에서 지워지지 않습니다.")
+                Text(model.segment == .bursts
+                     ? "사진을 누르면 대표 사진이 바뀝니다. ‘GIF 만들기’를 누르면 넣을 사진·대표·사진 간격·저장 위치를 단계별로 고를 수 있어요. 정리한 사진은 아이폰의 '최근 삭제된 항목'으로 옮겨져 30일 안에 되돌릴 수 있습니다. 서버에 이미 올라간 파일은 서버에서 지워지지 않습니다."
+                     : "사진을 누르면 대표 사진이 바뀝니다. 정리한 사진은 아이폰의 '최근 삭제된 항목'으로 옮겨져 30일 안에 되돌릴 수 있습니다. 서버에 이미 올라간 파일은 서버에서 지워지지 않습니다.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -1079,9 +1195,9 @@ struct CleanupView: View {
                     GroupCard(group: group,
                               keeperId: model.keeper(for: group),
                               isWorking: model.workingGroupId == group.id,
-                              actionTitle: "GIF 만들고 정리",
+                              actionTitle: "GIF 만들기",
                               onSelect: { model.setKeeper($0, for: group) },
-                              onAction: { confirm = model.confirmation(for: group) })
+                              onAction: { gifGroup = group })
                 }
             }
         }

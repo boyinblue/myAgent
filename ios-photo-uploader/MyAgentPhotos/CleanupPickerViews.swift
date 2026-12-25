@@ -11,10 +11,11 @@ struct CleanupBatchConfirm: Identifiable {
 }
 
 private enum CleanupDateFormat {
+    /// 연도를 네 자리로 보여 줍니다 (2024.12.25 14:03) — 스크린샷·문서 셀과 크게 보기 캡션 공용
     private static let short: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "ko_KR")
-        formatter.dateFormat = "M/d HH:mm"
+        formatter.dateFormat = "yyyy.MM.dd HH:mm"
         return formatter
     }()
 
@@ -152,8 +153,10 @@ private struct ScreenshotCell: View {
             PickThumb(asset: asset, selected: selected)
             Text(CleanupDateFormat.text(asset.creationDate))
                 .font(.caption2)
+                .monospacedDigit()
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+                .minimumScaleFactor(0.7)
         }
         .contentShape(Rectangle())
         .cleanupTapOrDoubleTap(onTap: onTap, onDoubleTap: onPreview)
@@ -405,8 +408,10 @@ private struct DocumentCell: View {
             PickThumb(asset: item.asset, selected: selected)
             Text("\(CleanupDateFormat.text(item.takenAt)) · \(item.lineCount)줄 \(item.charCount)자")
                 .font(.caption2)
+                .monospacedDigit()
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+                .minimumScaleFactor(0.7)
             Text(item.preview.isEmpty ? "텍스트 미리보기 없음" : item.preview)
                 .font(.caption2)
                 .foregroundStyle(.primary)
