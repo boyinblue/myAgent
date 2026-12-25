@@ -384,6 +384,11 @@
     .photo-trash-none { font-size: 12px; }
     .photo-trash-card.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
     .photo-trash-check { position: absolute; top: 10px; left: 10px; z-index: 1; width: 22px; height: 22px; margin: 0; accent-color: var(--accent-solid); cursor: pointer; }
+    .photo-trash-grid { user-select: none; -webkit-user-select: none; }
+    .photo-trash-select-bar { position: sticky; bottom: calc(12px + env(safe-area-inset-bottom)); z-index: 5; display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px; width: fit-content; max-width: 100%; margin: 12px auto 0; padding: 8px 14px; box-sizing: border-box; border: 1px solid var(--border-strong); border-radius: 12px; background: var(--bg-surface); box-shadow: 0 4px 16px rgba(0,0,0,0.25); font-size: 13px; }
+    .photo-trash-select-bar[hidden] { display: none; }
+    .photo-trash-select-bar button { padding: 7px 12px; font-size: 13px; font-family: inherit; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--bg-surface); color: var(--text); cursor: pointer; }
+    .photo-trash-select-bar button.danger { color: var(--danger); border-color: var(--danger); }
     .photo-trash-tags { display: flex; flex-wrap: wrap; gap: 4px; }
     .photo-trash-tag { padding: 2px 7px; font-size: 11px; font-family: inherit; line-height: 1.4; border: 1px solid var(--border-strong); border-radius: 999px; background: var(--bg-inset); color: var(--text-muted); }
     .photo-trash-tag.copy { border-color: #16a34a; color: #16a34a; }
@@ -11362,7 +11367,8 @@
       }
       return;
     }
-    if (ev.target.closest?.('input, textarea, select, video, [contenteditable]') || ev.target.isContentEditable) return;
+    if (!ev.target.classList?.contains('photo-trash-check')
+      && (ev.target.closest?.('input, textarea, select, video, [contenteditable]') || ev.target.isContentEditable)) return;
     const shown = (id) => { const el = document.getElementById(id); return !!(el && el.style.display !== 'none'); };
     if (shown('faceGroupModal') && !shown('facePreviewModal')) {
       if (ev.key === 'Escape') { ev.preventDefault(); closeFaceGroupFull(); }
@@ -11377,6 +11383,7 @@
       return;
     }
     if (['photoShare', 'historyModal', 'crawlModal', 'adminLoginModal', 'vocModal'].some(shown)) return;
+    if (!shown('photoViewer') && onTrashKeydown(ev)) return;
     if (shown('photoViewer')) {
       // ✂️🔲 편집 모드: 화살표·Delete·Enter 는 막고 Esc 는 편집 취소만 합니다
       if (photoState.viewerEdit) {
@@ -15358,7 +15365,7 @@
 
   // ---- 🗑 휴지통 (관리자): 파일 보기(썸네일·크게 보기·재생·한 장씩 되돌리기)와 묶음 보기
   const TRASH_REASONS = { similar: '비슷한 사진', duplicate: '같은 사진', gif: '연속 사진 GIF', manual: '직접 삭제' };
-  const photoTrash = { view: 'files', kind: '', match: '', selected: new Set(), batch: '', items: [], total: 0, next: null, batches: [], token: 0, index: -1, playToken: 0 };
+  const photoTrash = { view: 'files', kind: '', match: '', selected: new Set(), anchor: null, batch: '', items: [], total: 0, next: null, batches: [], token: 0, index: -1, playToken: 0 };
 
   function trashTime(iso) {
     const d = new Date(iso);
@@ -15373,6 +15380,7 @@
     const token = ++photoTrash.token;
     photoTrash.items = [];
     photoTrash.batches = [];
+    photoTrash.anchor = null;
     photoTrash.selected.clear();   // 화면에서 사라진 파일이 선택된 채 지워지지 않게 합니다
     const tab = (on, label, call) => `<button type="button" class="${on ? 'on' : ''}" aria-pressed="${on}" onclick="${call}">${label}</button>`;
     const files = photoTrash.view === 'files';
@@ -15390,9 +15398,12 @@
         <button type="button" onclick="selectAllTrash()" title="더 보기로 불러오지 않은 파일까지 지금 필터에 맞는 파일을 모두 선택합니다">☑ 모두 선택</button>
         <button type="button" id="photoTrashClear" onclick="clearTrashSelection()" disabled>선택 해제</button>
         <button type="button" class="danger" id="photoTrashPurgeSelected" onclick="purgeSelectedTrash()" disabled>🧹 선택한 0개 비우기</button></div>` : ''}
-      <p class="photo-cleanup-note">정리한 파일은 각 매체의 <code>.photo_trash/</code> 폴더에 있습니다. 비운 파일은 되돌릴 수 없습니다.</p>
+      <p class="photo-cleanup-note">정리한 파일은 각 매체의 <code>.photo_trash/</code> 폴더에 있습니다. 비운 파일은 되돌릴 수 없습니다.${files ? '<br>여러 장 고르기: 왼쪽 위 체크 · Ctrl+클릭(한 장씩) · Shift+클릭(범위). 고른 뒤 Delete 키로 비우고 Esc 로 해제합니다.' : ''}</p>
       <div id="photoTrashBody"></div>
-      <button type="button" id="photoTrashMore" class="photo-trash-more" style="display:none;" onclick="loadTrashPage()">더 보기</button>`;
+      <button type="button" id="photoTrashMore" class="photo-trash-more" style="display:none;" onclick="loadTrashPage()">더 보기</button>
+      <div id="photoTrashSelectBar" class="photo-trash-select-bar" hidden><b id="photoTrashSelectCount" aria-live="polite"></b>
+        <button type="button" onclick="clearTrashSelection()">선택 해제</button>
+        <button type="button" class="danger" id="photoTrashPurgeFloating" onclick="purgeSelectedTrash(this)">🧹 완전히 지우기</button></div>`;
     await loadTrashPage(token);
   }
 
@@ -15451,8 +15462,8 @@
       : `<img src="${trashUrl(it.id, 'image', '&size=s')}" loading="lazy" alt="" onerror="this.replaceWith(Object.assign(document.createElement('span'), { className: 'photo-trash-none', textContent: '미리보기 없음' }))">`;
     const badge = it.media_type === 'video' ? `<span class="photo-trash-badge">▶ ${escapeHtml(formatDuration(it.duration))}</span>` : '';
     return `<div class="photo-trash-card" data-trash-id="${Number(it.id)}">
-      ${it.locked ? '' : `<input type="checkbox" class="photo-trash-check" aria-label="${escapeHtml(name)} 선택" onchange="toggleTrashSelect(${Number(it.id)}, this.checked)">`}
-      <button type="button" class="photo-trash-thumb" ${it.locked ? 'disabled' : ''} onclick="openTrashViewer(${i})" aria-label="${escapeHtml(name)} 크게 보기">${thumb}${badge}</button>
+      ${it.locked ? '' : `<input type="checkbox" class="photo-trash-check" aria-label="${escapeHtml(name)} 선택" onclick="onTrashCheck(event, ${Number(it.id)})">`}
+      <button type="button" class="photo-trash-thumb" ${it.locked ? 'disabled' : ''} onclick="onTrashThumbClick(event, ${i})" aria-label="${escapeHtml(name)} 크게 보기">${thumb}${badge}</button>
       <div class="photo-trash-name" title="${escapeHtml(it.rel_path || name)}">${escapeHtml(name)}</div>
       <div class="photo-trash-meta">${escapeHtml(TRASH_REASONS[it.reason] || it.reason)} · ${escapeHtml(formatScanTime(it.moved_at))}</div>
       ${trashMatchTags(it)}
@@ -15589,9 +15600,38 @@
   // ---- 휴지통에서 골라서 비우기
   function setTrashMatch(match) { photoTrash.match = match; renderPhotoTrash(photoResultsEl()); }
 
-  function toggleTrashSelect(id, on) {
-    if (on) photoTrash.selected.add(id); else photoTrash.selected.delete(id);
+  // 한 장을 고르거나 풉니다. range(Shift)면 마지막에 고른 사진부터 이 사진까지 한꺼번에 (되돌린 빈 자리·가려진 민감 사진은 제외)
+  function toggleTrashSelect(id, on, range = false) {
+    const at = (x) => photoTrash.items.findIndex((it) => it && it.id === x);
+    const to = at(id), from = range && photoTrash.anchor != null ? at(photoTrash.anchor) : -1;
+    const ids = from < 0 ? [id]
+      : photoTrash.items.slice(Math.min(from, to), Math.max(from, to) + 1).filter((it) => it && !it.locked).map((it) => it.id);
+    ids.forEach((x) => { if (on) photoTrash.selected.add(x); else photoTrash.selected.delete(x); });
+    photoTrash.anchor = id;
     updateTrashSelection();
+  }
+
+  function onTrashCheck(ev, id) { toggleTrashSelect(id, ev.currentTarget.checked, ev.shiftKey); }
+
+  // Shift=범위, Ctrl/⌘=한 장 더하기·빼기. 터치에서는 고른 것이 있을 때 누르면 고르기, 그 밖에는 크게 보기
+  function onTrashThumbClick(ev, i) {
+    const it = photoTrash.items[i];
+    if (!it || it.locked) return;
+    if (ev.shiftKey) toggleTrashSelect(it.id, true, true);
+    else if (ev.ctrlKey || ev.metaKey || (ev.pointerType === 'touch' && photoTrash.selected.size)) toggleTrashSelect(it.id, !photoTrash.selected.has(it.id));
+    else openTrashViewer(i);
+  }
+
+  // 휴지통 화면에서 고른 파일이 있을 때의 Delete·Esc. 처리했으면 true
+  function onTrashKeydown(ev) {
+    const grid = document.getElementById('photoTrashGrid');
+    if (!photoTrash.selected.size || !grid || !grid.offsetParent) return false;
+    if (ev.target.isContentEditable || ev.target.closest?.('input:not([type=checkbox]), textarea, select')) return false;
+    if (ev.key === 'Escape') clearTrashSelection();
+    else if (ev.key === 'Delete' || ev.key === 'Backspace') { if (!ev.repeat) purgeSelectedTrash(); }
+    else return false;
+    ev.preventDefault();
+    return true;
   }
 
   function updateTrashSelection() {
@@ -15606,9 +15646,11 @@
     if (btn) { btn.disabled = !n; btn.textContent = `🧹 선택한 ${n.toLocaleString()}개 비우기`; }
     const clear = document.getElementById('photoTrashClear');
     if (clear) clear.disabled = !n;
+    const bar = document.getElementById('photoTrashSelectBar');
+    if (bar) { bar.hidden = !n; document.getElementById('photoTrashSelectCount').textContent = `${n.toLocaleString()}개 선택`; }
   }
 
-  function clearTrashSelection() { photoTrash.selected.clear(); updateTrashSelection(); }
+  function clearTrashSelection() { photoTrash.selected.clear(); photoTrash.anchor = null; updateTrashSelection(); }
 
   function trashFilterParams() {
     const q = new URLSearchParams();
@@ -15645,10 +15687,10 @@
       (plan) => ({ cutoff: plan.cutoff, max_id: plan.max_id }));
   }
 
-  function purgeSelectedTrash() {
+  function purgeSelectedTrash(btn = document.getElementById('photoTrashPurgeSelected')) {
     const ids = [...photoTrash.selected];
-    if (!ids.length) return;
-    return runTrashPurge(document.getElementById('photoTrashPurgeSelected'), '선택한 파일', '',
+    if (!ids.length || btn.disabled) return;
+    return runTrashPurge(btn, '선택한 파일', '',
       () => trashCall('/api/photos/trash/purge', { ids, dry_run: true }), () => ({ ids }));
   }
 
