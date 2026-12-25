@@ -4728,6 +4728,67 @@ def api_photo_file_delete(file_id):
         conn.close()
 
 
+@bp.route("/api/photos/<int:photo_id>/files/<int:file_id>/delete", methods=["POST"])
+def api_photo_detail_file_delete(photo_id, file_id):
+    """상세보기 사본 목록의 파일 하나만 정리함(.photo_trash)으로 옮기기 (관리자 전용).
+    · file_id 가 photo_id 소속인지 확인 — 다른 사진의 파일이면 404 not_found
+    · 살아 있는 파일(missing=0)이 1개 이하가 되는 마지막 원본 삭제는 409 last_file 로 차단
+      (마지막 1장은 기존 사진 삭제(정리함 이동) 버튼을 쓰도록 안내)
+    · 나머지 사본은 그대로 두고, photo_trash.kept_photo_id · kept_rel_path 에 남는 파일을 기록
+    · 응답: success · batch · moved · deleted_file_id · remaining_live_count · kept_photo_id ·
+      kept_rel_path · 갱신된 files 목록"""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    denied = _require_admin()
+    if denied:
+        return denied
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        row = conn.execute(
+            """SELECT f.id, f.photo_id, f.missing, f.rel_path, f.media_id, f.size_bytes, m.name AS media
+               FROM photo_files f LEFT JOIN media m ON m.id = f.media_id
+               WHERE f.id = ? AND f.photo_id = ?""", (file_id, photo_id)).fetchone()
+        if row is None:
+            return jsonify({"error": "삭제하지 못했습니다: 이 사진의 파일이 아닙니다", "code": "not_found"}), 404
+        live_rows = conn.execute(
+            "SELECT id, rel_path FROM photo_files WHERE photo_id = ? AND missing = 0 ORDER BY id",
+            (photo_id,)).fetchall()
+        live_ids = [r["id"] for r in live_rows]
+        if row["missing"] or file_id not in live_ids:
+            return jsonify({"error": "이미 정리함으로 옮긴 파일입니다.", "code": "already_missing",
+                            "live_count": len(live_ids)}), 409
+        if len(live_ids) <= 1:
+            return jsonify({"error": "이 사진의 마지막 파일은 파일별 삭제로 지울 수 없습니다. "
+                                     "사진 삭제(정리함 이동) 버튼을 사용해 주세요.",
+                            "code": "last_file", "live_count": len(live_ids)}), 409
+        kept_row = next((r for r in live_rows if r["id"] != file_id), None)
+        kept = {photo_id: (photo_id, kept_row["rel_path"])} if kept_row is not None else None
+        batch = pix.new_batch("manual")
+        res = pix.trash_files(conn, cfg, [file_id], "manual", batch, kept)
+        if not res["moved"]:
+            reason = res["skipped"][0][1] if res["skipped"] else "파일을 찾을 수 없습니다"
+            code = ("media_unmounted" if reason == "매체가 연결되어 있지 않음"
+                    else ("file_not_found" if reason == "파일이 없음" else "delete_failed"))
+            return jsonify({"error": f"삭제하지 못했습니다: {reason}", "code": code}), 409
+        _invalidate_caches()
+        files = [dict(f) for f in conn.execute(
+            """SELECT f.id, f.media_id, m.name AS media, f.rel_path, f.size_bytes, f.modified_at, f.missing
+               FROM photo_files f JOIN media m ON m.id = f.media_id WHERE f.photo_id = ? ORDER BY f.missing, m.name""",
+            (photo_id,))]
+        remaining_live = sum(1 for f in files if not f["missing"])
+        return jsonify({"success": True, "batch": batch, "moved": res["moved"],
+                        "photo_id": photo_id, "deleted_file_id": file_id,
+                        "remaining_live_count": remaining_live, "live_count": remaining_live,
+                        "kept_photo_id": photo_id if kept_row is not None else None,
+                        "kept_rel_path": kept_row["rel_path"] if kept_row is not None else None,
+                        "skipped": [{"path": p, "reason": r} for p, r in res["skipped"]],
+                        "files": files})
+    finally:
+        conn.close()
+
+
 @bp.route("/api/photos/files/<int:file_id>/rename", methods=["POST"])
 def api_photo_file_rename(file_id):
     """파일 이름 바꾸기 (관리자). body: {name}. 같은 폴더 안에서만, 확장자는 그대로."""

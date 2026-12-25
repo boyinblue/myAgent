@@ -4,6 +4,7 @@
 
 - 관리자 전용: 비관리자 렌더링 HTML(body)에는 #photoHiddenBtn·🙈 숨김 보기 가 전혀 없습니다 (749b5be 원칙).
 - 관리자 렌더링 HTML에는 #photoSensitiveBtn 옆에 #photoHiddenBtn 이 있고 togglePhotoHidden() 이 연결됩니다.
+- 🔒 민감 보기 · 🙈 숨김 보기 버튼은 ON/OFF 모두 32×30px 아이콘 전용 모양(문구는 title·aria-label 로만)입니다.
 - photoState.showHidden 토글 → photoParams() 가 관리자일 때만 show_hidden=1 을 붙입니다
   (비관리자는 showHidden 이 남아 있어도 절대 붙이지 않음).
 - #photoHas 조건 필터의 'hidden' 옵션과 동기화, 끌 때 조건 필터도 해제.
@@ -72,7 +73,6 @@ class PhotoHiddenViewMarkupTest(unittest.TestCase):
         self.assertIn('id="photoSensitiveBtn"', body)
         self.assertIn('id="photoHiddenBtn"', body)
         self.assertIn('onclick="togglePhotoHidden()"', body)
-        self.assertIn("🙈 숨김 보기", body)
         # #photoSensitiveBtn 바로 옆(다음 요소)에 배치
         sensitive_at = body.index('id="photoSensitiveBtn"')
         hidden_at = body.index('id="photoHiddenBtn"')
@@ -80,6 +80,30 @@ class PhotoHiddenViewMarkupTest(unittest.TestCase):
         self.assertLess(sensitive_at, hidden_at)
         self.assertNotIn("<div", between)
         self.assertIn("aria-pressed", body[hidden_at:hidden_at + 220])
+        # 🔒·🙈 모두 아이콘 전용 — 문구는 aria-label·title 로만 (길쭉한 라벨이 붙지 않습니다)
+        hidden_html = body[hidden_at:body.index("</button>", hidden_at)]
+        self.assertIn('aria-label="숨김 사진 보기"', hidden_html)
+        self.assertTrue(hidden_html.rstrip().endswith(">🙈"), hidden_html)
+        self.assertNotIn("숨김 보기</button>", hidden_html)
+        lock_at = body.index('id="photoSensitiveBtn"')
+        lock_html = body[lock_at:body.index("</button>", lock_at)]
+        self.assertIn('aria-label="민감 사진 보기"', lock_html)
+        self.assertTrue(lock_html.rstrip().endswith(">🔒"), lock_html)
+
+    def test_lock_and_hidden_buttons_share_identical_icon_style(self):
+        # 사진 탭의 🔒·🙈 토글이 같은 32×30px 아이콘 전용 버튼 규칙을 쓰는지 확인
+        start = TEMPLATE.index(".photo-lock, .photo-hidden-view {")
+        rule = TEMPLATE[start:TEMPLATE.index('}', start)]
+        for needle in ('display: inline-flex', 'align-items: center', 'justify-content: center',
+                       'width: 32px', 'height: 30px', 'padding: 0', 'font-size: 16px',
+                       'line-height: 1', 'border-radius: 6px', 'box-sizing: border-box'):
+            self.assertIn(needle, rule, f"공통 아이콘 버튼 규칙에 {needle} 가 없습니다")
+        # hover · active · on 상태도 두 버튼에 똑같이 적용됩니다
+        self.assertIn('.photo-lock:hover, .photo-hidden-view:hover', TEMPLATE)
+        self.assertIn('.photo-lock:active, .photo-hidden-view:active', TEMPLATE)
+        self.assertIn('.photo-lock.on, .photo-hidden-view.on { background: var(--warning-soft); border-color: var(--warning-border); }', TEMPLATE)
+        # 모바일 규칙도 두 버튼이 같은 크기를 유지합니다
+        self.assertIn('#photoMainPanel .photo-lock,\n      #photoMainPanel .photo-hidden-view { margin-left: 0; flex: none; width: 32px; height: 30px; padding: 0; font-size: 16px; line-height: 1; }', TEMPLATE)
 
     def test_template_admin_guard_wraps_hidden_view_button(self):
         idx = TEMPLATE.index('id="photoHiddenBtn"')
@@ -112,7 +136,10 @@ class PhotoHiddenViewScriptTest(unittest.TestCase):
         render_btn = _fn("renderPhotoHiddenBtn")
         self.assertIn("classList.toggle('on', on)", render_btn)
         self.assertIn("aria-pressed", render_btn)
-        self.assertIn("🙈 숨김 보는 중", render_btn)
+        # ON/OFF 모두 🙈 아이콘만 — 문구는 aria-label·title 로 유지 (🔒 버튼과 같은 모양)
+        self.assertIn("btn.textContent = '🙈'", render_btn)
+        self.assertNotIn("숨김 보는 중'", render_btn)
+        self.assertIn("btn.setAttribute('aria-label', on ? '숨김 사진 보는 중' : '숨김 사진 보기')", render_btn)
         # onPhotoHasChange 에서 'hidden' 조건 선택 시 토글 켜짐 동기화
         has_change = _fn("onPhotoHasChange")
         self.assertIn("photoState.showHidden = true", has_change)
