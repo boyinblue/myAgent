@@ -45,7 +45,7 @@ struct ScreenshotCleanupView: View {
                       secondaryButton: .cancel(Text("취소")))
             }
             .fullScreenCover(item: $preview) { item in
-                CleanupAssetPreview(item: item)
+                CleanupAssetPreview(model: model, item: item, kind: .screenshots)
             }
     }
 
@@ -200,7 +200,7 @@ struct DocumentCleanupView: View {
                 }
             }
             .fullScreenCover(item: $preview) { item in
-                CleanupAssetPreview(item: item)
+                CleanupAssetPreview(model: model, item: item, kind: .documents)
             }
     }
 
@@ -553,23 +553,164 @@ private extension View {
     }
 }
 
-/// 스크린샷·문서 썸네일을 크게 여는 전체 화면 미리보기.
-/// 핀치로 확대(최대 6배)·이동, 두 번 탭으로 확대/원래 크기 전환, 오른쪽 위 닫기 버튼으로 닫습니다.
+/// 확대 뷰어가 보여 줄 목록 — 스크린샷 탭과 문서 탭
+enum CleanupPreviewKind {
+    case screenshots
+    case documents
+}
+
+/// 확대 뷰어의 어두운 카드 팔레트 — #111 배경, #1C1C1E 바
+private enum CleanupPreviewPalette {
+    static let background = Color(red: 17 / 255, green: 17 / 255, blue: 17 / 255)
+    static let bar = Color(red: 28 / 255, green: 28 / 255, blue: 30 / 255)
+}
+
+/// 스크린샷·문서 썸네일을 크게 여는 어두운 카드형 전체 화면 뷰어.
+/// 상단 바(파일명·날짜·닫기)와 하단 바(선택/선택됨 토글·이동·삭제)가 이미지 영역과 겹치지 않게 분리되어 있고,
+/// 가운데는 #111 배경 위에 여백·얇은 테두리·그림자를 준 이미지를 scaledToFit 으로 보여 줍니다.
+/// 핀치 확대(최대 6배)·이동, 두 번 탭 확대/원래 크기 전환은 기존 ZoomingScrollView 를 그대로 씁니다.
+/// 하단 선택 버튼은 목록의 selectedIDs(스크린샷·문서 선택)와 양방향 동기화되고,
+/// 삭제는 확인 후 ‘최근 삭제된 항목’으로 옮긴 뒤 다음 사진(목록이 비면 닫기)으로 넘어갑니다.
 /// 기기에 있는 원본에서 고화질로 불러오며(iCloud 내려받기 없음) 서버·네트워크를 쓰지 않습니다.
 struct CleanupAssetPreview: View {
-    let item: CleanupPreviewItem
+    @ObservedObject var model: CleanupModel
+    let kind: CleanupPreviewKind
     @Environment(\.dismiss) private var dismiss
+
+    @State private var currentId: String
     @State private var image: UIImage?
     @State private var inCloud = false
     @State private var failed = false
+    @State private var confirmDelete = false
+    @State private var isDeleting = false
+    @State private var errorText: String?
+
+    init(model: CleanupModel, item: CleanupPreviewItem, kind: CleanupPreviewKind) {
+        _model = ObservedObject(wrappedValue: model)
+        self.kind = kind
+        _currentId = State(initialValue: item.id)
+    }
+
+    // MARK: 목록 · 현재 사진
+
+    private var assets: [PHAsset] {
+        switch kind {
+        case .screenshots: return model.screenshotAssets
+        case .documents: return model.documentItems.map { $0.asset }
+        }
+    }
+
+    private var currentIndex: Int {
+        let list = assets
+        guard !list.isEmpty else { return 0 }
+        return min(list.firstIndex { $0.localIdentifier == currentId } ?? 0, list.count - 1)
+    }
+
+    private var currentAsset: PHAsset? {
+        let list = assets
+        guard !list.isEmpty else { return nil }
+        return list[currentIndex]
+    }
+
+    private var isSelected: Bool {
+        switch kind {
+        case .screenshots: return model.screenshotSelection.contains(currentId)
+        case .documents: return model.documentSelection.contains(currentId)
+        }
+    }
+
+    private var docInfo: String? {
+        guard kind == .documents else { return nil }
+        return model.documentItems.first { $0.id == currentId }.map { "\($0.lineCount)줄 \($0.charCount)자" }
+    }
+
+    private var fileTitle: String {
+        guard let asset = currentAsset else { return "사진" }
+        return PHAssetResource.assetResources(for: asset).first?.originalFilename ?? "파일 이름 없음"
+    }
+
+    private var subtitleText: String {
+        guard let asset = currentAsset else { return CleanupDateFormat.text(nil) }
+        let date = CleanupDateFormat.text(asset.creationDate)
+        if let docInfo { return "\(date) · \(docInfo)" }
+        return date
+    }
+
+    // MARK: 화면
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
+        VStack(spacing: 0) {
+            topBar
+            imageArea
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            bottomBar
+        }
+        .background(CleanupPreviewPalette.background.ignoresSafeArea())
+        .task(id: currentId) { await load() }
+        .statusBarHidden(true)
+        .alert("사진을 삭제할까요?", isPresented: $confirmDelete) {
+            Button("삭제", role: .destructive) {
+                Task { await deleteCurrent() }
+            }
+            Button("취소", role: .cancel) {}
+        } message: {
+            Text("이 사진을 아이폰 ‘최근 삭제된 항목’으로 옮깁니다. 남은 사진이 있으면 다음 사진으로 넘어가요. 30일 안에 복구할 수 있어요.")
+        }
+    }
 
+    /// 상단 고정 바 — 파일명 · 날짜(yyyy.MM.dd HH:mm) · 닫기 (이미지 위에 겹치지 않음)
+    private var topBar: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(fileTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(subtitleText)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.7))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Button {
+                dismiss()
+            } label: {
+                Label("닫기", systemImage: "xmark")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.white.opacity(0.12), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("닫기")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(CleanupPreviewPalette.bar)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
+        }
+    }
+
+    /// 중앙 이미지 영역 — #111 배경 위에 여백·얇은 테두리·그림자를 준 scaledToFit 카드
+    private var imageArea: some View {
+        ZStack {
+            CleanupPreviewPalette.background
             if let image {
-                ZoomingImageView(image: image)
-                    .ignoresSafeArea()
+                GeometryReader { geo in
+                    let fitted = fittedSize(for: image, in: geo.size)
+                    ZoomingImageView(image: image)
+                        .frame(width: fitted.width, height: fitted.height)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .stroke(Color.white.opacity(0.18), lineWidth: 1)
+                        )
+                        .shadow(color: .black.opacity(0.55), radius: 14, x: 0, y: 6)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                }
             } else if failed {
                 VStack(spacing: 10) {
                     Image(systemName: inCloud ? "icloud.slash" : "photo.badge.exclamationmark")
@@ -585,52 +726,177 @@ struct CleanupAssetPreview: View {
                     .controlSize(.large)
                     .tint(.white)
             }
-
-            VStack(spacing: 0) {
-                HStack {
-                    Spacer()
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.headline.weight(.bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 40, height: 40)
-                            .background(.black.opacity(0.55), in: Circle())
-                    }
-                    .accessibilityLabel("닫기")
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-
-                Spacer()
-
-                if !item.caption.isEmpty {
-                    Text(item.caption)
-                        .font(.footnote)
-                        .foregroundStyle(.white)
-                        .multilineTextAlignment(.center)
-                        .lineLimit(3)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 12))
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 20)
-                }
-            }
         }
-        .task(id: item.id) { await load() }
-        .statusBarHidden(true)
     }
 
+    /// 하단 고정 바 — 선택/선택됨 토글(왼쪽) · 좌우 이동(가운데) · 빨간 삭제 버튼(오른쪽)
+    private var bottomBar: some View {
+        VStack(spacing: 0) {
+            if let errorText {
+                Text(errorText)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+            }
+            HStack(spacing: 10) {
+                Button {
+                    toggleSelection()
+                } label: {
+                    Label(isSelected ? "선택됨" : "선택",
+                          systemImage: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .frame(minWidth: 96)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10)
+                                .fill(isSelected ? Color.accentColor : Color.white.opacity(0.12))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .stroke(isSelected ? Color.accentColor : Color.white.opacity(0.35), lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isSelected ? "선택됨 — 누르면 선택 해제" : "선택 — 누르면 선택")
+
+                Spacer(minLength: 4)
+
+                if assets.count > 1 {
+                    HStack(spacing: 6) {
+                        Button {
+                            move(-1)
+                        } label: {
+                            Image(systemName: "chevron.left")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(currentIndex > 0 ? Color.white : Color.white.opacity(0.25))
+                                .frame(width: 36, height: 36)
+                                .background(Color.white.opacity(0.08), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(currentIndex <= 0)
+                        .accessibilityLabel("이전 사진")
+
+                        Text(verbatim: "\(currentIndex + 1) / \(assets.count)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.8))
+                            .frame(minWidth: 48)
+
+                        Button {
+                            move(1)
+                        } label: {
+                            Image(systemName: "chevron.right")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(currentIndex < assets.count - 1 ? Color.white : Color.white.opacity(0.25))
+                                .frame(width: 36, height: 36)
+                                .background(Color.white.opacity(0.08), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(currentIndex >= assets.count - 1)
+                        .accessibilityLabel("다음 사진")
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                Button(role: .destructive) {
+                    confirmDelete = true
+                } label: {
+                    if isDeleting {
+                        HStack(spacing: 6) {
+                            ProgressView().tint(.white)
+                            Text("삭제 중…")
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                    } else {
+                        Label("삭제", systemImage: "trash")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .disabled(isDeleting || currentAsset == nil)
+                .accessibilityLabel("삭제")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+        }
+        .background(CleanupPreviewPalette.bar)
+        .overlay(alignment: .top) {
+            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
+        }
+    }
+
+    // MARK: 동작
+
+    private func fittedSize(for image: UIImage, in area: CGSize) -> CGSize {
+        let w = max(image.size.width, 1)
+        let h = max(image.size.height, 1)
+        let maxW = max(area.width - 28, 40)
+        let maxH = max(area.height - 28, 40)
+        let scale = min(maxW / w, maxH / h)
+        return CGSize(width: max(1, w * scale), height: max(1, h * scale))
+    }
+
+    private func toggleSelection() {
+        switch kind {
+        case .screenshots: model.toggleScreenshotSelection(currentId)
+        case .documents: model.toggleDocumentSelection(currentId)
+        }
+    }
+
+    private func move(_ delta: Int) {
+        let list = assets
+        guard !list.isEmpty else { return }
+        let target = currentIndex + delta
+        guard target >= 0, target < list.count else { return }
+        errorText = nil
+        currentId = list[target].localIdentifier
+    }
+
+    @MainActor
     private func load() async {
         image = nil
         failed = false
         inCloud = false
-        let loaded = await PreviewImageLoader.load(item.asset)
+        guard let asset = currentAsset else {
+            failed = true
+            return
+        }
+        let loaded = await PreviewImageLoader.load(asset)
+        // 불러오는 사이 다른 사진으로 넘어갔으면 늦게 온 결과를 버립니다
+        guard asset.localIdentifier == currentId else { return }
         image = loaded.image
         inCloud = loaded.inCloud
         failed = loaded.image == nil
+    }
+
+    @MainActor
+    private func deleteCurrent() async {
+        guard !isDeleting, let asset = currentAsset else { return }
+        isDeleting = true
+        errorText = nil
+        let removedIndex = currentIndex
+        let ok = await model.deletePickedAsset(asset)
+        isDeleting = false
+        guard ok else {
+            errorText = model.batchError ?? "사진을 삭제하지 못했습니다."
+            return
+        }
+        let remaining = assets
+        if remaining.isEmpty {
+            dismiss()
+            return
+        }
+        let next = min(removedIndex, remaining.count - 1)
+        currentId = remaining[next].localIdentifier
     }
 }
 
@@ -690,7 +956,7 @@ final class ZoomingScrollView: UIScrollView, UIScrollViewDelegate {
 
     private func configure() {
         delegate = self
-        backgroundColor = .black
+        backgroundColor = UIColor(red: 17 / 255, green: 17 / 255, blue: 17 / 255, alpha: 1)
         showsVerticalScrollIndicator = false
         showsHorizontalScrollIndicator = false
         contentInsetAdjustmentBehavior = .never

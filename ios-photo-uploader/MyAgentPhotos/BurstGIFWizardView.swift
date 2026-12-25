@@ -3,8 +3,9 @@ import SwiftUI
 import UIKit
 
 /// 정리 → 연속 사진에서 ‘GIF 만들기’를 누르면 열리는 4단계 마법사.
-/// 1) 사진·대표 고르기 → 2) 사진 간격·실시간 미리보기 → 3) 저장 위치 → 4) 요약 확인·생성
-/// 마지막에는 확인 Alert 를 거쳐 대표 1장만 남기고 나머지를 ‘최근 삭제된 항목’으로 옮길 수 있습니다.
+/// 1) 사진·대표 고르기 → 2) 사진 간격·실시간 미리보기 → 3) 저장 위치·원본 정리 → 4) 요약 확인·생성
+/// 원본 정리는 3가지 옵션(cleanup_mode)입니다 — 원본 유지(keep_all) · 대표 사진만 남기기(keep_rep, 기본값) · 모두 지우기(delete_all).
+/// 마지막에는 확인 Alert 를 거쳐 아이폰 사진을 ‘최근 삭제된 항목’으로 옮깁니다(30일 안에 복구).
 struct BurstGIFWizardView: View {
     let group: CleanupGroup
     @ObservedObject var model: CleanupModel
@@ -24,6 +25,9 @@ struct BurstGIFWizardView: View {
     @State private var errorText: String?
     @State private var result: BurstGIFResult?
     @State private var confirmCleanup = false
+    @State private var cleanupMode: BurstGIFCleanupMode = .keepRep
+    @State private var cleanupDone = false
+    @State private var cleanedCount = 0
 
     enum SaveMode: String, CaseIterable, Identifiable {
         case sameFolder
@@ -119,6 +123,46 @@ struct BurstGIFWizardView: View {
         switch saveMode {
         case .sameFolder: return "대표 사진과 같은 폴더"
         case .custom: return "직접 입력: \(trimmedCustomDir)"
+        }
+    }
+
+    /// 선택한 정리 모드로 실제 정리될 사진 수 (keep_all 은 0)
+    private var cleanupTargetCount: Int {
+        switch cleanupMode {
+        case .keepAll: return 0
+        case .keepRep: return max(orderedIncluded.count - 1, 0)
+        case .deleteAll: return orderedIncluded.count
+        }
+    }
+
+    /// 4단계 요약에 보여 줄 원본 정리 문구 — 선택한 모드와 정리될 사진 수
+    private var cleanupSummaryLine: String {
+        switch cleanupMode {
+        case .keepAll: return "원본 유지 (정리 안 함)"
+        case .keepRep: return "대표 사진만 남기기 — 대표 1장만 남고 \(cleanupTargetCount)장 정리"
+        case .deleteAll: return "모두 지우기 (GIF만 남김) — \(cleanupTargetCount)장 모두 정리"
+        }
+    }
+
+    private var stepLocationFootnote: String {
+        switch cleanupMode {
+        case .keepAll:
+            return "GIF는 서버 사진 목록에 저장되고, 아이폰 사진과 서버 원본 모두 그대로 둬요. 서버에서 만들지 못하면 아이폰 안에서 만들어 ‘사진 앱’(사진 보관함)에 GIF로 저장해요."
+        case .keepRep:
+            return "GIF는 서버 사진 목록에 저장되고, 만든 뒤 서버 원본은 대표 1장만 남기고 정리함(.photo_trash)으로 옮겨요(대시보드에서 복원 가능). 아이폰 사진은 확인을 거쳐 대표 1장만 남기고 ‘최근 삭제된 항목’으로 옮겨요. 서버에서 만들지 못하면 아이폰 안에서 만들어 ‘사진 앱’(사진 보관함)에 GIF로 저장해요."
+        case .deleteAll:
+            return "GIF는 서버 사진 목록에 저장되고, 만든 뒤 서버 원본과 아이폰 사진 모두(대표 사진 포함)를 정리해요. 서버는 정리함(.photo_trash, 대시보드에서 복원 가능), 아이폰은 ‘최근 삭제된 항목’(30일 안에 복구)으로 옮겨요."
+        }
+    }
+
+    private var summaryFootnote: String {
+        switch cleanupMode {
+        case .keepAll:
+            return "원본 유지 — GIF를 만든 뒤에도 아이폰 사진과 서버 원본을 그대로 둬요."
+        case .keepRep:
+            return "GIF를 만든 뒤 서버 원본은 대표 1장만 남기고 정리함(.photo_trash)으로, 아이폰 사진은 확인을 거쳐 대표 1장만 남기고 ‘최근 삭제된 항목’으로 옮겨요(30일 안에 복구)."
+        case .deleteAll:
+            return "GIF를 만든 뒤 서버 원본은 정리함(.photo_trash)으로, 아이폰 사진은 확인을 거쳐 전부 ‘최근 삭제된 항목’으로 옮겨요. 서버 원본은 대시보드에서 복원할 수 있고, 아이폰 사진은 30일 안에 복구할 수 있어요."
         }
     }
 
@@ -511,14 +555,58 @@ struct BurstGIFWizardView: View {
                     }
                 }
             }
+            VStack(alignment: .leading, spacing: 8) {
+                Text("원본 정리")
+                    .font(.subheadline.weight(.semibold))
+                VStack(spacing: 0) {
+                    ForEach(Array(BurstGIFCleanupMode.allCases), id: \.self) { mode in
+                        if mode != .keepAll { Divider() }
+                        cleanupModeRow(mode)
+                    }
+                }
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                if cleanupMode == .deleteAll {
+                    Label("대표 사진까지 모두 정리함(.photo_trash)으로 옮깁니다 (대시보드에서 복원 가능)", systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
             Label {
-                Text("GIF는 서버 사진 목록에 저장되고, 서버에 있는 원본 사진은 지우지 않아요. 서버에서 만들지 못하면 아이폰 안에서 만들어 ‘사진 앱’(사진 보관함)에 GIF로 저장해요.")
+                Text(stepLocationFootnote)
             } icon: {
                 Image(systemName: "info.circle")
             }
             .font(.footnote)
             .foregroundStyle(.secondary)
         }
+    }
+
+    private func cleanupModeRow(_ mode: BurstGIFCleanupMode) -> some View {
+        let selected = cleanupMode == mode
+        return Button {
+            errorText = nil
+            cleanupMode = mode
+        } label: {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                    .font(.body)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(mode.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text(mode.detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? AccessibilityTraits.isSelected : AccessibilityTraits())
     }
 
     private func locationRow(_ mode: SaveMode, detail: String) -> some View {
@@ -561,9 +649,11 @@ struct BurstGIFWizardView: View {
                 summaryRow("사진 간격", "\(frameLabel) · \(frameMs) ms (한 바퀴 약 \(roundTripLabel)초)")
                 Divider()
                 summaryRow("저장 위치", locationSummary)
+                Divider()
+                summaryRow("원본 정리", cleanupSummaryLine)
             }
             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-            Label("서버에 있는 원본 사진은 지우지 않아요. GIF를 만든 뒤 아이폰 사진은 확인을 거쳐 ‘최근 삭제된 항목’으로 옮길 수 있어요(30일 안에 복구).", systemImage: "checkmark.shield")
+            Label(summaryFootnote, systemImage: "checkmark.shield")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
             if let errorText {
@@ -599,7 +689,7 @@ struct BurstGIFWizardView: View {
         isCreating = true
         errorText = nil
         let draft = BurstGIFDraft(group: group, assets: orderedIncluded, keeper: keeper,
-                                  frameMs: frameMs, outputDir: outputDir)
+                                  frameMs: frameMs, outputDir: outputDir, cleanupMode: cleanupMode)
         let outcome = await model.createBurstGIF(draft)
         isCreating = false
         switch outcome {
@@ -632,34 +722,59 @@ struct BurstGIFWizardView: View {
                     summaryRow("사진 간격", "\(frameLabel) · \(frameMs) ms")
                     Divider()
                     summaryRow("저장 위치", outcome.usedServer ? locationSummary : "아이폰 사진 보관함(사진 앱)")
+                    Divider()
+                    summaryRow("원본 정리", outcome.cleanupMode.title)
                 }
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+
+                if let serverLine = serverCleanupLine(outcome) {
+                    Label(serverLine, systemImage: "trash")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(14)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                }
+
                 if !outcome.cleanupAssets.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("아이폰 사진 정리")
                             .font(.subheadline.weight(.semibold))
-                        Text("GIF에 넣은 \(orderedIncluded.count)장 중 대표 1장만 남기고 \(outcome.cleanupAssets.count)장을 ‘최근 삭제된 항목’으로 옮길까요? 30일 안에 복구할 수 있고, 서버에 이미 올라간 파일은 서버에 그대로 남아요.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                        Button(role: .destructive) {
-                            confirmCleanup = true
-                        } label: {
-                            if isCleaning {
-                                HStack(spacing: 6) {
-                                    ProgressView()
-                                    Text("정리 중…")
+                        if cleanupDone {
+                            Label("\(cleanedCount)장을 ‘최근 삭제된 항목’으로 옮겼습니다. 30일 안에 복구할 수 있어요.", systemImage: "checkmark.circle")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text(iphoneCleanupMessage(outcome))
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                            Button(role: .destructive) {
+                                confirmCleanup = true
+                            } label: {
+                                if isCleaning {
+                                    HStack(spacing: 6) {
+                                        ProgressView()
+                                        Text("정리 중…")
+                                    }
+                                } else {
+                                    Label(iphoneCleanupButtonTitle(outcome), systemImage: "trash")
                                 }
-                            } else {
-                                Label("대표 1장만 남기고 \(outcome.cleanupAssets.count)장 정리…", systemImage: "trash")
                             }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.red)
+                            .disabled(isCleaning)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.red)
-                        .disabled(isCleaning)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(14)
                     .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                } else if outcome.cleanupMode == .keepAll {
+                    Label("원본 유지 — 아이폰 사진은 정리하지 않았습니다.", systemImage: "checkmark.shield")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(14)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
                 }
                 if let errorText {
                     Label(errorText, systemImage: "exclamationmark.triangle")
@@ -681,7 +796,52 @@ struct BurstGIFWizardView: View {
             }
             Button("취소", role: .cancel) {}
         } message: {
-            Text("대표 1장만 남기고 \(outcome.cleanupAssets.count)장을 ‘최근 삭제된 항목’으로 옮깁니다. 30일 안에 복구할 수 있어요.")
+            Text(cleanupAlertMessage(outcome))
+        }
+    }
+
+    /// 완료 화면에 보여 줄 서버 원본 정리 결과 — 실제로 정리함(.photo_trash)으로 옮긴 파일 수
+    private func serverCleanupLine(_ outcome: BurstGIFResult) -> String? {
+        switch outcome.cleanupMode {
+        case .keepAll:
+            return outcome.usedServer ? "원본 유지 — 서버 원본 사진도 그대로 남겨 두었습니다." : nil
+        case .keepRep, .deleteAll:
+            guard outcome.usedServer else {
+                return "서버 GIF를 만들지 않아 서버 원본 사진은 그대로 남아 있어요."
+            }
+            let moved = outcome.serverMovedFiles ?? 0
+            var text = "서버 원본 \(moved)개 파일을 정리함(.photo_trash)으로 옮겼습니다."
+            if outcome.serverSkippedFiles > 0 {
+                text += " 옮기지 못한 파일 \(outcome.serverSkippedFiles)개는 그대로 남아 있어요."
+            }
+            return text
+        }
+    }
+
+    private func iphoneCleanupMessage(_ outcome: BurstGIFResult) -> String {
+        switch outcome.cleanupMode {
+        case .deleteAll:
+            return "GIF에 넣은 \(orderedIncluded.count)장 모두(대표 사진 포함)를 ‘최근 삭제된 항목’으로 옮길까요? 30일 안에 복구할 수 있어요."
+        case .keepRep, .keepAll:
+            return "GIF에 넣은 \(orderedIncluded.count)장 중 대표 1장만 남기고 \(outcome.cleanupAssets.count)장을 ‘최근 삭제된 항목’으로 옮길까요? 30일 안에 복구할 수 있어요."
+        }
+    }
+
+    private func iphoneCleanupButtonTitle(_ outcome: BurstGIFResult) -> String {
+        switch outcome.cleanupMode {
+        case .deleteAll:
+            return "\(outcome.cleanupAssets.count)장 모두 정리…"
+        case .keepRep, .keepAll:
+            return "대표 1장만 남기고 \(outcome.cleanupAssets.count)장 정리…"
+        }
+    }
+
+    private func cleanupAlertMessage(_ outcome: BurstGIFResult) -> String {
+        switch outcome.cleanupMode {
+        case .deleteAll:
+            return "대표 사진을 포함한 \(outcome.cleanupAssets.count)장을 ‘최근 삭제된 항목’으로 옮깁니다. 30일 안에 복구할 수 있어요."
+        case .keepRep, .keepAll:
+            return "대표 1장만 남기고 \(outcome.cleanupAssets.count)장을 ‘최근 삭제된 항목’으로 옮깁니다. 30일 안에 복구할 수 있어요."
         }
     }
 
@@ -690,11 +850,13 @@ struct BurstGIFWizardView: View {
         guard !isCleaning else { return }
         isCleaning = true
         errorText = nil
+        let targets = outcome.cleanupAssets
         let ok = await model.cleanupAfterBurstGIF(group: group, keeper: keeper,
-                                                  remove: outcome.cleanupAssets, gifNote: outcome.note)
+                                                  remove: targets, gifNote: outcome.note)
         isCleaning = false
         if ok {
-            dismiss()
+            cleanedCount = targets.count
+            cleanupDone = true
         } else {
             errorText = model.lastError ?? "사진을 정리하지 못했습니다. GIF는 만들어졌어요."
         }
