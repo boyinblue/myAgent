@@ -5301,6 +5301,8 @@ def api_photo_bulk_like():
 def api_photo_bulk_delete():
     """선택한 사진 삭제 (관리자): 사진의 모든 사본 파일을 각 매체의 정리함(.photo_trash)으로 옮깁니다.
     정리함에서 되돌릴 수 있습니다. body: {ids}
+    {ids, permanent: true} 는 정리함에 남기지 않고 바로 완전히 지웁니다 (되돌릴 수 없음). 지운 기록은 남아 재업로드는 막습니다.
+    {ids, permanent: true, dry_run: true} 는 지울 파일의 개수·크기만 알려 주고 아무것도 바꾸지 않습니다.
     원본 파일이 이미 없는 사진(file_not_found · missing_in_db)이 있으면 code='source_missing' 과
     absent_photo_ids · absent_file_ids 를 함께 돌려줘 화면이 DB 삭제 확인으로 이어갈 수 있게 합니다.
     (하나도 옮기지 못했으면 409, 일부만 옮겼으면 200 + code='source_missing')"""
@@ -5312,13 +5314,16 @@ def api_photo_bulk_delete():
         ids = _bulk_ids(body)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
+    permanent, dry_run = body.get("permanent", False), body.get("dry_run", False)
+    if type(permanent) is not bool or type(dry_run) is not bool or (dry_run and not permanent):
+        return jsonify({"error": "permanent, dry_run 은 true/false 여야 하고 dry_run 은 permanent 와 함께 씁니다"}), 400
     conn, cfg = _db()
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
         marks = ",".join("?" * len(ids))
         live_rows = conn.execute(
-            f"SELECT id, photo_id, media_id, rel_path FROM photo_files WHERE missing = 0 AND photo_id IN ({marks}) ORDER BY id",
+            f"SELECT id, photo_id, media_id, rel_path, size_bytes FROM photo_files WHERE missing = 0 AND photo_id IN ({marks}) ORDER BY id",
             ids).fetchall()
         missing_rows = conn.execute(
             f"SELECT id, photo_id, media_id, rel_path FROM photo_files WHERE missing = 1 AND photo_id IN ({marks}) ORDER BY id",
@@ -5330,6 +5335,10 @@ def api_photo_bulk_delete():
                 media_names[mid] = mr["name"]
         media_ok = (_media_connected_map(cfg, list(media_names.values()), fresh=True) if cfg is not None
                     else {n: True for n in media_names.values()})
+        if dry_run:
+            ready = [r for r in live_rows if media_ok.get(media_names.get(r["media_id"]), True)]
+            return jsonify({"photos": len({r["photo_id"] for r in ready}), "files": len(ready),
+                            "bytes": sum(r["size_bytes"] or 0 for r in ready), "disconnected": len(live_rows) - len(ready)})
         cfg_map = _media_config_map(cfg) if cfg is not None else {}
         roots = {}
         has_live_by_photo = {r["photo_id"] for r in live_rows}
@@ -5361,9 +5370,15 @@ def api_photo_bulk_delete():
             return jsonify({"success": True, "moved": 0, "skipped": [], "batch": None})
         res = {"moved": 0, "skipped": []}
         batch = None
+        purged = {"purged": 0, "bytes": 0}
         if file_ids:
-            batch = pix.new_batch("manual")
+            # 바로 삭제도 정리함으로 옮긴 뒤 비우는 같은 길을 씁니다 (경로·크기 확인과 기록이 같고, 중간에 멈추면 정리함에 남음).
+            # 같은 초에 버린 다른 묶음까지 지우지 않도록 묶음 이름을 따로 짓습니다
+            batch = f"{pix.new_batch('direct')}-{uuid.uuid4().hex[:8]}" if permanent else pix.new_batch("manual")
             res = pix.trash_files(conn, cfg, file_ids, "manual", batch)
+            if permanent and res["moved"]:
+                purged = pix.purge_trash(conn, cfg, ids=[r[0] for r in conn.execute(
+                    "SELECT id FROM photo_trash WHERE batch = ?", (batch,))])
             _invalidate_caches()
             skipped_paths = {p for p, reason in res["skipped"] if reason == "파일이 없음"}
             for r in live_rows:
@@ -5385,7 +5400,9 @@ def api_photo_bulk_delete():
                                  (pid,)).fetchone():
                 deleted_photo_ids.append(pid)
         return jsonify({"success": True, "batch": batch, "moved": res["moved"],
-                        "skipped": skipped, "deleted_photo_ids": deleted_photo_ids, **extra})
+                        "skipped": skipped, "deleted_photo_ids": deleted_photo_ids, **extra,
+                        **({"permanent": True, "purged": purged["purged"], "bytes": purged["bytes"],
+                            "left_in_trash": res["moved"] - purged["purged"]} if permanent else {})})
     finally:
         conn.close()
 

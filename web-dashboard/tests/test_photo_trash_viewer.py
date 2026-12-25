@@ -337,6 +337,40 @@ class PhotoTrashViewerTest(unittest.TestCase):
             self.assertEqual(self.purge(body).status_code, 400, body)
         self.assertTrue(self.trash_file(c).is_file())
 
+    def bulk_delete(self, **body):
+        return self.client.post("/api/photos/bulk/delete", json=body, environ_base={"REMOTE_ADDR": "127.0.0.1"})
+
+    def test_permanent_delete_skips_trash(self):
+        a, b, c = self.add("a/1.jpg", "a/2.jpg", "a/3.jpg")
+        self.restore({"ids": [a, b]})
+        pa, pb = self.photo(a), self.photo(b)
+        plan = self.bulk_delete(ids=[pa], permanent=True, dry_run=True).get_json()
+        self.assertEqual((plan["photos"], plan["files"], plan["disconnected"]), (1, 1, 0))
+        self.assertTrue((self.root / "a/1.jpg").is_file())
+        with mock.patch.object(pix, "new_batch", return_value="20261220-010203-manual"):   # 같은 이름의 묶음이 있어도
+            res = self.bulk_delete(ids=[pa], permanent=True).get_json()
+        self.assertEqual((res["purged"], res["left_in_trash"], res["deleted_photo_ids"]), (1, 0, [pa]))
+        self.assertFalse((self.root / "a/1.jpg").exists())
+        self.assertTrue((self.root / "a/2.jpg").is_file())
+        self.assertTrue(self.trash_file(c).is_file())   # 전에 버린 파일은 그대로
+        self.assertEqual([i["id"] for i in self.get("/files").get_json()["items"]], [c])
+        # 그냥 삭제는 예전처럼 휴지통으로
+        self.assertNotIn("permanent", self.bulk_delete(ids=[pb]).get_json())
+        self.assertEqual(self.get("/files").get_json()["total"], 2)
+
+    def test_permanent_delete_failure_stays_in_trash_and_guards(self):
+        a, = self.add("a/1.jpg")
+        self.restore({"ids": [a]})
+        pid = self.photo(a)
+        for body in ({"permanent": "true"}, {"permanent": 1}, {"dry_run": True}):
+            self.assertEqual(self.bulk_delete(ids=[pid], **body).status_code, 400)
+        with mock.patch.object(Path, "unlink", side_effect=OSError("읽기 전용")):
+            res = self.bulk_delete(ids=[pid], permanent=True).get_json()
+        self.assertEqual((res["purged"], res["left_in_trash"]), (0, 1))
+        self.assertEqual(self.get("/files").get_json()["total"], 1)
+        self.set_admin(False)
+        self.assertEqual(self.bulk_delete(ids=[pid], permanent=True).status_code, 403)
+
     def test_locked_sensitive_is_marked_and_hides_copy_path(self):
         plain, = self.add("a/1.jpg")
         secret, = self.add("a/s.jpg", batch="20261221-010203-manual", sensitive=True)

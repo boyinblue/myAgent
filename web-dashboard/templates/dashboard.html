@@ -3880,7 +3880,8 @@
         <button type="button" onclick="markSelectedPhotos(false)">민감 해제</button>
         <button type="button" onclick="markSelectedHidden(true)" title="숨김 사진으로 지정 (민감 사진과 별개)">🙈 숨김</button>
         <button type="button" onclick="markSelectedHidden(false)" title="숨김 해제">👁 숨김 해제</button>
-        <button type="button" class="danger" onclick="bulkDeleteSelected()">🗑 삭제</button>
+        <button type="button" class="danger" onclick="bulkDeleteSelected()" title="휴지통으로 옮깁니다 (Delete)">🗑 삭제</button>
+        <button type="button" class="danger" onclick="bulkDeletePermanently()" title="휴지통을 거치지 않고 바로 완전히 지웁니다. 되돌릴 수 없습니다 (Shift+Delete)">⛔ 완전 삭제</button>
       </span>
       {% endif %}
       <button type="button" onclick="clearPhotoSelection()" title="선택 해제">✕</button>
@@ -11440,6 +11441,7 @@
       const ids = photoThumbnailDeleteIds();
       if (!ids) return;
       ev.preventDefault();
+      if (ev.shiftKey) { bulkDeletePermanently(ids); return; }   // Shift+Delete: 휴지통을 거치지 않는 완전 삭제
       bulkDeleteSelected(ids);
       return;
     }
@@ -11606,7 +11608,8 @@
       if (!one || sensitive) items.push({ icon: '🔓', text: '민감 해제', run: () => markSelectedPhotos(false) });
       if (!one || !hiddenPhoto) items.push({ icon: '🙈', text: '숨김', run: () => markSelectedHidden(true) });
       if (!one || hiddenPhoto) items.push({ icon: '👁', text: '숨김 해제', run: () => markSelectedHidden(false) });
-      items.push('-', { icon: '🗑', text: '삭제', danger: true, run: bulkDeleteSelected });
+      items.push('-', { icon: '🗑', text: '삭제', danger: true, run: bulkDeleteSelected },
+        { icon: '⛔', text: '완전 삭제 (휴지통 안 거침)', danger: true, run: () => bulkDeletePermanently() });
     }
     openPhotoMenu(at, items, one ? '' : `${ids.length.toLocaleString()}장 선택`);
   }
@@ -11818,6 +11821,40 @@
       photoState.tags = null;
       clearPhotoSelection();
     } catch (e) { alert('❌ ' + e.message); }
+  }
+
+  // ⛔ 휴지통을 거치지 않고 바로 완전히 지웁니다. 되돌릴 수 없어 '삭제'를 직접 입력해야 합니다
+  async function bulkDeletePermanently(idsArg) {
+    if (!(await ensurePhotoAdmin())) return;
+    const ids = Array.isArray(idsArg) && idsArg.length ? idsArg.map(Number).filter((n) => n > 0) : [...photoState.selected];
+    if (!ids.length) return;
+    const size = (b) => b >= 1e9 ? `${(b / 1e9).toFixed(1)}GB` : `${(b / 1e6).toFixed(1)}MB`;
+    let data;
+    try {
+      const plan = await postJson('/api/photos/bulk/delete', { ids, permanent: true, dry_run: true });
+      const off = plan.disconnected ? `\n매체가 연결되지 않은 파일 ${plan.disconnected.toLocaleString()}개는 건너뜁니다.` : '';
+      if (!plan.files) { alert(`완전히 지울 파일이 없습니다.${off}`); return; }
+      const typed = prompt(`⛔ 고른 사진 ${plan.photos.toLocaleString()}장의 파일 ${plan.files.toLocaleString()}개(${size(plan.bytes)})를 완전히 지웁니다.\n` +
+        `휴지통에 남지 않아 되돌릴 수 없습니다.${plan.files > plan.photos ? ' 다른 폴더에 있는 같은 사본도 함께 지웁니다.' : ''}${off}\n\n계속하려면 '삭제'를 입력하세요.`);
+      if (typed === null) return;
+      if (typed.trim() !== '삭제') { alert('입력한 글자가 달라 지우지 않았습니다.'); return; }
+      data = await postJson('/api/photos/bulk/delete', { ids, permanent: true });
+    } catch (e) {
+      const ed = e && e.data ? e.data : null;
+      if (ed && ed.code === 'source_missing') { await promptBulkAbsentPurge(ed.absent_photo_ids || [], ed.absent_file_ids || []); return; }
+      alert('❌ ' + (e && e.message ? e.message : e));
+      return;
+    }
+    alert(cleanupSummary({ moved: data.purged, skipped: data.skipped }, `완전히 지웠습니다 (${size(data.bytes)})`) +
+      (data.left_in_trash ? `\n⚠️ ${data.left_in_trash.toLocaleString()}개는 지우지 못해 휴지통에 남았습니다.` : ''));
+    closePhotoOverlays();
+    const gone = data.deleted_photo_ids || [];
+    if (gone.includes(photoState.viewerId) && document.getElementById('photoViewer').style.display !== 'none') closePhotoViewer();
+    if (gone.length) removePhotosFromView(gone);
+    clearPhotoSelection();
+    photoState.tags = null;
+    photoMissing.loaded = false;
+    if (data.absent_file_ids && data.absent_file_ids.length) await promptBulkAbsentPurge(data.absent_photo_ids || [], data.absent_file_ids);
   }
 
   async function bulkDeleteSelected(idsArg) {
