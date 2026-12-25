@@ -310,11 +310,22 @@ final class CleanupModel: ObservableObject {
     var burstGroups: [CleanupGroup] {
         groups.filter { $0.kind == .burst }.sorted { lhs, rhs in
             if lhs.assets.count != rhs.assets.count { return lhs.assets.count > rhs.assets.count }
-            let ld = lhs.assets.compactMap { $0.creationDate }.max() ?? .distantPast
-            let rd = rhs.assets.compactMap { $0.creationDate }.max() ?? .distantPast
-            if ld != rd { return ld > rd }
-            return lhs.id < rhs.id
+            return Self.newestGroupFirst(lhs, rhs)
         }
+    }
+
+    /// 묶음 정렬(최신 순) — 촬영 시각이 같은 초로 동률이면 최신 사진의 파일명을 자연 숫자 비교(최신 순)로 가리고,
+    /// 파일명이 없으면 기존처럼 묶음 id 순으로 폴백합니다.
+    private static func newestGroupFirst(_ lhs: CleanupGroup, _ rhs: CleanupGroup) -> Bool {
+        let ld = lhs.assets.compactMap { $0.creationDate }.max() ?? .distantPast
+        let rd = rhs.assets.compactMap { $0.creationDate }.max() ?? .distantPast
+        if ld != rd { return ld > rd }
+        if let la = CleanupAssetSort.latestAsset(in: lhs.assets),
+           let ra = CleanupAssetSort.latestAsset(in: rhs.assets) {
+            let order = CleanupAssetSort.compareFileNames(la, ra, newestFirst: true)
+            if order != .orderedSame { return order == .orderedAscending }
+        }
+        return lhs.id < rhs.id
     }
 
     var allScreenshotsSelected: Bool {
@@ -360,11 +371,8 @@ final class CleanupModel: ObservableObject {
         }
         let bursts = Self.buildBurstGroups(from: snaps, assetPhotoIds: server?.assetPhotoIds ?? [:])
         let duplicates = Self.buildDuplicateGroups(from: snaps, server: server)
-        let all = (duplicates + bursts).sorted { lhs, rhs in
-            let ld = lhs.assets.compactMap { $0.creationDate }.max() ?? .distantPast
-            let rd = rhs.assets.compactMap { $0.creationDate }.max() ?? .distantPast
-            return ld > rd
-        }
+        // 최신 촬영 순 — 같은 초로 동률이면 최신 사진의 파일명(자연 숫자 비교)으로 가립니다
+        let all = (duplicates + bursts).sorted { Self.newestGroupFirst($0, $1) }
         groups = all
         var next: [String: String] = [:]
         for group in all {
@@ -396,7 +404,10 @@ final class CleanupModel: ObservableObject {
         let da = a.date ?? .distantPast
         let db = b.date ?? .distantPast
         if da != db { return da < db }
-        return a.order < b.order
+        // 같은 초로 동률이면 파일명 자연 숫자 비교(오래된 순) → 파일명이 없으면 localIdentifier 순
+        let byName = CleanupAssetSort.compareFileNames(a.asset, b.asset, newestFirst: false)
+        if byName != .orderedSame { return byName == .orderedAscending }
+        return a.asset.localIdentifier < b.asset.localIdentifier
     }
 
     /// 긴 연속 촬영은 GIF 최대 장수(60장)마다 나눕니다
@@ -465,26 +476,32 @@ final class CleanupModel: ObservableObject {
                                 keeperDefault: nil, serverPhotoIds: serverIds)
         }
         return built.sorted { lhs, rhs in
-            (lhs.assets.first?.creationDate ?? .distantPast) > (rhs.assets.first?.creationDate ?? .distantPast)
+            let ld = lhs.assets.first?.creationDate ?? .distantPast
+            let rd = rhs.assets.first?.creationDate ?? .distantPast
+            if ld != rd { return ld > rd }
+            // 같은 초로 동률이면 첫 사진의 파일명 자연 숫자 비교(최신 순) → 파일명이 없으면 묶음 id 순
+            if let la = lhs.assets.first, let ra = rhs.assets.first {
+                let order = CleanupAssetSort.compareFileNames(la, ra, newestFirst: true)
+                if order != .orderedSame { return order == .orderedAscending }
+            }
+            return lhs.id < rhs.id
         }
     }
 
     /// 중복·유사 묶음 — 서버 분석(같은 SHA-256 · pHash 유사) 우선 + 기기에서 찾은 후보(같은 시각·같은 화소 크기)
     static func buildDuplicateGroups(from snaps: [Snap], server: ServerCleanupGroups?) -> [CleanupGroup] {
         var assetById: [String: PHAsset] = [:]
-        var orderById: [String: Int] = [:]
         for snap in snaps {
             let id = snap.asset.localIdentifier
             assetById[id] = snap.asset
-            orderById[id] = snap.order
         }
         var groups: [CleanupGroup] = []
         var covered = Set<String>()
 
         func mappedAssets(_ ids: [String], skippingCovered: Bool) -> [PHAsset] {
             let filtered = ids.filter { assetById[$0] != nil && !(skippingCovered && covered.contains($0)) }
-            let sorted = filtered.sorted { (orderById[$0] ?? 0) < (orderById[$1] ?? 0) }
-            return sorted.compactMap { assetById[$0] }
+            // 오래된 순 — 같은 초로 동률이면 파일명 자연 숫자 비교
+            return filtered.compactMap { assetById[$0] }.sorted { CleanupAssetSort.oldestFirst($0, $1) }
         }
 
         if let server {
@@ -620,10 +637,8 @@ final class CleanupModel: ObservableObject {
         result.enumerateObjects { asset, _, _ in
             if Self.isScreenshot(asset) { list.append(asset) }
         }
-        // 오래된 사진이 먼저, 촬영일이 없는 사진은 뒤로
-        list.sort { lhs, rhs in
-            Self.oldestFirst(lhs.creationDate, lhs.localIdentifier, rhs.creationDate, rhs.localIdentifier)
-        }
+        // 오래된 사진이 먼저, 촬영일이 없는 사진은 뒤로 — 같은 초로 동률이면 파일명 자연 숫자 비교
+        list.sort { CleanupAssetSort.oldestFirst($0, $1) }
         screenshotAssets = list
         screenshotSelection = screenshotSelection.intersection(Set(list.map { $0.localIdentifier }))
         screenshotLoaded = true
@@ -681,21 +696,6 @@ final class CleanupModel: ObservableObject {
         asset.mediaSubtypes.contains(.photoScreenshot)
     }
 
-    /// 정리 탭 목록 정렬 — 오래된 사진이 먼저, 촬영일이 없는 사진은 뒤로(같은 시각이면 id 순).
-    private static func oldestFirst(_ lhsDate: Date?, _ lhsId: String, _ rhsDate: Date?, _ rhsId: String) -> Bool {
-        switch (lhsDate, rhsDate) {
-        case let (l?, r?):
-            if l != r { return l < r }
-            return lhsId < rhsId
-        case (.some, nil):
-            return true
-        case (nil, .some):
-            return false
-        default:
-            return lhsId < rhsId
-        }
-    }
-
     private static func sameModification(_ cached: Double, _ current: Double) -> Bool {
         abs(cached - current) < 0.001
     }
@@ -708,6 +708,8 @@ final class CleanupModel: ObservableObject {
         var list: [PHAsset] = []
         list.reserveCapacity(result.count)
         result.enumerateObjects { asset, _, _ in list.append(asset) }
+        // 최신 촬영 순 — 같은 초로 동률이면 파일명 자연 숫자 비교(최신 순)
+        list.sort { CleanupAssetSort.newestFirst($0, $1) }
         return list
     }
 
@@ -809,9 +811,9 @@ final class CleanupModel: ObservableObject {
         let visible = documentHitById.values.filter { item in
             excludeScreenshotsFromDocuments ? !Self.isScreenshot(item.asset) : true
         }
-        // 오래된 사진이 먼저, 촬영일이 없는 사진은 뒤로
+        // 오래된 사진이 먼저, 촬영일이 없는 사진은 뒤로 — 같은 초로 동률이면 파일명 자연 숫자 비교
         documentItems = visible.sorted { lhs, rhs in
-            Self.oldestFirst(lhs.takenAt, lhs.id, rhs.takenAt, rhs.id)
+            CleanupAssetSort.oldestFirst(lhs.takenAt, lhs.asset, rhs.takenAt, rhs.asset)
         }
     }
 

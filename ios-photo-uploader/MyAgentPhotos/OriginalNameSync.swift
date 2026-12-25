@@ -177,6 +177,8 @@ final class OriginalNameSyncer: ObservableObject {
         result.enumerateObjects { asset, _, _ in
             if ids.contains(asset.localIdentifier) { out.append(asset) }
         }
+        // 같은 초로 동률이면 파일명 자연 숫자 비교(최신 순)
+        out.sort { CleanupAssetSort.newestFirst($0, $1) }
         return out
     }
 

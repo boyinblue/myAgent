@@ -71,7 +71,10 @@ struct BurstGIFWizardView: View {
     // MARK: 계산 값
 
     private var orderedIncluded: [PHAsset] {
-        group.assets.filter { included.contains($0.localIdentifier) }
+        // GIF 장면 순서는 오래된 촬영 순 — 같은 초로 동률이면 파일명 자연 숫자 비교로 가립니다
+        group.assets
+            .filter { included.contains($0.localIdentifier) }
+            .sorted { CleanupAssetSort.oldestFirst($0, $1) }
     }
 
     private var keeperAsset: PHAsset? {

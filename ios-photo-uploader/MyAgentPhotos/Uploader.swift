@@ -431,19 +431,25 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         let sent = ledger.ids, flying = inFlight, failed = failures
         // PHFetchResult 는 이미 creationDate 내림차순이지만, 촬영일이 같은 사진·촬영일이 없는 사진까지
         // 순서를 확정하기 위해 Swift 에서 한 번 더 최신 촬영일순(creationDate DESC)으로 정렬합니다.
-        var candidates: [(id: String, date: Date?, order: Int)] = []
+        var candidates: [(id: String, date: Date?, name: String, order: Int)] = []
         result.enumerateObjects { asset, index, _ in
             let id = asset.localIdentifier
             guard !sent.contains(id), !flying.contains(id), (failed[id] ?? 0) < 3 else { return }
-            candidates.append((id: id, date: asset.creationDate, order: index))
+            candidates.append((id: id, date: asset.creationDate, name: CleanupAssetSort.fileName(asset), order: index))
         }
         candidates.sort { a, b in
             switch (a.date, b.date) {
             case let (da?, db?) where da != db: return da > db
             case (_?, nil): return true
             case (nil, _?): return false
-            default: return a.order < b.order   // 촬영일이 같으면 보관함(최신) 순서 그대로
+            default: break
             }
+            // 촬영일이 같은 초로 동률이면 파일명 자연 숫자 비교(최신 순)로 가립니다
+            if !a.name.isEmpty && !b.name.isEmpty {
+                let byName = a.name.localizedStandardCompare(b.name)
+                if byName != .orderedSame { return byName == .orderedDescending }
+            }
+            return a.order < b.order   // 파일명이 없으면 보관함(최신) 순서 그대로
         }
         totalAssets = result.count
         queue = candidates.map { $0.id }

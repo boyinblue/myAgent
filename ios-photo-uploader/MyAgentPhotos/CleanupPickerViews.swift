@@ -594,9 +594,12 @@ struct CleanupAssetPreview: View {
     // MARK: 목록 · 현재 사진
 
     private var assets: [PHAsset] {
+        // 목록 순서 — 오래된 촬영 순, 같은 초로 동률이면 파일명 자연 숫자 비교 (모델의 정렬과 같은 기준)
         switch kind {
-        case .screenshots: return model.screenshotAssets
-        case .documents: return model.documentItems.map { $0.asset }
+        case .screenshots:
+            return model.screenshotAssets.sorted { CleanupAssetSort.oldestFirst($0, $1) }
+        case .documents:
+            return model.documentItems.map { $0.asset }.sorted { CleanupAssetSort.oldestFirst($0, $1) }
         }
     }
 
