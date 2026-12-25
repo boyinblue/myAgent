@@ -1,4 +1,4 @@
-# MyAgent 사진 업로더 (MyAgentUploader.exe) — v1.1.0
+# MyAgent 사진 업로더 (MyAgentUploader.exe) — v1.1.1
 
 Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 사진 보관함과 파일 내용(`sha256`)으로 대조해
 
@@ -9,12 +9,12 @@ Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 
 | **서버에서 지운 사진** | 서버 정리함(`photo_trash`)에서 지운 사진 | 다시 올리지 않도록 별도 표시 · **기본 체크 해제** |
 
 으로 나눠 보여 주는 가벼운 데스크톱 앱입니다. Python 표준 라이브러리(tkinter)만 써서 단일 `.exe`로 빌드합니다.
-현재 버전은 창 제목(`MyAgent 사진 업로더 v1.1.0`)과 상단 헤더에 표시되고, 새 버전은 앱 안에서 확인·교체합니다.
+현재 버전은 창 제목(`MyAgent 사진 업로더 v1.1.1`)과 상단 헤더에 표시되고, 새 버전은 앱 안에서 확인·교체합니다.
 버전의 단일 진실 공급원은 `version.py` 의 `APP_VERSION` 입니다.
 
 ## 받기 · 실행
 
-1. GitHub 저장소 → **Releases** 의 최신 릴리스(`v1.1.0` 이상)에서 `MyAgentUploader.exe` 를 내려받습니다.
+1. GitHub 저장소 → **Releases** 의 최신 릴리스(`v1.1.1` 이상)에서 `MyAgentUploader.exe` 를 내려받습니다.
    (Actions 실행의 아티팩트 **`MyAgentUploader-exe`** 에도 같은 파일이 올라옵니다 — 이쪽은 GitHub 로그인이 필요합니다.)
 2. `MyAgentUploader.exe` 를 두 번 눌러 실행합니다. 설치가 필요 없습니다. (Windows 10/11 64비트)
 3. 처음 실행하면 창이 열리고, 토큰·주소는 이 PC의 로컬 설정 파일에만 저장됩니다:
@@ -48,6 +48,7 @@ Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 
 
 - **업로드 대상** 탭에서 올릴 항목을 체크(기본 전체 체크)하고 **⬆ 선택 항목 업로드**.
 - 파일을 하나씩 `PUT /api/phone/upload` 로 보냅니다 (진행률·실패 목록 표시, 실패한 파일만 다시 체크해 재시도).
+- **촬영 시각(`X-Created-At`)**: 사진 파일의 **EXIF 촬영일**(`DateTimeOriginal` → `DateTimeDigitized` → `DateTime` 순)을 먼저 보내고, EXIF 가 없거나 `0000:00:00 00:00:00`·비정상 연도·깨진 파일이면 기존처럼 파일 수정시각(`mtime`)으로 넘어갑니다. 서버는 이 시각으로 저장 폴더(`<YY>년도/<YYYYMM>/`)를 정하므로, 옛날 외장하드 사진도 실제 촬영 연/월 폴더로 들어갑니다. (JPEG · TIFF · PNG(eXIf) · WebP(EXIF) 지원, 표준 라이브러리만 사용)
 - 서버가 중복(`duplicate`)이나 정리함에서 지운 사진(`deleted`)으로 거절한 파일은 저장되지 않습니다.
 - 업로드에 성공한 사진은 서버에 생겼으므로 자동으로 **삭제 가능** 목록으로 옮겨집니다.
 
@@ -84,7 +85,7 @@ Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 
 
 ### 7) 버전 표시 · 자동 업데이트
 
-- 현재 버전(`version.py` 의 `APP_VERSION`)을 **창 제목**과 **상단 헤더 라벨**(`v1.1.0`)에 표시합니다.
+- 현재 버전(`version.py` 의 `APP_VERSION`)을 **창 제목**과 **상단 헤더 라벨**(`v1.1.1`)에 표시합니다.
 - 최신 버전 소스는 공개 **GitHub Releases API** 입니다 (토큰 불필요):
   `https://api.github.com/repos/boyinblue/myAgent/releases/latest`
   — 릴리스 자산 `MyAgentUploader.exe` 와, 있으면 `latest.json`(`{"version", "sha256", "size", "notes"}`)을 읽습니다.
@@ -138,12 +139,14 @@ GitHub Actions `.github/workflows/build-pc-uploader-2.yml` 이 `windows-latest` 
 | `version.py` | 버전 단일 진실 공급원 (`APP_VERSION`, `window_title()`, 릴리스 저장소/자산 이름) |
 | `gui.py` | tkinter 한국어 GUI (버전 헤더 · 연결 설정 · 스캔/캐시 · 3개 목록 탭 · 업로드/삭제 진행률 · 업데이트 확인) |
 | `scanner.py` | 재귀 스캔 · sha256 · 3분류 · 삭제 전 안전 검증 (순수 로직) |
+| `exif_time.py` | EXIF 촬영일 추출(JPEG·TIFF·PNG·WebP, 표준 라이브러리) → `X-Created-At` 값(ISO 8601), 없으면 mtime fallback |
 | `scan_cache.py` | SQLite 로컬 스캔 캐시 (`path+size+mtime` → sha256 · 마지막 분류/서버 상태, 복원·재사용·정리) |
 | `updater.py` | GitHub Releases 확인 · SHA-256 검증 다운로드 · `.bat` 교체 스크립트 |
 | `api_client.py` | `ping` · `check-hashes` · `upload` · `pairing/exchange` (Bearer 기기 토큰, 표준 라이브러리) |
 | `deleter.py` | 휴지통 이동(`SHFileOperationW` FOF_ALLOWUNDO / send2trash) · 영구 삭제 |
 | `settings_store.py` | 로컬 설정 파일 읽기/쓰기 (`%APPDATA%\MyAgentUploader\config.json`) |
 | `tests/test_scanner.py` | 로직 단위 테스트 (mock HTTP 서버 포함) |
+| `tests/test_exif_time.py` | EXIF 촬영일 추출 우선순위 · `0000:00:00`/미래 연도 무시 · 손상/미지원 파일 mtime fallback · `X-Created-At` 전달 테스트 |
 | `tests/test_gui_checked_sets.py` | GUI 체크 집합(전체 선택/해제·토글) 회귀 테스트 |
 | `tests/test_scan_cache.py` | 스캔 캐시 저장·복원·변경 감지·삭제 정리·상태 갱신 테스트 |
 | `tests/test_updater.py` | 버전 비교 · 릴리스 응답 해석 · 업데이트 확인 · 다운로드 검증 · `.bat` 테스트 |

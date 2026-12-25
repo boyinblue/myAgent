@@ -24,6 +24,7 @@ from tkinter import filedialog, font as tkfont, messagebox, simpledialog, ttk
 
 import api_client
 import deleter
+import exif_time
 import scan_cache
 import scanner
 import settings_store
@@ -32,7 +33,7 @@ from scanner import (CATEGORY_DELETE, CATEGORY_DELETED, CATEGORY_ERROR, CATEGORY
                      CancelledError as ScanCancelledError, ScannedFile)
 from version import APP_VERSION, window_title
 
-APP_TITLE = window_title()   # 'MyAgent 사진 업로더 v1.1.0' — 창 제목과 헤더에 함께 표시
+APP_TITLE = window_title()   # 'MyAgent 사진 업로더 v1.1.1' — 창 제목과 헤더에 함께 표시
 COLOR_OK = "#15803d"
 COLOR_ERR = "#dc2626"
 COLOR_MUTED = "#6b7280"
@@ -818,12 +819,8 @@ class UploaderApp:
                 base = done_bytes
                 self._post(self._update_progress, 100.0 * base / max(1, total_bytes),
                            f"업로드 중 {i + 1:,}/{len(items):,} · {item.name}")
-                created = None
-                try:
-                    if item.mtime and item.mtime > 0:
-                        created = datetime.fromtimestamp(item.mtime).astimezone().isoformat(timespec="seconds")
-                except (OSError, OverflowError, ValueError):
-                    created = None
+                # X-Created-At: EXIF 촬영일(DateTimeOriginal 우선) → 없으면 기존 mtime fallback
+                created = exif_time.created_at_iso(item.path, item.mtime)
                 try:
                     data = client.upload_file(
                         item.path, sha256=item.sha256, size=item.size, file_name=item.name, created_at=created,
