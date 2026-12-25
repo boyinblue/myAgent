@@ -2870,9 +2870,30 @@ def bulk_date_warnings(conn, days=BULK_RECENT_DAYS):
                    for day, (ids, folders) in found.items()), key=lambda w: -w["count"])
 
 
+_NATURAL_RUN = re.compile(r"(\d+)")
+
+
+def natural_key(value):
+    """파일 이름 자연 숫자 정렬 키 (SQL ORDER BY 용): 숫자 묶음을 24자리 0 채움으로 바꿔
+    'IMG_99' < 'IMG_100', 'IMG_4664' < 'IMG_4665_1' < 'IMG_4666_1' < 'IMG_4669' 처럼 숫자 값 순서로 비교합니다.
+    대소문자는 무시하고, None 은 빈 문자열입니다."""
+    text = str(value or "").lower()
+    if not text:
+        return ""
+    out = []
+    for i, part in enumerate(_NATURAL_RUN.split(text)):
+        if i % 2:
+            digits = part.lstrip("0")
+            out.append(("0" * (24 - len(digits)) + digits) if digits else "0" * 24)
+        else:
+            out.append(part)
+    return "".join(out)
+
+
 def register_functions(conn):
-    """PHOTO_DAY_SQL 이 쓰는 SQL 함수를 연결에 등록합니다."""
+    """PHOTO_DAY_SQL · 목록 정렬이 쓰는 SQL 함수를 연결에 등록합니다."""
     conn.create_function("file_day", 2, file_day)
+    conn.create_function("natural_key", 1, natural_key, deterministic=True)
 
 
 def is_old_photo(taken_at, files, until_year):

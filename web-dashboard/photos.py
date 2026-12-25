@@ -142,6 +142,8 @@ UPLOADED_SQL = ("COALESCE(p.first_indexed_at, (SELECT MAX(fu.first_seen_at) FROM
 # (살아 있는 파일이 없으면 missing 행, 파일 행이 아예 없으면 빈 문자열)
 FILE_NAME_SQL = ("COALESCE((SELECT COALESCE(f.file_name, f.rel_path) FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0 ORDER BY f.id LIMIT 1), "
                  "(SELECT COALESCE(f.file_name, f.rel_path) FROM photo_files f WHERE f.photo_id = p.id ORDER BY f.id LIMIT 1), '')")
+# 같은 촬영 시각(초 단위) 등률일 때 파일 이름 자연 숫자 순 (IMG_4664 < IMG_4665_1 < IMG_4666_1 < IMG_99 < IMG_100)
+NATURAL_FILE_NAME_SQL = f"natural_key({FILE_NAME_SQL})"
 LIKED_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.liked = 1)"
 DISLIKED_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.disliked = 1)"
 LOW_PRIORITY_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND fl.low_priority = 1)"
@@ -1206,8 +1208,9 @@ def api_photos():
                             "items": _photo_summaries(conn, rows, admin, weights, cfg=cfg)})
         seed = request.args.get("seed", 0, type=int) & 0xFFFFFFFF
         order = {
-            "taken_asc": "p.taken_at IS NULL, p.taken_at ASC, p.id",
-            "taken_desc": "p.taken_at IS NULL, p.taken_at DESC, p.id DESC",
+            # 촬영 시각이 같으면(초 단위로만 저장됨) 파일 이름 자연 숫자 순 — taken_desc 는 taken_asc 의 정확한 역순
+            "taken_asc": f"p.taken_at IS NULL, p.taken_at ASC, {NATURAL_FILE_NAME_SQL} ASC, p.id ASC",
+            "taken_desc": f"p.taken_at IS NULL, p.taken_at DESC, {NATURAL_FILE_NAME_SQL} DESC, p.id DESC",
             # 파일명순(오름·내림) — 대소문자 무시(LOWER), 같은 이름이면 id 로 순서를 고정해 페이지네이션이 흔들리지 않게 합니다
             "name_asc": f"LOWER({FILE_NAME_SQL}) ASC, p.id ASC",
             "name_desc": f"LOWER({FILE_NAME_SQL}) DESC, p.id DESC",
@@ -1683,7 +1686,11 @@ def create_burst_gif_for_ids(ids, keep_id, max_distance=SIMILAR_FILTER_DISTANCE,
             marks = ",".join("?" * len(wanted))
             rows = conn.execute(
                 f"""SELECT p.id, p.taken_at, COALESCE(p.media_type, 'image') AS media_type,
-                           COALESCE(p.is_animated, 0) AS is_animated
+                           COALESCE(p.is_animated, 0) AS is_animated,
+                           COALESCE((SELECT COALESCE(f.file_name, f.rel_path) FROM photo_files f
+                                       WHERE f.photo_id = p.id AND f.missing = 0 ORDER BY f.id LIMIT 1),
+                                    (SELECT COALESCE(f.file_name, f.rel_path) FROM photo_files f
+                                       WHERE f.photo_id = p.id ORDER BY f.id LIMIT 1), '') AS file_name
                     FROM photos p WHERE p.id IN ({marks})""", list(wanted)).fetchall()
             found = {r["id"]: r for r in rows}
             missing = sorted(wanted - set(found))
@@ -1694,9 +1701,11 @@ def create_burst_gif_for_ids(ids, keep_id, max_distance=SIMILAR_FILTER_DISTANCE,
             # 관리자 전용 경로지만 숨김·민감 사진은 관리자만 다룰 수 있는지 한 번 더 확인합니다
             if any(_get_visible_photo(conn, i, allow_sensitive=True) is None for i in wanted):
                 raise BurstGifError("GIF 로 만들 수 없는 사진이 있습니다", 403, "photo_forbidden")
-            # 화면의 선택 순서와 상관없이 촬영 시각 순(시각이 없으면 맨 뒤)으로 프레임을 놓습니다
+            # 화면의 선택 순서와 상관없이 촬영 시각 순(시각이 없으면 맨 뒤)으로 프레임을 놓습니다.
+            # 같은 초에 여러 장이면 id(업로드 순)가 아니라 파일 이름 자연 숫자 순 (IMG_4664 → IMG_4665_1 → IMG_4666_1)
             times = {r["id"]: photo_burst.shot_time(r["taken_at"]) for r in rows}
-            ids = sorted(found, key=lambda i: (times[i] is None, times[i] or datetime.min, i))
+            ids = sorted(found, key=lambda i: (times[i] is None, times[i] or datetime.min,
+                                               pix.natural_key(found[i]["file_name"]), i))
         else:
             # 화면·앱이 보낸 목록을 그대로 믿지 않고 지금 DB 기준으로 연속 촬영인지 다시 확인합니다
             group = next((g["ids"] for g in photo_burst.burst_groups(conn, max_distance, max_gap) if keep_id in g["ids"]), [])

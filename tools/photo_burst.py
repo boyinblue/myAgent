@@ -238,8 +238,8 @@ def _pixels(p):
 
 
 def _order_key(p):
-    # 같은 초에 여러 장이면 1초 미만 값 → 파일 이름(카메라 일련번호) 순
-    return (p["time"], p["subsec"] or 0.0, p["file_name"] or "", p["id"])
+    # 같은 초에 여러 장이면 1초 미만 값 → 파일 이름 자연 숫자 순 (IMG_99 < IMG_100, IMG_4664 → IMG_4665_1)
+    return (p["time"], p["subsec"] or 0.0, pix.natural_key(p["file_name"]), p["id"])
 
 
 def burst_groups(conn, max_distance=6, max_gap=DEFAULT_MAX_GAP, allowed_ids=None):
