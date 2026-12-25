@@ -10966,21 +10966,28 @@
     return best;
   }
 
-  // 사진 탭 썸네일 목록에서 Delete/Backspace 로 지울 사진 IDs.
-  // 선택된 썸네일이 있으면 그 전체, 없으면 포커스(document.activeElement)가 걸린 썸네일 1장. 아니면 null
+  // 사진 탭(#tab-photos) 또는 날짜 보기 사진 섹션(#tab-day · 그날의 사진)에서 Delete/Backspace 로 지울 사진 IDs.
+  // - 선택 삭제 버튼(관리자 전용)이 활성화된 권한(photoState.admin)일 때만 동작합니다.
+  // - 선택된 썸네일이 있으면 그 전체(다중 선택 삭제), 없으면 사진 탭에서 포커스(document.activeElement)가 걸린 썸네일 1장. 아니면 null
   function photoThumbnailDeleteIds() {
+    if (!photoState.admin) return null;   // 선택 삭제 버튼과 같은 관리자 권한
     const tab = document.getElementById('tab-photos');
-    if (!tab || !tab.classList.contains('active')) return null;
+    const dayTab = document.getElementById('tab-day');
+    const cells = visiblePhotoCells();
+    const onPhotos = !!(tab && tab.classList.contains('active'));
+    const onDay = !!(dayTab && dayTab.classList.contains('active')) && cells.length > 0;   // 날짜 보기 사진 섹션
+    if (!onPhotos && !onDay) return null;
     const viewer = document.getElementById('photoViewer');
     if (viewer && viewer.style.display !== 'none') return null;   // 상세보기 안에서는 뷰어의 키 동작을 따릅니다
     const modalOpen = ['facePreviewModal', 'faceGroupModal', 'photoShare', 'historyModal', 'crawlModal', 'adminLoginModal', 'vocModal']
       .some((id) => { const el = document.getElementById(id); return el && el.style.display !== 'none'; });
     if (modalOpen) return null;
-    if (document.activeElement && document.activeElement.isContentEditable) return null;
-    if (photoState.selected && photoState.selected.size > 0) return [...photoState.selected];
     const active = document.activeElement;
+    if (active && (active.isContentEditable || (active.closest && active.closest('input, textarea, select, [contenteditable]')))) return null;
+    if (photoState.selected && photoState.selected.size > 0) return [...photoState.selected];
+    if (!onPhotos) return null;   // 날짜 보기에서는 고른 사진이 있을 때만
     const cell = active && active.closest ? active.closest('.photo-cell[data-id]') : null;
-    if (!cell || !visiblePhotoCells().includes(cell)) return null;
+    if (!cell || !cells.includes(cell)) return null;
     const id = Number(cell.dataset.id);
     return id > 0 ? [id] : null;
   }
@@ -11010,7 +11017,7 @@
       }
       return;
     }
-    // 사진 탭 썸네일에서 Delete/Backspace → 고른 사진 일괄 삭제(없으면 포커스된 썸네일 1장). 확인창·관리자 가드는 기존 삭제 흐름 그대로
+    // 사진 탭·날짜 보기 썸네일에서 Delete/Backspace → 고른 사진 일괄 삭제(사진 탭은 없으면 포커스된 썸네일 1장). 확인창·관리자 가드는 기존 삭제 흐름 그대로
     if (ev.key === 'Delete' || ev.key === 'Backspace') {
       if (ev.repeat) return;
       const ids = photoThumbnailDeleteIds();

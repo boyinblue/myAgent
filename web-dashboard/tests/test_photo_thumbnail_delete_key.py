@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""사진 탭 썸네일 Delete/Backspace 삭제 회귀 테스트
+"""사진 탭·날짜 보기 썸네일 Delete/Backspace 삭제 회귀 테스트
 
-- 사진 탭(#tab-photos)이 열려 있고 상세보기(#photoViewer)가 닫혀 있을 때만 동작
+- 사진 탭(#tab-photos) 또는 날짜 보기 사진 섹션(#tab-day · 그날의 사진)이 열려 있고
+  상세보기(#photoViewer)·다른 모달이 닫혀 있을 때만 동작
+- 관리자(photoState.admin — 선택 삭제 버튼이 보이는 권한)일 때만 동작
 - input · textarea · select · contenteditable 에 포커스가 있으면 가로채지 않음
-- 선택된 썸네일(photoState.selected.size > 0)이 있으면 그 전체,
-  없으면 document.activeElement 가 걸린 썸네일 카드 1장을 삭제
+- 선택된 썸네일(photoState.selected.size > 0)이 있으면 그 전체(다중 선택 삭제),
+  없으면 사진 탭에서 document.activeElement 가 걸린 썸네일 카드 1장을 삭제 (날짜 보기는 선택된 사진만)
 - 실제 삭제는 기존 관리자 삭제 흐름(bulkDeleteSelected → ensurePhotoAdmin · confirm ·
   /api/photos/bulk/delete · 원본 없는 사진 DB 삭제 확인)을 그대로 탑니다
 
@@ -54,18 +56,24 @@ class ThumbnailDeleteKeyTemplateTest(unittest.TestCase):
     def test_delete_ids_helper_guards(self):
         helper = _fn("photoThumbnailDeleteIds")
         for needle in (
+            "photoState.admin",
             "getElementById('tab-photos')",
+            "getElementById('tab-day')",
             "classList.contains('active')",
             "getElementById('photoViewer')",
             "style.display !== 'none'",
             "vocModal",
             "isContentEditable",
+            "input, textarea, select, [contenteditable]",
             "photoState.selected",
             "document.activeElement",
             "closest('.photo-cell[data-id]')",
-            "visiblePhotoCells().includes(cell)",
+            "visiblePhotoCells()",
+            "cells.includes(cell)",
         ):
             self.assertIn(needle, helper, needle)
+        # 선택된 사진이 있으면 날짜 보기에서도 그대로 반환합니다 (포커스된 1장은 사진 탭에서만)
+        self.assertLess(helper.index("photoState.selected.size > 0"), helper.index("if (!onPhotos) return null"))
 
     def test_bulk_delete_accepts_ids_and_keeps_admin_guard_and_confirm(self):
         body = _fn("bulkDeleteSelected")
@@ -79,18 +87,21 @@ class ThumbnailDeleteKeyTemplateTest(unittest.TestCase):
 @unittest.skipUnless(quickjs is not None, "quickjs 없음")
 class ThumbnailDeleteKeyBehaviorTest(unittest.TestCase):
     def _ctx(self, selected=None, active=None, visible_ids=None, tab_active=True,
-             viewer_open=False, cursor=None, modal_open=False):
+             viewer_open=False, cursor=None, modal_open=False, day_active=False, admin=True):
         ctx = quickjs.Context()
         selected = selected or []
-        ctx.eval("var photoState = { selected: new Set(), cursor: null };")
+        ctx.eval("var photoState = { selected: new Set(), cursor: null, admin: false };")
         ctx.eval(f"photoState.selected = new Set({selected!r});")
+        ctx.eval(f"photoState.admin = {'true' if admin else 'false'};")
         ctx.eval(f"photoState.cursor = {cursor!r};" if cursor is not None else "photoState.cursor = null;")
         ctx.eval(f"var tabActive = {'true' if tab_active else 'false'};")
+        ctx.eval(f"var dayActive = {'true' if day_active else 'false'};")
         ctx.eval(f"var viewerDisplay = {('flex' if viewer_open else 'none')!r};")
         ctx.eval(f"var modalDisplay = {('flex' if modal_open else 'none')!r};")
         ctx.eval(
             "var els = {"
             " 'tab-photos': { classList: { contains: function (c) { return c === 'active' && tabActive; } } },"
+            " 'tab-day': { classList: { contains: function (c) { return c === 'active' && dayActive; } } },"
             " 'photoViewer': { style: { display: viewerDisplay } },"
             " 'facePreviewModal': { style: { display: 'none' } },"
             " 'photoShare': { style: { display: 'none' } },"
@@ -208,6 +219,42 @@ class ThumbnailDeleteKeyBehaviorTest(unittest.TestCase):
     def test_no_selection_no_focused_cell_does_nothing(self):
         ctx = self._ctx(selected=[], active=None)
         ctx.eval(self._event("Delete"))
+        ctx.eval("onPhotoKeydown(ev)")
+        self.assertFalse(ctx.eval("prevented"))
+        self.assertEqual(ctx.eval("deletes.length"), 0)
+
+    def test_non_admin_does_not_delete(self):
+        # 선택 삭제 버튼이 보이지 않는 권한(비관리자)에서는 Delete 키가 삭제 확인 흐름을 부르지 않습니다
+        ctx = self._ctx(selected=[5, 6], active=None, admin=False)
+        self.assertIsNone(ctx.eval("photoThumbnailDeleteIds()"))
+        ctx.eval(self._event("Delete"))
+        ctx.eval("onPhotoKeydown(ev)")
+        self.assertFalse(ctx.eval("prevented"))
+        self.assertEqual(ctx.eval("deletes.length"), 0)
+
+    def test_day_photo_section_delete_key_with_selection(self):
+        # 날짜 보기(#tab-day · 그날의 사진)에서 고른 사진이 있으면 Delete 키로 같은 삭제 흐름을 부릅니다
+        ctx = self._ctx(selected=[21, 22], tab_active=False, day_active=True, visible_ids=[21, 22, 23])
+        self.assertEqual(self._json(ctx, "photoThumbnailDeleteIds()"), [21, 22])
+        ctx.eval(self._event("Delete"))
+        ctx.eval("onPhotoKeydown(ev)")
+        self.assertTrue(ctx.eval("prevented"))
+        self.assertEqual(self._json(ctx, "deletes[0]"), [21, 22])
+        self.assertEqual(ctx.eval("deletes.length"), 1)
+
+    def test_day_photo_section_needs_selection_and_guards(self):
+        # 날짜 보기에서는 선택된 사진이 있을 때만 (포커스된 1장만으로는 지우지 않습니다)
+        ctx = self._ctx(selected=[], active="cell", tab_active=False, day_active=True, visible_ids=[21, 22])
+        self.assertIsNone(ctx.eval("photoThumbnailDeleteIds()"))
+        ctx = self._ctx(selected=[21], tab_active=False, day_active=True, viewer_open=True, visible_ids=[21, 22])
+        self.assertIsNone(ctx.eval("photoThumbnailDeleteIds()"))
+        ctx = self._ctx(selected=[21], tab_active=False, day_active=True, modal_open=True, visible_ids=[21, 22])
+        self.assertIsNone(ctx.eval("photoThumbnailDeleteIds()"))
+        ctx = self._ctx(selected=[21], tab_active=False, day_active=True, visible_ids=[])
+        self.assertIsNone(ctx.eval("photoThumbnailDeleteIds()"))
+        # 날짜 보기에서도 입력란에 포커스가 있으면 가로채지 않습니다
+        ctx = self._ctx(selected=[21], active="input", tab_active=False, day_active=True, visible_ids=[21])
+        ctx.eval(self._event("Delete", target="input"))
         ctx.eval("onPhotoKeydown(ev)")
         self.assertFalse(ctx.eval("prevented"))
         self.assertEqual(ctx.eval("deletes.length"), 0)
