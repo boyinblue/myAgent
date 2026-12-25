@@ -46,3 +46,6 @@ crawler_output.log
 
 # Python virtual environment
 .venv
+
+# 대시보드 실행 데이터 (아이폰 기기 정보·homepage.db·배경 음악)
+/data/
