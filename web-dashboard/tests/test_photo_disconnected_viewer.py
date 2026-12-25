@@ -574,6 +574,9 @@ class PhotoDisconnectedViewerTemplateTest(unittest.TestCase):
         ctx.eval("var formatTakenAt = function (s) { return s || ''; };")
         ctx.eval("var formatDuration = function (s) { return Math.floor((s || 0) / 60) + ':' + String((s || 0) % 60).padStart(2, '0'); };")
         ctx.eval("var photoImgUrl = function () { return ''; };")
+        ctx.eval("var photoIsAnimatedGif = function () { return false; };")
+        ctx.eval("var photoGifPreviewAttrs = function () { return ''; };")
+        ctx.eval("var photoGifBadgeHtml = function () { return ''; };")
         ctx.eval(self._fn("photoCell"))
         video = ctx.eval("photoCell({id: 5, media_type: 'video', duration: 12, disconnected: true, "
                          "has_live_file: false, missing_file_count: 1, missing_file_ids: [99], file_count: 0, "

@@ -222,6 +222,8 @@ const __sortEl = { value: '' };
 let __reloaded = 0;
 function reloadPhotos() { __reloaded += 1; }
 function photoImgUrl(cover) { return `/img/${cover}`; }
+function photoIsAnimatedGif() { return false; }
+function photoGifPreviewAttrs() { return ''; }
 const document = { getElementById(id) { return id === 'photoDays' ? __box : id === 'photoSort' ? __sortEl : null; } };
 """
 

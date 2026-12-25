@@ -466,6 +466,9 @@ class MediaUnmountedApiTest(unittest.TestCase):
         ctx.eval("var formatTakenAt = function (s) { return s || ''; };")
         ctx.eval("var formatDuration = function () { return '0:00'; };")
         ctx.eval("var photoImgUrl = function () { return ''; };")
+        ctx.eval("var photoIsAnimatedGif = function () { return false; };")
+        ctx.eval("var photoGifPreviewAttrs = function () { return ''; };")
+        ctx.eval("var photoGifBadgeHtml = function () { return ''; };")
         ctx.eval(_fn("photoCell"))
         card = ctx.eval("photoCell({id: 9, disconnected: true, disconnect_reason: 'media_unmounted', has_live_file: false, "
                         "missing_file_count: 0, missing_file_ids: [], file_count: 1, taken_at: '2026-12-18T09:00:00', "

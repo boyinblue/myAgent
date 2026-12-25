@@ -1248,9 +1248,11 @@ def api_phone_cleanup_groups():
 def api_phone_burst_gif():
     """아이폰 '정리' 탭 — 연속 사진 묶음으로 서버에 GIF 움짤을 만듭니다 (기기 토큰).
     body: {device_id, asset_ids: [...], keep_asset_id, keep_id?, max_distance?, max_gap?, size?,
-           frame_ms? (별칭 duration_ms? · 예전 이름 delay_ms?), output_dir?}
+           frame_ms? (별칭 duration_ms? · 예전 이름 delay_ms?), output_dir?, cleanup_mode?}
     asset_id 를 phone_uploads 로 서버 사진(photo id)에 잇고, 대시보드와 같은 연속 사진 GIF 생성
-    (photos.create_burst_gif_for_ids)을 그대로 씁니다. 서버 원본 파일은 옮기지 않습니다(cleanup 항상 비활성).
+    (photos.create_burst_gif_for_ids)을 그대로 씁니다.
+    cleanup_mode: keep_all(기본 — 서버 원본 유지) | keep_rep(대표만 남김) | delete_all(모든 원본 정리함으로).
+    예전 cleanup 불리언은 아이폰 앱에서는 무시합니다(cleanup_mode 를 보내지 않으면 원본을 옮기지 않음).
     keep_id(서버 사진 id)·frame_ms(80~2000ms)·output_dir(매체 루트 기준 상대 폴더)를 지원합니다.
     실패 error_code: not_uploaded(아직 안 올라온 사진) · not_burst(서버 기준 연속 묶음 아님) ·
     source_missing · bad_output_dir · busy · db_busy — 앱은 이때 아이폰 안에서 GIF 를 만들어 사진 보관함에 저장합니다."""
@@ -1296,6 +1298,11 @@ def api_phone_burst_gif():
     output_dir = body.get("output_dir")
     if output_dir is not None and not isinstance(output_dir, str):
         return jsonify({"error": "output_dir 은 폴더 경로 문자열이어야 합니다"}), 400
+    try:
+        # cleanup_mode 를 보낸 경우에만 원본을 옮깁니다 (예전 cleanup 불리언은 아이폰 앱에서 계속 무시)
+        cleanup_mode = "keep_all" if body.get("cleanup_mode") in (None, "") else photos_api.resolve_cleanup_mode(body)
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "error_code": "bad_cleanup_mode"}), 400
     if len(ids) > photo_burst.GIF_MAX_FRAMES:
         return jsonify({"error": f"GIF 는 한 번에 {photo_burst.GIF_MAX_FRAMES}장까지 만들 수 있습니다"}), 400
     if size not in photo_burst.GIF_SIZES:
@@ -1347,8 +1354,8 @@ def api_phone_burst_gif():
                         "error_code": "not_burst"}), 400
     try:
         result = photos_api.create_burst_gif_for_ids(photo_ids, keep_photo, max_distance, max_gap,
-                                                     size, frame_ms, cleanup=False, actor="아이폰 정리",
-                                                     output_dir=output_dir)
+                                                     size, frame_ms, cleanup=False, cleanup_mode=cleanup_mode,
+                                                     actor="아이폰 정리", output_dir=output_dir)
     except photos_api.BurstGifError as exc:
         payload = {"error": exc.message}
         if exc.code:

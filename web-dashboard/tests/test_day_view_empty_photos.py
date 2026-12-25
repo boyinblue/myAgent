@@ -218,6 +218,8 @@ const __box = {
 const photoState = { dayPending: null, dayLastMonth: null, dayYear: '', dayLinkDates: new Set() };
 var dayState = { date: '2026-12-22', showHidden: false, dayHidden: null, photoPage: 1, photoLoading: null };
 function photoImgUrl(cover) { return `/img/${cover}`; }
+function photoIsAnimatedGif() { return false; }
+function photoGifPreviewAttrs() { return ''; }
 const document = { getElementById(id) { return id === 'photoDays' ? __box : null; } };
 """
 

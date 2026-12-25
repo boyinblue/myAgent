@@ -708,6 +708,14 @@ def _chunks(seq, size=BATCH_IN):
         yield seq[i:i + size]
 
 
+def _row_get(row, key, default=None):
+    """sqlite3.Row·dict 에서 없는 컬럼은 기본값으로 (예전 DB·테스트의 좁은 SELECT 도 안전하게)."""
+    try:
+        return row[key] if key in row.keys() else default
+    except (AttributeError, TypeError, IndexError):
+        return default
+
+
 def _photo_summaries(conn, rows, admin, weights=None, cfg=None):
     """목록에 쓸 요약을 사진 묶음 단위로. 사진마다 3번씩(파일·설명·태그) 조회하던 것을 묶음당 3번으로 줄입니다.
     결과는 _photo_summary 와 같습니다 (SUMMARY_SELECT 행을 받습니다). weights 를 주면 항목에 추천 점수를 담습니다.
@@ -796,6 +804,9 @@ def _photo_summaries(conn, rows, admin, weights=None, cfg=None):
             "low_priority": bool(row["low_priority"]),
             "media_type": row["media_type"],
             "duration": row["duration"],
+            # 🎞 움직이는 GIF 미리보기: 목록 화면이 정지 썸네일 대신 원본 GIF(/animation)로 바꿔 보여 줄지 판단합니다
+            "format": _row_get(row, "format"),
+            "is_animated": bool(_row_get(row, "is_animated") or 0),
             "label": label,
             "title": display_title,
             "user_title": (user_title or None),
@@ -816,7 +827,8 @@ def _photo_summary(conn, row, admin, cfg=None):
 
 SUMMARY_SELECT = f"""
     SELECT p.id, p.sha256, p.taken_at, p.width, p.height, p.camera_model, p.size_bytes, p.sharpness,
-           COALESCE(p.media_type, 'image') AS media_type, p.duration,
+           COALESCE(p.media_type, 'image') AS media_type, p.duration, p.format,
+           COALESCE(p.is_animated, 0) AS is_animated,
            (SELECT COUNT(*) FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0) AS file_count,
            {SENSITIVE_SQL} AS sensitive, {HIDDEN_SQL} AS hidden, {ROTATION_SQL} AS rotation, {LIKED_SQL} AS liked,
            {DISLIKED_SQL} AS disliked, {LOW_PRIORITY_SQL} AS low_priority
@@ -1614,18 +1626,43 @@ class BurstGifError(Exception):
         return jsonify(payload), self.status
 
 
+GIF_CLEANUP_MODES = ("keep_all", "keep_rep", "delete_all")   # 원본 유지 · 대표만 남김 · 모두 정리함으로
+
+
+def resolve_cleanup_mode(body):
+    """요청 본문의 cleanup_mode 를 읽습니다. keep_all | keep_rep | delete_all.
+    없으면 예전 cleanup 불리언과 하위 호환합니다 (cleanup=True → keep_rep, False/미지정 → keep_all).
+    잘못된 값이면 ValueError."""
+    if not isinstance(body, dict):
+        return "keep_all"
+    raw = body.get("cleanup_mode")
+    if raw is None or raw == "":
+        return "keep_rep" if body.get("cleanup") is True else "keep_all"
+    if not isinstance(raw, str) or raw.strip() not in GIF_CLEANUP_MODES:
+        raise ValueError("cleanup_mode 는 keep_all, keep_rep, delete_all 중 하나여야 합니다")
+    return raw.strip()
+
+
 def create_burst_gif_for_ids(ids, keep_id, max_distance=SIMILAR_FILTER_DISTANCE, max_gap=None,
                              size=800, delay_ms=300, cleanup=False, actor="대시보드", output_dir=None,
-                             selection=False):
+                             selection=False, cleanup_mode=None):
     """연속으로 찍은 사진 id 들로 GIF 를 만들어 저장합니다.
 
     관리자 화면(/api/photos/bursts/gif)과 아이폰 정리 탭(/api/phone/bursts/gif)이 함께 씁니다.
     호출자가 입력 형식(두 장 이상·대표 포함·지원 크기·간격)은 먼저 확인합니다.
     output_dir: 매체 루트 기준 저장 폴더 (None 이면 대표 사진과 같은 폴더). 잘못된 경로는 BurstGifError(400).
+    cleanup_mode: keep_all(원본 유지) | keep_rep(대표 사진만 남김) | delete_all(모든 원본 정리함으로).
+                  None 이면 예전 cleanup 불리언과 하위 호환합니다 (cleanup=True → keep_rep, False → keep_all).
     selection=True 면 연속 촬영 묶음이 아닌 임의로 고른 사진(photo_ids)으로도 만듭니다. 이때 사진이 실제로
     있는지·이미지인지(동영상·움직이는 GIF 아님)·관리자가 다룰 수 있는지 확인하고 촬영 시각 순으로 정렬합니다.
     selection=False(기본)면 DB 기준으로 연속 촬영 묶음인지 다시 확인하고, 성공하면 result dict 를 돌려줍니다.
-    실패는 BurstGifError. 원본 사진은 cleanup=True 일 때만, 그리고 GIF 저장·등록이 끝난 뒤에만 정리함(.photo_trash)으로 옮깁니다."""
+    실패는 BurstGifError. 원본 사진은 GIF 파일 저장·DB 등록이 모두 끝난 뒤에만 cleanup_mode 에 따라 정리함(.photo_trash)으로 옮깁니다."""
+    if cleanup_mode is None:
+        mode = "keep_rep" if cleanup is True else "keep_all"
+    elif cleanup_mode not in GIF_CLEANUP_MODES:
+        raise BurstGifError("cleanup_mode 는 keep_all, keep_rep, delete_all 중 하나여야 합니다", 400, "bad_cleanup_mode")
+    else:
+        mode = cleanup_mode
     if max_gap is None:
         max_gap = photo_burst.DEFAULT_MAX_GAP
     if output_dir is not None:
@@ -1685,10 +1722,12 @@ def create_burst_gif_for_ids(ids, keep_id, max_distance=SIMILAR_FILTER_DISTANCE,
         result = {"success": True, "gif_id": gif["photo_id"], "path": gif["path"], "existing": gif["existing"],
                   "frames": len(ids), "batch": None, "moved": 0, "skipped": [],
                   "frame_ms": delay_ms, "delay_ms": delay_ms, "note": gif.get("note"),
-                  "output_dir": os.path.dirname(gif["path"]),
+                  "output_dir": os.path.dirname(gif["path"]), "cleanup_mode": mode,
                   "width": gif.get("width"), "height": gif.get("height")}
-        if cleanup is True:
-            remove = [i for i in ids if i != keep_id]
+        if mode != "keep_all":
+            # delete_all 은 대표 사진까지 포함해 모든 원본을, keep_rep 는 대표만 남기고 나머지를 정리함으로 옮깁니다.
+            # 여기에 오기 전에 create_burst_gif 가 GIF 파일 저장·색인·메타데이터 기록을 모두 끝냈습니다.
+            remove = [i for i in ids if (mode == "delete_all" or i != keep_id)]
             marks = ",".join("?" * len(remove))
             remove_files = conn.execute(
                 f"""SELECT f.id, f.photo_id, f.rel_path, f.file_name, m.name AS media FROM photo_files f
@@ -1697,9 +1736,13 @@ def create_burst_gif_for_ids(ids, keep_id, max_distance=SIMILAR_FILTER_DISTANCE,
             file_ids = [r["id"] for r in remove_files]
             keep_path = conn.execute("SELECT rel_path FROM photo_files WHERE photo_id = ? AND missing = 0 LIMIT 1",
                                      (keep_id,)).fetchone()
+            if mode == "delete_all":
+                # 다 지워도 남는 것은 새로 만든 GIF — kept_map 은 GIF 사진으로 연결합니다
+                kept_map = {i: (gif["photo_id"], gif["path"]) for i in remove}
+            else:
+                kept_map = {i: (keep_id, keep_path[0] if keep_path else None) for i in remove}
             batch = pix.new_batch("gif")
-            res = pix.trash_files(conn, cfg, file_ids, "gif", batch,
-                                  {i: (keep_id, keep_path[0] if keep_path else None) for i in remove})
+            res = pix.trash_files(conn, cfg, file_ids, "gif", batch, kept_map)
             skipped_labels = {p for p, _ in res["skipped"]}
             order = {pid: n for n, pid in enumerate(remove)}
             moved_names = [r["file_name"] or r["rel_path"].rsplit("/", 1)[-1] for r in sorted(
@@ -1725,11 +1768,13 @@ def create_burst_gif_for_ids(ids, keep_id, max_distance=SIMILAR_FILTER_DISTANCE,
 @bp.route("/api/photos/bursts/gif", methods=["POST"])
 def api_photo_burst_gif():
     """연속 사진을 촬영 순서대로 GIF 로 만들어 저장합니다 (관리자).
-    body: {ids, keep_id, max_distance?, max_gap?, size?, frame_ms? (예전 이름 delay_ms?), cleanup?, output_dir?}
+    body: {ids, keep_id, max_distance?, max_gap?, size?, frame_ms? (예전 이름 delay_ms?), cleanup_mode?, cleanup?, output_dir?}
     또는 {photo_ids, keep_id, ...} — 우클릭 메뉴 'GIF 만들기'로 임의로 고른 사진들. 이때는 연속 촬영 묶음이
     아니어도 되고, 서버가 존재·이미지 여부(동영상/움직이는 GIF 불가)·권한을 확인한 뒤 촬영 시각 순으로 놓습니다.
     frame_ms: 프레임 간격 80~2000ms (기본 300). output_dir: 매체 루트 기준 저장 폴더 (기본: 대표 사진과 같은 폴더).
-    cleanup=true 면 GIF 저장·등록이 끝난 뒤에만 대표 사진을 뺀 나머지 원본을 정리함으로 옮깁니다 (되돌릴 수 있음).
+    cleanup_mode: keep_all(원본 유지) | keep_rep(대표 사진만 남기기) | delete_all(모든 원본을 정리함으로).
+    없으면 예전 cleanup 불리언과 하위 호환합니다 (cleanup=true → keep_rep, cleanup=false/미지정 → keep_all).
+    GIF 저장·등록이 끝난 뒤에만 원본을 정리함으로 옮기고 (되돌릴 수 있음), 응답에 cleanup_mode·moved·batch·skipped 를 돌려줍니다.
     새 GIF 의 photo_flags.note·photo_history 에 원본 목록·대표·간격·해상도·용량·정리함 이동을 기록합니다."""
     denied = _require_admin()
     if denied:
@@ -1756,6 +1801,10 @@ def api_photo_burst_gif():
     except (TypeError, ValueError):
         return jsonify({"error": "ids, keep_id 가 필요합니다"}), 400
     try:
+        cleanup_mode = resolve_cleanup_mode(body)
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "error_code": "bad_cleanup_mode"}), 400
+    try:
         frame_ms = _burst_frame_ms(body)
     except (TypeError, ValueError):
         return jsonify({"error": f"사진 간격(frame_ms)은 {photo_burst.GIF_MIN_DELAY_MS}~{photo_burst.GIF_MAX_DELAY_MS}ms 사이 숫자여야 합니다"}), 400
@@ -1770,8 +1819,8 @@ def api_photo_burst_gif():
         return jsonify({"error": "지원하지 않는 GIF 크기입니다"}), 400
     try:
         result = create_burst_gif_for_ids(wanted, keep_id, max_distance, max_gap, size, frame_ms,
-                                          cleanup=body.get("cleanup") is True, output_dir=output_dir,
-                                          selection=selection)
+                                          cleanup=body.get("cleanup") is True, cleanup_mode=cleanup_mode,
+                                          output_dir=output_dir, selection=selection)
     except BurstGifError as exc:
         return exc.response()
     return jsonify(result)
@@ -4933,11 +4982,12 @@ def api_photo_daily_covers():
         base = f"""SELECT p.id, {pix.PHOTO_DAY_SQL} AS d, {LIKED_SQL} AS liked, {disliked_sql} AS disliked,
                           {low_priority_sql} AS low_priority, {person_sql} AS has_person,
                           COALESCE(p.media_type, 'image') AS media_type, p.sharpness, p.taken_at,
+                          p.format, COALESCE(p.is_animated, 0) AS is_animated, p.size_bytes,
                           {ROTATION_SQL} AS rotation
                    FROM photos p WHERE {_visibility_clause()} AND {LIVE_FILE_SQL}"""
         rows = conn.execute(
-            f"""SELECT d, id, rotation FROM (
-                    SELECT d, id, rotation,
+            f"""SELECT d, id, rotation, format, is_animated, size_bytes FROM (
+                    SELECT d, id, rotation, format, is_animated, size_bytes,
                            ROW_NUMBER() OVER (PARTITION BY d ORDER BY liked DESC, disliked ASC, low_priority ASC,
                                               has_person DESC, media_type = 'video', sharpness IS NULL, sharpness DESC,
                                               taken_at, id) AS rn
@@ -4945,6 +4995,8 @@ def api_photo_daily_covers():
                 WHERE rn = 1""", (start.isoformat(), end.isoformat())).fetchall()
         sens = "&show_sensitive=1" if _show_sensitive() else ""
         return jsonify({"days": {r["d"]: {"photo_id": r["id"], "rotation": r["rotation"] or 0,
+                                       "format": r["format"], "is_animated": bool(r["is_animated"] or 0),
+                                       "size_bytes": r["size_bytes"],
                                        "thumb_url": f"/api/photos/{r['id']}/image?size=s{sens}"}
                                  for r in rows}})
     finally:
@@ -5138,12 +5190,14 @@ def api_photo_days():
         base = f"""SELECT p.id, {pix.PHOTO_DAY_SQL} AS d, {LIKED_SQL} AS liked, {disliked_sql} AS disliked,
                           {low_priority_sql} AS low_priority,
                           {person_sql} AS has_person, COALESCE(p.media_type, 'image') AS media_type,
-                          p.sharpness, p.taken_at, {ROTATION_SQL} AS rotation
+                          p.sharpness, p.taken_at, p.format, COALESCE(p.is_animated, 0) AS is_animated,
+                          p.size_bytes, {ROTATION_SQL} AS rotation
                    FROM photos p WHERE {" AND ".join(where)}"""
         total = conn.execute(f"SELECT COUNT(DISTINCT d) FROM ({base}) WHERE d IS NOT NULL", params).fetchone()[0]
         rows = conn.execute(
-            f"""SELECT d, count, id, rotation, media_type FROM (
-                    SELECT d, id, rotation, media_type, COUNT(*) OVER (PARTITION BY d) AS count,
+            f"""SELECT d, count, id, rotation, media_type, format, is_animated, size_bytes FROM (
+                    SELECT d, id, rotation, media_type, format, is_animated, size_bytes,
+                           COUNT(*) OVER (PARTITION BY d) AS count,
                            ROW_NUMBER() OVER (PARTITION BY d ORDER BY liked DESC, disliked ASC, low_priority ASC,
                                               has_person DESC, media_type = 'video', sharpness IS NULL, sharpness DESC,
                                               taken_at, id) AS rn
@@ -5152,7 +5206,9 @@ def api_photo_days():
             params + [per_page, (page - 1) * per_page]).fetchall()
         return jsonify({"total": total, "page": page, "per_page": per_page, "years": years,
                         "days": [{"date": r["d"], "count": r["count"], "cover": r["id"], "rotation": r["rotation"] or 0,
-                                  "video": r["media_type"] == "video"} for r in rows]})
+                                  "video": r["media_type"] == "video", "format": r["format"],
+                                  "is_animated": bool(r["is_animated"] or 0), "size_bytes": r["size_bytes"]}
+                                 for r in rows]})
     finally:
         conn.close()
 
@@ -5162,8 +5218,9 @@ def _tags_heavy(conn):
     vis = _vis_join_clause("fl")
     live = "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"
     rows = conn.execute(
-        f"""SELECT tag, count, user, cover FROM (
+        f"""SELECT tag, count, user, cover, cover_format, cover_animated FROM (
                 SELECT t.tag, COUNT(*) OVER w AS count, MAX(t.source = 'user') OVER w AS user, p.id AS cover,
+                       p.format AS cover_format, COALESCE(p.is_animated, 0) AS cover_animated,
                        ROW_NUMBER() OVER (PARTITION BY t.tag ORDER BY COALESCE(fl.liked, 0) DESC,
                                           COALESCE(fl.low_priority, 0) ASC,
                                           p.taken_at IS NULL, p.taken_at DESC, p.id DESC) AS rn
@@ -5172,7 +5229,8 @@ def _tags_heavy(conn):
                 WHERE {vis} AND {live}
                 WINDOW w AS (PARTITION BY t.tag))
             WHERE rn = 1 ORDER BY count DESC, tag""").fetchall()
-    return [{"tag": r["tag"], "count": r["count"], "user": bool(r["user"]), "cover": r["cover"]}
+    return [{"tag": r["tag"], "count": r["count"], "user": bool(r["user"]), "cover": r["cover"],
+             "cover_format": r["cover_format"], "cover_animated": bool(r["cover_animated"] or 0)}
             for r in rows]
 
 
@@ -5207,7 +5265,8 @@ def api_photo_folders():
         folders = {}
         for r in conn.execute(
                 """SELECT f.photo_id, f.media_id, m.name, f.rel_path, p.taken_at, p.sharpness, {liked} AS liked,
-                          {low_priority} AS low_priority
+                          {low_priority} AS low_priority, p.format, COALESCE(p.is_animated, 0) AS is_animated,
+                          p.size_bytes
                    FROM photo_files f JOIN media m ON m.id = f.media_id JOIN photos p ON p.id = f.photo_id
                    WHERE f.missing = 0""".format(liked=LIKED_SQL, low_priority=LOW_PRIORITY_SQL)):
             if r["photo_id"] not in allowed:
@@ -5216,7 +5275,8 @@ def api_photo_folders():
             f = folders.get(key)
             if f is None:
                 f = folders[key] = {"key": f"{key[0]}:{key[1]}", "media": r["name"], "dir": key[1], "ids": set(),
-                                    "first": None, "last": None, "cover": None, "cover_score": None}
+                                    "first": None, "last": None, "cover": None, "cover_score": None,
+                                    "cover_format": None, "cover_animated": 0, "cover_size_bytes": None}
             if r["photo_id"] in f["ids"]:
                 continue
             f["ids"].add(r["photo_id"])
@@ -5228,8 +5288,11 @@ def api_photo_folders():
             score = (1 if r["liked"] else 0, 0 if r["low_priority"] else 1, r["sharpness"] or 0)
             if f["cover_score"] is None or score > f["cover_score"]:
                 f["cover"], f["cover_score"] = r["photo_id"], score
+                f["cover_format"], f["cover_animated"], f["cover_size_bytes"] = r["format"], r["is_animated"] or 0, r["size_bytes"]
         out = [{"key": f["key"], "media": f["media"], "dir": f["dir"], "count": len(f["ids"]),
-                "first": f["first"], "last": f["last"], "cover": f["cover"]} for f in folders.values()]
+                "first": f["first"], "last": f["last"], "cover": f["cover"],
+                "cover_format": f["cover_format"], "cover_animated": bool(f["cover_animated"]),
+                "cover_size_bytes": f["cover_size_bytes"]} for f in folders.values()]
         out.sort(key=lambda x: (x["media"], x["dir"]))
         return jsonify({"folders": out})
     finally:

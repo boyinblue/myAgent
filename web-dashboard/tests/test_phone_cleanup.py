@@ -9,7 +9,7 @@
     · 민감·숨김 사진은 어느 묶음에도 넣지 않음
 - POST /api/phone/bursts/gif
     · asset_id → phone_uploads → photo id 로 이어 연속 사진 GIF 생성 (대시보드와 같은 함수)
-    · 서버 원본 파일은 옮기지 않음 (cleanup=true 를 보내도 무시)
+    · 예전 cleanup 불리언은 무시하고, cleanup_mode(keep_all | keep_rep | delete_all)를 보낸 경우에만 서버 원본을 옮김
     · not_uploaded(409) · not_burst(400) · busy/크기 검증
 
 실행: python3 -m unittest discover -s web-dashboard/tests -p test_phone_cleanup.py -v
@@ -322,6 +322,23 @@ class PhoneCleanupTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 200, resp.get_json())
         self.assertEqual(resp.get_json()["moved"], 0)
         self.assertTrue(all(p.exists() for p in paths.values()))
+
+    def test_gif_accepts_cleanup_mode(self):
+        """cleanup_mode 를 보낸 경우에만 서버 원본을 정리함으로 옮깁니다 (wrong 값은 400)."""
+        red, green, blue, assets = self.burst_photos()
+        paths = {pid: self.root / f"Pictures/IMG_{pid:04d}.jpg" for pid in (red, green, blue)}
+        asset_ids = [assets[p] for p in (red, green, blue)]
+        bad = self.gif(asset_ids=asset_ids, keep_asset_id=assets[red], cleanup_mode="bogus")
+        self.assertEqual((bad.status_code, bad.get_json().get("error_code")), (400, "bad_cleanup_mode"))
+        self.assertTrue(all(p.exists() for p in paths.values()))
+        keep_all = self.gif(asset_ids=asset_ids, keep_asset_id=assets[red], cleanup_mode="keep_all")
+        self.assertEqual((keep_all.status_code, keep_all.get_json()["moved"]), (200, 0))
+        resp = self.gif(asset_ids=asset_ids, keep_asset_id=assets[red], cleanup_mode="delete_all", delay_ms=150)
+        data = resp.get_json()
+        self.assertEqual(resp.status_code, 200, data)
+        self.assertEqual((data["cleanup_mode"], data["moved"]), ("delete_all", 3))
+        self.assertEqual([p.exists() for p in paths.values()], [False, False, False])
+        self.assertTrue((self.root / data["path"]).is_file())
 
     def test_gif_rejects_asset_not_uploaded(self):
         red, green, blue, assets = self.burst_photos()
