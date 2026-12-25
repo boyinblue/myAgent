@@ -52,12 +52,13 @@ class PhotoContextGifMenuTemplateTest(unittest.TestCase):
         admin_at = menu.index("if (admin) {")
         gif_at = menu.index("openBurstWizardForPhotos")
         self.assertGreater(gif_at, admin_at)
-        self.assertIn("const imageIds = ids.filter((pid) => !photoIsVideoItem(pid));", menu)
+        self.assertIn("const imageIds = ids.filter((pid) => !photoIsVideoItem(pid) && !photoIsAnimatedImageItem(pid));", menu)
         self.assertIn("if (imageIds.length >= 2) {", menu)
         # 우클릭한 사진이 선택 목록 안의 이미지면 그 사진을 대표로, 아니면 첫 이미지로
         self.assertIn("const keepId = imageIds.includes(id) ? id : imageIds[0];", menu)
-        self.assertIn("openBurstWizardForPhotos(imageIds, keepId, videoCount)", menu)
-        self.assertIn("동영상 ${videoCount}장 제외", menu)
+        self.assertIn("openBurstWizardForPhotos(imageIds, keepId, videoCount, animatedCount)", menu)
+        self.assertIn("동영상 ${videoCount}장", menu)
+        self.assertIn("움직이는 GIF ${animatedCount}장", menu)
         # 우클릭(contextmenu)은 선택을 해제하지 않습니다
         self.assertNotIn("clearPhotoSelection", menu)
 
@@ -75,7 +76,11 @@ class PhotoContextGifMenuTemplateTest(unittest.TestCase):
         self.assertIn("loadBurstWizardFolders()", opener)
         step1 = _fn("burstWizardStep1Html")
         self.assertIn("excludedVideos", step1)
+        self.assertIn("excludedAnimated", step1)
         self.assertIn("trimmedCount", step1)
+        # 움직이는 GIF(WEBP·PNG 애니메이션 포함)는 서버(photo_burst.can_be_gif_material)와 같은 기준으로 고릅니다
+        self.assertIn("function photoIsAnimatedImageItem(pid)", TEMPLATE)
+        self.assertIn("fmt === 'GIF' || fmt === 'WEBP' || fmt === 'PNG'", _fn("photoIsAnimatedImageItem"))
         run = _fn("runBurstWizard")
         self.assertIn("burstWizard.selection", run)
         self.assertIn("photo_ids: ids", run)

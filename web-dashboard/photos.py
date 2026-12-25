@@ -1701,7 +1701,7 @@ def create_burst_gif_for_ids(ids, keep_id, max_distance=SIMILAR_FILTER_DISTANCE,
             marks = ",".join("?" * len(wanted))
             rows = conn.execute(
                 f"""SELECT p.id, p.taken_at, COALESCE(p.media_type, 'image') AS media_type,
-                           COALESCE(p.is_animated, 0) AS is_animated,
+                           COALESCE(p.format, '') AS format, COALESCE(p.is_animated, 0) AS is_animated,
                            COALESCE((SELECT COALESCE(f.file_name, f.rel_path) FROM photo_files f
                                        WHERE f.photo_id = p.id AND f.missing = 0 ORDER BY f.id LIMIT 1),
                                     (SELECT COALESCE(f.file_name, f.rel_path) FROM photo_files f
@@ -1711,7 +1711,10 @@ def create_burst_gif_for_ids(ids, keep_id, max_distance=SIMILAR_FILTER_DISTANCE,
             missing = sorted(wanted - set(found))
             if missing:
                 raise BurstGifError(f"사진 {len(missing)}장을 찾을 수 없습니다. 목록을 새로고침해 주세요", 400, "photo_not_found")
-            if any(found[i]["media_type"] != "image" or found[i]["is_animated"] for i in wanted):
+            # is_animated 만으로는 막지 않습니다 — MPO·ARW 처럼 정지 사진인데 Pillow 가 여러 장면으로 보는 컨테이너가 있어
+            # 실제로 움직이는 포맷(GIF·WEBP·PNG)일 때만 GIF 재료로 못 씁니다 (photo_burst.can_be_gif_material)
+            if any(not photo_burst.can_be_gif_material(found[i]["media_type"], found[i]["format"], found[i]["is_animated"])
+                   for i in wanted):
                 raise BurstGifError("동영상이나 움직이는 GIF 는 GIF 재료로 쓸 수 없습니다", 400, "not_image")
             # 관리자 전용 경로지만 숨김·민감 사진은 관리자만 다룰 수 있는지 한 번 더 확인합니다
             if any(_get_visible_photo(conn, i, allow_sensitive=True) is None for i in wanted):

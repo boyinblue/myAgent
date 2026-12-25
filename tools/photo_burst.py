@@ -51,12 +51,34 @@ GIF_MAX_DELAY_MS = 2000
 GIF_DEFAULT_DELAY_MS = 300
 GIF_NOTE_MARKER = "myAgent 연속 사진 GIF"
 GIF_NOTE_MAX = 2000           # photo_flags.note 설명 길이 상한 (photos.NOTE_MAX 와 같음)
+# 정말 움직이는(여러 장면) 이미지 포맷 — GIF 재료로 쓸 수 없습니다.
+# Pillow 는 MPO(여러 장면을 담는 JPEG 컨테이너)·ARW(RAW)·다중 페이지 TIFF 도 n_frames > 1 로 보고
+# is_animated = True 로 만들기 때문에, is_animated 값만으로 막으면 일반 정지 사진이 전부 걸립니다.
+# 그래서 is_animated = 1 이어도 이 포맷일 때만 '움직이는 이미지'로 봅니다.
+ANIMATED_FORMATS = ("GIF", "WEBP", "PNG")
+_ANIMATED_FORMAT_SQL = "(" + ", ".join(f"'{f}'" for f in ANIMATED_FORMATS) + ")"
 KST = timezone(timedelta(hours=9))
 _BAD_FOLDER_CHARS = re.compile(r'[:*?"<>|\x00-\x1f]')
 
 
 class BurstError(Exception):
     """사용자에게 그대로 보여 줄 수 있는 실패 사유."""
+
+
+def is_animated_image(fmt, is_animated):
+    """DB 의 format·is_animated 로 '정말 움직이는 이미지(GIF 재료로 못 씀)' 인지 판단합니다.
+    MPO·ARW·TIFF 같은 정지 사진은 is_animated = 1 이어도 False 입니다."""
+    if fmt is None or str(fmt).strip().upper() not in ANIMATED_FORMATS:
+        return False
+    try:
+        return int(is_animated or 0) > 0
+    except (TypeError, ValueError):
+        return bool(is_animated)
+
+
+def can_be_gif_material(media_type, fmt, is_animated):
+    """GIF 재료로 쓸 수 있는 정지 사진인지 — 동영상과 진짜 움직이는 이미지(GIF·WEBP·PNG 애니메이션)는 False."""
+    return (media_type or "image") == "image" and not is_animated_image(fmt, is_animated)
 
 
 def parse_frame_ms(value, default=GIF_DEFAULT_DELAY_MS):
@@ -250,10 +272,11 @@ def burst_groups(conn, max_distance=6, max_gap=DEFAULT_MAX_GAP, allowed_ids=None
         pix.compute_similar_pairs(conn)
     photos = {}
     for r in conn.execute(
-            """SELECT p.id, p.taken_at, p.camera_model, p.width, p.height, p.brightness, p.sharpness, p.phash, p.dhash, p.exif_json,
+            f"""SELECT p.id, p.taken_at, p.camera_model, p.width, p.height, p.brightness, p.sharpness, p.phash, p.dhash, p.exif_json,
                       (SELECT MIN(f.file_name) FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0) AS file_name
                FROM photos p WHERE p.phash IS NOT NULL AND COALESCE(p.media_type, 'image') = 'image'
-                 AND COALESCE(p.is_animated, 0) = 0 AND length(p.taken_at) > 10
+                 AND (COALESCE(p.is_animated, 0) = 0 OR UPPER(COALESCE(p.format, '')) NOT IN {_ANIMATED_FORMAT_SQL})
+                 AND length(p.taken_at) > 10
                  AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"""):
         time = shot_time(r["taken_at"])
         if time is None or (allowed_ids is not None and r["id"] not in allowed_ids):
@@ -364,7 +387,8 @@ def make_gif(frames, dest, size=800, delay_ms=300, keep=0):
         pass
     shots = []
     for src, rotation in frames:
-        with Image.open(src) as img:
+        # RAW(ARW 등)는 짝 JPG 또는 내장 미리보기 JPEG 으로 엽니다. MPO 는 첫 번째 대표 장면만 씁니다
+        with pix.open_image_for_read(src) as img:
             img.draft("RGB", (size, size))
             img = ImageOps.exif_transpose(img).convert("RGB")
         img.thumbnail((size, size), Image.LANCZOS)

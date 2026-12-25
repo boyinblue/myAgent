@@ -11389,6 +11389,15 @@
     return !!(cell && cell.querySelector('.photo-video-badge'));
   }
 
+  // 우클릭한 사진·선택 목록 중 정말 움직이는 이미지(GIF·WEBP·PNG 애니메이션)인지 — GIF 재료로 쓸 수 없습니다
+  // (MPO·ARW 처럼 정지 사진인데 is_animated 가 1 로 찍힌 사진은 서버와 같게 여기서 걸리지 않습니다)
+  function photoIsAnimatedImageItem(pid) {
+    const it = photoState.items[pid];
+    if (!it || !(Number(it.is_animated) > 0)) return false;
+    const fmt = String(it.format || '').toUpperCase();
+    return fmt === 'GIF' || fmt === 'WEBP' || fmt === 'PNG';
+  }
+
   // 고르지 않은 사진에서 누르면 그 사진만 고르고, 고른 사진에서 누르면 고른 사진 모두에 적용합니다
   function onPhotoContextMenu(ev) {
     const cell = ev.target.closest?.('.photo-cell[data-id]');
@@ -11425,13 +11434,17 @@
     }
     if (admin) {
       items.push('-');
-      // 🎞 선택된 사진 중 이미지가 2장 이상이면 GIF 마법사를 엽니다 (동영상은 빼고 안내, 우클릭한 사진을 대표로)
-      const imageIds = ids.filter((pid) => !photoIsVideoItem(pid));
-      const videoCount = ids.length - imageIds.length;
+      // 🎞 선택된 사진 중 GIF 재료로 쓸 수 있는 사진(이미지이고 움직이는 GIF·WEBP·PNG 가 아닌 것)이 2장 이상이면
+      // GIF 마법사를 엽니다 (동영상·움직이는 GIF 는 빼고 안내, 우클릭한 사진을 대표로)
+      const videoCount = ids.filter((pid) => photoIsVideoItem(pid)).length;
+      const animatedCount = ids.filter((pid) => !photoIsVideoItem(pid) && photoIsAnimatedImageItem(pid)).length;
+      const imageIds = ids.filter((pid) => !photoIsVideoItem(pid) && !photoIsAnimatedImageItem(pid));
+      const excludedNote = [videoCount ? `동영상 ${videoCount}장` : '', animatedCount ? `움직이는 GIF ${animatedCount}장` : '']
+        .filter(Boolean).join('·');
       if (imageIds.length >= 2) {
         const keepId = imageIds.includes(id) ? id : imageIds[0];
-        items.push({ icon: '🎞️', text: videoCount ? `GIF 만들기 (동영상 ${videoCount}장 제외)` : 'GIF 만들기',
-          run: () => openBurstWizardForPhotos(imageIds, keepId, videoCount) });
+        items.push({ icon: '🎞️', text: excludedNote ? `GIF 만들기 (${excludedNote} 제외)` : 'GIF 만들기',
+          run: () => openBurstWizardForPhotos(imageIds, keepId, videoCount, animatedCount) });
       }
       if (one && !sensitive) items.push({ icon: '✨', text: '제미나이에게 물어보기', run: async () => {
         await openPhotoViewer(id);   // 의견 입력칸과 결과는 크게 보기의 AI 칸에 있습니다
@@ -14037,7 +14050,7 @@
   const BURST_WIZARD_MIN_MS = 100;
   const BURST_WIZARD_MAX_MS = 1500;
   const BURST_WIZARD_MAX_FRAMES = 60;   // 서버 GIF_MAX_FRAMES 와 같은 상한
-  const burstWizard = { open: false, gi: null, selection: false, excludedVideos: 0, trimmedCount: 0, step: 1, photos: [], included: new Set(), keep: null, frameMs: 300,
+  const burstWizard = { open: false, gi: null, selection: false, excludedVideos: 0, excludedAnimated: 0, trimmedCount: 0, step: 1, photos: [], included: new Set(), keep: null, frameMs: 300,
     outputMode: 'same', outputDir: '', cleanupMode: 'keep_rep', folders: null, folderMedia: '', previewIdx: 0, previewTimer: null,
     previewPlaying: true, busy: false, result: null };
 
@@ -14082,7 +14095,7 @@
     const presetMs = Number(delaySel ? delaySel.value : 300);
     const frameMs = Math.min(BURST_WIZARD_MAX_MS, Math.max(BURST_WIZARD_MIN_MS, Number.isFinite(presetMs) && presetMs > 0 ? presetMs : 300));
     Object.assign(burstWizard, {
-      open: true, gi, selection: false, excludedVideos: 0, trimmedCount: 0, step: 1, photos, included: new Set(included),
+      open: true, gi, selection: false, excludedVideos: 0, excludedAnimated: 0, trimmedCount: 0, step: 1, photos, included: new Set(included),
       keep: included.includes(g.keep) ? g.keep : included[0], frameMs,
       outputMode: 'same', outputDir: '', cleanupMode: 'keep_rep', folders: null, folderMedia: '',
       previewIdx: 0, previewPlaying: true, busy: false, result: null,
@@ -14096,8 +14109,8 @@
 
   // 우클릭 메뉴의 '🎞️ GIF 만들기' — 선택한 사진들로 기존 4단계 마법사를 엽니다 (연속 촬영 묶음이 아니어도 됨).
   // 촬영 시각 순으로 놓고, 우클릭한 사진(keepId)이 목록에 있으면 그 사진을, 아니면 첫 사진을 대표로 정합니다.
-  // 동영상(videoCount)은 이미 빠진 목록이고 1단계에서 제외 안내를 보여 줍니다.
-  function openBurstWizardForPhotos(photoIds, keepId, videoCount = 0) {
+  // 동영상(videoCount)·움직이는 GIF(animatedCount)는 이미 빠진 목록이고 1단계에서 제외 안내를 보여 줍니다.
+  function openBurstWizardForPhotos(photoIds, keepId, videoCount = 0, animatedCount = 0) {
     const seen = new Set();
     const ids = (photoIds || []).map(Number).filter((n) => n > 0 && !seen.has(n) && seen.add(n));
     if (ids.length < 2) { alert('GIF 를 만들려면 사진을 두 장 이상 골라야 합니다.'); return; }
@@ -14120,7 +14133,8 @@
     const presetMs = Number(delaySel ? delaySel.value : 300);
     const frameMs = Math.min(BURST_WIZARD_MAX_MS, Math.max(BURST_WIZARD_MIN_MS, Number.isFinite(presetMs) && presetMs > 0 ? presetMs : 300));
     Object.assign(burstWizard, {
-      open: true, gi: null, selection: true, excludedVideos: Math.max(0, Number(videoCount) || 0), trimmedCount: trimmed,
+      open: true, gi: null, selection: true, excludedVideos: Math.max(0, Number(videoCount) || 0),
+      excludedAnimated: Math.max(0, Number(animatedCount) || 0), trimmedCount: trimmed,
       step: 1, photos, included: new Set(photos.map((p) => p.id)), keep, frameMs,
       outputMode: 'same', outputDir: '', cleanupMode: 'keep_rep', folders: null, folderMedia: '',
       previewIdx: 0, previewPlaying: true, busy: false, result: null,
@@ -14239,7 +14253,7 @@
       </div>
       <div class="bw-photo-grid">${cards}</div>
       <p class="bw-hint">포함 ${bwIncludedIds().length}장 / 전체 ${w.photos.length}장 · 체크를 끄면 GIF 에서 빼고, 사진을 누르면 대표로 정합니다.</p>
-      ${w.excludedVideos ? `<p class="bw-hint">동영상 ${w.excludedVideos}장은 GIF 에 넣을 수 없어 제외했습니다.</p>` : ''}
+      ${(w.excludedVideos || w.excludedAnimated) ? `<p class="bw-hint">${[w.excludedVideos ? `동영상 ${w.excludedVideos}장` : '', w.excludedAnimated ? `움직이는 GIF ${w.excludedAnimated}장` : ''].filter(Boolean).join('·')}은 GIF 에 넣을 수 없어 제외했습니다.</p>` : ''}
       ${w.trimmedCount ? `<p class="bw-hint">GIF 는 한 번에 ${BURST_WIZARD_MAX_FRAMES}장까지 만들 수 있어 앞 ${BURST_WIZARD_MAX_FRAMES}장만 넣었습니다 (나머지 ${w.trimmedCount}장 제외).</p>` : ''}`;
   }
 
