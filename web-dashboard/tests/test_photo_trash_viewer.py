@@ -318,7 +318,6 @@ class PhotoTrashViewerTest(unittest.TestCase):
         for match, want in (("copy", {copied}), ("similar", {by_hash, by_kept}), ("none", {gif, gone, plain})):
             self.assertEqual({i["id"] for i in self.get(f"/files?match={match}").get_json()["items"]}, want, match)
             self.assertEqual(self.get(f"/files?match={match}").get_json()["total"], len(want))
-            self.assertEqual(set(self.get(f"/ids?match={match}").get_json()["ids"]), want, match)
         plan = self.plan()
         self.assertEqual((plan["count"], plan["no_copy"], plan["unique"]), (6, 5, 3))
 
@@ -337,15 +336,16 @@ class PhotoTrashViewerTest(unittest.TestCase):
             self.assertEqual(self.purge(body).status_code, 400, body)
         self.assertTrue(self.trash_file(c).is_file())
 
-    def test_select_all_leaves_out_locked_sensitive(self):
+    def test_locked_sensitive_is_marked_and_hides_copy_path(self):
         plain, = self.add("a/1.jpg")
         secret, = self.add("a/s.jpg", batch="20261221-010203-manual", sensitive=True)
         self.live(self.photo(secret), "live/secret-copy.jpg")
-        self.assertEqual(self.get("/ids").get_json(), {"ids": [plain], "locked": 1})
-        self.assertEqual(self.get("/ids?show_sensitive=1").get_json(), {"ids": [secret, plain], "locked": 0})
+        locked = lambda q="": {i["id"]: bool(i.get("locked")) for i in self.get("/files" + q).get_json()["items"]}
+        self.assertEqual(locked(), {secret: True, plain: False})
+        self.assertEqual(locked("?show_sensitive=1"), {secret: False, plain: False})
         self.assertNotIn("secret-copy", self.get("/files").get_data(as_text=True))
         self.set_admin(False)
-        self.assertEqual(self.get("/ids").status_code, 403)
+        self.assertEqual(self.get("/files").status_code, 403)
         self.assertEqual(self.purge({"ids": [plain]}).status_code, 403)
 
 

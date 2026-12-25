@@ -3525,26 +3525,6 @@ def api_photo_trash_files():
         conn.close()
 
 
-@bp.route("/api/photos/trash/ids")
-def api_photo_trash_ids():
-    """지금 필터에 맞는 정리함 파일 id 전부 ('모두 선택'용). 필터는 /trash/files 와 같습니다.
-    민감 사진 보기가 꺼져 있으면 내용을 볼 수 없는 민감 사진은 빼고 그 수를 locked 로 알려 줍니다."""
-    denied = _require_admin()
-    if denied:
-        return denied
-    where, params = _trash_filter()
-    conn, _ = _db()
-    if conn is None:
-        return jsonify({"ids": [], "locked": 0})
-    try:
-        rows = conn.execute(f"{TRASH_SELECT_SQL}{where} ORDER BY t.id DESC", params).fetchall()
-        show = _show_sensitive()
-        ids = [r["id"] for r in rows if show or not r["sensitive"]]
-        return jsonify({"ids": ids, "locked": len(rows) - len(ids)})
-    finally:
-        conn.close()
-
-
 def _trash_file(conn, cfg, trash_id):
     """볼 수 있는 정리함 파일 (행, 실제 경로 또는 None). 없거나 민감 사진 보기가 꺼져 있으면 (None, None).
     경로는 그 매체의 .photo_trash 안에 있을 때만 돌려줍니다."""
