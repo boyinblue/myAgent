@@ -1,4 +1,4 @@
-# MyAgent 사진 업로더 (MyAgentUploader.exe) — v1.1.4
+# MyAgent 사진 업로더 (MyAgentUploader.exe) — v1.1.5
 
 Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 사진 보관함과 파일 내용(`sha256`)으로 대조해
 
@@ -9,12 +9,12 @@ Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 
 | **서버에서 지운 사진** | 서버 정리함(`photo_trash`)에서 지운 사진 | 다시 올리지 않도록 별도 표시 · **기본 체크 해제** · 체크 후 **⬆ 선택 강제 업로드**(Yes/No 확인) |
 
 으로 나눠 보여 주는 가벼운 데스크톱 앱입니다. Python 표준 라이브러리(tkinter)만 써서 단일 `.exe`로 빌드합니다.
-현재 버전은 창 제목(`MyAgent 사진 업로더 v1.1.4`)과 상단 헤더에 표시되고, 새 버전은 앱 안에서 확인·교체합니다.
+현재 버전은 창 제목(`MyAgent 사진 업로더 v1.1.5`)과 상단 헤더에 표시되고, 새 버전은 앱 안에서 확인·교체합니다.
 버전의 단일 진실 공급원은 `version.py` 의 `APP_VERSION` 입니다.
 
 ## 받기 · 실행
 
-1. GitHub 저장소 → **Releases** 의 최신 릴리스(`v1.1.4` 이상)에서 `MyAgentUploader.exe` 를 내려받습니다.
+1. GitHub 저장소 → **Releases** 의 최신 릴리스(`v1.1.5` 이상)에서 `MyAgentUploader.exe` 를 내려받습니다.
    (Actions 실행의 아티팩트 **`MyAgentUploader-exe`** 에도 같은 파일이 올라옵니다 — 이쪽은 GitHub 로그인이 필요합니다.)
 2. `MyAgentUploader.exe` 를 두 번 눌러 실행합니다. 설치가 필요 없습니다. (Windows 10/11 64비트)
 3. 처음 실행하면 창이 열리고, 토큰·주소는 이 PC의 로컬 설정 파일에만 저장됩니다:
@@ -105,6 +105,8 @@ Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 
   2) `sha256` 을 검증한 뒤 (제공된 경우)
   3) 작은 `.bat` 도우미(`apply_update.bat`)로 현재 프로세스(PID) 종료를 기다렸다가(최대 약 30초) 기존 `.exe` 를 교체하고 새 `.exe` 를 다시 실행합니다.
   - `.bat` 은 부모 실행 파일(PyInstaller `--onefile`)이 물려준 런타임 환경변수(`_MEIPASS2` · `PYTHONHOME` · `PYTHONPATH` · `TCL_LIBRARY` · `TK_LIBRARY` · `PATH` 의 `_MEIxxxxx` 항목)를 지운 상태로 새 `.exe` 를 띄우고, 새 실행 파일이 있는 폴더를 작업 디렉터리(`/D`)로 지정합니다 (`v1.1.3`).
+  - `.bat` 은 숨은 콘솔(`CREATE_NO_WINDOW`)로 실행해 검은 창이 뜨지 않습니다 (`v1.1.5`). 교체는 **업데이트 전 버전**의 코드가 하므로,
+    `v1.1.4` 이하에서 자동 업데이트할 때는 검은 창이 마지막으로 한 번 더 뜰 수 있습니다 — 피하려면 `.exe` 를 직접 내려받아 바꾸세요.
   - 진행 상황(시작 · 대기 · 교체 · 재실행 시각과 결과)은 `apply_update.bat` 과 같은 폴더의 `apply_update.log` 에 남습니다.
 - **PyInstaller `--onefile` 실행 파일일 때만** 교체합니다. 소스 실행(`python myagent_uploader.py`)에서는 안내만 표시합니다.
 

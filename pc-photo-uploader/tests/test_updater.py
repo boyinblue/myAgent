@@ -403,8 +403,14 @@ class UpdateScriptTest(unittest.TestCase):
         self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
         self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
         self.assertTrue(kwargs["close_fds"])
-        if os.name == "nt":
-            self.assertNotEqual(kwargs["creationflags"], 0)
+        self.assertEqual(kwargs["creationflags"], updater.hidden_console_flags())
+
+    def test_hidden_console_flags_never_detach(self):
+        # DETACHED_PROCESS(0x8)가 섞이면 CREATE_NO_WINDOW 가 무시되어 tasklist·find·ping 마다 검은 창이 뜹니다
+        flags = updater.hidden_console_flags("nt")
+        self.assertEqual(flags, 0x08000000)
+        self.assertEqual(flags & 0x00000008, 0)
+        self.assertEqual(updater.hidden_console_flags("posix"), 0)
 
 
 class CleanRelaunchEnvTest(unittest.TestCase):

@@ -436,6 +436,20 @@ def current_executable() -> Path:
     return Path(sys.executable)
 
 
+# Windows CreateProcess 플래그 (subprocess.CREATE_NO_WINDOW 는 Windows 에만 있어 값을 직접 둡니다)
+_CREATE_NO_WINDOW = 0x08000000
+
+
+def hidden_console_flags(os_name=None) -> int:
+    """.bat 을 '보이지 않는 콘솔'로 띄우는 creationflags.
+
+    DETACHED_PROCESS 를 함께 주면 안 됩니다. Windows 는 그때 CREATE_NO_WINDOW 를 무시하고 콘솔 없이 cmd 를
+    띄우므로, .bat 안의 tasklist·find·ping 이 매번 자기 콘솔을 새로 만들어 검은 창이 계속 깜박입니다.
+    CREATE_NO_WINDOW 만 주면 자식들이 숨은 콘솔을 물려받고, 앱이 끝나도 .bat 은 계속 실행됩니다.
+    """
+    return _CREATE_NO_WINDOW if (os_name or os.name) == "nt" else 0
+
+
 def launch_update_script(bat_path) -> None:
     """업데이트 .bat 을 창 없이 떼어 실행합니다 (앱은 바로 종료합니다).
 
@@ -443,12 +457,9 @@ def launch_update_script(bat_path) -> None:
     물려주지 않도록 정리된 환경(clean_relaunch_env) · .bat 이 있는 폴더(cwd) · DEVNULL 로 띄웁니다.
     """
     bat = Path(bat_path)
-    flags = 0
-    if os.name == "nt":
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
     subprocess.Popen(
         ["cmd.exe", "/c", str(bat)],
-        creationflags=flags,
+        creationflags=hidden_console_flags(),
         close_fds=True,
         env=clean_relaunch_env(),
         cwd=str(bat.parent),
