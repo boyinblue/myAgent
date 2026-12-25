@@ -418,6 +418,31 @@ def _photo_schema(conn):
     pix.migrate(conn)
 
 
+def _fill_gif_taken_at(conn, photo_id, rel):
+    """아이폰 앱이 로컬에서 만든 GIF 는 파일 안에 EXIF 촬영일이 없어 photos.taken_at 이 비게 됩니다.
+    앱이 업로드할 때 보낸 촬영 시각(X-Created-At → phone_uploads.created_at)을 촬영일로 기록합니다.
+    앱은 GIF 를 사진 보관함에 저장할 때 대표 원본 사진의 creationDate 를 물려주므로 그 값이 원본 촬영일입니다.
+    이미 촬영일이 있는 사진(EXIF·파일명 추정)은 건드리지 않습니다."""
+    if not str(rel or "").lower().endswith(".gif"):
+        return
+    row = conn.execute("SELECT sha256, taken_at FROM photos WHERE id = ?", (photo_id,)).fetchone()
+    if row is None or (row["taken_at"] or "").strip():
+        return
+    got = conn.execute(
+        """SELECT created_at FROM phone_uploads
+           WHERE rel_path = ? AND created_at IS NOT NULL AND TRIM(created_at) != ''
+           ORDER BY uploaded_at DESC, rowid DESC LIMIT 1""", (rel,)).fetchone()
+    if got is None:
+        return
+    when = got["created_at"]
+    cur = conn.execute("UPDATE photos SET taken_at = ? WHERE id = ? AND (taken_at IS NULL OR TRIM(taken_at) = '')",
+                       (when, photo_id))
+    if cur.rowcount:
+        pix.record_photo_history(conn, photo_id, "date_changed", actor="iPhone 업로드",
+                                 detail=f"GIF 촬영일 — 앱이 보낸 촬영 시각(X-Created-At) ({when})", sha256=row["sha256"])
+        conn.commit()
+
+
 def _index_saved(conn, root, rel):
     """방금 저장한 파일 하나를 photos·photo_files 에 반영하고 photos.id 를 돌려줍니다."""
     cfg = pix.load_config()
@@ -439,6 +464,7 @@ def _index_saved(conn, root, rel):
     photo_id = pix.index_file(conn, cfg, m, root, media_id, root / rel, prev=prev, actor="iPhone 업로드")
     if photo_id is None:
         raise RuntimeError("파일을 읽지 못해 인덱싱하지 못했습니다")
+    _fill_gif_taken_at(conn, photo_id, rel)
     return photo_id
 
 
