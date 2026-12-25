@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """🏷️ 정형 시스템 태그 레지스트리 (photo_system_tags.py)
 
-대시보드가 시스템 차원에서 붙이고 관리하는 정형 태그 4종의 이름·별칭·정규화 규칙을 한곳에 모읍니다.
+대시보드가 시스템 차원에서 붙이고 관리하는 정형 태그 5종의 이름·별칭·정규화 규칙을 한곳에 모읍니다.
 
 1. 파일손상         (key: damaged)         — photos.error 에 실제 오류가 있는 사진과 자동 동기화
                                              (source='system'). 수동으로 켜고 끌 수도 있습니다.
@@ -12,6 +12,9 @@
 4. 주민번호         (key: rrn)             — 사진 속 글자(OCR)·AI 설명에서 한국 주민등록번호 형식이 감지된 사진
                                              (source='system'). contains_korean_rrn() 은 bool 만 돌려주며
                                              번호 원문은 저장·출력하지 않습니다.
+5. 날짜미상         (key: date_uncertain)  — 촬영일(EXIF)이 없어 파일명·폴더명·수정 시각으로 날짜를 추정해 채운 사진·동영상
+                                             (source='system', photo_flags.note 의 '[추정 날짜]'). 예전에 직접 붙이던
+                                             그대로의 이름이고, '날짜미정확' · '날짜추정' · '추정 날짜' 는 같은 태그로 모읍니다.
 
 - 사람이 직접 입력한 태그(대시보드 설명·태그 저장, 일괄 태그, API)는 normalize_tag 를 거쳐
   정형 태그는 위 정식 이름으로, 나머지 태그는 예전처럼 소문자·공백 정리 형태로 저장됩니다.
@@ -32,6 +35,7 @@ TAG_DAMAGED = "파일손상"
 TAG_AI_GENERATED = "AI생성"
 TAG_NO_FACE_LABEL = "인물라벨링금지"
 TAG_RRN = "주민번호"
+TAG_DATE_UNCERTAIN = "날짜미상"
 
 # 화면·API·필터가 공유하는 정식 이름 (key → 정식 태그)
 CANONICAL_SYSTEM_TAGS = {
@@ -39,6 +43,7 @@ CANONICAL_SYSTEM_TAGS = {
     "ai_generated": TAG_AI_GENERATED,
     "no_face_label": TAG_NO_FACE_LABEL,
     "rrn": TAG_RRN,
+    "date_uncertain": TAG_DATE_UNCERTAIN,
 }
 SYSTEM_TAGS = tuple(CANONICAL_SYSTEM_TAGS.values())
 SYSTEM_TAG_KEYS = tuple(CANONICAL_SYSTEM_TAGS.keys())
@@ -54,6 +59,15 @@ TAG_ALIASES = {
     "얼굴라벨링금지": TAG_NO_FACE_LABEL,
     "파일 손상": TAG_DAMAGED,
     "주민등록번호": TAG_RRN,
+    "날짜미정확": TAG_DATE_UNCERTAIN,
+    "날짜 미정확": TAG_DATE_UNCERTAIN,
+    "날짜 부정확": TAG_DATE_UNCERTAIN,
+    "날짜부정확": TAG_DATE_UNCERTAIN,
+    "날짜추정": TAG_DATE_UNCERTAIN,
+    "날짜 추정": TAG_DATE_UNCERTAIN,
+    "추정 날짜": TAG_DATE_UNCERTAIN,
+    "추정날짜": TAG_DATE_UNCERTAIN,
+    "날짜 미상": TAG_DATE_UNCERTAIN,
 }
 
 # 손상 tag(사물 손상 사진)는 정형 태그가 아닙니다 — 절대 합치지 않습니다.
@@ -62,6 +76,7 @@ UNTOUCHED_SIMILAR_TAG = "손상"
 # 자동 태그의 출처
 DAMAGED_SOURCE = "system"
 RRN_SOURCE = "system"
+DATE_UNCERTAIN_SOURCE = "system"
 
 
 def _squash(text):
@@ -150,7 +165,7 @@ def tag_rows_for_photo(conn, sha256):
 
 
 def tag_state_for_photo(conn, sha256):
-    """정형 시스템 태그 4종의 이 사진 상태 — 화면의 원클릭 토글 칩에 그대로 씁니다.
+    """정형 시스템 태그 5종의 이 사진 상태 — 화면의 원클릭 토글 칩에 그대로 씁니다.
     돌려줌: [{"key", "tag", "on", "source"}, ...] (정식 이름 순서)."""
     found = {}
     for tag, source in tag_rows_for_photo(conn, sha256):
@@ -308,6 +323,39 @@ def tag_rrn_if_found(conn, sha256, *texts, commit=False):
     elif existing[0] not in ("user", RRN_SOURCE):
         conn.execute("UPDATE photo_tags SET source = ? WHERE sha256 = ? AND tag = ?",
                      (RRN_SOURCE, sha256, TAG_RRN))
+    if commit:
+        conn.commit()
+    return {"tagged": True, "added": added}
+
+
+def tag_date_uncertain(conn, sha256, *, commit=False):
+    """촬영일을 추정해 채운 사진·동영상에 '날짜미상'(source='system') 태그를 붙입니다 (멱등).
+    - 이미 '날짜미상' 이 'user'(사람이 직접 붙임)로 있으면 그대로 둡니다.
+    - 'ai' 로만 있거나 '날짜미정확'·'날짜추정' 같은 별칭 행이 있으면 정식 이름 하나로 모읍니다.
+    돌려줌: {"tagged": True, "added": bool} (added=True 는 새로 붙인 경우)."""
+    ensure_schema(conn)
+    variants = tag_variants(TAG_DATE_UNCERTAIN)
+    marks = ",".join("?" * len(variants))
+    rows = conn.execute(
+        f"SELECT tag, source FROM photo_tags WHERE sha256 = ? AND tag IN ({marks})",
+        (sha256, *variants)).fetchall()
+    if not rows:
+        conn.execute("INSERT INTO photo_tags (sha256, tag, source) VALUES (?, ?, ?)",
+                     (sha256, TAG_DATE_UNCERTAIN, DATE_UNCERTAIN_SOURCE))
+        added = True
+    else:
+        added = False
+        keep_source = "user" if any((s or "") == "user" for _, s in rows) else DATE_UNCERTAIN_SOURCE
+        canon_source = next((s for t, s in rows if t == TAG_DATE_UNCERTAIN), None)
+        if len(rows) > 1 or canon_source is None:
+            # 별칭 행은 정식 이름 하나로 흡수
+            conn.execute(f"DELETE FROM photo_tags WHERE sha256 = ? AND tag IN ({marks})",
+                         (sha256, *variants))
+            conn.execute("INSERT INTO photo_tags (sha256, tag, source) VALUES (?, ?, ?)",
+                         (sha256, TAG_DATE_UNCERTAIN, keep_source))
+        elif canon_source != keep_source:
+            conn.execute("UPDATE photo_tags SET source = ? WHERE sha256 = ? AND tag = ?",
+                         (keep_source, sha256, TAG_DATE_UNCERTAIN))
     if commit:
         conn.commit()
     return {"tagged": True, "added": added}
@@ -515,10 +563,58 @@ def backfill_rrn(conn, *, dry_run=False, commit=True, manifest_path=None):
     return stats
 
 
+def backfill_date_uncertain(conn, *, dry_run=False, commit=True, manifest_path=None):
+    """photo_flags.note 에 '[추정 날짜]' 가 적힌 사진·동영상에 '날짜미상'(source='system') 태그를 부여합니다.
+    (파일명·폴더명·수정 시각으로 날짜를 추정해 taken_at 을 채운 기존 기록과 한 가지 이름으로 통일)
+
+    멱등 — 이미 '날짜미상'(user 포함)이 있으면 그대로 둡니다.
+    돌려줌: {dry_run, matched, newly_tagged, already_tagged, kept_user, photo_ids, sha256s}."""
+    ensure_schema(conn)
+    rows = conn.execute(
+        "SELECT p.id, p.sha256 FROM photo_flags f JOIN photos p ON p.sha256 = f.sha256 "
+        "WHERE f.note LIKE '%[추정 날짜]%' ORDER BY p.id").fetchall()
+    stats = {"dry_run": bool(dry_run), "matched": len(rows), "newly_tagged": 0,
+             "already_tagged": 0, "kept_user": 0, "photo_ids": [], "sha256s": []}
+    conn.execute("SAVEPOINT backfill_date_uncertain")
+    try:
+        for pid, sha in rows:
+            before = conn.execute(
+                "SELECT source FROM photo_tags WHERE sha256 = ? AND tag = ?",
+                (sha, TAG_DATE_UNCERTAIN)).fetchone()
+            res = tag_date_uncertain(conn, sha)
+            if res["added"]:
+                stats["newly_tagged"] += 1
+            else:
+                stats["already_tagged"] += 1
+                if before is not None and before[0] == "user":
+                    stats["kept_user"] += 1
+            stats["photo_ids"].append(int(pid))
+            stats["sha256s"].append(sha)
+        if dry_run:
+            conn.execute("ROLLBACK TO backfill_date_uncertain")
+            conn.execute("RELEASE backfill_date_uncertain")
+        else:
+            conn.execute("RELEASE backfill_date_uncertain")
+            if commit:
+                conn.commit()
+    except Exception:
+        try:
+            conn.execute("ROLLBACK TO backfill_date_uncertain")
+            conn.execute("RELEASE backfill_date_uncertain")
+        except sqlite3.Error:
+            pass
+        raise
+    if manifest_path:
+        with open(manifest_path, "w", encoding="utf-8") as fh:
+            json.dump(stats, fh, ensure_ascii=False, indent=2)
+    return stats
+
+
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="정형 시스템 태그(파일손상·AI생성·인물라벨링금지·주민번호) 백필 도구")
-    ap.add_argument("command", choices=["backfill", "show", "backfill-rrn"],
-                    help="backfill: 정형 태그 병합·파일손상 부여, show: 지금 집계만, backfill-rrn: AI 글에서 주민번호 태그 부여")
+    ap = argparse.ArgumentParser(description="정형 시스템 태그(파일손상·AI생성·인물라벨링금지·주민번호·날짜미상) 백필 도구")
+    ap.add_argument("command", choices=["backfill", "show", "backfill-rrn", "backfill-date-uncertain"],
+                    help="backfill: 정형 태그 병합·파일손상 부여, show: 지금 집계만, backfill-rrn: AI 글에서 주민번호 태그 부여, "
+                         "backfill-date-uncertain: '[추정 날짜]' 기록 사진·동영상에 날짜미상 태그 부여")
     ap.add_argument("--db", required=True, help="photo_index.db 경로")
     ap.add_argument("--dry-run", action="store_true", help="변경 없이 결과만 확인")
     ap.add_argument("--manifest", help="처리 내역 JSON 저장 경로")
@@ -529,15 +625,22 @@ def main(argv=None):
         if args.command == "show":
             print(json.dumps(_before_counts(conn), ensure_ascii=False, indent=2))
             for row in conn.execute(
-                    "SELECT tag, source, COUNT(*) FROM photo_tags WHERE tag IN (?, ?, ?, ?, ?, ?, ?) "
+                    "SELECT tag, source, COUNT(*) FROM photo_tags WHERE tag IN (?, ?, ?, ?, ?, ?, ?, ?) "
                     "GROUP BY tag, source ORDER BY tag, source",
-                    (TAG_DAMAGED, TAG_AI_GENERATED, TAG_NO_FACE_LABEL, TAG_RRN,
+                    (TAG_DAMAGED, TAG_AI_GENERATED, TAG_NO_FACE_LABEL, TAG_RRN, TAG_DATE_UNCERTAIN,
                      "ai생성", "라벨링금지", UNTOUCHED_SIMILAR_TAG)):
                 print(f"  {row[0]} | {row[1]} | {row[2]}")
             return 0
         if args.command == "backfill-rrn":
             stats = backfill_rrn(conn, dry_run=args.dry_run, commit=not args.dry_run,
                                  manifest_path=args.manifest)
+            print(json.dumps(stats, ensure_ascii=False, indent=2))
+            if not args.dry_run:
+                print("quick_check:", conn.execute("PRAGMA quick_check").fetchone()[0])
+            return 0
+        if args.command == "backfill-date-uncertain":
+            stats = backfill_date_uncertain(conn, dry_run=args.dry_run, commit=not args.dry_run,
+                                            manifest_path=args.manifest)
             print(json.dumps(stats, ensure_ascii=False, indent=2))
             if not args.dry_run:
                 print("quick_check:", conn.execute("PRAGMA quick_check").fetchone()[0])

@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""🏷️ 정형 시스템 태그(파일손상·AI생성·인물라벨링금지·주민번호) 회귀 테스트
+"""🏷️ 정형 시스템 태그(파일손상·AI생성·인물라벨링금지·주민번호·날짜미상) 회귀 테스트
 
 - 레지스트리(상수·별칭): 'ai생성' / 'AI 생성' → 'AI생성', '라벨링금지' / '인물 라벨링 금지' / '얼굴라벨링금지'
-  → '인물라벨링금지', '파일 손상' → '파일손상'. 일반 태그는 예전처럼 소문자 정리 규칙 그대로.
+  → '인물라벨링금지', '파일 손상' → '파일손상', '날짜미정확' / '날짜추정' / '추정 날짜' → '날짜미상'.
+  일반 태그는 예전처럼 소문자 정리 규칙 그대로.
   AI 가 붙인 '손상' 태그는 정형 태그가 아니며 '파일손상' 과 절대 합치지 않습니다.
 - 파일손상: photos.error 가 생기면 source='system' 태그 자동 부여, error 가 없어지면 자동 행만 제거.
   manual(user) 태그·다른 태그는 건드리지 않습니다. photos.error 조건 필터(has=error)·facets.error_count 와
   수동 '파일손상' 태그가 함께 연동됩니다.
 - 백필(별칭 병합·파일손상 부여)은 멱등·충돌 안전하고 '손상' 태그 건수를 바꾸지 않습니다.
 - 인물라벨링금지: 예전 이름 '라벨링금지' 행도 얼굴 스캔·통계·차단에서 정식 이름과 똑같이 동작합니다.
-- API: 상세 응답의 system_tags(4종 상태), 원클릭 토글 POST /api/photos/<id>/system-tag (관리자 전용,
+- API: 상세 응답의 system_tags(5종 상태), 원클릭 토글 POST /api/photos/<id>/system-tag (관리자 전용,
   비관리자 403). 설명·태그 저장(PUT notes)·일괄 태그(bulk/tags)도 별칭을 정식 이름으로 정규화합니다.
 - 템플릿: 사진 상세 뷰어의 시스템 태그 칩(관리자 토글 · 일반 사용자 읽기 전용)과 라이트/다크 테마 토큰.
 
@@ -47,6 +48,7 @@ DAMAGED = "파일손상"
 AI = "AI생성"
 NOLABEL = "인물라벨링금지"
 RRN = "주민번호"
+DATE_UNCERTAIN = "날짜미상"
 
 
 def _fn(name):
@@ -62,8 +64,8 @@ class SystemTagRegistryTest(unittest.TestCase):
     def test_canonical_names(self):
         self.assertEqual(pst.CANONICAL_SYSTEM_TAGS, {
             "damaged": "파일손상", "ai_generated": "AI생성", "no_face_label": "인물라벨링금지",
-            "rrn": "주민번호"})
-        self.assertEqual(pst.SYSTEM_TAGS, ("파일손상", "AI생성", "인물라벨링금지", "주민번호"))
+            "rrn": "주민번호", "date_uncertain": "날짜미상"})
+        self.assertEqual(pst.SYSTEM_TAGS, ("파일손상", "AI생성", "인물라벨링금지", "주민번호", "날짜미상"))
 
     def test_aliases_normalize_to_canonical(self):
         cases = {
@@ -72,10 +74,20 @@ class SystemTagRegistryTest(unittest.TestCase):
             "얼굴라벨링금지": NOLABEL, "인물라벨링금지": NOLABEL,
             "파일 손상": DAMAGED, "파일손상": DAMAGED,
             "주민번호": RRN, "주민등록번호": RRN, " #주민 등록번호 ": RRN,
+            "날짜미정확": DATE_UNCERTAIN, "날짜 미정확": DATE_UNCERTAIN, "날짜추정": DATE_UNCERTAIN,
+            "추정 날짜": DATE_UNCERTAIN, "추정날짜": DATE_UNCERTAIN, "날짜 미상": DATE_UNCERTAIN,
+            " #날짜미정확 ": DATE_UNCERTAIN, "날짜 부정확": DATE_UNCERTAIN,
+            "날짜미상": DATE_UNCERTAIN,
         }
         for raw, expected in cases.items():
             self.assertEqual(pst.normalize_tag(raw), expected, raw)
             self.assertTrue(pst.is_system_tag(raw), raw)
+
+    def test_date_and_time_ai_tags_are_not_date_uncertain(self):
+        # AI 가 무수히 붙인 '날짜'·'시간' 같은 일반 태그는 날짜미상 이 아닙니다
+        for raw in ("날짜", "시간", "날짜 확인", "시간표"):
+            self.assertFalse(pst.is_system_tag(raw), raw)
+            self.assertEqual(pst.normalize_tag(raw), raw)
 
     def test_normal_tags_keep_old_lowercase_rule(self):
         self.assertEqual(pst.normalize_tag(" #여행  부산 "), "여행 부산")
@@ -273,6 +285,58 @@ class SystemTagDbTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_backfill_date_uncertain_tags_estimate_notes_idempotent(self):
+        noted = self.add_photo(media_type="video")
+        noted2 = self.add_photo(media_type="video")
+        user_kept = self.add_photo(tags=[(DATE_UNCERTAIN, "user")])
+        alias_row = self.add_photo(tags=[("날짜미정확", "ai")])
+        plain = self.add_photo()
+        conn = self.fresh()
+        try:
+            for p, note in (
+                (noted, "[추정 날짜] 폴더명 2304 = 2023년 4월로 추정해 2023-04-01로 설정 (정확한 촬영일 미상)"),
+                (noted2, "메모\n[추정 날짜] 동영상 수정 시각 추정 (2019-08-15 04:31 KST → 2019-08-15)"),
+                (user_kept, "[추정 날짜] 기존 사용자 태그"),
+                (alias_row, "[추정 날짜] 별칭으로 붙어 있던 태그"),
+            ):
+                conn.execute("INSERT INTO photo_flags (sha256, note) VALUES (?, ?)", (p["sha256"], note))
+            conn.commit()
+            # dry-run 은 아무것도 바꾸지 않습니다
+            dry = pst.backfill_date_uncertain(conn, dry_run=True)
+            self.assertTrue(dry["dry_run"])
+            self.assertEqual((dry["matched"], dry["newly_tagged"], dry["already_tagged"], dry["kept_user"]),
+                             (4, 2, 2, 1))
+            self.assertEqual(self.tags_of(noted["sha256"]), set())
+            stats = pst.backfill_date_uncertain(conn, dry_run=False)
+            conn.commit()
+            self.assertEqual((stats["matched"], stats["newly_tagged"], stats["already_tagged"], stats["kept_user"]),
+                             (4, 2, 2, 1))
+            self.assertEqual(self.tags_of(noted["sha256"]), {(DATE_UNCERTAIN, "system")})
+            self.assertEqual(self.tags_of(noted2["sha256"]), {(DATE_UNCERTAIN, "system")})
+            # 사람이 직접 붙인 '날짜미상' 은 user 그대로 둡니다
+            self.assertEqual(self.tags_of(user_kept["sha256"]), {(DATE_UNCERTAIN, "user")})
+            # 별칭 '날짜미정확' 행은 정식 이름 하나로 흡수됩니다
+            self.assertEqual(self.tags_of(alias_row["sha256"]), {(DATE_UNCERTAIN, "system")})
+            # '[추정 날짜]' 기록이 없는 사진은 건드리지 않습니다
+            self.assertEqual(self.tags_of(plain["sha256"]), set())
+            # 멱등
+            again = pst.backfill_date_uncertain(conn, dry_run=False)
+            conn.commit()
+            self.assertEqual((again["newly_tagged"], again["already_tagged"]), (0, 4))
+            # tag_date_uncertain: 별칭을 흡수하고, user 는 유지, 멱등
+            p3 = self.add_photo(tags=[("날짜미정확", "user"), ("고양이", "ai")])
+            res = pst.tag_date_uncertain(conn, p3["sha256"])
+            conn.commit()
+            self.assertFalse(res["added"])   # 별칭 행이 이미 있어 정식 이름으로 흡수만 합니다
+            self.assertTrue(res["tagged"])
+            self.assertEqual(self.tags_of(p3["sha256"]), {(DATE_UNCERTAIN, "user"), ("고양이", "ai")})
+            self.assertFalse(pst.tag_date_uncertain(conn, p3["sha256"])["added"])
+            p4 = self.add_photo()
+            self.assertTrue(pst.tag_date_uncertain(conn, p4["sha256"])["added"])
+            self.assertEqual(conn.execute("PRAGMA quick_check").fetchone()[0], "ok")
+        finally:
+            conn.close()
+
     def test_legacy_no_label_alias_still_blocks_face_labeling(self):
         p = self.add_photo(tags=[("라벨링금지", "user")], cluster_id=7)
         conn = self.fresh()
@@ -382,8 +446,9 @@ class SystemTagApiTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:300])
         data = resp.get_json()
         by_key = {it["key"]: it for it in data["system_tags"]}
-        self.assertEqual([it["tag"] for it in data["system_tags"]], [DAMAGED, AI, NOLABEL, RRN])
+        self.assertEqual([it["tag"] for it in data["system_tags"]], [DAMAGED, AI, NOLABEL, RRN, DATE_UNCERTAIN])
         self.assertEqual((by_key["rrn"]["on"], by_key["rrn"]["source"]), (False, None))
+        self.assertEqual((by_key["date_uncertain"]["on"], by_key["date_uncertain"]["source"]), (False, None))
         self.assertEqual((by_key["damaged"]["on"], by_key["damaged"]["source"]), (True, "system"))
         self.assertEqual((by_key["ai_generated"]["on"], by_key["ai_generated"]["source"]), (True, "ai"))
         # 예전 이름 '라벨링금지' 도 '인물라벨링금지' 가 켜진 것으로 봅니다
@@ -462,6 +527,23 @@ class SystemTagApiTest(unittest.TestCase):
         self.assertEqual(self.tags_of(p["sha256"]), set())
         self.assertFalse(resp.get_json()["system_tags"][2]["on"])
 
+    def test_admin_toggle_date_uncertain_normalizes_alias(self):
+        p = self.add_photo()
+        self.make_admin(True)
+        # 별칭 '날짜 미정확' 으로 켜도 정식 이름 '날짜미상' 하나로 저장됩니다
+        resp = self.call("post", f"/api/photos/{p['id']}/system-tag",
+                         json={"tag": "날짜 미정확", "enabled": True})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:300])
+        data = resp.get_json()
+        self.assertEqual((data["tag"], data["on"]), (DATE_UNCERTAIN, True))
+        self.assertEqual(self.tags_of(p["sha256"]), {(DATE_UNCERTAIN, "user")})
+        self.assertEqual({it["key"]: it["on"] for it in data["system_tags"]}["date_uncertain"], True)
+        # 끄기 (다른 별칭으로 불러도 정식 행이 지워집니다)
+        resp = self.call("post", f"/api/photos/{p['id']}/system-tag",
+                         json={"tag": "날짜추정", "enabled": False})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(self.tags_of(p["sha256"]), set())
+
     def test_notes_and_bulk_tags_normalize_aliases(self):
         p = self.add_photo(cluster_id=5)
         self.make_admin(True)
@@ -499,6 +581,10 @@ class SystemTagApiTest(unittest.TestCase):
         self.assertEqual(self.ids_in_list(tag=NOLABEL, per_page=100), {p_new["id"], p_old["id"]})
         self.assertEqual(self.ids_in_list(tag="ai생성", per_page=100), {p_ai["id"]})
         self.assertEqual(self.ids_in_list(tag=AI, per_page=100), {p_ai["id"]})
+        # 날짜미상: 정식 이름·별칭 어느 쪽으로 찾아도 같은 사진
+        p_date = self.add_photo(tags=[(DATE_UNCERTAIN, "system")], taken_at="2026-12-18T12:00:00")
+        self.assertEqual(self.ids_in_list(tag="날짜미정확", per_page=100), {p_date["id"]})
+        self.assertEqual(self.ids_in_list(tag=DATE_UNCERTAIN, per_page=100), {p_date["id"]})
 
 
 class SystemTagTemplateTest(unittest.TestCase):
@@ -521,9 +607,12 @@ class SystemTagTemplateTest(unittest.TestCase):
             self.assertIn(needle, apply_fn, needle)
         open_fn = _fn("openPhotoViewer")
         self.assertIn("photoErrorNoticeHtml(d) + photoSystemTagsHtml(d)", open_fn)
-        # 네 정식 이름과 테마 토큰(라이트·다크 공용 변수)을 씁니다
-        for name in (DAMAGED, AI, NOLABEL, RRN):
+        # 다섯 정식 이름과 테마 토큰(라이트·다크 공용 변수)을 씁니다
+        for name in (DAMAGED, AI, NOLABEL, RRN, DATE_UNCERTAIN):
             self.assertIn(name, TEMPLATE)
+        for key in ("damaged", "ai_generated", "no_face_label", "rrn", "date_uncertain"):
+            self.assertIn(key + ":", TEMPLATE)
+        self.assertIn('.system-tag-chip[data-tag="날짜미상"].is-on', TEMPLATE)
         for token in ("var(--danger-soft)", "var(--danger-border)", "var(--accent-soft)",
                       "var(--warning-soft)", "var(--warning-border)", "var(--text-muted)"):
             self.assertIn(token, TEMPLATE)
