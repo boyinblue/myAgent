@@ -36,6 +36,7 @@ from flask import Blueprint, Response, has_request_context, jsonify, make_respon
 import photo_ai
 import photo_burst
 import photo_faces as pf
+import photo_heic_pairs as heic_pairs
 import photo_share
 import photo_stt
 import photo_dedupe
@@ -121,7 +122,7 @@ HIDDEN_SQL = "EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AN
 # 살아 있는 파일 행이 하나라도 있는지 / 스캔에서 사라져 missing = 1 로 남은 파일 행이 있는지
 LIVE_FILE_SQL = "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"
 # 현재 활성 정리함(photo_trash)에 있어 되돌릴 수 있는 파일 행인지 (photo_files 행 별칭 f 기준).
-# 되돌리지 않았고(restored_at IS NULL) 완전히 지우지도 않은(purged_at IS NULL) 행만 — 정상 정리(manual·gif·duplicate·similar)로
+# 되돌리지 않았고(restored_at IS NULL) 완전히 지우지도 않은(purged_at IS NULL) 행만 — 정상 정리(manual·gif·duplicate·similar·heic)로
 # 휴지통(.photo_trash)에 옮긴 파일입니다. 완전 삭제(purged_at) 뒤에는 파일이 실제로 없어진 것이라 다시 missing(Disconnected)으로 봅니다.
 IN_ACTIVE_TRASH_SQL = (
     "EXISTS (SELECT 1 FROM photo_trash t WHERE t.photo_id = f.photo_id AND t.media_id = f.media_id"
@@ -1574,6 +1575,44 @@ def api_photo_similar():
             photos.sort(key=lambda it: it["id"] != best)  # 추천 사진을 맨 앞에
             out.append({"count": len(g), "best_id": best, "photos": photos})
         return jsonify({"total": len(groups), "page": page, "groups": out, "max_distance": max_distance})
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/heic-pairs")
+def api_photo_heic_pairs():
+    """📎 HEIC 와 거기서 변환된 JPG 의 짝 (관리자). ?kind=same|check &page= &per_page=
+    same 은 정리 후보, check 는 편집본 등 확인이 필요한 JPG (reasons). counts·bytes 는 kind 와 상관없는 전체 값입니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    kind = request.args.get("kind") or ""
+    if kind not in ("", "same", "check"):
+        return jsonify({"error": "kind 는 same 또는 check 입니다"}), 400
+    counts, sizes = {"same": 0, "check": 0}, {"same": 0, "check": 0}
+    page = max(1, request.args.get("page", 1, type=int))
+    per_page = min(100, max(1, request.args.get("per_page", 30, type=int)))
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"groups": [], "total": 0, "page": page, "counts": counts, "bytes": sizes})
+    try:
+        groups = []
+        for g in heic_pairs.find_pairs(conn, _visibility_clause()):
+            for j in g["jpgs"]:
+                counts[j["kind"]] += 1
+                sizes[j["kind"]] += j["size_bytes"] or 0
+            jpgs = [j for j in g["jpgs"] if not kind or j["kind"] == kind]
+            if jpgs:
+                groups.append((g["heic"], jpgs))
+        shown = groups[(page - 1) * per_page: page * per_page]
+        ids = [it["id"] for heic, jpgs in shown for it in (heic, *jpgs)]
+        rows = conn.execute(f"{SUMMARY_SELECT} WHERE p.id IN ({','.join('?' * len(ids))})", ids).fetchall() if ids else []
+        photos = {it["id"]: it for it in _photo_summaries(conn, rows, True, cfg=cfg)}
+        out = [{"heic": photos[heic["id"]],
+                "jpgs": [{"photo": photos[j["id"]], "kind": j["kind"], "reasons": j["reasons"]} for j in jpgs]}
+               for heic, jpgs in shown]
+        return jsonify({"groups": out, "total": len(groups), "page": page, "per_page": per_page,
+                        "counts": counts, "bytes": sizes})
     finally:
         conn.close()
 
@@ -3328,6 +3367,60 @@ def api_cleanup_similar():
         kept = {pid: (keep_id, keep_path[0] if keep_path else None) for pid in remove_ids}
         batch = pix.new_batch("similar")
         return _cleanup_result(pix.trash_files(conn, cfg, file_ids, "similar", batch, kept), batch)
+    finally:
+        conn.close()
+
+
+HEIC_CLEANUP_MAX = 200
+
+
+@bp.route("/api/photos/cleanup/heic-pairs", methods=["POST"])
+def api_cleanup_heic_pairs():
+    """HEIC 와 짝인 JPG 정리. body: {jpg_ids: [...]} — 짝은 서버가 다시 찾으므로 지금도 짝인 JPG 만 받습니다.
+    남길 HEIC 원본을 다시 읽어 색인 때와 내용(SHA-256)이 같은 것만 정리하고, JPG 에 직접 붙인 정보는 HEIC 로 복사합니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    raw = _json_object().get("jpg_ids")
+    if not isinstance(raw, list) or not raw or any(type(i) is not int for i in raw):
+        return jsonify({"error": "정리할 JPG 를 고르세요"}), 400
+    ids = sorted(set(raw))
+    if len(ids) > HEIC_CLEANUP_MAX:
+        return jsonify({"error": f"한 번에 {HEIC_CLEANUP_MAX}장까지 정리할 수 있습니다"}), 400
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        pairs = {j["id"]: (g["heic"], j) for g in heic_pairs.find_pairs(conn, _visibility_clause()) for j in g["jpgs"]}
+        outside = [i for i in ids if i not in pairs]
+        if outside:
+            return jsonify({"error": f"HEIC 와 짝이 아닌 사진이 있습니다. 새로고침한 뒤 다시 고르세요: {outside[:5]}"}), 409
+        intact = {}
+        for heic, _ in (pairs[i] for i in ids):
+            if heic["id"] not in intact:
+                path = _source_path(conn, cfg, heic["id"])
+                try:
+                    intact[heic["id"]] = path is not None and pix.sha256_file(path) == heic["sha256"]
+                except OSError:
+                    intact[heic["id"]] = False
+        ready = [i for i in ids if intact[pairs[i][0]["id"]]]
+        broken = [(pairs[i][1]["paths"][0], "남길 HEIC 원본을 확인할 수 없음") for i in ids if i not in ready]
+        batch, res = None, {"moved": 0, "skipped": []}
+        if ready:
+            marks = ",".join("?" * len(ready))
+            file_ids = [r[0] for r in conn.execute(
+                f"SELECT id FROM photo_files WHERE missing = 0 AND photo_id IN ({marks})", ready)]
+            kept = {i: (pairs[i][0]["id"], pairs[i][0]["paths"][0]) for i in ready}
+            batch = pix.new_batch("heic")
+            res = pix.trash_files(conn, cfg, file_ids, "heic", batch, kept)
+            moved = [r[0] for r in conn.execute("SELECT DISTINCT photo_id FROM photo_trash WHERE batch = ?", (batch,))]
+
+            def carry():
+                for i in moved:
+                    heic_pairs.carry_over(conn, *pairs[i], actor="관리자")
+
+            pix.with_db_retry(conn, carry, immediate=True, commit=True)
+        return _cleanup_result({"moved": res["moved"], "skipped": broken + res["skipped"]}, batch)
     finally:
         conn.close()
 

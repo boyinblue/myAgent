@@ -384,6 +384,19 @@
     .photo-trash-none { font-size: 12px; }
     .photo-trash-card.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
     .photo-trash-check { position: absolute; top: 10px; left: 10px; z-index: 1; width: 22px; height: 22px; margin: 0; accent-color: var(--accent-solid); cursor: pointer; }
+    .heic-pair-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 12px; }
+    .heic-pair-list .heic-pair { margin: 0; min-width: 0; }
+    .heic-pair-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .heic-pair-item { min-width: 0; padding: 5px; border: 2px solid var(--border); border-radius: 8px; }
+    .heic-pair-item.keep { border-color: var(--success-solid); }
+    .heic-pair-item.picked { border-color: var(--danger); }
+    .heic-pair-info { margin-top: 5px; font-size: 11px; line-height: 1.45; color: var(--text-muted); overflow-wrap: anywhere; }
+    .heic-pair-info b { color: var(--text); }
+    .heic-pair-why { margin-top: 4px; font-size: 12px; color: var(--danger); }
+    .heic-pair-keep, .heic-pair-pick { display: flex; align-items: center; gap: 6px; margin-top: 6px; min-height: 32px; font-size: 13px; }
+    .heic-pair-pick { cursor: pointer; }
+    .heic-pair-pick input { width: 18px; height: 18px; }
+    @media (max-width: 480px) { .heic-pair-list { grid-template-columns: minmax(0, 1fr); } }
     .photo-trash-grid { user-select: none; -webkit-user-select: none; }
     .photo-trash-select-bar { position: sticky; bottom: calc(12px + env(safe-area-inset-bottom)); z-index: 5; display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px; width: fit-content; max-width: 100%; margin: 12px auto 0; padding: 8px 14px; box-sizing: border-box; border: 1px solid var(--border-strong); border-radius: 12px; background: var(--bg-surface); box-shadow: 0 4px 16px rgba(0,0,0,0.25); font-size: 13px; }
     .photo-trash-select-bar[hidden] { display: none; }
@@ -4917,6 +4930,7 @@
                 <div class="photo-modes">
                   <button type="button" class="photo-mode" data-mode="duplicates" onclick="setPhotoMode('duplicates')">👯 같은 사진 정리</button>
                   <button type="button" class="photo-mode" data-mode="similar" onclick="setPhotoMode('similar')">🪞 비슷한 사진 정리</button>
+                  <button type="button" class="photo-mode" data-mode="heic" onclick="setPhotoMode('heic')" title="같은 순간에 찍은 HEIC 원본과 JPG 변환본을 나란히 보고 JPG 를 정리합니다">📎 HEIC·JPG 짝</button>
                   <button type="button" class="photo-mode" data-mode="burst" onclick="setPhotoMode('burst')" title="이어서 찍은 비슷한 사진을 움직이는 GIF 한 개로 만듭니다">🎞 연속 사진 → GIF</button>
                   <button type="button" class="photo-mode" data-mode="trash" id="photoManageTrashBtn" style="display:none;" onclick="setPhotoMode('trash')">🗑 휴지통</button>
                   <button type="button" class="photo-mode" data-mode="sensitive" id="photoManageSensitiveModeBtn" onclick="openSensitiveManageMode()" title="민감 사진만 모아 봅니다 (관리자)">🔒 민감 사진</button>
@@ -9379,8 +9393,8 @@
   const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], items: {}, total: 0, rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, personTag: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null, viewerFaces: null, viewerTagSources: {}, liked: {}, disliked: {}, enhance: null, enhanceMode: 'auto', showHidden: false, dayLinkDates: null, dayMonth: '', perRow: 0, viewerVoice: null, autoplayOnOpen: false, viewerEdit: null, viewerShowOriginal: false };
 
   // 사진은 두 곳에 그립니다. 사진 탭(#tab-photos)은 보기(전체·하루씩·폴더·태그·지도),
-  // 설정 탭의 🛠 사진 관리 카드(#settingsPhotoManageGroup)는 정리(같은 사진·비슷한 사진·휴지통)와 민감 사진만 보기. 지금 보이는 쪽에만 그립니다
-  const PHOTO_MANAGE_MODES = ['duplicates', 'similar', 'burst', 'trash', 'sensitive'];
+  // 설정 탭의 🛠 사진 관리 카드(#settingsPhotoManageGroup)는 정리(같은 사진·비슷한 사진·HEIC·JPG 짝·휴지통)와 민감 사진만 보기. 지금 보이는 쪽에만 그립니다
+  const PHOTO_MANAGE_MODES = ['duplicates', 'similar', 'heic', 'burst', 'trash', 'sensitive'];
   // 🛠 사진 관리 카드는 설정 탭(#tab-settings) 안에 있고, 관리자에게만 HTML 이 있습니다 (일반 사용자는 null → false)
   function onPhotoSettingsTab() { const el = document.getElementById('tab-settings'); return !!el && el.classList.contains('active'); }
   function onPhotoManagePage() { return onPhotoSettingsTab() && PHOTO_MANAGE_MODES.includes(photoState.mode); }
@@ -10730,6 +10744,18 @@
         html = data.groups.map(similarGroupHtml).join('');
         results.insertAdjacentHTML('beforeend', html);
         hasMore = photoState.page * 15 < data.total;
+      } else if (photoState.mode === 'heic') {
+        const data = await readApiJson(await fetch(`/api/photos/heic-pairs?kind=${heicPairs.kind}&page=${photoState.page}&per_page=30`));
+        if (photoState.reloadPending) return;
+        if (!data.groups) {
+          if (reset) results.innerHTML = `<p style="color:var(--danger);">${escapeHtml(data.error || 'HEIC·JPG 짝을 불러오지 못했습니다')}</p>`;
+          return;
+        }
+        data.groups.forEach((g) => [g.heic, ...g.jpgs.map((j) => j.photo)].forEach((p) => { photoState.items[p.id] = p; photoState.rot[p.id] = p.rotation || 0; }));
+        if (reset) { heicPairs.selected.clear(); results.innerHTML = heicPairsHeadHtml(data); }
+        document.getElementById('heicPairList').insertAdjacentHTML('beforeend', data.groups.map(heicPairHtml).join(''));
+        updateHeicSelection();
+        hasMore = photoState.page * data.per_page < data.total;
       } else if (photoState.mode === 'burst') {
         url = `/api/photos/bursts?${photoParams({ page: photoState.page, per_page: 15 })}`;
         const data = await readApiJson(await fetch(url));
@@ -13943,7 +13969,7 @@
     const gone = (on && !photoSensitiveOn()) || (photoState.mode === 'sensitive' && !on);
     if (gone) {
       closePhotoOverlays();
-      if (['duplicates', 'similar', 'burst'].includes(photoState.mode)) reloadPhotos();   // 묶음 장수·정리 버튼이 어긋나지 않게 다시 그립니다
+      if (['duplicates', 'similar', 'heic', 'burst'].includes(photoState.mode)) reloadPhotos();   // 묶음 장수·정리 버튼이 어긋나지 않게 다시 그립니다
       else {
         cells.forEach((c) => c.remove());
         forgetRemovedPhotoSelection(id);   // 사라진 사진이 선택에 남아 하단 선택 메뉴 막대가 떠 있지 않게
@@ -14017,7 +14043,7 @@
       cells.forEach((c) => c.remove());
       forgetRemovedPhotoSelection(id);
       if (!onDay && (photoState.mode === 'all' || photoState.mode === 'sensitive')) bumpPhotoTotal(-1);
-      if (['duplicates', 'similar', 'burst'].includes(photoState.mode)) { if (!onDay) reloadPhotos(); }
+      if (['duplicates', 'similar', 'heic', 'burst'].includes(photoState.mode)) { if (!onDay) reloadPhotos(); }
       if (document.getElementById('photoViewer').style.display !== 'none') closePhotoViewer();
       if (onDay) { loadDayHiddenStatus(); renderDayPhotos(true); }
       return;
@@ -14594,6 +14620,84 @@
   function setSimilarKeep(gi, id) {
     photoState.groups[gi].keep = id;
     markSimilarKeep(gi);
+  }
+
+  // ---- 📎 HEIC·JPG 짝 (관리자): HEIC 원본은 남기고 고른 JPG 만 휴지통으로 옮깁니다
+  const heicPairs = { kind: 'same', selected: new Set(), busy: false };
+
+  function heicPairsHeadHtml(d) {
+    const tab = (kind, label) => `<button type="button" class="photo-mode${heicPairs.kind === kind ? ' active' : ''}" onclick="setHeicKind('${kind}')">${label}</button>`;
+    return `<div class="photo-modes">${tab('same', `✅ 정리해도 되는 JPG ${d.counts.same.toLocaleString()}장 (${Math.round(d.bytes.same / 1e6).toLocaleString()}MB)`)}${tab('check', `⚠️ 확인 필요 ${d.counts.check.toLocaleString()}장`)}</div>
+      <p class="photo-cleanup-note">같은 아이폰으로 같은 순간(소수점 이하 초까지)에 찍힌 HEIC 와 JPG 입니다. ${heicPairs.kind === 'same'
+        ? '이미지도 같아서 JPG 를 정리해도 HEIC 원본이 남습니다.' : '편집본이거나 JPG 에만 있는 정보가 있습니다. 이유를 확인하고 고르세요.'}
+        정리할 JPG 를 체크하세요. JPG 에 붙인 설명·태그·좋아요는 HEIC 로 옮겨지고, JPG 는 휴지통에서 되돌릴 수 있습니다.</p>
+      ${d.total ? '' : '<p style="color:var(--text-muted);">해당하는 짝이 없습니다.</p>'}
+      <div id="heicPairList" class="heic-pair-list"></div>
+      <div class="photo-trash-select-bar"${d.total ? '' : ' hidden'}><b id="heicSelectCount" aria-live="polite"></b>
+        <button type="button" onclick="selectAllHeicPairs()">☑ 보이는 JPG 모두 선택</button>
+        <button type="button" onclick="clearHeicSelection()">선택 해제</button>
+        <button type="button" class="danger" id="heicCleanupBtn" onclick="cleanupHeicPairs()">🗑 고른 JPG 휴지통으로</button></div>`;
+  }
+
+  function heicPairHtml(g) {
+    const info = (p, kind) => {
+      const path = (p.path || '').replace(/^[^:]*:/, '');
+      return `<div class="heic-pair-info"><b>${kind}</b> ${escapeHtml(p.file_name || '')}<br>${p.width}×${p.height} · ${(p.size_bytes / 1e6).toFixed(1)}MB<br>${escapeHtml(path.slice(0, path.lastIndexOf('/')))}</div>`;
+    };
+    const jpgs = g.jpgs.map((j) => `<div class="heic-pair-item">${photoCell(j.photo)}${info(j.photo, 'JPG')}
+      ${j.reasons.map((r) => `<div class="heic-pair-why">⚠️ ${escapeHtml(r)}</div>`).join('')}
+      <label class="heic-pair-pick"><input type="checkbox" value="${Number(j.photo.id)}" onchange="toggleHeicPick(this)"> 이 JPG 정리</label></div>`).join('');
+    return `<div class="photo-group heic-pair"><h4>${escapeHtml((g.heic.taken_at || '').replace('T', ' ').slice(0, 19))}${g.heic.camera ? ` · ${escapeHtml(g.heic.camera)}` : ''}</h4>
+      <div class="heic-pair-row"><div class="heic-pair-item keep">${photoCell(g.heic)}${info(g.heic, 'HEIC')}<div class="heic-pair-keep">📌 남김</div></div>${jpgs}</div></div>`;
+  }
+
+  function setHeicKind(kind) { if (heicPairs.busy) return; heicPairs.kind = kind; reloadPhotos(); }
+
+  function toggleHeicPick(box) {
+    if (box.checked) heicPairs.selected.add(Number(box.value)); else heicPairs.selected.delete(Number(box.value));
+    updateHeicSelection();
+  }
+
+  function updateHeicSelection() {
+    document.querySelectorAll('#heicPairList .heic-pair-pick input').forEach((b) => {
+      b.checked = heicPairs.selected.has(Number(b.value));
+      b.closest('.heic-pair-item').classList.toggle('picked', b.checked);
+    });
+    const n = heicPairs.selected.size;
+    const count = document.getElementById('heicSelectCount');
+    if (count) count.textContent = `JPG ${n.toLocaleString()}장 선택`;
+    const btn = document.getElementById('heicCleanupBtn');
+    if (btn) btn.disabled = !n || heicPairs.busy;
+  }
+
+  function selectAllHeicPairs() {
+    document.querySelectorAll('#heicPairList .heic-pair-pick input').forEach((b) => heicPairs.selected.add(Number(b.value)));
+    updateHeicSelection();
+  }
+
+  function clearHeicSelection() { heicPairs.selected.clear(); updateHeicSelection(); }
+
+  async function cleanupHeicPairs() {
+    const ids = [...heicPairs.selected];
+    if (!ids.length || heicPairs.busy) return;
+    const warn = heicPairs.kind === 'check' ? '\n⚠️ 편집본처럼 HEIC 와 다른 사진이 있을 수 있습니다.' : '';
+    if (!confirm(`고른 JPG ${ids.length.toLocaleString()}장을 휴지통으로 옮길까요?\nHEIC 원본은 그대로 두고, 휴지통에서 되돌릴 수 있습니다.${warn}`)) return;
+    heicPairs.busy = true;
+    updateHeicSelection();
+    const total = { moved: 0, skipped: [] };
+    let error = '';
+    try {
+      for (let i = 0; i < ids.length; i += 100) {
+        const data = await postJson('/api/photos/cleanup/heic-pairs', { jpg_ids: ids.slice(i, i + 100) });
+        total.moved += data.moved;
+        total.skipped.push(...(data.skipped || []));
+      }
+    } catch (e) {
+      error = `\n\n❌ ${e && e.message ? e.message : e}`;
+    }
+    heicPairs.busy = false;
+    alert(cleanupSummary(total, '휴지통으로 옮겼습니다') + error);
+    if (photoState.mode === 'heic') reloadPhotos();
   }
 
   // ---- 🎞 연속 사진 → GIF (관리자)
@@ -15364,7 +15468,7 @@
   }
 
   // ---- 🗑 휴지통 (관리자): 파일 보기(썸네일·크게 보기·재생·한 장씩 되돌리기)와 묶음 보기
-  const TRASH_REASONS = { similar: '비슷한 사진', duplicate: '같은 사진', gif: '연속 사진 GIF', manual: '직접 삭제' };
+  const TRASH_REASONS = { similar: '비슷한 사진', heic: 'HEIC 와 짝인 JPG', duplicate: '같은 사진', gif: '연속 사진 GIF', manual: '직접 삭제' };
   const photoTrash = { view: 'files', kind: '', match: '', selected: new Set(), anchor: null, batch: '', items: [], total: 0, next: null, batches: [], token: 0, index: -1, playToken: 0 };
 
   function trashTime(iso) {
