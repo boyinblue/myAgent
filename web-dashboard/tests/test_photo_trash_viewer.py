@@ -289,6 +289,65 @@ class PhotoTrashViewerTest(unittest.TestCase):
         self.assertEqual(self.purge({"cutoff": plan["cutoff"], "max_id": plan["max_id"]}).status_code, 403)
         self.assertTrue(self.trash_file(tid).is_file())
 
+    def photo(self, trash_id):
+        return self.conn.execute("SELECT p.id FROM photos p JOIN photo_trash t ON t.sha256 = p.sha256 WHERE t.id = ?", (trash_id,)).fetchone()[0]
+
+    def live(self, photo_id, rel):
+        self.conn.execute("INSERT INTO photo_files (photo_id, media_id, rel_path, file_name, size_bytes, missing) VALUES (?, 1, ?, 'x', 1, 0)",
+                          (photo_id, rel))
+        self.conn.commit()
+
+    def test_copy_and_similar_marks_and_filters(self):
+        copied, by_hash, by_kept, gif, gone, plain = self.add(*(f"a/{i}.jpg" for i in range(6)))
+        other = self.conn.execute("INSERT INTO photos (sha256, media_type) VALUES ('other', 'image')").lastrowid
+        dead = self.conn.execute("INSERT INTO photos (sha256, media_type) VALUES ('dead', 'image')").lastrowid
+        self.live(other, "live/o.jpg")
+        self.live(self.photo(copied), "live/c.jpg")
+        self.conn.execute("INSERT INTO photo_similar_pairs VALUES (?, ?, 3)", (self.photo(by_hash), other))
+        self.conn.execute("INSERT INTO photo_similar_pairs VALUES (?, ?, 1)", (self.photo(gone), dead))   # 살아 있지 않은 사진
+        self.conn.execute("UPDATE photo_trash SET kept_photo_id = ?, reason = 'similar' WHERE id = ?", (other, by_kept))
+        self.conn.execute("UPDATE photo_trash SET kept_photo_id = ?, reason = 'gif' WHERE id = ?", (other, gif))
+        self.conn.execute("DELETE FROM photo_files WHERE photo_id = ?", (self.photo(by_kept),))
+        self.conn.execute("DELETE FROM photos WHERE id = ?", (self.photo(by_kept),))   # 사진 기록이 지워져도 남긴 사진으로 판단
+        self.conn.execute("UPDATE photos SET phash = '0' WHERE id = ?", (self.photo(plain),))
+        self.conn.commit()
+        items = {i["id"]: i for i in self.get("/files").get_json()["items"]}
+        self.assertEqual((items[copied]["copy"], items[copied]["copy_path"], items[copied]["similar_id"]), (True, "live/c.jpg", None))
+        self.assertEqual([items[i]["similar_id"] for i in (by_hash, by_kept, gif, gone, plain)], [other, other, None, None, None])
+        self.assertEqual([items[i]["similar_known"] for i in (by_kept, gone, plain)], [True, False, True])
+        for match, want in (("copy", {copied}), ("similar", {by_hash, by_kept}), ("none", {gif, gone, plain})):
+            self.assertEqual({i["id"] for i in self.get(f"/files?match={match}").get_json()["items"]}, want, match)
+            self.assertEqual(self.get(f"/files?match={match}").get_json()["total"], len(want))
+            self.assertEqual(set(self.get(f"/ids?match={match}").get_json()["ids"]), want, match)
+        plan = self.plan()
+        self.assertEqual((plan["count"], plan["no_copy"], plan["unique"]), (6, 5, 3))
+
+    def test_purge_selected_only(self):
+        a, b, c = self.add("a/1.jpg", "a/2.jpg", "a/3.jpg")
+        plan = self.purge({"ids": [a, b], "dry_run": True}).get_json()
+        self.assertEqual((plan["count"], plan["unique"]), (2, 2))
+        self.assertTrue(self.trash_file(a).is_file())
+        self.restore({"ids": [b]})
+        self.assertEqual(self.purge({"ids": [a, b]}).get_json()["purged"], 1)
+        self.assertFalse(self.trash_file(a).exists())
+        self.assertTrue((self.root / "a/2.jpg").is_file())
+        self.assertTrue(self.trash_file(c).is_file())
+        for body in ({"ids": []}, {"ids": ["1"]}, {"ids": [True]}, {"ids": 1}, {"ids": [c], "cutoff": "x"},
+                     {"ids": [c], "max_id": 9}, {"ids": [c], "dry_run": "true"}, {"dry_run": True}):
+            self.assertEqual(self.purge(body).status_code, 400, body)
+        self.assertTrue(self.trash_file(c).is_file())
+
+    def test_select_all_leaves_out_locked_sensitive(self):
+        plain, = self.add("a/1.jpg")
+        secret, = self.add("a/s.jpg", batch="20261221-010203-manual", sensitive=True)
+        self.live(self.photo(secret), "live/secret-copy.jpg")
+        self.assertEqual(self.get("/ids").get_json(), {"ids": [plain], "locked": 1})
+        self.assertEqual(self.get("/ids?show_sensitive=1").get_json(), {"ids": [secret, plain], "locked": 0})
+        self.assertNotIn("secret-copy", self.get("/files").get_data(as_text=True))
+        self.set_admin(False)
+        self.assertEqual(self.get("/ids").status_code, 403)
+        self.assertEqual(self.purge({"ids": [plain]}).status_code, 403)
+
 
 if __name__ == "__main__":
     unittest.main()

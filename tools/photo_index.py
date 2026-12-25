@@ -5199,40 +5199,63 @@ def cmd_trash(conn):
         print(f"- {r['batch']}: {r['n']}개 {(r['bytes'] or 0) / 1e6:.1f}MB (되돌림 {r['restored']}, 완전 삭제 {r['purged']})")
 
 
-def trash_purge_plan(conn, cfg, days):
-    """정리한 지 days 일이 지난(0 이면 전부) 정리함 파일을 완전히 지우면 어떻게 되는지. 아무것도 바꾸지 않습니다.
+# 정리함 파일(t)과 그 사진 기록(p, 없을 수 있음)에 대한 판정. LEFT JOIN photos p ON p.sha256 = t.sha256 와 함께 씁니다
+# 사본: 같은 내용(sha256)의 파일이 사진 목록에 살아 있음 (그중 한 경로, 없으면 NULL)
+TRASH_COPY_SQL = "(SELECT cf.rel_path FROM photo_files cf WHERE cf.photo_id = p.id AND cf.missing = 0 ORDER BY cf.id LIMIT 1)"
+# 유사: 살아 있는 비슷한 사진의 id (없으면 NULL). 정리할 때 대신 남긴 사진이 먼저이고, 없으면 pHash 가 가장 가까운 사진.
+# GIF 로 묶은 파일의 kept_photo_id 는 새로 만든 GIF 라서 비슷한 사진으로 치지 않습니다
+TRASH_SIMILAR_SQL = """COALESCE(
+    (SELECT k.id FROM photos k WHERE t.reason != 'gif' AND k.id = t.kept_photo_id AND k.sha256 != t.sha256
+        AND EXISTS (SELECT 1 FROM photo_files kf WHERE kf.photo_id = k.id AND kf.missing = 0)),
+    (SELECT s.o FROM (SELECT b AS o, distance FROM photo_similar_pairs WHERE a = p.id
+                      UNION ALL SELECT a, distance FROM photo_similar_pairs WHERE b = p.id) s
+        WHERE EXISTS (SELECT 1 FROM photo_files sf WHERE sf.photo_id = s.o AND sf.missing = 0)
+        ORDER BY s.distance, s.o LIMIT 1))"""
+
+
+def trash_purge_plan(conn, cfg, days=0, ids=None):
+    """정리함 파일을 완전히 지우면 어떻게 되는지. 아무것도 바꾸지 않습니다.
+    ids 를 주면 그 파일만, 아니면 정리한 지 days 일이 지난 파일(0 이면 전부)이 대상입니다.
 
     count·bytes 는 연결된 매체에서 지울 파일, disconnected 는 매체가 빠져 건너뛸 파일,
-    no_copy 는 같은 내용(sha256)의 사본이 사진 목록에 남아 있지 않은 파일 수입니다.
+    no_copy 는 같은 내용(sha256)의 사본이 사진 목록에 없는 파일, unique 는 그중 비슷한 사진도 찾지 못한 파일 수입니다.
     cutoff·max_id 를 purge_trash 에 그대로 주면 확인한 뒤에 새로 버린 파일은 지우지 않습니다."""
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+    if ids is None:
+        where, params = "t.moved_at <= ?", [cutoff]
+    else:
+        where, params = f"t.id IN ({','.join('?' * len(ids))})", list(ids)
     rows = conn.execute(
-        """SELECT t.id, t.media_id, t.size_bytes, NOT EXISTS (
-                      SELECT 1 FROM photos p JOIN photo_files f ON f.photo_id = p.id AND f.missing = 0
-                      WHERE p.sha256 = t.sha256) AS no_copy
-           FROM photo_trash t WHERE t.restored_at IS NULL AND t.purged_at IS NULL AND t.moved_at <= ?""", (cutoff,)).fetchall()
+        f"""SELECT t.id, t.media_id, t.size_bytes, {TRASH_COPY_SQL} IS NULL AS no_copy, {TRASH_SIMILAR_SQL} IS NULL AS no_similar
+            FROM photo_trash t LEFT JOIN photos p ON p.sha256 = t.sha256
+            WHERE t.restored_at IS NULL AND t.purged_at IS NULL AND {where}""", params).fetchall()
     roots = _media_roots(conn, cfg, [r["media_id"] for r in rows])
     ready = [r for r in rows if roots.get(r["media_id"]) is not None]
     return {"count": len(ready), "bytes": sum(r["size_bytes"] or 0 for r in ready),
-            "no_copy": sum(r["no_copy"] for r in ready), "disconnected": len(rows) - len(ready),
+            "no_copy": sum(r["no_copy"] for r in ready),
+            "unique": sum(r["no_copy"] and r["no_similar"] for r in ready),
+            "disconnected": len(rows) - len(ready),
             "cutoff": cutoff, "max_id": max((r["id"] for r in rows), default=0)}
 
 
-def purge_trash(conn, cfg, cutoff, max_id, chunk=100):
-    """cutoff 까지 버린 정리함 파일(id <= max_id)을 완전히 지웁니다 (되돌릴 수 없음).
+def purge_trash(conn, cfg, cutoff=None, max_id=None, ids=None, chunk=100):
+    """정리함 파일을 완전히 지웁니다 (되돌릴 수 없음). ids 를 주면 그 파일만, 아니면 cutoff 까지 버린 파일(id <= max_id).
 
     정리함 기록은 purged_at 을 적어 남기므로 지운 사진의 재업로드 차단은 이어집니다. 연결 안 된 매체의 파일과
     지우지 못한 파일은 정리함에 그대로 둡니다. 반환: {"purged", "bytes", "disconnected", "failed": [(경로, 사유)]}"""
     active = "restored_at IS NULL AND purged_at IS NULL"
-    rows = conn.execute(f"SELECT id, media_id, batch FROM photo_trash WHERE {active} AND moved_at <= ? AND id <= ? ORDER BY id",
-                        (cutoff, max_id)).fetchall()
+    if ids is None:
+        where, params = "moved_at <= ? AND id <= ?", [cutoff, max_id]
+    else:
+        where, params = f"id IN ({','.join('?' * len(ids))})", list(ids)
+    rows = conn.execute(f"SELECT id, media_id, batch FROM photo_trash WHERE {active} AND {where} ORDER BY id", params).fetchall()
     roots = _media_roots(conn, cfg, [r["media_id"] for r in rows])
     ready = [r for r in rows if roots.get(r["media_id"]) is not None]
     purged, size, failed = 0, 0, []
     for i in range(0, len(ready), chunk):
-        ids = [r["id"] for r in ready[i:i + chunk]]
+        part = [r["id"] for r in ready[i:i + chunk]]
 
-        def purge_chunk(ids=ids):
+        def purge_chunk(ids=part):
             done, done_bytes, errors = 0, 0, []
             # 그 사이 되돌린 파일은 빠지도록 쓰기 잠금을 잡고 다시 읽습니다
             for r in conn.execute(f"SELECT * FROM photo_trash WHERE {active} AND id IN ({','.join('?' * len(ids))})", ids).fetchall():

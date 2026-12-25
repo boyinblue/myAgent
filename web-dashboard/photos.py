@@ -3361,22 +3361,24 @@ TRASH_VIDEO_SQL = ("COALESCE(p.media_type = 'video', " + " OR ".join(
 TRASH_SELECT_SQL = f"""
     SELECT t.id, t.batch, t.reason, t.sha256, t.media_id, t.rel_path, t.trash_rel_path, t.size_bytes, t.moved_at,
            m.name AS name, p.taken_at, p.duration, p.video_codec, p.mime_type,
-           {TRASH_VIDEO_SQL} AS is_video,
+           {TRASH_VIDEO_SQL} AS is_video, {pix.TRASH_COPY_SQL} AS copy_path, {pix.TRASH_SIMILAR_SQL} AS similar_id,
+           p.phash IS NOT NULL AS similar_known,
            COALESCE(fl.sensitive, 0) AS sensitive, COALESCE(fl.hidden, 0) AS hidden, COALESCE(fl.rotation, 0) AS rotation
     FROM photo_trash t JOIN media m ON m.id = t.media_id
     LEFT JOIN photos p ON p.sha256 = t.sha256
     LEFT JOIN photo_flags fl ON fl.sha256 = t.sha256
     WHERE t.restored_at IS NULL AND t.purged_at IS NULL"""
 TRASH_PAGE_MAX = 200
+TRASH_PURGE_MAX_IDS = 20000
+TRASH_MATCH_SQL = {
+    "copy": f"{pix.TRASH_COPY_SQL} IS NOT NULL",
+    "similar": f"{pix.TRASH_SIMILAR_SQL} IS NOT NULL",
+    "none": f"{pix.TRASH_COPY_SQL} IS NULL AND {pix.TRASH_SIMILAR_SQL} IS NULL",
+}
 
 
-@bp.route("/api/photos/trash/files")
-def api_photo_trash_files():
-    """정리함에 있는 파일 목록 (최근에 버린 것부터). ?kind=image|video &batch= &before=<이전 응답의 next> &limit=
-    민감 사진은 '민감 사진 보기'(show_sensitive=1)를 켜지 않으면 이름 없이 locked 로만 알려 줍니다."""
-    denied = _require_admin()
-    if denied:
-        return denied
+def _trash_filter():
+    """?batch= &kind=image|video &match=copy|similar|none → (추가 WHERE, 값)"""
     where, params = "", []
     if request.args.get("batch"):
         where += " AND t.batch = ?"
@@ -3384,6 +3386,22 @@ def api_photo_trash_files():
     kind = request.args.get("kind")
     if kind in ("image", "video"):
         where += f" AND {'' if kind == 'video' else 'NOT '}({TRASH_VIDEO_SQL})"
+    match = TRASH_MATCH_SQL.get(request.args.get("match"))
+    if match:
+        where += f" AND {match}"
+    return where, params
+
+
+@bp.route("/api/photos/trash/files")
+def api_photo_trash_files():
+    """정리함에 있는 파일 목록 (최근에 버린 것부터). ?kind=image|video &match=copy|similar|none &batch= &before=<이전 응답의 next> &limit=
+    copy 는 사진 목록에 같은 내용의 사본이 있는지, similar_id 는 비슷한 사진(없으면 null),
+    similar_known=false 는 비교할 정보(pHash)가 없어 비슷한 사진이 있는지 모른다는 뜻입니다.
+    민감 사진은 '민감 사진 보기'(show_sensitive=1)를 켜지 않으면 이름 없이 locked 로만 알려 줍니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    where, params = _trash_filter()
     limit = max(1, min(request.args.get("limit", 60, type=int), TRASH_PAGE_MAX))
     before = request.args.get("before", type=int)
     conn, cfg = _db()
@@ -3400,13 +3418,36 @@ def api_photo_trash_files():
         for r in rows:
             locked = bool(r["sensitive"]) and not show_sensitive
             item = {"id": r["id"], "batch": r["batch"], "reason": r["reason"], "moved_at": r["moved_at"],
-                    "size_bytes": r["size_bytes"], "media_type": "video" if r["is_video"] else "image", "locked": locked}
+                    "size_bytes": r["size_bytes"], "media_type": "video" if r["is_video"] else "image", "locked": locked,
+                    "copy": r["copy_path"] is not None, "similar_id": r["similar_id"],
+                    "similar_known": bool(r["similar_known"]) or r["similar_id"] is not None}
             if not locked:
                 item.update(name=r["rel_path"].rsplit("/", 1)[-1], rel_path=r["rel_path"], media=r["name"],
                             taken_at=r["taken_at"], duration=r["duration"], video_codec=r["video_codec"],
+                            copy_path=r["copy_path"],
                             rotation=r["rotation"], connected=_media_root(cfg, r) is not None)
             items.append(item)
         return jsonify({"items": items, "total": total, "next": rows[-1]["id"] if more else None})
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/trash/ids")
+def api_photo_trash_ids():
+    """지금 필터에 맞는 정리함 파일 id 전부 ('모두 선택'용). 필터는 /trash/files 와 같습니다.
+    민감 사진 보기가 꺼져 있으면 내용을 볼 수 없는 민감 사진은 빼고 그 수를 locked 로 알려 줍니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    where, params = _trash_filter()
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"ids": [], "locked": 0})
+    try:
+        rows = conn.execute(f"{TRASH_SELECT_SQL}{where} ORDER BY t.id DESC", params).fetchall()
+        show = _show_sensitive()
+        ids = [r["id"] for r in rows if show or not r["sensitive"]]
+        return jsonify({"ids": ids, "locked": len(rows) - len(ids)})
     finally:
         conn.close()
 
@@ -3543,7 +3584,8 @@ def api_photo_trash_restore():
 def api_photo_trash_purge():
     """휴지통 비우기 (되돌릴 수 없음).
     GET ?days=N: 버린 지 N일 지난 파일(0 = 전부)의 개수·크기와 cutoff·max_id. 아무것도 지우지 않습니다.
-    POST {cutoff, max_id}: GET 에서 받은 값 그대로. 확인한 뒤에 새로 버린 파일은 지우지 않습니다."""
+    POST {cutoff, max_id}: GET 에서 받은 값 그대로. 확인한 뒤에 새로 버린 파일은 지우지 않습니다.
+    POST {ids}: 고른 파일만. {ids, dry_run: true} 는 지우지 않고 GET 과 같은 응답을 줍니다."""
     denied = _require_admin()
     if denied:
         return denied
@@ -3553,8 +3595,15 @@ def api_photo_trash_purge():
             return jsonify({"error": "days 는 0~3650 이어야 합니다"}), 400
     else:
         body = _json_object()
+        ids, dry_run = body.get("ids"), body.get("dry_run", False)
         cutoff, max_id = body.get("cutoff"), body.get("max_id")
-        if type(max_id) is not int or max_id <= 0 or not isinstance(cutoff, str) or not re.fullmatch(
+        if type(dry_run) is not bool or (dry_run and ids is None):
+            return jsonify({"error": "dry_run 은 ids 와 함께 true/false 로 보내야 합니다"}), 400
+        if ids is not None:
+            if (cutoff is not None or max_id is not None or not isinstance(ids, list)
+                    or not 0 < len(ids) <= TRASH_PURGE_MAX_IDS or not all(type(i) is int for i in ids)):
+                return jsonify({"error": f"ids 는 정리함 파일 id 목록(최대 {TRASH_PURGE_MAX_IDS}개)이어야 합니다"}), 400
+        elif type(max_id) is not int or max_id <= 0 or not isinstance(cutoff, str) or not re.fullmatch(
                 r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00", cutoff):
             return jsonify({"error": "cutoff, max_id 가 필요합니다"}), 400
     conn, cfg = _db()
@@ -3563,7 +3612,9 @@ def api_photo_trash_purge():
     try:
         if request.method == "GET":
             return jsonify(pix.trash_purge_plan(conn, cfg, days))
-        res = pix.purge_trash(conn, cfg, cutoff, max_id)
+        if dry_run:
+            return jsonify(pix.trash_purge_plan(conn, cfg, ids=ids))
+        res = pix.purge_trash(conn, cfg, cutoff, max_id, ids=ids)
         _invalidate_caches()
         return jsonify({"success": True, "purged": res["purged"], "bytes": res["bytes"],
                         "disconnected": res["disconnected"], "failed": len(res["failed"])})

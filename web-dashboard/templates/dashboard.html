@@ -377,11 +377,17 @@
     .photo-trash-count { margin-left: auto; font-size: 12px; color: var(--text-muted); }
     .photo-trash-more { display: block; margin: 14px auto; padding: 8px 22px; }
     .photo-trash-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
-    .photo-trash-card { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 6px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-surface); }
+    .photo-trash-card { position: relative; display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 6px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-surface); }
     .photo-trash-thumb { position: relative; width: 100%; aspect-ratio: 1; padding: 0; border: none; border-radius: 6px; overflow: hidden; background: var(--bg-inset); color: var(--text-muted); cursor: zoom-in; }
     .photo-trash-thumb:disabled { cursor: default; }
     .photo-trash-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
     .photo-trash-none { font-size: 12px; }
+    .photo-trash-card.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+    .photo-trash-check { position: absolute; top: 10px; left: 10px; z-index: 1; width: 22px; height: 22px; margin: 0; accent-color: var(--accent-solid); cursor: pointer; }
+    .photo-trash-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+    .photo-trash-tag { padding: 2px 7px; font-size: 11px; font-family: inherit; line-height: 1.4; border: 1px solid var(--border-strong); border-radius: 999px; background: var(--bg-inset); color: var(--text-muted); }
+    .photo-trash-tag.copy { border-color: #16a34a; color: #16a34a; }
+    .photo-trash-tag.similar { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent); cursor: pointer; }
     .photo-trash-badge { position: absolute; right: 5px; bottom: 5px; padding: 2px 6px; border-radius: 5px; background: rgba(0,0,0,0.65); color: #fff; font-size: 11px; }
     .photo-trash-name { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .photo-trash-meta { font-size: 11px; color: var(--text-muted); }
@@ -15352,7 +15358,7 @@
 
   // ---- 🗑 휴지통 (관리자): 파일 보기(썸네일·크게 보기·재생·한 장씩 되돌리기)와 묶음 보기
   const TRASH_REASONS = { similar: '비슷한 사진', duplicate: '같은 사진', gif: '연속 사진 GIF', manual: '직접 삭제' };
-  const photoTrash = { view: 'files', kind: '', batch: '', items: [], total: 0, next: null, batches: [], token: 0, index: -1, playToken: 0 };
+  const photoTrash = { view: 'files', kind: '', match: '', selected: new Set(), batch: '', items: [], total: 0, next: null, batches: [], token: 0, index: -1, playToken: 0 };
 
   function trashTime(iso) {
     const d = new Date(iso);
@@ -15367,6 +15373,7 @@
     const token = ++photoTrash.token;
     photoTrash.items = [];
     photoTrash.batches = [];
+    photoTrash.selected.clear();   // 화면에서 사라진 파일이 선택된 채 지워지지 않게 합니다
     const tab = (on, label, call) => `<button type="button" class="${on ? 'on' : ''}" aria-pressed="${on}" onclick="${call}">${label}</button>`;
     const files = photoTrash.view === 'files';
     results.innerHTML = `<div class="photo-trash-bar">
@@ -15377,6 +15384,12 @@
       <div class="photo-trash-bar"><select id="photoTrashPurgeDays" aria-label="비울 범위">
           <option value="30">버린 지 30일 지난 파일</option><option value="7">버린 지 7일 지난 파일</option><option value="0">휴지통 전체</option></select>
         <button type="button" class="danger" id="photoTrashPurgeBtn" onclick="purgePhotoTrash()">🧹 휴지통 비우기</button></div>
+      ${files ? `<div class="photo-trash-bar">
+        ${tab(!photoTrash.match, '모든 파일', "setTrashMatch('')")}${tab(photoTrash.match === 'copy', '✅ 사본 있음', "setTrashMatch('copy')")}${tab(photoTrash.match === 'similar', '🪞 유사한 사진 있음', "setTrashMatch('similar')")}${tab(photoTrash.match === 'none', '둘 다 없음', "setTrashMatch('none')")}
+        <span class="photo-trash-sep"></span>
+        <button type="button" onclick="selectAllTrash()" title="더 보기로 불러오지 않은 파일까지 지금 필터에 맞는 파일을 모두 선택합니다">☑ 모두 선택</button>
+        <button type="button" id="photoTrashClear" onclick="clearTrashSelection()" disabled>선택 해제</button>
+        <button type="button" class="danger" id="photoTrashPurgeSelected" onclick="purgeSelectedTrash()" disabled>🧹 선택한 0개 비우기</button></div>` : ''}
       <p class="photo-cleanup-note">정리한 파일은 각 매체의 <code>.photo_trash/</code> 폴더에 있습니다. 비운 파일은 되돌릴 수 없습니다.</p>
       <div id="photoTrashBody"></div>
       <button type="button" id="photoTrashMore" class="photo-trash-more" style="display:none;" onclick="loadTrashPage()">더 보기</button>`;
@@ -15385,16 +15398,13 @@
 
   function setTrashView(view) { photoTrash.view = view; photoTrash.batch = ''; renderPhotoTrash(photoResultsEl()); }
   function setTrashKind(kind) { photoTrash.kind = kind; renderPhotoTrash(photoResultsEl()); }
-  function openTrashBatch(batch) { photoTrash.view = 'files'; photoTrash.kind = ''; photoTrash.batch = batch; renderPhotoTrash(photoResultsEl()); }
+  function openTrashBatch(batch) { photoTrash.view = 'files'; photoTrash.kind = ''; photoTrash.match = ''; photoTrash.batch = batch; renderPhotoTrash(photoResultsEl()); }
 
   async function loadTrashPage(token = photoTrash.token) {
     const files = photoTrash.view === 'files';
     const first = files ? !photoTrash.items.length : !photoTrash.batches.length;
-    const q = new URLSearchParams();
+    const q = files ? trashFilterParams() : new URLSearchParams();
     if (!first && photoTrash.next != null) q.set('before', photoTrash.next);
-    if (files && photoTrash.kind) q.set('kind', photoTrash.kind);
-    if (files && photoTrash.batch) q.set('batch', photoTrash.batch);
-    if (photoSensitiveOn()) q.set('show_sensitive', '1');
     const more = document.getElementById('photoTrashMore');
     if (more) more.disabled = true;
     let data;
@@ -15417,6 +15427,7 @@
       if (first) body.innerHTML = data.items.length ? '<div class="photo-trash-grid" id="photoTrashGrid"></div>' : '<p style="color:var(--text-muted);">휴지통에 파일이 없습니다.</p>';
       const grid = document.getElementById('photoTrashGrid');
       if (grid) grid.insertAdjacentHTML('beforeend', data.items.map((it, i) => trashCard(it, start + i)).join(''));
+      updateTrashSelection();
     } else {
       photoTrash.batches.push(...data.batches);
       const rows = photoTrash.batches.map((b) => `<tr>
@@ -15440,9 +15451,11 @@
       : `<img src="${trashUrl(it.id, 'image', '&size=s')}" loading="lazy" alt="" onerror="this.replaceWith(Object.assign(document.createElement('span'), { className: 'photo-trash-none', textContent: '미리보기 없음' }))">`;
     const badge = it.media_type === 'video' ? `<span class="photo-trash-badge">▶ ${escapeHtml(formatDuration(it.duration))}</span>` : '';
     return `<div class="photo-trash-card" data-trash-id="${Number(it.id)}">
+      ${it.locked ? '' : `<input type="checkbox" class="photo-trash-check" aria-label="${escapeHtml(name)} 선택" onchange="toggleTrashSelect(${Number(it.id)}, this.checked)">`}
       <button type="button" class="photo-trash-thumb" ${it.locked ? 'disabled' : ''} onclick="openTrashViewer(${i})" aria-label="${escapeHtml(name)} 크게 보기">${thumb}${badge}</button>
       <div class="photo-trash-name" title="${escapeHtml(it.rel_path || name)}">${escapeHtml(name)}</div>
       <div class="photo-trash-meta">${escapeHtml(TRASH_REASONS[it.reason] || it.reason)} · ${escapeHtml(formatScanTime(it.moved_at))}</div>
+      ${trashMatchTags(it)}
       <button type="button" class="photo-trash-restore" onclick="restoreTrashFile(${Number(it.id)}, this)">↩ 되돌리기</button></div>`;
   }
 
@@ -15455,7 +15468,7 @@
     modal.style.display = 'flex';
     document.getElementById('trashViewerTitle').textContent = it.name;
     document.getElementById('trashViewerMeta').textContent = [it.media, it.rel_path, `${((it.size_bytes || 0) / 1e6).toFixed(1)}MB`,
-      it.taken_at ? `촬영 ${it.taken_at.replace('T', ' ').slice(0, 16)}` : '', `버린 시각 ${trashTime(it.moved_at)}`, it.connected ? '' : '⚠️ 매체 연결 끊김'].filter(Boolean).join(' · ');
+      it.taken_at ? `촬영 ${it.taken_at.replace('T', ' ').slice(0, 16)}` : '', `버린 시각 ${trashTime(it.moved_at)}`, it.copy ? `✅ 사본 있음: ${it.copy_path}` : '사본 없음', it.similar_id ? '🪞 유사한 사진 있음' : '', it.connected ? '' : '⚠️ 매체 연결 끊김'].filter(Boolean).join(' · ');
     document.getElementById('trashViewerDownload').href = trashUrl(it.id, 'file', '&download=1');
     document.getElementById('trashViewerPrev').disabled = nextTrashIndex(-1) < 0;
     document.getElementById('trashViewerNext').disabled = nextTrashIndex(1) < 0;
@@ -15564,6 +15577,8 @@
     const i = photoTrash.items.findIndex((it) => it && it.id === id);
     if (i >= 0) photoTrash.items[i] = null;
     document.querySelector(`.photo-trash-card[data-trash-id="${id}"]`)?.remove();
+    photoTrash.selected.delete(id);
+    updateTrashSelection();
     photoTrash.total = Math.max(0, photoTrash.total - 1);
     updateTrashCount();
     if (document.getElementById('trashViewer').style.display !== 'none') closeTrashViewer();
@@ -15571,32 +15586,91 @@
     else showPhotoToast('↩ 원래 위치로 되돌렸습니다');
   }
 
-  // 휴지통 비우기: 개수·크기를 먼저 보여 주고 '비우기'를 직접 입력해야 지웁니다. 보기 필터(사진·동영상·묶음)와는 상관없습니다
-  async function purgePhotoTrash() {
+  // ---- 휴지통에서 골라서 비우기
+  function setTrashMatch(match) { photoTrash.match = match; renderPhotoTrash(photoResultsEl()); }
+
+  function toggleTrashSelect(id, on) {
+    if (on) photoTrash.selected.add(id); else photoTrash.selected.delete(id);
+    updateTrashSelection();
+  }
+
+  function updateTrashSelection() {
+    const n = photoTrash.selected.size;
+    document.querySelectorAll('#photoTrashGrid .photo-trash-card').forEach((card) => {
+      const on = photoTrash.selected.has(Number(card.dataset.trashId));
+      card.classList.toggle('selected', on);
+      const box = card.querySelector('.photo-trash-check');
+      if (box) box.checked = on;
+    });
+    const btn = document.getElementById('photoTrashPurgeSelected');
+    if (btn) { btn.disabled = !n; btn.textContent = `🧹 선택한 ${n.toLocaleString()}개 비우기`; }
+    const clear = document.getElementById('photoTrashClear');
+    if (clear) clear.disabled = !n;
+  }
+
+  function clearTrashSelection() { photoTrash.selected.clear(); updateTrashSelection(); }
+
+  function trashFilterParams() {
+    const q = new URLSearchParams();
+    if (photoTrash.kind) q.set('kind', photoTrash.kind);
+    if (photoTrash.match) q.set('match', photoTrash.match);
+    if (photoTrash.batch) q.set('batch', photoTrash.batch);
+    if (photoSensitiveOn()) q.set('show_sensitive', '1');
+    return q;
+  }
+
+  // '더 보기'로 아직 불러오지 않은 파일까지 지금 필터에 맞는 파일을 모두 고릅니다
+  async function selectAllTrash() {
+    const token = photoTrash.token;
+    let data;
+    try { data = await trashCall(`/api/photos/trash/ids?${trashFilterParams()}`); } catch (e) { alert('❌ ' + e.message); return; }
+    if (token !== photoTrash.token) return;   // 그 사이 필터가 바뀜
+    photoTrash.selected = new Set(data.ids);
+    updateTrashSelection();
+    showPhotoToast(`☑ ${data.ids.length.toLocaleString()}개 선택` + (data.locked ? ` · 민감 사진 ${data.locked.toLocaleString()}개는 제외` : ''));
+  }
+
+  async function trashCall(url, body) {
+    const resp = await fetch(url, body && { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const data = await readApiJson(resp);
+    if (!resp.ok) throw new Error(data.error || resp.status);
+    return data;
+  }
+
+  function purgePhotoTrash() {
     const select = document.getElementById('photoTrashPurgeDays');
-    const btn = document.getElementById('photoTrashPurgeBtn');
-    const label = select.selectedOptions[0].textContent;
+    return runTrashPurge(document.getElementById('photoTrashPurgeBtn'), select.selectedOptions[0].textContent,
+      '\n지금 보고 있는 필터·선택과 상관없이 모두 지웁니다.',
+      () => trashCall(`/api/photos/trash/purge?days=${Number(select.value)}`),
+      (plan) => ({ cutoff: plan.cutoff, max_id: plan.max_id }));
+  }
+
+  function purgeSelectedTrash() {
+    const ids = [...photoTrash.selected];
+    if (!ids.length) return;
+    return runTrashPurge(document.getElementById('photoTrashPurgeSelected'), '선택한 파일', '',
+      () => trashCall('/api/photos/trash/purge', { ids, dry_run: true }), () => ({ ids }));
+  }
+
+  // 개수·크기와 사본이 없는 파일 수를 먼저 보여 주고, '비우기'를 직접 입력해야 지웁니다
+  async function runTrashPurge(btn, label, scopeNote, getPlan, purgeBody) {
     const size = (b) => b >= 1e9 ? `${(b / 1e9).toFixed(1)}GB` : `${(b / 1e6).toFixed(1)}MB`;
-    const call = async (url, options) => {
-      const resp = await fetch(url, options);
-      const data = await readApiJson(resp);
-      if (!resp.ok) throw new Error(data.error || resp.status);
-      return data;
-    };
+    const text = btn.textContent;
     btn.disabled = true;
     try {
-      const plan = await call(`/api/photos/trash/purge?days=${Number(select.value)}`);
+      const plan = await getPlan();
       const off = plan.disconnected ? `\n매체가 연결되지 않은 ${plan.disconnected.toLocaleString()}개는 건너뜁니다.` : '';
       if (!plan.count) { alert(`비울 파일이 없습니다 (${label}).${off}`); return; }
-      const typed = prompt(`${label} ${plan.count.toLocaleString()}개(${size(plan.bytes)})를 완전히 지웁니다. 되돌릴 수 없습니다.` +
-        '\n지금 보고 있는 사진·동영상·묶음 필터와 상관없이 모두 지웁니다.' +
-        (plan.no_copy ? `\n⚠️ 이 중 ${plan.no_copy.toLocaleString()}개는 사진 목록에 같은 사본이 없습니다.` : '') + off +
+      const similarOnly = plan.no_copy - plan.unique;
+      const typed = prompt(`${label} ${plan.count.toLocaleString()}개(${size(plan.bytes)})를 완전히 지웁니다. 되돌릴 수 없습니다.` + scopeNote +
+        (plan.no_copy ? '' : '\n✅ 모두 사진 목록에 같은 사본이 있습니다.') +
+        (similarOnly ? `\n🪞 ${similarOnly.toLocaleString()}개는 같은 사본은 없고 유사한 사진만 있습니다.` : '') +
+        (plan.unique ? `\n⚠️ ${plan.unique.toLocaleString()}개는 같은 사본도 유사한 사진도 찾지 못했습니다.` : '') + off +
         "\n\n계속하려면 '비우기'를 입력하세요.");
       if (typed === null) return;
       if (typed.trim() !== '비우기') { alert('입력한 글자가 달라 지우지 않았습니다.'); return; }
       btn.textContent = '🧹 비우는 중…';
-      const res = await call('/api/photos/trash/purge', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ cutoff: plan.cutoff, max_id: plan.max_id }) });
+      const res = await trashCall('/api/photos/trash/purge', purgeBody(plan));
       alert(`🧹 ${res.purged.toLocaleString()}개(${size(res.bytes)})를 완전히 지웠습니다.` +
         (res.failed ? `\n${res.failed.toLocaleString()}개는 지우지 못해 휴지통에 남았습니다.` : ''));
       if (document.getElementById('photoTrashBody')) renderPhotoTrash(photoResultsEl());
@@ -15604,8 +15678,19 @@
       alert('❌ ' + e.message);
     } finally {
       btn.disabled = false;
-      btn.textContent = '🧹 휴지통 비우기';
+      btn.textContent = text;
     }
+  }
+
+  function trashMatchTags(it) {
+    const tags = [];
+    if (it.copy) tags.push(`<span class="photo-trash-tag copy" title="${escapeHtml(it.copy_path ? `남아 있는 사본: ${it.copy_path}` : '같은 내용의 사본이 사진 목록에 있습니다')}">✅ 사본 있음</span>`);
+    if (it.similar_id) tags.push(`<button type="button" class="photo-trash-tag similar" title="유사한 사진을 엽니다" onclick="openPhotoViewer(${Number(it.similar_id)})">🪞 유사한 사진 있음</button>`);
+    if (!tags.length) {
+      tags.push(it.similar_known ? '<span class="photo-trash-tag" title="같은 사본도 유사한 사진도 사진 목록에 없습니다">사본·유사 없음</span>'
+        : '<span class="photo-trash-tag" title="사본은 없고, 비교할 정보가 없는 파일(동영상 등)이라 유사한 사진이 있는지 알 수 없습니다">사본 없음 · 유사 여부 모름</span>');
+    }
+    return `<div class="photo-trash-tags">${tags.join('')}</div>`;
   }
 
   async function restorePhotoBatch(batch) {
