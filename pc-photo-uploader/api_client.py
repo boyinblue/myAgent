@@ -20,6 +20,7 @@ DEFAULT_BATCH_SIZE = 500        # PC 앱이 한 번에 보내는 개수
 CHUNK_SIZE = 1 << 20            # 1MB
 DEVICE_ID = "pc-uploader"
 DEVICE_NAME = "MyAgentUploader"
+FORCE_UPLOAD_HEADER = "X-Force-Upload"   # '1' — 서버 정리함(photo_trash)에서 지운 사진도 다시 저장 (Yes 확인 뒤에만)
 
 
 class ApiError(Exception):
@@ -147,8 +148,11 @@ class UploaderClient:
 
     def upload_file(self, path, *, sha256: str, size: int = None, device_id: str = DEVICE_ID,
                     asset_id: str = None, file_name: str = None, created_at: str = None,
-                    progress=None, cancel=None):
-        """PUT /api/phone/upload (파일 그대로 raw 본문) — 진행률 콜백(보낸 바이트, 전체 바이트)."""
+                    force: bool = False, progress=None, cancel=None):
+        """PUT /api/phone/upload (파일 그대로 raw 본문) — 진행률 콜백(보낸 바이트, 전체 바이트).
+
+        force=True — 사용자가 '서버에서 지운 사진'을 Yes 로 확인한 강제 업로드.
+        X-Force-Upload: 1 헤더를 보내 서버가 정리함(photo_trash) 기록이 있어도 다시 저장하게 합니다."""
         path = Path(path)
         size = int(path.stat().st_size if size is None else size)
         headers = {
@@ -162,6 +166,8 @@ class UploaderClient:
         }
         if created_at:
             headers["X-Created-At"] = created_at
+        if force:
+            headers[FORCE_UPLOAD_HEADER] = "1"
         headers.update(self._auth_headers())
         conn = self._connection(max(self.timeout, 120))
         sent = 0

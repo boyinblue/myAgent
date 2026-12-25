@@ -284,8 +284,11 @@ class ScanCache:
             conn.executemany("INSERT OR REPLACE INTO scan_meta (key, value) VALUES (?, ?)", list(meta.items()))
         return len(rows)
 
-    def mark_uploaded(self, hashes) -> int:
-        """업로드 완료/이미 서버에 있음으로 확인된 sha256 들 → '삭제 가능'(uploaded) 상태로 갱신."""
+    def mark_uploaded(self, hashes, include_deleted=False) -> int:
+        """업로드 완료/이미 서버에 있음으로 확인된 sha256 들 → '삭제 가능'(uploaded) 상태로 갱신.
+
+        include_deleted=True — '서버에서 지운 사진' 탭에서 강제 업로드(Yes 확인)로 성공한 사진까지 갱신합니다.
+        기본값(False)은 서버가 정리함(photo_trash)에서 지운 사진으로 분류한 항목을 되살리지 않습니다."""
         values = sorted({str(h).strip().lower() for h in (hashes or ()) if h})
         if not values:
             return 0
@@ -295,10 +298,16 @@ class ScanCache:
             for i in range(0, len(values), _SQL_BATCH):
                 part = values[i:i + _SQL_BATCH]
                 marks = ",".join("?" * len(part))
-                cur = conn.execute(
-                    f"UPDATE scan_files SET category = ?, server_state = ?, updated_at = ? "
-                    f"WHERE sha256 IN ({marks}) AND COALESCE(server_state, '') != ?",
-                    [CATEGORY_DELETE, SERVER_STATE_UPLOADED, now, *part, SERVER_STATE_DELETED])
+                if include_deleted:
+                    cur = conn.execute(
+                        f"UPDATE scan_files SET category = ?, server_state = ?, updated_at = ? "
+                        f"WHERE sha256 IN ({marks})",
+                        [CATEGORY_DELETE, SERVER_STATE_UPLOADED, now, *part])
+                else:
+                    cur = conn.execute(
+                        f"UPDATE scan_files SET category = ?, server_state = ?, updated_at = ? "
+                        f"WHERE sha256 IN ({marks}) AND COALESCE(server_state, '') != ?",
+                        [CATEGORY_DELETE, SERVER_STATE_UPLOADED, now, *part, SERVER_STATE_DELETED])
                 changed += cur.rowcount
         return changed
 

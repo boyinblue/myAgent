@@ -36,7 +36,7 @@ from scanner import (CATEGORY_DELETE, CATEGORY_DELETED, CATEGORY_ERROR, CATEGORY
                      CancelledError as ScanCancelledError, ScannedFile)
 from version import APP_VERSION, window_title
 
-APP_TITLE = window_title()   # 'MyAgent 사진 업로더 v1.1.3' — 창 제목과 헤더에 함께 표시
+APP_TITLE = window_title()   # 'MyAgent 사진 업로더 v1.1.4' — 창 제목과 헤더에 함께 표시
 COLOR_OK = "#15803d"
 COLOR_ERR = "#dc2626"
 COLOR_MUTED = "#6b7280"
@@ -249,11 +249,12 @@ class UploaderApp:
         # 탭 3: 서버에서 지운 사진
         self.deleted_tab = ttk.Frame(self.notebook, padding=6)
         self.notebook.add(self.deleted_tab, text="서버에서 지운 사진 (0)")
-        self.deleted_info_var = tk.StringVar(value="서버 정리함(photo_trash)에서 지운 사진 — 다시 올리지 않도록 기본 체크 해제.")
+        self.deleted_info_var = tk.StringVar(value="서버 정리함(photo_trash)에서 지운 사진 — 체크 후 ⬆ 선택 강제 업로드(Yes 확인)로 다시 올릴 수 있습니다.")
         bar3, self.deleted_tree = self._build_list_tab(
             self.deleted_tab, self.deleted_info_var, "deleted_checked",
-            [("⬆ 선택 항목 업로드", lambda: self._upload_selected(self.deleted_tree, self.deleted_checked), "deleted_upload_btn")],
-            note="서버에서 삭제한 사진은 다시 올려도 저장되지 않습니다(서버가 '삭제된 사진'으로 거절). 실수로 되살아나지 않게 기본 체크 해제입니다.")
+            [("⬆ 선택 강제 업로드", self._force_upload_selected, "deleted_upload_btn")],
+            note="서버 정리함(photo_trash)에서 지운 사진입니다. 실수로 되살아나지 않게 기본 체크 해제입니다. "
+                 "체크한 뒤 '⬆ 선택 강제 업로드'를 누르면 Yes/No 확인을 거쳐 서버에 다시 올리고, 성공한 사진은 '삭제 가능' 목록으로 옮겨집니다.")
 
     def _build_list_tab(self, parent, info_var, checked_attr, buttons, note):
         bar = ttk.Frame(parent)
@@ -373,12 +374,15 @@ class UploaderApp:
         except Exception:   # noqa: BLE001
             pass
 
-    def _cache_mark_uploaded(self, hashes):
+    def _cache_mark_uploaded(self, hashes, include_deleted=False):
         cache = getattr(self, "cache", None)
         if cache is None or not hashes:
             return
         try:
-            cache.mark_uploaded(hashes)
+            if include_deleted:
+                cache.mark_uploaded(hashes, include_deleted=True)
+            else:
+                cache.mark_uploaded(hashes)
         except Exception:   # noqa: BLE001
             pass
 
@@ -666,7 +670,7 @@ class UploaderApp:
                                  f"(체크 {sum(1 for f in up if str(f.path) in self.upload_checked):,}장 · {fmt_size(sel_up)})")
         self.delete_info_var.set(f"서버에 이미 있는 사진 {len(dl):,}장 ({fmt_size(dl_size)}) — 체크한 항목을 외장하드에서 지웁니다 "
                                  f"(체크 {sum(1 for f in dl if str(f.path) in self.delete_checked):,}장 · {fmt_size(sel_dl)})")
-        self.deleted_info_var.set(f"서버 정리함에서 지운 사진 {len(dd):,}장 — 다시 올리지 않도록 기본 체크 해제 "
+        self.deleted_info_var.set(f"서버 정리함에서 지운 사진 {len(dd):,}장 — 기본 체크 해제 · 체크 후 ⬆ 선택 강제 업로드(Yes 확인) "
                                   f"(체크 {sum(1 for f in dd if str(f.path) in self.deleted_checked):,}장 · {fmt_size(sel_dd)})")
         try:
             self.notebook.tab(0, text=f"업로드 대상 ({len(up):,})")
@@ -898,7 +902,30 @@ class UploaderApp:
         self._update_progress(0, f"{len(items):,}개 파일 ({fmt_size(total_bytes)}) 업로드를 시작합니다…")
         self._start_worker(self._upload_worker, items, total_bytes)
 
-    def _upload_worker(self, items, total_bytes):
+    def _force_upload_selected(self):
+        """`⬆ 선택 강제 업로드` — '서버에서 지운 사진' 탭에서 체크한 항목을 Yes/No 확인 뒤 서버에 다시 올립니다.
+
+        Yes 를 골랐을 때만 X-Force-Upload: 1 헤더로 업로드합니다. No 면 아무 것도 하지 않습니다.
+        """
+        if self.busy:
+            return
+        items = [self._by_path.get(p) for p in sorted(self.deleted_checked)]
+        items = [f for f in items if f is not None and f.category == CATEGORY_DELETED]
+        if not items:
+            messagebox.showinfo(APP_TITLE,
+                                "강제로 다시 올릴 항목을 체크해 주세요. (서버에서 지운 사진은 기본 체크 해제입니다)",
+                                parent=self.root)
+            return
+        total_bytes = sum(f.size or 0 for f in items)
+        msg = (f"선택한 {len(items):,}개 파일은 예전에 서버에서 지운 기록이 있습니다.\n"
+               "정말 다시 업로드할까요?\n\n"
+               "성공한 사진은 서버에 다시 저장되고 '삭제 가능' 목록으로 옮겨집니다.")
+        if not messagebox.askyesno("강제 업로드 확인", msg, icon="warning", parent=self.root):
+            return
+        self._update_progress(0, f"{len(items):,}개 파일 ({fmt_size(total_bytes)}) 강제 업로드를 시작합니다…")
+        self._start_worker(self._upload_worker, items, total_bytes, True)
+
+    def _upload_worker(self, items, total_bytes, force=False):
         client = self._make_client(timeout=120)
         summary = {"saved": 0, "duplicate": 0, "deleted": 0, "error": 0}
         errors = []
@@ -914,21 +941,26 @@ class UploaderApp:
                 # X-Created-At: EXIF 촬영일(DateTimeOriginal 우선) → 없으면 기존 mtime fallback
                 created = exif_time.created_at_iso(item.path, item.mtime)
                 try:
+                    upload_kwargs = {}
+                    if force:
+                        upload_kwargs["force"] = True
                     data = client.upload_file(
                         item.path, sha256=item.sha256, size=item.size, file_name=item.name, created_at=created,
                         progress=lambda sent, total, idx=i, name=item.name, base=base: self._post(
                             self._update_progress, 100.0 * (base + sent) / max(1, total_bytes),
                             f"업로드 중 {idx + 1:,}/{len(items):,} · {name} · {fmt_size(sent)}/{fmt_size(total)}"),
-                        cancel=self.cancel_event.is_set)
+                        cancel=self.cancel_event.is_set, **upload_kwargs)
                     status = str(data.get("status") or "")
-                    if status == "saved":
+                    if data.get("deleted"):
+                        # 서버가 정리함(photo_trash)에서 지운 사진으로 거절 — status 보다 먼저 봅니다
+                        # (서버는 기존 앱과 호환되도록 status 도 duplicate 로 답함)
+                        summary["deleted"] += 1
+                    elif status == "saved":
                         summary["saved"] += 1
                         ok_hashes.add(item.sha256)
                     elif status in ("duplicate", "already"):
                         summary["duplicate"] += 1
                         ok_hashes.add(item.sha256)
-                    elif data.get("deleted"):
-                        summary["deleted"] += 1
                     else:
                         summary["error"] += 1
                         errors.append(f"{item.name}: 예상하지 못한 응답 ({status or '?'})")
@@ -941,13 +973,17 @@ class UploaderApp:
                 done_bytes += item.size or 0
                 self._post(self._update_progress, 100.0 * done_bytes / max(1, total_bytes),
                            f"업로드 중 {i + 1:,}/{len(items):,} · {item.name}")
-            self._post(self._upload_finished, summary, errors, ok_hashes)
+            self._post(self._upload_finished, summary, errors, ok_hashes, bool(force))
         except api_client.CancelledError:
-            self._post(self._upload_finished, summary, errors + ["(사용자가 취소했습니다)"], ok_hashes)
+            self._post(self._upload_finished, summary, errors + ["(사용자가 취소했습니다)"], ok_hashes, bool(force))
 
-    def _upload_finished(self, summary, errors, ok_hashes):
-        self.uploaded_hashes |= set(ok_hashes or ())
-        self._cache_mark_uploaded(ok_hashes)   # 서버에 생긴 사진 → 캐시도 '삭제 가능'으로 즉시 갱신
+    def _upload_finished(self, summary, errors, ok_hashes, forced=False):
+        ok_hashes = set(ok_hashes or ())
+        self.uploaded_hashes |= ok_hashes
+        if forced:
+            # '서버에서 지운 사진'이 강제 업로드로 서버에 다시 살아남 → 더 이상 '지운 사진'이 아닙니다
+            self.deleted_hashes -= ok_hashes
+        self._cache_mark_uploaded(ok_hashes, include_deleted=bool(forced))   # 서버에 생긴 사진 → 캐시도 '삭제 가능'으로 즉시 갱신
         if self.files:
             scanner.classify_files(self.files, self.uploaded_hashes, self.deleted_hashes)
             groups = scanner.split_by_category(self.files)
@@ -955,13 +991,15 @@ class UploaderApp:
             self.delete_checked &= {str(f.path) for f in groups[CATEGORY_DELETE]}
             self.deleted_checked &= {str(f.path) for f in groups[CATEGORY_DELETED]}
             self._render_trees()
-        self._update_progress(100, "업로드 완료")
+        self._update_progress(100, "강제 업로드 완료" if forced else "업로드 완료")
         self._set_busy(False)
         self._refresh_cache_info()
-        lines = ["업로드 결과", "",
+        lines = ["강제 업로드 결과" if forced else "업로드 결과", "",
                  f"신규 저장: {summary['saved']:,}장",
                  f"이미 서버에 있음(중복): {summary['duplicate']:,}장",
                  f"서버에서 삭제된 사진 제외: {summary['deleted']:,}장"]
+        if forced and summary["deleted"]:
+            lines.append("(서버가 강제 업로드를 받아들이지 않았습니다 — 서버 버전을 확인해 주세요)")
         if summary["error"]:
             lines.append(f"실패: {summary['error']:,}장")
         if ok_hashes:

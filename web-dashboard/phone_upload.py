@@ -281,14 +281,20 @@ def api_phone_known():
 @bp.route("/api/phone/upload", methods=["PUT", "POST"])
 def api_phone_upload():
     """본문 = 파일 그대로. 헤더: X-Device-Id, X-Device-Name, X-Asset-Id, X-File-Name, X-Created-At (ISO8601),
-    X-Content-Sha256(선택, 있으면 받은 내용과 비교). 이름·ID 헤더는 퍼센트 인코딩해도 됩니다.
-    응답 status: saved(새로 저장) | duplicate(같은 내용이 이미 있음) | already(이 사진은 전에 받음)."""
+    X-Content-Sha256(선택, 있으면 받은 내용과 비교), X-Force-Upload(선택, '1' 이면 정리함에서 지운 사진도 다시 저장).
+    이름·ID 헤더는 퍼센트 인코딩해도 됩니다.
+    응답 status: saved(새로 저장) | duplicate(같은 내용이 이미 있음) | already(이 사진은 전에 받음).
+
+    X-Force-Upload: 1 — PC 업로더의 '⬆ 선택 강제 업로드'(사용자가 Yes 로 확인) 요청입니다. 정리함(photo_trash)에서
+    지운 사진이라도 지금 살아 있는 사본(missing = 0)이 없으면 다시 저장하고, 이 내용의 정리함 기록을 되돌림으로 닫습니다(restored_at).
+    이미 살아 있는 사본이 있으면 새로 저장하지 않고 duplicate 로 답합니다."""
     if not _authorized():
         return _deny()
     device_id = _header("X-Device-Id")
     asset_id = _header("X-Asset-Id")
     if not device_id or not asset_id:
         return jsonify({"error": "X-Device-Id, X-Asset-Id 헤더가 필요합니다"}), 400
+    force = _force_upload_requested()
 
     # 어떤 경로로 끝나든 finally 에서 in_flight 를 되돌립니다. 받는 중인 파일 이름·크기는 포터 진행 표시에 씁니다.
     upload_token = _begin_upload(_header("X-File-Name")[:120], request.content_length or 0)
@@ -299,7 +305,8 @@ def api_phone_upload():
         conn = _db()
         try:
             prev = _known(conn, device_id, asset_id)
-            if prev:
+            # 강제 업로드면 예전 기록(차단으로 rel_path 가 비었거나 정리함으로 옮겨진 경로)을 믿지 않고 다시 받습니다
+            if prev and not (force and not _sha_is_live(conn, prev["sha256"])):
                 _drain(upload_token)
                 _touch_activity()
                 return jsonify({"status": "already", "sha256": prev["sha256"], "path": prev["rel_path"]})
@@ -350,25 +357,42 @@ def api_phone_upload():
                 now = pix.now_iso()
                 with _save_lock:
                     prev = _known(conn, device_id, asset_id)
-                    if prev:   # 같은 사진이 동시에 두 번 온 경우
+                    # 같은 사진이 동시에 두 번 온 경우 — 강제 업로드는 살아 있는 사본이 없으면 다시 저장하러 이어 갑니다
+                    if prev and not (force and not _sha_is_live(conn, digest)):
                         _touch_activity()
                         return jsonify({"status": "already", "sha256": prev["sha256"], "path": prev["rel_path"]})
                     dup = _sha_on_server(conn, digest)
-                    # 정리함(photo_trash)에서 지운 사진(복원되지 않은 것)은 다시 저장하지 않습니다.
-                    # 다른 폰이나 PC/USB 로 넣었다가 대시보드에서 지운 사진이 다시 올라와 되살아나는 것을 막습니다.
-                    # 정리함에서 복원(restored_at)하면 이 검사에 걸리지 않아 다시 올라올 수 있습니다. 영구 삭제(purged_at)된
-                    # 기록은 restored_at 이 비어 있으므로 계속 차단됩니다.
-                    deleted_in_trash = bool(not dup and _deleted_in_trash(conn, digest))
+                    deleted_in_trash = False
                     rel = None
-                    if not dup and not deleted_in_trash:
-                        # 저장 위치는 기기 이름과 상관없이 <dir>/<YY>년도/<YYYYMM>/ (촬영 시각 X-Created-At 기준)
-                        _, rel = store_uploaded_file(tmp, digest=digest, size=size, file_name=file_name, created=created,
-                                                     root=root, sub=sub, target_root=target_root, overflowed=overflowed)
-                    record_phone_upload(conn, device_id, asset_id, digest, rel, file_name, size, created, now)
+                    if force:
+                        # X-Force-Upload: 사용자가 '서버에서 지운 사진'을 Yes 로 확인했으므로, 지금 살아 있는 사본이 없으면
+                        # 정리함(photo_trash) 기록이 있어도 다시 저장하고 그 기록을 되돌림으로 닫습니다.
+                        live = _sha_is_live(conn, digest)
+                        if not live:
+                            # 저장 위치는 기기 이름과 상관없이 <dir>/<YY>년도/<YYYYMM>/ (촬영 시각 X-Created-At 기준)
+                            _, rel = store_uploaded_file(tmp, digest=digest, size=size, file_name=file_name, created=created,
+                                                         root=root, sub=sub, target_root=target_root, overflowed=overflowed)
+                        _close_trash_for_force_upload(conn, digest, now)
+                        record_phone_upload(conn, device_id, asset_id, digest, rel, file_name, size, created, now,
+                                            replace=True)
+                        saved = rel is not None
+                    else:
+                        # 정리함(photo_trash)에서 지운 사진(복원되지 않은 것)은 다시 저장하지 않습니다.
+                        # 다른 폰이나 PC/USB 로 넣었다가 대시보드에서 지운 사진이 다시 올라와 되살아나는 것을 막습니다.
+                        # 정리함에서 복원(restored_at)하면 이 검사에 걸리지 않아 다시 올라올 수 있습니다. 영구 삭제(purged_at)된
+                        # 기록은 restored_at 이 비어 있으므로 계속 차단됩니다.
+                        deleted_in_trash = bool(not dup and _deleted_in_trash(conn, digest))
+                        if not dup and not deleted_in_trash:
+                            # 저장 위치는 기기 이름과 상관없이 <dir>/<YY>년도/<YYYYMM>/ (촬영 시각 X-Created-At 기준)
+                            _, rel = store_uploaded_file(tmp, digest=digest, size=size, file_name=file_name, created=created,
+                                                         root=root, sub=sub, target_root=target_root, overflowed=overflowed)
+                        record_phone_upload(conn, device_id, asset_id, digest, rel, file_name, size, created, now)
+                        saved = not dup and not deleted_in_trash
                 _touch_activity()   # saved·duplicate 로 끝난 것도 방금 한 일로 칩니다
                 # iOS 앱(Uploader.swift)은 status 가 saved·duplicate·already 일 때만 성공으로 보고 대기열에서 지웁니다.
                 # 그래서 삭제된 사진 재업로드 차단은 기존 앱과도 호환되는 duplicate 로 답하고 deleted·reason 을 덧붙입니다.
-                status = "duplicate" if (dup or deleted_in_trash) else "saved"
+                # (강제 업로드로 다시 저장했으면 saved, 이미 살아 있는 사본이 있으면 duplicate)
+                status = "saved" if saved else "duplicate"
                 if status == "saved":
                     # 보조 드라이브에 임시 저장했으면 원래 매체로 옮겨진 뒤 _on_overflow_migrated 훅이
                     # 인덱싱과 Pixel·Scribe 전달을 이어서 합니다. 원래 매체에 저장했으면 바로 인덱싱합니다.
@@ -617,6 +641,74 @@ def _deleted_in_trash(conn, digest):
     return row is not None
 
 
+FORCE_UPLOAD_HEADER = "X-Force-Upload"   # PC 업로더 '⬆ 선택 강제 업로드' — 사용자가 Yes 로 확인한 요청에만 '1'
+
+
+def _force_upload_requested():
+    """X-Force-Upload: 1 인지 — 정리함(photo_trash)에서 지운 사진도 사용자 확인(Yes) 뒤 다시 저장해 달라는 요청."""
+    return _header(FORCE_UPLOAD_HEADER).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _sha_is_live(conn, digest):
+    """이 내용(sha256)이 지금 서버 사진 목록에 살아 있는 파일(missing = 0)로 있는지."""
+    if not (_has_table(conn, "photos") and _has_table(conn, "photo_files")):
+        return False
+    row = conn.execute(
+        "SELECT 1 FROM photo_files f JOIN photos p ON p.id = f.photo_id "
+        "WHERE p.sha256 = ? AND f.missing = 0 LIMIT 1", (digest,)).fetchone()
+    return row is not None
+
+
+def _close_trash_for_force_upload(conn, digest, now):
+    """강제 업로드로 사진이 서버에 다시 들어왔으니, 이 내용의 활성 정리함(photo_trash) 기록을 닫습니다.
+
+    · 기록을 되돌림(restored_at)으로 닫지 않으면 check-hashes 가 계속 '서버에서 지운 사진'으로 분류합니다.
+    · 그 기록이 가리키던 옛 경로의 사라진 파일 행(photo_files.missing = 1)은 정리함 밖으로 나와
+      '사라진 파일'로 남지 않게 지웁니다 (방금 저장한 새 경로 행이 같은 photos 행을 가리킵니다).
+    · 정리함(.photo_trash/<batch>/)에 있던 사본은 방금 살아난 사진과 같은 내용(sha256)이라 지웁니다 —
+      되돌리기(restore)와 같은 결과입니다.
+    반환: 닫은 정리함 기록 수."""
+    if not _has_table(conn, "photo_trash"):
+        return 0
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(photo_trash)")}
+    if not {"id", "sha256", "photo_id", "media_id", "rel_path", "restored_at"}.issubset(cols):
+        return 0
+    has_trash_path = "trash_rel_path" in cols
+    select = "id, photo_id, media_id, rel_path" + (", trash_rel_path" if has_trash_path else "")
+    rows = conn.execute(
+        f"SELECT {select} FROM photo_trash WHERE sha256 = ? AND restored_at IS NULL", (digest,)).fetchall()
+    if not rows:
+        return 0
+    has_files = _has_table(conn, "photo_files")
+
+    def _apply():
+        for r in rows:
+            conn.execute("UPDATE photo_trash SET restored_at = ? WHERE id = ?", (now, r["id"]))
+            if has_files:
+                conn.execute("DELETE FROM photo_files WHERE photo_id = ? AND media_id = ? AND rel_path = ? AND missing = 1",
+                             (r["photo_id"], r["media_id"], r["rel_path"]))
+        conn.commit()
+
+    pix.with_db_retry(conn, _apply, immediate=True)
+    if has_trash_path:
+        try:
+            roots = pix._media_roots(conn, pix.load_config(), [r["media_id"] for r in rows])
+        except Exception as exc:   # noqa: BLE001 — 매체 경로를 확인 못 해도 기록 정리는 끝난 상태
+            roots = {}
+            print(f"[!] 강제 업로드 정리함 사본 정리 건너뜀: {type(exc).__name__}: {exc}", flush=True)
+        for r in rows:
+            root = roots.get(r["media_id"])
+            if root is None or not r["trash_rel_path"]:
+                continue
+            try:
+                path = (Path(root) / r["trash_rel_path"]).resolve()
+                if path.is_file() and (Path(root) / pix.TRASH_DIR).resolve() in path.parents:
+                    path.unlink()
+            except OSError:
+                pass
+    return len(rows)
+
+
 # ---------------- 공용: 저장 · sha256 중복 판정 · photo_trash 재업로드 차단 ----------------
 # 아이폰 앱(/api/phone/upload) · PC 앱(check-hashes) · 웹 대시보드 드래그&드롭(/api/photos/upload)이
 # 같은 규칙을 쓰도록 한 곳에 모아 둡니다.
@@ -662,14 +754,26 @@ def store_uploaded_file(tmp, *, digest, size, file_name, created, root, sub, tar
     return dest, rel
 
 
-def record_phone_upload(conn, device_id, asset_id, digest, rel, file_name, size, created, now):
-    """phone_uploads 에 받은 기록을 남깁니다 (기기·asset 조합마다 한 번)."""
+def record_phone_upload(conn, device_id, asset_id, digest, rel, file_name, size, created, now, replace=False):
+    """phone_uploads 에 받은 기록을 남깁니다 (기기·asset 조합마다 한 번).
+
+    replace=True — 강제 업로드가 차단·정리함으로 남았던 같은 기기·asset 기록을 새 저장 경로로 덮어쓸 때."""
+    values = (device_id, asset_id, digest, rel, file_name, size,
+              created.isoformat(timespec="seconds") if created else None, now)
+
     def _write():
-        conn.execute(
-            """INSERT INTO phone_uploads (device_id, asset_id, sha256, rel_path, file_name, size_bytes,
-                   created_at, uploaded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (device_id, asset_id, digest, rel, file_name, size,
-             created.isoformat(timespec="seconds") if created else None, now))
+        if replace:
+            conn.execute(
+                """INSERT INTO phone_uploads (device_id, asset_id, sha256, rel_path, file_name, size_bytes,
+                       created_at, uploaded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(device_id, asset_id) DO UPDATE SET sha256 = excluded.sha256,
+                       rel_path = excluded.rel_path, file_name = excluded.file_name,
+                       size_bytes = excluded.size_bytes, created_at = excluded.created_at,
+                       uploaded_at = excluded.uploaded_at""", values)
+        else:
+            conn.execute(
+                """INSERT INTO phone_uploads (device_id, asset_id, sha256, rel_path, file_name, size_bytes,
+                       created_at, uploaded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""", values)
         conn.commit()
 
     pix.with_db_retry(conn, _write, immediate=True)
