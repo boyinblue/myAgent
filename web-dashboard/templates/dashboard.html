@@ -2773,6 +2773,18 @@
       margin-bottom: 4px;
     }
 
+    /* 달력 칸 대표 이미지 썸네일 — 날짜 숫자·개수·글 제목과 분리해 칸 안쪽 아래에 꽉 차게(object-fit: cover) */
+    .calendar-day-cover {
+      display: block;
+      width: 100%;
+      height: 56px;
+      margin: 2px 0 4px;
+      object-fit: cover;
+      border-radius: 5px;
+      background: var(--bg-subtle);
+      pointer-events: none;
+    }
+
     .calendar-day-titles {
       list-style: none;
       margin: 0;
@@ -3004,6 +3016,10 @@
 
       .calendar-day {
         min-height: 64px;
+      }
+
+      .calendar-day-cover {
+        height: 38px;
       }
 
       /* 날짜 페이지: 날짜 제목 한 번 + 앞뒤 이동 버튼이 한 줄에 들어가도록 헤더를 줄입니다 */
@@ -3420,7 +3436,7 @@
       </div>
       {% endif %}
 
-      <div class="discover-home">
+      <div class="discover-home" id="contentsKeywordSection">
         <div class="keyword-head">
           <h4>🏷 랜덤 키워드</h4>
           <button type="button" onclick="loadKeywords()">🔀 다른 키워드</button>
@@ -5185,7 +5201,7 @@
   let calendarMonth = today.getMonth() + 1;
   let calendarRange = 'month';
   let weekReferenceDate = formatYmd(today);
-  let calendarExtras = { photos: {}, notes: new Set(), links: new Set() };  // 달력 칸에 함께 보여줄 사진 수·기록·연결 글 있는 날
+  let calendarExtras = { photos: {}, notes: new Set(), links: new Set(), covers: {} };  // 달력 칸에 함께 보여줄 사진 수·기록·연결 글·대표 썸네일 있는 날
   let crawlStatusTimer = null;
   let crawlProgressTimer = null;
   let adminLoginResolver = null;
@@ -7001,12 +7017,17 @@
     document.getElementById('calendarPanel').style.display = isCalendar ? 'block' : 'none';
     document.getElementById('postsList').style.display = isCalendar ? 'none' : 'block';
     document.getElementById('pagination').style.display = isCalendar ? 'none' : 'flex';
+    // 달력 보기에서는 달력만 보이도록 랜덤 키워드 영역을 숨깁니다 (리스트로 돌아오면 다시 보임)
+    const keywordSection = document.getElementById('contentsKeywordSection');
+    if (keywordSection) keywordSection.style.display = isCalendar ? 'none' : '';
 
     document.getElementById('listModeBtn').classList.toggle('active', !isCalendar);
     document.getElementById('calendarModeBtn').classList.toggle('active', isCalendar);
 
     if (isCalendar) {
       loadCalendar();
+    } else if (!keywordState.loaded) {
+      loadKeywords();
     }
   }
 
@@ -7247,12 +7268,14 @@
   async function loadCalendarExtras(from, to) {
     const q = new URLSearchParams({ from, to });
     if (photoSensitiveOn()) q.set('show_sensitive', '1');
-    const [photos, notes, links] = await Promise.all([
+    const [photos, notes, links, covers] = await Promise.all([
       fetch(`/api/photos/daily-counts?${q}`).then(readApiJson).catch(() => ({})),
       fetch(`/api/day-notes?${q}`).then(readApiJson).catch(() => ({})),
       fetch(`/api/day-links/dates?${q}`).then(readApiJson).catch(() => ({})),
+      fetch(`/api/photos/daily-covers?${q}`).then(readApiJson).catch(() => ({})),
     ]);
-    calendarExtras = { photos: photos.days || {}, notes: new Set(notes.dates || []), links: new Set(links.dates || []) };
+    calendarExtras = { photos: photos.days || {}, notes: new Set(notes.dates || []), links: new Set(links.dates || []),
+      covers: covers.days || {} };
   }
 
   function renderMonthCalendar(year, month, daysMap) {
@@ -7307,6 +7330,10 @@
     const photoCount = calendarExtras.photos[dateKey] || 0;
     const hasNote = calendarExtras.notes.has(dateKey);
     const hasLink = calendarExtras.links && calendarExtras.links.has(dateKey);
+    const cover = calendarExtras.covers && calendarExtras.covers[dateKey];
+    const coverHtml = cover && cover.thumb_url
+      ? `<img class="calendar-day-cover" src="${escapeHtml(cover.thumb_url)}" alt="" loading="lazy" onerror="this.remove()">`
+      : '';
     const extra = photoCount || hasNote || hasLink
       ? `<div class="calendar-day-extra">${photoCount ? `<span>📷 ${photoCount}</span>` : ''}${hasNote ? '<span>📝</span>' : ''}${hasLink ? '<span title="이 날 연결된 블로그 글">🔗</span>' : ''}</div>` : '';
 
@@ -7314,6 +7341,7 @@
       <button class="calendar-day ${selectedClass}" onclick="openDayPage('${dateKey}')" title="${dateKey} — 그날 쓴 글·기록·사진 보기">
         <span class="calendar-day-number">${label}</span>
         ${count > 0 ? `<span class="calendar-day-count">${count}개</span>` : ''}${extra}
+        ${coverHtml}
         ${titleHtml}
       </button>
     `;
@@ -9126,7 +9154,7 @@
   }
 
   // ---------------- Photos 탭 ----------------
-  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], items: {}, total: 0, rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, personTag: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null, viewerFaces: null, viewerTagSources: {}, liked: {}, disliked: {}, enhance: null, enhanceMode: 'auto', showHidden: false, dayLinkDates: null, dayMonth: '', perRow: 0, viewerVoice: null };
+  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], items: {}, total: 0, rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, personTag: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null, viewerFaces: null, viewerTagSources: {}, liked: {}, disliked: {}, enhance: null, enhanceMode: 'auto', showHidden: false, dayLinkDates: null, dayMonth: '', perRow: 0, viewerVoice: null, autoplayOnOpen: false };
 
   // 사진은 두 곳에 그립니다. 사진 탭(#tab-photos)은 보기(전체·하루씩·폴더·태그·지도),
   // 설정 탭의 🛠 사진 관리 카드(#settingsPhotoManageGroup)는 정리(같은 사진·비슷한 사진·휴지통)와 민감 사진만 보기. 지금 보이는 쪽에만 그립니다
@@ -10863,6 +10891,10 @@
     // 더블클릭의 첫 클릭 때문에 이 사진 한 장만 골라진 것이면, 상세보기를 닫을 때 풀도록 적어 둡니다
     photoState.dblClickSelectedId = photoState.selected.size === 1 ? id : null;
     trackPhotoClick(id);
+    // 동영상 카드를 더블클릭하면 상세보기에서 바로 재생합니다 (이미지·다른 열기 경로는 false)
+    const item = photoState.items && photoState.items[id];
+    photoState.autoplayOnOpen = !!((item && item.media_type === 'video')
+      || (el && typeof el.querySelector === 'function' && el.querySelector('.photo-video-badge')));
     openPhotoViewer(id);
   }
 
@@ -11201,6 +11233,14 @@
     if (changed) renderPhotoSelection(); else updatePhotoSelBar();
   }
 
+  // 우클릭한 사진·선택 목록 중 동영상인지 (요약의 media_type 이나 그리드의 ▶ 배지로 판단)
+  function photoIsVideoItem(pid) {
+    const it = photoState.items[pid];
+    if (it && it.media_type === 'video') return true;
+    const cell = document.querySelector(`.photo-cell[data-id="${pid}"]`);
+    return !!(cell && cell.querySelector('.photo-video-badge'));
+  }
+
   // 고르지 않은 사진에서 누르면 그 사진만 고르고, 고른 사진에서 누르면 고른 사진 모두에 적용합니다
   function onPhotoContextMenu(ev) {
     const cell = ev.target.closest?.('.photo-cell[data-id]');
@@ -11237,6 +11277,14 @@
     }
     if (admin) {
       items.push('-');
+      // 🎞 선택된 사진 중 이미지가 2장 이상이면 GIF 마법사를 엽니다 (동영상은 빼고 안내, 우클릭한 사진을 대표로)
+      const imageIds = ids.filter((pid) => !photoIsVideoItem(pid));
+      const videoCount = ids.length - imageIds.length;
+      if (imageIds.length >= 2) {
+        const keepId = imageIds.includes(id) ? id : imageIds[0];
+        items.push({ icon: '🎞️', text: videoCount ? `GIF 만들기 (동영상 ${videoCount}장 제외)` : 'GIF 만들기',
+          run: () => openBurstWizardForPhotos(imageIds, keepId, videoCount) });
+      }
       if (one && !sensitive) items.push({ icon: '✨', text: '제미나이에게 물어보기', run: async () => {
         await openPhotoViewer(id);   // 의견 입력칸과 결과는 크게 보기의 AI 칸에 있습니다
         if (photoState.viewerDetail?.id === id) askPhotoAi(id, 'gemini');
@@ -11281,6 +11329,45 @@
   document.addEventListener('scroll', (ev) => { if (ev.target.id !== 'photoMenu') closePhotoMenu(); }, true);
   window.addEventListener('resize', closePhotoMenu);
   window.addEventListener('blur', closePhotoMenu);
+
+  // ---- 빈 곳 왼쪽 클릭으로 사진 선택 모두 해제 ----
+  // 선택된 사진이 1장 이상일 때 사진 칸·컨트롤이 아닌 빈 공간을 클릭하면 Esc·✕ 버튼과 같은 clearPhotoSelection() 으로 해제합니다.
+  // 사진 칸(.photo-cell·.photo-card·.day-photo-tile)·하단 선택 막대·우클릭 메뉴·열린 모달/뷰어·각종 컨트롤, Ctrl/Shift/Meta 클릭,
+  // 텍스트 드래그 선택 직후, 모바일 스와이프 선택 직후의 click 은 건드리지 않습니다 (우클릭은 click 이벤트가 아예 오지 않음).
+  const PHOTO_SELECTION_KEEP_SELECTOR = [
+    '.photo-cell', '.photo-card', '.day-photo-tile', '#photoSelBar', '#photoMenu', '#photoViewer',
+    '.modal-overlay', '.face-preview-modal', '.face-group-modal', '.photo-share', '.history-modal',
+    '[role="dialog"]', '[role="menu"]', '[role="button"]', '[contenteditable]',
+    'button', 'a', 'input', 'select', 'textarea', 'label', 'summary',
+  ].join(', ');
+  let photoTextSelectedAtDown = false;
+
+  function photoHasTextSelection() {
+    const sel = window.getSelection ? window.getSelection() : null;
+    return !!(sel && !sel.isCollapsed && String(sel).trim());
+  }
+
+  document.addEventListener('pointerdown', () => { photoTextSelectedAtDown = photoHasTextSelection(); }, true);
+
+  function onEmptyAreaClickClearPhotoSelection(ev) {
+    if (ev.defaultPrevented || (ev.button && ev.button !== 0)) return;   // 우클릭 등 보조 버튼은 해제하지 않음
+    if (ev.ctrlKey || ev.metaKey || ev.shiftKey) return;   // 여러 장을 고르려는 클릭
+    const draggedText = photoTextSelectedAtDown;
+    photoTextSelectedAtDown = false;
+    if (draggedText || photoHasTextSelection()) return;   // 텍스트 드래그 선택 직후에는 해제하지 않음
+    if (!photoState.selected || !photoState.selected.size) return;
+    const target = ev.target;
+    if (!target || typeof target.closest !== 'function') return;
+    if (target.closest(PHOTO_SELECTION_KEEP_SELECTOR)) return;
+    // 모바일 스와이프 선택을 마친 직후의 click 은 무시합니다 (선택 유지)
+    if (photoState.dragClickSuppress) {
+      const now = (window.performance && performance.now) ? performance.now() : Date.now();
+      if (now < photoState.dragClickSuppress) { photoState.dragClickSuppress = 0; return; }
+      photoState.dragClickSuppress = 0;
+    }
+    clearPhotoSelection();
+  }
+  document.addEventListener('click', onEmptyAreaClickClearPhotoSelection);
 
   // 목록을 다시 불러오면 보던 위치를 잃으므로, 칸에 적힌 이름만 바꿉니다
   function showRenamedPhoto(id, from, to) {
@@ -12330,6 +12417,9 @@
 
   async function openPhotoViewer(id) {
     const viewer = document.getElementById('photoViewer');
+    // 동영상 카드를 더블클릭해 열었을 때만 바로 재생 — 한 번 쓰고 바로 끕니다 (이어서 다른 사진으로 넘겨도 자동재생이 남지 않게)
+    const autoplay = !!photoState.autoplayOnOpen;
+    photoState.autoplayOnOpen = false;
     const info = document.getElementById('photoViewerInfo');
     cancelPhotoVoiceOnLeave();   // 녹음 중이던 음성 메모는 버리고(저장 안 함) 정리합니다
     photoState.viewerVoice = null;
@@ -12400,7 +12490,7 @@
     (d.tag_items || []).forEach((it) => { if (it && it.tag) photoState.viewerTagSources[it.tag] = it.source || 'ai'; });
     photoState.viewerNotes = { id: d.id, note: d.note || '', user_tags: d.user_tags || [], links: d.links || [] };
     photoState.viewerTakenAt = d.taken_at || '';
-    showViewerVideo(d);
+    showViewerVideo(d, autoplay);
     showViewerAnimation(d);
     info.innerHTML = actions + photoErrorNoticeHtml(d) + photoSystemTagsHtml(d) + photoMissingNoticeHtml(d) + photoTitleRowHtml(d) + photoEnhanceHtml(d) + photoNotesHtml(photoState.viewerNotes) + photoVoiceBoxHtml(d.id) + photoFacesBoxHtml(d) + photoAiHtml(d) + photoSubtitleHtml(d) + `<dl>
       ${takenAtRowHtml(d.id)}${d.media_type === 'video' ? row('길이', formatDuration(d.duration)) + row('코덱', d.video_codec) : ''}${row('크기', d.width && `${d.width} × ${d.height}`)}${row('파일 크기', d.size_bytes && `${(d.size_bytes / 1e6).toFixed(2)}MB`)}
@@ -13686,7 +13776,8 @@
   const BURST_WIZARD_PRESETS = [{ label: '빠름', ms: 150 }, { label: '보통', ms: 300 }, { label: '느림', ms: 600 }];
   const BURST_WIZARD_MIN_MS = 100;
   const BURST_WIZARD_MAX_MS = 1500;
-  const burstWizard = { open: false, gi: null, step: 1, photos: [], included: new Set(), keep: null, frameMs: 300,
+  const BURST_WIZARD_MAX_FRAMES = 60;   // 서버 GIF_MAX_FRAMES 와 같은 상한
+  const burstWizard = { open: false, gi: null, selection: false, excludedVideos: 0, trimmedCount: 0, step: 1, photos: [], included: new Set(), keep: null, frameMs: 300,
     outputMode: 'same', outputDir: '', cleanup: false, folders: null, folderMedia: '', previewIdx: 0, previewTimer: null,
     previewPlaying: true, busy: false, result: null };
 
@@ -13715,21 +13806,64 @@
     const presetMs = Number(delaySel ? delaySel.value : 300);
     const frameMs = Math.min(BURST_WIZARD_MAX_MS, Math.max(BURST_WIZARD_MIN_MS, Number.isFinite(presetMs) && presetMs > 0 ? presetMs : 300));
     Object.assign(burstWizard, {
-      open: true, gi, step: 1, photos, included: new Set(included),
+      open: true, gi, selection: false, excludedVideos: 0, trimmedCount: 0, step: 1, photos, included: new Set(included),
       keep: included.includes(g.keep) ? g.keep : included[0], frameMs,
       outputMode: 'same', outputDir: '', cleanup: !!cleanupDefault, folders: null, folderMedia: '',
       previewIdx: 0, previewPlaying: true, busy: false, result: null,
     });
+    setBurstWizardTitle(false);
     const modal = document.getElementById('burstWizardModal');
     if (modal) modal.style.display = 'flex';
     renderBurstWizard();
     loadBurstWizardFolders();
   }
 
+  // 우클릭 메뉴의 '🎞️ GIF 만들기' — 선택한 사진들로 기존 4단계 마법사를 엽니다 (연속 촬영 묶음이 아니어도 됨).
+  // 촬영 시각 순으로 놓고, 우클릭한 사진(keepId)이 목록에 있으면 그 사진을, 아니면 첫 사진을 대표로 정합니다.
+  // 동영상(videoCount)은 이미 빠진 목록이고 1단계에서 제외 안내를 보여 줍니다.
+  function openBurstWizardForPhotos(photoIds, keepId, videoCount = 0) {
+    const seen = new Set();
+    const ids = (photoIds || []).map(Number).filter((n) => n > 0 && !seen.has(n) && seen.add(n));
+    if (ids.length < 2) { alert('GIF 를 만들려면 사진을 두 장 이상 골라야 합니다.'); return; }
+    let photos = ids.map((pid) => photoState.items[pid]).filter(Boolean);
+    if (photos.length !== ids.length) { alert('사진 정보를 불러오지 못했습니다. 목록을 새로고침한 뒤 다시 시도해 주세요.'); return; }
+    const shotKey = (p) => { const t = String((p && p.taken_at) || ''); return t.length > 10 ? t.slice(0, 19).replace('T', ' ') : ''; };
+    photos = photos.slice().sort((a, b) => {
+      const ta = shotKey(a), tb = shotKey(b);
+      if (ta !== tb) return (ta ? 0 : 1) - (tb ? 0 : 1) || (ta < tb ? -1 : 1);   // 시각이 없는 사진은 맨 뒤
+      return Number(a.id) - Number(b.id);
+    });
+    let trimmed = 0;
+    if (photos.length > BURST_WIZARD_MAX_FRAMES) {
+      trimmed = photos.length - BURST_WIZARD_MAX_FRAMES;
+      photos = photos.slice(0, BURST_WIZARD_MAX_FRAMES);
+    }
+    const keep = photos.some((p) => p.id === Number(keepId)) ? Number(keepId) : photos[0].id;
+    const delaySel = document.getElementById('photoBurstDelay');
+    const presetMs = Number(delaySel ? delaySel.value : 300);
+    const frameMs = Math.min(BURST_WIZARD_MAX_MS, Math.max(BURST_WIZARD_MIN_MS, Number.isFinite(presetMs) && presetMs > 0 ? presetMs : 300));
+    Object.assign(burstWizard, {
+      open: true, gi: null, selection: true, excludedVideos: Math.max(0, Number(videoCount) || 0), trimmedCount: trimmed,
+      step: 1, photos, included: new Set(photos.map((p) => p.id)), keep, frameMs,
+      outputMode: 'same', outputDir: '', cleanup: false, folders: null, folderMedia: '',
+      previewIdx: 0, previewPlaying: true, busy: false, result: null,
+    });
+    setBurstWizardTitle(true);
+    const modal = document.getElementById('burstWizardModal');
+    if (modal) modal.style.display = 'flex';
+    renderBurstWizard();
+    loadBurstWizardFolders();
+  }
+
+  function setBurstWizardTitle(selection) {
+    const title = document.getElementById('burstWizardTitle');
+    if (title) title.textContent = selection ? '🎞 사진 GIF 만들기' : '🎞 연속 사진 GIF 만들기';
+  }
+
   function closeBurstWizard() {
     const created = !!(burstWizard.result && burstWizard.result.gif_id);
     stopBurstWizardPreview();
-    burstWizard.open = false; burstWizard.gi = null; burstWizard.result = null;
+    burstWizard.open = false; burstWizard.gi = null; burstWizard.result = null; burstWizard.selection = false;
     const modal = document.getElementById('burstWizardModal');
     if (modal) modal.style.display = 'none';
     if (created) {
@@ -13827,7 +13961,9 @@
           <span>GIF 의 방향·해상도 기준이고, 원본을 정리할 때 남는 사진입니다.</span></div>
       </div>
       <div class="bw-photo-grid">${cards}</div>
-      <p class="bw-hint">포함 ${bwIncludedIds().length}장 / 전체 ${w.photos.length}장 · 체크를 끄면 GIF 에서 빼고, 사진을 누르면 대표로 정합니다.</p>`;
+      <p class="bw-hint">포함 ${bwIncludedIds().length}장 / 전체 ${w.photos.length}장 · 체크를 끄면 GIF 에서 빼고, 사진을 누르면 대표로 정합니다.</p>
+      ${w.excludedVideos ? `<p class="bw-hint">동영상 ${w.excludedVideos}장은 GIF 에 넣을 수 없어 제외했습니다.</p>` : ''}
+      ${w.trimmedCount ? `<p class="bw-hint">GIF 는 한 번에 ${BURST_WIZARD_MAX_FRAMES}장까지 만들 수 있어 앞 ${BURST_WIZARD_MAX_FRAMES}장만 넣었습니다 (나머지 ${w.trimmedCount}장 제외).</p>` : ''}`;
   }
 
   function bwToggleInclude(id) {
@@ -14034,8 +14170,10 @@
     const ids = bwIncludedIds();
     if (ids.length < 2 || !ids.includes(w.keep)) return;
     const val = (id) => Number(document.getElementById(id)?.value);
-    const body = { ids, keep_id: w.keep, cleanup: w.cleanup, max_distance: val('photoDistance'), max_gap: val('photoBurstGap'),
-      size: val('photoBurstSize'), frame_ms: w.frameMs };
+    const body = burstWizard.selection
+      ? { photo_ids: ids, keep_id: w.keep, cleanup: w.cleanup, size: val('photoBurstSize'), frame_ms: w.frameMs }
+      : { ids, keep_id: w.keep, cleanup: w.cleanup, max_distance: val('photoDistance'), max_gap: val('photoBurstGap'),
+        size: val('photoBurstSize'), frame_ms: w.frameMs };
     if (w.outputMode === 'custom' && w.outputDir.trim()) body.output_dir = w.outputDir.trim();
     w.busy = true; renderBurstWizard();
     try {
@@ -17736,7 +17874,8 @@
   }
 
   // 동영상: 미리보기 장면을 포스터로 두고 원본을 스트리밍. 브라우저가 못 여는 형식(AVI, WMV, 일부 HEVC)은 내려받기 안내
-  function showViewerVideo(d) {
+  // autoplay=true 는 동영상 카드를 더블클릭해 연 경우에만 — 로드되는 대로 바로 재생합니다 (음소거 강제 없음)
+  function showViewerVideo(d, autoplay = false) {
     stopViewerVideo();
     if (d.media_type !== 'video') return;
     const sens = photoSensitiveOn() ? '&show_sensitive=1' : '';
@@ -17768,6 +17907,12 @@
       v.style.display = '';
       img.style.display = 'none';
       applyViewerVideoRotation(viewerVideoRotation(d));
+      if (autoplay) {
+        try {
+          const p = v.play();
+          if (p && typeof p.catch === 'function') p.catch(() => {});   // 자동재생 정책(AbortError·NotAllowedError 등)으로 막혀도 조용히 컨트롤로 수동 재생
+        } catch (e) { /* 구형 브라우저에서 play() 가 예외를 던져도 무시 */ }
+      }
     };
     const compat = () => playCompatVideo(d, sens, play, note);
     const playable = ['mp4', 'mov', 'm4v', 'webm'].includes((d.format || '').toLowerCase());

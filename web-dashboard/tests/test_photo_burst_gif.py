@@ -72,17 +72,20 @@ class BurstTestCase(unittest.TestCase):
             return getattr(self.client, method)(path, environ_base={"REMOTE_ADDR": "127.0.0.1"}, **kw)
 
     def add(self, taken_at, color=RED, *, phash="0" * 16, dhash="0" * 16, camera="CAM", brightness=120,
-            sharpness=900, size=(320, 240), exif=None):
+            sharpness=900, size=(320, 240), exif=None, media_type="image", fmt="JPEG", is_animated=0, ext=".jpg"):
         self._n += 1
-        rel = f"Pictures/IMG_{self._n:04d}.jpg"
-        Image.new("RGB", size, color).save(self.root / rel, quality=95, comment=str(self._n).encode())
+        rel = f"Pictures/IMG_{self._n:04d}{ext}"
+        if media_type == "video":
+            (self.root / rel).write_bytes(b"\x00\x00\x00\x18ftypmp42" + str(self._n).encode())
+        else:
+            Image.new("RGB", size, color).save(self.root / rel, format=fmt, quality=95, comment=str(self._n).encode())
         path = self.root / rel
         pid = self.conn.execute(
             """INSERT INTO photos (sha256, size_bytes, format, media_type, taken_at, camera_model, width, height,
-                   phash, dhash, brightness, sharpness, clipped_ratio, exif_json)
-               VALUES (?, ?, 'JPEG', 'image', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)""",
-            (pix.sha256_file(path), path.stat().st_size, taken_at, camera, *size, phash, dhash, brightness,
-             sharpness, exif)).lastrowid
+                   phash, dhash, brightness, sharpness, clipped_ratio, exif_json, is_animated)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)""",
+            (pix.sha256_file(path), path.stat().st_size, fmt, media_type, taken_at, camera, *size, phash, dhash,
+             brightness, sharpness, exif, is_animated)).lastrowid
         self.conn.execute("""INSERT INTO photo_files (photo_id, media_id, rel_path, file_name, size_bytes, missing)
                              VALUES (?, 1, ?, ?, ?, 0)""", (pid, rel, path.name, path.stat().st_size))
         self.conn.commit()
@@ -488,6 +491,119 @@ class BurstGifApiTest(BurstTestCase):
         self.assertEqual(self.post(ids=ids[:1], keep_id=ids[0]).status_code, 400)
         self.assertEqual(self.post(ids=ids, keep_id=ids[0], size=99999).status_code, 400)
         self.assertEqual(self.post(ids="x", keep_id=ids[0]).status_code, 400)
+
+    # ---- 우클릭 '🎞️ GIF 만들기' — 임의로 고른 사진(photo_ids) ----
+
+    def selection(self, specs):
+        """연속 촬영 묶음이 아닌(날짜·카메라가 제각각인) 사진들. [(taken_at, color, camera), ...]"""
+        return [self.add(t, color, camera=camera) for t, color, camera in specs]
+
+    def test_photo_ids_arbitrary_selection_makes_gif_in_shot_order(self):
+        self.admin()
+        # 등록 순서·선택 순서와 촬영 시각을 다르게 (서로 다른 날짜·카메라 — 연속 촬영 묶음이 아님)
+        late = self.add("2026-12-21T10:00:00", BLUE, camera="B")
+        early = self.add("2026-12-19T10:00:00", RED, camera="A")
+        mid = self.add("2026-12-20T10:00:00", GREEN, camera="C")
+        self.assertEqual(self.groups(), [])   # 기존 연속 촬영 묶음에는 없음
+        resp = self.post(photo_ids=[late, early, mid], keep_id=mid, frame_ms=150)
+        data = resp.get_json()
+        self.assertEqual(resp.status_code, 200, data)
+        self.assertEqual((data["frames"], data["moved"], data["existing"]), (3, 0, False))
+        gif_path = self.root / data["path"]
+        self.assertTrue(gif_path.is_file())
+        with Image.open(gif_path) as gif:
+            self.assertEqual((gif.n_frames, gif.info["duration"], gif.info["loop"]), (3, 150, 0))
+            for i, color in enumerate((RED, GREEN, BLUE)):   # 촬영 시각 순
+                gif.seek(i)
+                got = gif.convert("RGB").getpixel((100, 100))
+                self.assertTrue(all(abs(x - y) < 12 for x, y in zip(got, color)), (i, got))
+        # 대표 사진(중간)의 촬영 시각·메타데이터를 승계하고 원본은 그대로 둡니다
+        row = self.conn.execute("SELECT taken_at, is_animated, phash FROM photos WHERE id = ?", (data["gif_id"],)).fetchone()
+        self.assertEqual(tuple(row), ("2026-12-20T10:00:00", 1, None))
+        self.assertIn("myAgent 연속 사진 GIF", self.note_of(data["gif_id"]))
+        self.assertIn("원본(3장)", self.note_of(data["gif_id"]))
+        self.assertTrue(all(self.path_of(i).exists() for i in (late, early, mid)))
+
+    def test_photo_ids_cleanup_and_output_dir(self):
+        self.admin()
+        early, mid, late = self.selection([("2026-12-19T10:00:00", RED, "A"),
+                                            ("2026-12-20T10:00:00", GREEN, "B"),
+                                            ("2026-12-21T10:00:00", BLUE, "C")])
+        resp = self.post(photo_ids=[early, mid, late], keep_id=early, cleanup=True,
+                         output_dir="Pictures/GIF/선택")
+        data = resp.get_json()
+        self.assertEqual(resp.status_code, 200, data)
+        self.assertEqual((data["frames"], data["moved"], data["output_dir"]), (3, 2, "Pictures/GIF/선택"))
+        self.assertTrue(data["path"].startswith("Pictures/GIF/선택/"))
+        self.assertEqual([self.path_of(i).exists() for i in (early, mid, late)], [True, False, False])
+        # 정리함에서 되돌리기
+        self.assertEqual(pix.restore_batch(self.conn, self.cfg, data["batch"])["restored"], 2)
+        self.assertTrue(all(self.path_of(i).exists() for i in (early, mid, late)))
+        for bad in ("../outside", "Pictures/../../outside", "/etc/evil", ".photo_trash"):
+            with self.subTest(bad=bad):
+                r = self.post(photo_ids=[early, mid], keep_id=early, frame_ms=320, output_dir=bad)
+                self.assertEqual(r.status_code, 400, r.get_json())
+                self.assertEqual(r.get_json().get("error_code"), "bad_output_dir")
+        self.assertFalse((self.root.parent / "outside").exists())
+
+    def test_photo_ids_inherits_sensitive_hidden_and_requires_keep(self):
+        self.admin()
+        early, mid, late = self.selection([("2026-12-19T10:00:00", RED, "A"),
+                                            ("2026-12-20T10:00:00", GREEN, "B"),
+                                            ("2026-12-21T10:00:00", BLUE, "C")])
+        shas = {i: self.conn.execute("SELECT sha256 FROM photos WHERE id = ?", (i,)).fetchone()[0] for i in (early, mid, late)}
+        pix.mark_sensitive(self.conn, [shas[early]])
+        pix.mark_hidden(self.conn, [shas[late]])
+        self.conn.commit()
+        data = self.post(photo_ids=[early, mid, late], keep_id=mid).get_json()
+        flags = self.conn.execute("""SELECT sensitive, hidden FROM photo_flags WHERE sha256 =
+                                     (SELECT sha256 FROM photos WHERE id = ?)""", (data["gif_id"],)).fetchone()
+        self.assertEqual(tuple(flags), (1, 1))
+        # 대표가 선택 안에 없거나 1장·빈 목록·잘못된 형식
+        self.assertEqual(self.post(photo_ids=[early, mid], keep_id=late).status_code, 400)
+        self.assertEqual(self.post(photo_ids=[early], keep_id=early).status_code, 400)
+        self.assertEqual(self.post(photo_ids=[], keep_id=early).status_code, 400)
+        self.assertEqual(self.post(photo_ids="x", keep_id=early).status_code, 400)
+        self.assertEqual(self.post(photo_ids=[early, True], keep_id=early).status_code, 400)
+        self.assertEqual(self.post(photo_ids=[early, mid], keep_id=early, frame_ms=50).status_code, 400)
+
+    def test_photo_ids_rejects_unknown_video_animated_and_unauthorized(self):
+        self.admin()
+        early, mid = self.selection([("2026-12-19T10:00:00", RED, "A"),
+                                      ("2026-12-20T10:00:00", GREEN, "B")])
+        video = self.add("2026-12-21T10:00:00", BLUE, camera="C", media_type="video", fmt="MP4", ext=".mp4")
+        animated = self.add("2026-12-22T10:00:00", RED, camera="D", fmt="GIF", is_animated=1, ext=".gif")
+        # 존재하지 않는 사진 id
+        r = self.post(photo_ids=[early, 987654], keep_id=early)
+        self.assertEqual((r.status_code, r.get_json().get("error_code")), (400, "photo_not_found"))
+        # 동영상·움직이는 GIF 는 재료로 쓸 수 없음
+        for bad in (video, animated):
+            with self.subTest(bad=bad):
+                r = self.post(photo_ids=[early, mid, bad], keep_id=early)
+                self.assertEqual((r.status_code, r.get_json().get("error_code")), (400, "not_image"))
+        self.assertEqual(list(self.root.rglob("*_연속사진_*.gif")), [])
+        # 로그인하지 않으면 401, 관리자가 아니면 403 admin_required
+        anon = dashboard_app.app.test_client()
+        with mock.patch.dict(os.environ, {"DASHBOARD_LOCAL_MODE": "1"}):
+            r = anon.post("/api/photos/bursts/gif", json={"photo_ids": [early, mid], "keep_id": early},
+                          environ_base={"REMOTE_ADDR": "127.0.0.1"})
+        self.assertEqual(r.status_code, 401, r.get_data(as_text=True)[:200])
+        with self.client.session_transaction() as sess:
+            sess.pop("admin_authenticated", None)
+        r = self.post(photo_ids=[early, mid], keep_id=early)
+        self.assertEqual((r.status_code, r.get_json().get("code")), (403, "admin_required"))
+
+    def test_photo_ids_without_shot_time_still_works(self):
+        self.admin()
+        a = self.add(None, RED, camera="A")
+        b = self.add(None, GREEN, camera="B")
+        resp = self.post(photo_ids=[b, a], keep_id=a)
+        data = resp.get_json()
+        self.assertEqual(resp.status_code, 200, data)
+        self.assertEqual(data["frames"], 2)
+        self.assertTrue((self.root / data["path"]).is_file())
+        with Image.open(self.root / data["path"]) as gif:
+            self.assertEqual(gif.n_frames, 2)
 
 
 if __name__ == "__main__":

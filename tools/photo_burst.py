@@ -466,7 +466,8 @@ def create_burst_gif(conn, cfg, ids, keep_id, sources, size=800, delay_ms=300, a
             raise BurstError(f"저장 폴더를 만들지 못했습니다: {exc}")
 
     first = rows[ids[0]]
-    started = shot_time(first["taken_at"])
+    # 임의로 고른 사진(photo_ids) 중 촬영 시각이 있는 사진이 하나도 없으면 파일 이름·수정 시각은 지금 시각으로 둡니다
+    started = shot_time(first["taken_at"]) or datetime.now(KST).replace(tzinfo=None)
     # 대표 사진의 촬영 시각을 GIF 에 그대로 승계합니다 (첫 장면 시각이 아니라 대표의 시각)
     keep_taken = rows[keep_id]["taken_at"]
     names = {}

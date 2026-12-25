@@ -1615,14 +1615,17 @@ class BurstGifError(Exception):
 
 
 def create_burst_gif_for_ids(ids, keep_id, max_distance=SIMILAR_FILTER_DISTANCE, max_gap=None,
-                             size=800, delay_ms=300, cleanup=False, actor="대시보드", output_dir=None):
+                             size=800, delay_ms=300, cleanup=False, actor="대시보드", output_dir=None,
+                             selection=False):
     """연속으로 찍은 사진 id 들로 GIF 를 만들어 저장합니다.
 
     관리자 화면(/api/photos/bursts/gif)과 아이폰 정리 탭(/api/phone/bursts/gif)이 함께 씁니다.
     호출자가 입력 형식(두 장 이상·대표 포함·지원 크기·간격)은 먼저 확인합니다.
     output_dir: 매체 루트 기준 저장 폴더 (None 이면 대표 사진과 같은 폴더). 잘못된 경로는 BurstGifError(400).
-    DB 기준으로 연속 촬영 묶음인지 다시 확인하고, 성공하면 result dict 를 돌려줍니다. 실패는 BurstGifError.
-    원본 사진은 cleanup=True 일 때만, 그리고 GIF 저장·등록이 끝난 뒤에만 정리함(.photo_trash)으로 옮깁니다."""
+    selection=True 면 연속 촬영 묶음이 아닌 임의로 고른 사진(photo_ids)으로도 만듭니다. 이때 사진이 실제로
+    있는지·이미지인지(동영상·움직이는 GIF 아님)·관리자가 다룰 수 있는지 확인하고 촬영 시각 순으로 정렬합니다.
+    selection=False(기본)면 DB 기준으로 연속 촬영 묶음인지 다시 확인하고, 성공하면 result dict 를 돌려줍니다.
+    실패는 BurstGifError. 원본 사진은 cleanup=True 일 때만, 그리고 GIF 저장·등록이 끝난 뒤에만 정리함(.photo_trash)으로 옮깁니다."""
     if max_gap is None:
         max_gap = photo_burst.DEFAULT_MAX_GAP
     if output_dir is not None:
@@ -1638,11 +1641,31 @@ def create_burst_gif_for_ids(ids, keep_id, max_distance=SIMILAR_FILTER_DISTANCE,
         if conn is None:
             raise BurstGifError("photo index DB가 없습니다", 404)
         wanted = set(ids)
-        # 화면·앱이 보낸 목록을 그대로 믿지 않고 지금 DB 기준으로 연속 촬영인지 다시 확인합니다
-        group = next((g["ids"] for g in photo_burst.burst_groups(conn, max_distance, max_gap) if keep_id in g["ids"]), [])
-        if not wanted <= set(group):
-            raise BurstGifError("연속으로 찍은 묶음이 아닌 사진이 있습니다. 목록을 새로고침해 주세요", 400, "not_burst")
-        ids = [i for i in group if i in wanted]
+        if selection:
+            # 임의로 고른 사진(photo_ids): 묶음 여부와 상관없이 DB 에서 직접 검증합니다
+            marks = ",".join("?" * len(wanted))
+            rows = conn.execute(
+                f"""SELECT p.id, p.taken_at, COALESCE(p.media_type, 'image') AS media_type,
+                           COALESCE(p.is_animated, 0) AS is_animated
+                    FROM photos p WHERE p.id IN ({marks})""", list(wanted)).fetchall()
+            found = {r["id"]: r for r in rows}
+            missing = sorted(wanted - set(found))
+            if missing:
+                raise BurstGifError(f"사진 {len(missing)}장을 찾을 수 없습니다. 목록을 새로고침해 주세요", 400, "photo_not_found")
+            if any(found[i]["media_type"] != "image" or found[i]["is_animated"] for i in wanted):
+                raise BurstGifError("동영상이나 움직이는 GIF 는 GIF 재료로 쓸 수 없습니다", 400, "not_image")
+            # 관리자 전용 경로지만 숨김·민감 사진은 관리자만 다룰 수 있는지 한 번 더 확인합니다
+            if any(_get_visible_photo(conn, i, allow_sensitive=True) is None for i in wanted):
+                raise BurstGifError("GIF 로 만들 수 없는 사진이 있습니다", 403, "photo_forbidden")
+            # 화면의 선택 순서와 상관없이 촬영 시각 순(시각이 없으면 맨 뒤)으로 프레임을 놓습니다
+            times = {r["id"]: photo_burst.shot_time(r["taken_at"]) for r in rows}
+            ids = sorted(found, key=lambda i: (times[i] is None, times[i] or datetime.min, i))
+        else:
+            # 화면·앱이 보낸 목록을 그대로 믿지 않고 지금 DB 기준으로 연속 촬영인지 다시 확인합니다
+            group = next((g["ids"] for g in photo_burst.burst_groups(conn, max_distance, max_gap) if keep_id in g["ids"]), [])
+            if not wanted <= set(group):
+                raise BurstGifError("연속으로 찍은 묶음이 아닌 사진이 있습니다. 목록을 새로고침해 주세요", 400, "not_burst")
+            ids = [i for i in group if i in wanted]
         sources = {i: _source_path(conn, cfg, i) for i in ids}
         lost = [i for i in ids if sources[i] is None]
         if lost:
@@ -1703,6 +1726,8 @@ def create_burst_gif_for_ids(ids, keep_id, max_distance=SIMILAR_FILTER_DISTANCE,
 def api_photo_burst_gif():
     """연속 사진을 촬영 순서대로 GIF 로 만들어 저장합니다 (관리자).
     body: {ids, keep_id, max_distance?, max_gap?, size?, frame_ms? (예전 이름 delay_ms?), cleanup?, output_dir?}
+    또는 {photo_ids, keep_id, ...} — 우클릭 메뉴 'GIF 만들기'로 임의로 고른 사진들. 이때는 연속 촬영 묶음이
+    아니어도 되고, 서버가 존재·이미지 여부(동영상/움직이는 GIF 불가)·권한을 확인한 뒤 촬영 시각 순으로 놓습니다.
     frame_ms: 프레임 간격 80~2000ms (기본 300). output_dir: 매체 루트 기준 저장 폴더 (기본: 대표 사진과 같은 폴더).
     cleanup=true 면 GIF 저장·등록이 끝난 뒤에만 대표 사진을 뺀 나머지 원본을 정리함으로 옮깁니다 (되돌릴 수 있음).
     새 GIF 의 photo_flags.note·photo_history 에 원본 목록·대표·간격·해상도·용량·정리함 이동을 기록합니다."""
@@ -1710,9 +1735,22 @@ def api_photo_burst_gif():
     if denied:
         return denied
     body = _json_object()
+    selection = body.get("photo_ids") is not None
     try:
         keep_id = int(body.get("keep_id"))
-        wanted = {int(i) for i in body.get("ids") or []}
+        if selection and not isinstance(body.get("photo_ids"), list):
+            return jsonify({"error": "photo_ids 는 사진 id 배열이어야 합니다"}), 400
+        raw_ids = body.get("photo_ids") if selection else (body.get("ids") or [])
+        if not isinstance(raw_ids, list):
+            return jsonify({"error": "ids, keep_id 가 필요합니다"}), 400
+        wanted = set()
+        for value in raw_ids:
+            if isinstance(value, bool):
+                raise ValueError("invalid photo id")
+            n = int(value)
+            if n <= 0:
+                raise ValueError("invalid photo id")
+            wanted.add(n)
         max_distance, max_gap = _burst_limits(body)
         size = int(body.get("size", 800))
     except (TypeError, ValueError):
@@ -1732,7 +1770,8 @@ def api_photo_burst_gif():
         return jsonify({"error": "지원하지 않는 GIF 크기입니다"}), 400
     try:
         result = create_burst_gif_for_ids(wanted, keep_id, max_distance, max_gap, size, frame_ms,
-                                          cleanup=body.get("cleanup") is True, output_dir=output_dir)
+                                          cleanup=body.get("cleanup") is True, output_dir=output_dir,
+                                          selection=selection)
     except BurstGifError as exc:
         return exc.response()
     return jsonify(result)
@@ -4805,6 +4844,48 @@ def api_photo_daily_counts():
                       AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0))
                 WHERE d BETWEEN ? AND ? GROUP BY d""", (start.isoformat(), end.isoformat())).fetchall()
         return jsonify({"days": {r["d"]: r["count"] for r in rows}})
+    finally:
+        conn.close()
+
+
+@bp.route("/api/photos/daily-covers")
+def api_photo_daily_covers():
+    """달력용: 날짜(YYYY-MM-DD)마다 대표 사진 한 장의 photo_id 와 썸네일 주소. ?from=YYYY-MM-DD&to=YYYY-MM-DD (최대 62일).
+    사진 목록과 같은 가시성(민감·숨김·허용 태그)과 missing = 0 필터를 통과한 사진에서만 고르고,
+    하루씩 보기(/api/photos/days)와 같은 순서(좋아요 → 비추천·우선순위 낮춤 뒤로 → 인물 → 이미지(동영상보다)
+    → 선명한 것 → 먼저 찍은 것)로 그날의 대표 한 장을 정합니다. 사진이 있는 날만 응답에 들어갑니다.
+    응답: {"days": {"2026-12-25": {"photo_id": 123, "thumb_url": "/api/photos/123/image?size=s", "rotation": 0}}}"""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    try:
+        start = datetime.strptime(request.args.get("from", ""), "%Y-%m-%d").date()
+        end = datetime.strptime(request.args.get("to", ""), "%Y-%m-%d").date()
+    except ValueError:
+        return jsonify({"error": "from, to 는 YYYY-MM-DD 형식이어야 합니다"}), 400
+    if end < start or (end - start).days > 62:
+        return jsonify({"error": "기간은 62일 이내여야 합니다"}), 400
+    conn, _ = _db()
+    if conn is None:
+        return jsonify({"days": {}})
+    try:
+        person_sql, disliked_sql, low_priority_sql = _photo_day_cover_sql(conn)
+        base = f"""SELECT p.id, {pix.PHOTO_DAY_SQL} AS d, {LIKED_SQL} AS liked, {disliked_sql} AS disliked,
+                          {low_priority_sql} AS low_priority, {person_sql} AS has_person,
+                          COALESCE(p.media_type, 'image') AS media_type, p.sharpness, p.taken_at,
+                          {ROTATION_SQL} AS rotation
+                   FROM photos p WHERE {_visibility_clause()} AND {LIVE_FILE_SQL}"""
+        rows = conn.execute(
+            f"""SELECT d, id, rotation FROM (
+                    SELECT d, id, rotation,
+                           ROW_NUMBER() OVER (PARTITION BY d ORDER BY liked DESC, disliked ASC, low_priority ASC,
+                                              has_person DESC, media_type = 'video', sharpness IS NULL, sharpness DESC,
+                                              taken_at, id) AS rn
+                    FROM ({base}) WHERE d BETWEEN ? AND ?)
+                WHERE rn = 1""", (start.isoformat(), end.isoformat())).fetchall()
+        sens = "&show_sensitive=1" if _show_sensitive() else ""
+        return jsonify({"days": {r["d"]: {"photo_id": r["id"], "rotation": r["rotation"] or 0,
+                                       "thumb_url": f"/api/photos/{r['id']}/image?size=s{sens}"}
+                                 for r in rows}})
     finally:
         conn.close()
 
