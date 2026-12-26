@@ -29,7 +29,7 @@ struct CleanupConfirm: Identifiable {
     var removesAll = false
 }
 
-/// GIF 마법사 3단계 — GIF를 만든 뒤 원본 사진을 어떻게 정리할지 (`cleanup_mode`)
+/// GIF를 만든 뒤 원본 사진을 어떻게 정리할지 (`cleanup_mode`)
 /// 서버 원본은 정리함(.photo_trash, 대시보드에서 복원 가능), 아이폰 사진은 ‘최근 삭제된 항목’(30일 안에 복구)으로 옮깁니다.
 enum BurstGIFCleanupMode: String, CaseIterable, Identifiable {
     case keepAll = "keep_all"
@@ -40,17 +40,9 @@ enum BurstGIFCleanupMode: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .keepAll: return "원본 유지"
-        case .keepRep: return "대표 사진만 남기기"
-        case .deleteAll: return "모두 지우기 (GIF만 남김)"
-        }
-    }
-
-    var detail: String {
-        switch self {
-        case .keepAll: return "아이폰 사진과 서버 원본을 그대로 둬요."
-        case .keepRep: return "대표 사진 1장만 남기고 나머지를 정리해요."
-        case .deleteAll: return "대표 사진까지 모두 정리해 GIF만 남겨요."
+        case .keepAll: return "모두 남기기"
+        case .keepRep: return "★만 남기기"
+        case .deleteAll: return "모두 삭제"
         }
     }
 
@@ -58,7 +50,7 @@ enum BurstGIFCleanupMode: String, CaseIterable, Identifiable {
     var legacyCleanupFlag: Bool { self != .keepAll }
 }
 
-/// GIF 마법사(4단계)에서 고른 값
+/// GIF 화면에서 고른 값
 struct BurstGIFDraft {
     let group: CleanupGroup
     let assets: [PHAsset]     // GIF에 넣을 사진(촬영 순서)
@@ -1055,13 +1047,13 @@ final class CleanupModel: ObservableObject {
 
     // MARK: GIF 만들기 — 서버 우선, 안 되면 아이폰 안에서 만들어 사진 보관함에 저장
 
-    /// GIF 마법사 4단계에서 고른 값으로 GIF를 만듭니다. 성공하면 결과 문구와 정리 모드·정리할 사진을 돌려줍니다.
+    /// GIF 화면에서 고른 값으로 GIF를 만듭니다. 성공하면 결과 문구와 정리 모드·정리할 사진을 돌려줍니다.
     func createBurstGIF(_ draft: BurstGIFDraft) async -> Result<BurstGIFResult, CleanupError> {
         guard workingGroupId == nil else {
-            return .failure(CleanupError("다른 작업을 처리하고 있어요. 잠시 뒤 다시 시도해 주세요."))
+            return .failure(CleanupError("다른 작업을 처리하는 중입니다"))
         }
         guard draft.assets.count >= 2, draft.assets.contains(where: { $0.localIdentifier == draft.keeper }) else {
-            return .failure(CleanupError("대표 사진을 포함해 두 장 이상 골라야 GIF를 만들 수 있어요."))
+            return .failure(CleanupError("두 장 이상 골라 주세요"))
         }
         workingGroupId = draft.group.id
         lastError = nil
@@ -1085,7 +1077,7 @@ final class CleanupModel: ObservableObject {
         }
     }
 
-    /// GIF를 만든 뒤 확인 Alert 에서 허락한 경우에만: 포함한 사진 중 대표 1장만 남기고 '최근 삭제된 항목'으로 옮깁니다.
+    /// GIF를 만든 뒤 완료 화면의 🗑 를 누르고 iOS 확인 창에서 허락한 경우에만 remove 를 '최근 삭제된 항목'으로 옮깁니다.
     @discardableResult
     func cleanupAfterBurstGIF(group: CleanupGroup, keeper: String, remove: [PHAsset], gifNote: String) async -> Bool {
         guard !remove.isEmpty else { return true }
@@ -1111,11 +1103,12 @@ final class CleanupModel: ObservableObject {
                     keepers.removeValue(forKey: old.id)
                 }
             }
-            message = "\(gifNote) \(remove.count)장을 최근 삭제된 항목으로 옮겼습니다."
+            message = "\(remove.count)장 삭제됨"
             return true
         } catch {
             message = gifNote
-            lastError = "사진을 정리하지 못했습니다: \(error.localizedDescription) — GIF는 만들었고 사진은 지우지 않았습니다."
+            lastError = (error as? PHPhotosError)?.code == .userCancelled
+                ? "삭제를 취소했습니다" : "삭제하지 못했습니다: \(error.localizedDescription)"
             return false
         }
     }
@@ -1140,8 +1133,7 @@ final class CleanupModel: ObservableObject {
                                                          cleanupMode: draft.cleanupMode)
             switch result {
             case .success(let made):
-                let note = made.path.isEmpty ? "서버 사진 목록에 GIF를 저장했습니다."
-                                           : "서버 사진 목록에 GIF를 저장했습니다(\(made.path))."
+                let note = made.path.isEmpty ? "서버에 저장됨" : "서버에 저장됨 · \(made.path)"
                 return BurstGIFOutcome(note: note, usedServer: true,
                                        serverMovedFiles: made.moved, serverSkippedFiles: made.skipped)
             case .failure(let error):
