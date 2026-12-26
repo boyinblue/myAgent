@@ -419,13 +419,31 @@ def api_phone_upload():
         _end_upload(upload_token)
 
 
+def _similar_pairs_stale():
+    """마지막 photo_similar_pairs 계산 뒤에 사진(phash 보유)이 늘거나 줄었는지.
+    폰 업로드는 파일을 바로 인덱싱해 두어 다음 스캔의 scan_medium 이 '변경 없음(changed=False)'으로 보므로,
+    sync-done 이 그런 경우에도 백그라운드 스캔을 통해 비슷한 사진 쌍 계산을 이어 가게 여기서 확인합니다.
+    읽기만 하며, 확인에 실패하면 False(스캔 시작 조건에 영향 없음)."""
+    conn = None
+    try:
+        conn = _db()
+        return bool(pix.similar_pairs_stale(conn))
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 @bp.route("/api/phone/sync-done", methods=["POST"])
 def api_phone_sync_done():
-    """앱이 한 차례 전송을 마치면 부릅니다. 새로 저장한 파일이 있으면 사진 스캔을 시작해 대시보드에 나오게 합니다."""
+    """앱이 한 차례 전송을 마치면 부릅니다. 새로 저장한 파일이 있으면 사진 스캔을 시작해 대시보드에 나오게 합니다.
+    새로 저장한 게 없어도 마지막 similar_pairs 계산 뒤 사진이 바뀌어 있으면(폰 업로드 직후 등) 스캔을 시작해
+    비슷한 사진 쌍(photo_similar_pairs)을 백그라운드에서 다시 계산하게 합니다."""
     if not _authorized():
         return _deny()
     body = request.get_json(silent=True) or {}
-    if not int(body.get("saved") or 0):
+    if not int(body.get("saved") or 0) and not _similar_pairs_stale():
         return jsonify({"scan": "not_needed"})
     if _scan_hook["running"]():
         return jsonify({"scan": "already_running"})

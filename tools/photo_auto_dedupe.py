@@ -46,6 +46,7 @@ CONFLICT_ACTION = "auto_dedupe_conflict"  # 자동으로 못 한 충돌·애매�
 NOTICE_DAYS = 30                        # 이 기간에 남긴 충돌만 알립니다 (사본 두 장이 아직 다 살아 있을 때만)
 PHASH_MAX = 2                           # 회전 변형을 포함한 pHash 거리 한계 (엄격)
 DHASH_MAX = 1                           # EXIF 회전을 보정한 dHash 거리 한계 (엄격)
+AUTO_DEDUPE_BUDGET = 600.0              # 스캔 끝 자동 비교(after_scan)에 쓸 기본 시간(초). config photo_index.auto_dedupe_budget 로 바꿀 수 있음
 HEIC_MAX_DIFF, HEIC_MAX_LOCAL = heic.MAX_DIFF, heic.MAX_LOCAL_DIFF   # 1.0 · 4.0 (같은 크기 HEIC·JPG)
 RESIZE_MAX_DIFF, RESIZE_MAX_LOCAL = 3.0, 10.0                         # 크기를 줄인 사본 (photo_diff 실측 기준 — 이보다 다르면 확인 필요)
 ORIGINAL_PIXEL_RATIO = 0.75             # 사본 화소 수가 원본의 75% 이하여야 '명확히 원본'
@@ -789,11 +790,15 @@ def open_conflicts(conn, now=None, days=NOTICE_DAYS):
     return out
 
 
-def after_scan(conn, cfg, budget=120.0):
-    """스캔 끝에 부릅니다 (photo_index.find_same_copies_after_scan). config photo_index.auto_dedupe 가 참일 때만 돕니다."""
+def after_scan(conn, cfg, budget=None):
+    """스캔 끝에 부릅니다 (photo_index.find_same_copies_after_scan). config photo_index.auto_dedupe 가 참일 때만 돕니다.
+    budget 이 없으면 config photo_index.auto_dedupe_budget → 기본 AUTO_DEDUPE_BUDGET(600초).
+    예전 120초로는 대기 중인 HEIC·사본 짝 비교가 다음 날 04:30 스캔으로 밀렸습니다."""
     if not cfg.get("auto_dedupe"):
         return None
-    plan = build_plan(conn, cfg, budget=budget)
+    if budget is None:
+        budget = cfg.get("auto_dedupe_budget") or AUTO_DEDUPE_BUDGET
+    plan = build_plan(conn, cfg, budget=float(budget))
     res = apply_plan(conn, cfg, plan) if plan["auto"] else {"moved": 0, "carried": []}
     n_conf = record_conflicts(conn, plan)
     return {"auto": len(plan["auto"]), "moved": res.get("moved", 0), "conflict": len(plan["conflict"]),

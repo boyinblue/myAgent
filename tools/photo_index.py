@@ -316,6 +316,13 @@ CREATE TABLE IF NOT EXISTS photo_similar_pairs (
     PRIMARY KEY (a, b)
 );
 
+-- 사진 인덱스 계산 상태 (key → value). 예: similar_pairs_signature = 마지막 photo_similar_pairs 계산 때의 phash 보유 사진 지문.
+-- 폰 업로드처럼 scan_medium 이 '변경 없음'으로 넘어가는 경로에서도 쌍 계산이 뒤처졌는지 알아보는 데 씁니다.
+CREATE TABLE IF NOT EXISTS photo_index_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 -- HEIC·JPG 짝의 실제 그림 비교 결과 (tools/photo_heic_pairs.py). 내용(sha256)이 같으면 다시 비교하지 않습니다.
 CREATE TABLE IF NOT EXISTS photo_pair_checks (
     heic_sha256 TEXT NOT NULL,
@@ -813,7 +820,7 @@ def migrate(conn):
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     if not {'photo_auto_log', 'day_summaries', 'sensitive_review_dismissed', 'auto_unmarked_dismissed',
             'people', 'photo_faces', 'gemini_usage_log', 'hidden_folder_rules', 'photo_history',
-            'photo_person_hidden', 'date_tag_rules', 'photo_voice_notes'} <= tables:
+            'photo_person_hidden', 'date_tag_rules', 'photo_voice_notes', 'photo_index_state'} <= tables:
         conn.executescript(SCHEMA)
     # 📅 기념일 자동 태그 규칙 표가 없으면 만들고, 한 번도 쓴 적이 없을 때만 기본 양력 기념일 11개를 넣습니다.
     try:
@@ -965,7 +972,7 @@ SCHEMA_REQUIRED_TABLES = ("media", "photos", "photo_files", "photo_flags", "phot
                           "photo_ai", "photo_tags", "photo_links", "day_tags", "day_summaries", "photo_auto_log",
                           "hidden_folder_rules", "sensitive_review_dismissed", "auto_unmarked_dismissed",
                           "people", "photo_faces", "gemini_usage_log", "photo_history", "photo_person_hidden",
-                          "date_tag_rules", "photo_voice_notes")
+                          "date_tag_rules", "photo_voice_notes", "photo_index_state")
 
 
 def connect(db_path):
@@ -5416,6 +5423,59 @@ def cmd_duplicates(conn, limit):
             print(f"    {f['name']}:{f['rel_path']}")
 
 
+SIMILAR_PAIRS_SIG_KEY = "similar_pairs_signature"   # photo_index_state: 마지막 쌍 계산 때의 사진 지문
+
+
+def similar_pairs_signature(conn):
+    """photo_similar_pairs 계산 대상(phash 가 있는 사진)의 지금 상태 — 사진이 새로 생기거나 빠지면 값이 달라집니다."""
+    n, max_id, id_sum = conn.execute(
+        "SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(SUM(id), 0) FROM photos WHERE phash IS NOT NULL").fetchone()
+    return f"{n}:{max_id}:{id_sum}"
+
+
+def _photo_index_state(conn, key):
+    try:
+        row = conn.execute("SELECT value FROM photo_index_state WHERE key = ?", (key,)).fetchone()
+    except sqlite3.OperationalError:   # 예전 DB 에 아직 표가 없으면 '모름'
+        return None
+    return row[0] if row else None
+
+
+def set_photo_index_state(conn, key, value):
+    conn.execute("CREATE TABLE IF NOT EXISTS photo_index_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    conn.execute("INSERT INTO photo_index_state (key, value) VALUES (?, ?) "
+                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, str(value)))
+
+
+def similar_pairs_stale(conn):
+    """마지막 compute_similar_pairs 뒤에 phash 가 있는 사진이 새로 들어오거나 빠졌으면 True.
+    폰 업로드는 파일을 바로 인덱싱해 두므로 scan_medium 이 '변경 없음(changed=False)'으로 보지만,
+    photos 행은 이미 늘어 있어 photo_similar_pairs 가 뒤처진 상태를 여기서 잡습니다."""
+    try:
+        sig = similar_pairs_signature(conn)
+        if sig == "0:0:0":   # phash 사진이 없는 DB 는 계산할 쌍도 없음
+            return False
+        return _photo_index_state(conn, SIMILAR_PAIRS_SIG_KEY) != sig
+    except sqlite3.Error:
+        return False
+
+
+def refresh_similar_pairs_if_needed(conn, changed=False):
+    """스캔 뒤 비슷한 사진 쌍 갱신 — 사진 구성이 바뀌었으면(changed) 또는 마지막 계산 뒤 사진이 달라졌으면 다시 계산합니다.
+    바뀐 게 없으면 건너뛰고, 실패해도 스캔은 계속 진행합니다 (다음 스캔에서 다시)."""
+    if not changed and not similar_pairs_stale(conn):
+        return None
+    try:
+        return compute_similar_pairs(conn)
+    except Exception as exc:
+        print(f"[!] 비슷한 사진 쌍을 다시 계산하지 못했습니다: {type(exc).__name__}: {exc}", flush=True)
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return None
+
+
 def compute_similar_pairs(conn, max_distance=SIMILAR_MAX_DISTANCE):
     """모든 사진 쌍의 pHash 거리(한쪽의 회전·반전 변형 포함 최소값)를 numpy로 비교해
     거리 ≤ max_distance 인 쌍을 photo_similar_pairs 에 다시 채웁니다. (2만 장 기준 약 30초)"""
@@ -5446,6 +5506,7 @@ def compute_similar_pairs(conn, max_distance=SIMILAR_MAX_DISTANCE):
     conn.execute("DELETE FROM photo_similar_pairs")
     conn.executemany("INSERT INTO photo_similar_pairs (a, b, distance) VALUES (?, ?, ?)",
                      [(a, b, d) for (a, b), d in best.items()])
+    set_photo_index_state(conn, SIMILAR_PAIRS_SIG_KEY, similar_pairs_signature(conn))   # 다음 스캔의 '뒤처졌나' 비교 기준
     conn.commit()
     print(f"[+] 비슷한 사진 쌍 {len(best)}개 계산 ({time.time() - t0:.0f}초, 거리 ≤ {max_distance})")
     return len(best)
@@ -5541,6 +5602,7 @@ def find_same_copies_after_scan(conn, cfg):
         print(f"[!] 그림이 같은 사본을 찾지 못했습니다: {type(exc).__name__}: {exc}", flush=True)
     try:
         import photo_auto_dedupe
+        # 비교 예산 기본 600초(config photo_index.auto_dedupe_budget 로 바꿀 수 있음) — 대기 중인 짝이 다음 날 04:30 으로 밀리지 않게
         summary = photo_auto_dedupe.after_scan(conn, cfg)
         if summary is not None:
             print(f"[i] 자동 중복 정리: 자동 대상 {summary['auto']}건 중 {summary['moved']}장 휴지통, "
@@ -5713,8 +5775,8 @@ def main():
         changed = False
         for m in targets:
             changed = bool(scan_medium(conn, m, cfg, args.limit, force=bool(args.media))) or changed
-        if changed:
-            compute_similar_pairs(conn)
+        # 새 사진·삭제가 없어도(changed=False) 폰 업로드처럼 photos 가 이미 늘어났을 수 있으니 지문으로 한 번 더 확인
+        refresh_similar_pairs_if_needed(conn, changed)
         backfill_unix_after_scan(conn)  # 촬영일이 빈 카카오톡 등 유닉스 타임스탬프 이름 사진 (날짜 태그보다 먼저)
         backfill_yymmdd_after_scan(conn)  # 촬영일이 빈 YYMMDD(230615_…) 앞자리·밀리초 이름 사진 — 날짜만 (유닉스 타임스탬프 다음)
         apply_day_tags(conn)  # 날짜 태그를 새로 들어온 그날 사진에도 붙임
