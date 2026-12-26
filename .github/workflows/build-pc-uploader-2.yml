@@ -8,7 +8,7 @@ on:
     branches: [main]
     paths:
       - "pc-photo-uploader/**"
-      - ".github/workflows/build-pc-uploader.yml"
+      - ".github/workflows/build-pc-uploader-2.yml"
 
 concurrency:
   group: build-pc-uploader
@@ -34,13 +34,17 @@ jobs:
         run: python -m unittest discover -s tests -p "test_*.py" -v
 
       - name: tkinter · GUI 모듈 확인 (창은 띄우지 않음)
-        run: python -c "import tkinter, gui; print('tkinter', tkinter.TkVersion, '· gui import ok')"
+        run: python -c "import tkinter, gui, preview; print('tkinter', tkinter.TkVersion, '· gui import ok · Pillow', preview.PIL_AVAILABLE, '· HEIF', preview.HEIF_AVAILABLE)"
 
-      - name: PyInstaller 설치
-        run: python -m pip install --upgrade pip pyinstaller
+      - name: PyInstaller · Pillow 설치
+        run: python -m pip install --upgrade pip pyinstaller pillow
+
+      - name: pillow-heif 설치 (HEIC 미리보기 — 실패해도 빌드는 계속)
+        continue-on-error: true
+        run: python -m pip install pillow-heif
 
       - name: 단일 실행 파일 빌드
-        run: pyinstaller --onefile --windowed --name MyAgentUploader --clean --noconfirm myagent_uploader.py
+        run: pyinstaller --onefile --windowed --name MyAgentUploader --clean --noconfirm --collect-submodules PIL myagent_uploader.py
 
       - name: 실행 파일 확인
         run: |
