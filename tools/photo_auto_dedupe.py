@@ -12,6 +12,9 @@
 규칙 2 — 원본 > 크기를 줄인 사본:
   그림이 같고 한쪽이 확실히 원본(화소 수가 사본의 1/0.75 배 이상 크고 촬영 시각이 있음)이면 원본을 남기고
   사본을 휴지통으로 옮깁니다. 해상도가 비슷하거나 색·글자·모자이크 같은 편집 흔적이 있으면 자동 처리하지 않습니다.
+규칙 3 — 크기가 같은 JPG 사본:
+  촬영 정보(EXIF 등)만 다르고 압축된 그림 데이터가 바이트까지 같은 JPG 끼리는 photo_diff.best_same() 순서로 한 장만 남깁니다.
+  비슷한 정도로 판단하지 않습니다. 민감·숨김 사진은 이 규칙으로만, 그것도 두 장의 민감·숨김 지정이 같을 때만 정리합니다.
 충돌·애매한 것 (절대 자동으로 옮기지 않고 관리자 알림으로):
   메모·제목이 서로 다름 · 자르기/강조 박스 편집 · 사본에만 보기 회전 · 좋아요/비추천이 서로 반대 ·
   민감·숨김 지정이 다름 · 같은 얼굴에 다른 이름 · 음성 메모 · 연표 사진 · 행사 폴더에만 있음 ·
@@ -28,6 +31,7 @@
 """
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -52,10 +56,13 @@ RESIZE_MAX_DIFF, RESIZE_MAX_LOCAL = 3.0, 10.0                         # 크기�
 ORIGINAL_PIXEL_RATIO = 0.75             # 사본 화소 수가 원본의 75% 이하여야 '명확히 원본'
 KIND_HEIC = "HEIC·JPG"
 KIND_RESIZED = "크기 다른 사본"
+KIND_SAME = "크기 같은 사본"
 KIND_MIXED = "여러 장"
 HEIC_RULE = "heic"
 ORIGINAL_RULE = "original"
-RULE_LABELS = {HEIC_RULE: "HEIC 원본 유지", ORIGINAL_RULE: "원본 유지"}
+SAME_RULE = "same"
+RULE_LABELS = {HEIC_RULE: "HEIC 원본 유지", ORIGINAL_RULE: "원본 유지", SAME_RULE: "같은 그림 한 장만 유지"}
+SAME_DETAIL = "그림 데이터가 바이트까지 같음"
 # HEIC·JPG 짝 화면에서 '중복이 아닌 다른 사진' 으로 보는 이유 (그림 자체가 다름) — 자동 정리 대상도 알림 대상도 아님
 _NOT_DUPLICATE_PREFIXES = ("이미지가 다름", "가로세로 비율이 다름", "색이나 글자 등 그림이 다름")
 _PENDING_PREFIXES = ("아직 그림을 비교하지 않음", "원본을 읽지 못해 그림을 비교하지 못함")
@@ -78,7 +85,7 @@ def _full_time(p):
 
 
 def _blocked(p):
-    """민감·숨김 사진은 자동 정리도 알림도 하지 않습니다."""
+    """민감·숨김 사진은 알리지 않고, 그림 데이터가 바이트까지 같은 사본(규칙 3)만 자동으로 정리합니다."""
     return bool(p.get("sensitive") or p.get("hidden"))
 
 
@@ -185,6 +192,49 @@ def hashes_strict(a, b, source, cache):
     return (da ^ db).bit_count() <= DHASH_MAX
 
 
+def jpeg_picture_digest(path):
+    """JPEG 에서 촬영 정보(EXIF·XMP·주석 등)를 뺀 나머지의 SHA-256. JPEG 가 아니거나 구조가 이상하면 None.
+    색에 영향을 주는 ICC·MPF(APP2)·Adobe(APP14) 와 그림 뒤에 붙은 데이터(모션 포토 동영상 등)는 비교에 넣습니다."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    if data[:2] != b"\xff\xd8":
+        return None
+    digest, i = hashlib.sha256(), 2
+    while i + 4 <= len(data):
+        if data[i] != 0xFF:
+            return None
+        marker = data[i + 1]
+        if marker == 0xFF:        # 채움 바이트
+            i += 1
+            continue
+        if marker == 0xDA:        # 여기부터 끝까지가 그림 데이터 (뒤에 붙은 데이터 포함)
+            digest.update(data[i:])
+            return digest.hexdigest()
+        size = int.from_bytes(data[i + 2:i + 4], "big")
+        if size < 2 or marker in (0x00, 0x01) or 0xD0 <= marker <= 0xD9:
+            return None
+        info_only = marker == 0xFE or (0xE0 <= marker <= 0xEF and marker not in (0xE2, 0xEE))
+        if not info_only:
+            digest.update(data[i:i + 2 + size])
+        i += 2 + size
+    return None
+
+
+def _same_conflicts(keep, drop):
+    """규칙 3 에서만 더 보는 충돌 — 남길 사진에 없는 촬영 정보가 정리할 사본에 있으면 멈춥니다."""
+    why = []
+    if (keep.get("orientation") or 1) != (drop.get("orientation") or 1):
+        why.append("사진 방향 정보가 다름")
+    if drop.get("taken_at") and not keep.get("taken_at"):
+        why.append("촬영 시각이 사본에만 있음")
+    if drop.get("gps_latitude") is not None and keep.get("gps_latitude") is None:
+        why.append("위치 정보가 사본에만 있음")
+    return why
+
+
 def _check_row(checks, a, b):
     first, second = photo_diff.pair_order(a, b)
     return checks.get((first["sha256"], second["sha256"]))
@@ -282,10 +332,9 @@ def pair_conflicts(conn, keep, drop):
     if _table_exists(conn, "history_events") and conn.execute(
             "SELECT 1 FROM history_events WHERE photo_sha256 = ? LIMIT 1", (drop["sha256"],)).fetchone():
         why.append("연표 사진으로 쓰임")
-    keep_dirs = {f.rpartition("/")[0] for f in (keep.get("folders") or ())}
+    keep_dirs = set(keep.get("folders") or ())      # folders 는 파일 이름을 뺀 폴더 경로 (photo_diff.load)
     seen = set()
-    for f in sorted(drop.get("folders") or ()):
-        d = f.rpartition("/")[0]
+    for d in sorted(drop.get("folders") or ()):
         if d in keep_dirs:
             continue
         name = d.rpartition("/")[2]
@@ -439,13 +488,17 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
             continue
         resized.append((r["a"], r["b"]))
 
-    ids = {i for pair in heic_pairs for i in pair} | {i for pair in resized for i in pair}
+    # 후보 3) 크기가 같은 JPG 끼리 ('그림이 같은 사본' 보기와 같은 후보)
+    same_size = [(a["id"], b["id"]) for a, b in photo_diff.same_candidates(conn, live)
+                 if a["format"] in heic.JPG_FORMATS and b["format"] in heic.JPG_FORMATS]
+
+    ids = {i for pairs in (heic_pairs, resized, same_size) for pair in pairs for i in pair}
     photos = load_photos(conn, ids)
     if not photos:
         return {"auto": [], "conflict": [], "pending": 0, "skipped": 0, "compared": 0,
                 "secs": round(time.monotonic() - started, 1)}
 
-    # 민감·숨김 사진은 자동 정리도 알림도 하지 않음
+    # 민감·숨김 사진은 규칙 1·2 와 알림에서 뺌 (규칙 3 은 지정이 같은 사진끼리만)
     visible = {pid for pid, p in photos.items() if not _blocked(p)}
     resized = [(a, b) for a, b in resized if a in visible and b in visible]
 
@@ -459,6 +512,10 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
         if _needs_compare(_check_row(checks, a, b)):
             todo.append(photo_diff.pair_order(a, b))
     for a_id, b_id in resized:
+        a, b = photos[a_id], photos[b_id]
+        if _needs_compare(_check_row(checks, a, b)):
+            todo.append(photo_diff.pair_order(a, b))
+    for a_id, b_id in same_size:
         a, b = photos[a_id], photos[b_id]
         if _needs_compare(_check_row(checks, a, b)):
             todo.append(photo_diff.pair_order(a, b))
@@ -478,6 +535,8 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
         key = frozenset(ids) if len(ids) == 2 else frozenset(ids[:2])
         if len(ids) == 2 and key in conflict_keys:
             return
+        if any(_blocked(photos[i]) for i in ids):
+            extra["private"] = True      # 민감·숨김 사진: 알림·기록으로 남기지 않음 (record_conflicts)
         conflict.append({"kind": kind, "ids": ids, "reasons": list(reasons or []), **extra})
         if len(ids) == 2:
             conflict_keys.add(key)
@@ -561,12 +620,43 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
         note_pair(a_id, b_id, "same", KIND_RESIZED)
         edges.append((a_id, b_id))
 
+    # 3-2단계 — 크기가 같은 JPG: 그림 데이터가 바이트까지 같은 것만
+    digests, same_edges = {}, []
+
+    def digest_of(pid):
+        if pid not in digests:
+            path = source_path(pid)
+            digests[pid] = jpeg_picture_digest(path) if path is not None else None
+        return digests[pid]
+
+    for a_id, b_id in same_size:
+        a, b = photos[a_id], photos[b_id]
+        verdict, detail, _lim = pixel_verdict(_check_row(checks, a, b), HEIC_MAX_DIFF, HEIC_MAX_LOCAL)
+        if verdict == "pending":
+            note_pair(a_id, b_id, "pending", KIND_SAME, [detail])
+            continue
+        if verdict != "same" or digest_of(a_id) is None or digest_of(a_id) != digest_of(b_id):
+            # 다시 압축한 사본 등은 지금처럼 '그림이 같은 사본' 보기에서 직접 고릅니다
+            note_pair(a_id, b_id, "skip", KIND_SAME, [detail])
+            continue
+        mixed = [f"{label} 지정이 서로 다름" for col, label in (("sensitive", "민감"), ("hidden", "숨김"))
+                 if bool(a.get(col)) != bool(b.get(col))]
+        if mixed:
+            note_pair(a_id, b_id, "conflict", KIND_SAME, mixed)
+            add_conflict(KIND_SAME, [a_id, b_id], mixed)
+            continue
+        note_pair(a_id, b_id, "same", KIND_SAME)
+        same_edges.append((a_id, b_id))
+    edges += same_edges
+    same_sets = [set(g) for g in _union_groups(same_edges)]
+
     # 4단계 — 그림이 같은 것끼리 묶고, 묶음마다 남길 사진을 고름
     auto = []
     groups = _union_groups(edges)
     keeper_pairs = []   # (keep_id, drop_id, rule)
     for members in groups:
         heifs = [m for m in members if (photos[m].get("format") == "HEIF")]
+        twins = set()       # 남길 사진과 그림 데이터가 바이트까지 같은 사본 (규칙 3)
         if heifs:
             if len(heifs) > 1:
                 add_conflict(KIND_MIXED, members, ["HEIC(원본 형식)가 여러 장이라 원본을 고르지 못함"])
@@ -580,21 +670,27 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
             ordered = sorted(members, key=lambda m: (-_pixels(photos[m]), m))
             keeper = ordered[0]
             top_px = _pixels(photos[keeper])
-            if top_px <= 0 or any(_pixels(photos[m]) == top_px for m in ordered[1:]):
+            tops = {m for m in members if _pixels(photos[m]) == top_px}
+            if len(tops) > 1 and any(tops <= s for s in same_sets):
+                keeper = photo_diff.best_same([photos[m] for m in sorted(tops)],
+                                              {m for m in tops if photos[m].get("liked")})
+                twins = tops - {keeper}
+            rest = [m for m in ordered if m != keeper and m not in twins]
+            if top_px <= 0 or any(_pixels(photos[m]) == top_px for m in rest):
                 add_conflict(KIND_RESIZED, members, ["가장 큰 사진이 여러 장이라 원본을 고르지 못함"])
                 continue
-            if any(_pixels(photos[m]) / top_px > ORIGINAL_PIXEL_RATIO for m in ordered[1:]):
+            if any(_pixels(photos[m]) / top_px > ORIGINAL_PIXEL_RATIO for m in rest):
                 add_conflict(KIND_RESIZED, members, [
                     f"해상도가 비슷해 원본을 정하지 못함 (원본 {_pixels(photos[keeper]):,} 화소 · 사본 "
-                    f"{_pixels(photos[ordered[1]]):,} 화소)"])
+                    f"{_pixels(photos[rest[0]]):,} 화소)"])
                 continue
-            if not _full_time(photos[keeper]):
+            if rest and not _full_time(photos[keeper]):
                 add_conflict(KIND_RESIZED, members, ["원본 후보에 촬영 시각이 없음"])
                 continue
             rule = ORIGINAL_RULE
         for drop in members:
             if drop != keeper:
-                keeper_pairs.append((keeper, drop, rule))
+                keeper_pairs.append((keeper, drop, SAME_RULE if drop in twins else rule))
 
     # 남길 사진 ↔ 사본 사이 그림 비교가 아직 없으면 그 짝만 이어서 비교
     missing = [(k, d) for k, d, _r in keeper_pairs if k in photos and d in photos
@@ -611,7 +707,7 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
         row = _check_row(checks, kp, dp)
         lim = (HEIC_MAX_DIFF, HEIC_MAX_LOCAL) if _shape(kp) == _shape(dp) else (RESIZE_MAX_DIFF, RESIZE_MAX_LOCAL)
         verdict, detail, _ = pixel_verdict(row, *lim)
-        kind = KIND_HEIC if rule == HEIC_RULE else KIND_RESIZED
+        kind = {HEIC_RULE: KIND_HEIC, SAME_RULE: KIND_SAME}.get(rule, KIND_RESIZED)
         if verdict == "pending":
             note_pair(keeper, drop, "pending", kind, [detail])
             continue
@@ -621,19 +717,23 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
             if state == "conflict":
                 add_conflict(kind, [keeper, drop], [detail], keep_id=keeper, drop_id=drop)
             continue
-        if not hashes_strict(kp, dp, source_path, dhash_cache):
+        # 바이트까지 같은 그림은 해시를 다시 볼 필요가 없음 (저장된 해시는 색인 시점에 따라 조금 다를 수 있음)
+        if rule != SAME_RULE and not hashes_strict(kp, dp, source_path, dhash_cache):
             note_pair(keeper, drop, "conflict", kind, ["지각 해시(dHash·pHash)가 엄격 기준을 넘지 못함"])
             add_conflict(kind, [keeper, drop], ["지각 해시(dHash·pHash)가 엄격 기준을 넘지 못함"],
                          keep_id=keeper, drop_id=drop)
             continue
         why = pair_conflicts(conn, kp, dp)
+        if rule == SAME_RULE:
+            why += _same_conflicts(kp, dp)
+            detail = SAME_DETAIL
         if why:
             add_conflict(kind, [keeper, drop], why, keep_id=keeper, drop_id=drop)
             continue
         keep_path = source_path(keeper)
         auto.append({
             "rule": rule, "kind": kind, "keep_id": keeper, "drop_id": drop,
-            "keep_sha": kp["sha256"], "drop_sha": dp["sha256"],
+            "private": _blocked(kp), "keep_sha": kp["sha256"], "drop_sha": dp["sha256"],
             "keep_path": str(keep_path) if keep_path is not None else None,
             "keep_rel": _rel_path(conn, keeper), "drop_rel": _rel_path(conn, drop),
             "detail": detail, "reason": f"{RULE_LABELS[rule]} · {detail}",
@@ -695,7 +795,7 @@ def apply_plan(conn, cfg, plan, *, actor=_ACTOR):
         detail = f"#{keep_id} 유지 · #{drop_id} 휴지통 ({d['reason']})"
         if copied:
             detail += f" — 옮김: {', '.join(copied)}"
-        pix.record_auto_log(conn, AUTO_ACTION, target=(d.get("drop_rel") or f"#{drop_id}"), detail=detail,
+        pix.record_auto_log(conn, AUTO_ACTION, target=(f"#{drop_id}" if d.get("private") else d.get("drop_rel") or f"#{drop_id}"), detail=detail,
                             photo_id=drop_id, sha256=d["drop_sha"])
         conn.commit()
         out["moved"] += 1
@@ -724,7 +824,7 @@ def record_conflicts(conn, plan, *, now=None):
     entries = []
     for c in conflicts:
         ids = list(c.get("ids") or [])
-        if not ids:
+        if not ids or c.get("private"):
             continue
         a = ids[0]
         b = ids[1] if len(ids) > 1 else ids[0]
@@ -821,7 +921,7 @@ def _fmt_photos(conn, ids):
 
 def _print_plan(conn, plan, show=20):
     auto = plan["auto"]
-    by_rule = {HEIC_RULE: 0, ORIGINAL_RULE: 0}
+    by_rule = {HEIC_RULE: 0, ORIGINAL_RULE: 0, SAME_RULE: 0}
     for d in auto:
         by_rule[d["rule"]] = by_rule.get(d["rule"], 0) + 1
     conf = plan["conflict"]
@@ -829,7 +929,7 @@ def _print_plan(conn, plan, show=20):
     other_conf = len(conf) - heic_conf
     print("=" * 70)
     print("♻️ 자동 중복 정리 — DRY-RUN (파일을 옮기지 않았습니다)")
-    print(f"  자동 처리 대상      : {len(auto)}건  (HEIC 원본 유지 {by_rule[HEIC_RULE]}건 · 크기 다른 사본 정리 {by_rule[ORIGINAL_RULE]}건)")
+    print(f"  자동 처리 대상      : {len(auto)}건  (HEIC 원본 유지 {by_rule[HEIC_RULE]}건 · 크기 다른 사본 정리 {by_rule[ORIGINAL_RULE]}건 · 크기 같은 사본 정리 {by_rule[SAME_RULE]}건)")
     print(f"  확인 필요(충돌)     : {len(conf)}건  (HEIC·JPG {heic_conf}건 · 그 밖 {other_conf}건) → 관리자 알림 대상")
     print(f"  그림 비교 대기      : {plan['pending']}쌍 (다음 실행에서 이어서)")
     print(f"  중복 아님(건너뜀)   : {plan['skipped']}쌍")
@@ -873,6 +973,7 @@ def main(argv=None):
             summary = {"auto": len(plan["auto"]), "conflict": len(plan["conflict"]),
                        "heic_auto": sum(1 for d in plan["auto"] if d["rule"] == HEIC_RULE),
                        "original_auto": sum(1 for d in plan["auto"] if d["rule"] == ORIGINAL_RULE),
+                       "same_auto": sum(1 for d in plan["auto"] if d["rule"] == SAME_RULE),
                        "heic_conflict": sum(1 for c in plan["conflict"] if c.get("kind") == KIND_HEIC),
                        "other_conflict": sum(1 for c in plan["conflict"] if c.get("kind") != KIND_HEIC),
                        "pending": plan["pending"], "skipped": plan["skipped"], "compared": plan["compared"],

@@ -239,7 +239,7 @@ def _auto_dedupe_conflict_notifications(now):
     if info["heic"]:
         parts.append(f"HEIC·JPG {info['heic']}건")
     if info["other"]:
-        parts.append(f"크기 다른 사본 {info['other']}건")
+        parts.append(f"그 밖의 사본 {info['other']}건")
     target = {"tab": "settings", "card": "settingsCardPhotoCleanup"}
     target["open"] = "openHeicPairsCheckView" if info["heic"] else "openSimilarListView"
     return [_noti(

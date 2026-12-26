@@ -1607,7 +1607,8 @@ def api_photo_similar():
             liked = {q["id"] for q in quality if q["liked"]}
             info = photo_diff.load(conn, ids)
             # 모든 보기에 같은 대표 규칙: 좋아요 → 직접 쓴 설명 → HEIC → 고해상도(날짜 있음) 원본 JPG → 줄인 사본
-            best = photo_diff.best_keep([info[i] for i in frames if i in info], liked)
+            # 크기까지 같은 JPG 사본끼리는 자동 정리와 같은 순서 (photo_diff.best_same)
+            best = photo_diff.best_of(checks, [info[i] for i in frames if i in info], liked)
             if best is None and frames:
                 best = frames[0]
             rows = conn.execute(f"{SUMMARY_SELECT} WHERE p.id IN ({','.join('?' * len(ids))})", ids).fetchall()

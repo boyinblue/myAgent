@@ -5619,7 +5619,7 @@ def _find_source(conn, roots, photo_id):
 def find_same_copies_after_scan(conn, cfg):
     """새로 들어온 사진 가운데 크기와 그림이 같고 파일만 다른 사본을 찾아 기록합니다. 사진은 옮기지 않습니다.
     실패해도 스캔은 성공으로 둡니다 (다음 스캔에서 다시 합니다).
-    이어서 config.json photo_index.auto_dedupe 가 켜져 있으면 자동 중복 정리(HEIC·JPG / 크기 다른 사본)를 돌립니다."""
+    이어서 config.json photo_index.auto_dedupe 가 켜져 있으면 자동 중복 정리(HEIC·JPG / 크기 다른 사본 / 크기 같은 JPG 사본)를 돌립니다."""
     try:
         import photo_diff
         roots = _connected_roots(cfg)

@@ -315,7 +315,25 @@ def best_keep(photos, liked=()):
 
 
 def best_same(photos, liked):
-    """그림이 같은 사본 묶음의 대표 (best_keep 과 같은 규칙)."""
+    """그림이 같은 사본 묶음의 대표. 크기가 같은 JPG 끼리는 화질 차이가 없으므로
+    좋아요 → 직접 쓴 설명·태그 → 촬영 시각 → 위치 → 이름 붙인 폴더 → 촬영 정보가 많은(파일이 큰) 것 → 먼저 등록된 것 순이고,
+    그 밖에는 best_keep 과 같습니다. 자동 정리(photo_auto_dedupe 규칙 3)와 화면 추천이 함께 씁니다."""
+    if not photos or len({_shape(p) for p in photos}) > 1 or any(p["format"] not in heic_pairs.JPG_FORMATS for p in photos):
+        return best_keep(photos, liked)
+
+    def named(p):
+        names = (f.rpartition("/")[2] for f in p["folders"])
+        return any(n and not heic_pairs._DATE_FOLDER.match(n) for n in names)
+
+    return max(photos, key=lambda p: (p["id"] in liked, bool(p["mine"]), _time(p) is not None, p["taken_at"] is not None,
+                                      p["gps_latitude"] is not None, named(p), p["size_bytes"] or 0, -p["id"]))["id"]
+
+
+def best_of(checks, photos, liked=()):
+    """화면의 추천 대표: 모두 그림이 같으면 best_same, 아니면 best_keep."""
+    first = photos[0] if photos else None
+    if len(photos) > 1 and all(compare(checks, first, p)[0] == "same" for p in photos[1:]):
+        return best_same(photos, liked)
     return best_keep(photos, liked)
 
 

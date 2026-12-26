@@ -5,6 +5,7 @@
 - 충돌 없는 HEIC+JPG → HEIC 유지 · JPG 휴지통(reason=duplicate · kept_photo_id/kept_rel_path · photo_history)
 - 메모·얼굴 이름 충돌 → 자동 정리 스킵 + 관리자 알림(photo_auto_log: auto_dedupe_conflict)
 - 고해상도+촬영일 원본 vs 저해상도 사본 → 원본 유지 · 사본 휴지통 (비충돌 정보 이관)
+- 촬영 정보만 다르고 그림 데이터가 바이트까지 같은 JPG → 한 장만 유지 (민감·숨김은 지정이 같을 때만)
 - 색조 편집·애매한 해상도 → 스킵 + 알림, 글자 편집(그림 자체가 다름) → 중복 아님으로 건너뜀
 - 판정 통일: HEIC·JPG 짝 화면의 '확인 필요' 짝은 '그림이 같은 사본'에서 빠지고,
   /api/photos/cleanup/similar 는 HEIC·JPG 짝을 정리할 때 HEIC 해시 재확인 + carry_over 를 거친다
@@ -239,6 +240,103 @@ class AutoDedupeTest(base.BurstTestCase):
         self.assertEqual((summary["auto"], summary["moved"]), (1, 1))
         self.assertFalse((self.root / "Pictures/IMG_1700.JPG").exists())
         self.assertTrue((self.root / "Pictures/IMG_1700.HEIC").exists())
+
+    # ---- 규칙 3: 크기가 같고 그림 데이터가 바이트까지 같은 JPG ----
+    def twin(self, pid, name, *, extra=b"", tail=b"", folder="Pictures", taken=T, **meta):
+        """pid 의 JPG 에 촬영 정보(APP1)나 뒤에 붙은 데이터만 더한 사본."""
+        data = (self.root / self.rel(pid)).read_bytes()
+        if extra:
+            data = data[:2] + b"\xff\xe1" + (len(extra) + 2).to_bytes(2, "big") + extra + data[2:]
+        path = self.root / folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data + tail)
+        row = dict(self.conn.execute("SELECT * FROM photos WHERE id = ?", (pid,)).fetchone())
+        row.pop("id")
+        row.update(sha256=pix.sha256_file(path), size_bytes=path.stat().st_size, taken_at=taken, **meta)
+        new = self.conn.execute(f"INSERT INTO photos ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+                                list(row.values())).lastrowid
+        self.conn.execute(
+            """INSERT INTO photo_files (photo_id, media_id, rel_path, file_name, size_bytes, missing)
+               VALUES (?, 1, ?, ?, ?, 0)""", (new, f"{folder}/{name}", name, path.stat().st_size))
+        self.conn.commit()
+        self.pair(pid, new, 0)
+        return new
+
+    def autos(self, plan):
+        return [(d["rule"], d["keep_id"], d["drop_id"]) for d in plan["auto"]]
+
+    def test_same_picture_data_keeps_the_one_with_more_metadata(self):
+        a = self.photo("a.jpg")
+        b = self.twin(a, "b.jpg", extra=b"Exif\0\0" + b"x" * 500)
+        self.tag(a, "여행")
+        self.tag(b, "바다")
+        plan = self.plan()
+        self.assertEqual(self.autos(plan), [("same", b, a)])
+        best = self.call("get", "/api/photos/similar?view=same").get_json()["groups"][0]["best_id"]
+        self.assertEqual(best, b)                                # 화면 추천도 같은 사진
+        self.assertEqual(auto.apply_plan(self.conn, self.cfg, plan)["moved"], 1)
+        self.assertEqual(self.tags(b), {"여행", "바다"})
+        self.assertFalse((self.root / "Pictures/a.jpg").exists())
+        self.assertTrue((self.root / "Pictures/b.jpg").exists())
+
+    def test_same_picture_prefers_date_then_named_folder(self):
+        dated = self.photo("dated.jpg")
+        self.twin(dated, "nodate.jpg", extra=b"x" * 900, taken=None)
+        self.assertEqual([d["keep_id"] for d in self.plan()["auto"]], [dated])
+        self.conn.execute("DELETE FROM photo_similar_pairs")
+        named = self.photo("n.jpg", folder="Pictures/가족모임", tone="contrast")
+        self.twin(named, "m.jpg", extra=b"x" * 900, folder="Pictures/202401")
+        self.assertEqual([d["keep_id"] for d in self.plan()["auto"]], [named])
+
+    def test_copy_in_another_named_folder_is_held(self):
+        a = self.photo("a.jpg", folder="Pictures/모음/여행")
+        self.twin(a, "b.jpg", extra=b"x", folder="Pictures/모음/가족")
+        self.assertEqual(self.plan()["auto"], [])
+        self.assertIn("폴더에만 있음", self.plan()["conflict"][0]["reasons"][0])
+
+    def test_recompressed_or_trailing_data_is_not_auto_cleaned(self):
+        a = self.photo("a.jpg", quality=90)
+        self.pair(a, self.photo("b.jpg", quality=95), 0)
+        self.twin(a, "motion.jpg", tail=b"MotionPhoto_Data" * 9)   # 한쪽에만 동영상이 붙어 있음
+        plan = self.plan()
+        self.assertEqual((plan["auto"], plan["conflict"]), ([], []))
+
+    def test_same_picture_holds_back_when_date_would_be_lost(self):
+        liked = self.photo("liked.jpg", taken=None)
+        self.twin(liked, "dated.jpg", extra=b"x")
+        self.flag(liked, liked=1)
+        plan = self.plan()
+        self.assertEqual(plan["auto"], [])
+        self.assertIn("촬영 시각이 사본에만 있음", plan["conflict"][0]["reasons"])
+
+    def test_sensitive_twins_are_cleaned_only_when_flags_match(self):
+        a = self.photo("a.jpg")
+        b = self.twin(a, "b.jpg", extra=b"x" * 50)
+        self.flag(a, sensitive=1)
+        plan = self.plan()
+        self.assertEqual(plan["auto"], [])
+        self.assertIn("민감 지정이 서로 다름", plan["conflict"][0]["reasons"])
+        self.assertEqual(auto.record_conflicts(self.conn, plan), 0)    # 민감 사진은 알림으로 남기지 않음
+        self.flag(b, sensitive=1)
+        plan = self.plan()
+        self.assertEqual(self.autos(plan), [("same", b, a)])
+        self.assertEqual(auto.apply_plan(self.conn, self.cfg, plan)["moved"], 1)
+        self.assertEqual(self.flags(b)["sensitive"], 1)
+        self.assertNotIn("a.jpg", self.conn.execute("SELECT target FROM photo_auto_log").fetchone()[0])
+
+    def test_twins_with_a_smaller_copy_and_with_heic(self):
+        a = self.photo("a.jpg")
+        b = self.twin(a, "b.jpg", extra=b"x" * 50)
+        small = self.photo("s.jpg", size=(480, 360), taken=None)
+        self.pair(a, small, 0)
+        self.assertEqual(sorted(self.autos(self.plan())), [("original", b, small), ("same", b, a)])
+        self.conn.execute("DELETE FROM photo_similar_pairs")
+        j = self.photo("IMG_9.JPG", tone="contrast", sub="9")
+        j2 = self.twin(j, "IMG_9 (1).JPG", extra=b"x" * 50)
+        h = self.photo("IMG_9.HEIC", kind="heic", tone="contrast", sub="9")
+        self.assertEqual({(r, k) for r, k, _d in self.autos(self.plan())}, {("heic", h)})
+        self.assertIn(j, [d for _r, _k, d in self.autos(self.plan())])
+        self.assertNotIn(("same", j, j2), self.autos(self.plan()))
 
     # ---- 판정 통일 (스티어링) ----
     def test_same_view_hides_heic_pairs_that_need_check(self):
