@@ -14693,6 +14693,9 @@
       });
     }
     if (typeof refreshViewerHistory === 'function') refreshViewerHistory(id);
+    // 📎 HEIC·JPG 짝 화면의 'JPG 에만 보기 회전이 있음' 같은 판정 이유·분류는 서버가 회전값으로 다시 계산하므로,
+    // 회전 직후 목록을 다시 읽어 '확인 필요' ↔ '정리해도 되는 JPG' 가 바로 바뀌게 합니다
+    if (onSimilarHeicView()) reloadPhotos();
   }
 
   // ---- 정리 (관리자): 파일은 매체 안 .photo_trash/ 로 옮겨지고 정리함에서 되돌릴 수 있습니다.

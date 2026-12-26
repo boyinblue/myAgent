@@ -71,6 +71,14 @@ class SimilarHeicUnifiedUiTest(unittest.TestCase):
         self.assertIn("keepOn ? '📌 대표' : '대표로 지정'", mark)
         self.assertIn("keepBtn.disabled = keepOn", mark)
 
+    def test_rotate_refreshes_heic_pair_judgments(self):
+        """HEIC·JPG 짝 화면에서 HEIC 를 회전하면 'JPG 에만 보기 회전이 있음' 같은 판정 이유·분류가
+        서버에서 회전값으로 다시 계산되므로, 회전 뒤 목록을 다시 읽어 화면에 반영합니다."""
+        rot = between("async function rotatePhoto(id, degrees)", "// ---- 정리 (관리자)")
+        self.assertIn("if (onSimilarHeicView()) reloadPhotos();", rot)
+        # 썸네일 갱신(:photo-cell img) 뒤에 다시 읽어야 방금 바꾼 img.src 가 빈 목록에 걸리지 않습니다
+        self.assertLess(rot.index(".photo-cell[data-id=\"${id}\"] img"), rot.index("if (onSimilarHeicView()) reloadPhotos();"))
+
     def test_diff_text_is_printed_as_is_for_identical_left_right_format(self):
         show = between("function showSimilarDiffs(gi)", "function similarSameText(n)")
         self.assertIn("box.textContent = d.text;", show)
