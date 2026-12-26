@@ -91,8 +91,13 @@ struct ContentView: View {
 
                 if !uploader.inFlightNames.isEmpty {
                     Section("보내는 중") {
-                        ForEach(uploader.inFlightNames.sorted(by: { $0.key < $1.key }), id: \.key) { assetId, name in
-                            UploadingRow(assetId: assetId, fileName: name, progress: uploader.progress[assetId])
+                        ForEach(sendingIds, id: \.self) { assetId in
+                            UploadingRow(assetId: assetId, fileName: uploader.inFlightNames[assetId] ?? "",
+                                         progress: uploader.progress[assetId])
+                        }
+                        if uploader.inFlightNames.count > sendingIds.count {
+                            Text("그 밖에 \(uploader.inFlightNames.count - sendingIds.count)개를 iOS에 맡겨 두었습니다 (앱을 닫아도 이어서 보냄)")
+                                .font(.footnote).foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -119,6 +124,14 @@ struct ContentView: View {
             }
             .refreshable { await uploader.sync(reason: "당겨서 새로고침") }
         }
+    }
+
+    /// 화면에 줄로 보여 줄 사진: 실제로 전송 중인 것과 꺼내는 중인 것. 맡겨 두고 차례를 기다리는 것은 개수만 보여 줍니다.
+    private var sendingIds: [String] {
+        let ids = uploader.inFlightNames.keys.sorted()
+        let active = ids.filter { (uploader.progress[$0] ?? 0) > 0 }
+        let preparing = ids.filter { uploader.progress[$0] == nil }
+        return Array((active + preparing).prefix(4))
     }
 
     private var networkOK: Bool { network.allows(cellular: settings.allowCellular) }

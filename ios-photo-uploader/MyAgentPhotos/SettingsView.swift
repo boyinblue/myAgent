@@ -110,6 +110,9 @@ struct SettingsView: View {
 
                 Section {
                     Toggle("셀룰러 데이터로도 전송", isOn: $settings.allowCellular)
+                        .onChange(of: settings.allowCellular) {
+                            Task { await Uploader.shared.cellularSettingChanged() }
+                        }
                     Toggle("동영상도 전송", isOn: $settings.includeVideos)
                 } header: {
                     Text("전송")

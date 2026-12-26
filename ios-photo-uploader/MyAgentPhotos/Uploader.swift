@@ -87,11 +87,20 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
     /// 화면 자동 잠금 방지(isIdleTimerDisabled)를 켤 조건: 앱이 활성이고 전송 중이며 설정이 켜져 있을 때
     private var appInForeground = true
 
-    let maxConcurrent = 2
+    // 앱이 멈춰 있는 동안에도 iOS 가 이어서 보내도록 사진을 미리 꺼내 넉넉히 맡겨 둡니다.
+    // 실제로 동시에 보내는 수는 세션의 httpMaximumConnectionsPerHost 로 따로 묶습니다.
+    private static let maxConnections = 2                       // 동시에 전송하는 수
+    private static let maxPreparing = 2                         // 동시에 보관함에서 꺼내는 수
+    private static let maxHanded = 200                          // iOS 에 맡겨 두는 최대 장수
+    private static let maxHandedBytes: Int64 = 2_000_000_000    // 맡겨 둔 임시 파일 합계 상한
+    private static let minFreeBytes: Int64 = 1_000_000_000      // 여유 공간이 이보다 적으면 예전처럼 2개씩만
+    private static let refillLimit: TimeInterval = 20           // iOS 가 잠깐 깨웠을 때 다음 묶음을 채우는 최대 시간
     private let ledger = UploadLedger()
     private let delegate = SessionDelegate()
     private var queue: [String] = []
-    private var inFlight = Set<String>()
+    private var inFlight = Set<String>()      // 꺼내는 중 + iOS 에 맡긴 것
+    private var preparing = Set<String>()     // 그중 아직 보관함에서 꺼내는 중인 것
+    private var handedBytes: [String: Int64] = [:]   // 맡긴 임시 파일 크기
     private var failures: [String: Int] = [:]
     private var savedSinceReport = 0
     @Published private var syncing = false
@@ -102,6 +111,9 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
     private var tasksRestored = false
     private var started = false
     private var backgroundCompletion: (() -> Void)?
+    private var backgroundEventsDone = false
+    private var refillDone = false
+    private var refillRound = 0   // 앞선 깨우기의 시간 제한이 다음 깨우기를 일찍 끝내지 않도록 구분
     private var activeEndpoint: APIEndpoint?   // 지금 선택한 주소 (집 LAN 또는 외부 ngrok)
     private static let lanProbeTimeout: TimeInterval = 2.5
     private var idleWaiters: [CheckedContinuation<Void, Never>] = []
@@ -113,6 +125,7 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         let cfg = URLSessionConfiguration.background(withIdentifier: Self.sessionId)
         cfg.sessionSendsLaunchEvents = true
         cfg.isDiscretionary = false
+        cfg.httpMaximumConnectionsPerHost = Self.maxConnections   // 많이 맡겨도 서버·Wi-Fi 부담은 그대로
         cfg.allowsCellularAccess = true          // 요청마다 설정에 맞게 다시 제한합니다
         cfg.timeoutIntervalForResource = 60 * 60 * 24 * 3
         return URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
@@ -147,8 +160,8 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         }
         delegate.onFinishEvents = { [weak self] in
             Task { @MainActor in
-                self?.backgroundCompletion?()
-                self?.backgroundCompletion = nil
+                self?.backgroundEventsDone = true
+                self?.completeBackgroundEventsIfReady()
             }
         }
         _ = session   // 남아 있던 백그라운드 세션에 다시 연결
@@ -169,9 +182,40 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
     }
 
     /// 앱이 꺼져 있을 때 백그라운드 전송이 끝나 iOS가 앱을 깨운 경우
+    /// 완료를 알리면 앱이 곧 다시 멈추므로, 다음 묶음을 맡긴 뒤에 알립니다 (최대 refillLimit 초).
     func attachBackgroundCompletion(_ handler: @escaping () -> Void) {
+        backgroundCompletion?()   // 앞선 것이 남아 있으면 먼저 끝냅니다 (핸들러는 반드시 한 번씩 불러야 함)
         backgroundCompletion = handler
-        Task { await sync(reason: "백그라운드 전송 완료") }
+        backgroundEventsDone = false
+        refillDone = false
+        refillRound += 1
+        let round = refillRound
+        let hold = BackgroundTime()
+        Task {
+            await sync(reason: "백그라운드 전송 완료")
+            hold.end()
+            markRefillDoneIfIdle()
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: UInt64(Self.refillLimit * 1_000_000_000))
+            hold.end()
+            guard round == refillRound else { return }
+            refillDone = true
+            completeBackgroundEventsIfReady()
+        }
+    }
+
+    /// 더 꺼낼 것이 없으면(다 채웠거나 · 큐가 비었거나 · 재시도 대기) 다음 묶음 채우기가 끝난 것입니다.
+    private func markRefillDoneIfIdle() {
+        guard backgroundCompletion != nil, preparing.isEmpty, !syncing else { return }
+        refillDone = true
+        completeBackgroundEventsIfReady()
+    }
+
+    private func completeBackgroundEventsIfReady() {
+        guard backgroundEventsDone, refillDone, let handler = backgroundCompletion else { return }
+        backgroundCompletion = nil
+        handler()
     }
 
     // MARK: - 동기화
@@ -412,8 +456,11 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
             }
             inFlight.insert(info.assetId)
             inFlightNames[info.assetId] = info.fileName
+            progress[info.assetId] = 0   // 아직 차례가 안 온 작업이 '준비 중'으로 보이지 않게
             report(info.assetId, sent: task.countOfBytesSent, total: task.countOfBytesExpectedToSend)
             files.insert(info.file)
+            let path = PhotoExporter.outbox.appendingPathComponent(info.file).path
+            handedBytes[info.assetId] = ((try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? NSNumber)?.int64Value ?? 0
         }
         // 작업에 연결되지 않은 임시 파일(내보내다 앱이 꺼진 것)은 지웁니다 — 폴더 훑기는 메인 스레드 밖에서
         let outbox = PhotoExporter.outbox
@@ -519,15 +566,27 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
             checkIdle()
             return
         }
-        while inFlight.count < maxConcurrent, !queue.isEmpty {
+        while !queue.isEmpty, canPrepareMore() {
             let id = queue.removeFirst()
             if ledger.contains(id) || inFlight.contains(id) { continue }
             inFlight.insert(id)
+            preparing.insert(id)
             inFlightNames[id] = "준비 중…"
             Task { await prepareAndSend(id, cfg, endpoint) }
         }
         updatePending()
         checkIdle()
+    }
+
+    /// 사진을 더 꺼내 맡겨도 되는지: 꺼내는 수 · 맡긴 장수 · 임시 파일 합계 · 아이폰 여유 공간을 봅니다.
+    private func canPrepareMore() -> Bool {
+        guard preparing.count < Self.maxPreparing else { return false }
+        if inFlight.count < Self.maxConnections { return true }   // 큰 동영상 하나가 상한을 넘어도 최소한은 보냄
+        guard inFlight.count < Self.maxHanded,
+              handedBytes.values.reduce(0, +) < Self.maxHandedBytes else { return false }
+        let values = try? FileManager.default.attributesOfFileSystem(forPath: PhotoExporter.outbox.path)
+        let free = (values?[.systemFreeSize] as? NSNumber)?.int64Value ?? 0
+        return free > Self.minFreeBytes
     }
 
     private func prepareAndSend(_ id: String, _ cfg: UploadConfig, _ endpoint: APIEndpoint) async {
@@ -549,9 +608,10 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
             progress[id] = 0
             var req = URLRequest(url: endpoint.serverURL.appendingPathComponent("api/phone/upload"))
             req.httpMethod = "PUT"
-            req.allowsCellularAccess = cfg.allowCellular
-            req.allowsExpensiveNetworkAccess = cfg.allowCellular
-            req.allowsConstrainedNetworkAccess = cfg.allowCellular
+            let cellular = cfg.allowCellular && AppSettings.shared.allowCellular   // 꺼내는 동안 설정을 껐을 수 있음
+            req.allowsCellularAccess = cellular
+            req.allowsExpensiveNetworkAccess = cellular
+            req.allowsConstrainedNetworkAccess = cellular
             req.setValue("Bearer \(endpoint.token)", forHTTPHeaderField: "Authorization")
             if endpoint.isExternal { req.setValue("1", forHTTPHeaderField: "ngrok-skip-browser-warning") }
             req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
@@ -566,6 +626,10 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
             let task = session.uploadTask(with: req, fromFile: file.url)
             task.taskDescription = encode(TaskInfo(assetId: id, file: file.url.lastPathComponent, fileName: file.fileName))
             task.resume()
+            handedBytes[id] = file.size
+            preparing.remove(id)
+            fill()   // 전송이 끝나기를 기다리지 않고 다음 사진도 미리 맡깁니다
+            markRefillDoneIfIdle()
         } catch {
             failures[id, default: 0] += 1
             lastError = "내보내기 실패: \(error.localizedDescription)"
@@ -612,9 +676,12 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
 
     private func done(_ id: String) {
         inFlight.remove(id)
+        preparing.remove(id)
+        handedBytes[id] = nil
         inFlightNames[id] = nil
         progress[id] = nil
         fill()
+        markRefillDoneIfIdle()
     }
 
     /// 10초 뒤 다시 시도하고, 계속 안 되면 간격을 두 배씩 최대 5분까지 늘립니다.
@@ -876,6 +943,13 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
         refreshIdleTimer()
         for task in await session.allTasks { task.cancel() }
         checkIdle()
+    }
+
+    /// '셀룰러 데이터로도 전송'을 끄면, 데이터 허용으로 이미 맡긴 작업을 취소하고 와이파이 전용으로 다시 맡깁니다.
+    /// (허용 여부는 맡길 때 요청에 박히므로, 그대로 두면 맡겨 둔 사진이 데이터로 나갑니다)
+    func cellularSettingChanged() async {
+        guard !AppSettings.shared.allowCellular else { return }
+        for task in await session.allTasks where task.originalRequest?.allowsCellularAccess == true { task.cancel() }
     }
 
     /// BGTask 에서 부릅니다. 할 일이 없어지거나 timeout(초)이 지나면 돌아옵니다.
