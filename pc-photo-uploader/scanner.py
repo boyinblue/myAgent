@@ -165,22 +165,12 @@ def split_by_category(files):
     return out
 
 
-def validate_before_delete(item: ScannedFile, *, uploaded_hashes, root=None, cancel=None) -> tuple:
-    """삭제 직전 안전 검증 → (ok, 사유).
+def _validate_local_delete_target(item: ScannedFile, *, root=None, cancel=None) -> tuple:
+    """삭제 직전 로컬 파일 안전 검사 → (ok, 사유) — 두 삭제 경로가 함께 씁니다.
 
-    · 분류가 '서버에 있음(delete)' 인 항목만
-    · 서버가 방금 확인해 준 해시 목록(uploaded_hashes)에 있어야 함 — sha256 100% 일치
     · 스캔한 폴더(root) 안의 일반 파일이어야 함 (심볼릭 링크·폴더 밖 경로 거부)
     · 지금 파일을 다시 읽어 sha256 을 계산했을 때 스캔 때와 같아야 함 (스캔 뒤 내용이 바뀐 파일 보호)
     """
-    if not isinstance(item, ScannedFile):
-        return False, "알 수 없는 항목입니다"
-    if item.category != CATEGORY_DELETE:
-        return False, "서버에 같은 사진이 확인된 항목이 아닙니다"
-    if not item.sha256:
-        return False, "sha256 이 없습니다"
-    if item.sha256 not in set(uploaded_hashes or ()):
-        return False, "서버 확인 목록에 없는 사진입니다"
     path = Path(item.path)
     base_value = root if root is not None else item.root
     if base_value is not None:
@@ -203,3 +193,48 @@ def validate_before_delete(item: ScannedFile, *, uploaded_hashes, root=None, can
     if now_sha != item.sha256:
         return False, "파일 내용이 스캔 뒤 바뀌었습니다"
     return True, ""
+
+
+def validate_before_delete(item: ScannedFile, *, uploaded_hashes, root=None, cancel=None) -> tuple:
+    """삭제 직전 안전 검증 → (ok, 사유).
+
+    · 분류가 '서버에 있음(delete)' 인 항목만
+    · 서버가 방금 확인해 준 해시 목록(uploaded_hashes)에 있어야 함 — sha256 100% 일치
+    · 스캔한 폴더(root) 안의 일반 파일이어야 함 (심볼릭 링크·폴더 밖 경로 거부)
+    · 지금 파일을 다시 읽어 sha256 을 계산했을 때 스캔 때와 같아야 함 (스캔 뒤 내용이 바뀐 파일 보호)
+    """
+    if not isinstance(item, ScannedFile):
+        return False, "알 수 없는 항목입니다"
+    if item.category != CATEGORY_DELETE:
+        return False, "서버에 같은 사진이 확인된 항목이 아닙니다"
+    if not item.sha256:
+        return False, "sha256 이 없습니다"
+    if item.sha256 not in set(uploaded_hashes or ()):
+        return False, "서버 확인 목록에 없는 사진입니다"
+    return _validate_local_delete_target(item, root=root, cancel=cancel)
+
+
+def validate_before_deleted_cleanup(item: ScannedFile, *, deleted_hashes, uploaded_hashes=(), root=None,
+                                    cancel=None) -> tuple:
+    """'서버에서 지운 사진'을 외장하드에서 정리하기 직전 안전 검증 → (ok, 사유).
+
+    · 분류가 '서버에서 지운 사진(deleted)' 인 항목만
+    · 서버가 방금 확인해 준 정리함 목록(deleted_hashes)에 아직 있어야 함 — sha256 100% 일치
+    · 살아 있는 사본 목록(uploaded_hashes)에는 없어야 함 — 그 사이 복원·재업로드된 사진은 지우지 않음
+    · 스캔한 폴더(root) 안의 일반 파일이어야 함 (심볼릭 링크·폴더 밖 경로 거부)
+    · 지금 파일을 다시 읽어 sha256 을 계산했을 때 스캔 때와 같아야 함 (스캔 뒤 내용이 바뀐 파일 보호)
+    """
+    if not isinstance(item, ScannedFile):
+        return False, "알 수 없는 항목입니다"
+    if item.category != CATEGORY_DELETED:
+        return False, "서버에서 지운 사진으로 분류된 항목이 아닙니다"
+    if not item.sha256:
+        return False, "sha256 이 없습니다"
+    deleted = {str(h).strip().lower() for h in (deleted_hashes or ()) if h}
+    uploaded = {str(h).strip().lower() for h in (uploaded_hashes or ()) if h}
+    sha = str(item.sha256).strip().lower()
+    if sha not in deleted:
+        return False, "서버 정리함(photo_trash)에서 확인되지 않는 사진입니다"
+    if sha in uploaded:
+        return False, "서버에서 복원·재업로드되어 지금은 서버에 있습니다"
+    return _validate_local_delete_target(item, root=root, cancel=cancel)
