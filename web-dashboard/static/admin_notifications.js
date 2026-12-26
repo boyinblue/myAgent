@@ -65,6 +65,11 @@
 
   function goTo(target) {
     if (!target) return;
+    // 카드 안의 특정 보기까지 여는 알림 (대시보드에 있는 정해진 함수만)
+    if (target.open === 'openSamePictureView' && typeof window.openSamePictureView === 'function') {
+      window.openSamePictureView();
+      return;
+    }
     if (target.tab && typeof window.switchTab === 'function') window.switchTab(target.tab);
     if (target.card && typeof window.openSettingsDetail === 'function') {
       // 설정 탭이 열린 다음 카드를 엽니다

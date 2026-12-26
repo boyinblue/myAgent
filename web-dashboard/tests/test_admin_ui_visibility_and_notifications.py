@@ -33,6 +33,7 @@ import admin_notifications  # noqa: E402
 import disk_backup  # noqa: E402
 import drive_backup  # noqa: E402
 import office  # noqa: E402
+import photos  # noqa: E402
 import pi_metrics  # noqa: E402
 import users  # noqa: E402
 import voc  # noqa: E402
@@ -194,6 +195,7 @@ class CollectNotificationsTest(unittest.TestCase):
             mock.patch.object(office, "_cache", {"at": 0.0, "data": None}),
             mock.patch.object(drive_backup, "current_status", return_value={"state": "idle", "last_backup_at": None}),
             mock.patch.object(disk_backup, "read_status", return_value={}),
+            mock.patch.object(photos, "_db", return_value=(None, None)),   # 실제 사진 DB 를 읽지 않게
         ]
         for p in patches:
             p.start()

@@ -5239,6 +5239,7 @@
                       <option value="old_mark_hidden">🙈 오래된 사진 숨김 지정</option>
                       <option value="old_mark_sensitive">🔒 (예전) 오래된 사진 민감 지정</option>
                       <option value="missing_delete">🗑 누락 삭제</option>
+                      <option value="same_copy_found">🟰 그림 같은 사본</option>
                     </select>
                     <input type="search" id="photoAutoLogQuery" placeholder="경로·내용 검색" oninput="renderPhotoAutoLog()">
                     <button type="button" onclick="loadPhotoAutoLog(true)">🔄 새로고침</button>
@@ -14634,6 +14635,13 @@
 
   function setSimilarView(view) { similarView.view = view; reloadPhotos(); }
 
+  // 🔔 알림에서 '그림이 같은 사본' 보기를 바로 엽니다
+  function openSamePictureView() {
+    similarView.view = 'same';
+    openPhotoManagePage('similar');
+    setPhotoMode('similar');
+  }
+
   function similarHeadHtml(d) {
     const tab = (view, label) => `<button type="button" class="photo-mode${similarView.view === view ? ' active' : ''}" onclick="setSimilarView('${view}')">${label} ${d.counts[view].toLocaleString()}개</button>`;
     const same = similarView.view === 'same';
@@ -18971,6 +18979,7 @@
     old_mark_hidden: { label: '🙈 오래된 사진 숨김 지정', cls: 'folder' },
     old_mark_sensitive: { label: '🔒 (예전) 오래된 사진 민감 지정', cls: 'mark' },
     missing_delete: { label: '🗑 누락 삭제', cls: 'del' },
+    same_copy_found: { label: '🟰 그림 같은 사본', cls: 'exif' },
   };
   let photoAutoLog = { loaded: false, loading: false, entries: [], counts: [], loadedKey: '', total: 0 };
 

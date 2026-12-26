@@ -4465,7 +4465,7 @@ def api_photo_fill_exif_status():
 AUTO_LOG_LABELS = {"exif_fill": "📅 EXIF 날짜", "auto_unmark_sensitive": "🔓 민감 해제",
                    "auto_mark_sensitive": "🔒 AI 민감 지정", "old_mark_hidden": "🙈 오래된 사진 숨김 지정",
                    "old_mark_sensitive": "🔒 (예전) 오래된 사진 민감 지정",
-                   "missing_delete": "🗑 누락 삭제", "restore_sensitive": "🔒 자동 해제 복구",
+                   "same_copy_found": "🟰 그림 같은 사본", "missing_delete": "🗑 누락 삭제", "restore_sensitive": "🔒 자동 해제 복구",
                    "manual_approve_unmark_sensitive": "🔓 승인 민감 해제",
                    "auto_hide_folder_rule": "🙈 폴더 규칙 숨김",
                    "auto_low_priority_folder_rule": "⬇ 폴더 규칙 우선순위 낮춤",

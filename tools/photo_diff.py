@@ -7,12 +7,16 @@
 아직 비교하지 않은 사진은 pending 으로 알려 줍니다. 화면이 check_pairs 를 나눠 부른 뒤 다시 설명을 받습니다.
 """
 
+import re
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import photo_burst
 import photo_heic_pairs as heic_pairs
+import photo_index as pix
 
+SAME_ACTION = "same_copy_found"   # 스캔이 새로 찾은 사본의 자동 처리 기록 (photo_auto_log)
+NOTICE_DAYS = 30                  # 이 기간에 찾은 사본만 알립니다
 COPY_DISTANCE = 2            # 사본으로 볼 pHash 거리
 SMALLER = 0.95               # 화소 수가 이 비율보다 적으면 줄인 사본
 # 크기를 줄인 사본은 다시 압축하며 조금 달라집니다 (실제 사진 표본에서 대부분 평균 3·칸 10 이하)
@@ -242,3 +246,42 @@ def best_same(photos, liked):
     """그림이 같은 사진 가운데 남길 사진: 좋아요 → 직접 쓴 설명 → 촬영 시각 → 위치 → 촬영 정보가 많은 것."""
     return max(photos, key=lambda p: (p["id"] in liked, p["mine"], p["time"] is not None, p["gps_latitude"] is not None,
                                       len(p["exif_json"] or ""), p["size_bytes"] or 0, -p["id"]))["id"]
+
+
+def find_new_copies(conn, source_path, budget=60.0):
+    """스캔 끝에 부릅니다: 아직 비교하지 않은 후보의 그림을 비교하고, 그림이 같은 사본을 자동 처리 기록에 남깁니다.
+    사진은 옮기지 않습니다. budget 초를 넘으면 멈추고 나머지는 다음 스캔에서 이어 합니다. (비교한 수, 찾은 수, 남은 수)"""
+    live = {r[0] for r in conn.execute("SELECT DISTINCT photo_id FROM photo_files WHERE missing = 0")}
+    todo = same_groups(load_checks(conn), same_candidates(conn, live))[1]
+    if not todo:
+        return 0, 0, 0
+    todo.sort(key=lambda p: max(p[0]["id"], p[1]["id"]), reverse=True)   # 새로 들어온 사진부터
+    done = heic_pairs.check_pairs(conn, [pair_order(a, b) for a, b in todo], source_path, budget)
+    checks = load_checks(conn)
+    entries = []
+    for a, b in todo[:done]:
+        if compare(checks, a, b)[0] != "same":
+            continue
+        old, new = sorted((a, b), key=lambda p: p["id"])
+        paths = [conn.execute("SELECT rel_path FROM photo_files WHERE photo_id = ? AND missing = 0 ORDER BY id LIMIT 1",
+                              (p["id"],)).fetchone() for p in (new, old)]
+        entries.append((SAME_ACTION, new["id"], new["sha256"], paths[0] and paths[0][0],
+                        f"#{old['id']} {paths[1][0] if paths[1] else ''} 과(와) 그림이 같음"))
+    pix.with_db_retry(conn, lambda: pix.record_auto_log_many(conn, entries), immediate=True, commit=True)
+    return done, len(entries), len(todo) - done
+
+
+def new_copies(conn, now=None):
+    """스캔이 최근에 찾은 사본 가운데 아직 둘 다 남아 있는 사진 수와 마지막 기록 번호 (알림용, 민감·숨김 사진 제외)."""
+    since = ((now or datetime.now(timezone.utc)) - timedelta(days=NOTICE_DAYS)).isoformat()
+    rows = conn.execute("SELECT id, photo_id, detail FROM photo_auto_log WHERE action = ? AND created_at >= ?",
+                        (SAME_ACTION, since)).fetchall()
+    pairs = [(r["photo_id"], int(m[1])) for r in rows if (m := re.match(r"#(\d+) ", r["detail"]))]
+    shown = set()
+    for chunk in heic_pairs._chunks({i for p in pairs for i in p}):
+        shown |= {r[0] for r in conn.execute(
+            f"""SELECT p.id FROM photos p WHERE p.id IN ({','.join('?' * len(chunk))})
+                AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)
+                AND NOT EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 AND (fl.sensitive = 1 OR fl.hidden = 1))""",
+            chunk)}
+    return len({new for new, old in pairs if new in shown and old in shown}), max((r["id"] for r in rows), default=0)

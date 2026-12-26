@@ -8,13 +8,14 @@
   - 라즈베리파이 온도·쓰로틀 경고 (pi_metrics 캐시가 있을 때만 — 새로 측정하지 않음)
   - 디스크 경고 (office 디스크 캐시가 최근 것이 있을 때만 — 연결 끊김·용량 부족)
   - 백업 실패·지연 (drive_backup / disk_backup 상태 파일이 있을 때만)
+  - 사진 스캔이 새로 찾은, 그림이 같은 사본 (photo_auto_log: same_copy_found · 정리하면 사라짐)
 
 각 항목: {id, level(info|warning|critical), icon, title, detail, target:{tab, card}, sticky, created_at, ts_text}
 프론트(admin_notifications.js)는 id 기준으로 이미 닫은 알림을 기억하고 새 알림만 토스트로 띄웁니다.
 """
 
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 SCAN_WINDOW_SECONDS = 3600
 DISK_CACHE_MAX_AGE = 600          # office 디스크 캐시가 이보다 오래되면 쓰지 않습니다
@@ -200,6 +201,26 @@ def _backup_notifications(now):
     return out
 
 
+def _same_copy_notifications(now):
+    import photo_diff
+    import photos
+    conn, _ = photos._db()
+    if conn is None:
+        return []
+    try:
+        count, last = photo_diff.new_copies(conn, datetime.fromtimestamp(now, timezone.utc))
+    finally:
+        conn.close()
+    if not count:
+        return []
+    return [_noti(
+        f"same-copies:{last}", "info", "🟰", f"그림이 같은 사본 {count}장을 새로 찾음",
+        "눌러서 비교하고 한 장만 남기세요. 저절로 정리하지는 않습니다",
+        target={"tab": "settings", "card": "settingsCardPhotoCleanup", "open": "openSamePictureView"},
+        sticky=True, created_at=now,   # 화면을 보지 않을 때 떴다 사라지지 않게 닫을 때까지 둡니다
+    )]
+
+
 _SOURCES = (
     _scan_block_notifications,
     _locked_account_notifications,
@@ -207,6 +228,7 @@ _SOURCES = (
     _pi_notifications,
     _disk_notifications,
     _backup_notifications,
+    _same_copy_notifications,
 )
 
 

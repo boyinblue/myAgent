@@ -11,6 +11,7 @@ import unittest
 from PIL import Image, ImageDraw
 
 import test_photo_burst_gif as base
+import admin_notifications  # noqa: E402
 import photo_diff  # noqa: E402  (경로는 위 모듈이 넣습니다)
 import photo_heic_pairs as hp  # noqa: E402
 
@@ -150,6 +151,71 @@ class PhotoDiffTest(base.BurstTestCase):
         with self.client.session_transaction() as sess:
             sess.pop("admin_authenticated")
         self.assertEqual(self.compare(same=True).status_code, 403)
+
+    def scan(self):
+        return base.pix.find_same_copies_after_scan(self.conn, self.cfg)
+
+    def notices(self):
+        return admin_notifications._same_copy_notifications(base.time.time())
+
+    def log(self):
+        return self.conn.execute("SELECT photo_id, detail FROM photo_auto_log WHERE action = 'same_copy_found' ORDER BY id").fetchall()
+
+    def test_scan_finds_copies_and_notifies_until_cleaned(self):
+        a, copy, edited = self.shot(NOON), self.shot(None), self.shot(NOON, text="x")
+        self.pair(a, copy, 0), self.pair(a, edited, 0)
+        self.assertEqual(self.notices(), [])
+        self.scan()
+        self.assertEqual([(r["photo_id"], r["detail"].split()[0]) for r in self.log()], [(copy, f"#{a}")])   # 편집본은 빼고
+        self.assertTrue(all(self.path_of(i).exists() for i in (a, copy, edited)))   # 옮기지 않음
+        n = self.notices()[0]
+        self.assertEqual((n["title"], n["sticky"], n["target"]["open"]), ("그림이 같은 사본 1장을 새로 찾음", True, "openSamePictureView"))
+        self.scan()
+        self.assertEqual((len(self.log()), self.notices()[0]["id"]), (1, n["id"]))   # 다시 스캔해도 새 알림이 아님
+        self.call("post", "/api/photos/cleanup/similar", json={"keep_id": a, "remove_ids": [copy]})
+        self.assertEqual(self.notices(), [])
+
+    def test_known_copies_do_not_notify(self):
+        a, copy = self.shot(NOON), self.shot(NOON)
+        self.notes(a, copy)   # 화면에서 이미 비교한 사본
+        self.scan()
+        self.assertEqual((len(self.log()), self.notices()), (0, []))
+
+    def test_new_find_changes_notice_id(self):
+        a, b = self.shot(NOON), self.shot(NOON)
+        self.pair(a, b, 0)
+        self.scan()
+        first = self.notices()[0]["id"]
+        c = self.shot(None)
+        self.pair(a, c, 0)
+        self.scan()
+        n = self.notices()[0]
+        self.assertNotEqual(n["id"], first)
+        self.assertIn("2장", n["title"])
+
+    def test_hidden_photos_and_old_finds_do_not_notify(self):
+        a, b = self.shot(NOON), self.shot(NOON)
+        self.pair(a, b, 0)
+        self.scan()
+        self.conn.execute("INSERT INTO photo_flags (sha256, hidden) SELECT sha256, 1 FROM photos WHERE id = ?", (b,))
+        self.conn.commit()
+        self.assertEqual(self.notices(), [])
+        self.conn.execute("DELETE FROM photo_flags")
+        self.conn.commit()
+        self.assertEqual(len(self.notices()), 1)
+        self.conn.execute("UPDATE photo_auto_log SET created_at = '2020-01-01T00:00:00+00:00'")
+        self.conn.commit()
+        self.assertEqual(self.notices(), [])
+
+    def test_time_limit_leaves_rest_for_next_scan(self):
+        a, b, c = self.shot(NOON), self.shot(NOON), self.shot(None)
+        self.pair(a, b, 0), self.pair(a, c, 0)
+        find = lambda: photo_diff.find_new_copies(self.conn, self.path_of, budget=0)
+        self.assertEqual([find(), find(), find()], [(1, 1, 1), (1, 1, 0), (0, 0, 0)])
+
+    def test_scan_survives_compare_failure(self):
+        with base.mock.patch.object(photo_diff, "find_new_copies", side_effect=RuntimeError("x")):
+            self.scan()   # 예외가 밖으로 나오지 않아야 함
 
     def test_pair_order_puts_heic_first(self):
         heic, jpg = {"format": "HEIF", "sha256": "f"}, {"format": "JPEG", "sha256": "a"}

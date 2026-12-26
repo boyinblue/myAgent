@@ -751,7 +751,7 @@ def record_auto_log(conn, action, target=None, detail="", photo_id=None, sha256=
 
     action: exif_fill | old_mark_hidden | old_mark_sensitive(예전 기록) | missing_delete | auto_mark_sensitive
             | auto_unmark_sensitive | restore_sensitive | manual_approve_unmark_sensitive | sensitive_to_hidden
-            | auto_hide_folder_rule | auto_low_priority_folder_rule | auto_tag_folder_rule
+            | auto_hide_folder_rule | auto_low_priority_folder_rule | auto_tag_folder_rule | same_copy_found
     target: 파일 경로("매체:상대경로")나 사진 설명 — 화면에서 무엇에 대한 기록인지 보여 줍니다.
 
     커밋은 부르는 쪽에서 합니다. 그 처리가 들어가는 같은 트랜잭션에 기록이 함께 남도록 일부러 여기서
@@ -5525,6 +5525,20 @@ def _find_source(conn, roots, photo_id):
     return None
 
 
+def find_same_copies_after_scan(conn, cfg):
+    """새로 들어온 사진 가운데 크기와 그림이 같고 파일만 다른 사본을 찾아 기록합니다. 사진은 옮기지 않습니다.
+    실패해도 스캔은 성공으로 둡니다 (다음 스캔에서 다시 합니다)."""
+    try:
+        import photo_diff
+        roots = _connected_roots(cfg)
+        done, found, left = photo_diff.find_new_copies(conn, lambda pid: _find_source(conn, roots, pid))
+        if done:
+            print(f"[i] 그림이 같은 사본 찾기: {done}쌍 비교, {found}쌍 찾음"
+                  + (f", {left}쌍은 다음 스캔에서" if left else ""), flush=True)
+    except Exception as exc:
+        print(f"[!] 그림이 같은 사본을 찾지 못했습니다: {type(exc).__name__}: {exc}", flush=True)
+
+
 def _backfill(conn, cfg, limit, where, label, compute):
     """where 조건에 맞는 사진을 연결된 매체에서 다시 읽어 compute(img, np) -> {컬럼: 값} 으로 채웁니다."""
     import numpy as np
@@ -5710,6 +5724,7 @@ def main():
             print(f"[i] 새 사진 AI 분석 시작 ({photo_ai.start_background()})", flush=True)
         if photo_stt.todo(conn, photo_stt.load_stt_config()):
             print(f"[i] 새 동영상 음성 인식 시작 ({photo_stt.start_background()})", flush=True)
+        find_same_copies_after_scan(conn, cfg)  # 그림이 같은 사본 찾기 (대시보드 관리자 알림) — 1분쯤 걸릴 수 있어 마지막에
     elif args.cmd == "stats":
         cmd_stats(conn)
     elif args.cmd == "duplicates":
