@@ -5,9 +5,33 @@ struct ContentView: View {
     private enum Tab: Hashable { case photos, albums, record, cleanup }
 
     @StateObject private var recorder = VoiceRecorder.shared
+    @ObservedObject private var deletion = DeletionSync.shared
     @State private var selectedTab = Tab.photos
 
     var body: some View {
+        VStack(spacing: 0) {
+            if let count = deletion.deletedCount { deletedBanner(count) }
+            tabs
+        }
+        .animation(.default, value: deletion.deletedCount)
+        .onOpenURL { url in handleDeepLink(url) }
+    }
+
+    /// 서버에서 정리한 사진을 아이폰에서도 지운 결과 (✕ 를 누를 때까지 모든 탭 위에 보임)
+    private func deletedBanner(_ count: Int) -> some View {
+        HStack {
+            Text("총 \(count)장의 사진을 삭제하였습니다.").font(.subheadline)
+            Spacer()
+            Button { deletion.deletedCount = nil } label: {
+                Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel("닫기")
+        }
+        .padding(.leading, 16)
+        .background(.bar)
+    }
+
+    private var tabs: some View {
         TabView(selection: $selectedTab) {
             PhotosView()
                 .tabItem { Image(systemName: "photo.on.rectangle").accessibilityLabel("사진") }
@@ -22,7 +46,6 @@ struct ContentView: View {
                 .tabItem { Image(systemName: "wand.and.stars").accessibilityLabel("정리") }
                 .tag(Tab.cleanup)
         }
-        .onOpenURL { url in handleDeepLink(url) }
     }
 
     /// 홈 화면 `🎙 빠른 녹음` 위젯(`myagentphotos://record`) → 녹음 탭으로 전환하고 즉시 녹음 시작.

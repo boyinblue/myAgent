@@ -59,7 +59,7 @@ struct PhotosView: View {
         .task(id: uploader.isAuthorized) {
             if uploader.isAuthorized {
                 await library.start()
-                await deletion.refresh()
+                Task { await deletion.syncOnOpen() }   // 탭을 옮겨도 끊기지 않게 따로 돌립니다
             } else if uploader.authorization == .notDetermined {
                 Task { await uploader.requestAccess() }   // 허용하는 순간 이 task 가 다시 시작되며 취소되므로 따로 돌립니다
             }

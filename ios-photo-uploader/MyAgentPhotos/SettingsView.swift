@@ -50,6 +50,10 @@ struct SettingsView: View {
                         Label("전송 중 화면 켜기", systemImage: "sun.max")
                     }
                     .onChange(of: settings.keepScreenOn) { _, _ in uploader.refreshIdleTimer() }
+                    Toggle(isOn: $settings.voiceAutoPause) {
+                        Label("무음이면 녹음 멈춤", systemImage: "waveform")
+                    }
+                    .disabled(VoiceRecorder.shared.isRecording)
                 }
 
                 Section {

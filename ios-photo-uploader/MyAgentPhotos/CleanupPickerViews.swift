@@ -6,8 +6,8 @@ import UIKit
 struct CleanupBatchConfirm: Identifiable {
     let id = UUID()
     let count: Int
-    var title: String { "선택한 \(count)장을 삭제할까요?" }
-    var message: String { "선택한 \(count)장을 아이폰 ‘최근 삭제된 항목’으로 옮깁니다. 30일 안에 복구할 수 있어요." }
+    var title: String { "\(count)장을 삭제할까요?" }
+    var message: String { "30일 안에 복구할 수 있습니다." }
 }
 
 private enum CleanupDateFormat {
@@ -57,7 +57,6 @@ struct ScreenshotCleanupView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     header
                     grid
-                    footnote
                 }
                 .padding(.bottom, 12)
             }
@@ -66,29 +65,17 @@ struct ScreenshotCleanupView: View {
     }
 
     private var emptyState: some View {
-        ContentUnavailableView {
-            Label("스크린샷이 없어요", systemImage: "camera.viewfinder")
-        } description: {
-            Text("아이폰이 스크린샷으로 분류한 사진이 있으면 여기에 오래된 순으로 바로 보여 줍니다.")
-        }
+        CleanupEmptyMark()
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var header: some View {
         HStack {
-            Text("스크린샷 \(model.screenshotAssets.count)장")
-                .font(.subheadline.weight(.semibold))
+            Text("\(model.screenshotAssets.count)").font(.subheadline.weight(.semibold)).monospacedDigit()
             Spacer()
-            Button {
-                model.toggleSelectAllScreenshots()
-            } label: {
-                Text(verbatim: model.allScreenshotsSelected ? "전체 해제" : "전체 선택")
-                    .font(.footnote.weight(.semibold))
-            }
-            .disabled(model.screenshotAssets.isEmpty)
+            SelectAllButton(on: model.allScreenshotsSelected, action: { model.toggleSelectAllScreenshots() })
         }
         .padding(.horizontal, 16)
-        .padding(.top, 2)
     }
 
     private var grid: some View {
@@ -105,14 +92,6 @@ struct ScreenshotCleanupView: View {
             }
         }
         .padding(.horizontal, 12)
-    }
-
-    private var footnote: some View {
-        Text("아이폰이 스크린샷으로 분류한 사진만 오래된 순으로 보여 줍니다(서버·네트워크 사용 없음). 사진을 한 번 누르면 선택, 두 번 탭하면 크게 볼 수 있습니다. 삭제한 사진은 ‘최근 삭제된 항목’으로 옮겨져 30일 안에 되돌릴 수 있습니다.")
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 16)
-            .padding(.top, 4)
     }
 
     private var deleteBar: some View {
@@ -192,72 +171,39 @@ struct DocumentCleanupView: View {
     private var content: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                filterToggle
+                header
                 scanPanel
-                if model.documentItems.isEmpty {
-                    emptyText
-                } else {
-                    header
+                if !model.documentItems.isEmpty {
                     grid
+                } else if model.documentTotal > 0 && model.documentScanned >= model.documentTotal && !model.isDocumentScanning {
+                    CleanupEmptyMark()
                 }
-                footnote
             }
             .padding(.bottom, 12)
         }
         .refreshable { await model.refreshCurrent() }
     }
 
-    private var filterToggle: some View {
-        Toggle(isOn: Binding(get: { model.excludeScreenshotsFromDocuments },
-                             set: { model.setExcludeScreenshots($0) })) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("스크린샷 제외")
-                    .font(.subheadline.weight(.semibold))
-                Text("스크린샷은 ‘스크린샷’ 탭에서 따로 정리하도록 문서 목록에서 뺍니다. 끄면 스크린샷도 문서로 찾습니다.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .disabled(model.isDocumentScanning)
-        .padding(.horizontal, 16)
-        .padding(.top, 2)
-    }
-
+    /// 스캔 중이거나 중간에 멈췄을 때만 진행률과 중지/계속 버튼을 보여 줍니다
     @ViewBuilder private var scanPanel: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if model.isDocumentScanning {
+        if model.isDocumentScanning || model.documentScanned < model.documentTotal {
+            HStack(spacing: 12) {
                 ProgressView(value: progressValue)
-                HStack(alignment: .center) {
-                    Text("글자를 읽는 중… \(model.documentScanned)/\(max(model.documentTotal, 1))")
-                        .font(.caption)
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("중지") { model.stopDocumentScan() }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                }
-                Text("문서 \(model.documentItems.count)장 찾음\(skippedCloudText)")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            } else {
-                HStack(alignment: .center, spacing: 8) {
-                    Text(idleScanText)
-                        .font(.caption)
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button {
+                    .accessibilityLabel("문서 찾는 중")
+                Button {
+                    if model.isDocumentScanning {
+                        model.stopDocumentScan()
+                    } else {
                         Task { await model.startDocumentScan() }
-                    } label: {
-                        Text(verbatim: scanButtonTitle)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                } label: {
+                    Image(systemName: model.isDocumentScanning ? "pause.fill" : "play.fill")
+                        .frame(width: 32, height: 32).contentShape(Rectangle())
                 }
+                .accessibilityLabel(model.isDocumentScanning ? "중지" : "계속 스캔")
             }
+            .padding(.horizontal, 16)
         }
-        .padding(.horizontal, 16)
     }
 
     private var progressValue: Double {
@@ -265,68 +211,22 @@ struct DocumentCleanupView: View {
         return Double(model.documentScanned) / Double(model.documentTotal)
     }
 
-    private var skippedCloudText: String {
-        model.documentSkippedCloud > 0 ? " · iCloud에만 있어 건너뜀 \(model.documentSkippedCloud)장" : ""
-    }
-
-    private var scanButtonTitle: String {
-        if model.documentScanned > 0 && model.documentScanned < model.documentTotal { return "계속 스캔" }
-        return "다시 스캔"
-    }
-
-    private var idleScanText: String {
-        if model.documentTotal == 0 {
-            return model.documentScanCompleted ? "사진이 없어 문서를 찾지 않았습니다" : "스캔 준비 중…"
-        }
-        if model.documentScanned >= model.documentTotal {
-            return "문서 \(model.documentItems.count)장 · 사진 \(model.documentTotal)장 확인"
-        }
-        return "중지됨 · \(model.documentScanned)/\(model.documentTotal) 확인 · 문서 \(model.documentItems.count)장"
-    }
-
-    @ViewBuilder private var emptyText: some View {
-        if model.isDocumentScanning {
-            Text("아직 찾은 문서가 없어요. 스캔이 끝나면 여기에 보여 줍니다.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.vertical, 24)
-        } else if model.documentScanned >= model.documentTotal && model.documentTotal > 0 {
-            VStack(spacing: 4) {
-                Text("기준에 맞는 문서 사진이 없어요 🎉")
-                    .foregroundStyle(.secondary)
-                Text("글자 10줄·120자 이상(또는 6줄·200자 이상)이면서 화면 가운데에 넓게 퍼진 글자만 문서로 셉니다.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            }
-            .frame(maxWidth: .infinity, alignment: .center)
-            .padding(.horizontal, 24)
-            .padding(.vertical, 24)
-        } else if model.documentScanned > 0 {
-            Text("중지된 곳까지는 문서가 없었어요. ‘계속 스캔’을 누르면 이어서 찾습니다.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.vertical, 24)
-        }
-    }
-
     private var header: some View {
-        HStack {
-            Text("문서 \(model.documentItems.count)장")
-                .font(.subheadline.weight(.semibold))
+        HStack(spacing: 16) {
+            Text("\(model.documentItems.count)").font(.subheadline.weight(.semibold)).monospacedDigit()
             Spacer()
-            Button {
-                model.toggleSelectAllDocuments()
+            Menu {
+                Toggle("스크린샷 제외", isOn: Binding(get: { model.excludeScreenshotsFromDocuments },
+                                                 set: { model.setExcludeScreenshots($0) }))
             } label: {
-                Text(verbatim: model.allDocumentsSelected ? "전체 해제" : "전체 선택")
-                    .font(.footnote.weight(.semibold))
+                Image(systemName: "line.3.horizontal.decrease.circle").font(.title3)
             }
-            .disabled(model.documentItems.isEmpty)
+            .disabled(model.isDocumentScanning)
+            .accessibilityLabel("거르기")
+            SelectAllButton(on: model.allDocumentsSelected, action: { model.toggleSelectAllDocuments() })
+                .disabled(model.documentItems.isEmpty)
         }
         .padding(.horizontal, 16)
-        .padding(.top, 2)
     }
 
     private var grid: some View {
@@ -342,19 +242,11 @@ struct DocumentCleanupView: View {
     }
 
     private func previewItem(for item: CleanupPickItem) -> CleanupPreviewItem {
-        let caption = ["문서 · \(CleanupDateFormat.text(item.takenAt)) · \(item.lineCount)줄 \(item.charCount)자",
+        let caption = [CleanupDateFormat.text(item.takenAt),
                        item.preview]
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
         return CleanupPreviewItem(id: item.id, asset: item.asset, caption: caption)
-    }
-
-    private var footnote: some View {
-        Text("아이폰 안에서 Vision으로 글자를 읽어 서류·영수증·메모 사진을 찾습니다(서버·네트워크 사용 없음). 간판·TV 화면·책 표지 같은 오탐을 줄이려고 글자 10줄·120자 이상(또는 6줄·200자 이상)이면서 인식 신뢰도가 높고 글자 영역이 화면 가운데에 넓게 퍼진 사진만 문서로 셉니다. 오래된 사진부터 보여 주며, 사진을 한 번 누르면 선택, 두 번 탭하면 크게 볼 수 있습니다. 결과는 이 기기에 저장되어 다음에는 새 사진만 다시 읽습니다. iCloud에만 있는 사진은 건너뜁니다.")
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 16)
-            .padding(.top, 4)
     }
 
     private var deleteBar: some View {
@@ -378,17 +270,12 @@ private struct DocumentCell: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             PickThumb(asset: item.asset, selected: selected)
-            Text("\(CleanupDateFormat.text(item.takenAt)) · \(item.lineCount)줄 \(item.charCount)자")
+            Text(CleanupDateFormat.text(item.takenAt))
                 .font(.caption2)
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
-            Text(item.preview.isEmpty ? "텍스트 미리보기 없음" : item.preview)
-                .font(.caption2)
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .truncationMode(.tail)
         }
         .contentShape(Rectangle())
         .cleanupTapOrDoubleTap(onTap: onTap, onDoubleTap: onPreview)
@@ -407,6 +294,16 @@ private struct DocumentCell: View {
 }
 
 // MARK: - 공용 썸네일 · 선택 표시 · 삭제 막대
+
+private struct SelectAllButton: View {
+    let on: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) { Image(systemName: on ? "checkmark.circle.fill" : "checkmark.circle").font(.title3) }
+            .accessibilityLabel(on ? "전체 해제" : "전체 선택")
+    }
+}
 
 private struct PickThumb: View {
     let asset: PHAsset
@@ -468,7 +365,11 @@ private struct CleanupDeleteBar: View {
     let onDelete: () -> Void
 
     var body: some View {
-        // 결과 문구는 스크롤 위치와 상관없이 보이도록 목록 맨 위가 아니라 삭제 버튼 바로 위에 둡니다.
+        // 고른 사진이나 결과가 있을 때만 나타납니다. 결과는 스크롤 위치와 상관없이 보이게 버튼 바로 위에 둡니다.
+        if selectedCount > 0 || !message.isEmpty || errorText != nil { bar }
+    }
+
+    private var bar: some View {
         VStack(alignment: .leading, spacing: 8) {
             if !message.isEmpty {
                 Label(message, systemImage: "checkmark.circle")
@@ -479,24 +380,17 @@ private struct CleanupDeleteBar: View {
                     .font(.footnote)
                     .foregroundStyle(.orange)
             }
-            HStack(spacing: 12) {
-                Text(selectedCount == 0 ? "사진을 눌러 선택하세요" : "\(selectedCount)장 선택됨")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 8)
+            if selectedCount > 0 {
                 Button(role: .destructive, action: onDelete) {
-                    if isWorking {
-                        HStack(spacing: 6) {
-                            ProgressView()
-                            Text("삭제 중…")
-                        }
-                    } else {
-                        Label("선택한 \(selectedCount)장 삭제", systemImage: "trash")
+                    Group {
+                        if isWorking { ProgressView() } else { Label("\(selectedCount)", systemImage: "trash") }
                     }
+                    .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
-                .disabled(selectedCount == 0 || isWorking)
+                .disabled(isWorking)
+                .accessibilityLabel("\(selectedCount)장 삭제")
             }
         }
         .padding(.horizontal, 16)
@@ -644,7 +538,7 @@ struct CleanupAssetPreview: View {
             }
             Button("취소", role: .cancel) {}
         } message: {
-            Text("이 사진을 아이폰 ‘최근 삭제된 항목’으로 옮깁니다. 남은 사진이 있으면 다음 사진으로 넘어가요. 30일 안에 복구할 수 있어요.")
+            Text("30일 안에 복구할 수 있습니다.")
         }
     }
 
@@ -666,7 +560,7 @@ struct CleanupAssetPreview: View {
             Button {
                 dismiss()
             } label: {
-                Label("닫기", systemImage: "xmark")
+                Image(systemName: "xmark")
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 12)
@@ -705,7 +599,7 @@ struct CleanupAssetPreview: View {
                 VStack(spacing: 10) {
                     Image(systemName: inCloud ? "icloud.slash" : "photo.badge.exclamationmark")
                         .font(.largeTitle)
-                    Text(inCloud ? "이 사진은 iCloud에만 있어 기기에서 불러올 수 없습니다." : "사진을 불러올 수 없습니다.")
+                    Text(inCloud ? "iCloud에만 있는 사진" : "불러올 수 없음")
                         .font(.subheadline)
                         .multilineTextAlignment(.center)
                 }
@@ -734,13 +628,11 @@ struct CleanupAssetPreview: View {
                 Button {
                     toggleSelection()
                 } label: {
-                    Label(isSelected ? "선택됨" : "선택",
-                          systemImage: isSelected ? "checkmark.circle.fill" : "circle")
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
-                        .frame(minWidth: 96)
                         .background(
                             RoundedRectangle(cornerRadius: 10)
                                 .fill(isSelected ? Color.accentColor : Color.white.opacity(0.12))
@@ -796,15 +688,12 @@ struct CleanupAssetPreview: View {
                     confirmDelete = true
                 } label: {
                     if isDeleting {
-                        HStack(spacing: 6) {
-                            ProgressView().tint(.white)
-                            Text("삭제 중…")
-                        }
+                        ProgressView().tint(.white)
                         .font(.subheadline.weight(.semibold))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
                     } else {
-                        Label("삭제", systemImage: "trash")
+                        Image(systemName: "trash")
                             .font(.subheadline.weight(.semibold))
                             .padding(.horizontal, 14)
                             .padding(.vertical, 10)
