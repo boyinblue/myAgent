@@ -209,7 +209,7 @@ class AutoDedupeTest(base.BurstTestCase):
         self.pair(big, bright, 0)
         plan = self.plan()
         self.assertEqual(plan["auto"], [])
-        self.assertTrue(any("편집됨" in r for c in plan["conflict"] for r in c["reasons"]))
+        self.assertTrue(any("그림이 조금 다름" in r for c in plan["conflict"] for r in c["reasons"]))
 
         # 해상도가 비슷함(화소 76.6%): 원본을 정하지 못해 확인 필요
         self.conn.execute("DELETE FROM photo_similar_pairs")

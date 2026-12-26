@@ -47,7 +47,7 @@ NOTICE_DAYS = 30                        # 이 기간에 남긴 충돌만 알립�
 PHASH_MAX = 2                           # 회전 변형을 포함한 pHash 거리 한계 (엄격)
 DHASH_MAX = 1                           # EXIF 회전을 보정한 dHash 거리 한계 (엄격)
 HEIC_MAX_DIFF, HEIC_MAX_LOCAL = heic.MAX_DIFF, heic.MAX_LOCAL_DIFF   # 1.0 · 4.0 (같은 크기 HEIC·JPG)
-RESIZE_MAX_DIFF, RESIZE_MAX_LOCAL = 2.0, 10.0                         # 크기를 줄인 사본 (보수적 — 실제 표본 평균 3·칸 10 이하)
+RESIZE_MAX_DIFF, RESIZE_MAX_LOCAL = 3.0, 10.0                         # 크기를 줄인 사본 (photo_diff 실측 기준 — 이보다 다르면 확인 필요)
 ORIGINAL_PIXEL_RATIO = 0.75             # 사본 화소 수가 원본의 75% 이하여야 '명확히 원본'
 KIND_HEIC = "HEIC·JPG"
 KIND_RESIZED = "크기 다른 사본"
@@ -532,9 +532,11 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
             continue
         if verdict == "different":
             if hashes_strict(a, b, source_path, dhash_cache):
-                # 지각 해시는 거의 같은데 픽셀이 다름 → 색조·글자 편집본 의심 → 확인 필요
-                note_pair(a_id, b_id, "conflict", KIND_RESIZED, [f"그림이 편집됨(색조·글자 등) — {detail}"])
-                add_conflict(KIND_RESIZED, [a_id, b_id], [f"그림이 편집됨(색조·글자 등) — {detail}"])
+                # 지각 해시는 거의 같은데 픽셀이 다름 → 색조·글자 편집 또는 재압축 의심 → 확인 필요
+                note_pair(a_id, b_id, "conflict", KIND_RESIZED,
+                          [f"그림이 조금 다름 (색조·글자 편집 또는 재압축 의심) — {detail}"])
+                add_conflict(KIND_RESIZED, [a_id, b_id],
+                             [f"그림이 조금 다름 (색조·글자 편집 또는 재압축 의심) — {detail}"])
             else:
                 note_pair(a_id, b_id, "skip", KIND_RESIZED, [detail])
             continue
