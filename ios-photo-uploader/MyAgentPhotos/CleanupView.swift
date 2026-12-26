@@ -25,6 +25,8 @@ struct CleanupConfirm: Identifiable {
     let title: String
     let message: String
     let button: String
+    /// true 면 남기는 사진 없이 묶음 전체를 삭제합니다 (`모두 정리`)
+    var removesAll = false
 }
 
 /// GIF 마법사 3단계 — GIF를 만든 뒤 원본 사진을 어떻게 정리할지 (`cleanup_mode`)
@@ -520,7 +522,8 @@ final class CleanupModel: ObservableObject {
         }
     }
 
-    /// 중복·유사 묶음 — 서버 분석(같은 SHA-256 · pHash 유사) 우선 + 기기에서 찾은 후보(같은 시각·같은 화소 크기)
+    /// 중복·유사 묶음 — 서버 분석(같은 SHA-256 · pHash 유사) 우선 + 기기에서 찾은 후보
+    /// (같은 시각·같은 화소 크기 후보에만 온디바이스 dHash 유사도 검증을 더한 사진끼리)
     nonisolated static func buildDuplicateGroups(from snaps: [Snap], server: ServerCleanupGroups?) -> [CleanupGroup] {
         var assetById: [String: PHAsset] = [:]
         for snap in snaps {
@@ -577,15 +580,23 @@ final class CleanupModel: ObservableObject {
             // 후보 묶음에 들어간 사진 중 GIF 는 뺍니다 (같은 시각·같은 크기 후보에만 확인 — 보관함 전체를 훑지 않음)
             let sorted = bucket.filter { !CleanupAssetSort.isGIF($0.asset) }.sorted(by: snapOrder)
             guard sorted.count >= 2 else { continue }
-            let bucketAssets = sorted.map { $0.asset }
-            let ids = bucketAssets.map { $0.localIdentifier }
-            guard ids.allSatisfy({ !covered.contains($0) }) else { continue }
-            covered.formUnion(ids)
-            var subtitle = sorted.first?.date.map { formatSnapshot($0) } ?? ""
-            subtitle += " · 같은 시각·같은 크기"
-            groups.append(CleanupGroup(id: "local|" + ids.joined(separator: ","), kind: .duplicate,
-                                       assets: bucketAssets, title: "후보 \(bucketAssets.count)장", source: "기기 후보",
-                                       subtitle: subtitle, keeperDefault: nil))
+            guard sorted.allSatisfy({ !covered.contains($0.asset.localIdentifier) }) else { continue }
+            // 같은 시각·같은 크기만으로 묶지 않고, 후보 묶음에 든 소수 사진의 로컬 썸네일(64×64) dHash 로
+            // 실제로 비슷한 사진끼리만 연결합니다 (보관함 전체 스캔 아님 — scan() 의 Task.detached 안에서 실행).
+            // iCloud 전용·단색 등으로 지문을 못 읽은 사진은 nil → 어떤 묶음에도 넣지 않고 보류합니다.
+            let fingerprints = sorted.map { CleanupDuplicateFilter.fingerprint(for: $0.asset) }
+            for cluster in CleanupDuplicateFilter.clusters(fingerprints) {
+                let members = cluster.map { sorted[$0] }
+                let bucketAssets = members.map { $0.asset }
+                let ids = bucketAssets.map { $0.localIdentifier }
+                guard ids.count >= 2, ids.allSatisfy({ !covered.contains($0) }) else { continue }
+                covered.formUnion(ids)
+                var subtitle = members.first?.date.map { formatSnapshot($0) } ?? ""
+                subtitle += " · 같은 시각·크기 · 비슷한 사진"
+                groups.append(CleanupGroup(id: "local|" + ids.joined(separator: ","), kind: .duplicate,
+                                           assets: bucketAssets, title: "후보 \(bucketAssets.count)장", source: "기기 후보",
+                                           subtitle: subtitle, keeperDefault: nil))
+            }
         }
         return groups
     }
@@ -993,10 +1004,25 @@ final class CleanupModel: ObservableObject {
                               button: "선택 외 정리")
     }
 
+    /// 묶음의 사진을 남기는 것 없이 전부 지우는 확인 창 (`모두 정리`)
+    func deleteAllConfirmation(for group: CleanupGroup) -> CleanupConfirm {
+        let count = group.assets.count
+        return CleanupConfirm(group: group, title: "이 묶음의 사진 \(count)장을 모두 삭제할까요? (남기는 사진 없음)",
+                              message: "대표로 남기는 사진 없이 사진 \(count)장을 모두 아이폰 '최근 삭제된 항목'으로 옮깁니다.\n30일 안에 복구할 수 있고, 서버 파일은 그대로 남습니다.",
+                              button: "모두 삭제", removesAll: true)
+    }
+
     func perform(_ confirm: CleanupConfirm) async {
         let group = confirm.group
-        guard workingGroupId == nil, group.assets.count >= 2, let chosen = keeper(for: group) else { return }
-        let remove = group.assets.filter { $0.localIdentifier != chosen }
+        guard workingGroupId == nil, group.assets.count >= 2 else { return }
+        let remove: [PHAsset]
+        if confirm.removesAll {
+            // 남기는 사진 없이 묶음 전체를 정리
+            remove = group.assets
+        } else {
+            guard let chosen = keeper(for: group) else { return }
+            remove = group.assets.filter { $0.localIdentifier != chosen }
+        }
         guard !remove.isEmpty else { return }
         workingGroupId = group.id
         lastError = nil
@@ -1011,7 +1037,7 @@ final class CleanupModel: ObservableObject {
         }
     }
 
-    /// 대표를 뺀 나머지만 최근 삭제된 항목으로 (PHAssetChangeRequest.deleteAssets)
+    /// 대표를 뺀 나머지(또는 ‘모두 정리’면 묶음 전체)를 최근 삭제된 항목으로 (PHAssetChangeRequest.deleteAssets)
     private func deleteAssets(_ assets: [PHAsset], in group: CleanupGroup) async throws {
         try await PHPhotoLibrary.shared().performChanges {
             PHAssetChangeRequest.deleteAssets(assets as NSArray)
@@ -1365,7 +1391,9 @@ struct CleanupView: View {
                               isWorking: model.workingGroupId == group.id,
                               actionTitle: "선택 외 정리",
                               onSelect: { model.setKeeper($0, for: group) },
-                              onAction: { confirm = model.confirmation(for: group) })
+                              onAction: { confirm = model.confirmation(for: group) },
+                              secondaryActionTitle: "모두 정리",
+                              onSecondaryAction: { confirm = model.deleteAllConfirmation(for: group) })
                 }
             }
         }
@@ -1439,6 +1467,22 @@ private struct GroupCard: View {
     let actionTitle: String
     let onSelect: (String) -> Void
     let onAction: () -> Void
+    /// 보조 destructive 버튼 (예: 중복·유사 카드의 `모두 정리`) — 없으면 표시하지 않습니다
+    let secondaryActionTitle: String?
+    let onSecondaryAction: (() -> Void)?
+
+    init(group: CleanupGroup, keeperId: String?, isWorking: Bool, actionTitle: String,
+         onSelect: @escaping (String) -> Void, onAction: @escaping () -> Void,
+         secondaryActionTitle: String? = nil, onSecondaryAction: (() -> Void)? = nil) {
+        self.group = group
+        self.keeperId = keeperId
+        self.isWorking = isWorking
+        self.actionTitle = actionTitle
+        self.onSelect = onSelect
+        self.onAction = onAction
+        self.secondaryActionTitle = secondaryActionTitle
+        self.onSecondaryAction = onSecondaryAction
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1476,6 +1520,18 @@ private struct GroupCard: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(isWorking)
+            if let secondaryActionTitle, let onSecondaryAction {
+                // 메인 버튼과 구분되는 보조 destructive 버튼 — 남기는 사진 없이 묶음 전체를 지웁니다
+                Button(role: .destructive) {
+                    onSecondaryAction()
+                } label: {
+                    Label(secondaryActionTitle, systemImage: "trash")
+                }
+                .buttonStyle(.bordered)
+                .tint(.red)
+                .font(.subheadline)
+                .disabled(isWorking)
+            }
         }
         .padding(.vertical, 4)
     }
