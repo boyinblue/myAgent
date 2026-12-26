@@ -55,6 +55,7 @@ class PhotoDiffTest(base.BurstTestCase):
 
     def setUp(self):
         super().setUp()
+        base.photos._invalidate_caches()   # 사진·쌍 수가 같은 앞 테스트의 묶음이 남지 않게
         self.admin()
 
     def test_same_picture_tells_what_is_missing(self):
@@ -97,6 +98,57 @@ class PhotoDiffTest(base.BurstTestCase):
         self.conn.execute("INSERT INTO photo_flags (sha256, liked) SELECT sha256, 1 FROM photos WHERE id = ?", (small,))
         self.conn.commit()
         self.assertEqual(self.get()["groups"][0]["best_id"], small)   # 좋아요가 먼저
+
+    def as_heic(self, *ids):
+        """색인에 HEIC 로 적힌 사진으로 바꿉니다 (확장자가 .HEIC 든 .heif 든 색인의 format 은 HEIF)."""
+        self.conn.executemany("UPDATE photos SET format = 'HEIF' WHERE id = ?", [(i,) for i in ids])
+        self.conn.commit()
+
+    def flag(self, pid, column, value):
+        self.conn.execute(f"INSERT INTO photo_flags (sha256, {column}) SELECT sha256, ? FROM photos WHERE id = ?", (value, pid))
+        self.conn.commit()
+
+    def best(self, query=""):
+        return self.get(query)["groups"][0]["best_id"]
+
+    def test_heic_is_recommended_when_only_one_of_two(self):
+        jpg, heic = self.shot(NOON, sharpness=3000), self.shot(NOON, size=(320, 240), sharpness=300)
+        self.pair(jpg, heic, 0)
+        self.assertEqual(self.best(), jpg)    # 둘 다 HEIC 가 아니면 지금까지의 기준
+        self.as_heic(heic)
+        self.assertEqual(self.best(), heic)   # 더 작고 덜 선명해도 HEIC
+        self.flag(jpg, "liked", 1)
+        self.assertEqual(self.best(), jpg)    # 좋아요가 먼저
+        self.flag(heic, "liked", 1)
+        self.assertEqual(self.best(), heic)
+        self.conn.execute("DELETE FROM photo_flags")
+        self.as_heic(jpg)
+        self.assertEqual(self.best(), jpg)    # 둘 다 HEIC 면 지금까지의 기준
+
+    def test_heic_is_recommended_in_two_photo_burst(self):
+        heic, jpg = self.shot(NOON, sharpness=900), self.shot("2026-10-01T12:00:02", text="x", sharpness=3000)
+        self.pair(heic, jpg, 2)
+        self.assertEqual((self.get()["groups"][0]["burst"], self.best()), (True, jpg))
+        self.as_heic(heic)
+        self.assertEqual(self.best(), heic)
+
+    def test_heic_rule_does_not_apply_to_three_photos_or_videos(self):
+        a, b, heic = self.shot(NOON, sharpness=3000), self.shot(None, sharpness=200), self.shot(None, sharpness=300)
+        self.as_heic(heic)
+        self.pair(a, b, 0), self.pair(a, heic, 0)
+        self.assertEqual((self.get()["groups"][0]["count"], self.best()), (3, a))
+        photo = lambda pid, fmt, media="image": {"id": pid, "format": fmt, "media_type": media}
+        self.assertEqual(photo_diff.heic_of_two([photo(1, "JPEG"), photo(2, "HEIF")]), 2)
+        self.assertIsNone(photo_diff.heic_of_two([photo(1, "MP4", "video"), photo(2, "HEIF")]))
+
+    def test_heic_is_recommended_in_same_view(self):
+        jpg, heic = self.shot(NOON), self.shot(None)
+        self.as_heic(heic)
+        self.pair(jpg, heic, 0)
+        self.compare(same=True)
+        self.assertEqual(self.best("?view=same"), heic)   # 촬영 시각이 없어도 HEIC
+        self.flag(jpg, "note", "메모")
+        self.assertEqual(self.best("?view=same"), jpg)    # 직접 쓴 설명은 옮겨지지 않으므로 먼저
 
     def test_same_view_lists_only_identical_pictures(self):
         a, stripped, edited = self.shot(NOON), self.shot(None, sharpness=5000), self.shot(NOON, text="x")

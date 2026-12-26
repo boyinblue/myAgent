@@ -1595,10 +1595,14 @@ def api_photo_similar():
                 f"""SELECT id, sharpness, clipped_ratio, width, height, {LIKED_SQL} AS liked FROM photos p
                     WHERE id IN ({','.join('?' * len(frames))})""", frames).fetchall()
             # 좋아요한 사진이 있으면 그 안에서 고릅니다
+            liked = {q["id"] for q in quality if q["liked"]}
             pool = [q for q in quality if q["liked"]] or photo_diff.drop_smaller_copies(conn, quality)
             info = photo_diff.load(conn, ids)
+            heic = photo_diff.heic_of_two([info[i] for i in ids])   # 두 장 가운데 한 장만 HEIC 이면 HEIC 를 남깁니다
             if view == "same":
-                best = photo_diff.best_same([info[i] for i in frames], {q["id"] for q in quality if q["liked"]})
+                best = photo_diff.best_same([info[i] for i in frames], liked)
+            elif heic is not None and (not liked or heic in liked):
+                best = heic
             else:
                 best = pool[0]["id"] if len(pool) == 1 else pix.best_in_group(pool)
             best = best if best is not None else pool[0]["id"]

@@ -14692,7 +14692,7 @@
     const order = similarView.view === 'other' ? '큰 묶음부터' : '최근에 찍은 것부터';
     return `<div class="photo-modes">${tab('all', '전체')}${tab('burst', '🎞 연속으로 찍은 사진')}${tab('other', '🪞 그 밖의 비슷한 사진')}${tab('same', '🟰 그림이 같은 사본')}</div>
       ${same ? `<p class="photo-cleanup-note">크기와 그림이 모두 같고 파일만 다른 사진입니다. 묶음마다 한 장만 남기면 ${Math.round(d.same_bytes / 1e6).toLocaleString()}MB가 줄어듭니다.
-        좋아요·직접 쓴 설명·촬영 정보가 있는 사진을 먼저 추천합니다. 정리하는 사진에만 있는 설명·태그·폴더는 옮겨지지 않으니 사진 아래 표시를 확인하세요.</p>` : ''}
+        좋아요·직접 쓴 설명이 있는 사진, 두 장 중 하나뿐인 HEIC, 촬영 정보가 있는 사진 순으로 추천합니다. 정리하는 사진에만 있는 설명·태그·폴더는 옮겨지지 않으니 사진 아래 표시를 확인하세요.</p>` : ''}
       ${same && d.same_pending ? `<p id="similarSamePending" class="photo-cleanup-note" role="status">${similarSameText(d.same_pending)}</p>` : ''}
       <p class="photo-cleanup-note">묶음마다 📌 대표 사진만 남기거나, 🎞 GIF 로 만들거나(연속으로 찍은 묶음만), 🗑 모두 삭제할 수 있습니다. 그대로 둘 사진은 ✕ 제외를 누르세요.
         정리하거나 삭제한 사진은 휴지통에서 되돌릴 수 있습니다. ${order} 보여 줍니다.</p>

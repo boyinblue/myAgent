@@ -242,9 +242,16 @@ def same_groups(checks, pairs):
     return groups, pending
 
 
+def heic_of_two(photos):
+    """사진 두 장 가운데 한 장만 HEIC 이면 그 id, 아니면 None (세 장 이상이거나 동영상이 있으면 None)."""
+    heic = [p["id"] for p in photos if p["format"] == "HEIF"]
+    return heic[0] if len(photos) == 2 and len(heic) == 1 and all(p["media_type"] == "image" for p in photos) else None
+
+
 def best_same(photos, liked):
-    """그림이 같은 사진 가운데 남길 사진: 좋아요 → 직접 쓴 설명 → 촬영 시각 → 위치 → 촬영 정보가 많은 것."""
-    return max(photos, key=lambda p: (p["id"] in liked, p["mine"], p["time"] is not None, p["gps_latitude"] is not None,
+    """그림이 같은 사진 가운데 남길 사진: 좋아요 → 직접 쓴 설명 → (두 장이면) HEIC → 촬영 시각 → 위치 → 촬영 정보가 많은 것."""
+    heic = heic_of_two(photos)
+    return max(photos, key=lambda p: (p["id"] in liked, p["mine"], p["id"] == heic, p["time"] is not None, p["gps_latitude"] is not None,
                                       len(p["exif_json"] or ""), p["size_bytes"] or 0, -p["id"]))["id"]
 
 
