@@ -7,6 +7,7 @@
   3) 세 목록: 업로드 대상(서버에 없음) · 삭제 가능(서버에 있음, sha256 100% 일치) · 서버에서 지운 사진(photo_trash)
   4) 사용자가 체크하고 버튼을 눌러야만 업로드/삭제 — 삭제는 확인 대화상자 + 삭제 전 재검증.
      기본은 Windows 휴지통으로 이동하며, 영구 삭제는 체크박스를 켰을 때만.
+  5) 빈 폴더 정리 · 📦 압축 일괄 해제(하위 폴더의 .zip 안전 해제, 전량 성공한 zip 만 원본 삭제)도 확인 후에만.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, simpledialog, ttk
 
 import api_client
+import archive_extract
 import deleter
 import empty_dirs
 import exif_time
@@ -44,7 +46,7 @@ except Exception:   # noqa: BLE001 — Pillow 가 없어도 앱은 안내 문구
     ImageTk = None
     IMAGETK_AVAILABLE = False
 
-APP_TITLE = window_title()   # 'MyAgent 사진 업로더 v1.1.10' — 창 제목과 헤더에 함께 표시
+APP_TITLE = window_title()   # 'MyAgent 사진 업로더 v1.1.11' — 창 제목과 헤더에 함께 표시
 COLOR_OK = "#15803d"
 COLOR_ERR = "#dc2626"
 COLOR_MUTED = "#6b7280"
@@ -227,6 +229,8 @@ class UploaderApp:
         self.scan_btn.pack(side="left", padx=(0, 6))
         self.empty_dirs_btn = ttk.Button(rowf, text="🧹 빈 폴더 정리", command=self.clean_empty_dirs)
         self.empty_dirs_btn.pack(side="left", padx=(0, 6))
+        self.archive_btn = ttk.Button(rowf, text="📦 압축 일괄 해제", command=self.extract_archives)
+        self.archive_btn.pack(side="left", padx=(0, 6))
         self.cancel_btn = ttk.Button(rowf, text="✕ 취소", command=self.cancel_work, state="disabled")
         self.cancel_btn.pack(side="left")
 
@@ -566,7 +570,7 @@ class UploaderApp:
         state = "disabled" if on else "normal"
         for name in ("scan_btn", "test_btn", "pair_btn", "save_btn", "folder_btn",
                      "upload_btn", "upload_delete_btn", "delete_btn", "deleted_upload_btn", "deleted_delete_btn",
-                     "empty_dirs_btn",
+                     "empty_dirs_btn", "archive_btn",
                      "cache_clear_btn", "cache_clear_scan_btn", "update_btn"):
             btn = getattr(self, name, None)
             if btn is not None:
@@ -1588,6 +1592,62 @@ class UploaderApp:
                                    parent=self.root)
         else:
             messagebox.showinfo(APP_TITLE, summary, parent=self.root)
+
+    # ------------------------------------------------------------ 압축 일괄 해제
+    def extract_archives(self):
+        """`📦 압축 일괄 해제` — 고른 폴더 아래 모든 하위 폴더의 `.zip` 을 확인 후 안전하게 풀고,
+        전량 정상 해제된 압축파일만 원본을 삭제(기본 휴지통 · 영구 삭제 체크 시에만 영구 삭제)합니다."""
+        if self.busy:
+            return
+        folder = self.folder_var.get().strip()
+        if not folder or not Path(folder).is_dir():
+            messagebox.showwarning(APP_TITLE, "압축을 풀 외장하드나 사진 폴더를 먼저 선택해 주세요.",
+                                   parent=self.root)
+            return
+        try:
+            scan = archive_extract.scan_archives(folder)
+        except Exception as exc:   # noqa: BLE001
+            messagebox.showwarning(APP_TITLE, f"압축파일을 찾지 못했습니다: {type(exc).__name__}: {exc}",
+                                   parent=self.root)
+            return
+        if not scan.count:
+            self.scan_status_var.set("압축파일이 없습니다.")
+            messagebox.showinfo(APP_TITLE, "압축파일(.zip)이 없습니다.", parent=self.root)
+            return
+        permanent_var = getattr(self, "permanent_var", None)
+        permanent = bool(permanent_var.get()) if permanent_var is not None else False
+        message = archive_extract.format_confirm_message(folder, scan, permanent=permanent)
+        if not messagebox.askyesno("압축 일괄 해제", message, icon="question", parent=self.root):
+            return
+        self._update_progress(
+            0, f"압축파일 {scan.count:,}개 ({archive_extract.format_size(scan.total_size)}) 해제를 시작합니다…")
+        self._start_worker(self._extract_archive_worker, list(scan.archives), permanent)
+
+    def _extract_archive_worker(self, archives, permanent):
+        def report_progress(index, total, path):
+            self._post(self._update_progress, 100.0 * index / max(1, total),
+                       f"압축 해제 중 {index + 1:,}/{total:,} · {Path(path).name}")
+        try:
+            result = archive_extract.extract_archives(archives, permanent=permanent,
+                                                      progress=report_progress,
+                                                      cancel=self.cancel_event.is_set)
+            self._post(self._extract_archives_finished, result)
+        except Exception as exc:   # noqa: BLE001
+            self._post(self._work_failed, f"압축 해제 중 오류가 났습니다: {type(exc).__name__}: {exc}")
+
+    def _extract_archives_finished(self, result):
+        summary = archive_extract.format_batch_summary(result)
+        self._update_progress(100, summary)
+        self._set_busy(False)
+        lines = [summary]
+        if result.renamed_count:
+            lines.append(f"(같은 이름의 파일이 있어 _1, _2 … 로 저장한 파일: {result.renamed_count:,}개)")
+        if result.failed_count:
+            lines += ["", "실패한 압축파일 (원본은 보존됩니다):",
+                      archive_extract.format_failure_samples(result)]
+            messagebox.showwarning(APP_TITLE, "\n".join(lines), parent=self.root)
+        else:
+            messagebox.showinfo(APP_TITLE, "\n".join(lines), parent=self.root)
 
     # ------------------------------------------------------------ 자동 업데이트
     def auto_check_update(self):
