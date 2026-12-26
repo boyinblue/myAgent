@@ -622,6 +622,7 @@ PHOTO_HISTORY_LABELS = {
     "voice_deleted": ("음성 메모 삭제", "🗑"),
     "gif_created": ("연속 사진 GIF", "🎞"),
     "duplicate_cleanup": ("중복 사본 정리", "♻️"),
+    "trimmed": ("동영상 자르기", "✂️"),
 }
 
 
@@ -2847,7 +2848,8 @@ def iter_files(root, excludes, extensions, errors=None):
         dirnames[:] = [d for d in dirnames if d.lower() not in exclude_set and not d.startswith(".")]
         for fn in filenames:
             ext = os.path.splitext(fn)[1].lower()
-            if ext in extensions and not fn.startswith("._"):
+            # .trimtmp- 는 대시보드 동영상 자르기가 쓰는 임시 파일 — 스캔이 사진으로 집어가지 않게 건너뜁니다
+            if ext in extensions and not fn.startswith("._") and ".trimtmp-" not in fn:
                 yield Path(dirpath) / fn, ext
 
 
@@ -3663,6 +3665,45 @@ def scan_medium(conn, m, cfg, limit=0, force=False):
 
 TRASH_DIR = ".photo_trash"
 _JUNK_NAME = re.compile(r"\(\d+\)|copy|복사본|사본", re.IGNORECASE)
+
+
+def linked_roots(cfg):
+    """매체 밖(예: MyPassport) 아카이브를 가리키는 심볼릭 링크에 허용된 외부 루트.
+    config.json photo_index.linked_roots 에 적은 경로만 인정합니다 (기본은 없음 = 외부 링크 불허)."""
+    roots = []
+    raw = (cfg or {}).get("linked_roots")
+    if isinstance(raw, str):
+        raw = [raw]
+    for item in raw or []:
+        try:
+            if str(item).strip():
+                roots.append(Path(item).resolve())
+        except (OSError, ValueError):
+            continue
+    return roots
+
+
+def trash_bases(cfg, root):
+    """정리함 파일을 찾을 기준 루트 목록 — 매체 루트 먼저, 매체 밖 심볼릭 링크 원본의 정리함은 linked_roots 안에 있습니다."""
+    bases = [Path(root)]
+    for lr in linked_roots(cfg):
+        if lr not in bases:
+            bases.append(lr)
+    return bases
+
+
+def resolve_trash_path(cfg, root, trash_rel_path):
+    """trash_rel_path 가 가리키는 실제 정리함 파일 경로. 각 기준 루트의 .photo_trash 안일 때만 인정합니다 (없으면 None)."""
+    if not trash_rel_path:
+        return None
+    for base in trash_bases(cfg, root):
+        try:
+            path = (base / trash_rel_path).resolve()
+        except (OSError, ValueError):
+            continue
+        if _inside(base / TRASH_DIR, path) and path.is_file():
+            return path
+    return None
 _JUNK_DIR = re.compile(r"kakaotalk|카카오톡|download|다운로드|backup|백업|temp|tmp|cache", re.IGNORECASE)
 
 
@@ -4657,8 +4698,9 @@ def _restore_rows(conn, cfg, rows):
         if root is None:
             skipped.append((label, "매체가 연결되어 있지 않음"))
             continue
-        src, dest = (root / r["trash_rel_path"]).resolve(), (root / r["rel_path"]).resolve()
-        if not (_inside(root, src) and _inside(root, dest)) or not src.is_file():
+        src, dest = resolve_trash_path(cfg, root, r["trash_rel_path"]), (root / r["rel_path"]).resolve()
+        dest_ok = _inside(root, dest) or any(_inside(lr, dest) for lr in linked_roots(cfg))
+        if src is None or not dest_ok:
             skipped.append((label, "정리함에 파일이 없음"))
             continue
         if dest.exists():
@@ -4685,7 +4727,8 @@ def _restore_rows(conn, cfg, rows):
         restored += 1
     for root, batch in {(roots.get(r["media_id"]), r["batch"]) for r in rows}:
         if root:
-            _remove_empty_dirs(root / TRASH_DIR / batch)
+            for base in trash_bases(cfg, root):
+                _remove_empty_dirs(base / TRASH_DIR / batch)
     return {"restored": restored, "unindexed": unindexed, "skipped": skipped}
 
 
@@ -5354,8 +5397,13 @@ def purge_trash(conn, cfg, cutoff=None, max_id=None, ids=None, chunk=100):
             for r in conn.execute(f"SELECT * FROM photo_trash WHERE {active} AND id IN ({','.join('?' * len(ids))})", ids).fetchall():
                 root = roots[r["media_id"]]
                 try:
-                    path = (root / r["trash_rel_path"]).resolve()
-                    if not _inside(root / TRASH_DIR, path):
+                    path = None
+                    for base in trash_bases(cfg, root):
+                        cand = (base / r["trash_rel_path"]).resolve()
+                        if _inside(base / TRASH_DIR, cand):
+                            path = cand
+                            break
+                    if path is None:
                         raise OSError("정리함 밖의 경로")
                     path.unlink(missing_ok=True)
                 except OSError as exc:
@@ -5372,7 +5420,8 @@ def purge_trash(conn, cfg, cutoff=None, max_id=None, ids=None, chunk=100):
         size += done_bytes
         failed += errors
     for root, batch in {(roots[r["media_id"]], r["batch"]) for r in ready}:
-        _remove_empty_dirs(root / TRASH_DIR / batch)
+        for base in trash_bases(cfg, root):
+            _remove_empty_dirs(base / TRASH_DIR / batch)
     return {"purged": purged, "bytes": size, "disconnected": len(rows) - len(ready), "failed": failed}
 
 

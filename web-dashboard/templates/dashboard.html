@@ -1494,6 +1494,35 @@
     .photo-share-body .photo-viewer-close { top: 12px; right: 12px; padding: 2px 10px; font-size: 13px; }
     .photo-share-add { display: flex; gap: 6px; align-items: center; margin-top: 4px; }
     .photo-share-result { margin-top: 10px; font-size: 13px; }
+    /* ✂️ 동영상 자르기 패널 (관리자) */
+    .video-trim { position: fixed; inset: 0; background: rgba(15,23,42,0.66); z-index: 1350; display: flex; align-items: center; justify-content: center; padding: 12px; box-sizing: border-box; }
+    .video-trim-body { position: relative; background: var(--bg-surface); color: var(--text); border-radius: 12px; width: min(480px, 100%); max-height: calc(100dvh - 24px); overflow: auto; padding: 18px 18px 16px; font-size: 14px; box-shadow: 0 18px 50px rgba(0,0,0,0.35); }
+    .video-trim-body h3 { margin: 0 32px 4px 0; font-size: 17px; }
+    .video-trim-hint { margin: 0 0 12px; color: var(--text-muted); font-size: 12.5px; line-height: 1.45; }
+    .video-trim-range { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+    .video-trim-range label { display: flex; align-items: center; gap: 6px; font-weight: 600; flex: 1 1 auto; min-width: 0; }
+    .video-trim-range input[type=text] { width: 5.6em; padding: 7px 8px; border: 1px solid var(--border-strong); border-radius: 8px; font: inherit; font-variant-numeric: tabular-nums; background: var(--bg-surface); color: var(--text); }
+    .video-trim-range button { padding: 7px 9px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--bg-surface); color: var(--text); cursor: pointer; font-size: 12.5px; white-space: nowrap; }
+    .video-trim-body input[type=range] { width: 100%; margin: 8px 0 2px; accent-color: var(--accent); }
+    .video-trim-summary { margin: 12px 0 6px; padding: 8px 10px; border-radius: 8px; background: var(--accent-soft); color: var(--text); font-size: 13px; line-height: 1.45; }
+    .video-trim-summary.bad { background: var(--danger-soft); color: var(--danger); }
+    .video-trim-opts { border: 0; padding: 0; margin: 10px 0 0; }
+    .video-trim-opts legend { padding: 0; margin-bottom: 4px; font-size: 12px; color: var(--text-muted); font-weight: 600; }
+    .video-trim-opts label { display: flex; align-items: center; gap: 8px; padding: 7px 10px; margin: 4px 0; border: 1px solid var(--border); border-radius: 8px; cursor: pointer; }
+    .video-trim-opts label:has(input:checked) { border-color: var(--accent-border); background: var(--accent-soft); }
+    .video-trim-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; }
+    .video-trim-actions button { padding: 9px 14px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--bg-surface); color: var(--text); cursor: pointer; font-size: 14px; }
+    .video-trim-actions button#videoTrimSubmit { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+    .video-trim-actions button:disabled { opacity: 0.6; cursor: not-allowed; }
+    .video-trim-status { margin: 10px 0 0; min-height: 1.2em; font-size: 13px; color: var(--text-muted); }
+    .video-trim-status.error { color: var(--danger); }
+    .video-trim-note { margin: 10px 0 0; font-size: 11.5px; color: var(--text-muted); line-height: 1.45; }
+    @media (max-width: 520px) {
+      .video-trim-body { padding: 16px 14px 14px; font-size: 13.5px; }
+      .video-trim-range { flex-wrap: wrap; }
+      .video-trim-range button { flex: 1 1 100%; }
+      .video-trim-actions button { flex: 1; }
+    }
     .photo-viewer-close { position: absolute; top: 8px; right: 8px; z-index: 2; }
     .photo-viewer-body > .photo-viewer-close { width: 28px; height: 28px; padding: 0; border-radius: 50%; font-size: 13px; line-height: 1; background: rgba(15,23,42,0.65); }
     .photo-subtitle { margin: 10px 0; }
@@ -4024,6 +4053,41 @@
         </details>
       </div>
     </div>
+
+    {% if is_admin_user %}
+    <div id="videoTrimModal" class="video-trim" role="dialog" aria-modal="true" aria-labelledby="videoTrimTitle" style="display:none;" onclick="if(event.target===this) closeVideoTrim()">
+      <div class="video-trim-body">
+        <button type="button" class="photo-viewer-close" onclick="closeVideoTrim()" aria-label="닫기" title="닫기 (Esc)">✕</button>
+        <h3 id="videoTrimTitle">✂️ 영상 자르기</h3>
+        <p class="video-trim-hint">잘라낼 구간을 고르면 실제로 파일을 잘라 용량을 줄입니다.</p>
+        <div class="video-trim-range">
+          <label>시작 <input type="text" id="videoTrimStartText" inputmode="decimal" autocomplete="off" placeholder="0:00.0" oninput="onVideoTrimTextInput('start')" aria-label="시작 시각 (분:초 또는 초)"></label>
+          <button type="button" onclick="setVideoTrimFromCurrent('start')" title="지금 재생 위치를 시작 시각으로">현재 위치 → 시작</button>
+        </div>
+        <input type="range" id="videoTrimStartRange" min="0" max="1" step="0.1" oninput="onVideoTrimRangeInput('start')" aria-label="시작 시각 슬라이더">
+        <div class="video-trim-range">
+          <label>끝 <input type="text" id="videoTrimEndText" inputmode="decimal" autocomplete="off" placeholder="0:00.0" oninput="onVideoTrimTextInput('end')" aria-label="끝 시각 (분:초 또는 초)"></label>
+          <button type="button" onclick="setVideoTrimFromCurrent('end')" title="지금 재생 위치를 끝 시각으로">현재 위치 → 끝</button>
+        </div>
+        <input type="range" id="videoTrimEndRange" min="0" max="1" step="0.1" oninput="onVideoTrimRangeInput('end')" aria-label="끝 시각 슬라이더">
+        <div class="video-trim-summary" id="videoTrimSummary"></div>
+        <fieldset class="video-trim-opts"><legend>방식</legend>
+          <label><input type="radio" name="videoTrimMode" value="copy" checked> 고속 무손실 (기본)</label>
+          <label><input type="radio" name="videoTrimMode" value="reencode"> 정확한 초 단위 (재인코딩)</label>
+        </fieldset>
+        <fieldset class="video-trim-opts"><legend>저장 방식</legend>
+          <label><input type="radio" name="videoTrimTarget" value="replace" checked> 원본 교체 (기존 원본은 휴지통 보관)</label>
+          <label><input type="radio" name="videoTrimTarget" value="new"> 새 파일로 저장</label>
+        </fieldset>
+        <div class="video-trim-actions">
+          <button type="button" id="videoTrimSubmit" onclick="submitVideoTrim()">잘라서 저장</button>
+          <button type="button" onclick="closeVideoTrim()">취소</button>
+        </div>
+        <p class="video-trim-status" id="videoTrimStatus" role="status" aria-live="polite"></p>
+        <p class="video-trim-note">고속 무손실은 키프레임 단위로 잘려 시작·끝이 몇 초 어긋날 수 있어요. 정확한 초 단위는 다시 인코딩하므로 시간이 오래 걸립니다. 원본 교체는 기존 원본을 휴지통(.photo_trash)에 보관합니다.</p>
+      </div>
+    </div>
+    {% endif %}
 
     <section class="tab-panel" id="tab-history">
       <div class="tab-heading">
@@ -9424,7 +9488,7 @@
   }
 
   // ---------------- Photos 탭 ----------------
-  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], items: {}, total: 0, rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, personTag: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null, viewerFaces: null, viewerTagSources: {}, liked: {}, disliked: {}, enhance: null, enhanceMode: 'auto', showHidden: false, dayLinkDates: null, dayMonth: '', perRow: 0, viewerVoice: null, autoplayOnOpen: false, viewerEdit: null, viewerShowOriginal: false, sortPicked: false, searchAbort: null, searchSeq: 0 };
+  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], items: {}, total: 0, rot: {}, thumbBust: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, personTag: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null, viewerFaces: null, viewerTagSources: {}, liked: {}, disliked: {}, enhance: null, enhanceMode: 'auto', showHidden: false, dayLinkDates: null, dayMonth: '', perRow: 0, viewerVoice: null, autoplayOnOpen: false, viewerEdit: null, viewerShowOriginal: false, sortPicked: false, searchAbort: null, searchSeq: 0 };
 
   // 사진은 두 곳에 그립니다. 사진 탭(#tab-photos)은 보기(전체·하루씩·폴더·태그·지도),
   // 설정 탭의 🛠 사진 관리 카드(#settingsPhotoManageGroup)는 정리(같은 사진·비슷한 사진·HEIC·JPG 짝·휴지통)와 민감 사진만 보기. 지금 보이는 쪽에만 그립니다
@@ -9692,7 +9756,8 @@
       const it = (typeof photoState !== 'undefined' && photoState && photoState.items) ? photoState.items[id] : null;
       sig = it && it.edit_sig ? it.edit_sig : '';
     }
-    return `/api/photos/${id}/image?size=${size}${sens}${rotation ? `&r=${rotation}` : ''}${sig ? `&c=${encodeURIComponent(sig)}` : ''}`;
+    const bust = (typeof photoState !== 'undefined' && photoState && photoState.thumbBust && photoState.thumbBust[id]) ? `&v=${photoState.thumbBust[id]}` : '';
+    return `/api/photos/${id}/image?size=${size}${sens}${rotation ? `&r=${rotation}` : ''}${sig ? `&c=${encodeURIComponent(sig)}` : ''}${bust}`;
   }
 
   // 관리자 상태 다시 읽기: 403 을 여러 요청이 한꺼번에 맞아도 상태 확인은 한 번만 나가게 겹침을 막습니다
@@ -11708,6 +11773,7 @@
       return;
     }
     if (['photoShare', 'historyModal', 'crawlModal', 'adminLoginModal', 'vocModal'].some(shown)) return;
+    /*{% if is_admin_user %}*/if (shown('videoTrimModal')) { if (ev.key === 'Escape') { ev.preventDefault(); closeVideoTrim(); } return; }/*{% endif %}*/
     if (!shown('photoViewer') && onTrashKeydown(ev)) return;
     if (shown('photoViewer')) {
       // ✂️🔲 편집 모드: 화살표·Delete·Enter 는 막고 Esc 는 편집 취소만 합니다
@@ -13123,9 +13189,14 @@
       ? iconBtn('✂️', '크롭', `startCropEdit(${d.id})`, '드래그해서 보여 줄 영역만 남깁니다 (원본은 그대로)')
         + iconBtn('🔲', '강조 박스', `startHighlightEdit(${d.id})`, '드래그로 강조 박스와 메모를 그립니다 (원본은 그대로)')
       : '';
+    // ✂️ 동영상은 실제로 잘라 용량을 줄입니다 (관리자 · 원본 파일이 있을 때만)
+    const videoTrimBtn = photoState.admin && d.media_type === 'video' && hasFile
+      ? iconBtn('✂️', '영상 자르기', `openVideoTrim(${d.id})`, '잘라낼 구간을 골라 실제로 파일을 잘라 용량을 줄입니다 (원본은 휴지통에 보관)')
+      : '';
     const adminBtns = iconBtn('⟲', '왼쪽으로 90° 돌리기', `rotatePhoto(${d.id}, -90)`, '원본 파일은 그대로')
       + iconBtn('⟳', '오른쪽으로 90° 돌리기', `rotatePhoto(${d.id}, 90)`, '원본 파일은 그대로')
       + iconBtn('⇅', '180° 돌리기', `rotatePhoto(${d.id}, 180)`, '원본 파일은 그대로')
+      + videoTrimBtn
       + editBtns
       + (hasFile ? iconBtn('✏️', '이름 변경', "viewerFileAction(this, 'rename')", '파일 이름을 바꿉니다')
         + iconBtn('📂', '폴더 이동', "viewerFileAction(this, 'move')", '같은 저장장치 안의 다른 폴더로 옮깁니다') : '')
@@ -15986,7 +16057,7 @@
   }
 
   // ---- 🗑 휴지통 (관리자): 파일 보기(썸네일·크게 보기·재생·한 장씩 되돌리기)와 묶음 보기
-  const TRASH_REASONS = { similar: '비슷한 사진', heic: 'HEIC 와 짝인 JPG', duplicate: '같은 사진', gif: '연속 사진 GIF', manual: '직접 삭제' };
+  const TRASH_REASONS = { similar: '비슷한 사진', heic: 'HEIC 와 짝인 JPG', duplicate: '같은 사진', gif: '연속 사진 GIF', manual: '직접 삭제', trim: '영상 자르기 원본' };
   const photoTrash = { view: 'files', kind: '', match: '', selected: new Set(), anchor: null, batch: '', items: [], total: 0, next: null, batches: [], token: 0, index: -1, playToken: 0 };
 
   function trashTime(iso) {
@@ -19896,7 +19967,7 @@
       if (photoState.viewerId === d.id) applyViewerVideoRotation(viewerVideoRotation(photoState.viewerDetail || d));
     };
     const img = document.getElementById('photoViewerImg');
-    const url = `/api/photos/${d.id}/video?x=1${sens}`;
+    const url = `/api/photos/${d.id}/video?x=1${sens}${d.sha256 ? `&s=${encodeURIComponent(String(d.sha256).slice(0, 16))}` : ''}`;
     const note = (msg) => {
       const el = document.createElement('div');
       el.id = 'photoVideoNote';
@@ -19955,6 +20026,185 @@
       await new Promise((r) => setTimeout(r, 1500));
     }
   }
+
+  /*{% if is_admin_user %}*/  // (관리자 전용 — ✂️ 동영상 실제 자르기. 일반 사용자 HTML 에는 내려가지 않습니다)
+  // 동영상 뷰어의 ✂️ 버튼 → 구간(시작/끝 · 현재 위치)을 골라 실제로 파일을 잘라 용량을 줄입니다.
+  // 고속 무손실(copy, 기본) · 정확한 재인코딩(reencode), 원본 교체(휴지통 보관, 기본) · 새 파일로 저장.
+  const videoTrimState = { id: null, duration: 0, size: 0, busy: false };
+
+  // "1:23.4" · "0:05" · "83.4" · "1:02:03" 같은 입력을 초로 바꿉니다 (모르는 형식은 NaN)
+  function parseVideoTrimTime(text) {
+    const raw = String(text == null ? '' : text).trim().replace(/,/g, '.');
+    if (!raw) return NaN;
+    if (!/^\d+(?:\.\d+)?$/.test(raw) && !/^\d+:\d{1,2}(?:\.\d+)?$/.test(raw) && !/^\d+:\d{1,2}:\d{1,2}(?:\.\d+)?$/.test(raw)) return NaN;
+    const parts = raw.split(':').map(Number);
+    if (parts.length === 1) return parts[0];
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    return NaN;
+  }
+
+  function formatVideoTrimTime(sec) {
+    const s = Math.max(0, Number(sec) || 0);
+    const m = Math.floor(s / 60);
+    const r = (s - m * 60).toFixed(1).padStart(4, '0');
+    return `${m}:${r}`;
+  }
+
+  function videoTrimSizeText(bytes) {
+    return `${(Math.max(0, Number(bytes) || 0) / 1e6).toFixed(1)}MB`;
+  }
+
+  function videoTrimRange() {
+    const start = parseVideoTrimTime(document.getElementById('videoTrimStartText').value);
+    const end = parseVideoTrimTime(document.getElementById('videoTrimEndText').value);
+    const dur = Number(videoTrimState.duration) || 0;
+    if (!isFinite(start) || !isFinite(end)) return { error: '시작·끝 시각을 0:05.2 또는 5.2 처럼 적어 주세요.' };
+    if (start < 0) return { error: '시작 시각은 0 이상이어야 합니다.' };
+    if (end <= start) return { error: '끝 시각은 시작 시각보다 커야 합니다.' };
+    if (start >= dur - 0.05) return { error: `시작 시각이 영상 길이(${formatVideoTrimTime(dur)}) 안에 들어오지 않습니다.` };
+    if (end > dur + 0.05) return { error: `끝 시각은 영상 길이(${formatVideoTrimTime(dur)})를 넘을 수 없습니다.` };
+    return { start: Math.round(start * 10) / 10, end: Math.round(Math.min(end, dur) * 10) / 10, error: '' };
+  }
+
+  function updateVideoTrimSummary() {
+    const box = document.getElementById('videoTrimSummary');
+    const btn = document.getElementById('videoTrimSubmit');
+    if (!box) return;
+    const r = videoTrimRange();
+    if (r.error) {
+      box.textContent = r.error;
+      box.classList.add('bad');
+      if (btn && !videoTrimState.busy) btn.disabled = true;
+      return;
+    }
+    box.classList.remove('bad');
+    const len = r.end - r.start;
+    const dur = Number(videoTrimState.duration) || 1;
+    const ratio = Math.max(0, Math.min(1, len / dur));
+    const after = Math.max(0, videoTrimState.size * ratio);
+    box.innerHTML = `잘릴 길이 <b>${formatVideoTrimTime(len)}</b> · 예상 용량 <b>${videoTrimSizeText(after)}</b> (절감 약 ${videoTrimSizeText(videoTrimState.size - after)})`;
+    if (btn && !videoTrimState.busy) btn.disabled = false;
+  }
+
+  function syncVideoTrimRange(which) {
+    const textId = which === 'start' ? 'videoTrimStartText' : 'videoTrimEndText';
+    const rangeId = which === 'start' ? 'videoTrimStartRange' : 'videoTrimEndRange';
+    const v = parseVideoTrimTime(document.getElementById(textId).value);
+    const range = document.getElementById(rangeId);
+    if (range && isFinite(v)) range.value = String(Math.min(Math.max(v, 0), videoTrimState.duration));
+    updateVideoTrimSummary();
+  }
+
+  function openVideoTrim(id) {
+    const d = (photoState.viewerDetail && photoState.viewerDetail.id === id) ? photoState.viewerDetail : (photoState.items[id] || null);
+    if (!d || d.media_type !== 'video') return;
+    const v = document.getElementById('photoViewerVideo');
+    let duration = Number(d.duration || 0);
+    if (!(duration > 0) && v && isFinite(v.duration)) duration = Number(v.duration);
+    if (!(duration > 0)) { showPhotoToast('영상 길이를 알 수 없어 자를 수 없습니다.'); return; }
+    videoTrimState.id = id;
+    videoTrimState.duration = duration;
+    videoTrimState.size = Number(d.size_bytes || 0);
+    videoTrimState.busy = false;
+    document.getElementById('videoTrimStartText').value = formatVideoTrimTime(0);
+    document.getElementById('videoTrimEndText').value = formatVideoTrimTime(duration);
+    ['videoTrimStartRange', 'videoTrimEndRange'].forEach((rid) => {
+      const el = document.getElementById(rid);
+      el.min = '0';
+      el.max = String(duration);
+      el.step = '0.1';
+    });
+    document.getElementById('videoTrimStartRange').value = '0';
+    document.getElementById('videoTrimEndRange').value = String(duration);
+    document.querySelectorAll('input[name="videoTrimMode"]').forEach((el) => { el.checked = el.value === 'copy'; });
+    document.querySelectorAll('input[name="videoTrimTarget"]').forEach((el) => { el.checked = el.value === 'replace'; });
+    const status = document.getElementById('videoTrimStatus');
+    status.textContent = '';
+    status.classList.remove('error');
+    const btn = document.getElementById('videoTrimSubmit');
+    btn.textContent = '잘라서 저장';
+    btn.disabled = false;
+    const modal = document.getElementById('videoTrimModal');
+    if (modal) modal.style.display = 'flex';
+    updateVideoTrimSummary();
+  }
+
+  function closeVideoTrim() {
+    if (videoTrimState.busy) return;
+    const modal = document.getElementById('videoTrimModal');
+    if (modal) modal.style.display = 'none';
+  }
+
+  function setVideoTrimFromCurrent(which) {
+    const v = document.getElementById('photoViewerVideo');
+    if (!v) return;
+    const t = Math.min(Math.max(Number(v.currentTime) || 0, 0), videoTrimState.duration);
+    document.getElementById(which === 'start' ? 'videoTrimStartText' : 'videoTrimEndText').value = formatVideoTrimTime(t);
+    syncVideoTrimRange(which);
+  }
+
+  function onVideoTrimTextInput(which) {
+    syncVideoTrimRange(which);
+  }
+
+  function onVideoTrimRangeInput(which) {
+    const rangeId = which === 'start' ? 'videoTrimStartRange' : 'videoTrimEndRange';
+    const textId = which === 'start' ? 'videoTrimStartText' : 'videoTrimEndText';
+    const val = Number(document.getElementById(rangeId).value);
+    document.getElementById(textId).value = formatVideoTrimTime(val);
+    updateVideoTrimSummary();
+  }
+
+  async function refreshAfterVideoTrim(data) {
+    const newId = Number(data.photo_id) || photoState.viewerId;
+    photoState.thumbBust = photoState.thumbBust || {};
+    photoState.thumbBust[newId] = Date.now();
+    photoState.tags = null;
+    const viewerOpen = document.getElementById('photoViewer').style.display !== 'none';
+    if (viewerOpen) await openPhotoViewer(newId);
+    const dayTab = document.getElementById('tab-day');
+    if (dayTab && dayTab.classList.contains('active')) renderDayPhotos(true);
+    else reloadPhotos();
+  }
+
+  async function submitVideoTrim() {
+    if (videoTrimState.busy) return;
+    const r = videoTrimRange();
+    if (r.error) { alert(r.error); return; }
+    const modeEl = document.querySelector('input[name="videoTrimMode"]:checked');
+    const targetEl = document.querySelector('input[name="videoTrimTarget"]:checked');
+    const mode = modeEl ? modeEl.value : 'copy';
+    const target = targetEl ? targetEl.value : 'replace';
+    const id = videoTrimState.id;
+    const sens = photoSensitiveOn() ? '?show_sensitive=1' : '';
+    const btn = document.getElementById('videoTrimSubmit');
+    const status = document.getElementById('videoTrimStatus');
+    videoTrimState.busy = true;
+    btn.disabled = true;
+    btn.textContent = '자르는 중...';
+    status.classList.remove('error');
+    status.textContent = mode === 'reencode' ? '다시 인코딩하며 자르는 중... 시간이 걸릴 수 있어요.' : '자르는 중...';
+    try {
+      const payload = { start_sec: r.start, end_sec: r.end, mode: mode, target: target };
+      const opts = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) };
+      const { resp, data } = await adminSend(`/api/photos/${id}/trim${sens}`, opts, '동영상 자르기는 관리자만 할 수 있습니다. 로그인한 뒤 다시 시도해 주세요.');
+      if (!resp.ok) throw new Error(data.error || ('HTTP ' + resp.status));
+      videoTrimState.busy = false;
+      closeVideoTrim();
+      const saved = Number(data.saved_bytes || 0);
+      const savedText = saved >= 0 ? `절감 ${(saved / 1e6).toFixed(1)}MB` : `증가 ${(Math.abs(saved) / 1e6).toFixed(1)}MB`;
+      showPhotoToast(`✂️ ${videoTrimSizeText(data.old_size)} → ${videoTrimSizeText(data.new_size)} (${savedText})`, 4200);
+      await refreshAfterVideoTrim(data);
+    } catch (e) {
+      videoTrimState.busy = false;
+      btn.disabled = false;
+      btn.textContent = '잘라서 저장';
+      status.classList.add('error');
+      status.textContent = '❌ ' + ((e && e.message) || e);
+    }
+  }
+  /*{% endif %}*/
 
   async function markPhotos(ids, sensitive, folder = null) {
     if (!(await ensurePhotoAdmin())) return false;   // 민감 지정·해제는 관리자만 (2차 비밀번호 없음)

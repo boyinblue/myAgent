@@ -2430,17 +2430,7 @@ def api_share_send():
 def _linked_roots(cfg):
     """매체 밖(예: MyPassport)으로 옮긴 원본을 가리키는 심볼릭 링크에 한해 읽기를 허용할 외부 루트.
     config.json 의 photo_index.linked_roots 에 적은 경로만 인정합니다 (기본은 없음 = 외부 링크 불허)."""
-    roots = []
-    raw = (cfg or {}).get("linked_roots")
-    if isinstance(raw, str):
-        raw = [raw]
-    for item in raw or []:
-        try:
-            if str(item).strip():
-                roots.append(Path(item).resolve())
-        except (OSError, ValueError):
-            continue
-    return roots
+    return pix.linked_roots(cfg)
 
 
 def _media_file_path(root, rel_path, cfg=None):
@@ -3882,8 +3872,8 @@ def _trash_file(conn, cfg, trash_id):
     if root is None:
         return r, None
     try:
-        path = (root / r["trash_rel_path"]).resolve()
-        if (root / pix.TRASH_DIR) in path.parents and path.is_file():
+        path = pix.resolve_trash_path(cfg, root, r["trash_rel_path"])
+        if path is not None:
             return r, path
     except (OSError, ValueError):
         pass
@@ -6597,6 +6587,436 @@ def api_photo_video_compat(photo_id):
     resp = send_file(path, mimetype="video/mp4", conditional=True)
     resp.headers["Cache-Control"] = "no-store" if (row["sensitive"] or row["hidden"]) else "private, max-age=3600"
     return resp
+
+
+# ---------------------------------------------------------------- ✂️ 동영상 실제 자르기 (관리자, 용량 줄이기)
+# 비파괴 크롭과 달리 원본 파일을 실제로 잘라 용량을 줄입니다.
+#  · mode=copy(기본): -c copy 무손실·고속 (키프레임 경계에서 시작하므로 몇 초 오차가 있을 수 있음)
+#  · mode=reencode: libx264 · aac · crf 23 · preset veryfast (정확한 초 단위, 시간이 오래 걸림)
+#  · target=replace(기본): 기존 원본을 정리함(.photo_trash/<YYYYMMDD-HHMMSS-trim>/)으로 옮겨 보관한 뒤
+#    잘린 파일을 원래 자리에 원자적으로 배치합니다. 심볼릭 링크(linked_roots)면 실제 대상 파일을 바꾸고 링크는 그대로 둡니다.
+#  · target=new: 원본과 같은 폴더에 <이름>_trim<확장자> 로 저장하고 새 사진(동영상) 행으로 인덱싱합니다.
+TRIM_MODES = ("copy", "reencode")
+TRIM_TARGETS = ("replace", "new")
+TRIM_TOLERANCE = 0.25          # 끝 시각이 영상 길이를 아주 조금 넘게 들어온 경우(반올림·재생 위치) 허용
+TRIM_MIN_REST = 0.05           # 남는 구간이 이보다 짧으면 거절
+TRIM_COPY_TIMEOUT = 900        # 초 — 무손실 고속 자르기
+TRIM_REENCODE_TIMEOUT = 3600   # 초 — 다시 인코딩(라즈베리파이에서 긴 영상은 시간이 걸림)
+TRIM_TEMP_MARK = ".trimtmp-"   # 같은 폴더 임시 파일 이름 표식 (photo_index.iter_files 가 스캔에서 건너뜀)
+# 재인코딩(h264+aac) 결과를 담을 수 있는 컨테이너만 허용합니다 (webm·wmv·mpg 등은 copy 만)
+TRIM_REENCODE_EXTS = {".mp4", ".m4v", ".mov", ".3gp", ".mkv", ".avi"}
+_trim_lock = threading.Lock()
+_trim_busy = set()             # 지금 자르고 있는 photo_id — 같은 동영상 중복 요청을 409 로 막습니다
+
+
+def _trim_size_text(size):
+    return f"{max(0, int(size or 0)) / 1e6:.1f}MB"
+
+
+def _probe_video_duration(path):
+    """ffprobe 로 영상 스트림·실제 길이(초)를 확인합니다. 동영상이 아니거나 못 읽으면 ValueError."""
+    info = pix.ffprobe(str(path))
+    if not info:
+        raise ValueError("동영상 정보를 읽지 못했습니다 (손상되었거나 지원하지 않는 형식)")
+    video = next((s for s in (info.get("streams") or []) if s.get("codec_type") == "video"), None)
+    if video is None:
+        raise ValueError("동영상 스트림이 없는 파일입니다")
+    duration = None
+    for cand in ((info.get("format") or {}).get("duration"), video.get("duration")):
+        try:
+            duration = float(cand)
+            break
+        except (TypeError, ValueError):
+            continue
+    if not duration or not math.isfinite(duration) or duration <= 0:
+        raise ValueError("동영상 길이를 확인하지 못했습니다")
+    return duration, info
+
+
+def _trim_finite_number(value, name):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} 는 숫자여야 합니다")
+    v = float(value)
+    if not math.isfinite(v):
+        raise ValueError(f"{name} 는 유한한 숫자여야 합니다")
+    return v
+
+
+def _validate_trim_range(start_raw, end_raw, duration):
+    """요청한 구간 검사. ({"start", "end"}, None) 또는 (None, 오류 메시지)."""
+    try:
+        start = _trim_finite_number(start_raw, "start_sec")
+        end = _trim_finite_number(end_raw, "end_sec")
+    except ValueError as exc:
+        return None, str(exc)
+    if start < 0:
+        return None, "시작 시각은 0 이상이어야 합니다"
+    if end <= start:
+        return None, "끝 시각은 시작 시각보다 커야 합니다"
+    if start >= duration - TRIM_MIN_REST:
+        return None, f"시작 시각({start:.2f}초)이 영상 길이({duration:.2f}초) 안에 들어오지 않습니다"
+    if end > duration + TRIM_TOLERANCE:
+        return None, f"끝 시각({end:.2f}초)이 영상 길이({duration:.2f}초)를 넘습니다"
+    end = min(end, duration)
+    if end - start < TRIM_MIN_REST:
+        return None, "남겨 둘 구간이 너무 짧습니다"
+    return {"start": round(start, 3), "end": round(end, 3), "duration": duration}, None
+
+
+def _trim_pick_file(conn, cfg, photo_id):
+    """자르기 대상이 될 살아 있는 원본 파일 하나 (/video 재생과 같은 순서 — 깨어 있는 매체 먼저).
+    반환: {file, root, link_path, actual} 또는 None."""
+    rows = conn.execute(
+        """SELECT f.id AS file_id, f.photo_id, f.media_id, f.rel_path, f.file_name, f.extension,
+                  f.size_bytes AS file_size, f.modified_at, f.missing, m.name AS name
+           FROM photo_files f JOIN media m ON m.id = f.media_id
+           WHERE f.photo_id = ? AND f.missing = 0""", (photo_id,)).fetchall()
+    if not rows:
+        return None
+    try:
+        ordered = pix.awake_first(rows, (cfg or {}).get("media") or [])
+    except (OSError, ValueError):
+        ordered = rows
+    for f in ordered:
+        root = _media_root(cfg, f)
+        if root is None:
+            continue
+        try:
+            link_path = root / f["rel_path"]
+            actual = _media_file_path(root, f["rel_path"], cfg)
+        except (OSError, ValueError):
+            continue
+        if actual is None:
+            continue
+        return {"file": f, "root": root, "link_path": link_path, "actual": actual}
+    return None
+
+
+def _trim_trash_base(root, actual, cfg):
+    """원본이 실제로 있는 파일시스템 기준 루트와 그 안의 상대 경로.
+    심볼릭 링크면 링크를 따라간 linked_roots 안이 기준이 됩니다 (다른 디스크로 복사하지 않게)."""
+    if root in actual.parents:
+        return root, actual.relative_to(root)
+    for lr in _linked_roots(cfg):
+        if lr in actual.parents:
+            return lr, actual.relative_to(lr)
+    return None, None
+
+
+def _trim_ffmpeg_cmd(src, dst, start, end, mode, ext):
+    """ffmpeg 명령 (인자 리스트만 — 셸을 거치지 않아 경로·시간 값으로 명령을 넣을 수 없습니다)."""
+    span = max(float(end) - float(start), 0.001)
+    cmd = ["ffmpeg", "-v", "error", "-nostats", "-y", "-ss", f"{float(start):.3f}", "-i", str(src),
+           "-t", f"{span:.3f}", "-map", "0:v:0?", "-map", "0:a?", "-map_metadata", "0"]
+    if mode == "reencode":
+        cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k"]
+    else:
+        cmd += ["-c", "copy", "-avoid_negative_ts", "make_zero"]
+    if ext in (".mp4", ".m4v", ".mov", ".3gp"):
+        cmd += ["-movflags", "+faststart"]
+    cmd.append(str(dst))
+    return cmd
+
+
+def _trim_verify_output(path):
+    """잘린 결과 검증: 존재·크기 > 0·동영상 스트림·길이 > 0. (duration, info) 또는 ValueError."""
+    try:
+        st = path.stat()
+    except OSError:
+        raise ValueError("잘린 파일이 만들어지지 않았습니다")
+    if st.st_size <= 0:
+        raise ValueError("잘린 파일이 비어 있습니다")
+    return _probe_video_duration(path)
+
+
+def _trim_new_dest(conn, root, file_row, ext):
+    """target=new: 원본과 같은 폴더의 고유한 새 파일 이름(<이름>_trim<확장자>)과 경로."""
+    rel = file_row["rel_path"]
+    folder, _, name = rel.rpartition("/")
+    stem = Path(name).stem
+    base_dir = (root / folder) if folder else root
+    like = f"{folder}/%" if folder else "%"
+    taken = {r[0] for r in conn.execute(
+        "SELECT rel_path FROM photo_files WHERE media_id = ? AND rel_path LIKE ?", (file_row["media_id"], like))}
+    for n in range(1, 1000):
+        suffix = "_trim" if n == 1 else f"_trim{n}"
+        fname = f"{stem}{suffix}{ext}"
+        rel_new = f"{folder}/{fname}" if folder else fname
+        target = base_dir / fname
+        if rel_new in taken or os.path.lexists(target):
+            continue
+        return rel_new, target
+    raise ValueError("새 파일 이름을 만들지 못했습니다")
+
+
+def _trim_move_voice_notes(conn, old_sha, new_sha):
+    """내용(sha256)이 바뀐 사진의 음성 메모 기록·파일 폴더를 새 내용으로 옮깁니다 (있을 때만)."""
+    try:
+        conn.execute("UPDATE photo_voice_notes SET sha256 = ? WHERE sha256 = ?", (new_sha, old_sha))
+    except sqlite3.Error:
+        return
+    try:
+        old_dir = Path(PHOTO_VOICE_ROOT).resolve() / _voice_sha_dir(old_sha)
+        new_dir = Path(PHOTO_VOICE_ROOT).resolve() / _voice_sha_dir(new_sha)
+        if old_dir.is_dir() and not new_dir.exists():
+            new_dir.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(old_dir, new_dir)
+    except OSError:
+        pass
+
+
+@bp.route("/api/photos/<int:photo_id>/trim", methods=["POST"])
+def api_photo_trim(photo_id):
+    """✂️ 동영상 실제 자르기 (관리자 전용).
+    body: {start_sec: float>=0, end_sec: float>start_sec(영상 길이 이내), mode?: "copy"|"reencode", target?: "replace"|"new"}
+    반환: ok · photo_id · mode · target · old_size · new_size · saved_bytes · old_duration · new_duration ·
+          start_sec · end_sec · (replace) trash_rel_path · trash_batch · (new) new_rel_path · old_photo_id"""
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = _json_object()
+    mode = body.get("mode", "copy")
+    target = body.get("target", "replace")
+    if mode not in TRIM_MODES:
+        return jsonify({"error": "mode 는 copy(고속 무손실) 또는 reencode(정확한 재인코딩) 여야 합니다", "code": "bad_mode"}), 400
+    if target not in TRIM_TARGETS:
+        return jsonify({"error": "target 은 replace(원본 교체) 또는 new(새 파일) 여야 합니다", "code": "bad_target"}), 400
+    with _trim_lock:
+        if photo_id in _trim_busy:
+            return jsonify({"error": "이 동영상은 이미 자르는 중입니다. 끝날 때까지 기다려 주세요.", "code": "trim_busy"}), 409
+        _trim_busy.add(photo_id)
+    tmp = None
+    try:
+        conn, cfg = _db()
+        if conn is None:
+            return jsonify({"error": "photo index DB가 없습니다"}), 404
+        try:
+            row = _get_visible_photo(conn, photo_id, allow_sensitive=True)
+            if row is None:
+                return jsonify({"error": "not found"}), 404
+            if row["media_type"] != "video":
+                return jsonify({"error": "동영상만 자를 수 있습니다", "code": "not_video"}), 400
+            picked = _trim_pick_file(conn, cfg, photo_id)
+            if picked is None:
+                return jsonify({"error": "원본 파일이 있는 매체가 연결되어 있지 않습니다", "code": "source_unavailable"}), 409
+            f, root, link_path, src = picked["file"], picked["root"], picked["link_path"], picked["actual"]
+            ext = (Path(f["rel_path"]).suffix or src.suffix).lower()
+            if mode == "reencode" and ext not in TRIM_REENCODE_EXTS:
+                return jsonify({"error": f"{ext or '이'} 형식은 정확한 재인코딩 자르기를 지원하지 않습니다. 고속 무손실을 이용해 주세요.",
+                                "code": "unsupported_reencode"}), 400
+            try:
+                real_duration, _info = _probe_video_duration(src)
+            except ValueError as exc:
+                return jsonify({"error": str(exc), "code": "probe_failed"}), 400
+            rng, err = _validate_trim_range(body.get("start_sec"), body.get("end_sec"), real_duration)
+            if err:
+                return jsonify({"error": err, "code": "bad_range"}), 400
+            try:
+                old_stat = src.stat()
+            except OSError as exc:
+                return jsonify({"error": f"원본 파일을 읽지 못했습니다: {exc}", "code": "source_unavailable"}), 409
+            old_size = old_stat.st_size
+            old_sha = row["sha256"]
+            old_duration = row["duration"] or real_duration
+            # 출력 위치: replace 는 원본과 같은 디렉토리(심볼릭 링크면 실제 대상의 디렉토리), new 는 보이는 폴더
+            if target == "replace":
+                dest = src
+                final_name = dest.name
+            else:
+                try:
+                    new_rel_path, dest = _trim_new_dest(conn, root, f, ext)
+                except ValueError as exc:
+                    return jsonify({"error": str(exc), "code": "name_unavailable"}), 409
+                final_name = dest.name
+            tmp = dest.parent / f"{Path(final_name).stem}{TRIM_TEMP_MARK}{uuid.uuid4().hex[:8]}{ext}"
+            cmd = _trim_ffmpeg_cmd(src, tmp, rng["start"], rng["end"], mode, ext)
+            try:
+                res = subprocess.run(cmd, capture_output=True,
+                                     timeout=TRIM_COPY_TIMEOUT if mode == "copy" else TRIM_REENCODE_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                return jsonify({"error": "자르는 시간이 너무 오래 걸려 중단했습니다. 더 짧은 구간이나 고속 무손실로 다시 시도해 주세요.",
+                                "code": "timeout"}), 504
+            except OSError as exc:
+                return jsonify({"error": f"ffmpeg 를 실행하지 못했습니다: {exc}", "code": "ffmpeg_unavailable"}), 500
+            if res.returncode != 0 or not tmp.exists():
+                err_text = (res.stderr or b"").decode("utf-8", "replace").strip()[-300:]
+                return jsonify({"error": f"동영상을 자르지 못했습니다: {err_text or 'ffmpeg 실패'}", "code": "ffmpeg_failed"}), 422
+            try:
+                new_duration, _ = _trim_verify_output(tmp)
+            except ValueError as exc:
+                return jsonify({"error": f"잘린 파일을 확인하지 못했습니다: {exc}", "code": "verify_failed"}), 422
+            new_meta = pix.analyze_video(tmp, ext)
+            if new_meta.get("error"):
+                return jsonify({"error": f"잘린 파일을 해석하지 못했습니다: {new_meta['error']}", "code": "verify_failed"}), 422
+            new_size = tmp.stat().st_size
+            new_sha = pix.sha256_file(tmp)
+            # 원본의 수정 시각을 보존 → 수정일·file_day 기준 날짜가 바뀌지 않고 다음 스캔도 '변경 없음'으로 넘어갑니다
+            try:
+                os.utime(tmp, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+            except OSError:
+                pass
+            mode_label = "고속 무손실" if mode == "copy" else "정확한 재인코딩"
+            saved = old_size - new_size
+            new_dur_round = round(float(new_duration), 2)
+
+            if target == "replace":
+                trash_base, rel_from_base = _trim_trash_base(root, src, cfg)
+                if trash_base is None:
+                    return jsonify({"error": "원본 파일이 허용된 매체 안에 있지 않아 보관할 수 없습니다", "code": "trash_unavailable"}), 409
+                batch = pix.new_batch("trim")
+                if (trash_base / pix.TRASH_DIR / batch).exists():
+                    batch = f"{batch}-{uuid.uuid4().hex[:4]}"
+                trash_rel = f"{pix.TRASH_DIR}/{batch}/{rel_from_base.as_posix()}"
+                trash_abs = trash_base / trash_rel
+                moved = False
+                try:
+                    trash_abs.parent.mkdir(parents=True, exist_ok=True)
+                    os.rename(src, trash_abs)   # 같은 파일시스템 안 이동(즉시·원자적)
+                    moved = True
+                    os.replace(tmp, src)        # 잘린 파일을 원래 자리에 원자적으로 배치
+                    tmp = None
+                except OSError as exc:
+                    if moved and not src.exists():
+                        try:
+                            os.rename(trash_abs, src)   # 되돌리기 — 원본을 제자리에
+                        except OSError:
+                            pass
+                    return jsonify({"error": f"파일을 바꾸지 못했습니다: {exc}", "code": "replace_failed"}), 500
+
+                result = {}
+
+                def apply_replace():
+                    now = pix.now_iso()
+                    same = conn.execute("SELECT id FROM photos WHERE sha256 = ?", (new_sha,)).fetchone()
+                    other_file = conn.execute(
+                        "SELECT 1 FROM photo_files WHERE photo_id = ? AND id != ? LIMIT 1",
+                        (photo_id, f["file_id"])).fetchone() is not None
+                    tech = {"size_bytes": new_size, "duration": new_dur_round,
+                            "video_codec": new_meta.get("video_codec") or row["video_codec"],
+                            "width": new_meta.get("width") or row["width"],
+                            "height": new_meta.get("height") or row["height"]}
+                    taken = row["taken_at"] or new_meta.get("taken_at")
+                    if same is not None and same["id"] != photo_id:
+                        new_pid = same["id"]
+                        conn.execute(
+                            "UPDATE photos SET size_bytes=?, duration=?, video_codec=?, width=?, height=?, error=NULL, "
+                            "taken_at=COALESCE(taken_at, ?) WHERE id = ?",
+                            (tech["size_bytes"], tech["duration"], tech["video_codec"], tech["width"], tech["height"],
+                             taken, new_pid))
+                        pix._move_content_rows(conn, old_sha, new_sha, copy_only=True)
+                    elif other_file:
+                        # 같은 내용의 다른 사본이 남아 있으면 이 파일만 새 사진 행으로 뺍니다
+                        new_pid = pix._clone_photo_row(conn, photo_id, sha256=new_sha, size_bytes=new_size,
+                                                       duration=new_dur_round, video_codec=tech["video_codec"],
+                                                       width=tech["width"], height=tech["height"], error=None,
+                                                       taken_at=taken)
+                        pix._move_content_rows(conn, old_sha, new_sha, copy_only=True)
+                    else:
+                        new_pid = photo_id
+                        conn.execute(
+                            "UPDATE photos SET sha256=?, size_bytes=?, duration=?, video_codec=?, width=?, height=?, "
+                            "error=NULL, taken_at=? WHERE id = ?",
+                            (new_sha, tech["size_bytes"], tech["duration"], tech["video_codec"], tech["width"],
+                             tech["height"], taken, photo_id))
+                        pix._move_content_rows(conn, old_sha, new_sha, copy_only=False)
+                        _trim_move_voice_notes(conn, old_sha, new_sha)
+                    try:
+                        new_ctime = datetime.fromtimestamp(src.stat().st_ctime, timezone.utc).isoformat(timespec="seconds")
+                    except OSError:
+                        new_ctime = now
+                    conn.execute(
+                        "UPDATE photo_files SET photo_id = ?, size_bytes = ?, changed_at = ?, last_seen_at = ?, missing = 0 "
+                        "WHERE id = ?", (new_pid, new_size, new_ctime, now, f["file_id"]))
+                    conn.execute(
+                        """INSERT INTO photo_trash (batch, reason, sha256, photo_id, media_id, rel_path, trash_rel_path,
+                               size_bytes, kept_photo_id, kept_rel_path, moved_at) VALUES (?, 'trim', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (batch, old_sha, photo_id, f["media_id"], f["rel_path"], trash_rel, old_size,
+                         new_pid, f["rel_path"], now))
+                    detail = (f"동영상 자르기 ({rng['start']:.2f}~{rng['end']:.2f}초 · {mode_label} · 원본 교체): "
+                              f"{_trim_size_text(old_size)} → {_trim_size_text(new_size)} "
+                              f"({'+' if saved >= 0 else '-'}{_trim_size_text(abs(saved))}) · 원본은 정리함 {batch} 에 보관")
+                    pix.record_photo_history(conn, new_pid, "trimmed", actor=_current_actor(), detail=detail, sha256=new_sha)
+                    if new_pid != photo_id:
+                        pix.record_photo_history(conn, photo_id, "trimmed", actor=_current_actor(),
+                                                 detail=detail + f" · 잘린 파일은 사진 #{new_pid} 로 분리", sha256=old_sha)
+                    if same is not None and same["id"] != photo_id:
+                        pix._drop_photo_if_unreferenced(conn, photo_id)
+                    conn.commit()
+                    result.update(photo_id=new_pid)
+
+                with_db_retry(conn, apply_replace, immediate=True)
+                _invalidate_caches()
+                return jsonify({"ok": True, "success": True, "photo_id": result["photo_id"], "mode": mode,
+                                "target": "replace", "old_size": old_size, "new_size": new_size,
+                                "saved_bytes": saved, "old_duration": round(float(old_duration), 2),
+                                "new_duration": new_dur_round, "start_sec": rng["start"], "end_sec": rng["end"],
+                                "trash_rel_path": trash_rel, "trash_batch": batch})
+
+            # target == "new": 원본과 같은 폴더에 <이름>_trim<확장자> 로 저장하고 새 사진 행으로 인덱싱
+            try:
+                os.replace(tmp, dest)
+                tmp = None
+            except OSError as exc:
+                return jsonify({"error": f"새 파일을 저장하지 못했습니다: {exc}", "code": "save_failed"}), 500
+            media_cfg = _media_config_map(cfg).get(f["name"])
+            if media_cfg is None:
+                return jsonify({"error": "매체 설정을 찾을 수 없습니다", "code": "media_config_missing"}), 409
+            try:
+                new_pid = pix.index_file(conn, cfg, media_cfg, root, f["media_id"], dest, prev=None,
+                                         actor=_current_actor())
+            except sqlite3.Error as exc:
+                return _db_busy_response(exc)
+            if new_pid is None:
+                return jsonify({"error": "잘린 파일을 사진 목록에 등록하지 못했습니다", "code": "index_failed"}), 500
+            got = conn.execute("SELECT sha256 FROM photos WHERE id = ?", (new_pid,)).fetchone()
+            final_sha = got["sha256"] if got else new_sha
+
+            def apply_new():
+                if row["taken_at"]:
+                    conn.execute("UPDATE photos SET taken_at = ? WHERE id = ?", (row["taken_at"], new_pid))
+                if final_sha != old_sha:
+                    pix._move_content_rows(conn, old_sha, final_sha, copy_only=True)
+                    old_flags = conn.execute("SELECT * FROM photo_flags WHERE sha256 = ?", (old_sha,)).fetchone()
+                    if old_flags is not None:
+                        cols = [c for c in old_flags.keys() if c not in ("sha256", "updated_at")]
+                        conn.execute(
+                            f"INSERT OR REPLACE INTO photo_flags (sha256, {', '.join(cols)}, updated_at) "
+                            f"VALUES (?, {', '.join('?' * len(cols))}, ?)",
+                            [final_sha] + [old_flags[c] for c in cols] + [pix.now_iso()])
+                    else:
+                        # index_file 이 오래된 사진 자동 숨김을 붙였어도 원본이 보였다면 그대로 보이게
+                        conn.execute("DELETE FROM photo_flags WHERE sha256 = ?", (final_sha,))
+                detail = (f"동영상 자르기 ({rng['start']:.2f}~{rng['end']:.2f}초 · {mode_label} · 새 파일 저장): "
+                          f"{f['rel_path']} → {new_rel_path} · {_trim_size_text(old_size)} → {_trim_size_text(new_size)} "
+                          f"({'+' if saved >= 0 else '-'}{_trim_size_text(abs(saved))})")
+                pix.record_photo_history(conn, new_pid, "trimmed", actor=_current_actor(), detail=detail, sha256=final_sha)
+                pix.record_photo_history(conn, photo_id, "trimmed", actor=_current_actor(),
+                                         detail=detail + f" · 새 파일은 사진 #{new_pid}", sha256=old_sha)
+                conn.commit()
+
+            with_db_retry(conn, apply_new, immediate=True)
+            _invalidate_caches()
+            return jsonify({"ok": True, "success": True, "photo_id": new_pid, "old_photo_id": photo_id, "mode": mode,
+                            "target": "new", "old_size": old_size, "new_size": new_size, "saved_bytes": saved,
+                            "old_duration": round(float(old_duration), 2), "new_duration": new_dur_round,
+                            "start_sec": rng["start"], "end_sec": rng["end"], "new_rel_path": new_rel_path})
+        except sqlite3.Error as exc:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            return _db_busy_response(exc)
+        finally:
+            conn.close()
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)   # 실패·중단 시 임시 파일 정리 (원본은 그대로)
+            except OSError:
+                pass
+        with _trim_lock:
+            _trim_busy.discard(photo_id)
 
 
 # ---------------------------------------------------------------- 🎤 사진 음성 메모 (녹음 · 재생 · 수동 텍스트 변환)

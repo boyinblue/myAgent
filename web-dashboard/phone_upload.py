@@ -711,8 +711,9 @@ def _close_trash_for_force_upload(conn, digest, now):
 
     pix.with_db_retry(conn, _apply, immediate=True)
     if has_trash_path:
+        cfg = pix.load_config()
         try:
-            roots = pix._media_roots(conn, pix.load_config(), [r["media_id"] for r in rows])
+            roots = pix._media_roots(conn, cfg, [r["media_id"] for r in rows])
         except Exception as exc:   # noqa: BLE001 — 매체 경로를 확인 못 해도 기록 정리는 끝난 상태
             roots = {}
             print(f"[!] 강제 업로드 정리함 사본 정리 건너뜀: {type(exc).__name__}: {exc}", flush=True)
@@ -721,8 +722,8 @@ def _close_trash_for_force_upload(conn, digest, now):
             if root is None or not r["trash_rel_path"]:
                 continue
             try:
-                path = (Path(root) / r["trash_rel_path"]).resolve()
-                if path.is_file() and (Path(root) / pix.TRASH_DIR).resolve() in path.parents:
+                path = pix.resolve_trash_path(cfg, Path(root), r["trash_rel_path"])
+                if path is not None:
                     path.unlink()
             except OSError:
                 pass

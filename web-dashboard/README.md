@@ -490,6 +490,21 @@ sudo scripts/linux/disk-power/share.sh     # 선택: 공유 맨 위 쓰기 대�
 - 꺼져 있는 동안 용량은 마지막으로 켜졌을 때의 값입니다. 같은 사진이 SSD에도 있으면 SSD의 파일을 씁니다.
 - 매일 스캔은 꺼져 있는 MyPassport를 7일에 한 번만 켭니다(`photo_index.media`의 `scan_every_days`). 바로 하려면 `python tools/photo_index.py scan --media MyPassport`.
 
+## ✂️ 동영상 실제 자르기 (용량 줄이기)
+
+사진 뷰어에서 동영상을 열고 관리자가 **✂️ 영상 자르기** 버튼을 누르면 구간을 골라 실제로 파일을 잘라 용량을 줄입니다.
+
+- **POST `/api/photos/<id>/trim`** (관리자 전용) — body `{start_sec, end_sec, mode, target}`
+  - `start_sec >= 0`, `end_sec > start_sec`, `end_sec`는 ffprobe로 잰 영상 길이 이내 (아주 조금 넘는 반올림 값은 길이로 맞춥니다)
+  - `mode`: `copy`(기본, `-c copy` 무손실·고속 — 키프레임 경계에서 시작해 몇 초 오차가 있을 수 있음) / `reencode`(`libx264` + `aac` · `crf 23` · `preset veryfast`, 정확한 초 단위, 오래 걸림, mp4·mov·m4v·3gp·mkv·avi 만)
+  - `target`: `replace`(기본, 원본 교체) / `new`(같은 폴더에 `<이름>_trim<확장자>` 로 새 파일 저장 · 새 사진 행)
+- **원본 교체(replace)** — 기존 원본은 매체의 정리함 `.photo_trash/<YYYYMMDD-HHMMSS-trim>/` 으로 옮겨 두고(`photo_trash.reason='trim'`), 잘린 파일을 원래 자리에 원자적으로 배치합니다.
+  - 심볼릭 링크(`photo_index.linked_roots`, 예: `/mnt/mypassport/Videos`)면 링크를 따라간 실제 대상의 같은 디렉토리에서 작업하고, 대상 파일만 바꿉니다(링크 유지). 정리함도 그 linked root 안에 만듭니다.
+  - DB `photos`(sha256·size_bytes·duration·video_codec·width·height) · `photo_files`(size_bytes·changed_at) 를 갱신하고, 좋아요·메모·제목·태그·설정은 새 내용(sha256)으로 옮깁니다. 수정 시각과 `taken_at` 은 그대로 둡니다.
+  - 정리함의 옛 원본은 🔒 민감 사진 보기 없이도 정리함 탭에서 재생·내려받기 됩니다. 다만 그 자리에 잘린 파일이 남아 있어 한 번에 되돌리기(복원)는 "원래 위치에 이미 파일이 있음"으로 건너뜁니다.
+- **안전장치** — ffmpeg·ffprobe 는 인자 리스트만 사용(셸 없음), 결과 파일 존재·크기 >0·동영상 스트림·길이 >0 검증을 통과해야만 반영, 실패하면 원본 무변경과 임시 파일(`.trimtmp-`) 삭제. 같은 동영상을 동시에 두 번 자르면 409 `trim_busy`.
+- 사진 이력에 `trimmed`("동영상 자르기")가 남고, 스캔은 임시 파일 `.trimtmp-` 를 건너뜁니다.
+
 ## 동영상 음성 자막
 
 `tools/photo_stt.py`가 LLM Dashboard의 Whisper로 동영상의 말소리를 인식해 `photo_index.db`의 `photos.subtitle`에 저장합니다.
