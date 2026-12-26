@@ -140,6 +140,7 @@
   "photo_index": {
     "db": "./archive/photo_index.db",
     "hide_until_year": 2015,
+    "linked_roots": ["/mnt/mypassport/Videos"],
     "media": [
       {
         "name": "SSD",

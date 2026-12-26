@@ -2239,8 +2239,7 @@ def api_photo_detail(photo_id):
                 exists = False
                 if root is not None:
                     try:
-                        p = (root / f["rel_path"]).resolve()
-                        exists = root in p.parents and p.is_file()
+                        exists = _media_file_path(root, f["rel_path"], cfg) is not None
                     except OSError:
                         exists = False
                 f["exists"] = bool(exists)
@@ -2428,6 +2427,42 @@ def api_share_send():
         conn.close()
 
 
+def _linked_roots(cfg):
+    """매체 밖(예: MyPassport)으로 옮긴 원본을 가리키는 심볼릭 링크에 한해 읽기를 허용할 외부 루트.
+    config.json 의 photo_index.linked_roots 에 적은 경로만 인정합니다 (기본은 없음 = 외부 링크 불허)."""
+    roots = []
+    raw = (cfg or {}).get("linked_roots")
+    if isinstance(raw, str):
+        raw = [raw]
+    for item in raw or []:
+        try:
+            if str(item).strip():
+                roots.append(Path(item).resolve())
+        except (OSError, ValueError):
+            continue
+    return roots
+
+
+def _media_file_path(root, rel_path, cfg=None):
+    """매체 안 rel_path(DB 값)가 가리키는 실제 파일 경로. 없거나 허용 밖이면 None.
+    · rel_path 는 매체 안 상대 경로만 받습니다 (../ · 절대 경로 거부).
+    · 매체 밖을 가리키는 심볼릭 링크는 config.json photo_index.linked_roots 안으로 풀릴 때만 허용합니다."""
+    rel = Path(rel_path)
+    if not rel.parts or rel.is_absolute() or ".." in rel.parts:
+        return None
+    try:
+        path = (root / rel).resolve()
+    except (OSError, ValueError):
+        return None
+    if not path.is_file():
+        return None
+    if root in path.parents:
+        return path
+    if any(r in path.parents for r in _linked_roots(cfg)):
+        return path
+    return None
+
+
 def _source_path(conn, cfg, photo_id):
     """연결된 매체에 있는 이 사진의 원본 파일 경로 (DB에 기록된 경로만 사용)."""
     files = conn.execute("""SELECT f.rel_path, m.* FROM photo_files f JOIN media m ON m.id = f.media_id
@@ -2441,8 +2476,8 @@ def _source_path(conn, cfg, photo_id):
         if root is None:
             continue
         try:
-            path = (root / f["rel_path"]).resolve()
-            if root in path.parents and path.is_file():
+            path = _media_file_path(root, f["rel_path"], cfg)
+            if path is not None:
                 return path
         except (OSError, ValueError):
             continue   # 권한·경로 문제가 있는 매체의 파일은 건너뜁니다 (500 금지)

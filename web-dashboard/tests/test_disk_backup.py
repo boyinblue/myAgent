@@ -97,6 +97,28 @@ class DiskBackupTest(unittest.TestCase):
         db.backup(self.src, self.dst)
         self.assertTrue((self.dst / "사진 1.jpg").exists())
 
+    def test_external_symlink_is_skipped_and_existing_backup_kept(self):
+        pics = self.src / "Pictures"
+        pics.mkdir()
+        src_file = pics / "big.mp4"
+        src_file.write_text("원본")
+        db.backup(self.src, self.dst)
+        dst_file = self.dst / "Pictures" / "big.mp4"
+        self.assertEqual(dst_file.read_text(), "원본")
+        archive = self.src.parent / "mypassport" / "Videos" / "big.mp4"
+        archive.parent.mkdir(parents=True)
+        archive.write_text("원본")
+        src_file.unlink()
+        src_file.symlink_to(archive)
+        self.assertEqual(db.external_symlinks(self.src), ["/Pictures/big.mp4"])
+        plan = db.backup(self.src, self.dst, dry_run=True)
+        self.assertEqual(plan["copied"], [])
+        self.assertEqual(plan["deleted"], [])
+        db.backup(self.src, self.dst)
+        self.assertFalse(dst_file.is_symlink())          # 링크로 덮어쓰지 않음
+        self.assertEqual(dst_file.read_text(), "원본")   # 기존 실사본 유지
+        self.assertTrue(src_file.is_symlink())            # 원본 자리의 링크는 그대로
+
     def test_prune_only_old_stamps(self):
         for name in ("20260101-053000", "20260301-053000", "메모"):
             (self.dst / db.DELETED_DIR / name).mkdir(parents=True)

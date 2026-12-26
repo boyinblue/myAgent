@@ -118,6 +118,35 @@ def load_second():
     return Path(src["path"]), Path(dst["path"], SECOND_DIR)
 
 
+def _exclude_pattern(rel):
+    """rsync --exclude 용 패턴. 경로에 든 *, ?, [ 는 와일드카드가 아니라 글자 그대로로 만듭니다."""
+    return re.sub(r"([\\*?\[])", r"\\\1", rel) if re.search(r"[*?\[]", rel) else rel
+
+
+def external_symlinks(src):
+    """원본 안의 심볼릭 링크 중 매체 밖(예: MyPassport 아카이브)을 가리키는 것들의 상대 경로.
+
+    rsync -a 는 링크를 따라가지 않고 링크 자체를 복사하므로, 그대로 두면 백업 디스크의 실제 사본이
+    링크로 덮어써지고(기존 사본은 .backup_deleted 로 밀려 30일 뒤 삭제됩니다). 이 경로들을 --exclude 하면
+    rsync 가 링크를 건너뛰고, 제외된 대상은 --delete 대상에서도 빠져 기존 실사본이 그대로 남습니다."""
+    root = Path(src).resolve()
+    found = []
+    for base, dirs, files in os.walk(root):
+        for name in [*dirs, *files]:
+            path = Path(base, name)
+            if not path.is_symlink():
+                continue
+            try:
+                target = path.resolve(strict=False)
+            except (OSError, ValueError):
+                continue
+            if target == root or root in target.parents:
+                continue   # 매체 안을 가리키는 링크는 그대로 백업합니다
+            rel = "/" + path.relative_to(root).as_posix()
+            found.append(rel + "/" if name in dirs else rel)
+    return sorted(set(found))
+
+
 def unreadable_dirs(src):
     """권한이 없어 읽지 못하는 폴더. 그대로 두면 rsync 가 오류로 보고 삭제 반영을 통째로 건너뜁니다."""
     found = []
@@ -231,7 +260,10 @@ def backup(src, dst, dry_run=False, force=False, now=None):
     skipped = unreadable_dirs(src)
     for rel in skipped:
         say(f"[!] 권한이 없어 백업하지 못하는 폴더: {rel}")
-    excludes = EXCLUDES + [re.sub(r"([\\*?\[])", r"\\\1", rel) if re.search(r"[*?\[]", rel) else rel for rel in skipped]
+    linked = external_symlinks(src)
+    if linked:
+        say(f"[*] 매체 밖을 가리키는 심볼릭 링크 {len(linked):,}개는 백업에서 건너뜁니다 (기존 백업 사본 유지)")
+    excludes = EXCLUDES + [_exclude_pattern(rel) for rel in skipped + linked]
 
     plan = rsync(src, dst, excludes, "--dry-run")
     moves = find_moves(src, dst, plan)
