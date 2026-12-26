@@ -14754,7 +14754,7 @@
     photoState.groups.push({ ids: g.photos.map((p) => p.id), keep: g.best_id, count: g.count, burst: g.burst, busy: false,
       skip: new Set(g.skip), photos: frames, diffs: g.diffs });
     const buttons = (p) => `<button type="button" class="photo-burst-skip" onclick="event.stopPropagation(); toggleSimilarSkip(${gi}, ${p.id})">✕ 제외</button>
-      <button type="button" class="photo-keep-btn" onclick="event.stopPropagation(); setSimilarKeep(${gi}, ${p.id})">대표로 지정</button>`;
+      <button type="button" class="photo-keep-btn" onclick="event.stopPropagation(); setSimilarKeep(${gi}, ${p.id})"${p.id === g.best_id ? ' disabled' : ''}>${p.id === g.best_id ? '📌 대표' : '대표로 지정'}</button>`;
     const grid = (photos) => `<div class="photo-grid">${photos.map((p) => `<div>${photoCell(p, g.best_id, buttons(p))}<div class="photo-diff" data-diff="${p.id}"></div></div>`).join('')}</div>`;
     const notes = [g.burst ? `🎞 연속 ${g.frames}장` : `🪞 비슷한 사진 ${g.count}장`];
     if (g.burst) notes.push(g.seconds ? `${g.seconds}초 동안` : '1초 이내');
