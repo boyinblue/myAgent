@@ -141,6 +141,13 @@ class HeicPairsTest(unittest.TestCase):
         self.conn.commit()
         self.assertEqual([self.pairs()[p][1] for p in (face, crop)], ["check", "check"])
 
+    def test_similar_api_exposes_heic_tab_count(self):
+        self.add("202506/IMG_1.HEIC")
+        self.add("2506/1.JPG")
+        data = self.client.get("/api/photos/similar", environ_base=LOCAL).get_json()
+        self.assertEqual(data["counts"]["heic"], 1)
+        self.assertIn("heic", data["counts"])
+
     def test_unchecked_pair_is_never_same(self):
         self.add("202506/IMG_1.HEIC")
         jpg = self.add("2506/1.JPG")
@@ -312,6 +319,125 @@ class PictureCheckTest(unittest.TestCase):
         self.assertIn("그림이 다름", self.reason(ImageEnhance.Brightness(self.img).enhance(1.06)))
         self.assertIn("비율", self.reason(self.img.crop((0, 0, 1600, 900))))
         self.assertIn("방향", self.reason(self.img.rotate(90, expand=True)))
+
+
+class ThumbCompareTest(unittest.TestCase):
+    """🖼 썸네일 우선 비교 — 확실할 때만 빠르게, 경계값·규약 불일치·썸네일 없음은 원본으로 폴백."""
+
+    def setUp(self):
+        import pillow_heif
+        from PIL import Image, ImageDraw
+        pillow_heif.register_heif_opener()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.root = self.base / "ssd"
+        self.root.mkdir()
+        self.thumb_dir = self.base / "thumbs"
+        patcher = mock.patch.object(pix, "THUMB_DIR", self.thumb_dir)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.conn = pix.connect(self.base / "photo_index.db")
+        self.addCleanup(self.conn.close)
+        img = Image.effect_noise((160, 120), 60).resize((1600, 1200), Image.BICUBIC).convert("RGB")
+        draw = ImageDraw.Draw(img)
+        for i in range(12):
+            x, y = (i * 113) % 1400, (i * 197) % 1000
+            draw.rectangle((x, y, x + 200, y + 120), fill=((i * 47) % 255, (i * 89) % 255, (i * 31) % 255))
+        img.save(self.root / "a.heic", quality=90)
+        img.save(self.root / "same.jpg", quality=92)
+        from PIL import ImageEnhance
+        ImageEnhance.Brightness(img).enhance(1.2).save(self.root / "bright.jpg", quality=92)
+        img.rotate(90, expand=True).save(self.root / "turn.jpg", quality=92)
+        self.heic = self.add("a.heic", 1)
+
+    def add(self, name, pid, *, thumb=True, **kw):
+        path = self.root / name
+        sha = pix.sha256_file(path)
+        if thumb:
+            pix.make_thumbnail(str(path), str(pix.thumb_path(sha, "s")), "s")
+        from PIL import Image
+        with Image.open(path) as im:
+            w, h = im.size
+        return {"id": pid, "sha256": sha, "width": kw.get("width", w), "height": kw.get("height", h), "name": name}
+
+    def compare_pair(self, heic, jpg):
+        return hp.compare_pair(self.conn, heic, jpg, self.root / heic["name"], self.root / jpg["name"])
+
+    def test_clear_same_and_clear_different_use_thumbnail_without_original_decode(self):
+        same = self.add("same.jpg", 2)
+        bright = self.add("bright.jpg", 3)
+        with mock.patch.object(hp, "compare_images", side_effect=AssertionError("원본 비교를 부르면 안 됨")):
+            got_same = self.compare_pair(self.heic, same)
+            got_bright = self.compare_pair(self.heic, bright)
+        self.assertEqual(got_same[0], 0)
+        self.assertLessEqual(got_same[1], hp.MAX_DIFF)
+        self.assertLessEqual(got_same[2], hp.MAX_LOCAL_DIFF)
+        self.assertGreater(got_bright[1], hp.MAX_DIFF)
+        self.assertGreater(got_bright[2], hp.MAX_LOCAL_DIFF)
+        # 실제 그림 비교와 같은 판정
+        orig_same = hp.compare_images(self.root / "a.heic", self.root / "same.jpg")
+        self.assertEqual(hp._picture_reason({"version": hp.CHECK_VERSION, "error": None, "turn": orig_same[0],
+                                              "diff": orig_same[1], "local_diff": orig_same[2]})[0], None)
+
+    def test_borderline_score_falls_back_to_original(self):
+        same = self.add("same.jpg", 2)
+        with mock.patch.object(hp, "_diff_images", return_value=(0, 0.9, 3.0)) as coarse, \
+                mock.patch.object(hp, "compare_images", return_value=(0, 0.2, 1.0)) as original:
+            got = self.compare_pair(self.heic, same)
+        self.assertEqual(got, (0, 0.2, 1.0))
+        self.assertEqual(original.call_count, 1)
+        # 1차(100px)는 '같음' 후보여도 320px 국소 확인에서 차이가 크면 원본으로 폴백
+        with mock.patch.object(hp, "_diff_images", side_effect=[(0, 0.4, 2.0), (0, 1.0, 8.0)]) as coarse, \
+                mock.patch.object(hp, "compare_images", return_value=(0, 0.3, 1.0)) as original:
+            self.assertEqual(self.compare_pair(self.heic, same), (0, 0.3, 1.0))
+        self.assertEqual(original.call_count, 1)
+
+    def test_missing_thumbnail_edit_flags_and_aspect_mismatch_fall_back(self):
+        same = self.add("same.jpg", 2)
+        other = self.add("same.jpg", 3)   # 같은 sha → 아래에서 지운 썸네일을 따로 만들지 않음
+        same_path = pix.thumb_path(same["sha256"], "s")
+        same_path.unlink()
+        with mock.patch.object(hp, "compare_images", return_value=(0, 0.2, 1.0)) as original:
+            self.assertEqual(self.compare_pair(self.heic, same), (0, 0.2, 1.0))
+            self.assertEqual(original.call_count, 1)
+        pix.make_thumbnail(str(self.root / "same.jpg"), str(same_path), "s")
+        for flag in ({"rotation": 90}, {"crop_json": '{"x":0.1,"y":0.1,"w":0.8,"h":0.8}'}, {"highlights_json": '[{"x":0.1,"y":0.1,"w":0.2,"h":0.2}]'}):
+            self.conn.execute("DELETE FROM photo_flags WHERE sha256 = ?", (same["sha256"],))
+            self.conn.execute("INSERT INTO photo_flags (sha256, %s) VALUES (?, ?)" % next(iter(flag)),
+                              (same["sha256"], next(iter(flag.values()))))
+            self.conn.commit()
+            with mock.patch.object(hp, "compare_images", return_value=(0, 0.2, 1.0)) as original:
+                self.assertEqual(self.compare_pair(self.heic, same), (0, 0.2, 1.0))
+                self.assertEqual(original.call_count, 1)
+        self.conn.execute("DELETE FROM photo_flags")
+        self.conn.commit()
+        wrong_ratio = dict(other, width=1600, height=900)
+        with mock.patch.object(hp, "compare_images", return_value=(0, 0.2, 1.0)) as original:
+            self.compare_pair(self.heic, wrong_ratio)
+            self.assertEqual(original.call_count, 1)
+
+    def test_rotated_pair_keeps_original_turn_verdict(self):
+        turned = self.add("turn.jpg", 2)
+        got = self.compare_pair(self.heic, turned)
+        orig = hp.compare_images(self.root / "a.heic", self.root / "turn.jpg")
+        self.assertNotIn(orig[0], (0, None))
+        self.assertEqual(got[0], orig[0])
+        self.assertEqual(hp._picture_reason({"version": hp.CHECK_VERSION, "error": None, "turn": got[0],
+                                              "diff": got[1], "local_diff": got[2]})[0], "사진 방향이 다름")
+
+    def test_check_pairs_saves_thumbnail_result_and_budget(self):
+        same = self.add("same.jpg", 2)
+        paths = {1: self.root / "a.heic", 2: self.root / "same.jpg"}
+        with mock.patch.object(hp, "compare_images", side_effect=AssertionError("원본 비교를 부르면 안 됨")):
+            done = hp.check_pairs(self.conn, [(self.heic, same)], lambda pid: paths[pid], budget=10)
+        self.assertEqual(done, 1)
+        row = self.conn.execute("SELECT * FROM photo_pair_checks").fetchone()
+        self.assertIsNone(row["error"])
+        self.assertEqual(row["turn"], 0)
+        self.assertLessEqual(row["diff"], hp.MAX_DIFF)
+        self.assertLessEqual(row["local_diff"], hp.MAX_LOCAL_DIFF)
+        self.assertIsNone(hp._picture_reason(row)[0])
 
 
 if __name__ == "__main__":

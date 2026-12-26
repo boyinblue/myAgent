@@ -61,22 +61,32 @@ class PhotoDiffTest(base.BurstTestCase):
     def test_same_picture_tells_what_is_missing(self):
         a = self.shot(NOON)
         got = self.notes(a, self.shot(NOON), self.shot(None), self.shot(NOON, folder="돌잔치"), self.shot(NOON, folder="202610"))
-        self.assertEqual(got, [("same", "그림 같음 · 파일 정보만 다름"), ("same", "그림 같음 · 촬영 시각 없음"),
-                               ("same", "그림 같음 · 📁 돌잔치"), ("same", "그림 같음 · 파일 정보만 다름")])
+        self.assertEqual([k for k, _ in got], ["same"] * 4)
+        spec = r"^🟰 그림 같음 · JPG · 640×480 · \d+KB$"
+        for _, text in got:
+            self.assertRegex(text.split(" · 촬영 시각 없음")[0].split(" · 📁 돌잔치")[0], spec)
+        self.assertEqual(got[1][1], f"🟰 그림 같음 · JPG · 640×480 · {got[1][1].split(' · ')[3]} · 촬영 시각 없음")
+        self.assertTrue(got[2][1].endswith(" · 📁 돌잔치"))
+        self.assertNotIn("파일 정보만 다름", got[0][1])
 
     def test_resized_turned_edited_and_cropped(self):
         a = self.shot(NOON)
         got = self.notes(a, self.shot(NOON, size=(480, 360)), self.shot(NOON, size=(480, 640), turn=90),
                          self.shot(NOON, text="x"), self.shot(NOON, size=(480, 480)))
-        self.assertEqual(got[0], ("resized", "줄인 사본 480×360"))
-        self.assertEqual(got[1], ("same", "그림 같음 · ↻ 방향이 다르게 저장됨"))
-        self.assertEqual(got[2], ("other", "그림이 다름 · 같은 초에 찍음"))
-        self.assertEqual(got[3], ("other", "가로세로 비율이 다름 (잘라 냈거나 다른 사진) · 같은 초에 찍음 · 480×480"))
+        self.assertEqual(got[0][0], "resized")
+        self.assertRegex(got[0][1], r"^📐 줄인 사본 · JPG · 480×360 · \d+KB$")
+        self.assertEqual(got[1][0], "same")
+        self.assertRegex(got[1][1], r"^🟰 그림 같음 · JPG · 480×640 · \d+KB · ↻ 방향이 다르게 저장됨$")
+        self.assertEqual(got[2][0], "other")
+        self.assertRegex(got[2][1], r"^그림이 다름 · JPG · 640×480 · \d+KB · 같은 초에 찍음$")
+        self.assertEqual(got[3][0], "other")
+        self.assertRegex(got[3][1], r"^가로세로 비율이 다름 \(잘라 냈거나 다른 사진\) · JPG · 480×480 · \d+KB · 같은 초에 찍음$")
 
     def test_gap_texts(self):
         a = self.shot(NOON)
         got = self.notes(a, *(self.shot(t, text="x") for t in ("2026-10-01T12:05:00", "2026-10-01T09:00:00", "2026-11-01T12:00:00", None)))
-        self.assertEqual([t.split(" · ")[1] for _, t in got], ["5분 뒤", "3시간 앞", "다른 날 찍음", "촬영 시각 모름"])
+        # 모든 사진이 '판정 · 형식 · 해상도 · 용량 · (그 밖의 이유)' 순서로 같은 자리에 표시됩니다
+        self.assertEqual([t.split(" · ")[4] for _, t in got], ["5분 뒤", "3시간 앞", "다른 날 찍음", "촬영 시각 모름"])
 
     def test_burst_notes_use_subsecond_and_extra_names_its_frame(self):
         sub = lambda v: json.dumps({"SubsecTimeOriginal": v})
@@ -85,11 +95,16 @@ class PhotoDiffTest(base.BurstTestCase):
         copy = self.shot(NOON, size=(320, 240), exif=sub("100"))
         self.pair(a, b, 2), self.pair(b, c, 2), self.pair(a, copy, 0)
         g = self.get()["groups"][0]
-        self.assertEqual([g["diffs"][str(i)]["text"] for i in (a, b, c)], ["첫 장", "+0.5초", "+3.0초"])
+        texts = [g["diffs"][str(i)]["text"] for i in (a, b, c)]
+        self.assertEqual([t.split(" · ")[0] for t in texts], ["첫 장", "+0.5초", "+3.0초"])
+        self.assertTrue(all(" · JPG · 640×480 · " in t for t in texts))
         d = g["diffs"][str(copy)]
-        self.assertEqual((d["text"], d["pending"], d["ref"]), ("1번째 장과 비교: 그림 비교 중… · 같은 시각 · 320×240", True, a))
-        self.assertEqual(self.compare(pairs=[[a, copy]]).get_json()["diffs"][str(copy)]["text"], "줄인 사본 320×240")
-        self.assertEqual(self.get()["groups"][0]["diffs"][str(copy)]["text"], "1번째 장과 비교: 줄인 사본 320×240")
+        self.assertTrue(d["text"].startswith("1번째 장과 비교: 그림 비교 중… · JPG · 320×240 · "))
+        self.assertTrue(d["text"].endswith(" · 같은 시각"))
+        self.assertEqual((d["pending"], d["ref"]), (True, a))
+        after = self.compare(pairs=[[a, copy]]).get_json()["diffs"][str(copy)]["text"]
+        self.assertRegex(after, r"^📐 줄인 사본 · JPG · 320×240 · \d+KB$")
+        self.assertEqual(self.get()["groups"][0]["diffs"][str(copy)]["text"], f"1번째 장과 비교: {after}")
 
     def test_smaller_copy_is_not_recommended(self):
         big, small = self.shot(NOON, sharpness=300), self.shot(NOON, size=(320, 240), sharpness=3000)
@@ -132,14 +147,30 @@ class PhotoDiffTest(base.BurstTestCase):
         self.as_heic(heic)
         self.assertEqual(self.best(), heic)
 
-    def test_heic_rule_does_not_apply_to_three_photos_or_videos(self):
+    def test_heic_is_recommended_among_three_photos_and_videos_are_not_heic(self):
+        # 추천 규칙 통일: 묶음 장수와 관계없이 HEIC > 고해상도(날짜 있음) 원본 JPG > 줄인 사본
         a, b, heic = self.shot(NOON, sharpness=3000), self.shot(None, sharpness=200), self.shot(None, sharpness=300)
         self.as_heic(heic)
         self.pair(a, b, 0), self.pair(a, heic, 0)
-        self.assertEqual((self.get()["groups"][0]["count"], self.best()), (3, a))
+        self.assertEqual((self.get()["groups"][0]["count"], self.best()), (3, heic))
         photo = lambda pid, fmt, media="image": {"id": pid, "format": fmt, "media_type": media}
         self.assertEqual(photo_diff.heic_of_two([photo(1, "JPEG"), photo(2, "HEIF")]), 2)
         self.assertIsNone(photo_diff.heic_of_two([photo(1, "MP4", "video"), photo(2, "HEIF")]))
+
+    def test_original_jpg_beats_resized_copy_and_heic_beats_original_in_any_view(self):
+        big = self.shot(NOON, sharpness=200)
+        small = self.shot(NOON, size=(320, 240), sharpness=4000)
+        heic = self.shot(None, size=(640, 480), sharpness=100)
+        self.as_heic(heic)
+        self.pair(big, small, 0), self.pair(big, heic, 0)
+        self.assertEqual(self.best(), heic)                    # HEIC 가 가장 낮은 선명도·날짜 없음이어도 먼저
+        self.conn.execute("UPDATE photos SET format = 'JPEG' WHERE id = ?", (heic,))
+        self.conn.commit()
+        self.assertEqual(self.best(), big)                     # HEIC 가 없으면 고해상도 원본 JPG > 선명한 줄인 사본
+        self.assertEqual(photo_diff.best_keep([
+            {"id": 1, "format": "JPEG", "media_type": "image", "taken_at": NOON, "width": 4032, "height": 3024},
+            {"id": 2, "format": "HEIF", "media_type": "image", "taken_at": None, "width": 1000, "height": 750},
+        ]), 2)
 
     def test_heic_is_recommended_in_same_view(self):
         jpg, heic = self.shot(NOON), self.shot(None)
@@ -178,7 +209,11 @@ class PhotoDiffTest(base.BurstTestCase):
         a, b = self.shot(NOON), self.shot(None)
         self.conn.execute("INSERT INTO photo_flags (sha256, note) SELECT sha256, '메모' FROM photos WHERE id = ?", (b,))
         self.conn.commit()
-        self.assertEqual(self.notes(a, b), [("same", "그림 같음 · 촬영 시각 없음 · ✏️ 직접 쓴 설명·태그 있음")])
+        got = self.notes(a, b)
+        self.assertEqual(len(got), 1)
+        kind, text = got[0]
+        self.assertEqual(kind, "same")
+        self.assertRegex(text, r"^🟰 그림 같음 · JPG · 640×480 · \d+KB · 촬영 시각 없음 · ✏️ 직접 쓴 설명·태그 있음$")
         self.assertEqual(self.get("?view=same")["groups"][0]["best_id"], b)
 
     def test_unreadable_original_is_reported_once(self):

@@ -62,6 +62,7 @@ _mount_cache = {}
 _mount_lock = threading.Lock()
 _similar_cache = {}
 _same_pairs_cache = {}   # 그림이 같은지 비교해 볼 쌍 (열쇠는 _similar_cache 와 같음)
+_heic_count_cache = {}   # HEIC·JPG 짝 묶음 수 (비슷한 사진 정리 탭에 표시, 열쇠는 _similar_cache 와 같음)
 # DB 연결 설정 — busy_timeout 60초: 스캔·AI 분석·얼굴 스캔이 쓰는 동안 잠김 error(500) 대신 잠깐 기다립니다.
 DB_BUSY_TIMEOUT_MS = 60000
 DB_LOCK_RETRIES = 3
@@ -1008,6 +1009,7 @@ def _invalidate_caches():
     """DB 를 바꿈: 비슷한 사진 목록과 필터 숫자·선택지·태그 목록 캐시를 함께 비웁니다."""
     _similar_cache.clear()
     _same_pairs_cache.clear()
+    _heic_count_cache.clear()
     _invalidate_facets()
     _invalidate_weight_cache()
     _invalidate_tags_cache()
@@ -1580,6 +1582,13 @@ def api_photo_similar():
         counts = {"all": len(groups), "burst": sum(g["burst"] for g in groups)}
         counts["other"] = counts["all"] - counts["burst"]
         counts["same"] = len(same)
+        # 📎 HEIC·JPG 짝 탭 숫자 (짝 묶음 수). 무거운 그림 비교는 하지 않고 목록만 셉니다
+        heic_count = _heic_count_cache.get(key)
+        if heic_count is None:
+            heic_count = len(heic_pairs.find_pairs(conn, _visibility_clause()))
+            _heic_count_cache.clear()
+            _heic_count_cache[key] = heic_count
+        counts["heic"] = heic_count
         if view == "same":
             groups = [{"burst": False, "ids": [p["id"] for p in g], "extra": [], "far": [], "seconds": None, "loose": False,
                        "days": len({p["taken_at"][:10] for p in g if p["taken_at"]})} for g in same]
@@ -1596,16 +1605,11 @@ def api_photo_similar():
                     WHERE id IN ({','.join('?' * len(frames))})""", frames).fetchall()
             # 좋아요한 사진이 있으면 그 안에서 고릅니다
             liked = {q["id"] for q in quality if q["liked"]}
-            pool = [q for q in quality if q["liked"]] or photo_diff.drop_smaller_copies(conn, quality)
             info = photo_diff.load(conn, ids)
-            heic = photo_diff.heic_of_two([info[i] for i in ids])   # 두 장 가운데 한 장만 HEIC 이면 HEIC 를 남깁니다
-            if view == "same":
-                best = photo_diff.best_same([info[i] for i in frames], liked)
-            elif heic is not None and (not liked or heic in liked):
-                best = heic
-            else:
-                best = pool[0]["id"] if len(pool) == 1 else pix.best_in_group(pool)
-            best = best if best is not None else pool[0]["id"]
+            # 모든 보기에 같은 대표 규칙: 좋아요 → 직접 쓴 설명 → HEIC → 고해상도(날짜 있음) 원본 JPG → 줄인 사본
+            best = photo_diff.best_keep([info[i] for i in frames if i in info], liked)
+            if best is None and frames:
+                best = frames[0]
             rows = conn.execute(f"{SUMMARY_SELECT} WHERE p.id IN ({','.join('?' * len(ids))})", ids).fetchall()
             photos = _photo_summaries(conn, rows, True, cfg=cfg)
             photos.sort(key=lambda it: ids.index(it["id"]))

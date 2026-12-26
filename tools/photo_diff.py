@@ -20,7 +20,7 @@ NOTICE_DAYS = 30                  # 이 기간에 찾은 사본만 알립니다
 COPY_DISTANCE = 2            # 사본으로 볼 pHash 거리
 SMALLER = 0.95               # 화소 수가 이 비율보다 적으면 줄인 사본
 # 크기를 줄인 사본은 다시 압축하며 조금 달라집니다 (실제 사진 표본에서 대부분 평균 3·칸 10 이하)
-RESIZED_DIFF, RESIZED_LOCAL_DIFF = 3.0, 10.0
+RESIZED_DIFF, RESIZED_LOCAL_DIFF = heic_pairs.RESIZED_MAX_DIFF, heic_pairs.RESIZED_MAX_LOCAL_DIFF
 SAME_BYTES = 0.001           # 찍은 시각이 다른 사진은 파일 크기까지 거의 같을 때만 같은 그림인지 비교합니다
 
 
@@ -49,7 +49,7 @@ def load(conn, ids):
             folders[f["photo_id"]].add(f["rel_path"].rpartition("/")[0])
         for r in conn.execute(
                 f"""SELECT id, sha256, format, COALESCE(media_type, 'image') AS media_type, taken_at, width, height, size_bytes,
-                           phash, phash_variants, gps_latitude, exif_json,
+                           sharpness, clipped_ratio, phash, phash_variants, gps_latitude, exif_json,
                            EXISTS (SELECT 1 FROM photo_flags f WHERE f.sha256 = p.sha256
                                    AND (COALESCE(f.note, '') <> '' OR COALESCE(f.user_title, '') <> ''))
                            OR EXISTS (SELECT 1 FROM photo_tags t WHERE t.sha256 = p.sha256 AND t.source = 'user') AS mine
@@ -116,8 +116,6 @@ def _facts(ref, p):
             out.append(f"{label} {'없음' if p[key] is None else '있음'}")
     if ref["time"] and p["time"] and ref["time"] != p["time"]:
         out.append(f"촬영 시각이 다름 ({_gap_text(ref, p)})")
-    if (p["format"] == "HEIF") != (ref["format"] == "HEIF"):
-        out.append("HEIC" if p["format"] == "HEIF" else p["format"].replace("MPO", "JPEG"))
     return out
 
 
@@ -126,12 +124,37 @@ def _named_folders(ref, p):
     return [f"📁 {n}" for n in sorted(names) if n and not heic_pairs._DATE_FOLDER.match(n)]
 
 
+def _format_label(p):
+    """화면에 보여 줄 형식 이름."""
+    fmt = (p.get("format") or "").upper()
+    if fmt == "HEIF":
+        return "HEIC"
+    if fmt in ("JPEG", "MPO"):
+        return "JPG"
+    return fmt or "?"
+
+
+def _size_text(p):
+    n = p.get("size_bytes") or 0
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}MB"   # HEIC·JPG 짝 화면의 용량 표기와 같은 단위(100만 바이트)
+    if n >= 1_000:
+        return f"{n / 1_000:.0f}KB"
+    return f"{n}B"
+
+
+def photo_spec_text(p):
+    """모든 사진에 같은 순서로 보여 주는 스펙 한 줄: 형식 · 해상도 · 용량."""
+    return f"{_format_label(p)} · {p.get('width') or '?'}×{p.get('height') or '?'} · {_size_text(p)}"
+
+
 def note(checks, ref, p):
     """기준 사진 ref 와 비교한 p 의 설명 {"kind", "text", "ref", "pending"}.
-    kind: base(기준) · same · resized · other"""
-    size = f"{p['width']}×{p['height']}"
+    kind: base(대표) · same · resized · other
+    모든 사진이 '<판정> · 형식 · 해상도 · 용량' 순서로 시작해 좌우를 나란히 비교할 수 있습니다."""
+    spec = photo_spec_text(p)
     if ref["id"] == p["id"]:
-        return {"kind": "base", "text": f"기준 사진 · {size}", "ref": ref["id"], "pending": False}
+        return {"kind": "base", "text": f"📌 대표 · {spec}", "ref": ref["id"], "pending": False}
     if "image" != p["media_type"] or "image" != ref["media_type"]:
         picture, turned, pending = "other", False, False
     else:
@@ -140,16 +163,17 @@ def note(checks, ref, p):
         ratio = _pixels(p) / (_pixels(ref) or 1)
         facts = (["↻ 방향이 다르게 저장됨"] if turned else []) + _facts(ref, p) + _named_folders(ref, p)
         if picture == "same":
-            parts = ["그림 같음", *(facts or ["파일 정보만 다름"])]
+            head = "🟰 그림 같음"
         else:
-            parts = [f"줄인 사본 {size}" if ratio < SMALLER else f"더 큰 사진 {size}" if ratio > 1 / SMALLER else f"크기가 조금 다른 사본 {size}", *facts]
+            head = "📐 " + ("줄인 사본" if ratio < SMALLER else "더 큰 사진" if ratio > 1 / SMALLER else "크기가 조금 다른 사본")
+        parts = [head, spec, *facts]
         kind = picture
     else:
         head = {"shape": "가로세로 비율이 다름 (잘라 냈거나 다른 사진)", "other": "그림이 다름"}.get(
             picture, "그림 비교 중…" if pending else "원본을 읽지 못해 그림을 비교하지 못함")
         if p["media_type"] != "image":
             head = "동영상"
-        parts = [head, _gap_text(ref, p), *([size] if _shape(p) != _shape(ref) else []), *_named_folders(ref, p)]
+        parts = [head, spec, _gap_text(ref, p), *_named_folders(ref, p)]
         kind = "other"
     if p["mine"]:
         parts.append("✏️ 직접 쓴 설명·태그 있음")
@@ -167,7 +191,7 @@ def burst_notes(checks, frames):
         kind = "frame"
         if any(compare(checks, q, p)[0] == "same" for q in frames[:i]):
             text, kind = f"{text} · 앞 사진과 그림 같음", "same"
-        out[p["id"]] = {"kind": kind, "text": text, "ref": None, "pending": False}
+        out[p["id"]] = {"kind": kind, "text": f"{text} · {photo_spec_text(p)}", "ref": None, "pending": False}
     return out
 
 
@@ -253,11 +277,46 @@ def heic_of_two(photos):
     return heic[0] if len(photos) == 2 and len(heic) == 1 and all(p["media_type"] == "image" for p in photos) else None
 
 
+def best_keep(photos, liked=()):
+    """비슷한 사진 묶음에서 남길 대표 id — 모든 보기(전체·연속·그 밖·그림 같은 사본)에 같은 규칙을 씁니다.
+    좋아요 → 직접 쓴 설명·제목·태그 → HEIC → 고해상도(촬영 시각 있음) 원본 JPG → 줄인 사본 순.
+    같은 단계에서는 선명도·노출·해상도 품질 점수 → 촬영 시각 → 위치 → 촬영 정보 → 용량 → id 순입니다.
+    '충돌·편집·회전' 안전장치는 photo_diff.same_candidates / cleanup 쪽에서 그대로 막습니다."""
+    if not photos:
+        return None
+    liked = set(liked or ())
+    max_px = max((_pixels(p) for p in photos if p.get("media_type", "image") == "image"), default=0)
+    sharpness = [p.get("sharpness") for p in photos if p.get("sharpness") is not None]
+    max_sharp = max(sharpness) if sharpness else 0
+
+    def tier(p):
+        if p.get("media_type", "image") != "image":
+            return -1
+        if p.get("format") == "HEIF":
+            return 3
+        px = _pixels(p)
+        if max_px and px < max_px * SMALLER:
+            return 0                      # 줄인 사본
+        if _time(p) is not None:
+            return 2                      # 고해상도(날짜 있음) 원본
+        return 1                          # 고해상도지만 촬영 시각 없음
+
+    def quality(p):
+        s = p.get("sharpness")
+        if s is None or not max_sharp or not max_px:
+            return 0.0
+        return s / max_sharp - 1.5 * (p.get("clipped_ratio") or 0) + 0.15 * (_pixels(p) / max_px)
+
+    def key(p):
+        return (p["id"] in liked, bool(p.get("mine")), tier(p), _time(p) is not None, quality(p),
+                p.get("gps_latitude") is not None, len(p.get("exif_json") or ""), p.get("size_bytes") or 0, -p["id"])
+
+    return max(photos, key=key)["id"]
+
+
 def best_same(photos, liked):
-    """그림이 같은 사진 가운데 남길 사진: 좋아요 → 직접 쓴 설명 → (두 장이면) HEIC → 촬영 시각 → 위치 → 촬영 정보가 많은 것."""
-    heic = heic_of_two(photos)
-    return max(photos, key=lambda p: (p["id"] in liked, p["mine"], p["id"] == heic, p["time"] is not None, p["gps_latitude"] is not None,
-                                      len(p["exif_json"] or ""), p["size_bytes"] or 0, -p["id"]))["id"]
+    """그림이 같은 사본 묶음의 대표 (best_keep 과 같은 규칙)."""
+    return best_keep(photos, liked)
 
 
 def find_new_copies(conn, source_path, budget=60.0):

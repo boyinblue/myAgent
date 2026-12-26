@@ -29,7 +29,20 @@ CHECK_VERSION = 1            # compare_images 의 방법을 바꾸면 올립니�
 # 실제 사진 192쌍에서 변환만 한 JPG 는 평균 0.4 미만·칸 1 이하, 편집본은 평균 1.9 이상·칸 7 이상이었습니다
 MAX_DIFF = 1.0               # 그림 전체의 평균 차이 (색 보정)
 MAX_LOCAL_DIFF = 4.0         # 가장 많이 다른 칸의 차이 (글자·스티커)
+RESIZED_MAX_DIFF = 3.0       # 크기가 다른 사본끼리의 기준 (photo_diff 와 같은 값)
+RESIZED_MAX_LOCAL_DIFF = 10.0
 CHECK_RETRY = timedelta(minutes=10)   # 원본을 읽지 못한 짝을 다시 비교하기까지
+# 📎 썸네일 우선 비교 — 이미 만들어 둔 대시보드 작은 썸네일(size=s, 320px)로 먼저 비교합니다.
+# 100px 로 줄인 값을 1차로 보고, '같음' 후보만 원래 썸네일 크기(320px)에서 국소 차이를 한 번 더 확인합니다.
+# 두 값 모두 확실할 때만 결과를 저장하고, 경계값이면 원본 12MP 를 읽는 기존 비교로 넘깁니다 (오탐 방지).
+THUMB_COMPARE_SIZE = "s"
+THUMB_COARSE = 100           # 1차 비교 크기 (작은 JPEG 재압축 잡음을 덜어 냄)
+THUMB_GUARD = 320            # 국소 차이 확인 크기 (원래 s 썸네일 크기)
+THUMB_SAME_DIFF = 0.75       # 이 안이면 '확실히 같음' 후보 (원본 기준 1.0 보다 보수적)
+THUMB_SAME_LOCAL = 3.0       # (원본 기준 4.0 보다 보수적)
+THUMB_GUARD_LOCAL = 4.0      # 320px 썸네일에서 이보다 큰 국소 차이가 보이면 원본으로 다시 확인
+THUMB_DIFF_MARGIN = 0.75     # 기준보다 이만큼 크면 '확실히 다름' (원본으로 확인하지 않음)
+THUMB_LOCAL_MARGIN = 3.0
 # 촬영 월 폴더(202506, 2506)와 연도 폴더(2025, 25년도). 그 밖의 폴더는 사람이 이름 붙여 모은 것으로 봅니다
 _DATE_FOLDER = re.compile(r"^(\d{4}|\d{6}|\d{2,4}년도?)$")
 
@@ -62,30 +75,119 @@ def _distance(a, b):
     return min([(h ^ base_b).bit_count() for h in hashes(a)] + [(h ^ base_a).bit_count() for h in hashes(b)])
 
 
-def compare_images(heic_path, jpg_path):
-    """두 원본의 그림 차이 (turn, diff, local_diff). 가로세로 비율이 다르면(자르기) (None, None, None)."""
-    from PIL import Image, ImageChops, ImageOps, ImageStat
+def _load_compare_image(path):
+    """원본을 비교용 크기(긴 변 1000)로 읽습니다 (EXIF 방향 반영)."""
+    from PIL import ImageOps
     import pillow_heif
     pillow_heif.register_heif_opener()
+    with pix.open_image_for_read(path) as img:
+        img.draft("RGB", (1600, 1600))   # JPEG 은 축소 디코딩 (HEIC 은 내장 썸네일이 없으면 원본 디코딩)
+        out = ImageOps.exif_transpose(img).convert("RGB")
+    out.thumbnail((1000, 1000))
+    return out
 
-    def load(path):
-        with pix.open_image_for_read(path) as img:
-            img.draft("RGB", (1600, 1600))   # JPEG 은 축소 디코딩
-            out = ImageOps.exif_transpose(img).convert("RGB")
-        out.thumbnail((1000, 1000))
-        return out
 
-    heic, jpg, best = load(heic_path), load(jpg_path), (None, None, None)
-    base = heic.resize((400, 400))
+def _diff_images(heic, jpg, size=400, grid=25):
+    """이미 메모리에 읽은 두 그림의 차이 (turn, diff, local_diff). 비율이 다르면 (None, None, None)."""
+    from PIL import Image, ImageChops, ImageStat
+    base = heic.resize((size, size))
+    best = (None, None, None)
     for turn in (0, 90, 180, 270):
         turned = jpg.rotate(turn, expand=True)
         if abs(turned.width / turned.height - heic.width / heic.height) > 0.01:
             continue
-        delta = ImageChops.difference(base, turned.resize((400, 400))).convert("L")
+        delta = ImageChops.difference(base, turned.resize((size, size))).convert("L")
         diff = ImageStat.Stat(delta).mean[0]
         if best[1] is None or diff < best[1]:
-            best = (turn, round(diff, 3), float(delta.resize((25, 25), Image.BOX).getextrema()[1]))
+            best = (turn, round(diff, 3), float(delta.resize((grid, grid), Image.BOX).getextrema()[1]))
     return best
+
+
+def compare_images(heic_path, jpg_path):
+    """두 원본의 그림 차이 (turn, diff, local_diff). 가로세로 비율이 다르면(자르기) (None, None, None)."""
+    return _diff_images(_load_compare_image(heic_path), _load_compare_image(jpg_path))
+
+
+def _thumb_for_compare(conn, photo):
+    """이 사진의 비교용 썸네일 경로. 보기 회전·크롭·강조가 있거나 썸네일이 없거나 비율이 맞지 않으면 None."""
+    sha, width, height = photo.get("sha256"), photo.get("width"), photo.get("height")
+    if not sha or not width or not height:
+        return None
+    row = conn.execute("SELECT rotation, crop_json, highlights_json FROM photo_flags WHERE sha256 = ?", (sha,)).fetchone()
+    if row:
+        if (row["rotation"] or 0) % 360:
+            return None
+        if pix.parse_crop(row["crop_json"]) is not None or pix.parse_highlights(row["highlights_json"]):
+            return None
+    path = pix.thumb_path(sha, THUMB_COMPARE_SIZE)
+    try:
+        if not path.is_file():
+            return None
+        from PIL import Image
+        with Image.open(path) as img:
+            tw, th = img.size
+    except Exception:
+        return None
+    if min(tw, th) < THUMB_COARSE:
+        return None
+    # 원본의 가로세로 비율(방향 무관하게 긴 변/짧은 변)과 썸네일 비율이 맞아야 합니다
+    orig = sorted((width, height))
+    thumb = sorted((tw, th))
+    if th <= 0 or orig[0] <= 0:
+        return None
+    if abs(orig[0] / orig[1] - thumb[0] / thumb[1]) > 0.02:
+        return None
+    return path
+
+
+def _compare_limits(heic, jpg):
+    """두 사진에 적용되는 판정 기준 (같은 크기: HEIC·JPG 짝 기준, 크기가 다르면: 줄인 사본 기준)."""
+    hw, hh, jw, jh = heic.get("width") or 0, heic.get("height") or 0, jpg.get("width") or 0, jpg.get("height") or 0
+    if not (hw and hh and jw and jh):
+        return None
+    if sorted((hw, hh)) == sorted((jw, jh)):
+        return MAX_DIFF, MAX_LOCAL_DIFF
+    return RESIZED_MAX_DIFF, RESIZED_MAX_LOCAL_DIFF
+
+
+def compare_images_thumbs(conn, heic, jpg):
+    """썸네일로 먼저 비교합니다. 확실히 같거나 확실히 다를 때만 (turn, diff, local_diff) 를 돌려주고,
+    썸네일이 없거나 규약(회전·크롭·비율)이 다르거나 경계값이면 None → 부르는 쪽이 원본 비교로 폴백합니다."""
+    limits = _compare_limits(heic, jpg)
+    if limits is None:
+        return None
+    hpath, jpath = _thumb_for_compare(conn, heic), _thumb_for_compare(conn, jpg)
+    if hpath is None or jpath is None:
+        return None
+    try:
+        from PIL import Image
+        with Image.open(hpath) as img:
+            h_img = img.convert("RGB")
+        with Image.open(jpath) as img:
+            j_img = img.convert("RGB")
+        coarse = _diff_images(h_img, j_img, THUMB_COARSE)
+        if coarse[1] is None:
+            return None   # 비율이 다르면 원본으로 확인
+        turn, diff, local = coarse
+        if diff <= THUMB_SAME_DIFF and local <= THUMB_SAME_LOCAL:
+            guard = _diff_images(h_img, j_img, THUMB_GUARD)
+            if guard[1] is not None and guard[0] == turn and guard[2] <= THUMB_GUARD_LOCAL:
+                return (turn, diff, local)
+            return None   # 320px 에서 국소 차이가 보이면 원본으로 다시 확인
+        limit_diff, limit_local = limits
+        if diff >= limit_diff + THUMB_DIFF_MARGIN or local >= limit_local + THUMB_LOCAL_MARGIN:
+            return (turn, diff, local)   # 확실히 다름
+        return None
+    except Exception:
+        return None
+
+
+def compare_pair(conn, heic, jpg, heic_path, jpg_path):
+    """썸네일 우선 비교 → 애매하면 원본 비교."""
+    fast = compare_images_thumbs(conn, heic, jpg)
+    if fast is not None:
+        return fast
+    return compare_images(heic_path, jpg_path)
 
 
 def check_pairs(conn, pairs, source_path, budget=3.0):
@@ -101,7 +203,7 @@ def check_pairs(conn, pairs, source_path, budget=3.0):
             if None in paths:
                 error = "원본이 연결되어 있지 않음"
             else:
-                result = compare_images(*paths)
+                result = compare_pair(conn, heic, jpg, *paths)
         except Exception as exc:   # 손상된 사진 하나 때문에 목록 전체가 막히지 않게 합니다
             error = f"{type(exc).__name__}: {exc}"[:200]
         row = (heic["sha256"], jpg["sha256"], CHECK_VERSION, *result, error, pix.now_iso())
