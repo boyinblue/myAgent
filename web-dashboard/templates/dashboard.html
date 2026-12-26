@@ -314,6 +314,10 @@
     .photo-burst-group .photo-badge { display: none; }
     .photo-cell .photo-burst-skip { position: absolute; top: 6px; right: 4px; z-index: 2; font-size: 11px; padding: 2px 6px; border-radius: 10px; border: none; background: rgba(255,255,255,0.9); color: var(--danger); cursor: pointer; }
     .photo-burst-group .photo-cleanup-btn:disabled { opacity: 0.5; cursor: wait; }
+    /* 🔍 무엇이 다른지: 사진 칸 아래 설명 */
+    .photo-diff { font-size: 11.5px; line-height: 1.4; color: var(--text-muted); padding: 4px 4px 0; overflow-wrap: anywhere; }
+    .photo-diff.same { color: var(--success-text); font-weight: 600; }
+    .photo-diff.resized { color: var(--accent); font-weight: 600; }
     .photo-group-extra { font-size: 12px; color: var(--text-muted); margin: 10px 0 6px; }
     .photo-group .photo-cleanup-btn.plain { border-color: var(--text-subtle); color: var(--text); }
     .photo-group .photo-cleanup-btn.plain:hover { background: var(--bg-subtle); }
@@ -10754,6 +10758,7 @@
         results.insertAdjacentHTML('beforeend', data.groups.map(similarGroupHtml).join(''));
         similarView.offset += data.groups.length;
         hasMore = similarView.offset < data.total;
+        pollSimilarDiffs();
       } else if (photoState.mode === 'heic') {
         const data = await readApiJson(await fetch(`/api/photos/heic-pairs?kind=${heicPairs.kind}&page=${photoState.page}&per_page=30`));
         if (photoState.reloadPending) return;
@@ -14631,9 +14636,14 @@
 
   function similarHeadHtml(d) {
     const tab = (view, label) => `<button type="button" class="photo-mode${similarView.view === view ? ' active' : ''}" onclick="setSimilarView('${view}')">${label} ${d.counts[view].toLocaleString()}개</button>`;
-    return `<div class="photo-modes">${tab('all', '전체')}${tab('burst', '🎞 연속으로 찍은 사진')}${tab('other', '🪞 그 밖의 비슷한 사진')}</div>
+    const same = similarView.view === 'same';
+    const order = similarView.view === 'other' ? '큰 묶음부터' : '최근에 찍은 것부터';
+    return `<div class="photo-modes">${tab('all', '전체')}${tab('burst', '🎞 연속으로 찍은 사진')}${tab('other', '🪞 그 밖의 비슷한 사진')}${tab('same', '🟰 그림이 같은 사본')}</div>
+      ${same ? `<p class="photo-cleanup-note">크기와 그림이 모두 같고 파일만 다른 사진입니다. 묶음마다 한 장만 남기면 ${Math.round(d.same_bytes / 1e6).toLocaleString()}MB가 줄어듭니다.
+        좋아요·직접 쓴 설명·촬영 정보가 있는 사진을 먼저 추천합니다. 정리하는 사진에만 있는 설명·태그·폴더는 옮겨지지 않으니 사진 아래 표시를 확인하세요.</p>` : ''}
+      ${same && d.same_pending ? `<p id="similarSamePending" class="photo-cleanup-note" role="status">${similarSameText(d.same_pending)}</p>` : ''}
       <p class="photo-cleanup-note">묶음마다 📌 대표 사진만 남기거나, 🎞 GIF 로 만들거나(연속으로 찍은 묶음만), 🗑 모두 삭제할 수 있습니다. 그대로 둘 사진은 ✕ 제외를 누르세요.
-        정리하거나 삭제한 사진은 휴지통에서 되돌릴 수 있습니다. ${similarView.view === 'other' ? '큰 묶음부터' : '최근에 찍은 것부터'} 보여 줍니다.</p>
+        정리하거나 삭제한 사진은 휴지통에서 되돌릴 수 있습니다. ${order} 보여 줍니다.</p>
       ${d.total ? '' : '<p style="color:var(--text-muted);">해당하는 묶음이 없습니다.</p>'}`;
   }
 
@@ -14642,10 +14652,10 @@
     const frames = g.burst ? g.photos.slice(0, g.frames) : g.photos;
     const extra = g.burst ? g.photos.slice(g.frames) : [];
     photoState.groups.push({ ids: g.photos.map((p) => p.id), keep: g.best_id, count: g.count, burst: g.burst, busy: false,
-      skip: new Set(g.skip), photos: frames });
+      skip: new Set(g.skip), photos: frames, diffs: g.diffs });
     const buttons = (p) => `<button type="button" class="photo-burst-skip" onclick="event.stopPropagation(); toggleSimilarSkip(${gi}, ${p.id})">✕ 제외</button>
       <button type="button" class="photo-keep-btn" onclick="event.stopPropagation(); setSimilarKeep(${gi}, ${p.id})">📌 대표</button>`;
-    const grid = (photos) => `<div class="photo-grid">${photos.map((p) => photoCell(p, g.best_id, buttons(p))).join('')}</div>`;
+    const grid = (photos) => `<div class="photo-grid">${photos.map((p) => `<div>${photoCell(p, g.best_id, buttons(p))}<div class="photo-diff" data-diff="${p.id}"></div></div>`).join('')}</div>`;
     const notes = [g.burst ? `🎞 연속 ${g.frames}장` : `🪞 비슷한 사진 ${g.count}장`];
     if (g.burst) notes.push(g.seconds ? `${g.seconds}초 동안` : '1초 이내');
     if (g.count > g.photos.length) notes.push(`전체 ${g.count}장 중 ${g.photos.length}장 표시`);
@@ -14653,13 +14663,77 @@
     if (!g.burst && g.days > 1) notes.push('⚠ 다른 날 찍은 사진이 섞여 있음');
     const extraNote = extra.length ? `<p class="photo-group-extra">함께 비슷한 사진 ${extra.length}장 — GIF 에는 넣지 않습니다.${
       g.skip.length ? ' 다른 날 찍은 사진은 처음에 제외해 두었습니다.' : ''}</p>${grid(extra)}` : '';
-    setTimeout(() => markSimilarGroup(gi), 0);
-    return `<div class="photo-group photo-burst-group" id="photoGroup${gi}"><h4>${notes.join(' · ')}</h4>
+    setTimeout(() => { markSimilarGroup(gi); showSimilarDiffs(gi); }, 0);
+    return `<div class="photo-group photo-burst-group" id="photoGroup${gi}"><h4>${notes.join(' · ')} · <span class="photo-group-why"></span></h4>
       <div class="photo-group-actions">
         <button type="button" class="photo-cleanup-btn plain" data-act="keep" onclick="cleanupSimilarGroup(${gi})"></button>
         ${g.burst ? `<button type="button" class="photo-cleanup-btn plain" data-act="gif" onclick="openBurstWizard(${gi})"></button>` : ''}
         <button type="button" class="photo-cleanup-btn" data-act="delete" onclick="deleteSimilarGroup(${gi})"></button></div>
       ${grid(frames)}${extraNote}</div>`;
+  }
+
+  // 🔍 묶음 제목과 사진 아래에 무엇이 다른지 적습니다
+  function showSimilarDiffs(gi) {
+    const g = photoState.groups[gi];
+    const el = document.getElementById(`photoGroup${gi}`);
+    if (!g || !el) return;
+    el.querySelectorAll('[data-diff]').forEach((box) => {
+      const d = g.diffs[box.dataset.diff] || { kind: '', text: '' };
+      box.className = `photo-diff ${d.kind}`;
+      box.textContent = (d.kind === 'same' ? '🟰 ' : d.kind === 'resized' ? '📐 ' : '') + d.text;
+    });
+    const list = g.photos.map((p) => g.diffs[p.id]).filter((d) => d && d.kind !== 'base');
+    const count = (kind) => list.filter((d) => d.kind === kind).length;
+    let why = '🔍 그림 비교 중…';
+    if (g.burst) why = count('same') ? `따로 찍은 사진 (그림이 같은 사진 ${count('same')}장 포함)` : '따로 찍은 사진';
+    else if (!list.some((d) => d.pending)) {
+      why = count('same') === list.length ? '🟰 그림이 같은 사본' : count('other') === list.length ? '그림이 서로 다름'
+        : count('other') ? '사본과 다른 사진이 섞여 있음' : '📐 크기만 다른 사본';
+    }
+    el.querySelector('.photo-group-why').textContent = why;
+  }
+
+  function similarSameText(n) { return `🔍 실제 그림을 비교하는 중입니다. 남은 ${Number(n).toLocaleString()}쌍을 비교하면 묶음이 더 나올 수 있습니다.`; }
+
+  // 서버는 요청마다 몇 초씩만 비교하므로 화면에 있는 묶음부터 남은 것이 없을 때까지 이어서 요청합니다
+  async function pollSimilarDiffs() {
+    if (similarView.checking) return;
+    similarView.checking = true;
+    try {
+      while (photoState.mode === 'similar') {
+        const waiting = [];
+        photoState.groups.forEach((g, gi) => {
+          if (g.diffs && document.getElementById(`photoGroup${gi}`)) Object.entries(g.diffs).forEach(([id, d]) => { if (d.pending) waiting.push([gi, d.ref, Number(id)]); });
+        });
+        const box = document.getElementById('similarSamePending');
+        if (!waiting.length && (!box || box.dataset.done)) return;
+        const some = waiting.slice(0, 60);
+        const groups = photoState.groups;
+        const data = await postJson('/api/photos/similar/compare', some.length ? { pairs: some.map((w) => w.slice(1)) } : { same: true });
+        if (photoState.groups !== groups) continue;   // 그동안 목록을 새로 불러왔습니다
+        if (some.length) {
+          some.forEach(([gi, , id]) => {
+            const old = groups[gi].diffs[id];
+            const now = data.diffs[id] || { kind: 'other', text: '사진을 찾을 수 없습니다', pending: false };
+            const prefix = groups[gi].burst ? old.text.slice(0, old.text.indexOf(': ') + 2) : '';   // 'N번째 장과 비교: '
+            groups[gi].diffs[id] = { ...now, text: prefix + now.text };
+          });
+          new Set(some.map((w) => w[0])).forEach(showSimilarDiffs);
+        } else if (data.same_pending) {
+          box.textContent = similarSameText(data.same_pending);
+        } else {
+          box.dataset.done = '1';
+          box.innerHTML = '✅ 그림 비교를 마쳤습니다. <button type="button" onclick="reloadPhotos()">목록 새로고침</button>';
+        }
+        if (!data.done) await new Promise((r) => setTimeout(r, 1500));   // 다른 화면이 비교하는 중입니다
+      }
+    } catch (e) {
+      document.querySelectorAll('.photo-group-why').forEach((el) => { if (el.textContent.includes('비교 중')) el.textContent = '그림을 비교하지 못했습니다. 새로고침해 주세요'; });
+      const box = document.getElementById('similarSamePending');
+      if (box) box.textContent = `그림 비교를 이어 가지 못했습니다. 화면을 새로고침해 주세요. (${e && e.message ? e.message : e})`;
+    } finally {
+      similarView.checking = false;
+    }
   }
 
   function similarPicked(g) { return g.ids.filter((id) => !g.skip.has(id)); }

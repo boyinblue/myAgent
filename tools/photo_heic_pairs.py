@@ -9,7 +9,7 @@
   same  : 이미지도 같음 → JPG 를 정리해도 되는 후보
   check : 편집본이거나 JPG 에만 있는 정보가 있어 사람이 확인해야 함 (reasons 에 이유)
 pHash 는 색 보정이나 작은 글자를 구분하지 못하므로, 실제 그림을 비교하기 전에는 same 으로 보지 않습니다.
-비교는 원본을 읽어 느리므로 check_pairs 가 따로 하고, 결과는 photo_pair_checks 에 남깁니다.
+비교는 원본을 읽어 느리므로 check_pairs 가 따로 하고, 결과는 photo_pair_checks 에 남깁니다 (photo_diff 도 함께 씁니다).
 촬영 정보가 지워진 사진(메신저로 받은 사진 등)은 짝으로 보지 않습니다.
 """
 

@@ -35,6 +35,7 @@ from flask import Blueprint, Response, has_request_context, jsonify, make_respon
 
 import photo_ai
 import photo_burst
+import photo_diff
 import photo_faces as pf
 import photo_heic_pairs as heic_pairs
 import photo_share
@@ -60,6 +61,7 @@ _auth = {"is_authenticated": lambda: False, "is_admin": lambda: False, "sensitiv
 _mount_cache = {}
 _mount_lock = threading.Lock()
 _similar_cache = {}
+_same_pairs_cache = {}   # 그림이 같은지 비교해 볼 쌍 (열쇠는 _similar_cache 와 같음)
 # DB 연결 설정 — busy_timeout 60초: 스캔·AI 분석·얼굴 스캔이 쓰는 동안 잠김 error(500) 대신 잠깐 기다립니다.
 DB_BUSY_TIMEOUT_MS = 60000
 DB_LOCK_RETRIES = 3
@@ -1005,6 +1007,7 @@ def _invalidate_tags_cache():
 def _invalidate_caches():
     """DB 를 바꿈: 비슷한 사진 목록과 필터 숫자·선택지·태그 목록 캐시를 함께 비웁니다."""
     _similar_cache.clear()
+    _same_pairs_cache.clear()
     _invalidate_facets()
     _invalidate_weight_cache()
     _invalidate_tags_cache()
@@ -1534,15 +1537,18 @@ def api_photo_duplicates():
         conn.close()
 
 
-SIMILAR_VIEWS = ("all", "burst", "other")
+SIMILAR_VIEWS = ("all", "burst", "other", "same")
 
 
 @bp.route("/api/photos/similar")
 def api_photo_similar():
     """🪞 비슷한 사진 정리 (관리자): 이어서 찍은 사진과 그 밖의 비슷한 사진 묶음을 겹치지 않게 모아 줍니다.
-    ?view=all|burst|other &offset= &per_page= &max_distance= &max_gap=
+    ?view=all|burst|other|same &offset= &per_page= &max_distance= &max_gap=
     burst 묶음의 photos 는 GIF 장면(frames 장, 촬영 순서대로) 다음에 딸린 비슷한 사진입니다.
-    skip 은 다른 날 찍어 처음에는 빼 두는 사진, best_id 는 추천 대표 사진, counts 는 view 별 묶음 수."""
+    skip 은 다른 날 찍어 처음에는 빼 두는 사진, best_id 는 추천 대표 사진, counts 는 view 별 묶음 수.
+    diffs 는 사진마다 무엇이 다른지 {id: {kind, text, ref, pending}} — pending 은 /similar/compare 가 그림을 비교해 채웁니다.
+    same 은 그림이 같은 사진끼리만 모은 묶음이며 all 의 묶음과 겹칩니다. same_pending 은 아직 비교하지 않은 쌍,
+    same_bytes 는 묶음마다 한 장만 남기면 줄어드는 크기입니다."""
     denied = _require_admin()
     if denied:
         return denied
@@ -1569,9 +1575,15 @@ def api_photo_similar():
             groups = photo_burst.cleanup_groups(conn, max_distance, max_gap, allowed)
             _similar_cache.clear()
             _similar_cache[key] = groups
+        same, same_pending = _same_picture_groups(conn, key)
+        checks = photo_diff.load_checks(conn)
         counts = {"all": len(groups), "burst": sum(g["burst"] for g in groups)}
         counts["other"] = counts["all"] - counts["burst"]
-        if view != "all":
+        counts["same"] = len(same)
+        if view == "same":
+            groups = [{"burst": False, "ids": [p["id"] for p in g], "extra": [], "far": [], "seconds": None, "loose": False,
+                       "days": len({p["taken_at"][:10] for p in g if p["taken_at"]})} for g in same]
+        elif view != "all":
             groups = [g for g in groups if g["burst"] == (view == "burst")]
         if view == "other":
             groups.sort(key=lambda g: len(g["ids"]), reverse=True)   # 큰 묶음부터 (같으면 최근 것부터)
@@ -1583,16 +1595,24 @@ def api_photo_similar():
                 f"""SELECT id, sharpness, clipped_ratio, width, height, {LIKED_SQL} AS liked FROM photos p
                     WHERE id IN ({','.join('?' * len(frames))})""", frames).fetchall()
             # 좋아요한 사진이 있으면 그 안에서 고릅니다
-            pool = [q for q in quality if q["liked"]] or quality
-            best = pool[0]["id"] if len(pool) == 1 else pix.best_in_group(pool)
+            pool = [q for q in quality if q["liked"]] or photo_diff.drop_smaller_copies(conn, quality)
+            info = photo_diff.load(conn, ids)
+            if view == "same":
+                best = photo_diff.best_same([info[i] for i in frames], {q["id"] for q in quality if q["liked"]})
+            else:
+                best = pool[0]["id"] if len(pool) == 1 else pix.best_in_group(pool)
+            best = best if best is not None else pool[0]["id"]
             rows = conn.execute(f"{SUMMARY_SELECT} WHERE p.id IN ({','.join('?' * len(ids))})", ids).fetchall()
             photos = _photo_summaries(conn, rows, True, cfg=cfg)
             photos.sort(key=lambda it: ids.index(it["id"]))
             out.append({"burst": g["burst"], "count": len(g["ids"]) + len(g["extra"]), "frames": len(frames),
                         "seconds": g["seconds"], "loose": g["loose"], "days": g["days"],
                         "skip": [pid for pid in g["far"] if pid in ids],
-                        "best_id": best if best is not None else frames[0], "photos": photos})
+                        "diffs": photo_diff.group_notes(checks, info, frames, ids[len(frames):], best, g["burst"]),
+                        "best_id": best, "photos": photos})
         return jsonify({"total": len(groups), "offset": offset, "per_page": per_page, "groups": out, "counts": counts,
+                        "same_pending": len(same_pending),
+                        "same_bytes": sum(sum(z) - max(z) for z in ([p["size_bytes"] or 0 for p in g] for g in same)),
                         "max_distance": max_distance, "max_gap": max_gap})
     except sqlite3.OperationalError as exc:
         return _db_busy_response(exc)
@@ -1601,6 +1621,59 @@ def api_photo_similar():
 
 
 _heic_check_lock = threading.Lock()   # 원본을 읽는 그림 비교는 한 번에 한 요청만 합니다
+
+
+def _same_picture_groups(conn, key=None):
+    """그림이 같은 사진 묶음과 아직 비교하지 않은 쌍 (지금 볼 수 있는 사진만)."""
+    pairs = _same_pairs_cache.get(key) if key else None
+    if pairs is None:
+        allowed = {r[0] for r in conn.execute(f"SELECT p.id FROM photos p WHERE {_visibility_clause()}")}
+        pairs = photo_diff.same_candidates(conn, allowed)
+        if key:
+            _same_pairs_cache.clear()
+            _same_pairs_cache[key] = pairs
+    return photo_diff.same_groups(photo_diff.load_checks(conn), pairs)
+
+
+@bp.route("/api/photos/similar/compare", methods=["POST"])
+def api_photo_similar_compare():
+    """🔍 비슷한 사진의 실제 그림을 몇 초 동안 비교합니다 (관리자). 화면은 남은 것이 없을 때까지 이어서 부릅니다.
+    {"pairs": [[기준 사진 id, 사진 id], ...]} → {"done", "diffs": {사진 id: {kind, text, ref, pending}}}
+    {"same": true} → 그림이 같은 사본 후보를 비교하고 {"done", "same_pending"}"""
+    denied = _require_admin()
+    if denied:
+        return denied
+    body = request.get_json(silent=True)
+    body = body if isinstance(body, dict) else {}
+    asked = body.get("pairs") or []
+    if not isinstance(asked, list) or len(asked) > 200 or not all(
+            isinstance(p, list) and len(p) == 2 and all(type(i) is int for i in p) for p in asked):
+        return jsonify({"error": "pairs 는 [기준 사진 id, 사진 id] 목록이어야 합니다 (200개까지)"}), 400
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"done": 0, "diffs": {}, "same_pending": 0})
+    try:
+        photos = photo_diff.load(conn, [i for p in asked for i in p])
+        pairs = [(photos[a], photos[b]) for a, b in asked if a in photos and b in photos and a != b]
+        if body.get("same"):
+            todo = _same_picture_groups(conn)[1]
+        else:
+            checks = photo_diff.load_checks(conn)
+            todo = [(a, b) for a, b in pairs if photo_diff.note(checks, a, b)["pending"]]
+        done = 0
+        if todo and _heic_check_lock.acquire(blocking=False):
+            try:
+                done = heic_pairs.check_pairs(conn, [photo_diff.pair_order(a, b) for a, b in todo],
+                                              lambda pid: _source_path(conn, cfg, pid))
+            finally:
+                _heic_check_lock.release()
+        checks = photo_diff.load_checks(conn)
+        return jsonify({"done": done, "diffs": {b["id"]: photo_diff.note(checks, a, b) for a, b in pairs},
+                        "same_pending": len(todo) - done if body.get("same") else None})
+    except sqlite3.OperationalError as exc:
+        return _db_busy_response(exc)
+    finally:
+        conn.close()
 
 
 @bp.route("/api/photos/heic-pairs")

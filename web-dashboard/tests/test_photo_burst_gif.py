@@ -270,7 +270,7 @@ class CleanupGroupsTest(BurstTestCase):
         self.admin()
         a, near, far, b, other = self.scene()
         data = self.get()
-        self.assertEqual((data["total"], data["counts"]), (3, {"all": 3, "burst": 2, "other": 1}))
+        self.assertEqual((data["total"], data["counts"]), (3, {"all": 3, "burst": 2, "other": 1, "same": 0}))
         g = data["groups"][1]
         self.assertEqual(([p["id"] for p in g["photos"]], g["frames"], g["count"], g["skip"]), ([*a, far, near], 2, 4, [far]))
         self.assertIn(g["best_id"], a)                          # 대표는 GIF 장면 가운데서

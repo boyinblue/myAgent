@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""🔍 비슷한 사진끼리 무엇이 다른지 · 🟰 그림이 같은 사본
+
+실행: cd web-dashboard/tests && python3 -m unittest test_photo_diff -v
+"""
+
+import json
+import unittest
+
+from PIL import Image, ImageDraw
+
+import test_photo_burst_gif as base
+import photo_diff  # noqa: E402  (경로는 위 모듈이 넣습니다)
+import photo_heic_pairs as hp  # noqa: E402
+
+NOON = "2026-10-01T12:00:00"
+
+
+class PhotoDiffTest(base.BurstTestCase):
+    def shot(self, taken_at, size=(640, 480), text=None, turn=0, folder=None, **kw):
+        """무늬가 있는 사진. text 를 주면 그림에 글자를 넣은 편집본이 됩니다."""
+        pid = self.add(taken_at, size=size, **kw)
+        path = self.path_of(pid)
+        img = Image.radial_gradient("L").resize((640, 480)).convert("RGB")
+        ImageDraw.Draw(img).rectangle((60, 60, 260, 200), fill=(200, 60, 40))
+        if text:
+            ImageDraw.Draw(img).rectangle((350, 300, 600, 440), fill=(255, 255, 255))
+        img.resize(size if not turn else size[::-1], Image.LANCZOS).rotate(turn, expand=True).save(path, "JPEG", quality=95, comment=str(pid).encode())
+        rel = path.relative_to(self.root).as_posix()
+        if folder:
+            rel = f"Pictures/{folder}/{path.name}"
+            (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+            path.rename(self.root / rel)
+        self.conn.execute("UPDATE photo_files SET rel_path = ?, size_bytes = ? WHERE photo_id = ?",
+                          (rel, (self.root / rel).stat().st_size, pid))
+        self.conn.execute("UPDATE photos SET sha256 = ?, size_bytes = ? WHERE id = ?",
+                          (base.pix.sha256_file(self.root / rel), (self.root / rel).stat().st_size, pid))
+        self.conn.commit()
+        return pid
+
+    def get(self, query=""):
+        return self.call("get", "/api/photos/similar" + query).get_json()
+
+    def compare(self, **body):
+        return self.call("post", "/api/photos/similar/compare", json=body)
+
+    def notes(self, *ids, distance=0):
+        """첫 사진을 기준으로 비교를 마친 뒤의 설명들."""
+        for pid in ids[1:]:
+            self.pair(ids[0], pid, distance)
+        diffs = self.compare(pairs=[[ids[0], pid] for pid in ids[1:]]).get_json()["diffs"]
+        return [(diffs[str(pid)]["kind"], diffs[str(pid)]["text"]) for pid in ids[1:]]
+
+    def setUp(self):
+        super().setUp()
+        self.admin()
+
+    def test_same_picture_tells_what_is_missing(self):
+        a = self.shot(NOON)
+        got = self.notes(a, self.shot(NOON), self.shot(None), self.shot(NOON, folder="돌잔치"), self.shot(NOON, folder="202610"))
+        self.assertEqual(got, [("same", "그림 같음 · 파일 정보만 다름"), ("same", "그림 같음 · 촬영 시각 없음"),
+                               ("same", "그림 같음 · 📁 돌잔치"), ("same", "그림 같음 · 파일 정보만 다름")])
+
+    def test_resized_turned_edited_and_cropped(self):
+        a = self.shot(NOON)
+        got = self.notes(a, self.shot(NOON, size=(480, 360)), self.shot(NOON, size=(480, 640), turn=90),
+                         self.shot(NOON, text="x"), self.shot(NOON, size=(480, 480)))
+        self.assertEqual(got[0], ("resized", "줄인 사본 480×360"))
+        self.assertEqual(got[1], ("same", "그림 같음 · ↻ 방향이 다르게 저장됨"))
+        self.assertEqual(got[2], ("other", "그림이 다름 · 같은 초에 찍음"))
+        self.assertEqual(got[3], ("other", "가로세로 비율이 다름 (잘라 냈거나 다른 사진) · 같은 초에 찍음 · 480×480"))
+
+    def test_gap_texts(self):
+        a = self.shot(NOON)
+        got = self.notes(a, *(self.shot(t, text="x") for t in ("2026-10-01T12:05:00", "2026-10-01T09:00:00", "2026-11-01T12:00:00", None)))
+        self.assertEqual([t.split(" · ")[1] for _, t in got], ["5분 뒤", "3시간 앞", "다른 날 찍음", "촬영 시각 모름"])
+
+    def test_burst_notes_use_subsecond_and_extra_names_its_frame(self):
+        sub = lambda v: json.dumps({"SubsecTimeOriginal": v})
+        a, b = self.shot(NOON, exif=sub("100")), self.shot(NOON, text="x", exif=sub("600"))
+        c = self.shot("2026-10-01T12:00:03", exif=sub("100"))
+        copy = self.shot(NOON, size=(320, 240), exif=sub("100"))
+        self.pair(a, b, 2), self.pair(b, c, 2), self.pair(a, copy, 0)
+        g = self.get()["groups"][0]
+        self.assertEqual([g["diffs"][str(i)]["text"] for i in (a, b, c)], ["첫 장", "+0.5초", "+3.0초"])
+        d = g["diffs"][str(copy)]
+        self.assertEqual((d["text"], d["pending"], d["ref"]), ("1번째 장과 비교: 그림 비교 중… · 같은 시각 · 320×240", True, a))
+        self.assertEqual(self.compare(pairs=[[a, copy]]).get_json()["diffs"][str(copy)]["text"], "줄인 사본 320×240")
+        self.assertEqual(self.get()["groups"][0]["diffs"][str(copy)]["text"], "1번째 장과 비교: 줄인 사본 320×240")
+
+    def test_smaller_copy_is_not_recommended(self):
+        big, small = self.shot(NOON, sharpness=300), self.shot(NOON, size=(320, 240), sharpness=3000)
+        self.pair(big, small, 0)
+        self.assertEqual(self.get()["groups"][0]["best_id"], big)
+        self.conn.execute("INSERT INTO photo_flags (sha256, liked) SELECT sha256, 1 FROM photos WHERE id = ?", (small,))
+        self.conn.commit()
+        self.assertEqual(self.get()["groups"][0]["best_id"], small)   # 좋아요가 먼저
+
+    def test_same_view_lists_only_identical_pictures(self):
+        a, stripped, edited = self.shot(NOON), self.shot(None, sharpness=5000), self.shot(NOON, text="x")
+        small = self.shot(NOON, size=(320, 240))
+        for pid in (stripped, edited, small):
+            self.pair(a, pid, 0)
+        first = self.get("?view=same")
+        self.assertEqual((first["total"], first["same_pending"]), (0, 2))   # 크기가 다른 사본은 후보가 아님
+        self.assertEqual(self.compare(same=True).get_json()["same_pending"], 0)
+        data = self.get("?view=same")
+        g = data["groups"][0]
+        self.assertEqual((data["counts"]["same"], data["same_pending"], g["count"], g["best_id"]), (1, 0, 2, a))
+        self.assertEqual([p["id"] for p in g["photos"]], [a, stripped])
+        self.assertGreater(data["same_bytes"], 0)
+        res = self.call("post", "/api/photos/cleanup/similar", json={"keep_id": a, "remove_ids": [stripped]}).get_json()
+        self.assertEqual(res["skipped"], [])
+        self.assertEqual((res["moved"], self.get("?view=same")["total"]), (1, 0))
+
+    def test_consecutive_shots_are_not_same_candidates(self):
+        sub = lambda v: json.dumps({"SubsecTimeOriginal": v})
+        a, b = self.shot(NOON, exif=sub("100")), self.shot(NOON, exif=sub("400"))
+        c = self.shot("2026-10-01T12:00:02", text="x")
+        self.pair(a, b, 0), self.pair(a, c, 0)
+        self.assertEqual(photo_diff.same_candidates(self.conn, {a, b, c}), [])
+
+    def test_own_text_is_shown_and_preferred(self):
+        a, b = self.shot(NOON), self.shot(None)
+        self.conn.execute("INSERT INTO photo_flags (sha256, note) SELECT sha256, '메모' FROM photos WHERE id = ?", (b,))
+        self.conn.commit()
+        self.assertEqual(self.notes(a, b), [("same", "그림 같음 · 촬영 시각 없음 · ✏️ 직접 쓴 설명·태그 있음")])
+        self.assertEqual(self.get("?view=same")["groups"][0]["best_id"], b)
+
+    def test_unreadable_original_is_reported_once(self):
+        a, b = self.shot(NOON), self.shot(NOON)
+        self.path_of(b).write_bytes(b"broken")
+        kind, text = self.notes(a, b)[0]
+        self.assertEqual((kind, text.split(" · ")[0]), ("other", "원본을 읽지 못해 그림을 비교하지 못함"))
+        self.assertEqual(self.compare(pairs=[[a, b]]).get_json()["done"], 0)
+
+    def test_sensitive_photos_stay_out_of_same_view(self):
+        a, b = self.shot(NOON), self.shot(NOON)
+        self.notes(a, b)
+        self.assertEqual(self.get()["counts"]["same"], 1)
+        self.conn.execute("INSERT INTO photo_flags (sha256, sensitive, updated_at) SELECT sha256, 1, '2026' FROM photos WHERE id = ?", (b,))
+        self.conn.commit()
+        self.assertEqual(self.get()["counts"]["same"], 0)
+
+    def test_compare_is_admin_only_and_checks_input(self):
+        for bad in ([[1]], [["1", 2]], [[True, 2]], "x", [[1, 2]] * 201):
+            self.assertEqual(self.compare(pairs=bad).status_code, 400)
+        self.assertEqual(self.compare(pairs=[[9998, 9999]]).get_json()["diffs"], {})
+        with self.client.session_transaction() as sess:
+            sess.pop("admin_authenticated")
+        self.assertEqual(self.compare(same=True).status_code, 403)
+
+    def test_pair_order_puts_heic_first(self):
+        heic, jpg = {"format": "HEIF", "sha256": "f"}, {"format": "JPEG", "sha256": "a"}
+        self.assertEqual(photo_diff.pair_order(jpg, heic), (heic, jpg))
+        self.assertGreater(photo_diff.RESIZED_DIFF, hp.MAX_DIFF)
+
+
+if __name__ == "__main__":
+    unittest.main()
