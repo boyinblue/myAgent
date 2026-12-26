@@ -269,7 +269,14 @@ final class CleanupModel: ObservableObject {
         case screenshots = "스크린샷"
         case documents = "문서"
         var id: String { rawValue }
-        var isPicker: Bool { self == .screenshots || self == .documents }
+        var icon: String {
+            switch self {
+            case .duplicates: return "square.on.square"
+            case .bursts: return "square.stack.3d.down.right"
+            case .screenshots: return "camera.viewfinder"
+            case .documents: return "doc.text"
+            }
+        }
     }
 
     @Published var segment: Segment = .duplicates
@@ -368,7 +375,7 @@ final class CleanupModel: ObservableObject {
         let hadServerConfig = AppSettings.shared.apiRoutes != nil
         let server = await CleanupAPI.fetchGroups(deviceId: AppSettings.shared.deviceId)
         if server == nil && hadServerConfig {
-            lastError = "서버 분석 결과를 불러오지 못했습니다. 기기에서 찾은 후보만 보여 드려요."
+            lastError = "서버에 연결하지 못했습니다"
         }
         progressText = "사진 보관함을 살펴보는 중…"
         // 사진 보관함 전체 열거·묶음 만들기는 사진이 많으면 오래 걸려 화면을 막으므로 메인 스레드 밖에서 합니다
@@ -952,7 +959,7 @@ final class CleanupModel: ObservableObject {
         let plan = await Task.detached(priority: .userInitiated) { CleanupModel.makeDeletePlan(ids) }.value
         removeFromPickLists(plan.goneIds)
         if plan.lockedCount > 0 {
-            batchError = "\(plan.lockedCount)장은 아이폰이 앱에서 지우지 못하게 막아 둔 사진이라 남겨 두었습니다(컴퓨터에서 동기화한 사진 등)."
+            batchError = "\(plan.lockedCount)장은 앱에서 지울 수 없는 사진입니다"
         }
         guard !plan.deletable.isEmpty else {
             if !plan.goneIds.isEmpty {
@@ -968,11 +975,11 @@ final class CleanupModel: ObservableObject {
             let removed = Set(deletable.map { $0.localIdentifier })
             deletedAssetIds.formUnion(removed)
             removeFromPickLists(removed)
-            batchMessage = "\(deletable.count)장을 최근 삭제된 항목으로 옮겼습니다."
+            batchMessage = "\(deletable.count)장 삭제됨"
             return true
         } catch {
             if (error as? PHPhotosError)?.code == .userCancelled {
-                batchError = "삭제를 취소했습니다. 아이폰이 띄우는 확인 창에서도 ‘삭제’를 눌러야 지워집니다."
+                batchError = "삭제를 취소했습니다"
             } else {
                 let detail = error as NSError
                 batchError = "삭제하지 못했습니다: \(detail.localizedDescription) (\(detail.domain) \(detail.code))"
@@ -1000,15 +1007,15 @@ final class CleanupModel: ObservableObject {
     func confirmation(for group: CleanupGroup) -> CleanupConfirm {
         let count = group.assets.count
         return CleanupConfirm(group: group, title: "\(count - 1)장을 정리할까요?",
-                              message: "대표로 고른 1장만 남기고 나머지 \(count - 1)장을 아이폰 '최근 삭제된 항목'으로 옮깁니다.\n30일 안에 복구할 수 있고, 서버 파일은 그대로 남습니다.",
-                              button: "선택 외 정리")
+                              message: "선택한 1장만 남깁니다.",
+                              button: "삭제")
     }
 
     /// 묶음의 사진을 남기는 것 없이 전부 지우는 확인 창 (`모두 정리`)
     func deleteAllConfirmation(for group: CleanupGroup) -> CleanupConfirm {
         let count = group.assets.count
-        return CleanupConfirm(group: group, title: "이 묶음의 사진 \(count)장을 모두 삭제할까요? (남기는 사진 없음)",
-                              message: "대표로 남기는 사진 없이 사진 \(count)장을 모두 아이폰 '최근 삭제된 항목'으로 옮깁니다.\n30일 안에 복구할 수 있고, 서버 파일은 그대로 남습니다.",
+        return CleanupConfirm(group: group, title: "\(count)장을 모두 삭제할까요?",
+                              message: "남기는 사진이 없습니다.",
                               button: "모두 삭제", removesAll: true)
     }
 
@@ -1026,11 +1033,11 @@ final class CleanupModel: ObservableObject {
         guard !remove.isEmpty else { return }
         workingGroupId = group.id
         lastError = nil
-        message = "정리하는 중…"
+        message = ""
         defer { workingGroupId = nil }
         do {
             try await deleteAssets(remove, in: group)
-            message = "\(remove.count)장을 최근 삭제된 항목으로 옮겼습니다. 서버 파일은 그대로 남아 있어요."
+            message = "\(remove.count)장 삭제됨"
         } catch {
             message = ""
             lastError = "\(error.localizedDescription) — 사진은 지우지 않았습니다."
@@ -1264,7 +1271,7 @@ struct CleanupView: View {
                     permissionContent
                 }
             }
-            .navigationTitle("정리")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -1323,7 +1330,7 @@ struct CleanupView: View {
     private var segmentPicker: some View {
         Picker("구분", selection: $model.segment) {
             ForEach(CleanupModel.Segment.allCases) { segment in
-                Text(segment.rawValue).tag(segment)
+                Image(systemName: segment.icon).accessibilityLabel(segment.rawValue).tag(segment)
             }
         }
         .pickerStyle(.segmented)
@@ -1336,11 +1343,8 @@ struct CleanupView: View {
         List {
             if model.isScanning {
                 Section {
-                    HStack(spacing: 10) {
-                        ProgressView()
-                        Text(model.progressText.isEmpty ? "찾는 중…" : model.progressText)
-                            .foregroundStyle(.secondary)
-                    }
+                    ProgressView().frame(maxWidth: .infinity)
+                        .accessibilityLabel(model.progressText.isEmpty ? "찾는 중" : model.progressText)
                 }
             }
 
@@ -1363,14 +1367,6 @@ struct CleanupView: View {
             } else {
                 duplicatesSection
             }
-
-            Section {
-                Text(model.segment == .bursts
-                     ? "사진을 누르면 대표 사진이 바뀝니다. ‘GIF 만들기’를 누르면 넣을 사진·대표·사진 간격·저장 위치를 단계별로 고를 수 있어요. 정리한 사진은 아이폰의 '최근 삭제된 항목'으로 옮겨져 30일 안에 되돌릴 수 있습니다. 서버에 이미 올라간 파일은 서버에서 지워지지 않습니다."
-                     : "사진을 누르면 대표 사진이 바뀝니다. 정리한 사진은 아이폰의 '최근 삭제된 항목'으로 옮겨져 30일 안에 되돌릴 수 있습니다. 서버에 이미 올라간 파일은 서버에서 지워지지 않습니다.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
         }
         .listStyle(.insetGrouped)
         .refreshable { await model.scan() }
@@ -1380,20 +1376,20 @@ struct CleanupView: View {
         if model.duplicateGroups.isEmpty {
             if !model.isScanning {
                 Section {
-                    emptyRow("정리할 중복·유사 사진이 없어요 🎉")
+                    CleanupEmptyMark()
                 }
             }
         } else {
-            Section("중복·유사 \(model.duplicateGroups.count)묶음") {
+            Section {
                 ForEach(model.duplicateGroups) { group in
                     GroupCard(group: group,
                               keeperId: model.keeper(for: group),
                               isWorking: model.workingGroupId == group.id,
-                              actionTitle: "선택 외 정리",
+                              action: Label("\(group.assets.count - 1)", systemImage: "trash"),
+                              actionName: "선택한 사진만 남기고 \(group.assets.count - 1)장 삭제",
                               onSelect: { model.setKeeper($0, for: group) },
                               onAction: { confirm = model.confirmation(for: group) },
-                              secondaryActionTitle: "모두 정리",
-                              onSecondaryAction: { confirm = model.deleteAllConfirmation(for: group) })
+                              onDeleteAll: { confirm = model.deleteAllConfirmation(for: group) })
                 }
             }
         }
@@ -1403,16 +1399,17 @@ struct CleanupView: View {
         if model.burstGroups.isEmpty {
             if !model.isScanning {
                 Section {
-                    emptyRow("연속으로 찍은 사진이 없어요 🎉")
+                    CleanupEmptyMark()
                 }
             }
         } else {
-            Section("연속 사진 \(model.burstGroups.count)묶음") {
+            Section {
                 ForEach(model.burstGroups) { group in
                     GroupCard(group: group,
                               keeperId: model.keeper(for: group),
                               isWorking: model.workingGroupId == group.id,
-                              actionTitle: "GIF 만들기",
+                              action: Label("GIF", systemImage: "wand.and.stars"),
+                              actionName: "GIF 만들기",
                               onSelect: { model.setKeeper($0, for: group) },
                               onAction: { gifGroup = group })
                 }
@@ -1420,77 +1417,54 @@ struct CleanupView: View {
         }
     }
 
-    private func emptyRow(_ text: String) -> some View {
-        Text(text)
-            .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, alignment: .center)
-            .padding(.vertical, 24)
-    }
-
     @ViewBuilder private var permissionContent: some View {
         if uploader.authorization == .notDetermined {
-            ContentUnavailableView {
-                Label("사진 접근 권한이 필요합니다", systemImage: "photo.on.rectangle")
-            } description: {
-                Text("중복·연속 사진을 찾아 정리하려면 사진 보관함 읽기·쓰기 권한이 필요합니다.")
-            } actions: {
-                Button("사진 접근 허용하기") {
-                    Task {
-                        await uploader.requestAccess()
-                        if uploader.isAuthorized { await model.scan() }
-                    }
+            permissionButton("사진 접근 허용하기") {
+                Task {
+                    await uploader.requestAccess()
+                    if uploader.isAuthorized { await model.scan() }
                 }
-                .buttonStyle(.borderedProminent)
             }
         } else {
-            ContentUnavailableView {
-                Label("사진 접근이 꺼져 있습니다", systemImage: "photo.on.rectangle")
-            } description: {
-                Text("설정 › 개인정보 보호 › 사진에서 myAgent 사진을 '전체 접근'으로 바꿔 주세요.")
-            } actions: {
-                Button("설정 열기") {
-                    if let url = URL(string: UIApplication.openSettingsURLString) {
-                        UIApplication.shared.open(url)
-                    }
-                }
-                .buttonStyle(.borderedProminent)
+            permissionButton("사진 접근 허용하러 가기") {
+                if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
             }
         }
     }
+
+    private func permissionButton(_ name: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) { Image(systemName: "lock.fill").font(.system(size: 44)) }
+            .accessibilityLabel(name)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
 }
 
-/// 묶음 카드 — 썸네일 가로 스트립(눌러서 대표 선택) + 실행 버튼
+/// 정리할 것이 없을 때
+struct CleanupEmptyMark: View {
+    var body: some View {
+        Image(systemName: "checkmark.circle")
+            .font(.system(size: 44))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 24)
+            .accessibilityLabel("정리할 사진 없음")
+    }
+}
+
+/// 묶음 카드 — 썸네일 가로 스트립(눌러서 남길 사진 선택) + 실행 버튼
 private struct GroupCard: View {
     let group: CleanupGroup
     let keeperId: String?
     let isWorking: Bool
-    let actionTitle: String
+    let action: Label<Text, Image>
+    let actionName: String
     let onSelect: (String) -> Void
     let onAction: () -> Void
-    /// 보조 destructive 버튼 (예: 중복·유사 카드의 `모두 정리`) — 없으면 표시하지 않습니다
-    let secondaryActionTitle: String?
-    let onSecondaryAction: (() -> Void)?
-
-    init(group: CleanupGroup, keeperId: String?, isWorking: Bool, actionTitle: String,
-         onSelect: @escaping (String) -> Void, onAction: @escaping () -> Void,
-         secondaryActionTitle: String? = nil, onSecondaryAction: (() -> Void)? = nil) {
-        self.group = group
-        self.keeperId = keeperId
-        self.isWorking = isWorking
-        self.actionTitle = actionTitle
-        self.onSelect = onSelect
-        self.onAction = onAction
-        self.secondaryActionTitle = secondaryActionTitle
-        self.onSecondaryAction = onSecondaryAction
-    }
+    /// 남기는 사진 없이 묶음 전체 삭제 (⋯ 메뉴) — 없으면 표시하지 않습니다
+    var onDeleteAll: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(group.title).font(.subheadline).fontWeight(.semibold)
-                Spacer()
-                Text(group.source).font(.caption).foregroundStyle(.secondary)
-            }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 4) {
                     ForEach(group.assets, id: \.localIdentifier) { asset in
@@ -1503,41 +1477,31 @@ private struct GroupCard: View {
                     }
                 }
             }
-            if !group.subtitle.isEmpty {
-                Text(group.subtitle).font(.caption).foregroundStyle(.secondary)
-            }
-            Button(role: .destructive) {
-                onAction()
-            } label: {
-                if isWorking {
-                    HStack(spacing: 6) {
-                        ProgressView()
-                        Text("처리 중…")
+            HStack {
+                Text(group.title).font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                if let onDeleteAll {
+                    Menu {
+                        Button(role: .destructive, action: onDeleteAll) { Label("모두 삭제", systemImage: "trash") }
+                    } label: {
+                        Image(systemName: "ellipsis").frame(width: 36, height: 32).contentShape(Rectangle())
                     }
-                } else {
-                    Label(actionTitle, systemImage: "wand.and.stars")
+                    .accessibilityLabel("더 보기")
                 }
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(isWorking)
-            if let secondaryActionTitle, let onSecondaryAction {
-                // 메인 버튼과 구분되는 보조 destructive 버튼 — 남기는 사진 없이 묶음 전체를 지웁니다
-                Button(role: .destructive) {
-                    onSecondaryAction()
-                } label: {
-                    Label(secondaryActionTitle, systemImage: "trash")
+                Button(action: onAction) {
+                    if isWorking { ProgressView() } else { action }
                 }
                 .buttonStyle(.bordered)
-                .tint(.red)
-                .font(.subheadline)
-                .disabled(isWorking)
+                .tint(onDeleteAll == nil ? Color.accentColor : Color.red)
+                .accessibilityLabel(actionName)
             }
+            .disabled(isWorking)
         }
         .padding(.vertical, 4)
     }
 }
 
-/// 작은 사진 한 장 (대표 선택하면 테두리와 '대표' 표시)
+/// 작은 사진 한 장 (대표 선택하면 테두리와 ✓ 표시)
 private struct CleanupThumb: View {
     let asset: PHAsset
     let selected: Bool
@@ -1562,12 +1526,9 @@ private struct CleanupThumb: View {
                     Spacer()
                     HStack {
                         Spacer()
-                        Text("대표")
-                            .font(.caption2.bold())
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(Color.accentColor, in: Capsule())
+                        Image(systemName: "checkmark.circle.fill")
+                            .symbolRenderingMode(.palette)
+                            .foregroundStyle(.white, Color.accentColor)
                             .padding(4)
                     }
                 }
@@ -1581,6 +1542,6 @@ private struct CleanupThumb: View {
             for await next in AssetImages.thumbnails(of: asset, pixels: 216) { image = next }
         }
         .accessibilityElement()
-        .accessibilityLabel(selected ? "대표 사진" : "사진")
+        .accessibilityLabel(selected ? "남길 사진" : "사진")
     }
 }

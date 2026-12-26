@@ -1,10 +1,12 @@
 import Photos
 import SwiftUI
+import UIKit
 
 /// 서버에서 정리(삭제)한 사진을 아이폰에서도 정리합니다.
 ///
-/// 서버(GET /api/phone/deleted)가 이 기기가 올린 사진 중 정리한 것을 알려 주면 보관함에 남아 있는 것만 보여 주고,
-/// 사용자가 휴지통 버튼을 누른 뒤 iOS 확인 창에서 승인해야 지웁니다 ('최근 삭제된 항목'에서 30일 동안 복구 가능).
+/// 앱을 열면 서버(GET /api/phone/deleted)가 알려 준 것 중 보관함에 남아 있는 사진을 바로 지웁니다.
+/// iOS 확인 창에서 승인해야 지워지고 '최근 삭제된 항목'에서 30일 동안 복구할 수 있습니다.
+/// 아이폰에만 남은 사본과 사용자가 남기기로 고른 사진은 자동으로 지우지 않습니다 (왼쪽 위 🗑 에서 직접).
 @MainActor
 final class DeletionSync: ObservableObject {
     static let shared = DeletionSync()
@@ -35,7 +37,47 @@ final class DeletionSync: ObservableObject {
     /// 기본으로 고르지 않는 사진 중 직접 고른 것
     @Published private var chosen = Set<String>()
 
+    /// 지운 사진 수 — 앱 상단 알림. ✕ 를 누르면 nil
+    @Published var deletedCount: Int?
+    /// 🗑 화면에서 직접 고르는 중이면 자동으로 지우지 않습니다
+    var reviewing = false
+    private var syncing = false
+    /// 이번 실행에서 확인 창을 취소한 사진 — 앱으로 돌아올 때마다 다시 묻지 않습니다 (앱을 새로 켜면 다시 물음)
+    private var declined = Set<String>()
+
     private init() {}
+
+    /// 앱이 열릴 때: 서버 목록을 받아 정리할 사진이 있으면 바로 iOS 확인 창을 띄웁니다. 목록을 못 받으면 아무것도 하지 않습니다.
+    func syncOnOpen() async {
+        guard !syncing, !busy, Uploader.shared.isAuthorized, AppSettings.shared.apiRoutes != nil else { return }
+        syncing = true
+        defer { syncing = false }
+        guard let fresh = try? await load(), !busy else { return }
+        items = fresh
+        // 목록을 받는 사이 녹음을 시작했거나 앱을 벗어났으면 방해하지 않고 다음에 열 때 합니다
+        guard !reviewing, !VoiceRecorder.shared.isRecording,
+              UIApplication.shared.applicationState == .active else { return }
+        let targets = fresh.filter { isSelected($0) && !declined.contains($0.id) }
+        guard !targets.isEmpty else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            try await delete(targets)
+        } catch {
+            declined.formUnion(targets.map(\.id))
+        }
+    }
+
+    private func delete(_ targets: [Item]) async throws {
+        let assets = targets.map(\.asset)
+        try await PHPhotoLibrary.shared().performChanges {
+            PHAssetChangeRequest.deleteAssets(assets as NSArray)
+        }
+        let removed = Set(targets.map(\.id))
+        items.removeAll { removed.contains($0.id) }
+        chosen.subtract(removed)
+        deletedCount = (deletedCount ?? 0) + removed.count
+    }
 
     func isSelected(_ item: Item) -> Bool {
         item.onlyCopyOnPhone ? chosen.contains(item.id) : !keep.contains(item.id)
@@ -70,14 +112,9 @@ final class DeletionSync: ObservableObject {
         let wanted = Set(items.filter { isSelected($0) }.map(\.id))
         do {
             items = try await load()
-            let targets = items.filter { wanted.contains($0.id) && isSelected($0) }.map(\.asset)
+            let targets = items.filter { wanted.contains($0.id) && isSelected($0) }
             guard !targets.isEmpty else { return }
-            try await PHPhotoLibrary.shared().performChanges {
-                PHAssetChangeRequest.deleteAssets(targets as NSArray)
-            }
-            let removed = Set(targets.map(\.localIdentifier))
-            items.removeAll { removed.contains($0.id) }
-            chosen.subtract(removed)
+            try await delete(targets)
         } catch {
             failed = (error as? PHPhotosError)?.code != .userCancelled
         }
@@ -133,7 +170,10 @@ struct ServerDeletedView: View {
                 }
             }
         }
+        .onAppear { deletion.reviewing = true }
+        .onDisappear { deletion.reviewing = false }
         .onChange(of: deletion.items.isEmpty) { _, empty in if empty { dismiss() } }
+        .onChange(of: deletion.deletedCount) { _, count in if count != nil { dismiss() } }   // 결과 알림이 보이게
     }
 
     @ViewBuilder private func section(_ title: String, _ items: [DeletionSync.Item]) -> some View {
