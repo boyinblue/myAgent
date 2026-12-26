@@ -5,7 +5,7 @@ name: iOS 사진 앱 빌드 (서명 없는 IPA)
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, feat/ios-albums-delete-sync]   # 임시: 이 커밋은 main 에 넣지 않습니다
     paths:
       - "ios-photo-uploader/**"
       - ".github/workflows/ios-build.yml"
