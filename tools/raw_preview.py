@@ -34,7 +34,7 @@ from pathlib import Path
 
 # 기존 photo_index.py 의 RAW 확장자 목록에 Canon CR3 를 더했습니다.
 RAW_EXTENSIONS = frozenset({".dng", ".cr2", ".cr3", ".nef", ".arw", ".orf", ".rw2"})
-JPEG_PAIR_EXTENSIONS = (".jpg", ".jpeg")
+JPEG_PAIR_EXTENSIONS = (".jpg", ".jpeg", ".jfif")
 
 # TIFF 계열 매직: 42=TIFF/DNG/CR2/NEF/ARW, 0x4F52·0x5352=Olympus ORF(IIRO/IIRS), 0x55=Panasonic RW2(IIU)
 _TIFF_MAGICS = frozenset({42, 0x4F52, 0x5352, 0x55})
@@ -56,15 +56,15 @@ def is_raw_path(path) -> bool:
 # ---------------------------------------------------------------- 짝 JPG 찾기/생성
 
 def find_paired_jpeg(raw_path):
-    """RAW 와 같은 폴더의 같은 이름(대소문자 무시) .jpg/.jpeg 를 돌려줍니다. 없으면 None.
+    """RAW 와 같은 폴더의 같은 이름(대소문자 무시) .jpg/.jpeg/.jfif 를 돌려줍니다. 없으면 None.
 
-    .jpg 를 .jpeg 보다, 소문자 .jpg 를 먼저 고릅니다 (결정적 순서).
+    .jpg → .jpeg → .jfif 순으로, 소문자 .jpg 를 먼저 고릅니다 (결정적 순서).
     """
     raw_path = Path(raw_path)
     folder = raw_path.parent
     stem = raw_path.stem.lower()
     # 빠른 경로: 흔한 대소문자 조합을 먼저 확인
-    for ext in (".jpg", ".JPG", ".jpeg", ".JPEG", ".Jpg", ".Jpeg"):
+    for ext in (".jpg", ".JPG", ".jpeg", ".JPEG", ".Jpg", ".Jpeg", ".jfif", ".JFIF", ".Jfif"):
         cand = folder / (raw_path.stem + ext)
         try:
             if cand.is_file() and cand.name != raw_path.name:
@@ -88,14 +88,14 @@ def find_paired_jpeg(raw_path):
         return None
     if not matches:
         return None
-    matches.sort(key=lambda p: (p.suffix != ".jpg", p.suffix != ".jpeg", p.name))
+    matches.sort(key=lambda p: (p.suffix != ".jpg", p.suffix != ".jpeg", p.suffix != ".jfif", p.name))
     return matches[0]
 
 
 def ensure_paired_jpeg(raw_path, *, with_exif=True):
     """RAW 의 짝 JPG 경로를 돌려주고, 없으면 내장 미리보기로 `{stem}.jpg` 를 만듭니다.
 
-    - 이미 같은 이름의 .jpg/.jpeg 가 있으면 그대로 두고(덮어쓰지 않음) 그 경로를 돌려줍니다.
+    - 이미 같은 이름의 .jpg/.jpeg/.jfif 가 있으면 그대로 두고(덮어쓰지 않음) 그 경로를 돌려줍니다.
     - 원본 RAW 는 읽기만 합니다.
     - 실패하면 RawPreviewError(미리보기를 찾지 못함) 또는 OSError(쓰기 실패)를 냅니다.
     """

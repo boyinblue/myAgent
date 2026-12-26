@@ -191,7 +191,7 @@ def scan_running():
 
 
 DEFAULT_EXTENSIONS = [
-    ".jpg", ".jpeg", ".png", ".heic", ".heif", ".gif", ".webp", ".bmp", ".tif", ".tiff",
+    ".jpg", ".jpeg", ".jfif", ".png", ".heic", ".heif", ".gif", ".webp", ".bmp", ".tif", ".tiff",
     ".dng", ".cr2", ".cr3", ".nef", ".arw", ".orf", ".rw2",
     ".mp4", ".mov", ".m4v", ".3gp", ".avi", ".mkv", ".mts", ".m2ts", ".wmv", ".mpg", ".mpeg", ".webm",
 ]
@@ -1774,7 +1774,7 @@ def _name_datetime(name, now=None):
 #   WebP : EXIF 청크가 이미 있을 때만 그 내용을 바꿈 (없는 파일에 새로 넣으려면 구조를 크게 고쳐야 해 건너뜀)
 #   그 밖(HEIC·TIFF·RAW·GIF 등): 건너뛰고 사유를 알립니다
 # 기존 EXIF(제조사·회전·GPS·MakerNote·썸네일)는 값 그대로 옮기고 위치(오프셋)만 다시 계산합니다.
-EXIF_DATE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+EXIF_DATE_EXTENSIONS = {".jpg", ".jpeg", ".jfif", ".png", ".webp"}
 EXIF_DATE_FORMAT = "%Y:%m:%d %H:%M:%S"
 TIFF_TYPE_SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4}
 TAG_IFD_EXIF, TAG_IFD_GPS, TAG_IFD_INTEROP = 0x8769, 0x8825, 0xA005

@@ -46,7 +46,7 @@ except Exception:   # noqa: BLE001 — Pillow 가 없어도 앱은 안내 문구
     ImageTk = None
     IMAGETK_AVAILABLE = False
 
-APP_TITLE = window_title()   # 'MyAgent 사진 업로더 v1.1.11' — 창 제목과 헤더에 함께 표시
+APP_TITLE = window_title()   # 'MyAgent 사진 업로더 v1.1.12' — 창 제목과 헤더에 함께 표시
 COLOR_OK = "#15803d"
 COLOR_ERR = "#dc2626"
 COLOR_MUTED = "#6b7280"

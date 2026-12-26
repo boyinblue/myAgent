@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 # myAgent 사진 인덱서(scanner.MEDIA_EXTENSIONS)와 같은 구분
-IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff"})
+IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".jfif", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff"})
 HEIF_EXTENSIONS = frozenset({".heic", ".heif"})
 VIDEO_EXTENSIONS = frozenset({
     ".mp4", ".mov", ".m4v", ".3gp", ".avi", ".mkv", ".mts", ".m2ts", ".wmv", ".mpg", ".mpeg", ".webm",

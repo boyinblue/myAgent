@@ -69,7 +69,7 @@ DB_BUSY_TIMEOUT_MS = 60000
 DB_CONNECT_TIMEOUT = 60.0
 BATCH_COMMIT = 10
 JOB_LOCK_PATH = PROJECT_ROOT / ".runtime" / "post_day_links.lock"
-IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".bmp"}
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".jfif", ".png", ".gif", ".webp", ".heic", ".bmp"}
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 SCHEMA = """

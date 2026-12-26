@@ -55,7 +55,7 @@ BOARDS = {
     "images": ("Images", True, "pictures2"),
     "etc": ("Memo(Long)", True, "bbs"),
 }
-IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".png": "image/png"}
+IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".jfif": "image/jpeg", ".gif": "image/gif", ".png": "image/png"}
 # 2005년 실행 파일은 안전을 확인할 수 없어 관리자만 내려받습니다
 RISKY_SUFFIXES = {".exe", ".scr", ".bat", ".com", ".zip", ".bin"}
 

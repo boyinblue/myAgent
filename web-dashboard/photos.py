@@ -2462,7 +2462,9 @@ def _download_content_disposition(filename):
 
 
 def _download_mimetype(src, row):
-    mime = PLAYABLE_VIDEO.get(src.suffix.lower())
+    # mimetypes 가 모르는 JPEG 확장자(.jfif) — 인덱스의 mime_type 이 비어 있어도 image/jpeg 로 보냅니다
+    ext = src.suffix.lower()
+    mime = PLAYABLE_VIDEO.get(ext) or (ext == ".jfif" and "image/jpeg")
     if mime:
         return mime
     return mimetypes.guess_type(src.name)[0] or row["mime_type"] or "application/octet-stream"
