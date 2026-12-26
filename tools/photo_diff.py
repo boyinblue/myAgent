@@ -221,6 +221,11 @@ def same_candidates(conn, allowed_ids):
         if a["time"] and a["time"] == b["time"] and None not in (a["subsec"], b["subsec"]) and a["subsec"] != b["subsec"]:
             continue   # 1초 안에 이어 찍은 다른 컷
         pairs.append((a, b))
+    # 📎 HEIC·JPG 짝 화면에서 '확인 필요'(보기 회전·JPG 에만 있는 정보 등)로 보는 짝은
+    # 여기서 '그림 같음 → 정리 추천'으로 반대로 보여 주지 않습니다 (두 화면 판정 통일).
+    if any((a["format"] == "HEIF") != (b["format"] == "HEIF") for a, b in pairs):
+        blocked = heic_pairs.check_pair_keys(conn)
+        pairs = [(a, b) for a, b in pairs if frozenset((a["id"], b["id"])) not in blocked]
     return pairs
 
 

@@ -615,6 +615,7 @@ PHOTO_HISTORY_LABELS = {
     "voice_transcribed": ("음성 메모 텍스트 변환", "📝"),
     "voice_deleted": ("음성 메모 삭제", "🗑"),
     "gif_created": ("연속 사진 GIF", "🎞"),
+    "duplicate_cleanup": ("중복 사본 정리", "♻️"),
 }
 
 
@@ -5527,7 +5528,8 @@ def _find_source(conn, roots, photo_id):
 
 def find_same_copies_after_scan(conn, cfg):
     """새로 들어온 사진 가운데 크기와 그림이 같고 파일만 다른 사본을 찾아 기록합니다. 사진은 옮기지 않습니다.
-    실패해도 스캔은 성공으로 둡니다 (다음 스캔에서 다시 합니다)."""
+    실패해도 스캔은 성공으로 둡니다 (다음 스캔에서 다시 합니다).
+    이어서 config.json photo_index.auto_dedupe 가 켜져 있으면 자동 중복 정리(HEIC·JPG / 크기 다른 사본)를 돌립니다."""
     try:
         import photo_diff
         roots = _connected_roots(cfg)
@@ -5537,6 +5539,15 @@ def find_same_copies_after_scan(conn, cfg):
                   + (f", {left}쌍은 다음 스캔에서" if left else ""), flush=True)
     except Exception as exc:
         print(f"[!] 그림이 같은 사본을 찾지 못했습니다: {type(exc).__name__}: {exc}", flush=True)
+    try:
+        import photo_auto_dedupe
+        summary = photo_auto_dedupe.after_scan(conn, cfg)
+        if summary is not None:
+            print(f"[i] 자동 중복 정리: 자동 대상 {summary['auto']}건 중 {summary['moved']}장 휴지통, "
+                  f"확인 필요 {summary['conflict']}건(알림 {summary['conflict_logged']}), "
+                  f"비교 대기 {summary['pending']}쌍 · 비교 {summary['compared']}쌍", flush=True)
+    except Exception as exc:
+        print(f"[!] 자동 중복 정리를 하지 못했습니다: {type(exc).__name__}: {exc}", flush=True)
 
 
 def _backfill(conn, cfg, limit, where, label, compute):

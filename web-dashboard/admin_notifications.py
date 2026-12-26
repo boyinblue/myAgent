@@ -9,6 +9,7 @@
   - 디스크 경고 (office 디스크 캐시가 최근 것이 있을 때만 — 연결 끊김·용량 부족)
   - 백업 실패·지연 (drive_backup / disk_backup 상태 파일이 있을 때만)
   - 사진 스캔이 새로 찾은, 그림이 같은 사본 (photo_auto_log: same_copy_found · 정리하면 사라짐)
+  - 자동 중복 정리가 충돌·애매함으로 보류한 쌍 (photo_auto_log: auto_dedupe_conflict · 정리하면 사라짐)
 
 각 항목: {id, level(info|warning|critical), icon, title, detail, target:{tab, card}, sticky, created_at, ts_text}
 프론트(admin_notifications.js)는 id 기준으로 이미 닫은 알림을 기억하고 새 알림만 토스트로 띄웁니다.
@@ -221,6 +222,34 @@ def _same_copy_notifications(now):
     )]
 
 
+def _auto_dedupe_conflict_notifications(now):
+    """자동 중복 정리가 충돌·애매함으로 보류한 쌍 — 직접 확인하도록 알립니다 (무시·해소하면 사라짐)."""
+    import photo_auto_dedupe
+    import photos
+    conn, _ = photos._db()
+    if conn is None:
+        return []
+    try:
+        info = photo_auto_dedupe.open_conflicts(conn, datetime.fromtimestamp(now, timezone.utc))
+    finally:
+        conn.close()
+    if not info["count"]:
+        return []
+    parts = []
+    if info["heic"]:
+        parts.append(f"HEIC·JPG {info['heic']}건")
+    if info["other"]:
+        parts.append(f"크기 다른 사본 {info['other']}건")
+    target = {"tab": "settings", "card": "settingsCardPhotoCleanup"}
+    target["open"] = "openHeicPairsCheckView" if info["heic"] else "openSimilarListView"
+    return [_noti(
+        f"auto-dedupe-conflict:{info['last_id']}", "info", "♻️",
+        f"자동 중복 정리 보류 {info['count']}건 — 직접 확인 필요",
+        " · ".join(parts) + " · 충돌이 있어 자동으로 옮기지 않았습니다",
+        target=target, sticky=True, created_at=now,
+    )]
+
+
 _SOURCES = (
     _scan_block_notifications,
     _locked_account_notifications,
@@ -229,6 +258,7 @@ _SOURCES = (
     _disk_notifications,
     _backup_notifications,
     _same_copy_notifications,
+    _auto_dedupe_conflict_notifications,
 )
 
 

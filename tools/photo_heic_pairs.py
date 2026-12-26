@@ -244,6 +244,13 @@ def find_pairs(conn, allowed_sql="1"):
     return sorted(groups.values(), key=lambda g: (g["heic"]["taken_at"], g["heic"]["id"]), reverse=True)
 
 
+def check_pair_keys(conn, allowed_sql="1"):
+    """HEIC·JPG 짝 화면에서 '확인 필요(check)' 로 보는 짝 (frozenset((heic_id, jpg_id)) 집합).
+    비슷한 사진 정리의 '그림이 같은 사본' 판정이 이 짝들을 '그림 같음' 으로 반대로 추천하지 않게 할 때 씁니다."""
+    return {frozenset((g["heic"]["id"], j["id"])) for g in find_pairs(conn, allowed_sql)
+            for j in g["jpgs"] if j["kind"] == "check"}
+
+
 def carry_over(conn, heic, jpg, actor=None):
     """JPG 에 직접 붙인 정보(설명·제목·좋아요·비추천·민감·숨김·태그·링크) 중 HEIC 에 없는 것만 HEIC 로 복사합니다.
     HEIC 에 이미 있는 값은 바꾸지 않습니다. 커밋은 부르는 쪽에서 합니다. 복사한 항목 이름 목록을 돌려줍니다."""

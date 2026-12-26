@@ -3406,7 +3406,9 @@ def api_cleanup_duplicates():
 def api_cleanup_similar():
     """비슷한 사진 정리. body: {keep_id, remove_ids: [...], max_distance?, max_gap?}
     남길 사진의 원본이 연결된 매체에 있어야 하고, 지울 사진은 모두 남길 사진과 비슷하거나 이어서 찍은 사진이어야 합니다.
-    지울 사진은 연결된 모든 매체의 파일을 옮깁니다."""
+    지울 사진은 연결된 모든 매체의 파일을 옮깁니다.
+    지울 사진이 남길 사진의 HEIC·JPG 짝(photo_heic_pairs)이면 HEIC·JPG 짝 정리와 같은 규칙을 씁니다 —
+    남길 HEIC 의 SHA-256 을 다시 확인한 것만 옮기고, 사본에만 있는 정보는 carry_over 로 HEIC 에 옮깁니다."""
     denied = _require_admin()
     if denied:
         return denied
@@ -3430,12 +3432,64 @@ def api_cleanup_similar():
             return jsonify({"error": f"남길 사진과 비슷한 묶음이 아닌 사진이 있습니다: {outside[:5]}"}), 400
         keep_path = conn.execute("SELECT rel_path FROM photo_files WHERE photo_id = ? AND missing = 0 LIMIT 1",
                                  (keep_id,)).fetchone()
-        file_ids = [r[0] for r in conn.execute(
-            f"SELECT id FROM photo_files WHERE missing = 0 AND photo_id IN ({','.join('?' * len(remove_ids))})",
-            remove_ids)]
-        kept = {pid: (keep_id, keep_path[0] if keep_path else None) for pid in remove_ids}
-        batch = pix.new_batch("similar")
-        return _cleanup_result(pix.trash_files(conn, cfg, file_ids, "similar", batch, kept), batch)
+        keep_rel = keep_path[0] if keep_path else None
+        # HEIC·JPG 짝(같은 순간의 HEIC↔JPG)인 지울 사진은 따로 모아 HEIC·JPG 짝 정리와 같은 안전 규칙을 거칩니다
+        #  (남길 사진의 SHA-256 재확인 + 사본에만 있는 정보 carry_over). HEIC 이 섞인 경우에만 짝을 찾습니다.
+        heic_map = {}   # 지울 사진 id -> (남길 쪽, 지울 쪽) — carry_over(남길, 지울) 순서
+        all_ids = [keep_id, *remove_ids]
+        fmt = {r[0]: r[1] for r in conn.execute(
+            f"SELECT id, format FROM photos WHERE id IN ({','.join('?' * len(all_ids))})", all_ids)}
+        if any(f == "HEIF" for f in fmt.values()):
+            for g in heic_pairs.find_pairs(conn, "1"):
+                if g["heic"]["id"] == keep_id:
+                    for j in g["jpgs"]:
+                        if j["id"] in remove_ids:
+                            heic_map[j["id"]] = (g["heic"], j)
+                else:
+                    for j in g["jpgs"]:
+                        if j["id"] == keep_id and g["heic"]["id"] in remove_ids:
+                            heic_map[g["heic"]["id"]] = (j, g["heic"])
+        heic_remove = [i for i in remove_ids if i in heic_map]
+        other_remove = [i for i in remove_ids if i not in heic_map]
+        moved, skipped, batches = 0, [], []
+        if heic_remove:
+            source = _source_path(conn, cfg, keep_id)
+            need_sha = heic_map[heic_remove[0]][0].get("sha256")
+            try:
+                intact = source is not None and need_sha is not None and pix.sha256_file(source) == need_sha
+            except OSError:
+                intact = False
+            if not intact:
+                skipped += [(heic_map[i][1]["paths"][0] if heic_map[i][1].get("paths") else str(i),
+                             "남길 HEIC·JPG 짝 사진의 원본을 확인할 수 없음") for i in heic_remove]
+                heic_remove = []
+        if heic_remove:
+            file_ids = [r[0] for r in conn.execute(
+                f"SELECT id FROM photo_files WHERE missing = 0 AND photo_id IN ({','.join('?' * len(heic_remove))})",
+                heic_remove)]
+            kept = {pid: (keep_id, keep_rel) for pid in heic_remove}
+            batch = pix.new_batch("heic")
+            res = pix.trash_files(conn, cfg, file_ids, "heic", batch, kept)
+            moved, skipped, batches = moved + res["moved"], skipped + res["skipped"], batches + [batch]
+            done_ids = [r[0] for r in conn.execute("SELECT DISTINCT photo_id FROM photo_trash WHERE batch = ?", (batch,))]
+
+            def carry():
+                for pid in done_ids:
+                    heic_pairs.carry_over(conn, *heic_map[pid], actor="관리자")
+
+            if done_ids:
+                pix.with_db_retry(conn, carry, immediate=True, commit=True)
+        if other_remove:
+            file_ids = [r[0] for r in conn.execute(
+                f"SELECT id FROM photo_files WHERE missing = 0 AND photo_id IN ({','.join('?' * len(other_remove))})",
+                other_remove)]
+            kept = {pid: (keep_id, keep_rel) for pid in other_remove}
+            batch = pix.new_batch("similar")
+            res = pix.trash_files(conn, cfg, file_ids, "similar", batch, kept)
+            moved, skipped, batches = moved + res["moved"], skipped + res["skipped"], batches + [batch]
+        _invalidate_caches()
+        return jsonify({"success": True, "batch": batches[-1] if batches else None, "batches": batches,
+                        "moved": moved, "skipped": [{"path": p, "reason": r} for p, r in skipped]})
     finally:
         conn.close()
 
@@ -4470,6 +4524,7 @@ AUTO_LOG_LABELS = {"exif_fill": "📅 EXIF 날짜", "auto_unmark_sensitive": "�
                    "auto_mark_sensitive": "🔒 AI 민감 지정", "old_mark_hidden": "🙈 오래된 사진 숨김 지정",
                    "old_mark_sensitive": "🔒 (예전) 오래된 사진 민감 지정",
                    "same_copy_found": "🟰 그림 같은 사본", "missing_delete": "🗑 누락 삭제", "restore_sensitive": "🔒 자동 해제 복구",
+                   "auto_dedupe_done": "♻️ 자동 중복 정리", "auto_dedupe_conflict": "♻️ 자동 정리 보류(확인 필요)",
                    "manual_approve_unmark_sensitive": "🔓 승인 민감 해제",
                    "auto_hide_folder_rule": "🙈 폴더 규칙 숨김",
                    "auto_low_priority_folder_rule": "⬇ 폴더 규칙 우선순위 낮춤",

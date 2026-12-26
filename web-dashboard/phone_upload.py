@@ -736,14 +736,52 @@ def sha_status(conn, digest):
     return None
 
 
-def store_uploaded_file(tmp, *, digest, size, file_name, created, root, sub, target_root, overflowed):
+def _same_uploaded_content(path, digest, size):
+    """이 경로의 파일이 방금 받은 내용과 같은지 (크기·SHA-256). 읽을 수 없으면 False."""
+    try:
+        if not path.is_file() or path.stat().st_size != size:
+            return False
+        return pix.sha256_file(path) == digest
+    except OSError:
+        return False
+
+
+def _staged_already_registered(staging_path):
+    """보조 드라이브에 같은 경로로 이미 '이동 대기(staged)' 기록이 있는지."""
+    try:
+        items = storage_overflow._read_store().get("items") or []
+    except Exception:   # noqa: BLE001 — 기록 파일을 못 읽으면 새로 기록하는 쪽이 안전합니다
+        return False
+    return any(it.get("status") == "staged" and it.get("staging_path") == str(staging_path) for it in items)
+
+
+def store_uploaded_file(tmp, *, digest, size, file_name, created, root, sub, target_root, overflowed,
+                        absorb_existing=True):
     """임시 파일(tmp)을 사진 저장 규칙(<root_dir>/<YY>년도/<YYYYMM>/, 촬영 시각 기준)에 맞게 옮기고
     (저장 경로, 매체 기준 상대 경로)를 돌려줍니다. 공간이 부족해 보조 드라이브에 저장했으면
-    공간이 생겼을 때 원래 매체로 옮기도록 기록합니다."""
+    공간이 생겼을 때 원래 매체로 옮기도록 기록합니다.
+
+    absorb_existing(기본 True): 같은 자리(folder/file_name)에 방금 받은 내용 그대로의 파일이 이미 있으면
+    새 _1 사본을 만들지 않고 그 파일을 그대로 채택(흡수)합니다. 앞선 업로드가 os.replace 로 파일을 확정한 직후
+    DB 기록 전에 서버가 재시작(502)되는 등으로 남은 고아 파일이 재시도 때 _1 로 늘어나지 않게 합니다.
+    '살아 있는 중복 사진의 사본 파일을 일부러 추가하는' 강제 업로드는 False 로 불러 새 이름(_1)을 받습니다."""
     when = created or datetime.now()
     folder = target_root / pictures_folder(when, sub)
     folder.mkdir(parents=True, exist_ok=True)
-    dest = _unique(folder / file_name)
+    dest = folder / file_name
+    if absorb_existing and _same_uploaded_content(dest, digest, size):
+        try:
+            tmp.unlink()   # 임시 .part 정리
+        except OSError:
+            pass
+        rel = str(dest.relative_to(target_root))
+        print(f"[i] 같은 내용의 기존 파일을 흡수(고아 파일): {rel}", flush=True)
+        if overflowed and not _staged_already_registered(dest):
+            storage_overflow.record_staged(
+                sha256=digest, staging_path=dest, target_path=root / rel,
+                size_bytes=size, source="phone_upload", rel_path=rel, primary_dir=str(root))
+        return dest, rel
+    dest = _unique(dest)
     os.replace(tmp, dest)
     if created:
         ts = created.timestamp()
@@ -1219,9 +1257,11 @@ def api_photos_upload():
                         else:
                             # 살아 있는 중복(또는 인덱스에만 남은 내용) — 사본 파일로 저장합니다.
                             # photos.sha256 이 UNIQUE 라 새 photos 행 대신 기존 사진 행에 photo_files 사본 행이 붙고,
-                            # 파일 이름이 겹치면 store_uploaded_file 이 _1, _2 … 를 붙입니다.
+                            # 파일 이름이 겹치면 store_uploaded_file 이 _1, _2 … 를 붙입니다
+                            # (일부러 사본을 추가하는 것이라 같은 이름·같은 내용의 기존 파일을 흡수하지 않습니다).
                             _, rel = store_uploaded_file(tmp, digest=digest, size=size, file_name=name, created=created,
-                                                         root=root, sub=sub, target_root=target_root, overflowed=overflowed)
+                                                         root=root, sub=sub, target_root=target_root, overflowed=overflowed,
+                                                         absorb_existing=False)
                             outcome = "copy" if state == "uploaded" else None
                     elif state is None:
                         _, rel = store_uploaded_file(tmp, digest=digest, size=size, file_name=name, created=created,

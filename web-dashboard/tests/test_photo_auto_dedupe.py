@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""♻️ 자동 중복 정리 (HEIC 우선 · 크기 다른 사본은 원본 우선, 충돌은 관리자 알림) 회귀 테스트
+
+- 충돌 없는 HEIC+JPG → HEIC 유지 · JPG 휴지통(reason=duplicate · kept_photo_id/kept_rel_path · photo_history)
+- 메모·얼굴 이름 충돌 → 자동 정리 스킵 + 관리자 알림(photo_auto_log: auto_dedupe_conflict)
+- 고해상도+촬영일 원본 vs 저해상도 사본 → 원본 유지 · 사본 휴지통 (비충돌 정보 이관)
+- 색조 편집·애매한 해상도 → 스킵 + 알림, 글자 편집(그림 자체가 다름) → 중복 아님으로 건너뜀
+- 판정 통일: HEIC·JPG 짝 화면의 '확인 필요' 짝은 '그림이 같은 사본'에서 빠지고,
+  /api/photos/cleanup/similar 는 HEIC·JPG 짝을 정리할 때 HEIC 해시 재확인 + carry_over 를 거친다
+
+실행: cd web-dashboard/tests && python3 -m unittest test_photo_auto_dedupe -v
+"""
+
+import json
+import time
+import unittest
+
+from PIL import Image, ImageDraw, ImageEnhance
+
+import pillow_heif
+
+pillow_heif.register_heif_opener()
+
+import test_photo_burst_gif as base
+import admin_notifications  # noqa: E402
+import photo_auto_dedupe as auto  # noqa: E402
+import photo_diff  # noqa: E402
+import photo_heic_pairs as hp  # noqa: E402
+import photo_index as pix  # noqa: E402
+
+T = "2025-03-31T20:33:47+09:00"
+
+
+class AutoDedupeTest(base.BurstTestCase):
+    def setUp(self):
+        super().setUp()
+        base.photos._invalidate_caches()
+        self.admin()
+
+    # ---- 도우미 ----
+    def photo(self, name, *, taken=T, sub="123", kind="jpg", size=(640, 480), text=False, quality=90,
+              tone=None, folder="Pictures", camera="iPhone 13 mini"):
+        """실제 그림 파일을 만들고 photos·photo_files 에 넣습니다 (pHash·dHash 는 색인처럼 계산)."""
+        self._n += 1
+        img = Image.radial_gradient("L").resize((640, 480)).convert("RGB")
+        ImageDraw.Draw(img).rectangle((60, 60, 260, 200), fill=(200, 60, 40))
+        if text:
+            ImageDraw.Draw(img).rectangle((350, 300, 600, 440), fill=(255, 255, 255))
+        if size != (640, 480):
+            img = img.resize(size, Image.LANCZOS)
+        if tone == "bright":
+            img = ImageEnhance.Brightness(img).enhance(1.25)
+        elif tone == "contrast":
+            img = ImageEnhance.Contrast(img).enhance(1.4)
+        rel = f"{folder}/{name}"
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if kind == "heic":
+            img.save(path, format="HEIF", quality=95)
+        else:
+            img.save(path, format="JPEG", quality=quality)
+        meta = pix.analyze_image(path, path.suffix.lower())
+        sha = pix.sha256_file(path)
+        exif = json.dumps({"SubsecTimeOriginal": sub} if sub else {})
+        pid = self.conn.execute(
+            """INSERT INTO photos (sha256, size_bytes, format, media_type, taken_at, camera_model, width, height,
+                   phash, phash_variants, dhash, brightness, sharpness, clipped_ratio, exif_json, first_indexed_at)
+               VALUES (?, ?, ?, 'image', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)""",
+            (sha, path.stat().st_size, meta["format"], taken, camera, meta["width"], meta["height"],
+             meta["phash"], meta["phash_variants"], meta["dhash"], meta.get("brightness"), meta.get("sharpness"),
+             exif, taken)).lastrowid
+        self.conn.execute(
+            """INSERT INTO photo_files (photo_id, media_id, rel_path, file_name, size_bytes, missing)
+               VALUES (?, 1, ?, ?, ?, 0)""", (pid, rel, path.name, path.stat().st_size))
+        self.conn.commit()
+        return pid
+
+    def rel(self, pid):
+        return self.conn.execute("SELECT rel_path FROM photo_files WHERE photo_id = ?", (pid,)).fetchone()[0]
+
+    def flag(self, pid, **cols):
+        sha = self.conn.execute("SELECT sha256 FROM photos WHERE id = ?", (pid,)).fetchone()[0]
+        self.conn.execute("INSERT OR IGNORE INTO photo_flags (sha256) VALUES (?)", (sha,))
+        for col, val in cols.items():
+            self.conn.execute(f"UPDATE photo_flags SET {col} = ? WHERE sha256 = ?", (val, sha))
+        self.conn.commit()
+
+    def flags(self, pid):
+        sha = self.conn.execute("SELECT sha256 FROM photos WHERE id = ?", (pid,)).fetchone()[0]
+        row = self.conn.execute("SELECT * FROM photo_flags WHERE sha256 = ?", (sha,)).fetchone()
+        return dict(row) if row else {}
+
+    def tag(self, pid, tag):
+        sha = self.conn.execute("SELECT sha256 FROM photos WHERE id = ?", (pid,)).fetchone()[0]
+        self.conn.execute("INSERT INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'user')", (sha, tag))
+        self.conn.commit()
+
+    def tags(self, pid):
+        sha = self.conn.execute("SELECT sha256 FROM photos WHERE id = ?", (pid,)).fetchone()[0]
+        return {r[0] for r in self.conn.execute("SELECT tag FROM photo_tags WHERE sha256 = ?", (sha,))}
+
+    def compare_heic_pairs(self):
+        todo = [(g["heic"], j) for g in hp.find_pairs(self.conn, "1") for j in g["jpgs"] if j["unchecked"]]
+        return hp.check_pairs(self.conn, todo, lambda pid: pix._find_source(
+            self.conn, {"SSD": self.root}, pid), budget=60)
+
+    def plan(self, **kw):
+        return auto.build_plan(self.conn, self.cfg, **kw)
+
+    def trash_rows(self):
+        return [dict(r) for r in self.conn.execute("SELECT * FROM photo_trash ORDER BY id")]
+
+    # ---- 규칙 1: HEIC > JPG ----
+    def test_heic_jpg_pair_is_auto_cleaned_keeping_heic(self):
+        h = self.photo("IMG_1001.HEIC", kind="heic")
+        j = self.photo("IMG_1001.JPG")
+        plan = self.plan()
+        self.assertEqual([(d["rule"], d["keep_id"], d["drop_id"]) for d in plan["auto"]], [("heic", h, j)])
+
+        res = auto.apply_plan(self.conn, self.cfg, plan)
+        self.assertEqual(res["moved"], 1)
+        self.assertFalse((self.root / "Pictures/IMG_1001.JPG").exists())
+        self.assertTrue((self.root / "Pictures/IMG_1001.HEIC").exists())   # HEIC 원본은 그대로
+        tr = self.trash_rows()
+        self.assertEqual(len(tr), 1)
+        self.assertEqual((tr[0]["reason"], tr[0]["kept_photo_id"], tr[0]["kept_rel_path"]),
+                         ("duplicate", h, "Pictures/IMG_1001.HEIC"))
+        hist = self.conn.execute("SELECT event_type, detail FROM photo_history WHERE photo_id = ?", (j,)).fetchall()
+        self.assertTrue(any(r[0] == "duplicate_cleanup" and f"#{h}" in r[1] for r in hist))
+        logs = self.conn.execute("SELECT photo_id, detail FROM photo_auto_log WHERE action = ?", (auto.AUTO_ACTION,)).fetchall()
+        self.assertEqual(len(logs), 1)
+        self.assertIn(f"#{h} 유지", logs[0][1])
+        # 정리한 뒤에는 다시 자동 대상이 아니다
+        self.assertEqual(self.plan()["auto"], [])
+        self.assertIsNone(auto.after_scan(self.conn, dict(self.cfg, auto_dedupe=False)))   # 플래그 꺼짐 = 아무것도 안 함
+
+    def test_metadata_is_carried_to_kept_heic(self):
+        h = self.photo("IMG_1002.HEIC", kind="heic")
+        j = self.photo("IMG_1002.JPG")
+        self.flag(h, view_count=1, click_count=0)
+        self.flag(j, note="공원에서", liked=1, view_count=3, click_count=2)
+        self.tag(j, "여행")
+        plan = self.plan()
+        self.assertEqual(len(plan["auto"]), 1)
+        auto.apply_plan(self.conn, self.cfg, plan)
+        fh = self.flags(h)
+        self.assertEqual((fh["note"], fh["liked"], fh["view_count"], fh["click_count"]),
+                         ("공원에서", 1, 4, 2))
+        self.assertIn("여행", self.tags(h))
+
+    # ---- 충돌 → 알림 ----
+    def test_conflicting_note_skips_auto_and_notifies_admin(self):
+        h = self.photo("IMG_1003.HEIC", kind="heic")
+        j = self.photo("IMG_1003.JPG")
+        self.flag(h, note="설명 A")
+        self.flag(j, note="설명 B")
+        plan = self.plan()
+        self.assertEqual(plan["auto"], [])
+        self.assertEqual(len(plan["conflict"]), 1)
+        self.assertTrue(any("설명" in r for r in plan["conflict"][0]["reasons"]))
+        self.assertTrue((self.root / "Pictures/IMG_1003.JPG").exists())   # 절대 자동으로 옮기지 않음
+
+        self.assertEqual(auto.record_conflicts(self.conn, plan), 1)
+        self.assertEqual(auto.record_conflicts(self.conn, plan), 0)     # 같은 쌍·사유는 다시 안 남김
+        notes = admin_notifications._auto_dedupe_conflict_notifications(time.time())
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(notes[0]["title"], "자동 중복 정리 보류 1건 — 직접 확인 필요")
+        self.assertEqual(notes[0]["target"]["open"], "openHeicPairsCheckView")
+        self.assertTrue(notes[0]["sticky"])
+
+    def test_conflicting_face_names_on_resized_copy_skip_auto(self):
+        big = self.photo("Orig_face.jpg", size=(640, 480))
+        small = self.photo("Small_face.jpg", size=(480, 360), taken=None)
+        self.pair(big, small, 0)
+        for name, pid in (("가", big), ("나", small)):
+            self.conn.execute("INSERT INTO people (name, created_at, updated_at) VALUES (?, ?, ?)", (name, T, T))
+            person_id = self.conn.execute("SELECT id FROM people WHERE name = ?", (name,)).fetchone()[0]
+            sha = self.conn.execute("SELECT sha256 FROM photos WHERE id = ?", (pid,)).fetchone()[0]
+            self.conn.execute(
+                """INSERT INTO photo_faces (sha256, bbox_x, bbox_y, bbox_w, bbox_h, person_id, source,
+                       ignored, cluster_excluded, created_at, updated_at)
+                   VALUES (?, 0.3, 0.3, 0.2, 0.2, ?, 'manual', 0, 0, ?, ?)""", (sha, person_id, T, T))
+        self.conn.commit()
+        plan = self.plan()
+        self.assertEqual(plan["auto"], [])
+        self.assertEqual(len(plan["conflict"]), 1)
+        self.assertIn("같은 얼굴에 다른 이름이 지정됨", plan["conflict"][0]["reasons"])
+        self.assertTrue(any("크기 다른 사본" == c["kind"] for c in plan["conflict"]))
+
+    # ---- 규칙 2: 원본 > 크기 다른 사본 ----
+    def test_resized_copy_is_cleaned_keeping_original_with_date(self):
+        big = self.photo("Orig.jpg", size=(640, 480))
+        small = self.photo("Small.jpg", size=(480, 360), taken=None)
+        self.pair(big, small, 0)
+        plan = self.plan()
+        self.assertEqual([(d["rule"], d["keep_id"], d["drop_id"]) for d in plan["auto"]], [("original", big, small)])
+        res = auto.apply_plan(self.conn, self.cfg, plan)
+        self.assertEqual(res["moved"], 1)
+        self.assertFalse((self.root / "Pictures/Small.jpg").exists())
+        self.assertTrue((self.root / "Pictures/Orig.jpg").exists())
+        tr = self.trash_rows()
+        self.assertEqual((tr[0]["reason"], tr[0]["kept_photo_id"]), ("duplicate", big))
+
+    def test_tone_edited_or_ambiguous_resolution_needs_check(self):
+        # 색조 편집본(밝게): 해시는 거의 같은데 픽셀이 달라 자동 정리하지 않고 알림
+        big = self.photo("Orig2.jpg", size=(640, 480))
+        bright = self.photo("Bright2.jpg", size=(480, 360), taken=None, tone="bright")
+        self.pair(big, bright, 0)
+        plan = self.plan()
+        self.assertEqual(plan["auto"], [])
+        self.assertTrue(any("편집됨" in r for c in plan["conflict"] for r in c["reasons"]))
+
+        # 해상도가 비슷함(화소 76.6%): 원본을 정하지 못해 확인 필요
+        self.conn.execute("DELETE FROM photo_similar_pairs")
+        self.conn.execute("DELETE FROM photo_trash")
+        self.conn.commit()
+        near = self.photo("Near2.jpg", size=(560, 420), taken=None)
+        self.pair(big, near, 0)
+        plan = self.plan()
+        self.assertEqual(plan["auto"], [])
+        self.assertTrue(any("해상도가 비슷해" in r for c in plan["conflict"] for r in c["reasons"]))
+        self.assertTrue((self.root / "Pictures/Near2.jpg").exists())
+
+    def test_text_edited_copy_with_different_hash_is_not_a_duplicate(self):
+        big = self.photo("Orig3.jpg", size=(640, 480))
+        edited = self.photo("Edited3.jpg", size=(480, 360), taken=None, text=True)
+        self.pair(big, edited, 0)
+        plan = self.plan()
+        self.assertEqual((plan["auto"], plan["conflict"]), ([], []))
+        self.assertGreaterEqual(plan["skipped"], 1)
+
+    def test_after_scan_runs_only_when_config_flag_is_on(self):
+        h = self.photo("IMG_1700.HEIC", kind="heic")
+        j = self.photo("IMG_1700.JPG")
+        self.assertIsNone(auto.after_scan(self.conn, dict(self.cfg, auto_dedupe=False)))
+        self.assertTrue((self.root / "Pictures/IMG_1700.JPG").exists())
+        summary = auto.after_scan(self.conn, dict(self.cfg, auto_dedupe=True), budget=30)
+        self.assertEqual((summary["auto"], summary["moved"]), (1, 1))
+        self.assertFalse((self.root / "Pictures/IMG_1700.JPG").exists())
+        self.assertTrue((self.root / "Pictures/IMG_1700.HEIC").exists())
+
+    # ---- 판정 통일 (스티어링) ----
+    def test_same_view_hides_heic_pairs_that_need_check(self):
+        h = self.photo("IMG_1500.HEIC", kind="heic")
+        j = self.photo("IMG_1500.JPG")
+        self.pair(h, j, 0)
+        allowed = {h, j}
+        self.compare_heic_pairs()
+        self.assertEqual(len(photo_diff.same_candidates(self.conn, allowed)), 1)   # 그림 같음 → 보임
+        self.flag(j, rotation=270)                                                 # JPG 에만 보기 회전 → 확인 필요
+        self.assertEqual(photo_diff.same_candidates(self.conn, allowed), [])   # 같은 쌍을 '그림 같음'으로 추천하지 않음
+        plan = self.plan()
+        self.assertEqual(plan["auto"], [])
+        self.assertTrue(any("보기 회전" in r for c in plan["conflict"] for r in c["reasons"]))
+
+    def test_cleanup_similar_on_heic_pair_carries_over_and_checks_hash(self):
+        h = self.photo("IMG_1600.HEIC", kind="heic")
+        j = self.photo("IMG_1600.JPG")
+        self.pair(h, j, 0)
+        self.compare_heic_pairs()
+        self.flag(j, note="바다", liked=1)
+        self.tag(j, "여름")
+        res = self.call("post", "/api/photos/cleanup/similar", json={"keep_id": h, "remove_ids": [j]})
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertEqual(body["moved"], 1)
+        self.assertEqual(self.trash_rows()[-1]["reason"], "heic")      # HEIC·JPG 짝 정리 규칙을 거침
+        fh = self.flags(h)
+        self.assertEqual((fh["note"], fh["liked"]), ("바다", 1))
+        self.assertIn("여름", self.tags(h))
+
+        # 남길 HEIC 원본이 깨졌으면 옮기지 않음 (해시 재확인)
+        h2 = self.photo("IMG_1601.HEIC", kind="heic", tone="contrast", sub="456")
+        j2 = self.photo("IMG_1601.JPG", tone="contrast", sub="456")
+        self.pair(h2, j2, 0)
+        self.compare_heic_pairs()
+        (self.root / "Pictures/IMG_1601.HEIC").write_bytes(b"damaged")
+        res = self.call("post", "/api/photos/cleanup/similar", json={"keep_id": h2, "remove_ids": [j2]})
+        body = res.get_json()
+        self.assertEqual(body["moved"], 0)
+        self.assertTrue(any("확인할 수 없음" in s["reason"] for s in body["skipped"]))
+        self.assertTrue((self.root / "Pictures/IMG_1601.JPG").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,888 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""♻️ 자동 중복 정리 — 그림이 같은 사본을 규칙에 따라 자동으로 정리합니다.
+
+사용자 지시: "기본적으로 heic랑 jpg가 중복되면 다른 충돌되는 정보가 없으면 자동으로 heic만 택해지도록 하자.
+그리고 resize된 것들이 있으면 기본적으로 원본을 사용(날짜 있는거)하자. 자동 처리가 안 되는 것들만
+어드민에게 알려줘서 처리되도록 하자."
+
+규칙 1 — HEIC > JPG:
+  같은 순간에 찍힌 HEIC(아이폰 원본) 와 거기서 변환된 JPG 가 그림까지 같으면(EXIF 회전 보정 뒤
+  dHash ≤ 1 · pHash ≤ 2 · 실제 그림 비교 통과) 충돌이 없을 때 JPG 만 휴지통으로 옮기고 HEIC 를 남깁니다.
+규칙 2 — 원본 > 크기를 줄인 사본:
+  그림이 같고 한쪽이 확실히 원본(화소 수가 사본의 1/0.75 배 이상 크고 촬영 시각이 있음)이면 원본을 남기고
+  사본을 휴지통으로 옮깁니다. 해상도가 비슷하거나 색·글자·모자이크 같은 편집 흔적이 있으면 자동 처리하지 않습니다.
+충돌·애매한 것 (절대 자동으로 옮기지 않고 관리자 알림으로):
+  메모·제목이 서로 다름 · 자르기/강조 박스 편집 · 사본에만 보기 회전 · 좋아요/비추천이 서로 반대 ·
+  민감·숨김 지정이 다름 · 같은 얼굴에 다른 이름 · 음성 메모 · 연표 사진 · 행사 폴더에만 있음 ·
+  촬영 시각이 다름 · 해상도가 비슷하거나 원본에 촬영 시각이 없음 · HEIC 가 여러 장 …
+  그림 비교가 아직 안 끝난 짝은 다음 실행에서 이어서 합니다.
+
+비교는 photo_heic_pairs.compare_images 를 그대로 쓰고 결과는 photo_pair_checks 에 남깁니다.
+파일은 apply_plan() 이 photo_index.trash_files() 로 옮기며(되돌릴 수 있음), 기본 실행은 dry-run(plan) 입니다.
+스캔 끝의 자동 실행은 config.json photo_index.auto_dedupe 가 참일 때만 돕니다.
+
+사용법:
+  photo_auto_dedupe.py plan [--budget SEC] [--json] [--show N]     지금 바로 자동 처리될 건수 · 충돌 알림 건수 (파일 안 옮김)
+  photo_auto_dedupe.py apply [--budget SEC] [--yes]                plan 결과대로 자동 정리 실행
+"""
+
+import argparse
+import json
+import re
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import photo_diff  # noqa: E402
+import photo_heic_pairs as heic  # noqa: E402
+import photo_index as pix  # noqa: E402
+
+AUTO_ACTION = "auto_dedupe_done"        # 자동 정리 실행 기록 (photo_auto_log)
+CONFLICT_ACTION = "auto_dedupe_conflict"  # 자동으로 못 한 충돌·애매한 쌍 (관리자 알림용)
+NOTICE_DAYS = 30                        # 이 기간에 남긴 충돌만 알립니다 (사본 두 장이 아직 다 살아 있을 때만)
+PHASH_MAX = 2                           # 회전 변형을 포함한 pHash 거리 한계 (엄격)
+DHASH_MAX = 1                           # EXIF 회전을 보정한 dHash 거리 한계 (엄격)
+HEIC_MAX_DIFF, HEIC_MAX_LOCAL = heic.MAX_DIFF, heic.MAX_LOCAL_DIFF   # 1.0 · 4.0 (같은 크기 HEIC·JPG)
+RESIZE_MAX_DIFF, RESIZE_MAX_LOCAL = 2.0, 10.0                         # 크기를 줄인 사본 (보수적 — 실제 표본 평균 3·칸 10 이하)
+ORIGINAL_PIXEL_RATIO = 0.75             # 사본 화소 수가 원본의 75% 이하여야 '명확히 원본'
+KIND_HEIC = "HEIC·JPG"
+KIND_RESIZED = "크기 다른 사본"
+KIND_MIXED = "여러 장"
+HEIC_RULE = "heic"
+ORIGINAL_RULE = "original"
+RULE_LABELS = {HEIC_RULE: "HEIC 원본 유지", ORIGINAL_RULE: "원본 유지"}
+# HEIC·JPG 짝 화면에서 '중복이 아닌 다른 사진' 으로 보는 이유 (그림 자체가 다름) — 자동 정리 대상도 알림 대상도 아님
+_NOT_DUPLICATE_PREFIXES = ("이미지가 다름", "가로세로 비율이 다름", "색이나 글자 등 그림이 다름")
+_PENDING_PREFIXES = ("아직 그림을 비교하지 않음", "원본을 읽지 못해 그림을 비교하지 못함")
+_PAIR_RE = re.compile(r"#(\d+)\s*↔\s*#(\d+)\s*\(([^)]*)\)")
+_ACTOR = "자동 중복 정리"
+
+
+# ---------------------------------------------------------------- 공용 도우미
+
+def _pixels(p):
+    return (p.get("width") or 0) * (p.get("height") or 0)
+
+
+def _shape(p):
+    return tuple(sorted((p.get("width") or 0, p.get("height") or 0)))
+
+
+def _full_time(p):
+    return len(p.get("taken_at") or "") >= 19
+
+
+def _blocked(p):
+    """민감·숨김 사진은 자동 정리도 알림도 하지 않습니다."""
+    return bool(p.get("sensitive") or p.get("hidden"))
+
+
+def _json_text(v):
+    text = (v or "").strip()
+    return "" if text in ("", "[]", "{}", "null") else text
+
+
+def _chunks(items, size=400):
+    items = list(items)
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
+
+
+def _table_exists(conn, name):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone() is not None
+
+
+def _make_source(conn, cfg):
+    """photo_id → 연결된 매체의 원본 경로 (없으면 None)."""
+    roots = pix._connected_roots(cfg)
+
+    def source(photo_id):
+        return pix._find_source(conn, roots, photo_id)
+
+    return source
+
+
+def load_photos(conn, ids):
+    """{id: {...}} — photo_diff.load() 결과에 dHash·orientation·수동 표시(photo_flags)를 더합니다."""
+    photos = photo_diff.load(conn, ids)
+    if not photos:
+        return photos
+    shas = {p["sha256"] for p in photos.values()}
+    flags = {}
+    for chunk in _chunks(shas):
+        marks = ",".join("?" * len(chunk))
+        for r in conn.execute(
+                f"""SELECT sha256, sensitive, hidden, rotation, liked, disliked, view_count, click_count,
+                           note, user_title, crop_json, highlights_json
+                    FROM photo_flags WHERE sha256 IN ({marks})""", chunk):
+            flags[r["sha256"]] = dict(r)
+    for chunk in _chunks(ids):
+        marks = ",".join("?" * len(chunk))
+        for r in conn.execute(f"SELECT id, dhash, orientation, camera_model, software FROM photos WHERE id IN ({marks})", chunk):
+            p = photos.get(r["id"])
+            if p is None:
+                continue
+            p.update(dict(r))
+            f = flags.get(p["sha256"]) or {}
+            for key in ("sensitive", "hidden", "rotation", "liked", "disliked", "view_count", "click_count",
+                        "note", "user_title", "crop_json", "highlights_json"):
+                p[key] = f.get(key) or (0 if key in ("sensitive", "hidden", "rotation", "liked", "disliked",
+                                                     "view_count", "click_count") else None)
+    return photos
+
+
+# ---------------------------------------------------------------- 그림 검증 (엄격)
+
+def _corrected_dhash(p, source, cache):
+    """EXIF 회전을 보정한 dHash (64비트 int). 바로 선 사진은 색인 때 저장한 dhash 를 그대로 씁니다."""
+    pid = p["id"]
+    if pid in cache:
+        return cache[pid]
+    value = None
+    if (p.get("orientation") in (None, 1)) and p.get("dhash"):
+        try:
+            value = int(p["dhash"], 16)
+        except ValueError:
+            value = None
+    if value is None:
+        path = source(pid)
+        if path is not None:
+            try:
+                from PIL import Image, ImageOps
+                import numpy as np
+                with pix.open_image_for_read(path) as img:
+                    img.draft("L", (128, 128))
+                    gray = ImageOps.exif_transpose(img).convert("L")
+                    a = np.asarray(gray.resize((9, 8), Image.LANCZOS), dtype=np.int16)
+                    value = int(pix._hash_bits_to_hex((a[:, 1:] > a[:, :-1]).flatten()), 16)
+            except Exception:   # noqa: BLE001 — 해시를 못 구하면 저장된 값으로 대신합니다
+                value = None
+    if value is None and p.get("dhash"):
+        try:
+            value = int(p["dhash"], 16)
+        except ValueError:
+            value = None
+    cache[pid] = value
+    return value
+
+
+def hashes_strict(a, b, source, cache):
+    """(pHash 회전변형 거리 ≤ 2, dHash 보정 거리 ≤ 1). 구할 수 없으면 False."""
+    try:
+        if heic._distance(a, b) > PHASH_MAX:
+            return False
+    except (TypeError, ValueError):
+        return False
+    da = _corrected_dhash(a, source, cache)
+    db = _corrected_dhash(b, source, cache)
+    if da is None or db is None:
+        return False
+    return (da ^ db).bit_count() <= DHASH_MAX
+
+
+def _check_row(checks, a, b):
+    first, second = photo_diff.pair_order(a, b)
+    return checks.get((first["sha256"], second["sha256"]))
+
+
+def _needs_compare(row):
+    if row is None or row["version"] != heic.CHECK_VERSION:
+        return True
+    if row["error"]:
+        try:
+            return datetime.now(timezone.utc) - datetime.fromisoformat(row["checked_at"]) > heic.CHECK_RETRY
+        except (TypeError, ValueError):
+            return True
+    return False
+
+
+def pixel_verdict(row, max_diff, max_local):
+    """photo_pair_checks 행 → (상태, 설명, 한계값 이름).
+    상태: same(그림 같음) · different(다른 그림/편집본) · rotated(방향이 다름) · pending(비교 전/실패)."""
+    if row is None:
+        return "pending", "아직 그림을 비교하지 않음", (max_diff, max_local)
+    if row["version"] != heic.CHECK_VERSION:
+        return "pending", "비교 방법이 바뀌어 다시 비교 필요", (max_diff, max_local)
+    if row["error"]:
+        return "pending", f"원본을 읽지 못해 그림을 비교하지 못함 ({row['error'][:60]})", (max_diff, max_local)
+    if row["diff"] is None:
+        return "different", "가로세로 비율이 다름 (잘라 냈거나 다른 사진)", (max_diff, max_local)
+    if row["diff"] > max_diff or row["local_diff"] > max_local:
+        return "different", f"색이나 글자 등 그림이 다름 (평균 {row['diff']} · 칸 {row['local_diff']})", (max_diff, max_local)
+    if row["turn"]:
+        return "rotated", f"사진 방향이 다름 ({row['turn']}° 돌려야 맞음)", (max_diff, max_local)
+    return "same", f"그림 같음 (평균 {row['diff']} · 칸 {row['local_diff']})", (max_diff, max_local)
+
+
+# ---------------------------------------------------------------- 충돌 검사 · 이관
+
+def _face_center(f):
+    return f["bbox_x"] + f["bbox_w"] / 2.0, f["bbox_y"] + f["bbox_h"] / 2.0
+
+
+def _same_face_pos(a, b):
+    ax, ay = _face_center(a)
+    bx, by = _face_center(b)
+    return abs(ax - bx) <= 0.08 and abs(ay - by) <= 0.08
+
+
+def manual_faces(conn, sha):
+    return conn.execute(
+        """SELECT id, bbox_x, bbox_y, bbox_w, bbox_h, score, embedding, person_id, source, ignored
+           FROM photo_faces WHERE sha256 = ? AND source = 'manual' AND person_id IS NOT NULL
+             AND COALESCE(ignored, 0) = 0""", (sha,)).fetchall()
+
+
+def _face_conflict(conn, keep_sha, drop_sha):
+    """같은 위치(같은 얼굴)에 양쪽이 서로 다른 사람 이름을 직접 지정했는지."""
+    keep_manual = manual_faces(conn, keep_sha)
+    if not keep_manual:
+        return False
+    for df in manual_faces(conn, drop_sha):
+        for kf in keep_manual:
+            if _same_face_pos(kf, df) and kf["person_id"] != df["person_id"]:
+                return True
+    return False
+
+
+def pair_conflicts(conn, keep, drop):
+    """자동 정리를 막아야 하는 충돌 사유 목록 (비어 있으면 충돌 없음 — 이관할 수 있는 것만 남음)."""
+    why = []
+    for col, label in (("note", "설명"), ("user_title", "제목")):
+        k, d = (keep.get(col) or "").strip(), (drop.get(col) or "").strip()
+        if d and k and d != k:
+            why.append(f"{label}이(가) 서로 다름")
+    kc, dc = _json_text(keep.get("crop_json")), _json_text(drop.get("crop_json"))
+    if dc and dc != kc:
+        why.append("자르기 편집이 서로 다름" if kc else "사본에만 자르기 편집이 있음")
+    kh, dh = _json_text(keep.get("highlights_json")), _json_text(drop.get("highlights_json"))
+    if dh and dh != kh:
+        why.append("강조 박스 편집이 서로 다름" if kh else "사본에만 강조 박스 편집이 있음")
+    dr, kr = int(drop.get("rotation") or 0), int(keep.get("rotation") or 0)
+    if dr and dr != kr:
+        why.append(f"사본에만 보기 회전이 있음 ({dr}°)")
+    kl, kdl = bool(keep.get("liked")), bool(keep.get("disliked"))
+    dl, ddl = bool(drop.get("liked")), bool(drop.get("disliked"))
+    if (kl and ddl) or (kdl and dl):
+        why.append("좋아요·비추천이 서로 다름")
+    for col, label in (("sensitive", "민감"), ("hidden", "숨김")):
+        if bool(keep.get(col)) != bool(drop.get(col)):
+            why.append(f"{label} 지정이 서로 다름")
+    kt, dt = keep.get("time"), drop.get("time")
+    if kt and dt and kt != dt:
+        why.append("촬영 시각이 다름")
+    if _table_exists(conn, "photo_voice_notes") and conn.execute(
+            "SELECT 1 FROM photo_voice_notes WHERE sha256 = ? LIMIT 1", (drop["sha256"],)).fetchone():
+        why.append("음성 메모가 있음")
+    if _table_exists(conn, "history_events") and conn.execute(
+            "SELECT 1 FROM history_events WHERE photo_sha256 = ? LIMIT 1", (drop["sha256"],)).fetchone():
+        why.append("연표 사진으로 쓰임")
+    keep_dirs = {f.rpartition("/")[0] for f in (keep.get("folders") or ())}
+    seen = set()
+    for f in sorted(drop.get("folders") or ()):
+        d = f.rpartition("/")[0]
+        if d in keep_dirs:
+            continue
+        name = d.rpartition("/")[2]
+        if name and not heic._DATE_FOLDER.match(name) and name not in seen:
+            seen.add(name)
+            why.append(f"'{name}' 폴더에만 있음")
+    if _table_exists(conn, "photo_faces") and _face_conflict(conn, keep["sha256"], drop["sha256"]):
+        why.append("같은 얼굴에 다른 이름이 지정됨")
+    return why
+
+
+def _carry_counts(conn, keep_sha, drop_sha):
+    """조회수·클릭수 합산."""
+    d = conn.execute("SELECT view_count, click_count FROM photo_flags WHERE sha256 = ?", (drop_sha,)).fetchone()
+    if d is None:
+        return []
+    dv, dc = int(d["view_count"] or 0), int(d["click_count"] or 0)
+    if not dv and not dc:
+        return []
+    k = conn.execute("SELECT view_count, click_count FROM photo_flags WHERE sha256 = ?", (keep_sha,)).fetchone()
+    kv, kc = (int(k["view_count"] or 0), int(k["click_count"] or 0)) if k else (0, 0)
+    conn.execute("INSERT OR IGNORE INTO photo_flags (sha256) VALUES (?)", (keep_sha,))
+    conn.execute("UPDATE photo_flags SET view_count = ?, click_count = ?, updated_at = ? WHERE sha256 = ?",
+                 (kv + dv, kc + dc, pix.now_iso(), keep_sha))
+    return [label for label, n in (("조회수", dv), ("클릭수", dc)) if n]
+
+
+def _carry_faces(conn, keep_sha, drop_sha, now=None):
+    """남기는 사진에 없는 수동 얼굴 이름을 옮깁니다 (같은 위치의 얼굴이 있으면 그 얼굴에 이름을 붙임)."""
+    if not _table_exists(conn, "photo_faces"):
+        return 0
+    now = now or pix.now_iso()
+    keep_faces = conn.execute(
+        "SELECT id, bbox_x, bbox_y, bbox_w, bbox_h, person_id, source, ignored FROM photo_faces WHERE sha256 = ?",
+        (keep_sha,)).fetchall()
+    copied = 0
+    for df in manual_faces(conn, drop_sha):
+        near = None
+        if keep_faces:
+            cand = min(keep_faces, key=lambda f: sum(abs(x - y) for x, y in zip(_face_center(f), _face_center(df))))
+            if _same_face_pos(cand, df):
+                near = cand
+        if near is not None:
+            if near["source"] == "manual" and near["person_id"] == df["person_id"] and not near["ignored"]:
+                continue
+            conn.execute(
+                """UPDATE photo_faces SET person_id = ?, cluster_id = NULL, cluster_excluded = 0,
+                       source = 'manual', ignored = 0, updated_at = ? WHERE id = ?""",
+                (df["person_id"], now, near["id"]))
+        else:
+            conn.execute(
+                """INSERT INTO photo_faces (sha256, bbox_x, bbox_y, bbox_w, bbox_h, score, embedding, person_id,
+                       cluster_id, source, ignored, cluster_excluded, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'manual', 0, 0, ?, ?)""",
+                (keep_sha, df["bbox_x"], df["bbox_y"], df["bbox_w"], df["bbox_h"], df["score"], df["embedding"],
+                 df["person_id"], now, now))
+        copied += 1
+    return copied
+
+
+def carry_over(conn, keep_id, keep_sha, drop_id, drop_sha, actor=_ACTOR):
+    """비충돌 메타데이터를 남길 사진으로 옮기고 옮긴 항목 이름들을 돌려줍니다."""
+    copied = list(heic.carry_over(conn, {"id": keep_id, "sha256": keep_sha}, {"id": drop_id, "sha256": drop_sha},
+                                  actor=actor) or [])
+    copied += _carry_counts(conn, keep_sha, drop_sha)
+    n_faces = _carry_faces(conn, keep_sha, drop_sha)
+    if n_faces:
+        copied.append(f"얼굴 이름 {n_faces}개")
+    if copied:
+        pix.record_photo_history(conn, keep_id, "tag_updated", actor=actor, sha256=keep_sha,
+                                 detail=f"정리한 중복 사본 #{drop_id} 에서 가져옴: {', '.join(copied)}")
+    return copied
+
+
+# ---------------------------------------------------------------- 후보 · 계획 (dry-run)
+
+def _split_heic_reasons(reasons):
+    """HEIC·JPG 짝의 '확인 필요' 이유 → (중복이 아닌 이유, 기다릴 이유, 충돌 이유)."""
+    not_dup, pending, conflict = [], [], []
+    for r in reasons or []:
+        if r.startswith(_NOT_DUPLICATE_PREFIXES):
+            not_dup.append(r)
+        elif r.startswith(_PENDING_PREFIXES):
+            pending.append(r)
+        else:
+            conflict.append(r)
+    return not_dup, pending, conflict
+
+
+def _union_groups(edges):
+    parent = {}
+
+    def find(x):
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for a, b in edges:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+    groups = {}
+    for x in list(parent):
+        groups.setdefault(find(x), []).append(x)
+    return [sorted(v) for v in groups.values() if len(v) >= 2]
+
+
+def _rel_path(conn, photo_id):
+    row = conn.execute("SELECT rel_path FROM photo_files WHERE photo_id = ? AND missing = 0 ORDER BY id LIMIT 1",
+                       (photo_id,)).fetchone()
+    return row[0] if row else None
+
+
+def _path_of(photos, pid):
+    p = photos.get(pid) or {}
+    folders = sorted(p.get("folders") or ())
+    return folders[0] if folders else ""
+
+
+def build_plan(conn, cfg, *, source_path=None, budget=60.0):
+    """자동 정리 계획. 파일은 옮기지 않고, 부족한 그림 비교(photo_pair_checks)만 채웁니다.
+    반환: {"auto": [...], "conflict": [...], "pending": n, "skipped": n, "compared": n, "secs": ...}"""
+    started = time.monotonic()
+    if source_path is None:
+        source_path = _make_source(conn, cfg)
+    live = {r[0] for r in conn.execute("SELECT DISTINCT photo_id FROM photo_files WHERE missing = 0")}
+
+    # 후보 1) HEIC·JPG 짝 (photo_heic_pairs 기준 — 같은 순간·같은 카메라)
+    heic_pairs = []
+    for g in heic.find_pairs(conn, "1"):
+        h = g["heic"]
+        if h["id"] not in live:
+            continue
+        for j in g["jpgs"]:
+            if j["id"] in live:
+                heic_pairs.append((h["id"], j["id"]))
+    heic_pair_keys = {frozenset(p) for p in heic_pairs}
+
+    # 후보 2) 크기가 다른 비슷한 쌍 (photo_similar_pairs — pHash 거리 엄격 기준)
+    resized = []
+    for r in conn.execute(
+            """SELECT s.a, s.b FROM photo_similar_pairs s JOIN photos a ON a.id = s.a JOIN photos b ON b.id = s.b
+                WHERE s.distance <= ? AND COALESCE(a.media_type, 'image') = 'image'
+                  AND COALESCE(b.media_type, 'image') = 'image'
+                  AND a.width IS NOT NULL AND a.height IS NOT NULL AND b.width IS NOT NULL AND b.height IS NOT NULL
+                  AND (a.width != b.width OR a.height != b.height)""", (PHASH_MAX,)):
+        key = frozenset((r["a"], r["b"]))
+        if key in heic_pair_keys or r["a"] not in live or r["b"] not in live:
+            continue
+        resized.append((r["a"], r["b"]))
+
+    ids = {i for pair in heic_pairs for i in pair} | {i for pair in resized for i in pair}
+    photos = load_photos(conn, ids)
+    if not photos:
+        return {"auto": [], "conflict": [], "pending": 0, "skipped": 0, "compared": 0,
+                "secs": round(time.monotonic() - started, 1)}
+
+    # 민감·숨김 사진은 자동 정리도 알림도 하지 않음
+    visible = {pid for pid, p in photos.items() if not _blocked(p)}
+    resized = [(a, b) for a, b in resized if a in visible and b in visible]
+
+    # 1단계 — 아직 비교하지 않은 짝의 실제 그림을 budget 안에서 비교 (photo_pair_checks 에 저장)
+    checks = photo_diff.load_checks(conn)
+    todo = []
+    for a_id, b_id in heic_pairs:
+        a, b = photos.get(a_id), photos.get(b_id)
+        if a is None or b is None or _blocked(a) or _blocked(b):
+            continue
+        if _needs_compare(_check_row(checks, a, b)):
+            todo.append(photo_diff.pair_order(a, b))
+    for a_id, b_id in resized:
+        a, b = photos[a_id], photos[b_id]
+        if _needs_compare(_check_row(checks, a, b)):
+            todo.append(photo_diff.pair_order(a, b))
+    compared = 0
+    if todo:
+        compared = heic.check_pairs(conn, todo, source_path, budget=budget)
+        checks = photo_diff.load_checks(conn)
+
+    # 2단계 — HEIC·JPG 짝을 최신 비교 결과로 다시 분류
+    pairs_state = {}    # frozenset ids → dict(state, kind, reasons)
+    edges = []
+    conflict, conflict_keys = [], set()
+    dhash_cache = {}
+
+    def add_conflict(kind, ids, reasons, **extra):
+        ids = list(ids)
+        key = frozenset(ids) if len(ids) == 2 else frozenset(ids[:2])
+        if len(ids) == 2 and key in conflict_keys:
+            return
+        conflict.append({"kind": kind, "ids": ids, "reasons": list(reasons or []), **extra})
+        if len(ids) == 2:
+            conflict_keys.add(key)
+
+    def note_pair(a_id, b_id, state, kind, reasons=None):
+        pairs_state[frozenset((a_id, b_id))] = {"state": state, "kind": kind, "reasons": list(reasons or [])}
+
+    fresh = heic.find_pairs(conn, "1")
+    for g in fresh:
+        h = g["heic"]
+        if h["id"] not in live or h["id"] not in photos:
+            continue
+        for j in g["jpgs"]:
+            a_id, b_id = h["id"], j["id"]
+            if b_id not in live or b_id not in photos:
+                continue
+            if _blocked(photos[a_id]) or _blocked(photos[b_id]):
+                continue
+            not_dup, pending, conf = _split_heic_reasons(j["reasons"])
+            if not_dup:
+                note_pair(a_id, b_id, "skip", KIND_HEIC, not_dup)
+                continue
+            if pending or j["unchecked"]:
+                note_pair(a_id, b_id, "pending", KIND_HEIC, pending or ["아직 그림을 비교하지 않음"])
+                continue
+            a, b = photos[a_id], photos[b_id]
+            if j["kind"] == "check":
+                # 그림은 같은데 메타데이터·이름·폴더 등 확인이 필요한 이유가 있음
+                note_pair(a_id, b_id, "conflict", KIND_HEIC, conf)
+                add_conflict(KIND_HEIC, [a_id, b_id], conf or ["확인 필요"])
+                continue
+            # kind == same — 여기에선 pHash/dHash 엄격 기준과 추가 충돌만 확인
+            if not hashes_strict(a, b, source_path, dhash_cache):
+                note_pair(a_id, b_id, "conflict", KIND_HEIC, ["지각 해시(dHash·pHash)가 엄격 기준을 넘지 못함"])
+                continue
+            extra = pair_conflicts(conn, a, b)
+            if extra:
+                note_pair(a_id, b_id, "conflict", KIND_HEIC, extra)
+                add_conflict(KIND_HEIC, [a_id, b_id], extra)
+                continue
+            note_pair(a_id, b_id, "same", KIND_HEIC)
+            edges.append((a_id, b_id))
+
+    # 3단계 — 크기를 줄인 사본 후보 분류
+    for a_id, b_id in resized:
+        if frozenset((a_id, b_id)) in pairs_state:
+            continue
+        a, b = photos[a_id], photos[b_id]
+        row = _check_row(checks, a, b)
+        verdict, detail, _lim = pixel_verdict(row, RESIZE_MAX_DIFF, RESIZE_MAX_LOCAL)
+        if verdict == "pending":
+            note_pair(a_id, b_id, "pending", KIND_RESIZED, [detail])
+            continue
+        if verdict == "different":
+            if hashes_strict(a, b, source_path, dhash_cache):
+                # 지각 해시는 거의 같은데 픽셀이 다름 → 색조·글자 편집본 의심 → 확인 필요
+                note_pair(a_id, b_id, "conflict", KIND_RESIZED, [f"그림이 편집됨(색조·글자 등) — {detail}"])
+                add_conflict(KIND_RESIZED, [a_id, b_id], [f"그림이 편집됨(색조·글자 등) — {detail}"])
+            else:
+                note_pair(a_id, b_id, "skip", KIND_RESIZED, [detail])
+            continue
+        if verdict == "rotated":
+            note_pair(a_id, b_id, "conflict", KIND_RESIZED, [detail])
+            add_conflict(KIND_RESIZED, [a_id, b_id], [detail])
+            continue
+        if not hashes_strict(a, b, source_path, dhash_cache):
+            note_pair(a_id, b_id, "skip", KIND_RESIZED, ["지각 해시가 엄격 기준과 다름"])
+            continue
+        pa, pb = _pixels(a), _pixels(b)
+        big, small = (a, b) if pa >= pb else (b, a)
+        if pa == pb:
+            note_pair(a_id, b_id, "conflict", KIND_RESIZED, ["해상도가 비슷해 원본을 정하지 못함"])
+            add_conflict(KIND_RESIZED, [a_id, b_id], ["해상도가 비슷해 원본을 정하지 못함"])
+            continue
+        if not _full_time(big):
+            note_pair(a_id, b_id, "conflict", KIND_RESIZED, ["원본 후보에 촬영 시각이 없음"])
+            add_conflict(KIND_RESIZED, [a_id, b_id], ["원본 후보에 촬영 시각이 없음"])
+            continue
+        note_pair(a_id, b_id, "same", KIND_RESIZED)
+        edges.append((a_id, b_id))
+
+    # 4단계 — 그림이 같은 것끼리 묶고, 묶음마다 남길 사진을 고름
+    auto = []
+    groups = _union_groups(edges)
+    keeper_pairs = []   # (keep_id, drop_id, rule)
+    for members in groups:
+        heifs = [m for m in members if (photos[m].get("format") == "HEIF")]
+        if heifs:
+            if len(heifs) > 1:
+                add_conflict(KIND_MIXED, members, ["HEIC(원본 형식)가 여러 장이라 원본을 고르지 못함"])
+                continue
+            keeper = heifs[0]
+            rule = HEIC_RULE
+            if any(_pixels(photos[m]) > _pixels(photos[keeper]) for m in members if m != keeper):
+                add_conflict(KIND_HEIC, members, ["HEIC 보다 해상도가 큰 사진이 있어 자동 정리 보류"])
+                continue
+        else:
+            ordered = sorted(members, key=lambda m: (-_pixels(photos[m]), m))
+            keeper = ordered[0]
+            top_px = _pixels(photos[keeper])
+            if top_px <= 0 or any(_pixels(photos[m]) == top_px for m in ordered[1:]):
+                add_conflict(KIND_RESIZED, members, ["가장 큰 사진이 여러 장이라 원본을 고르지 못함"])
+                continue
+            if any(_pixels(photos[m]) / top_px > ORIGINAL_PIXEL_RATIO for m in ordered[1:]):
+                add_conflict(KIND_RESIZED, members, [
+                    f"해상도가 비슷해 원본을 정하지 못함 (원본 {_pixels(photos[keeper]):,} 화소 · 사본 "
+                    f"{_pixels(photos[ordered[1]]):,} 화소)"])
+                continue
+            if not _full_time(photos[keeper]):
+                add_conflict(KIND_RESIZED, members, ["원본 후보에 촬영 시각이 없음"])
+                continue
+            rule = ORIGINAL_RULE
+        for drop in members:
+            if drop != keeper:
+                keeper_pairs.append((keeper, drop, rule))
+
+    # 남길 사진 ↔ 사본 사이 그림 비교가 아직 없으면 그 짝만 이어서 비교
+    missing = [(k, d) for k, d, _r in keeper_pairs if k in photos and d in photos
+               and _needs_compare(_check_row(checks, photos[k], photos[d]))]
+    if missing:
+        left = max(0.0, budget - (time.monotonic() - started))
+        if left > 0:
+            compared += heic.check_pairs(conn, [photo_diff.pair_order(photos[k], photos[d]) for k, d in missing],
+                                         source_path, budget=left)
+            checks = photo_diff.load_checks(conn)
+
+    for keeper, drop, rule in keeper_pairs:
+        kp, dp = photos[keeper], photos[drop]
+        row = _check_row(checks, kp, dp)
+        lim = (HEIC_MAX_DIFF, HEIC_MAX_LOCAL) if _shape(kp) == _shape(dp) else (RESIZE_MAX_DIFF, RESIZE_MAX_LOCAL)
+        verdict, detail, _ = pixel_verdict(row, *lim)
+        kind = KIND_HEIC if rule == HEIC_RULE else KIND_RESIZED
+        if verdict == "pending":
+            note_pair(keeper, drop, "pending", kind, [detail])
+            continue
+        if verdict != "same":
+            state = "conflict" if verdict == "rotated" else "skip"
+            note_pair(keeper, drop, state, kind, [detail])
+            if state == "conflict":
+                add_conflict(kind, [keeper, drop], [detail], keep_id=keeper, drop_id=drop)
+            continue
+        if not hashes_strict(kp, dp, source_path, dhash_cache):
+            note_pair(keeper, drop, "conflict", kind, ["지각 해시(dHash·pHash)가 엄격 기준을 넘지 못함"])
+            add_conflict(kind, [keeper, drop], ["지각 해시(dHash·pHash)가 엄격 기준을 넘지 못함"],
+                         keep_id=keeper, drop_id=drop)
+            continue
+        why = pair_conflicts(conn, kp, dp)
+        if why:
+            add_conflict(kind, [keeper, drop], why, keep_id=keeper, drop_id=drop)
+            continue
+        keep_path = source_path(keeper)
+        auto.append({
+            "rule": rule, "kind": kind, "keep_id": keeper, "drop_id": drop,
+            "keep_sha": kp["sha256"], "drop_sha": dp["sha256"],
+            "keep_path": str(keep_path) if keep_path is not None else None,
+            "keep_rel": _rel_path(conn, keeper), "drop_rel": _rel_path(conn, drop),
+            "detail": detail, "reason": f"{RULE_LABELS[rule]} · {detail}",
+        })
+
+    # 분류 단계에서 남긴 충돌 중 아직 결과에 없는 것
+    for key, st in pairs_state.items():
+        if st["state"] == "conflict" and key not in conflict_keys and len(key) == 2:
+            add_conflict(st["kind"], sorted(key), st["reasons"])
+
+    pending = sum(1 for st in pairs_state.values() if st["state"] == "pending")
+    skipped = sum(1 for st in pairs_state.values() if st["state"] == "skip")
+    return {"auto": auto, "conflict": conflict, "pending": pending, "skipped": skipped, "compared": compared,
+            "secs": round(time.monotonic() - started, 1)}
+
+
+# ---------------------------------------------------------------- 실행 (apply)
+
+def apply_plan(conn, cfg, plan, *, actor=_ACTOR):
+    """계획의 auto 항목을 실행합니다 — 남길 사진 원본 SHA-256 확인 → 사본 파일을 휴지통(reason=duplicate)으로 →
+    비충돌 정보 이관 → photo_history·photo_auto_log 기록."""
+    decisions = list(plan.get("auto") or [])
+    out = {"moved": 0, "batch": None, "skipped": [], "carried": [], "done": []}
+    if not decisions:
+        return out
+    ready = []
+    for d in decisions:
+        kp = d.get("keep_path") or None
+        ok = False
+        try:
+            ok = bool(kp) and pix.sha256_file(kp) == d["keep_sha"]
+        except OSError:
+            ok = False
+        if not ok:
+            out["skipped"].append({"keep_id": d["keep_id"], "drop_id": d["drop_id"],
+                                   "reason": "남길 사진 원본을 확인할 수 없음"})
+            continue
+        ready.append(d)
+    if not ready:
+        return out
+    batch = pix.new_batch("duplicate")
+    drop_ids = sorted({d["drop_id"] for d in ready})
+    file_ids = [r[0] for r in conn.execute(
+        f"SELECT id FROM photo_files WHERE missing = 0 AND photo_id IN ({','.join('?' * len(drop_ids))})", drop_ids)]
+    kept = {d["drop_id"]: (d["keep_id"], d.get("keep_rel")) for d in ready}
+    res = pix.trash_files(conn, cfg, file_ids, "duplicate", batch, kept)
+    out["batch"] = batch
+    out["skipped"] += [{"path": p, "reason": r} for p, r in res["skipped"]]
+    moved = {r[0]: r[1] for r in conn.execute(
+        "SELECT photo_id, rel_path FROM photo_trash WHERE batch = ?", (batch,))}
+    for d in ready:
+        if d["drop_id"] not in moved:
+            continue
+        keep_id, drop_id = d["keep_id"], d["drop_id"]
+        copied = carry_over(conn, keep_id, d["keep_sha"], drop_id, d["drop_sha"], actor=actor)
+        conn.commit()
+        pix.record_photo_history(conn, drop_id, "duplicate_cleanup", actor=actor, sha256=d["drop_sha"],
+                                 detail=f"중복 사본 정리 — #{keep_id} 유지 · {d['reason']} · 휴지통({batch})")
+        detail = f"#{keep_id} 유지 · #{drop_id} 휴지통 ({d['reason']})"
+        if copied:
+            detail += f" — 옮김: {', '.join(copied)}"
+        pix.record_auto_log(conn, AUTO_ACTION, target=(d.get("drop_rel") or f"#{drop_id}"), detail=detail,
+                            photo_id=drop_id, sha256=d["drop_sha"])
+        conn.commit()
+        out["moved"] += 1
+        out["carried"] += copied
+        out["done"].append({"keep_id": keep_id, "drop_id": drop_id, "rule": d["rule"], "carried": copied})
+    return out
+
+
+def record_conflicts(conn, plan, *, now=None):
+    """자동으로 못 한 충돌·애매한 쌍을 관리자 알림용(photo_auto_log: auto_dedupe_conflict)으로 남깁니다.
+    같은 쌍·같은 사유는 NOTICE_DAYS 안에 한 번만 남깁니다."""
+    conflicts = plan.get("conflict") or []
+    if not conflicts:
+        return 0
+    now_dt = now or datetime.now(timezone.utc)
+    since = (now_dt - timedelta(days=NOTICE_DAYS)).isoformat()
+    seen = set()
+    try:
+        for r in conn.execute("SELECT detail FROM photo_auto_log WHERE action = ? AND created_at >= ?",
+                              (CONFLICT_ACTION, since)):
+            m = _PAIR_RE.match(r["detail"] or "")
+            if m:
+                seen.add((m.group(1), m.group(2), (r["detail"] or "").split("): ", 1)[-1]))
+    except Exception:   # noqa: BLE001 — 예전 DB 에 표가 없으면 새로 남깁니다
+        seen = set()
+    entries = []
+    for c in conflicts:
+        ids = list(c.get("ids") or [])
+        if not ids:
+            continue
+        a = ids[0]
+        b = ids[1] if len(ids) > 1 else ids[0]
+        reasons = "; ".join(c.get("reasons") or []) or "확인 필요"
+        if a > b:
+            a, b = b, a
+        key = (str(a), str(b), reasons)
+        if key in seen:
+            continue
+        seen.add(key)
+        entries.append((CONFLICT_ACTION, c.get("keep_id", ids[0]), None,
+                        f"#{a} ↔ #{b}", f"#{a} ↔ #{b} ({c.get('kind') or KIND_MIXED}): {reasons}"))
+    if not entries:
+        return 0
+    pix.record_auto_log_many(conn, [(e[0], e[1], e[2], e[3], e[4]) for e in entries], created_at=now_dt.isoformat())
+    conn.commit()
+    return len(entries)
+
+
+def open_conflicts(conn, now=None, days=NOTICE_DAYS):
+    """아직 둘 다 살아 있는(민감·숨김 제외) 자동 정리 보류 쌍 수와 마지막 기록 번호, HEIC·JPG / 크기 다른 사본 분류."""
+    now_dt = now or datetime.now(timezone.utc)
+    since = (now_dt - timedelta(days=days)).isoformat()
+    out = {"count": 0, "heic": 0, "other": 0, "last_id": 0}
+    try:
+        rows = conn.execute(
+            "SELECT id, detail FROM photo_auto_log WHERE action = ? AND created_at >= ? ORDER BY id",
+            (CONFLICT_ACTION, since)).fetchall()
+    except Exception:   # noqa: BLE001
+        return out
+    pairs = []
+    for r in rows:
+        m = _PAIR_RE.match(r["detail"] or "")
+        if m:
+            pairs.append((int(m.group(1)), int(m.group(2)), m.group(3), r["id"]))
+            out["last_id"] = max(out["last_id"], r["id"])
+    if not pairs:
+        return out
+    ids = {i for a, b, _k, _rid in pairs for i in (a, b)}
+    alive = {}
+    for chunk in _chunks(ids):
+        marks = ",".join("?" * len(chunk))
+        for r in conn.execute(
+                f"""SELECT p.id, p.sha256, COALESCE(f.sensitive, 0) AS sensitive, COALESCE(f.hidden, 0) AS hidden
+                    FROM photos p LEFT JOIN photo_flags f ON f.sha256 = p.sha256
+                    WHERE p.id IN ({marks})
+                      AND EXISTS (SELECT 1 FROM photo_files pf WHERE pf.photo_id = p.id AND pf.missing = 0)""", chunk):
+            if not r["sensitive"] and not r["hidden"]:
+                alive[r["id"]] = True
+    seen = set()
+    for a, b, kind, _rid in pairs:
+        if a not in alive or b not in alive:
+            continue
+        key = frozenset((a, b))
+        if key in seen:
+            continue
+        seen.add(key)
+        out["count"] += 1
+        if kind == KIND_HEIC:
+            out["heic"] += 1
+        else:
+            out["other"] += 1
+    return out
+
+
+def after_scan(conn, cfg, budget=120.0):
+    """스캔 끝에 부릅니다 (photo_index.find_same_copies_after_scan). config photo_index.auto_dedupe 가 참일 때만 돕니다."""
+    if not cfg.get("auto_dedupe"):
+        return None
+    plan = build_plan(conn, cfg, budget=budget)
+    res = apply_plan(conn, cfg, plan) if plan["auto"] else {"moved": 0, "carried": []}
+    n_conf = record_conflicts(conn, plan)
+    return {"auto": len(plan["auto"]), "moved": res.get("moved", 0), "conflict": len(plan["conflict"]),
+            "conflict_logged": n_conf, "pending": plan["pending"], "compared": plan["compared"]}
+
+
+# ---------------------------------------------------------------- CLI
+
+def _fmt_photos(conn, ids):
+    out = []
+    for chunk in _chunks(ids):
+        marks = ",".join("?" * len(chunk))
+        for r in conn.execute(
+                f"""SELECT p.id, p.format, p.width, p.height, p.taken_at,
+                           (SELECT rel_path FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0 ORDER BY f.id LIMIT 1) AS rel
+                    FROM photos p WHERE p.id IN ({marks})""", chunk):
+            out.append(dict(r))
+    return out
+
+
+def _print_plan(conn, plan, show=20):
+    auto = plan["auto"]
+    by_rule = {HEIC_RULE: 0, ORIGINAL_RULE: 0}
+    for d in auto:
+        by_rule[d["rule"]] = by_rule.get(d["rule"], 0) + 1
+    conf = plan["conflict"]
+    heic_conf = sum(1 for c in conf if c.get("kind") == KIND_HEIC)
+    other_conf = len(conf) - heic_conf
+    print("=" * 70)
+    print("♻️ 자동 중복 정리 — DRY-RUN (파일을 옮기지 않았습니다)")
+    print(f"  자동 처리 대상      : {len(auto)}건  (HEIC 원본 유지 {by_rule[HEIC_RULE]}건 · 크기 다른 사본 정리 {by_rule[ORIGINAL_RULE]}건)")
+    print(f"  확인 필요(충돌)     : {len(conf)}건  (HEIC·JPG {heic_conf}건 · 그 밖 {other_conf}건) → 관리자 알림 대상")
+    print(f"  그림 비교 대기      : {plan['pending']}쌍 (다음 실행에서 이어서)")
+    print(f"  중복 아님(건너뜀)   : {plan['skipped']}쌍")
+    print(f"  이번에 비교한 쌍    : {plan['compared']}쌍 · {plan['secs']}초")
+    if auto:
+        print("\n[자동 처리 대상]" + (f" (앞 {show}건)" if len(auto) > show else ""))
+        info = {r["id"]: r for r in _fmt_photos(conn, [i for d in auto for i in (d["keep_id"], d["drop_id"])])}
+        for d in auto[:show]:
+            k, p = info.get(d["keep_id"], {}), info.get(d["drop_id"], {})
+            print(f"  - 유지 #{d['keep_id']} {k.get('rel')} ({k.get('format')} {k.get('width')}×{k.get('height')} {k.get('taken_at') or '날짜없음'})")
+            print(f"    정리 #{d['drop_id']} {p.get('rel')} ({p.get('format')} {p.get('width')}×{p.get('height')} {p.get('taken_at') or '날짜없음'}) — {d['reason']}")
+    if conf:
+        print("\n[확인 필요 — 자동 정리 보류]" + (f" (앞 {show}건)" if len(conf) > show else ""))
+        ids = [i for c in conf[:show] for i in (c.get("ids") or [])]
+        info = {r["id"]: r for r in _fmt_photos(conn, ids)}
+        for c in conf[:show]:
+            ids2 = c.get("ids") or []
+            parts = [f"#{i} {info.get(i, {}).get('rel')} ({info.get(i, {}).get('format')} {info.get(i, {}).get('width')}×{info.get(i, {}).get('height')})" for i in ids2[:4]]
+            print(f"  - {' ↔ '.join(parts)} [{c.get('kind')}]")
+            print(f"    이유: {'; '.join(c.get('reasons') or [])}")
+    print("=" * 70)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    for name in ("plan", "apply"):
+        sp = sub.add_parser(name)
+        sp.add_argument("--budget", type=float, default=900.0, help="그림 비교(compare_images)에 쓸 최대 시간(초)")
+        sp.add_argument("--json", action="store_true", help="요약만 JSON 으로 출력")
+        sp.add_argument("--show", type=int, default=20, help="목록에 보여 줄 건수")
+        if name == "apply":
+            sp.add_argument("--yes", action="store_true", help="실제로 휴지통으로 옮깁니다 (없으면 plan 과 같음)")
+    args = parser.parse_args(argv)
+
+    cfg = pix.load_config()
+    conn = pix.connect(cfg["db_path"])
+    try:
+        plan = build_plan(conn, cfg, budget=args.budget)
+        if args.json:
+            summary = {"auto": len(plan["auto"]), "conflict": len(plan["conflict"]),
+                       "heic_auto": sum(1 for d in plan["auto"] if d["rule"] == HEIC_RULE),
+                       "original_auto": sum(1 for d in plan["auto"] if d["rule"] == ORIGINAL_RULE),
+                       "heic_conflict": sum(1 for c in plan["conflict"] if c.get("kind") == KIND_HEIC),
+                       "other_conflict": sum(1 for c in plan["conflict"] if c.get("kind") != KIND_HEIC),
+                       "pending": plan["pending"], "skipped": plan["skipped"], "compared": plan["compared"],
+                       "secs": plan["secs"]}
+            print(json.dumps(summary, ensure_ascii=False))
+        else:
+            _print_plan(conn, plan, show=args.show)
+        if args.cmd == "apply" and getattr(args, "yes", False):
+            res = apply_plan(conn, cfg, plan)
+            n_conf = record_conflicts(conn, plan)
+            print(f"[+] 자동 정리 실행: {res['moved']}장 휴지통 · 배치 {res['batch']} · 충돌 알림 기록 {n_conf}건")
+        elif args.cmd == "apply":
+            print("[i] --yes 가 없어 실행하지 않았습니다 (dry-run 과 같음).")
+        return 0
+    finally:
+        conn.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

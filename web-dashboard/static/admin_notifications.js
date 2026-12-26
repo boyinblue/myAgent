@@ -70,6 +70,14 @@
       window.openSamePictureView();
       return;
     }
+    if (target.open === 'openHeicPairsCheckView' && typeof window.openHeicPairsCheckView === 'function') {
+      window.openHeicPairsCheckView();
+      return;
+    }
+    if (target.open === 'openSimilarListView' && typeof window.openSimilarListView === 'function') {
+      window.openSimilarListView();
+      return;
+    }
     if (target.tab && typeof window.switchTab === 'function') window.switchTab(target.tab);
     if (target.card && typeof window.openSettingsDetail === 'function') {
       // 설정 탭이 열린 다음 카드를 엽니다

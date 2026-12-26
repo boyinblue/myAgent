@@ -5252,6 +5252,8 @@
                       <option value="old_mark_sensitive">🔒 (예전) 오래된 사진 민감 지정</option>
                       <option value="missing_delete">🗑 누락 삭제</option>
                       <option value="same_copy_found">🟰 그림 같은 사본</option>
+                      <option value="auto_dedupe_done">♻️ 자동 중복 정리</option>
+                      <option value="auto_dedupe_conflict">♻️ 자동 정리 보류(확인 필요)</option>
                     </select>
                     <input type="search" id="photoAutoLogQuery" placeholder="경로·내용 검색" oninput="renderPhotoAutoLog()">
                     <button type="button" onclick="loadPhotoAutoLog(true)">🔄 새로고침</button>
@@ -14687,6 +14689,20 @@
     setPhotoMode('similar');
   }
 
+  // 🔔 알림에서 📎 HEIC·JPG 짝의 '⚠️ 확인 필요' 탭을 바로 엽니다 (자동 정리 보류 — HEIC·JPG)
+  function openHeicPairsCheckView() {
+    heicPairs.kind = 'check';
+    openPhotoManagePage('heic');
+    setPhotoMode('heic');
+  }
+
+  // 🔔 알림에서 🪞 비슷한 사진 정리의 전체 목록을 바로 엽니다 (자동 정리 보류 — 크기 다른 사본)
+  function openSimilarListView() {
+    similarView.view = 'all';
+    openPhotoManagePage('similar');
+    setPhotoMode('similar');
+  }
+
   function similarHeadHtml(d) {
     const tab = (view, label) => `<button type="button" class="photo-mode${similarView.view === view ? ' active' : ''}" onclick="setSimilarView('${view}')">${label} ${d.counts[view].toLocaleString()}개</button>`;
     const same = similarView.view === 'same';
@@ -19025,6 +19041,8 @@
     old_mark_sensitive: { label: '🔒 (예전) 오래된 사진 민감 지정', cls: 'mark' },
     missing_delete: { label: '🗑 누락 삭제', cls: 'del' },
     same_copy_found: { label: '🟰 그림 같은 사본', cls: 'exif' },
+    auto_dedupe_done: { label: '♻️ 자동 중복 정리', cls: 'del' },
+    auto_dedupe_conflict: { label: '♻️ 자동 정리 보류(확인 필요)', cls: 'exif' },
   };
   let photoAutoLog = { loaded: false, loading: false, entries: [], counts: [], loadedKey: '', total: 0 };
 
