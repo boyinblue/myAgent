@@ -30,11 +30,7 @@ import photos as photos_api
 import staff_hold
 import photo_index as pix
 
-try:   # 살짝 잘린 사진 파일도 열 수 있게 (기본 Pillow 는 OSError: image file is truncated)
-    from PIL import ImageFile as _PILImageFile
-    _PILImageFile.LOAD_TRUNCATED_IMAGES = True
-except ImportError:
-    pass
+# ⚠️ ImageFile.LOAD_TRUNCATED_IMAGES 전역 설정은 건드리지 않습니다 (기본 False 유지 — 손상 감지 보존).
 
 bp = Blueprint("faces", __name__)
 _auth = {"is_authenticated": lambda: False, "is_admin": lambda: False}

@@ -6,8 +6,9 @@
 - record_gemini_usage(): usageMetadata 추출, 상태 정규화, 키 마스킹, DB 오류에도 예외 없음.
 - gemini_usage_summary(): 최근 N일 집계(기능·모델별 호출/토큰/상태)와 recent limit.
 - GET /api/admin/gemini-usage: 비관리자·role 'user' 403 admin_required, 관리자 200 JSON.
-- ImageFile.LOAD_TRUNCATED_IMAGES: photo_index·photo_ai·photos·faces import 후 True,
-  살짝 잘린 JPEG 는 열리고, 이미지가 아닌 파일은 여전히 오류.
+- ImageFile.LOAD_TRUNCATED_IMAGES: 기본 False 유지(전역으로 켜지 않음). 잘린 JPEG 는 기본 설정에서
+  OSError(truncated)로 잡히고, 썸네일 생성(make_thumbnail)만 잠깐 허용(allow_truncated_images)해 복구.
+  analyze_image 는 error 를 그대로 기록하고, 이미지가 아닌 파일은 여전히 오류.
 - 템플릿: #geminiUsageBox 가 Settings 탭 관리자 블록 안에 배선됨.
 - 호출 배선: _ask_gemini_text / photo_dedupe._gemini / autopilot.ask_gemini 가 기록을 남김.
 
@@ -329,7 +330,7 @@ class GeminiUsageApiTest(unittest.TestCase):
 
 
 class LoadTruncatedImagesTest(unittest.TestCase):
-    """ImageFile.LOAD_TRUNCATED_IMAGES — 잘린 JPEG 는 열고, 이미지 아닌 파일은 그대로 오류."""
+    """ImageFile.LOAD_TRUNCATED_IMAGES — 기본 False 유지 + 썸네일 생성 때만 잘린 이미지 폴백 복구."""
 
     @staticmethod
     def noisy_jpeg(size=300):
@@ -344,51 +345,132 @@ class LoadTruncatedImagesTest(unittest.TestCase):
         img.save(buf, "JPEG", quality=90)
         return buf.getvalue()
 
-    def test_modules_set_flag_and_import_cleanly(self):
+    def setUp(self):
         from PIL import ImageFile
-        self.assertIs(ImageFile.LOAD_TRUNCATED_IMAGES, True)
+        self._prev_flag = ImageFile.LOAD_TRUNCATED_IMAGES
+
+    def tearDown(self):
+        from PIL import ImageFile
+        ImageFile.LOAD_TRUNCATED_IMAGES = self._prev_flag
+
+    def test_modules_keep_default_false(self):
+        from PIL import ImageFile
+        self.assertIs(ImageFile.LOAD_TRUNCATED_IMAGES, False)
         for mod in (pix, photo_ai, photos, faces_api):
             self.assertIsNotNone(mod)
-        for rel in ("tools/photo_index.py", "tools/photo_ai.py", "web-dashboard/photos.py", "web-dashboard/faces.py"):
+        for rel in ("tools/photo_ai.py", "web-dashboard/photos.py", "web-dashboard/faces.py",
+                    "tools/post_day_linker.py"):
             source = (WEB_DASHBOARD_DIR.parent / rel).read_text(encoding="utf-8")
-            self.assertIn("LOAD_TRUNCATED_IMAGES = True", source, f"{rel} 에 잘린 이미지 허용 설정이 없습니다")
+            self.assertNotIn("LOAD_TRUNCATED_IMAGES = True", source,
+                             f"{rel} 이 전역 LOAD_TRUNCATED_IMAGES 를 True 로 바꾸면 안 됩니다")
 
-    def test_truncated_jpeg_decodes_instead_of_raising_oserror(self):
+    def test_truncated_jpeg_raises_by_default_and_context_restores_flag(self):
         from PIL import Image, ImageFile
         data = self.noisy_jpeg()
         truncated = data[: int(len(data) * 0.6)]
 
         # 기본(Pillow 설정 꺼짐)에서는 OSError: image file is truncated
-        ImageFile.LOAD_TRUNCATED_IMAGES = False
-        try:
-            with self.assertRaises(OSError):
-                with Image.open(io.BytesIO(truncated)) as im:
-                    im.load()
-        finally:
-            ImageFile.LOAD_TRUNCATED_IMAGES = True   # 모듈이 켜 둔 상태로 되돌림
+        with self.assertRaises(OSError) as ctx:
+            with Image.open(io.BytesIO(truncated)) as im:
+                im.load()
+        self.assertIn("truncated", str(ctx.exception).lower())
 
-        with Image.open(io.BytesIO(truncated)) as im:
-            im.load()
-            self.assertEqual(im.size, (300, 300))
+        # allow_truncated_images() 안에서만 열리고, 나오면 원래 값(False)으로 복원
+        self.assertIs(ImageFile.LOAD_TRUNCATED_IMAGES, False)
+        with pix.allow_truncated_images():
+            self.assertIs(ImageFile.LOAD_TRUNCATED_IMAGES, True)
+            with Image.open(io.BytesIO(truncated)) as im:
+                im.load()
+                self.assertEqual(im.size, (300, 300))
+        self.assertIs(ImageFile.LOAD_TRUNCATED_IMAGES, False)
 
-        # 실제 사진 분석 이미지 준비 경로(photo_ai.prepare_image)도 잘린 파일을 연다
+        # 안에서 예외가 나도 finally 로 복원
+        with self.assertRaises(RuntimeError):
+            with pix.allow_truncated_images():
+                raise RuntimeError("boom")
+        self.assertIs(ImageFile.LOAD_TRUNCATED_IMAGES, False)
+
+    def test_allow_truncated_images_serializes_threads_and_restores_flag(self):
+        import threading
+        from PIL import ImageFile
+        guard = threading.Lock()
+        state = {"active": 0, "max": 0}
+        errors = []
+
+        def worker():
+            try:
+                with pix.allow_truncated_images():
+                    with guard:
+                        state["active"] += 1
+                        state["max"] = max(state["max"], state["active"])
+                    time.sleep(0.02)
+                    if ImageFile.LOAD_TRUNCATED_IMAGES is not True:
+                        errors.append("flag off inside context")
+                    with guard:
+                        state["active"] -= 1
+            except Exception as exc:   # pragma: no cover
+                errors.append(repr(exc))
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(state["max"], 1)   # Lock 으로 한 번에 하나만 켭니다
+        self.assertIs(ImageFile.LOAD_TRUNCATED_IMAGES, False)
+
+    def test_make_thumbnail_recovers_truncated_jpeg_and_restores_flag(self):
+        from PIL import Image, ImageFile
+        data = self.noisy_jpeg()
+        truncated = data[: int(len(data) * 0.6)]
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "truncated.jpg"
             src.write_bytes(truncated)
-            jpeg = photo_ai.prepare_image(str(src), 120)
-            self.assertTrue(jpeg.startswith(b"\xff\xd8"))
-            with Image.open(io.BytesIO(jpeg)) as out:
-                self.assertLessEqual(max(out.size), 120)
+            dest = Path(tmp) / "thumb.jpg"
+            out = pix.make_thumbnail(str(src), str(dest), "s", 0)
+            self.assertEqual(Path(out), dest)
+            self.assertTrue(dest.is_file())
+            self.assertIs(ImageFile.LOAD_TRUNCATED_IMAGES, False)
+            with Image.open(dest) as thumb:
+                self.assertEqual(thumb.format, "JPEG")
+                self.assertLessEqual(max(thumb.size), pix.THUMB_SIZES["s"])
 
-    def test_non_image_garbage_still_raises(self):
-        from PIL import Image, UnidentifiedImageError
-        garbage = b"this is definitely not an image\n" * 20
-        with self.assertRaises((UnidentifiedImageError, OSError)):
-            with Image.open(io.BytesIO(garbage)) as im:
-                im.load()
+    def test_analyze_image_keeps_truncated_error(self):
+        from PIL import ImageFile
+        data = self.noisy_jpeg()
+        truncated = data[: int(len(data) * 0.6)]
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "truncated.jpg"
+            src.write_bytes(truncated)
+            meta = pix.analyze_image(str(src), ".jpg")
+            self.assertIn("error", meta)
+            self.assertIn("truncated", meta["error"].lower())
+            self.assertIs(ImageFile.LOAD_TRUNCATED_IMAGES, False)
+
+    def test_corrupt_files_still_fail_in_make_thumbnail(self):
+        from PIL import ImageFile
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "thumb.jpg"
+            garbage = Path(tmp) / "garbage.jpg"
+            garbage.write_bytes(b"this is definitely not an image\n" * 20)
+            with self.assertRaises(Exception):
+                pix.make_thumbnail(str(garbage), str(dest), "s", 0)
+            self.assertFalse(dest.exists())
+            self.assertIs(ImageFile.LOAD_TRUNCATED_IMAGES, False)
+
+            # True 로도 못 여는 파일(그림 데이터가 거의 없는 머리만 남은 파일)은 기존처럼 실패
+            header_only = Path(tmp) / "header_only.jpg"
+            header_only.write_bytes(self.noisy_jpeg()[:30])
+            with self.assertRaises(Exception):
+                pix.make_thumbnail(str(header_only), str(dest), "s", 0)
+            self.assertFalse(dest.exists())
+            self.assertIs(ImageFile.LOAD_TRUNCATED_IMAGES, False)
+
+    def test_non_image_garbage_still_errors_in_prepare_image(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "garbage.jpg"
-            src.write_bytes(garbage)
+            src.write_bytes(b"this is definitely not an image\n" * 20)
             with self.assertRaises(Exception):
                 photo_ai.prepare_image(str(src), 100)
 
