@@ -491,11 +491,10 @@ class PhotoDaysYearSyncJsTest(unittest.TestCase):
         ctx = self._make_ctx()
         ctx.eval("""
           var __resetIds = ['photoYear', 'photoMonth', 'photoCamera', 'photoFolder', 'photoQuery', 'photoFrom',
-                            'photoTo', 'photoType', 'photoTag', 'photoHas', 'photoSort', 'photoLiked', 'photoDisliked',
+                            'photoTo', 'photoType', 'photoTag', 'photoHas', 'photoSort',
                             'photoDaysYear'];
           __resetIds.forEach(function (id) {
             if (!__els[id]) __els[id] = { value: '', checked: false };
-            if (id === 'photoLiked' || id === 'photoDisliked') __els[id].checked = true;
           });
           function renderDirChip() {}
           function renderTagChip() {}

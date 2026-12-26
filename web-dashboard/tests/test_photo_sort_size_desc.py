@@ -155,9 +155,9 @@ class PhotoSortSizeDescTest(unittest.TestCase):
         # 하루씩 보기에 들어갈 때 원래 정렬을 저장하고 나올 때 되돌리므로 size_desc 도 그대로 복원됩니다
         self.assertIn("photoState.sortBeforeDays = sortSel.value;", TEMPLATE)
         self.assertIn("if (!keepSort && photoState.sortBeforeDays !== undefined) sortSel.value = photoState.sortBeforeDays;", TEMPLATE)
-        # 기본값(uploaded_desc)이 아닌 정렬은 활성 필터 개수에 셉니다
-        fn = TEMPLATE.split("function activePhotoFilterCount()", 1)[1].split("function updatePhotoFilterBadge()", 1)[0]
-        self.assertIn("if (sortVal && sortVal !== defaultSort && sortVal !== 'random') n += 1;", fn)
+        # 기본이 아닌 정렬은 👁 보기 버튼에 표시합니다
+        fn = TEMPLATE.split("function photoSortChanged()", 1)[1].split("function updatePhotoViewBadge()", 1)[0]
+        self.assertIn("return !!sortVal && sortVal !== defaultSort && sortVal !== 'random';", fn)
 
 
 if __name__ == "__main__":

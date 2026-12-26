@@ -121,10 +121,10 @@ class PhotoDefaultSortApiTest(unittest.TestCase):
         # 필터 초기화는 일반 목록에서 최근 업로드순, 하루씩 보기에서 오래된 촬영순
         self.assertIn("document.getElementById('photoSort').value = photoState.mode === 'days' ? 'taken_asc' : 'uploaded_desc';",
                       TEMPLATE)
-        # 기본 정렬은 필터 개수에 세지 않습니다
-        fn = TEMPLATE.split("function activePhotoFilterCount()", 1)[1].split("function updatePhotoFilterBadge()", 1)[0]
+        # 기본이 아닌 정렬은 👁 보기 버튼에 표시합니다
+        fn = TEMPLATE.split("function photoSortChanged()", 1)[1].split("function updatePhotoViewBadge()", 1)[0]
         self.assertIn("const defaultSort = photoState.mode === 'days' ? 'taken_asc' : 'uploaded_desc';", fn)
-        self.assertIn("if (sortVal && sortVal !== defaultSort && sortVal !== 'random') n += 1;", fn)
+        self.assertIn("return !!sortVal && sortVal !== defaultSort && sortVal !== 'random';", fn)
 
 
 if __name__ == "__main__":

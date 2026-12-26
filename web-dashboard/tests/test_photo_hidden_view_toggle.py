@@ -170,7 +170,6 @@ class PhotoHiddenViewScriptTest(unittest.TestCase):
           elVals.photoSort.value = '';
           var document = {
             getElementById: function (id) {
-              if (id === 'photoLiked' || id === 'photoDisliked') return { checked: false };
               return elVals[id] || null;
             }
           };

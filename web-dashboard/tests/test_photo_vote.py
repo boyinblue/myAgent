@@ -390,7 +390,8 @@ class HealthPhotoDateLinkTest(unittest.TestCase):
         self.assertIn("photo-dislike-btn", html)
         self.assertIn("toggleDislike(", html)
         self.assertIn("/vote`", html)
-        self.assertIn("👍 좋아요만", html)
+        self.assertNotIn("👍 좋아요만", html)   # 좋아요만·비추천만 필터는 없앴습니다
+        self.assertNotIn("👎 비추천만", html)
         self.assertIn("👎 비추천", html)
         self.assertNotIn("♥ 좋아요", html)
         # 가상 직원: 자리 클릭은 업무 보고 팝업을 엽니다 (바로 callStaff 하지 않음)
