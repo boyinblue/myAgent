@@ -1,4 +1,4 @@
-# MyAgent 사진 업로더 (MyAgentUploader.exe) — v1.1.9
+# MyAgent 사진 업로더 (MyAgentUploader.exe) — v1.1.10
 
 Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 사진 보관함과 파일 내용(`sha256`)으로 대조해
 
@@ -9,12 +9,12 @@ Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 
 | **서버에서 지운 사진** | 서버 정리함(`photo_trash`)에서 지운 사진 | 다시 올리지 않도록 별도 표시 · **기본 체크 해제** · 체크 후 **⬆ 선택 강제 업로드**(Yes/No 확인) 또는 **🗑 선택 파일 삭제**(외장하드 로컬 정리) |
 
 으로 나눠 보여 주는 데스크톱 앱입니다. Python 표준 라이브러리(tkinter) + 사진 썸네일용 **Pillow**(선택적 `pillow-heif`)로 단일 `.exe`를 빌드합니다.
-현재 버전은 창 제목(`MyAgent 사진 업로더 v1.1.9`)과 상단 헤더에 표시되고, 새 버전은 앱 안에서 확인·교체합니다.
+현재 버전은 창 제목(`MyAgent 사진 업로더 v1.1.10`)과 상단 헤더에 표시되고, 새 버전은 앱 안에서 확인·교체합니다.
 버전의 단일 진실 공급원은 `version.py` 의 `APP_VERSION` 입니다.
 
 ## 받기 · 실행
 
-1. GitHub 저장소 → **Releases** 의 최신 릴리스(`v1.1.9` 이상)에서 `MyAgentUploader.exe` 를 내려받습니다.
+1. GitHub 저장소 → **Releases** 의 최신 릴리스(`v1.1.10` 이상)에서 `MyAgentUploader.exe` 를 내려받습니다.
    (Actions 실행의 아티팩트 **`MyAgentUploader-exe`** 에도 같은 파일이 올라옵니다 — 이쪽은 GitHub 로그인이 필요합니다.)
 2. `MyAgentUploader.exe` 를 두 번 눌러 실행합니다. 설치가 필요 없습니다. (Windows 10/11 64비트)
 3. 처음 실행하면 창이 열리고, 토큰·주소는 이 PC의 로컬 설정 파일에만 저장됩니다:
@@ -43,7 +43,7 @@ Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 
 - 파일마다 `sha256` 을 계산하고, 서버 `POST /api/phone/check-hashes` 에 **500개씩 배치**로 물어 세 목록으로 나눕니다.
   서버는 해시의 존재/삭제 여부만 돌려주며 경로·파일 이름·민감/숨김 정보는 보내지 않습니다.
 - **✕ 취소**로 언제든 중단할 수 있습니다.
-- **🧹 빈 폴더 정리** — 지금 고른 폴더 아래의 **빈 디렉토리**(파일·하위 폴더가 없고, 하위 빈 폴더를 함께 지우면 비게 되는 폴더)를 깊은 폴더부터(`os.rmdir`) 정리합니다. 개수와 샘플 경로를 확인 대화상자로 보여 주고, 확인해야만 지웁니다. 맨 위 폴더(루트)와 `$RECYCLE.BIN` · `System Volume Information` · `.Spotlight-V100` · `.Trashes` 같은 시스템 폴더는 건드리지 않습니다. 완료 후 `N개 빈 폴더 삭제 (실패 M개)` 를 표시합니다.
+- **🧹 빈 폴더 정리** — 지금 고른 폴더 아래의 **빈 디렉토리**(파일·하위 폴더가 없고, 하위 빈 폴더를 함께 지우면 비게 되는 폴더)를 깊은 폴더부터(`os.rmdir`) 정리합니다. Windows 가 사진 폴더에 남기는 **`Thumbs.db` · `desktop.ini` 만 들어 있는 폴더**도 빈 폴더로 보고 그 파일과 함께 정리합니다(v1.1.10 — 아래 2-3 참고). 확인 대화상자에 제거될 폴더 수와 함께 **함께 지워질 `Thumbs.db` · `desktop.ini` 개수**와 샘플 경로를 보여 주고, 확인해야만 지웁니다. 맨 위 폴더(루트)와 `$RECYCLE.BIN` · `System Volume Information` · `.Spotlight-V100` · `.Trashes` 같은 시스템 폴더는 건드리지 않습니다. 완료 후 `N개 빈 폴더 삭제 (실패 M개)` (+ 함께 지운 `Thumbs.db` · `desktop.ini` 개수) 를 표시합니다.
 - 목록(업로드 대상 · 삭제 가능 · 서버에서 지운 사진)의 **행을 더블클릭**하면 그 로컬 파일을 Windows 기본 연결 프로그램으로 엽니다 (사진·동영상 바로 보기). **‘선택’ 칸 더블클릭은 체크 토글**이며 파일을 열지 않습니다. 파일이 이미 없으면 안내만 띄웁니다.
 
 ### 2-1) 사진 미리보기 · Shift/Ctrl 멀티 선택 (v1.1.8)
@@ -60,6 +60,15 @@ Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 
 - 기본 창 크기(1280px · 미리보기 패널 포함)에서 **`서버에서 지운 사진` 탭의 `☑ 전체 선택` 버튼이 보이지 않거나 눌리지 않던 문제**를 고쳤습니다.
   탭 위 한 줄에 요약 문구와 버튼을 같이 붙이다 보니, 요약 문구가 가장 긴 이 탭에서 문구가 폭을 다 차지해 마지막에 붙은 `☑ 전체 선택` 버튼이 폭 0 으로 밀려 사라졌습니다.
 - 이제 **요약 문구 줄과 버튼 줄을 분리**해, 창 폭이 좁아도 세 탭 모두 `☑ 전체 선택` · `☐ 전체 해제` · 동작 버튼 · `영구 삭제` 체크박스가 항상 보입니다(기본 체크 해제 정책은 그대로 — 버튼을 눌렀을 때만 전체 선택).
+
+### 2-3) 빈 폴더 정리 — Thumbs.db · desktop.ini 만 남은 폴더도 정리 (v1.1.10)
+
+- **`Thumbs.db` · `desktop.ini` 만 들어 있는 폴더**도 빈 폴더로 보고, 파일을 함께 지운 뒤 폴더를 정리합니다. Windows 사진 폴더를 비운 뒤 늘 남던 `Thumbs.db` · `desktop.ini` 때문에 폴더가 지워지지 않던 문제를 해결했습니다.
+- 허용하는 메타데이터 파일은 **파일명 정확 일치**(대소문자 무시)로 `Thumbs.db` · `desktop.ini` 두 가지뿐입니다. 그 밖의 파일(다른 숨김 파일 `.nomedia` · `.DS_Store`, 사용자 문서·사진, `Thumbs.db.bak` · `desktop.ini.txt` 같은 비슷한 이름)이 **하나라도 있으면 그 폴더와 메타데이터 파일을 절대 지우지 않습니다**.
+- 하위 폴더는 **bottom-up** 으로 처리해, 하위 폴더가 먼저 비워져 제거된 뒤 상위 폴더에 `Thumbs.db` · `desktop.ini` 만 남으면 상위 폴더도 함께 정리합니다.
+- Windows 에서 이 파일들은 보통 `hidden` · `system` · `read-only` 속성이므로, 삭제 전에 **쓰기 가능하도록 속성을 바꾼 뒤**(`os.chmod(..., S_IWRITE)`) 지웁니다. 폴더 `rmdir` 이 실패하면(사용 중 · 권한 등) 건너뛰고 실패 개수와 사유를 알려 줍니다.
+- 삭제 확인 창에 **제거될 폴더 수와 함께 `Thumbs.db` · `desktop.ini` 파일 개수**를 보여 주고, 완료 문구에도 함께 지운 개수를 표시합니다 — 예: `3개 빈 폴더 삭제 (실패 0개) · Thumbs.db 2개 · desktop.ini 1개 삭제`.
+- 맨 위 폴더(루트)의 파일과 `$RECYCLE.BIN` · `System Volume Information` 같은 시스템 폴더 안은 그대로 건드리지 않습니다.
 
 ### 3) 업로드
 
@@ -181,7 +190,7 @@ GitHub Actions `.github/workflows/build-pc-uploader-2.yml` 이 `windows-latest` 
 | `updater.py` | GitHub Releases 확인 · SHA-256 검증 다운로드 · `.bat` 교체 스크립트 |
 | `api_client.py` | `ping` · `check-hashes` · `upload` · `pairing/exchange` (Bearer 기기 토큰, 표준 라이브러리) |
 | `deleter.py` | 휴지통 이동(`SHFileOperationW` FOF_ALLOWUNDO / send2trash) · 영구 삭제 |
-| `empty_dirs.py` | 빈 디렉토리 bottom-up 탐색 · 시스템 폴더 제외 · `os.rmdir` 제거 (순수 로직) |
+| `empty_dirs.py` | 빈 디렉토리 bottom-up 탐색 · `Thumbs.db` · `desktop.ini` 만 남은 폴더 정리(메타데이터 개수 집계 · 삭제 전 쓰기 가능 처리) · 시스템 폴더 제외 · `os.rmdir` 제거 (순수 로직) |
 | `preview.py` | 사진 미리보기 썸네일(Pillow · EXIF 회전 · HEIC 선택) · 세대 번호 토큰 · 정보 문구 (순수 로직) |
 | `requirements.txt` | 빌드 의존성 (`Pillow`, 주석으로 선택적 `pillow-heif`) |
 | `settings_store.py` | 로컬 설정 파일 읽기/쓰기 (`%APPDATA%\MyAgentUploader\config.json`) |
@@ -196,5 +205,6 @@ GitHub Actions `.github/workflows/build-pc-uploader-2.yml` 이 `windows-latest` 
 | `tests/test_gui_cache_update.py` | GUI 버전 표시 · 캐시 복원/갱신 · 업데이트 확인 대화 흐름 테스트 |
 | `tests/test_gui_delete_open.py` | 삭제 후 목록/체크/캐시 제거 · 실패 항목 유지 · 더블클릭 열기(체크 칸 제외) · 빈 폴더 정리 대화 테스트 |
 | `tests/test_empty_dirs.py` | 빈 폴더 bottom-up 탐색/제거 · 파일 있는 폴더·루트·시스템 폴더 보존 테스트 |
+| `tests/test_empty_dirs_metadata.py` | `Thumbs.db` · `desktop.ini` 만 남은 폴더 정리(v1.1.10) — 대소문자 변형 · 다른 숨김 파일·비슷한 이름 보존 · 중첩 bottom-up · read-only 파일 삭제 · rmdir 실패 집계 · 확인 창·완료 문구 개수 표시 테스트 |
 | `tests/test_gui_deleted_select_all.py` | '서버에서 지운 사진' 탭 전체 선택 회귀 테스트 — 요약 문구와 버튼 줄 분리(좁은 창에서도 버튼이 밀려 사라지지 않음) · 실제 Tk 레이아웃(디스플레이 있을 때)에서 전체 선택 버튼 폭·동작 확인 |
 | `tests/test_gui_preview_multiselect.py` | 미리보기 헬퍼(EXIF 회전·리사이즈·동영상/없는 파일/손상 파일·세대 토큰) · Shift/Ctrl 클릭 비가로채기 · 다중 선택 일괄 체크 · Space · Ctrl+A · `selectmode="extended"` 테스트 |

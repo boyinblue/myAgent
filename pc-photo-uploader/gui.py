@@ -44,7 +44,7 @@ except Exception:   # noqa: BLE001 — Pillow 가 없어도 앱은 안내 문구
     ImageTk = None
     IMAGETK_AVAILABLE = False
 
-APP_TITLE = window_title()   # 'MyAgent 사진 업로더 v1.1.9' — 창 제목과 헤더에 함께 표시
+APP_TITLE = window_title()   # 'MyAgent 사진 업로더 v1.1.10' — 창 제목과 헤더에 함께 표시
 COLOR_OK = "#15803d"
 COLOR_ERR = "#dc2626"
 COLOR_MUTED = "#6b7280"
@@ -1538,7 +1538,10 @@ class UploaderApp:
 
     # ------------------------------------------------------------ 빈 폴더 정리
     def clean_empty_dirs(self):
-        """`🧹 빈 폴더 정리` — 지금 고른 폴더 아래의 빈 디렉토리를 확인 후 bottom-up 으로 지웁니다."""
+        """`🧹 빈 폴더 정리` — 지금 고른 폴더 아래의 빈 디렉토리를 확인 후 bottom-up 으로 지웁니다.
+
+        `Thumbs.db` · `desktop.ini` 만 들어 있는 폴더도 빈 폴더로 보고 함께 정리합니다(확인 창에 개수 표시).
+        """
         if self.busy:
             return
         folder = self.folder_var.get().strip()
@@ -1547,28 +1550,35 @@ class UploaderApp:
                                    parent=self.root)
             return
         try:
-            targets = empty_dirs.find_empty_dirs(folder)
+            scan = empty_dirs.scan_empty_dirs(folder)
         except Exception as exc:   # noqa: BLE001
             messagebox.showwarning(APP_TITLE, f"빈 폴더를 찾지 못했습니다: {type(exc).__name__}: {exc}",
                                    parent=self.root)
             return
+        targets = scan.dirs
         if not targets:
             self.scan_status_var.set("빈 폴더가 없습니다.")
             messagebox.showinfo(APP_TITLE, "빈 폴더가 없습니다.", parent=self.root)
             return
         samples = targets[:empty_dirs.SAMPLE_LIMIT]
-        lines = [f"'{folder}' 아래의 빈 폴더 {len(targets):,}개를 삭제할까요?", ""]
+        lines = [f"'{folder}' 아래의 빈 폴더 {len(targets):,}개를 삭제할까요?",
+                 "· 함께 지워질 메타데이터 파일: " + empty_dirs.format_metadata_counts(scan.thumbs_db, scan.desktop_ini),
+                 ""]
         lines += [f"  · {path}" for path in samples]
         if len(targets) > len(samples):
             lines.append(f"  … 외 {len(targets) - len(samples):,}개")
         lines += ["",
+                  "· Thumbs.db · desktop.ini 만 들어 있는 폴더도 빈 폴더로 보고 함께 지웁니다.",
                   "· 파일이 들어 있는 폴더와 맨 위 폴더(루트)는 지우지 않습니다.",
                   "· $RECYCLE.BIN · System Volume Information 같은 시스템 폴더는 건너뜁니다.",
                   "· 빈 폴더는 휴지통을 거치지 않고 바로 삭제됩니다."]
         if not messagebox.askyesno("빈 폴더 정리", "\n".join(lines), icon="question", parent=self.root):
             return
-        removed, failed, failures = empty_dirs.remove_empty_dirs(targets)
-        summary = empty_dirs.format_summary(removed, failed)
+        result = empty_dirs.remove_empty_dirs(targets)
+        removed, failed, failures = result
+        summary = empty_dirs.format_summary(removed, failed,
+                                            int(getattr(result, "thumbs_db", 0)),
+                                            int(getattr(result, "desktop_ini", 0)))
         self.scan_status_var.set(summary)
         if failures:
             detail = [f"  · {path}: {reason}" for path, reason in failures[:10]]
