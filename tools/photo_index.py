@@ -53,6 +53,7 @@ photo_auto_log 표와 logs/photo_auto.log 에 남습니다 (대시보드 🛠 �
 """
 
 import argparse
+import contextlib
 import hashlib
 import io
 import json
@@ -79,11 +80,9 @@ import photo_system_tags as pst
 import raw_preview
 import staff_hold
 
-try:   # 살짝 잘린 사진 파일도 열 수 있게 (기본 Pillow 는 OSError: image file is truncated)
-    from PIL import ImageFile as _PILImageFile
-    _PILImageFile.LOAD_TRUNCATED_IMAGES = True
-except ImportError:
-    pass
+# ⚠️ ImageFile.LOAD_TRUNCATED_IMAGES 는 기본값(False) 그대로 둡니다 — 잘린 사진은 분석 때 OSError 로 잡혀
+#    photos.error·파일손상 태그가 붙어야 손상 감지가 흐려지지 않습니다.
+#    잘린 사진의 썸네일만 make_thumbnail 이 allow_truncated_images() 로 잠깐 허용해 보이는 부분을 복구합니다.
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = Path(os.environ.get("PHOTO_INDEX_CONFIG", PROJECT_ROOT / "config.json"))
@@ -4951,9 +4950,50 @@ def thumb_path(sha256, size_key, rotation=0, sig=""):
     return THUMB_DIR / size_key / f"{name}.jpg"
 
 
+# 썸네일 폴백용 잠금 — LOAD_TRUNCATED_IMAGES 는 프로세스 전역 설정이라 켜고 끄는 동안 다른 스레드가
+# 꼬이지 않게 직렬화합니다.
+_TRUNCATED_FLAG_LOCK = threading.RLock()
+
+
+@contextlib.contextmanager
+def allow_truncated_images():
+    """Pillow 의 ImageFile.LOAD_TRUNCATED_IMAGES 를 잠깐 True 로 켰다가 끝나면 원래 값으로 되돌립니다.
+    잘린 이미지(전송이 끊겨 끝부분이 없는 파일)의 썸네일을 만들 때만 씁니다 — 분석·AI 준비 경로는 기본값(False) 그대로."""
+    try:
+        from PIL import ImageFile
+    except ImportError:   # pragma: no cover
+        yield
+        return
+    with _TRUNCATED_FLAG_LOCK:
+        prev = ImageFile.LOAD_TRUNCATED_IMAGES
+        ImageFile.LOAD_TRUNCATED_IMAGES = True
+        try:
+            yield
+        finally:
+            ImageFile.LOAD_TRUNCATED_IMAGES = prev
+
+
+def _is_truncated_error(exc):
+    """잘린 이미지를 기본 설정(LOAD_TRUNCATED_IMAGES=False)으로 열다 낸 오류인지."""
+    return isinstance(exc, (OSError, SyntaxError)) and "truncated" in str(exc).lower()
+
+
 def make_thumbnail(src, dest, size_key, rotation=0, crop=None, highlights=None):
     """원본에서 미리보기 JPEG 를 만들어 dest 에 저장 (EXIF 방향 + 보기 회전 + 비파괴 크롭·강조 반영).
-    원본 파일은 읽기만 하며 동시에 만들어도 안전하게 임시 파일 후 교체합니다."""
+    원본 파일은 읽기만 하며 동시에 만들어도 안전하게 임시 파일 후 교체합니다.
+    잘린 이미지(image file is truncated)는 이 썸네일을 만드는 동안만 Pillow 의 잘린 이미지 허용을
+    잠깐 켜서 보이는 부분만 복구해 저장합니다 (photos.error·파일손상 태그는 그대로 유지)."""
+    try:
+        return _make_thumbnail(src, dest, size_key, rotation, crop, highlights)
+    except (OSError, SyntaxError) as exc:
+        if not _is_truncated_error(exc):
+            raise
+        with allow_truncated_images():
+            return _make_thumbnail(src, dest, size_key, rotation, crop, highlights)
+
+
+def _make_thumbnail(src, dest, size_key, rotation=0, crop=None, highlights=None):
+    """make_thumbnail 본체 — 기본 설정(LOAD_TRUNCATED_IMAGES=False)으로 한 번 시도합니다."""
     from PIL import Image, ImageOps
     try:
         import pillow_heif

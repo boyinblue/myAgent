@@ -51,11 +51,7 @@ if str(_CONTENT_CRAWLER_DIR) not in sys.path:
 import photo_index as pix  # noqa: E402  (pHash 계산·DB 연결 설정 공용 헬퍼)
 import image_store as ims  # noqa: E402  (로컬 에셋 경로·스티커/프로필 제외 규칙 재사용)
 
-try:   # 살짝 잘린 이미지 파일도 열 수 있게
-    from PIL import ImageFile as _PILImageFile
-    _PILImageFile.LOAD_TRUNCATED_IMAGES = True
-except Exception:   # pragma: no cover
-    pass
+# ⚠️ ImageFile.LOAD_TRUNCATED_IMAGES 전역 설정은 건드리지 않습니다 (기본 False 유지).
 
 DEFAULT_PLATFORM = "NaverBlog"
 DEFAULT_MAX_DISTANCE = 8

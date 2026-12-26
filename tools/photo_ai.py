@@ -60,11 +60,8 @@ import staff_hold  # noqa: E402  사무실 일시 정지·퇴근
 import wol  # noqa: E402  PC Wake-on-LAN (config.json llm_wol)
 import llm_health  # noqa: E402  LLM 서버 마지막 성공·끊김 기록
 
-try:   # 살짝 잘린 사진 파일도 열 수 있게 (기본 Pillow 는 OSError: image file is truncated)
-    from PIL import ImageFile as _PILImageFile
-    _PILImageFile.LOAD_TRUNCATED_IMAGES = True
-except ImportError:
-    pass
+# ⚠️ ImageFile.LOAD_TRUNCATED_IMAGES 전역 설정은 건드리지 않습니다 (기본 False 유지 — 손상 감지 보존).
+#    잘린 사진 썸네일 복구는 photo_index.make_thumbnail 이 잠깐 허용하는 폴백만 씁니다.
 
 AI_LOCK = pix.PROJECT_ROOT / ".runtime" / "photo_ai.lock"
 AI_LOG = pix.PROJECT_ROOT / "logs" / "photo_ai.log"
