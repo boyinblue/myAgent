@@ -9,6 +9,7 @@ import hashlib
 import json
 import sqlite3
 import sys
+import re
 import tempfile
 import time
 import unittest
@@ -29,6 +30,16 @@ import photos  # noqa: E402
 
 LOCAL = {"REMOTE_ADDR": "127.0.0.1"}
 T = "2025-06-11T22:14:10+09:00"
+
+
+class SelectBarStickyTest(unittest.TestCase):
+    def test_container_does_not_break_sticky_select_bar(self):
+        """바깥 상자가 스크롤 상자(overflow: hidden)가 되면 정리 버튼이 목록 맨 끝에 가야만 보입니다."""
+        html = (WEB_DASHBOARD_DIR / "templates" / "dashboard.html").read_text(encoding="utf-8")
+        css = re.search(r"\n    \.container \{(.*?)\n    \}", html, re.S).group(1)
+        self.assertEqual(re.findall(r"overflow: (\w+);", css)[-1], "clip")
+        bar = re.search(r"\.photo-trash-select-bar \{([^}]*)\}", html).group(1)
+        self.assertIn("position: sticky", bar)
 
 
 class HeicPairsTest(unittest.TestCase):

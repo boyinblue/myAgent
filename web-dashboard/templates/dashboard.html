@@ -45,6 +45,7 @@
       border-radius: var(--radius-lg);
       box-shadow: var(--shadow-md);
       overflow: hidden;
+      overflow: clip;   /* hidden 이면 안쪽의 position: sticky(정리 버튼 막대 등)가 화면에 붙지 않습니다. 위 줄은 clip 을 모르는 옛 브라우저용 */
       color: var(--text);
     }
 
