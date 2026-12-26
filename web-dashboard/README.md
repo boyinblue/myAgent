@@ -241,6 +241,14 @@ Data 디스크의 `Mails` 폴더(하위 폴더 포함)에 있는 `.eml` 을 폴�
 - 둘 다 처음에는 접혀 있고, 한 번에 하나만 펼쳐집니다.
 - **📅 날짜 칸**: `20260225`처럼 8자리를 입력하면 그날의 하루 보기로 바로 갑니다 (`2026-02-25` + Enter도 됩니다).
 
+### 사진 검색(q=...) — 최신 촬영순 · 점진 로딩
+
+- 검색어를 넣고 정렬을 따로 고르지 않았으면 **최신 촬영순(taken_desc)** 으로 찾습니다 (정렬을 직접 고르면 그 정렬을 그대로).
+- `GET /api/photos?q=...` 는 `ORDER BY p.taken_at DESC, p.id DESC` 로 `idx_photos_taken` 인덱스를 그대로 따라가며(SCAN · TEMP B-TREE 없음) 찾은 순서대로 앞쪽 결과를 바로 돌려줍니다. 같은 초(taken_at) 동률의 파일 이름 자연 숫자순은 받아온 페이지 안에서만 맞춥니다.
+  - 검색에는 매번 몇 초씩 걸리는 `COUNT(*)` 를 세지 않고 `per_page + 1` 장을 읽어 `has_more` 를 판정합니다 (`total: null`). 검색어가 없는 일반 목록·필터는 예전처럼 `total` 을 계산하고 `has_more` 도 함께 내려 줍니다.
+- `GET /api/photos/stream?q=...` (NDJSON, `application/x-ndjson`) — 같은 권한·필터로 찾은 순서대로 `{"type":"meta"}` → `{"type":"batch","items":[...]}` (첫 5장 → 이후 15장) → `{"type":"done","has_more":...,"total":...}` 이벤트를 흘려보냅니다. 끝까지 읽었을 때만 `total` 이 숫자이고 더 있으면 `has_more: true` · `total: null` 입니다. `sort` 를 `taken_desc` 외의 값으로 주면 `400 unsupported_sort`.
+- 대시보드는 검색 시 스트림을 `ReadableStream` 으로 읽어 배치가 도착하는 대로 사진 칸을 붙이고, 새 검색을 시작하면 이전 스트림을 `AbortController` 로 끊습니다. 스트림을 못 쓰거나 실패하면 기존 `/api/photos` 로 폴백합니다. 상단 장수는 `검색 중… N장` → `N장`(또는 `N장+`).
+
 ## 사진 선택과 키보드
 
 | 동작 | 결과 |

@@ -9424,7 +9424,7 @@
   }
 
   // ---------------- Photos 탭 ----------------
-  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], items: {}, total: 0, rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, personTag: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null, viewerFaces: null, viewerTagSources: {}, liked: {}, disliked: {}, enhance: null, enhanceMode: 'auto', showHidden: false, dayLinkDates: null, dayMonth: '', perRow: 0, viewerVoice: null, autoplayOnOpen: false, viewerEdit: null, viewerShowOriginal: false };
+  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], items: {}, total: 0, rot: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, personTag: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null, viewerFaces: null, viewerTagSources: {}, liked: {}, disliked: {}, enhance: null, enhanceMode: 'auto', showHidden: false, dayLinkDates: null, dayMonth: '', perRow: 0, viewerVoice: null, autoplayOnOpen: false, viewerEdit: null, viewerShowOriginal: false, sortPicked: false, searchAbort: null, searchSeq: 0 };
 
   // 사진은 두 곳에 그립니다. 사진 탭(#tab-photos)은 보기(전체·하루씩·폴더·태그·지도),
   // 설정 탭의 🛠 사진 관리 카드(#settingsPhotoManageGroup)는 정리(같은 사진·비슷한 사진·HEIC·JPG 짝·휴지통)와 민감 사진만 보기. 지금 보이는 쪽에만 그립니다
@@ -9513,6 +9513,9 @@
       if (val('photoSort') === 'random') p.set('seed', photoState.seed);
       if (photoState.dir) p.set('dir', photoState.dir.key);
       if (photoState.album) p.set('album', photoState.album.key);
+      // 검색어가 있고 정렬을 직접 고르지 않았으면(기본 최근 업로드순) 최신 촬영순(taken_desc)으로 찾습니다 —
+      // taken_desc 는 idx_photos_taken 인덱스를 그대로 따라가며 찾는 즉시 앞쪽 결과가 나옵니다
+      if ((val('photoQuery') || '').trim() && val('photoSort') === 'uploaded_desc' && !photoState.sortPicked) p.set('sort', 'taken_desc');
     }
     if (photoState.mode === 'similar' && val('photoDistance')) p.set('max_distance', val('photoDistance'));
     if (photoState.mode === 'similar' && val('photoBurstGap')) p.set('max_gap', val('photoBurstGap'));
@@ -9522,6 +9525,20 @@
     Object.entries(extra).forEach(([k, v]) => p.set(k, v));
     return p.toString();
   }
+
+  // 검색 중 실제로 쓸 정렬 — 검색어가 있고 정렬을 직접 고르지 않았으면(기본 최근 업로드순) 최신 촬영순(taken_desc)입니다
+  function photoEffectiveSort() {
+    const sortVal = document.getElementById('photoSort')?.value || '';
+    const qVal = (document.getElementById('photoQuery')?.value || '').trim();
+    if (qVal && sortVal === 'uploaded_desc' && !photoState.sortPicked) return 'taken_desc';
+    return sortVal;
+  }
+
+  // 정렬 select 를 사용자가 직접 바꿀 때(캡처 단계 — select 의 인라인 onchange 보다 먼저) 표시해 둡니다.
+  // 그때부터는 검색 중에도 그 정렬을 그대로 존중합니다
+  document.addEventListener('change', (e) => {
+    if (e && e.target && e.target.id === 'photoSort') photoState.sortPicked = true;
+  }, true);
 
   // 민감 사진 함께 보기: 자물쇠(🔒/🔓) 버튼. 관리자 로그인만 있으면 됩니다 (2차 비밀번호 없음)
   function photoSensitiveOn() { return photoState.admin && !!photoState.showSensitive; }
@@ -10268,6 +10285,7 @@
     ['photoYear', 'photoMonth', 'photoCamera', 'photoFolder', 'photoQuery', 'photoFrom', 'photoTo', 'photoType', 'photoTag', 'photoHas']
       .forEach((id) => { document.getElementById(id).value = ''; });
     document.getElementById('photoSort').value = photoState.mode === 'days' ? 'taken_asc' : 'uploaded_desc';
+    photoState.sortPicked = false;   // 정렬을 기본(최근 업로드순)으로 되돌립니다 — 다시 검색하면 최신 촬영순으로 찾습니다
     photoState.dir = null;
     photoState.album = null;
     photoState.personTag = null;
@@ -10626,6 +10644,7 @@
   }
 
   function reloadPhotos() {
+    cancelPhotoSearchStream();   // 진행 중이던 검색 스트림은 즉시 중단 — 이전 검색 결과가 새 검색 화면에 섞이지 않게
     const results = photoResultsEl();
     photoMoreBtnEl().style.display = 'none';
     photoState.page = 1;
@@ -10843,6 +10862,125 @@
       body: '{}', keepalive: true }).catch(() => {});
   }
 
+  function photoStreamSupported() {
+    return typeof ReadableStream !== 'undefined' && typeof TextDecoder !== 'undefined';
+  }
+
+  // 진행 중인 검색 스트림을 중단합니다 — 이전 검색 결과가 새 검색 화면에 섞이지 않게 (AbortController)
+  function cancelPhotoSearchStream() {
+    if (photoState.searchAbort) {
+      try { photoState.searchAbort.abort(); } catch (e) {}
+      photoState.searchAbort = null;
+    }
+    photoState.searchSeq = (photoState.searchSeq || 0) + 1;
+  }
+
+  function photoSetSearchBanner(text) {
+    const el = photoResultsEl().querySelector('p.photo-result-count');
+    if (el) el.textContent = text;
+  }
+
+  // 검색(q=...) 스트림 로더: /api/photos/stream 의 NDJSON 을 ReadableStream 으로 읽어
+  // 배치가 도착하는 대로 photoCell 을 화면에 붙입니다.
+  // 반환: {hasMore} | 'fallback'(기존 /api/photos 로 폴백) | null(중단됨)
+  async function loadPhotoSearchStream(reset) {
+    const results = photoResultsEl();
+    const seq = (photoState.searchSeq = (photoState.searchSeq || 0) + 1);
+    const controller = new AbortController();
+    photoState.searchAbort = controller;
+    let shown = reset ? 0 : (Number(photoState.total) || 0);
+    if (reset) {
+      photoState.total = 0;
+      results.innerHTML = `<p class="photo-result-count" style="color:var(--text-muted);font-size:13px;margin-bottom:8px;">검색 중… 0장</p><div class="photo-grid" id="photoGrid"></div>`;
+      updatePhotoMobileCount();
+    }
+    const url = `/api/photos/stream?${photoParams({ page: photoState.page, per_page: 60 })}`;
+    try {
+      const resp = await fetch(url, { signal: controller.signal });
+      if (!resp.ok || !resp.body || typeof resp.body.getReader !== 'function') return 'fallback';
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buf = '';
+      let hasMore = false;
+      let finished = false;
+      const appendBatch = (items) => {
+        if (!Array.isArray(items) || !items.length) return;
+        items.forEach((it) => { photoState.items[it.id] = it; photoState.rot[it.id] = it.rotation || 0; });
+        const gridEl = document.getElementById('photoGrid');
+        if (!gridEl) return;
+        gridEl.insertAdjacentHTML('beforeend', items.map((it) => photoCell(it)).join(''));
+        observePhotoImpressions(gridEl);
+        shown += items.length;
+        photoState.total = shown;
+        photoSetSearchBanner(`검색 중… ${shown.toLocaleString()}장`);
+        updatePhotoMobileCount();
+      };
+      while (!finished) {
+        const { value, done: readDone } = await reader.read();
+        if (seq !== photoState.searchSeq) return null;
+        if (value) buf += decoder.decode(value, { stream: true });
+        let nl;
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          let ev;
+          try { ev = JSON.parse(line); } catch (e) { continue; }
+          if (ev.type === 'batch') appendBatch(ev.items);
+          else if (ev.type === 'done') { hasMore = !!ev.has_more; finished = true; }
+          else if (ev.type === 'error') throw new Error(ev.error || '검색 스트림 오류');
+        }
+        if (readDone) break;
+      }
+      if (seq !== photoState.searchSeq) return null;
+      if (!finished) return 'fallback';   // done 이벤트 없이 끊긴 스트림
+      photoSetSearchBanner(hasMore ? `${shown.toLocaleString()}장+` : `${shown.toLocaleString()}장`);
+      updatePhotoMobileCount();
+      return { hasMore };
+    } catch (e) {
+      if (seq !== photoState.searchSeq || (e && e.name === 'AbortError')) return null;
+      return 'fallback';   // 스트림 오류 — 기존 /api/photos 로 안전 폴백
+    } finally {
+      if (photoState.searchAbort === controller) photoState.searchAbort = null;
+    }
+  }
+
+  // 기존 /api/photos JSON 로더 (검색어 없는 일반 목록 · 다른 정렬 · 스트림 폴백). count 를 생략한 검색 응답(total=null)도 받습니다.
+  // 반환: hasMore 불리언 | null(중단·오류)
+  async function loadPhotoSearchJson(reset) {
+    const results = photoResultsEl();
+    const url = `/api/photos?${photoParams({ page: photoState.page, per_page: 60 })}`;
+    const data = await readApiJson(await fetch(url));
+    if (photoState.reloadPending) return null;
+    if (!data.items) {   // 조건이 🔒 민감 사진인데 잠금이 풀리지 않았으면 서버가 403 으로 거절합니다 — 목록을 비우고 알립니다
+      if (reset) results.innerHTML = `<p style="color:var(--danger);">${escapeHtml(data.error || '사진을 불러오지 못했습니다')}</p>`;
+      return null;
+    }
+    data.items.forEach((it) => { photoState.items[it.id] = it; photoState.rot[it.id] = it.rotation || 0; });   // 편집 서명을 썸네일 주소에 쓰기 전에 먼저 담습니다
+    const html = data.items.map((it) => photoCell(it)).join('');
+    const totalKnown = data.total !== null && data.total !== undefined;
+    const hasMore = data.has_more !== undefined && data.has_more !== null
+      ? !!data.has_more
+      : (totalKnown ? data.page * data.per_page < Number(data.total) : data.items.length >= data.per_page);
+    if (reset) {
+      photoState.total = totalKnown ? Number(data.total) : data.items.length;
+      const label = totalKnown ? `${Number(data.total).toLocaleString()}장`
+        : (hasMore ? `${data.items.length.toLocaleString()}장+` : `${data.items.length.toLocaleString()}장`);
+      results.innerHTML = `<p class="photo-result-count" style="color:var(--text-muted);font-size:13px;margin-bottom:8px;">${label}</p><div class="photo-grid" id="photoGrid"></div>`;
+      updatePhotoMobileCount();
+      document.getElementById('photoGrid').insertAdjacentHTML('beforeend', html);
+    } else {
+      const grid = document.getElementById('photoGrid');
+      if (grid) grid.insertAdjacentHTML('beforeend', html);
+      photoState.total = totalKnown ? Number(data.total) : (Number(photoState.total) || 0) + data.items.length;
+      photoSetSearchBanner(totalKnown ? `${Number(data.total).toLocaleString()}장`
+        : (hasMore ? `${photoState.total.toLocaleString()}장+` : `${photoState.total.toLocaleString()}장`));
+    }
+    const gridEl = document.getElementById('photoGrid');
+    if (gridEl) observePhotoImpressions(gridEl);
+    return hasMore;
+  }
+
   async function loadMorePhotos(reset = false) {
     if (photoState.loading) {
       if (reset) photoState.reloadPending = true;   // 불러오던 것이 끝나면 새 조건으로 처음부터 다시
@@ -10855,21 +10993,25 @@
     try {
       let url, html = '', hasMore = false;
       if (photoState.mode === 'all') {
-        url = `/api/photos?${photoParams({ page: photoState.page, per_page: 60 })}`;
-        const data = await readApiJson(await fetch(url));
-        if (photoState.reloadPending) return;
-        if (!data.items) {   // 조건이 🔒 민감 사진인데 잠금이 풀리지 않았으면 서버가 403 으로 거절합니다 — 목록을 비우고 알립니다
-          if (reset) results.innerHTML = `<p style="color:var(--danger);">${escapeHtml(data.error || '사진을 불러오지 못했습니다')}</p>`;
-          return;
+        // 검색어(q=...)가 있고 최신 촬영순(taken_desc)이면 NDJSON 스트림으로 배치가 도착하는 대로 붙입니다.
+        // 다른 정렬(파일명순 등)·스트림 실패는 기존 /api/photos JSON 으로.
+        const qVal = (document.getElementById('photoQuery')?.value || '').trim();
+        if (qVal && photoEffectiveSort() === 'taken_desc' && photoStreamSupported()) {
+          const sr = await loadPhotoSearchStream(reset);
+          if (sr === null) return;               // 중단됨 (새 검색이 이어 받습니다)
+          if (sr === 'fallback') {               // 스트림 미지원/실패 → 기존 /api/photos 로 안전 폴백 (page 1 부터 다시)
+            photoState.page = 1;
+            const jr = await loadPhotoSearchJson(true);
+            if (jr === null) return;
+            hasMore = jr;
+          } else {
+            hasMore = !!sr.hasMore;
+          }
+        } else {
+          const jr = await loadPhotoSearchJson(reset);
+          if (jr === null) return;
+          hasMore = jr;
         }
-        data.items.forEach((it) => { photoState.items[it.id] = it; photoState.rot[it.id] = it.rotation || 0; });   // 편집 서명을 썸네일 주소에 쓰기 전에 먼저 담습니다
-        html = data.items.map((it) => photoCell(it)).join('');
-        if (reset) photoState.total = Number(data.total) || 0;
-        if (reset) results.innerHTML = `<p class="photo-result-count" style="color:var(--text-muted);font-size:13px;margin-bottom:8px;">${data.total.toLocaleString()}장</p><div class="photo-grid" id="photoGrid"></div>`;
-        if (reset) updatePhotoMobileCount();
-        document.getElementById('photoGrid').insertAdjacentHTML('beforeend', html);
-        observePhotoImpressions(document.getElementById('photoGrid'));
-        hasMore = data.page * data.per_page < data.total;
       } else if (photoState.mode === 'duplicates') {
         url = `/api/photos/duplicates?${photoParams({ page: photoState.page, per_page: 30 })}`;
         const data = await readApiJson(await fetch(url));

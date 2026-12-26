@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
-from flask import Blueprint, Response, has_request_context, jsonify, make_response, request, send_file, session
+from flask import Blueprint, Response, has_request_context, jsonify, make_response, request, send_file, session, stream_with_context
 
 import photo_ai
 import photo_burst
@@ -1197,20 +1197,126 @@ def _weight_sorted_photos(conn, cfg, where_sql, params, page, per_page):
     return fetched, total, weights
 
 
+# ---- 검색(q=...) 빠른 목록: 인덱스 순서 + COUNT 생략 + NDJSON 스트리밍 ----
+# 최신 촬영순(taken_desc)은 idx_photos_taken 인덱스를 그대로 따라가는 ORDER BY 로 찾은 순서를 그대로 씁니다
+# (SCAN p USING INDEX idx_photos_taken, TEMP B-TREE 없음). ORDER BY 에 natural_key 상관 서브쿼리를 넣으면
+# 인덱스를 못 쓰고 전체를 정렬하느라 몇 초씩 걸립니다. 같은 초(taken_at 동률)의 파일 이름 자연 숫자 순서는
+# 받아온 페이지(또는 스트림 배치) 안에서만 _taken_desc_tie_sorted 로 맞춥니다.
+TAKEN_DESC_INDEX_ORDER = "p.taken_at DESC, p.id DESC"
+# 검색 결과를 NDJSON 으로 흘려보내는 스트림: 첫 결과를 빨리 보여 주려고 첫 배치는 작게, 이후는 조금씩 보냅니다
+STREAM_FIRST_BATCH = 5
+STREAM_BATCH = 15
+NDJSON_MIMETYPE = "application/x-ndjson"
+
+
+def _photo_list_forbidden():
+    """사진 목록 계열(/api/photos · /api/photos/stream) 공통 권한 확인 — 막혀야 하면 응답, 아니면 None."""
+    for check in (_hidden_forbidden, _sensitive_forbidden, _missing_forbidden):
+        denied = check()
+        if denied:
+            return denied
+    return None
+
+
+def _photo_list_where(conn, cfg):
+    """사진 목록 계열 공통 WHERE 절과 바인딩 값.
+    /api/photos 와 /api/photos/stream 이 같은 출처 검증·관리자/권한·민감·숨김 필터·허용 태그(allowed_tags) 규칙을
+    쓰도록 한 곳에 모읍니다."""
+    where, params = _filters(conn=conn, cfg=cfg)
+    where += [_visibility_clause()]
+    # 기본 목록은 살아 있는 파일이 있는 사진만. has=missing 이면 사라진 파일만 남은 사진까지 보여 줍니다
+    if not _filters_missing():
+        where.append(LIVE_FILE_SQL)
+    if request.args.get("sensitive_only") == "1":
+        where.append(SENSITIVE_SQL)   # 민감 사진만 모아 보기 (권한은 _photo_list_forbidden 이 확인합니다)
+    if request.args.get("hidden_only") == "1":
+        where.append(HIDDEN_SQL)      # 🙈 숨김 사진만 모아 보기 (관리자 — 권한은 _photo_list_forbidden 이 확인합니다)
+    return where, params
+
+
+def _taken_desc_tie_sorted(items):
+    """최신 촬영순(taken_desc) 목록에서 taken_at 이 같은 무리(같은 초) 안의 순서만
+    파일 이름 자연 숫자 내림차순(같으면 id 내림차순)으로 맞춥니다 — taken_asc 와 정확한 역순이 되도록."""
+    out = []
+    i, n = 0, len(items)
+    while i < n:
+        taken = items[i].get("taken_at")
+        j = i + 1
+        while j < n and items[j].get("taken_at") == taken:
+            j += 1
+        group = items[i:j]
+        if len(group) > 1:
+            group.sort(key=lambda it: (pix.natural_key(it.get("file_name") or ""), it.get("id") or 0), reverse=True)
+        out.extend(group)
+        i = j
+    return out
+
+
+def _ndjson_line(obj):
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n"
+
+
+def _photo_ndjson_stream(conn, sql, params, per_page, admin, cfg, page=1,
+                         first_batch=STREAM_FIRST_BATCH, batch_size=STREAM_BATCH):
+    """사진 검색 결과를 NDJSON(한 줄에 한 이벤트)으로 흘려보냅니다.
+
+    이벤트: meta → batch(여러 번) → done. 각 batch.items 는 최신 촬영순(같은 초는 파일 이름 자연 숫자순)이고,
+    SQL 커서에서 찾은 순서대로 읽어 배치가 만들어지는 즉시 내보냅니다(fetchmany — 첫 배치가 도착하면 바로 flush).
+    LIMIT per_page + 1 로 읽어 per_page 를 넘는 행이 있으면 has_more=True. 끝까지 읽었으면 total=count 로 정확합니다.
+    conn 은 이 스트림이 끝날 때(클라이언트가 연결을 끊었을 때 포함) 닫습니다."""
+    cur = None
+    try:
+        yield _ndjson_line({"type": "meta", "page": page, "per_page": per_page, "sort": "taken_desc"})
+        cur = conn.execute(sql, params)
+        emitted = 0
+        has_more = False
+        exhausted = False
+        first = True
+        while emitted < per_page and not has_more and not exhausted:
+            want = min(first_batch if first else batch_size, per_page - emitted + 1)
+            first = False
+            chunk = cur.fetchmany(want)
+            if not chunk:
+                exhausted = True
+                break
+            if emitted + len(chunk) > per_page:
+                chunk = chunk[:per_page - emitted]
+                has_more = True
+            items = _taken_desc_tie_sorted(_photo_summaries(conn, chunk, admin, cfg=cfg))
+            emitted += len(items)
+            yield _ndjson_line({"type": "batch", "items": items, "count": emitted})
+        if emitted >= per_page and not has_more and not exhausted:
+            # 딱 per_page 장을 채웠습니다 — 한 장 더 있는지만 확인해 has_more 를 정확히 정합니다
+            has_more = cur.fetchone() is not None
+        yield _ndjson_line({"type": "done", "page": page, "count": emitted, "has_more": has_more,
+                            "total": None if has_more else emitted})
+    except Exception as exc:   # 헤더를 보낸 뒤의 오류 — 연결을 끊지 않도록 오류 이벤트로 알립니다(화면은 /api/photos 로 폴백)
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+            return
+        code = "db_busy" if isinstance(exc, sqlite3.Error) and _is_db_locked(exc) else "stream_error"
+        try:
+            yield _ndjson_line({"type": "error", "error": f"사진을 불러오지 못했습니다. ({exc})", "code": code})
+        except Exception:
+            pass
+    finally:
+        if cur is not None:
+            try:
+                cur.close()
+            except sqlite3.Error:
+                pass
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+
 @bp.route("/api/photos")
 def api_photos():
     if not _auth["is_authenticated"]():
         return _unauthorized()
-    # 🙈 숨김 사진 조건(hidden_only=1 · has=hidden)은 관리자만 (2차 민감 비밀번호는 필요 없습니다)
-    denied = _hidden_forbidden()
-    if denied:
-        return denied
-    # 민감 사진만 보기(sensitive_only=1)와 조건 필터의 🔒 민감 사진(has=sensitive)은 관리자만 (2차 비밀번호 없음)
-    denied = _sensitive_forbidden()
-    if denied:
-        return denied
-    # 🔌 로컬에 없는 파일(has=missing) 조건도 관리자만 (사라진 파일 행을 보고 DB 정리할 수 있게)
-    denied = _missing_forbidden()
+    # 🙈 숨김 사진 조건(hidden_only=1 · has=hidden) · 🔒 민감 사진(sensitive_only=1 · has=sensitive) ·
+    # 🔌 로컬에 없는 파일(has=missing) 조건은 관리자만 (2차 민감 비밀번호는 필요 없습니다)
+    denied = _photo_list_forbidden()
     if denied:
         return denied
     conn, cfg = _db()
@@ -1219,27 +1325,27 @@ def api_photos():
     try:
         page = max(1, request.args.get("page", 1, type=int))
         per_page = min(PER_PAGE_MAX, max(1, request.args.get("per_page", 60, type=int)))
-        where, params = _filters(conn=conn, cfg=cfg)
-        where += [_visibility_clause()]
-        # 기본 목록은 살아 있는 파일이 있는 사진만. has=missing 이면 사라진 파일만 남은 사진까지 보여 줍니다
-        if not _filters_missing():
-            where.append(LIVE_FILE_SQL)
-        if request.args.get("sensitive_only") == "1":
-            where.append(SENSITIVE_SQL)   # 민감 사진만 모아 보기 (권한은 위에서 확인했습니다)
-        if request.args.get("hidden_only") == "1":
-            where.append(HIDDEN_SQL)      # 🙈 숨김 사진만 모아 보기 (관리자 — 위에서 확인했습니다)
+        where, params = _photo_list_where(conn, cfg)
         where_sql = " AND ".join(where)
         admin = _auth["is_admin"]()
+        q_text = (request.args.get("q") or "").strip()
         sort = request.args.get("sort")
+        # 검색어가 있고 정렬을 따로 고르지 않았으면 최신 촬영순(taken_desc):
+        # idx_photos_taken 인덱스 순서로 찾은 순서를 그대로 써서 찾는 즉시 앞쪽 결과가 나옵니다.
+        # sort 를 명시적으로 준 요청은 그 정렬을 그대로 존중합니다.
+        if not sort and q_text:
+            sort = "taken_desc"
         if sort == "weight":
             rows, total, weights = _weight_sorted_photos(conn, cfg, where_sql, params, page, per_page)
-            return jsonify({"total": total, "page": page, "per_page": per_page,
+            return jsonify({"total": total, "has_more": page * per_page < total, "page": page, "per_page": per_page,
                             "items": _photo_summaries(conn, rows, admin, weights, cfg=cfg)})
         seed = request.args.get("seed", 0, type=int) & 0xFFFFFFFF
         order = {
-            # 촬영 시각이 같으면(초 단위로만 저장됨) 파일 이름 자연 숫자 순 — taken_desc 는 taken_asc 의 정확한 역순
+            # 촬영 시각 오름차순 — 같은 초면 파일 이름 자연 숫자 오름차순
             "taken_asc": f"p.taken_at IS NULL, p.taken_at ASC, {NATURAL_FILE_NAME_SQL} ASC, p.id ASC",
-            "taken_desc": f"p.taken_at IS NULL, p.taken_at DESC, {NATURAL_FILE_NAME_SQL} DESC, p.id DESC",
+            # 최신 촬영순 — idx_photos_taken 인덱스 스캔(SCAN p USING INDEX · TEMP B-TREE 없음)으로 찾은 순서를 그대로.
+            # 같은 초 동률의 파일 이름 자연 숫자순은 받아온 페이지 안에서 _taken_desc_tie_sorted 로 맞춥니다
+            "taken_desc": TAKEN_DESC_INDEX_ORDER,
             # 파일명순(오름·내림) — 대소문자 무시(LOWER), 같은 이름이면 id 로 순서를 고정해 페이지네이션이 흔들리지 않게 합니다
             "name_asc": f"LOWER({FILE_NAME_SQL}) ASC, p.id ASC",
             "name_desc": f"LOWER({FILE_NAME_SQL}) DESC, p.id DESC",
@@ -1253,13 +1359,67 @@ def api_photos():
             # 무작위 순서에서도 우선순위 낮춤 사진은 일반 사진 뒤로 밀립니다 (섞기는 그 안에서).
             "random": f"{LOW_PRIORITY_SQL} ASC, {_random_order_sql(seed)}",
         }.get(sort, UPLOADED_SQL)
-        total = conn.execute(f"SELECT COUNT(*) FROM photos p WHERE {where_sql}", params).fetchone()[0]
-        rows = conn.execute(f"{SUMMARY_SELECT} WHERE {where_sql} ORDER BY {order} LIMIT ? OFFSET ?",
-                            params + [per_page, (page - 1) * per_page]).fetchall()
-        return jsonify({"total": total, "page": page, "per_page": per_page,
-                        "items": _photo_summaries(conn, rows, admin, cfg=cfg)})
+        if q_text:
+            # 검색(q=...)에서는 매번 몇 초씩 걸리는 COUNT(*) 전수 스캔을 하지 않습니다.
+            # per_page + 1 장을 읽어 한 장 더 있으면 has_more=True 로 정확히 판정합니다(total 은 모르면 None).
+            rows = conn.execute(f"{SUMMARY_SELECT} WHERE {where_sql} ORDER BY {order} LIMIT ? OFFSET ?",
+                                params + [per_page + 1, (page - 1) * per_page]).fetchall()
+            has_more = len(rows) > per_page
+            rows = rows[:per_page]
+            total = None
+        else:
+            total = conn.execute(f"SELECT COUNT(*) FROM photos p WHERE {where_sql}", params).fetchone()[0]
+            rows = conn.execute(f"{SUMMARY_SELECT} WHERE {where_sql} ORDER BY {order} LIMIT ? OFFSET ?",
+                                params + [per_page, (page - 1) * per_page]).fetchall()
+            has_more = page * per_page < total
+        items = _photo_summaries(conn, rows, admin, cfg=cfg)
+        if sort == "taken_desc":
+            items = _taken_desc_tie_sorted(items)
+        return jsonify({"total": total, "has_more": has_more, "page": page, "per_page": per_page, "items": items})
     finally:
         conn.close()
+
+
+@bp.route("/api/photos/stream")
+def api_photos_stream():
+    """사진 검색 결과를 NDJSON 으로 점진 전달합니다 (GET /api/photos/stream?q=...).
+
+    /api/photos 와 같은 인증·권한·필터를 쓰되, 항상 최신 촬영순(taken_desc) 인덱스 커서로 찾은 순서대로
+    작은 배치(첫 5장 → 이후 15장)를 만들어지는 즉시 흘려보냅니다. 응답은 한 줄에 하나의 JSON 이벤트입니다:
+      {"type":"meta","page":1,"per_page":60,"sort":"taken_desc"}
+      {"type":"batch","items":[...],"count":5}
+      ...
+      {"type":"done","page":1,"count":26,"has_more":false,"total":26}
+    실제로 끝까지 읽었을 때만 total 이 숫자이고, per_page 보다 더 있는 경우 has_more=true · total=null 입니다.
+    sort 를 다른 값(파일명순 등)으로 주면 400 unsupported_sort — 화면은 /api/photos 로 폴백합니다."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    denied = _photo_list_forbidden()
+    if denied:
+        return denied
+    sort = request.args.get("sort")
+    if sort and sort != "taken_desc":
+        return jsonify({"error": "스트리밍은 최신 촬영순(taken_desc)만 지원합니다", "code": "unsupported_sort"}), 400
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다", "code": "db_missing"}), 404
+    try:
+        page = max(1, request.args.get("page", 1, type=int))
+        per_page = min(PER_PAGE_MAX, max(1, request.args.get("per_page", 60, type=int)))
+        where, params = _photo_list_where(conn, cfg)
+        where_sql = " AND ".join(where)
+        admin = _auth["is_admin"]()
+        sql = f"{SUMMARY_SELECT} WHERE {where_sql} ORDER BY {TAKEN_DESC_INDEX_ORDER} LIMIT ? OFFSET ?"
+        query_params = params + [per_page + 1, (page - 1) * per_page]
+        resp = Response(stream_with_context(_photo_ndjson_stream(conn, sql, query_params, per_page, admin, cfg, page=page)),
+                        mimetype=NDJSON_MIMETYPE)
+        resp.headers["Content-Type"] = f"{NDJSON_MIMETYPE}; charset=utf-8"
+        resp.headers["Cache-Control"] = "no-cache, no-store"
+        resp.headers["X-Accel-Buffering"] = "no"   # 리버스 프록시가 모아 두지 않고 바로 흘려보내도록
+        return resp
+    except sqlite3.Error as exc:
+        conn.close()
+        return _db_busy_response(exc)
 
 
 NEIGHBOR_STRIP_EACH = 2   # 상세보기 아래 미리보기 줄에 보일 이전·다음 사진 수 (각각)
