@@ -392,6 +392,11 @@ class ThumbCompareTest(unittest.TestCase):
                 mock.patch.object(hp, "compare_images", return_value=(0, 0.3, 1.0)) as original:
             self.assertEqual(self.compare_pair(self.heic, same), (0, 0.3, 1.0))
         self.assertEqual(original.call_count, 1)
+        # 썸네일이 서로 다른 시점에 만들어져 조금 다르게 보여도(원본은 같음) 경계값이면 원본으로 확인
+        with mock.patch.object(hp, "_diff_images", return_value=(0, 2.418, 8.0)), \
+                mock.patch.object(hp, "compare_images", return_value=(0, 0.416, 1.0)) as original:
+            self.assertEqual(self.compare_pair(self.heic, same), (0, 0.416, 1.0))
+        self.assertEqual(original.call_count, 1)
 
     def test_missing_thumbnail_edit_flags_and_aspect_mismatch_fall_back(self):
         same = self.add("same.jpg", 2)
