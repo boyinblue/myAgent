@@ -1,0 +1,5 @@
+# MyAgent 사진 업로더 빌드 의존성 (Python 3.12 / Windows)
+# tkinter 는 Python 표준 라이브러리 — 별도 설치가 필요 없습니다.
+Pillow>=10.0
+# 선택: HEIC/HEIF 미리보기 (Windows 휠 제공). 설치에 실패해도 앱은 HEIC 대신 안내 문구로 동작합니다.
+# pillow-heif>=0.16

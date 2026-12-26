@@ -1,4 +1,4 @@
-# MyAgent 사진 업로더 (MyAgentUploader.exe) — v1.1.7
+# MyAgent 사진 업로더 (MyAgentUploader.exe) — v1.1.8
 
 Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 사진 보관함과 파일 내용(`sha256`)으로 대조해
 
@@ -8,13 +8,13 @@ Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 
 | **삭제 가능** | 서버에 이미 있는 사진 (**sha256 100% 일치**) | 체크한 항목을 외장하드에서 삭제 (기본: Windows 휴지통) |
 | **서버에서 지운 사진** | 서버 정리함(`photo_trash`)에서 지운 사진 | 다시 올리지 않도록 별도 표시 · **기본 체크 해제** · 체크 후 **⬆ 선택 강제 업로드**(Yes/No 확인) 또는 **🗑 선택 파일 삭제**(외장하드 로컬 정리) |
 
-으로 나눠 보여 주는 가벼운 데스크톱 앱입니다. Python 표준 라이브러리(tkinter)만 써서 단일 `.exe`로 빌드합니다.
-현재 버전은 창 제목(`MyAgent 사진 업로더 v1.1.7`)과 상단 헤더에 표시되고, 새 버전은 앱 안에서 확인·교체합니다.
+으로 나눠 보여 주는 데스크톱 앱입니다. Python 표준 라이브러리(tkinter) + 사진 썸네일용 **Pillow**(선택적 `pillow-heif`)로 단일 `.exe`를 빌드합니다.
+현재 버전은 창 제목(`MyAgent 사진 업로더 v1.1.8`)과 상단 헤더에 표시되고, 새 버전은 앱 안에서 확인·교체합니다.
 버전의 단일 진실 공급원은 `version.py` 의 `APP_VERSION` 입니다.
 
 ## 받기 · 실행
 
-1. GitHub 저장소 → **Releases** 의 최신 릴리스(`v1.1.7` 이상)에서 `MyAgentUploader.exe` 를 내려받습니다.
+1. GitHub 저장소 → **Releases** 의 최신 릴리스(`v1.1.8` 이상)에서 `MyAgentUploader.exe` 를 내려받습니다.
    (Actions 실행의 아티팩트 **`MyAgentUploader-exe`** 에도 같은 파일이 올라옵니다 — 이쪽은 GitHub 로그인이 필요합니다.)
 2. `MyAgentUploader.exe` 를 두 번 눌러 실행합니다. 설치가 필요 없습니다. (Windows 10/11 64비트)
 3. 처음 실행하면 창이 열리고, 토큰·주소는 이 PC의 로컬 설정 파일에만 저장됩니다:
@@ -45,6 +45,15 @@ Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 
 - **✕ 취소**로 언제든 중단할 수 있습니다.
 - **🧹 빈 폴더 정리** — 지금 고른 폴더 아래의 **빈 디렉토리**(파일·하위 폴더가 없고, 하위 빈 폴더를 함께 지우면 비게 되는 폴더)를 깊은 폴더부터(`os.rmdir`) 정리합니다. 개수와 샘플 경로를 확인 대화상자로 보여 주고, 확인해야만 지웁니다. 맨 위 폴더(루트)와 `$RECYCLE.BIN` · `System Volume Information` · `.Spotlight-V100` · `.Trashes` 같은 시스템 폴더는 건드리지 않습니다. 완료 후 `N개 빈 폴더 삭제 (실패 M개)` 를 표시합니다.
 - 목록(업로드 대상 · 삭제 가능 · 서버에서 지운 사진)의 **행을 더블클릭**하면 그 로컬 파일을 Windows 기본 연결 프로그램으로 엽니다 (사진·동영상 바로 보기). **‘선택’ 칸 더블클릭은 체크 토글**이며 파일을 열지 않습니다. 파일이 이미 없으면 안내만 띄웁니다.
+
+### 2-1) 사진 미리보기 · Shift/Ctrl 멀티 선택 (v1.1.8)
+
+- 창 오른쪽에 **미리보기 패널**이 있습니다(세 탭 공용). 목록에서 행을 클릭하거나 `↑`/`↓` 방향키로 옮기면 선택 행(복수 선택 시 **포커스 행** 우선)의 **정방향 썸네일**(EXIF 회전 반영, 최대 260×260)과 파일명 · 해상도 · 용량 · 수정 날짜 · 경로가 표시됩니다.
+- 동영상은 `동영상 파일 — 더블클릭으로 재생`, HEIC/HEIF 는 `pillow-heif` 가 설치된 빌드에서만 표시되고 아니면 `미리보기 미지원 (더블클릭으로 열기)` 안내가 나옵니다(RAW 등도 같은 안내).
+- 미리보기는 백그라운드 스레드에서 읽고 세대 번호로 최신 선택만 반영하므로 방향키로 빨리 훑어도 멈추지 않습니다.
+- 패널 아래 **🖼 원본 열기** 버튼으로 선택 파일을 기본 뷰어로 엽니다.
+- **`Shift`+클릭**은 범위 선택, **`Ctrl`+클릭**은 행 토글 다중 선택, **`Ctrl+A`** 는 그 목록 전체 선택입니다(어느 열에서 눌러도 선택이 그대로 동작).
+- 다중 선택한 뒤 **`선택`(`☐`/`☑`) 열을 클릭**하면 클릭한 행의 반전 상태로 **선택된 모든 행이 한꺼번에 체크/해제**됩니다. **`Space`** 는 선택된 모든 행을 일괄 토글(전부 체크돼 있으면 전부 해제, 하나라도 꺼져 있으면 전부 체크)합니다.
 
 ### 3) 업로드
 
@@ -135,7 +144,7 @@ Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 
 python3 -m unittest discover -s pc-photo-uploader/tests -p "test_*.py" -v
 
 # 단일 exe 빌드 (Windows)
-pip install pyinstaller
+pip install pyinstaller -r pc-photo-uploader/requirements.txt
 cd pc-photo-uploader
 pyinstaller --onefile --windowed --name MyAgentUploader --clean --noconfirm myagent_uploader.py
 # → dist/MyAgentUploader.exe
@@ -167,6 +176,8 @@ GitHub Actions `.github/workflows/build-pc-uploader-2.yml` 이 `windows-latest` 
 | `api_client.py` | `ping` · `check-hashes` · `upload` · `pairing/exchange` (Bearer 기기 토큰, 표준 라이브러리) |
 | `deleter.py` | 휴지통 이동(`SHFileOperationW` FOF_ALLOWUNDO / send2trash) · 영구 삭제 |
 | `empty_dirs.py` | 빈 디렉토리 bottom-up 탐색 · 시스템 폴더 제외 · `os.rmdir` 제거 (순수 로직) |
+| `preview.py` | 사진 미리보기 썸네일(Pillow · EXIF 회전 · HEIC 선택) · 세대 번호 토큰 · 정보 문구 (순수 로직) |
+| `requirements.txt` | 빌드 의존성 (`Pillow`, 주석으로 선택적 `pillow-heif`) |
 | `settings_store.py` | 로컬 설정 파일 읽기/쓰기 (`%APPDATA%\MyAgentUploader\config.json`) |
 | `tests/test_scanner.py` | 로직 단위 테스트 (mock HTTP 서버 포함) |
 | `tests/test_exif_time.py` | EXIF 촬영일 추출 우선순위 · `0000:00:00`/미래 연도 무시 · 손상/미지원 파일 mtime fallback · `X-Created-At` 전달 테스트 |
@@ -179,3 +190,4 @@ GitHub Actions `.github/workflows/build-pc-uploader-2.yml` 이 `windows-latest` 
 | `tests/test_gui_cache_update.py` | GUI 버전 표시 · 캐시 복원/갱신 · 업데이트 확인 대화 흐름 테스트 |
 | `tests/test_gui_delete_open.py` | 삭제 후 목록/체크/캐시 제거 · 실패 항목 유지 · 더블클릭 열기(체크 칸 제외) · 빈 폴더 정리 대화 테스트 |
 | `tests/test_empty_dirs.py` | 빈 폴더 bottom-up 탐색/제거 · 파일 있는 폴더·루트·시스템 폴더 보존 테스트 |
+| `tests/test_gui_preview_multiselect.py` | 미리보기 헬퍼(EXIF 회전·리사이즈·동영상/없는 파일/손상 파일·세대 토큰) · Shift/Ctrl 클릭 비가로채기 · 다중 선택 일괄 체크 · Space · Ctrl+A · `selectmode="extended"` 테스트 |

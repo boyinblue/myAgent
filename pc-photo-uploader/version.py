@@ -6,7 +6,7 @@
 같은 태그(v1.2.0)로 GitHub Release 에 MyAgentUploader.exe 를 올립니다.
 """
 
-APP_VERSION = "1.1.7"
+APP_VERSION = "1.1.8"
 
 APP_NAME = "MyAgent 사진 업로더"
 GITHUB_REPOSITORY = "boyinblue/myAgent"

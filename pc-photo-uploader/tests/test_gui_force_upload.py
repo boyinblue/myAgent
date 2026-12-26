@@ -392,8 +392,8 @@ class ForceHeaderClientTest(unittest.TestCase):
         self.assertEqual(received[1].get("x-force-upload"), "1")
 
     def test_version_is_current(self):
-        self.assertEqual(version.APP_VERSION, "1.1.7")
-        self.assertIn("v1.1.7", gui.APP_TITLE)
+        self.assertEqual(version.APP_VERSION, "1.1.8")
+        self.assertIn("v1.1.8", gui.APP_TITLE)
 
 
 if __name__ == "__main__":

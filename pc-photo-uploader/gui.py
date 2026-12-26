@@ -28,6 +28,7 @@ import api_client
 import deleter
 import empty_dirs
 import exif_time
+import preview
 import scan_cache
 import scanner
 import settings_store
@@ -36,10 +37,33 @@ from scanner import (CATEGORY_DELETE, CATEGORY_DELETED, CATEGORY_ERROR, CATEGORY
                      CancelledError as ScanCancelledError, ScannedFile)
 from version import APP_VERSION, window_title
 
-APP_TITLE = window_title()   # 'MyAgent 사진 업로더 v1.1.7' — 창 제목과 헤더에 함께 표시
+try:   # Pillow 의 ImageTk — 빌드된 exe 에는 Pillow 와 함께 번들됩니다
+    from PIL import ImageTk
+    IMAGETK_AVAILABLE = True
+except Exception:   # noqa: BLE001 — Pillow 가 없어도 앱은 안내 문구로 정상 동작
+    ImageTk = None
+    IMAGETK_AVAILABLE = False
+
+APP_TITLE = window_title()   # 'MyAgent 사진 업로더 v1.1.8' — 창 제목과 헤더에 함께 표시
 COLOR_OK = "#15803d"
 COLOR_ERR = "#dc2626"
 COLOR_MUTED = "#6b7280"
+
+# 목록 Treeview 선택 모드 — Shift 범위 선택 · Ctrl 다중 선택 (모든 탭 공통)
+TREE_SELECTMODE = "extended"
+# 이벤트.state 비트 — Shift 는 범위 선택, Ctrl 은 행 토글
+MOD_SHIFT = 0x0001
+MOD_CTRL = 0x0004
+# 오른쪽 미리보기 패널 폭 (px)
+PREVIEW_PANEL_WIDTH = 280
+PREVIEW_WRAP = PREVIEW_PANEL_WIDTH - 32
+
+
+def make_photo_image(pil_image):
+    """PIL 썸네일 → tkinter PhotoImage. ImageTk 가 없으면 None (호출부가 안내 문구로 폴백)."""
+    if ImageTk is None:
+        return None
+    return ImageTk.PhotoImage(pil_image)
 
 
 def open_with_default_app(path) -> None:
@@ -113,6 +137,10 @@ class UploaderApp:
         self.cache = self._open_cache()
         self._update_checking = False
         self._ui_queue = queue.Queue()   # 작업 스레드 → 화면 갱신 (Tk 위젯은 메인 스레드에서만 다룹니다)
+        self._preview_token = preview.PreviewToken()   # 세대 번호 — 늦게 끝난 이전 미리보기 결과를 버립니다
+        self._preview_path = ""
+        self._preview_photo = None    # PhotoImage 참조 보관 (GC 방지)
+        self._preview_active = False  # 이 행의 미리보기를 표시·로딩 중인지
         self._build_ui()
         self._apply_settings()
         self._update_counts()
@@ -123,8 +151,8 @@ class UploaderApp:
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
         self.root.title(APP_TITLE)
-        self.root.geometry("1180x760")
-        self.root.minsize(940, 620)
+        self.root.geometry("1280x780")
+        self.root.minsize(1060, 640)
         style = ttk.Style()
         style.configure("Hint.TLabel", foreground=COLOR_MUTED)
         try:
@@ -221,9 +249,15 @@ class UploaderApp:
         self.cache_clear_btn.pack(side="right", padx=(0, 6))
         self._refresh_cache_info()
 
-        # ---- 3. 목록 (탭 3개) ----
-        self.notebook = ttk.Notebook(outer)
-        self.notebook.pack(fill="both", expand=True)
+        # ---- 3. 목록 (탭 3개) + 오른쪽 사진 미리보기 패널 ----
+        list_area = ttk.Frame(outer)
+        list_area.pack(fill="both", expand=True)
+        list_area.columnconfigure(0, weight=1)     # 목록이 남는 폭을 모두 차지
+        list_area.columnconfigure(1, weight=0, minsize=PREVIEW_PANEL_WIDTH)
+        list_area.rowconfigure(0, weight=1)
+        self.notebook = ttk.Notebook(list_area)
+        self.notebook.grid(row=0, column=0, sticky="nsew")
+        self._build_preview_panel(list_area)
 
         # 영구 삭제 옵션 — 세 탭이 같은 변수(self.permanent_var)를 공유합니다 (체크 표시가 함께 바뀝니다).
         self.permanent_var = tk.BooleanVar(value=False)
@@ -268,6 +302,21 @@ class UploaderApp:
         # 영구 삭제 옵션은 '삭제 가능' 탭과 같은 변수(self.permanent_var)를 공유합니다 — 두 탭의 체크 표시가 함께 바뀝니다.
         ttk.Checkbutton(bar3, text="영구 삭제 (휴지통 거치지 않음 — 되돌릴 수 없음)", variable=self.permanent_var).pack(side="right")
 
+    def _build_preview_panel(self, parent):
+        """오른쪽 미리보기 패널 — 세 탭이 함께 씁니다 (선택한 행의 썸네일 · 정보 · 원본 열기)."""
+        panel = ttk.LabelFrame(parent, text="미리보기", padding=6)
+        panel.grid(row=0, column=1, sticky="ns", padx=(8, 0))
+        self.preview_panel = panel
+        self.preview_image_label = ttk.Label(panel, text=preview.MSG_EMPTY, anchor="center",
+                                             justify="center", wraplength=PREVIEW_WRAP)
+        self.preview_image_label.pack(fill="x", pady=(0, 6))
+        self.preview_info_var = tk.StringVar(value="")
+        ttk.Label(panel, textvariable=self.preview_info_var, style="Hint.TLabel",
+                  justify="left", wraplength=PREVIEW_WRAP).pack(fill="x")
+        self.preview_open_btn = ttk.Button(panel, text="🖼 원본 열기", command=self._open_preview_file,
+                                           state="disabled")
+        self.preview_open_btn.pack(fill="x", pady=(8, 0))
+
     def _build_list_tab(self, parent, info_var, checked_attr, buttons, note):
         bar = ttk.Frame(parent)
         bar.pack(fill="x", pady=(0, 6))
@@ -280,7 +329,8 @@ class UploaderApp:
         wrap = ttk.Frame(parent)
         wrap.pack(fill="both", expand=True)
         columns = ("sel", "name", "path", "size", "date")
-        tree = ttk.Treeview(wrap, columns=columns, show="headings", selectmode="extended")
+        # selectmode="extended" — Shift 범위 선택 · Ctrl 행 토글 다중 선택
+        tree = ttk.Treeview(wrap, columns=columns, show="headings", selectmode=TREE_SELECTMODE)
         for col, text, width, anchor in (
             ("sel", "선택", 46, "center"),
             ("name", "파일 이름", 250, "w"),
@@ -299,7 +349,7 @@ class UploaderApp:
         wrap.rowconfigure(0, weight=1)
         wrap.columnconfigure(0, weight=1)
 
-        # 체크 토글: '선택' 칸 클릭 · 더블클릭 · Space
+        # 체크 토글: '선택' 칸 클릭 · 더블클릭 · Space · Shift/Ctrl 멀티 선택 · Ctrl+A 전체 선택
         self._bind_tree_checks(tree, checked_attr)
 
         # 전체 선택 / 해제 (호출 시점의 체크 집합을 사용 — 스캔으로 내용이 바뀌어도 같은 집합)
@@ -308,7 +358,7 @@ class UploaderApp:
         ttk.Button(bar, text="☑ 전체 선택",
                    command=self._set_all_command(tree, checked_attr, True)).pack(side="right", padx=(6, 0))
 
-        ttk.Label(parent, text=note, style="Hint.TLabel", wraplength=1100, justify="left").pack(fill="x", pady=(6, 0))
+        ttk.Label(parent, text=note, style="Hint.TLabel", wraplength=820, justify="left").pack(fill="x", pady=(6, 0))
         return bar, tree
 
     def _bind_tree_checks(self, tree, checked_attr):
@@ -320,6 +370,11 @@ class UploaderApp:
         tree.bind("<Button-1>", lambda ev, t=tree, a=checked_attr: self._on_tree_click(t, getattr(self, a), ev))
         tree.bind("<Double-1>", lambda ev, t=tree, a=checked_attr: self._on_tree_double(t, getattr(self, a), ev))
         tree.bind("<space>", lambda ev, t=tree, a=checked_attr: self._toggle_selected_rows(t, getattr(self, a)))
+        # Ctrl+A — 이 목록의 모든 행 선택 (Treeview 바인딩이라 입력창 Entry 등에는 영향 없음)
+        tree.bind("<Control-a>", lambda ev, t=tree: self._select_all_rows(t))
+        tree.bind("<Control-A>", lambda ev, t=tree: self._select_all_rows(t))
+        # 행 선택이 바뀌면(클릭 · ↑/↓ 방향키 · Ctrl+A) 오른쪽 미리보기 패널을 갱신합니다
+        tree.bind("<<TreeviewSelect>>", lambda ev, t=tree: self._on_tree_select(t))
 
     def _set_all_command(self, tree, checked_attr, on):
         return lambda t=tree, a=checked_attr, flag=on: self._set_all(getattr(self, a), flag, tree=t)
@@ -611,6 +666,7 @@ class UploaderApp:
         self.deleted_checked.clear()
         for tree in (self.upload_tree, self.delete_tree, self.deleted_tree):
             tree.delete(*tree.get_children())
+        self._clear_preview()
         self._update_counts()
 
     @staticmethod
@@ -637,6 +693,7 @@ class UploaderApp:
         한 행의 오류(이미 있는 iid 등)로 목록 전체 갱신이 조용히 멈추지 않도록
         중복 iid 는 건너뛰고, insert 실패는 한 번 지우고 다시 넣어 봅니다.
         """
+        self._clear_preview()   # 목록이 다시 그려지면 선택이 사라지므로 미리보기도 비웁니다
         trees = (self.upload_tree, self.delete_tree, self.deleted_tree)
         for tree in trees:
             self._clear_tree(tree)
@@ -713,15 +770,23 @@ class UploaderApp:
         self._update_counts()
 
     def _on_tree_click(self, tree, checked, event):
+        # Shift(범위 선택)·Ctrl(행 토글) 이 눌린 클릭은 어느 열이든 Tk 기본 다중 선택에 그대로 맡깁니다
+        if int(getattr(event, "state", 0) or 0) & (MOD_SHIFT | MOD_CTRL):
+            return None
         if tree.identify("region", event.x, event.y) not in ("cell", "tree"):
             return None
         if tree.identify_column(event.x) != "#1":
             return None
         iid = tree.identify_row(event.y)
-        if iid:
-            self._toggle_checked(tree, checked, iid)
+        if not iid:
+            return None
+        selection = list(tree.selection() or ())
+        if len(selection) > 1 and iid in selection:
+            # 다중 선택 안의 행을 체크 열에서 클릭 — 클릭한 행의 반전 상태로 선택된 모든 행을 한꺼번에
+            self._toggle_rows(tree, checked, selection, iid not in checked)
             return "break"
-        return None
+        self._toggle_checked(tree, checked, iid)
+        return "break"
 
     def _on_tree_double(self, tree, checked, event):
         """행 더블클릭 — '선택' 칸은 체크 토글, 내용 칸(파일 이름·경로·크기·수정일)은 기본 뷰어로 열기."""
@@ -759,11 +824,167 @@ class UploaderApp:
             return False
         return True
 
-    def _toggle_selected_rows(self, tree, checked):
-        for iid in tree.selection():
-            self._set_mark(tree, checked, iid, iid not in checked)
+    def _toggle_rows(self, tree, checked, iids, on):
+        """여러 행을 한 번에 같은 상태(on)로 체크/해제합니다."""
+        for iid in iids:
+            self._set_mark(tree, checked, iid, on)
         self._update_counts()
+
+    def _toggle_selected_rows(self, tree, checked):
+        """Space — 선택된 모든 행을 일괄 토글: 전부 체크돼 있으면 전부 해제, 아니면(섞여 있어도) 전부 체크."""
+        selection = list(tree.selection() or ())
+        if not selection:
+            return "break"
+        target_on = not all(iid in checked for iid in selection)
+        self._toggle_rows(tree, checked, selection, target_on)
         return "break"
+
+    def _select_all_rows(self, tree):
+        """Ctrl+A — 이 Treeview 의 모든 행을 선택합니다 (입력창 Entry 등 다른 위젯에는 영향 없음)."""
+        try:
+            children = list(tree.get_children())
+        except tk.TclError:
+            return "break"
+        if not children:
+            return "break"
+        setter = getattr(tree, "selection_set", None)
+        if callable(setter):
+            setter(*children)
+        else:
+            tree.select(*children)
+        focus = getattr(tree, "focus", None)
+        if callable(focus):
+            try:
+                focus(children[-1])
+            except tk.TclError:
+                pass
+        return "break"
+
+    # --------------------------------------------------------- 미리보기 패널
+    def _on_tree_select(self, tree):
+        """<<TreeviewSelect>> — 포커스 행(tree.focus()) 우선, 없으면 선택의 마지막 행을 미리보기."""
+        try:
+            selection = list(tree.selection() or ())
+        except tk.TclError:
+            selection = []
+        focus = ""
+        focus_fn = getattr(tree, "focus", None)
+        if callable(focus_fn):
+            try:
+                focus = str(focus_fn() or "")
+            except tk.TclError:
+                focus = ""
+        if focus and (not selection or focus in selection):
+            iid = focus
+        elif selection:
+            iid = selection[-1]
+        else:
+            iid = ""
+        self.show_preview(iid)
+
+    def show_preview(self, iid):
+        """선택한 행(iid=파일 경로)의 미리보기를 백그라운드 스레드로 불러옵니다."""
+        iid = str(iid or "")
+        if iid and iid == getattr(self, "_preview_path", "") and getattr(self, "_preview_active", False):
+            return   # 같은 행이면 다시 읽지 않습니다
+        token = self._preview_token.next()   # 세대 번호를 올려 이전 요청 결과를 무효화
+        self._preview_path = iid
+        self._preview_active = bool(iid)
+        self._preview_photo = None
+        if not iid:
+            self._preview_set_placeholder(preview.MSG_EMPTY)
+            self._set_preview_info("")
+            self._set_preview_open_enabled(False)
+            return
+        self._set_preview_info(self._preview_info_text(iid))
+        self._set_preview_open_enabled(True)
+        self._preview_set_placeholder("미리보기 불러오는 중…")
+        threading.Thread(target=self._preview_worker, args=(token, iid), daemon=True).start()
+
+    def _preview_worker(self, token, iid):
+        try:
+            result = preview.build_preview(iid, preview.THUMB_SIZE)
+        except Exception as exc:   # noqa: BLE001 — 미리보기 실패로 앱이 멈추지 않습니다
+            result = preview.PreviewResult(preview.KIND_ERROR, f"{preview.MSG_ERROR} ({type(exc).__name__})")
+        self._post(self._apply_preview, token, iid, result)
+
+    def _apply_preview(self, token, iid, result):
+        """워커 스레드 결과를 메인 스레드에서 화면에 반영 — 세대 번호가 다르면 늦게 끝난 이전 사진은 버립니다."""
+        if not self._preview_token.is_current(token) or iid != getattr(self, "_preview_path", ""):
+            return
+        self._set_preview_info(self._preview_info_text(iid, result))
+        if result.kind == preview.KIND_IMAGE and result.image is not None:
+            try:
+                photo = make_photo_image(result.image)
+            except Exception:   # noqa: BLE001 — tkinter 이미지 변환 실패는 안내 문구로 폴백
+                photo = None
+            if photo is not None:
+                self._preview_photo = photo   # GC 방지 — 인스턴스 속성에 참조 보관
+                self._preview_set_image(photo)
+                return
+            self._preview_set_placeholder(preview.MSG_ERROR)
+            return
+        self._preview_set_placeholder(result.message or preview.MSG_UNSUPPORTED)
+
+    def _preview_info_text(self, iid, result=None):
+        item = self._by_path.get(iid) if isinstance(getattr(self, "_by_path", None), dict) else None
+        if item is not None:
+            name, size_text, date_text = item.name, fmt_size(item.size), fmt_date(item.mtime)
+        else:
+            name, size_text, date_text = Path(str(iid)).name, "", ""
+        return preview.describe(iid, result, name=name, size_text=size_text, date_text=date_text)
+
+    def _preview_set_image(self, photo):
+        label = getattr(self, "preview_image_label", None)
+        if label is None:
+            return
+        try:
+            label.config(image=photo, text="")
+        except tk.TclError:
+            pass
+
+    def _preview_set_placeholder(self, text):
+        self._preview_photo = None
+        label = getattr(self, "preview_image_label", None)
+        if label is None:
+            return
+        try:
+            label.config(image="", text=text)
+        except tk.TclError:
+            pass
+
+    def _set_preview_info(self, text):
+        var = getattr(self, "preview_info_var", None)
+        if var is not None:
+            try:
+                var.set(text)
+            except tk.TclError:
+                pass
+
+    def _set_preview_open_enabled(self, on):
+        btn = getattr(self, "preview_open_btn", None)
+        if btn is None:
+            return
+        try:
+            btn.config(state="normal" if on else "disabled")
+        except tk.TclError:
+            pass
+
+    def _open_preview_file(self):
+        path = getattr(self, "_preview_path", "")
+        if not path:
+            return False
+        return self._open_row_file(path)
+
+    def _clear_preview(self):
+        token = getattr(self, "_preview_token", None)
+        if token is not None:
+            token.next()   # 진행 중인 로딩 결과도 무효화
+        self._preview_path = ""
+        self._preview_active = False
+        self._preview_set_placeholder(preview.MSG_EMPTY)
+        self._set_preview_info("")
+        self._set_preview_open_enabled(False)
 
     def _tree_for_checked(self, checked):
         for checked_attr, tree_attr in self._CHECKED_TABS:
