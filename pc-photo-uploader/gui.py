@@ -44,7 +44,7 @@ except Exception:   # noqa: BLE001 — Pillow 가 없어도 앱은 안내 문구
     ImageTk = None
     IMAGETK_AVAILABLE = False
 
-APP_TITLE = window_title()   # 'MyAgent 사진 업로더 v1.1.8' — 창 제목과 헤더에 함께 표시
+APP_TITLE = window_title()   # 'MyAgent 사진 업로더 v1.1.9' — 창 제목과 헤더에 함께 표시
 COLOR_OK = "#15803d"
 COLOR_ERR = "#dc2626"
 COLOR_MUTED = "#6b7280"
@@ -318,9 +318,17 @@ class UploaderApp:
         self.preview_open_btn.pack(fill="x", pady=(8, 0))
 
     def _build_list_tab(self, parent, info_var, checked_attr, buttons, note):
+        # 요약 문구와 버튼은 서로 다른 줄에 둡니다. 한 줄에 같이 pack 하면 문구(Label)가
+        # 먼저 폭을 다 가져가서, 창이 좁을 때(기본 1280px · 미리보기 패널 280px) 나중에 붙은
+        # '☑ 전체 선택' 버튼이 폭 0 으로 밀려 사라집니다.
+        # ('서버에서 지운 사진' 탭은 요약 문구가 가장 길어 기본 크기에서 전체 선택이 안 보였음 — v1.1.9)
+        info_row = ttk.Frame(parent)
+        info_row.pack(fill="x")
+        ttk.Label(info_row, textvariable=info_var, style="Head.TLabel", anchor="w").pack(side="left", fill="x", expand=True)
+
+        # 버튼 줄 (전체 선택/해제 · 동작 버튼 · '영구 삭제' 체크박스가 이 프레임에 붙습니다)
         bar = ttk.Frame(parent)
-        bar.pack(fill="x", pady=(0, 6))
-        ttk.Label(bar, textvariable=info_var, style="Head.TLabel").pack(side="left")
+        bar.pack(fill="x", pady=(4, 6))
         for text, command, attr in buttons:
             btn = ttk.Button(bar, text=text, command=command)
             btn.pack(side="right", padx=(6, 0))
