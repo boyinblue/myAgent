@@ -47,7 +47,7 @@ jobs:
             CURRENT_PROJECT_VERSION=${{ github.run_number }} \
             | tee build.log | grep -E "error:|warning:|BUILD (SUCCEEDED|FAILED)" || true
           # 컴파일 오류를 실행 화면에 바로 표시합니다 (로그를 내려받지 않아도 보이게)
-          grep -E "error:" build.log | sort -u | head -10 | sed "s#^$PWD/##; s/^/::error::/" || true
+          grep -E "\.swift:[0-9]+.*error:" build.log | sort -u | head -10 | sed "s#^$PWD/##; s/^/::error::/" || true
           test -d build/Build/Products/Release-iphoneos/MyAgentPhotos.app
 
       - name: 동적 라이브러리가 앱에 들어 있는지 확인
