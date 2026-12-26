@@ -36,7 +36,7 @@ from scanner import (CATEGORY_DELETE, CATEGORY_DELETED, CATEGORY_ERROR, CATEGORY
                      CancelledError as ScanCancelledError, ScannedFile)
 from version import APP_VERSION, window_title
 
-APP_TITLE = window_title()   # 'MyAgent 사진 업로더 v1.1.6' — 창 제목과 헤더에 함께 표시
+APP_TITLE = window_title()   # 'MyAgent 사진 업로더 v1.1.7' — 창 제목과 헤더에 함께 표시
 COLOR_OK = "#15803d"
 COLOR_ERR = "#dc2626"
 COLOR_MUTED = "#6b7280"
@@ -225,14 +225,22 @@ class UploaderApp:
         self.notebook = ttk.Notebook(outer)
         self.notebook.pack(fill="both", expand=True)
 
+        # 영구 삭제 옵션 — 세 탭이 같은 변수(self.permanent_var)를 공유합니다 (체크 표시가 함께 바뀝니다).
+        self.permanent_var = tk.BooleanVar(value=False)
+
         # 탭 1: 업로드 대상
         self.upload_tab = ttk.Frame(self.notebook, padding=6)
         self.notebook.add(self.upload_tab, text="업로드 대상 (0)")
-        self.upload_info_var = tk.StringVar(value="서버에 없는 사진 — 체크한 항목을 서버로 올립니다.")
+        self.upload_info_var = tk.StringVar(
+            value="서버에 없는 사진 — 체크한 항목을 서버로 올리거나(서버 백업 없음), 🗑 선택 파일 삭제로 외장하드에서 지울 수 있습니다.")
         bar1, self.upload_tree = self._build_list_tab(
             self.upload_tab, self.upload_info_var, "upload_checked",
-            [("⬆ 선택 항목 업로드", lambda: self._upload_selected(self.upload_tree, self.upload_checked), "upload_btn")],
-            note="스캔 후 '스캔 시작'을 누르면 여기에 서버에 없는 사진이 나타납니다. 체크를 푼 사진은 올리지 않습니다.")
+            [("⬆ 선택 항목 업로드", lambda: self._upload_selected(self.upload_tree, self.upload_checked), "upload_btn"),
+             ("🗑 선택 파일 삭제", self._delete_upload_selected, "upload_delete_btn")],
+            note="스캔 후 '스캔 시작'을 누르면 여기에 서버에 없는 사진이 나타납니다. 체크를 푼 사진은 올리지 않습니다. "
+                 "'🗑 선택 파일 삭제'를 누르면 ⚠ 서버에 백업이 없는 파일이라는 경고를 확인한 뒤 외장하드에서 지웁니다 "
+                 "(지우기 전에 서버 상태와 파일 sha256 을 다시 확인 · 기본은 휴지통으로 이동).")
+        ttk.Checkbutton(bar1, text="영구 삭제 (휴지통 거치지 않음 — 되돌릴 수 없음)", variable=self.permanent_var).pack(side="right")
 
         # 탭 2: 삭제 가능
         self.delete_tab = ttk.Frame(self.notebook, padding=6)
@@ -243,7 +251,6 @@ class UploaderApp:
             [("🗑 선택 항목 삭제", self._delete_selected, "delete_btn")],
             note="목록에 있어도 체크는 기본 해제입니다. 버튼을 누르면 확인 대화상자가 뜨고, 지우기 전에 서버에서 한 번 더 확인한 뒤 "
                  "파일 sha256 을 다시 계산해 검증합니다. 기본은 Windows 휴지통으로 이동(되돌릴 수 있음)입니다.")
-        self.permanent_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(bar2, text="영구 삭제 (휴지통 거치지 않음 — 되돌릴 수 없음)", variable=self.permanent_var).pack(side="right")
 
         # 탭 3: 서버에서 지운 사진
@@ -495,7 +502,8 @@ class UploaderApp:
         self.busy = bool(on)
         state = "disabled" if on else "normal"
         for name in ("scan_btn", "test_btn", "pair_btn", "save_btn", "folder_btn",
-                     "upload_btn", "delete_btn", "deleted_upload_btn", "deleted_delete_btn", "empty_dirs_btn",
+                     "upload_btn", "upload_delete_btn", "delete_btn", "deleted_upload_btn", "deleted_delete_btn",
+                     "empty_dirs_btn",
                      "cache_clear_btn", "cache_clear_scan_btn", "update_btn"):
             btn = getattr(self, name, None)
             if btn is not None:
@@ -671,7 +679,7 @@ class UploaderApp:
         if er:
             summary += f" · 읽기 오류 {len(er):,}개"
         self.summary_var.set(summary)
-        self.upload_info_var.set(f"서버에 없는 사진 {len(up):,}장 — 체크한 항목을 올립니다 "
+        self.upload_info_var.set(f"서버에 없는 사진 {len(up):,}장 — 체크한 항목을 업로드하거나 🗑 로컬 삭제합니다 "
                                  f"(체크 {sum(1 for f in up if str(f.path) in self.upload_checked):,}장 · {fmt_size(sel_up)})")
         self.delete_info_var.set(f"서버에 이미 있는 사진 {len(dl):,}장 ({fmt_size(dl_size)}) — 체크한 항목을 외장하드에서 지웁니다 "
                                  f"(체크 {sum(1 for f in dl if str(f.path) in self.delete_checked):,}장 · {fmt_size(sel_dl)})")
@@ -1145,6 +1153,82 @@ class UploaderApp:
             messagebox.showwarning(APP_TITLE, "\n".join(lines), parent=self.root)
         else:
             messagebox.showinfo(APP_TITLE, "\n".join(lines), parent=self.root)
+
+    # ------------------------------------------- 업로드 대상 로컬 삭제 (서버 백업 없음)
+    def _delete_upload_selected(self):
+        """`🗑 선택 파일 삭제` — '업로드 대상'(서버에 없는 사진) 탭에서 체크한 항목을 외장하드에서 지웁니다.
+
+        서버에 백업이 없는 파일이므로 확인 대화상자에 아주 분명하게 경고합니다. 지우기 전에 서버 상태를
+        다시 확인해 지금도 uploaded·deleted 어디에도 없는 항목만 지우고, 파일 sha256 도 다시 검사합니다.
+        영구 삭제 옵션은 다른 탭들과 같은 self.permanent_var 를 공유합니다.
+        """
+        if self.busy:
+            return
+        items = [self._by_path.get(p) for p in sorted(self.upload_checked)]
+        items = [f for f in items if f is not None and f.category == CATEGORY_UPLOAD]
+        if not items:
+            messagebox.showinfo(APP_TITLE, "로컬에서 지울 항목을 체크해 주세요. (서버에 없는 사진만 지울 수 있습니다)",
+                                parent=self.root)
+            return
+        permanent = bool(self.permanent_var.get())
+        total = sum(f.size or 0 for f in items)
+        action = "영구 삭제" if permanent else "휴지통으로 이동"
+        msg = ("⚠ 이 파일들은 서버에 백업이 없는 파일입니다!\n\n"
+               f"선택한 {len(items):,}개 파일({fmt_size(total)})을 외장하드에서 {action}합니다.\n"
+               "· 지우기 전에 서버 상태와 파일 sha256을 다시 확인합니다.\n"
+               f"· 줄어드는 공간: {fmt_size(total)}\n")
+        if permanent:
+            msg += "\n⚠ 영구 삭제는 되돌릴 수 없습니다!"
+        else:
+            msg += "\n휴지통으로 옮기므로 Windows 휴지통에서 되돌릴 수 있습니다."
+        if not messagebox.askyesno("삭제 확인 — 서버 백업 없음", msg, icon="warning", parent=self.root):
+            return
+        self._update_progress(0, f"{len(items):,}개 파일 ({fmt_size(total)}) 삭제를 시작합니다…")
+        self._start_worker(self._delete_upload_worker, items, permanent, total)
+
+    def _delete_upload_worker(self, items, permanent, total):
+        deleted_count = 0
+        deleted_bytes = 0
+        removed_paths = set()
+        failures = []
+        try:
+            # 1) 서버 상태 재확인 — 서버에 올라갔거나(uploaded) 정리함으로 간(deleted) 사진은 지우지 않습니다
+            client = self._make_client(timeout=60)
+            self._post(self._update_progress, 0, "서버에 아직 없는 사진인지 다시 확인하는 중…")
+            uploaded_now, deleted_now = client.check_hashes([f.sha256 for f in items],
+                                                             batch_size=api_client.DEFAULT_BATCH_SIZE,
+                                                             cancel=self.cancel_event.is_set)
+            # 2) 파일마다 삭제 전 안전 검증(폴더 안·일반 파일·sha256 재계산 일치) → 삭제
+            for i, item in enumerate(items):
+                if self.cancel_event.is_set():
+                    raise api_client.CancelledError()
+                self._post(self._update_progress, 100.0 * i / max(1, len(items)),
+                           f"삭제 중 {i + 1:,}/{len(items):,} · {item.name}")
+                ok, reason = scanner.validate_before_upload_cleanup(
+                    item, uploaded_hashes=uploaded_now, deleted_hashes=deleted_now,
+                    root=self.scan_root, cancel=self.cancel_event.is_set)
+                if not ok:
+                    failures.append(f"{item.name}: {reason}")
+                else:
+                    try:
+                        deleter.delete_file(item.path, permanent=permanent)
+                        deleted_count += 1
+                        removed_paths.add(str(item.path))
+                        deleted_bytes += item.size or 0
+                    except OSError as exc:
+                        failures.append(f"{item.name}: {exc}")
+                self._post(self._update_progress, 100.0 * (i + 1) / max(1, len(items)),
+                           f"삭제 중 {i + 1:,}/{len(items):,} · {item.name}")
+            self._post(self._delete_finished, deleted_count, deleted_bytes, failures, removed_paths, permanent)
+        except api_client.CancelledError:
+            self._post(self._delete_finished, deleted_count, deleted_bytes,
+                       failures + ["(사용자가 취소했습니다)"], removed_paths, permanent)
+        except api_client.ApiError as exc:
+            self._post(self._delete_finished, 0, 0,
+                       [f"서버 확인에 실패해 아무것도 삭제하지 않았습니다: {exc}"], set(), permanent)
+        except Exception as exc:   # noqa: BLE001
+            self._post(self._delete_finished, deleted_count, deleted_bytes,
+                       failures + [f"{type(exc).__name__}: {exc}"], removed_paths, permanent)
 
     # ------------------------------------------- 서버에서 지운 사진 로컬 정리
     def _delete_deleted_selected(self):

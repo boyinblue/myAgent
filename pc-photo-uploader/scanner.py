@@ -238,3 +238,29 @@ def validate_before_deleted_cleanup(item: ScannedFile, *, deleted_hashes, upload
     if sha in uploaded:
         return False, "서버에서 복원·재업로드되어 지금은 서버에 있습니다"
     return _validate_local_delete_target(item, root=root, cancel=cancel)
+
+
+def validate_before_upload_cleanup(item: ScannedFile, *, uploaded_hashes=(), deleted_hashes=(), root=None,
+                                   cancel=None) -> tuple:
+    """'업로드 대상'(서버에 백업이 없는 사진)을 외장하드에서 지우기 직전 안전 검증 → (ok, 사유).
+
+    · 분류가 '업로드 대상(upload)' 인 항목만
+    · 서버가 방금 확인해 준 목록에서 uploaded(서버에 있음)·deleted(정리함) 어디에도 없어야 함
+      — 그 사이 서버에 올라가거나 정리함으로 간 사진은 지우지 않음
+    · 스캔한 폴더(root) 안의 일반 파일이어야 함 (심볼릭 링크·폴더 밖 경로 거부)
+    · 지금 파일을 다시 읽어 sha256 을 계산했을 때 스캔 때와 같아야 함 (스캔 뒤 내용이 바뀐 파일 보호)
+    """
+    if not isinstance(item, ScannedFile):
+        return False, "알 수 없는 항목입니다"
+    if item.category != CATEGORY_UPLOAD:
+        return False, "업로드 대상(서버에 없는 사진)으로 분류된 항목이 아닙니다"
+    if not item.sha256:
+        return False, "sha256 이 없습니다"
+    uploaded = {str(h).strip().lower() for h in (uploaded_hashes or ()) if h}
+    deleted = {str(h).strip().lower() for h in (deleted_hashes or ()) if h}
+    sha = str(item.sha256).strip().lower()
+    if sha in deleted:
+        return False, "서버 정리함에서 지운 사진입니다"
+    if sha in uploaded:
+        return False, "이미 서버에 있습니다"
+    return _validate_local_delete_target(item, root=root, cancel=cancel)
