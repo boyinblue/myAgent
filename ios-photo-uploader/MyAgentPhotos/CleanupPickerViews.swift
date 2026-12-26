@@ -916,7 +916,7 @@ private enum PreviewImageLoader {
 }
 
 /// 핀치 확대·이동·두 번 탭 확대를 지원하는 UIKit 스크롤 뷰 래퍼
-private struct ZoomingImageView: UIViewRepresentable {
+struct ZoomingImageView: UIViewRepresentable {
     let image: UIImage
 
     func makeUIView(context: Context) -> ZoomingScrollView {

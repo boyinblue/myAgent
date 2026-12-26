@@ -699,6 +699,8 @@ import photos as _photos  # noqa: E402
 from phone_upload import register_phone_routes  # 아이폰 앱 사진 업로드 API
 register_phone_routes(app, start_scan=_photos._start_scan, scan_running=_photos.pix.scan_running,
                       is_authenticated=is_authenticated, is_admin=is_admin)
+from photo_albums import register_album_routes  # 앨범 · 아이폰 앱 앨범 보기·삭제 동기화 API
+register_album_routes(app)
 from office import register_office_routes  # Dashboard 탭 사무실(서비스 작업 상태) API
 register_office_routes(app, is_authenticated, is_admin)
 from history import register_history_routes  # History 탭(가족 연표) API

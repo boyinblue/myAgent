@@ -59,7 +59,7 @@ VOICE_UPLOAD_ENDPOINTS = {"/api/voice/upload"}
 def _concrete(path):
     """URL 규칙을 실제 경로로 (photo_id·file_id·event_id 등은 1, day 는 DAY)."""
     path = re.sub(r"<(?:int:)?photo_id>", "1", path)
-    path = re.sub(r"<int:(?:file_id|event_id|post_id|user_id|person_id|face_id|rule_id|cluster_id|log_id|weight_id|workout_id)>", "1", path)
+    path = re.sub(r"<int:(?:file_id|event_id|post_id|user_id|person_id|face_id|rule_id|cluster_id|log_id|weight_id|workout_id|album_id)>", "1", path)
     path = re.sub(r"<(?:int:)?voice_id>", "1", path)
     path = re.sub(r"<day>", DAY, path)
     return path

@@ -20,6 +20,7 @@ struct MyAgentPhotosApp: App {
             switch newPhase {
             case .active:
                 Task { await Uploader.shared.sync(reason: "앱 열림") }
+                Task { await DeletionSync.shared.refresh() }   // 서버에서 정리한 사진 확인 (알리기만 하고, 지우는 것은 사용자가)
                 Task { _ = await WidgetBridge.refresh() }   // 홈 화면 위젯(가상 사무실·추천 사진)도 새로 받아 둡니다
             case .background: BackgroundScheduler.schedule()
             default: break
@@ -35,6 +36,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         // 위젯이 읽을 서버 설정을 App Group 에 넘겨 둡니다 — 설정 읽기는 메인에서, 파일 쓰기는 백그라운드에서
         let widgetConfig = WidgetBridge.currentConfig()
         DispatchQueue.global(qos: .utility).async { WidgetDataStore.saveConfig(widgetConfig) }
+        DispatchQueue.global(qos: .utility).async { ServerPhotos.clearVideos() }
         BackgroundScheduler.register()
         Uploader.shared.start()
         return true

@@ -1,0 +1,138 @@
+import Photos
+import SwiftUI
+
+/// 아이폰 보관함의 사진·동영상 전체 (최신순). 찍거나 지우면 바로 반영합니다.
+@MainActor
+final class LocalLibrary: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
+    static let shared = LocalLibrary()
+    @Published private(set) var assets: PHFetchResult<PHAsset>?
+    private var started = false
+
+    /// 권한을 받은 뒤에 부릅니다 (그 전에 부르면 iOS가 빈 목록을 줍니다).
+    func start() async {
+        guard !started else { return }
+        started = true
+        PHPhotoLibrary.shared().register(self)
+        await reload()
+    }
+
+    func reload() async {
+        assets = await Task.detached(priority: .userInitiated) {
+            let options = PHFetchOptions()
+            options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+            options.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d",
+                                            PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
+            options.wantsIncrementalChangeDetails = false
+            return PHAsset.fetchAssets(with: options)
+        }.value
+    }
+
+    nonisolated func photoLibraryDidChange(_ change: PHChange) {
+        Task { @MainActor in
+            guard let assets = self.assets, let details = change.changeDetails(for: assets) else { return }
+            self.assets = details.fetchResultAfterChanges
+        }
+    }
+}
+
+/// 첫 화면: 아이폰에 있는 사진
+struct PhotosView: View {
+    @EnvironmentObject var uploader: Uploader
+    @EnvironmentObject var settings: AppSettings
+    @ObservedObject private var library = LocalLibrary.shared
+    @ObservedObject private var deletion = DeletionSync.shared
+    @State private var viewer: ViewerStart?
+    @State private var showSettings = false
+    @State private var showDeleted = false
+
+    var body: some View {
+        NavigationStack {
+            content
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        if !deletion.items.isEmpty { deletedButton }
+                    }
+                    ToolbarItem(placement: .topBarTrailing) { settingsButton }
+                }
+        }
+        .task(id: uploader.isAuthorized) {
+            if uploader.isAuthorized {
+                await library.start()
+                await deletion.refresh()
+            } else if uploader.authorization == .notDetermined {
+                Task { await uploader.requestAccess() }   // 허용하는 순간 이 task 가 다시 시작되며 취소되므로 따로 돌립니다
+            }
+        }
+        .sheet(isPresented: $showSettings) { SettingsView() }
+        .sheet(isPresented: $showDeleted) { ServerDeletedView() }
+    }
+
+    @ViewBuilder private var content: some View {
+        if let assets = library.assets {
+            ScrollView {
+                LazyVGrid(columns: MediaCell.columns, spacing: 2) {
+                    ForEach(0..<assets.count, id: \.self) { index in
+                        AssetCell(asset: assets.object(at: index))
+                            .onTapGesture { viewer = ViewerStart(id: index) }
+                    }
+                }
+            }
+            .refreshable {
+                await library.reload()
+                await deletion.refresh()
+                await uploader.sync(reason: "당겨서 새로고침")
+            }
+            .fullScreenCover(item: $viewer) { start in
+                // 보는 동안 보관함이 바뀌어도 순서가 흔들리지 않게 연 순간의 목록을 씁니다
+                AssetViewer(assets: assets, start: start.id)
+            }
+        } else if uploader.authorization == .denied || uploader.authorization == .restricted {
+            Button {
+                if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+            } label: {
+                Image(systemName: "lock.fill").font(.system(size: 44))
+            }
+            .accessibilityLabel("사진 접근 허용하러 가기")
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var deletedButton: some View {
+        Button { showDeleted = true } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "trash")
+                if deletion.selectedCount > 0 { Text("\(deletion.selectedCount)").monospacedDigit() }
+            }
+        }
+        .accessibilityLabel("서버에서 정리한 사진 \(deletion.selectedCount)장")
+    }
+
+    /// 전송 설정이 없거나 오류가 있으면 주황 점을 붙입니다 (자세한 내용은 설정 › 전송)
+    private var settingsButton: some View {
+        let warning = settings.config == nil || uploader.lastError != nil
+        return Button { showSettings = true } label: {
+            Image(systemName: "gearshape")
+                .overlay(alignment: .topTrailing) {
+                    if warning { Circle().fill(.orange).frame(width: 8, height: 8).offset(x: 3, y: -3) }
+                }
+        }
+        .accessibilityLabel(warning ? "설정, 확인 필요" : "설정")
+    }
+}
+
+private struct AssetViewer: View {
+    @State private var assets: PHFetchResult<PHAsset>
+    private let start: Int
+
+    init(assets: PHFetchResult<PHAsset>, start: Int) {
+        _assets = State(initialValue: assets)
+        self.start = start
+    }
+
+    var body: some View {
+        MediaViewer(count: assets.count, start: start) { MediaPage(asset: assets.object(at: $0)) }
+    }
+}

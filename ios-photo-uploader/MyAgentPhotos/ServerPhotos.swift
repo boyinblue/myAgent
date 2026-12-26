@@ -1,0 +1,145 @@
+import Foundation
+import UIKit
+
+/// 서버 앨범 하나 (연도 "2026" · 월 "2026-12" · 주제 "<앨범 id>")
+struct ServerAlbum: Decodable, Identifiable, Hashable {
+    let key: String
+    let title: String
+    let count: Int
+    let cover: Int?
+    var id: String { key }
+}
+
+struct ServerAlbums: Decodable {
+    let years: [ServerAlbum]
+    let months: [ServerAlbum]
+    let topics: [ServerAlbum]
+}
+
+struct ServerPhoto: Decodable, Identifiable, Hashable {
+    let id: Int
+    let video: Bool
+}
+
+struct ServerPhotoPage: Decodable {
+    let total: Int
+    let items: [ServerPhoto]
+}
+
+enum ServerPhotoError: Error {
+    case notConfigured
+    case converting      // 아이폰용으로 변환 중인 동영상 — 잠시 뒤 다시
+    case http(Int)
+    case badData
+}
+
+/// 서버의 앨범·사진을 읽습니다 (기기 토큰 Bearer, 집 LAN → 외부 주소 자동 전환). 보기만 하고 바꾸지 않습니다.
+@MainActor
+enum ServerPhotos {
+    private static let endpointLife: TimeInterval = 60
+    private static var cached: (key: String, endpoint: APIEndpoint, at: Date)?
+    private static var resolving: Task<APIEndpoint?, Never>?
+
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.urlCache = URLCache(memoryCapacity: 16 << 20, diskCapacity: 300 << 20)   // 한 번 본 사진은 다시 받지 않게
+        config.waitsForConnectivity = false
+        return URLSession(configuration: config, delegate: LANTrustDelegate.shared, delegateQueue: nil)
+    }()
+
+    private static let memory: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.totalCostLimit = 120 << 20
+        return cache
+    }()
+
+    // MARK: 읽기
+
+    static func json<T: Decodable>(_ type: T.Type, _ path: String, _ query: [String: String] = [:]) async throws -> T {
+        let raw = try await fetch(path, query, useCache: false)
+        return try JSONDecoder().decode(type, from: raw)
+    }
+
+    static func image(_ id: Int, large: Bool) async throws -> UIImage {
+        let size = large ? "l" : "s"
+        let key = "\(id)-\(size)" as NSString
+        if let hit = memory.object(forKey: key) { return hit }
+        let raw = try await fetch("api/phone/photos/\(id)/image", ["size": size], useCache: true)
+        guard let image = await decode(raw) else { throw ServerPhotoError.badData }
+        memory.setObject(image, forKey: key, cost: Int(image.size.width * image.size.height * image.scale * image.scale * 4))
+        return image
+    }
+
+    /// 동영상을 임시 폴더로 받아 재생할 파일 주소를 돌려줍니다.
+    /// (AVPlayer 는 집 서버의 자체 서명 인증서를 받아들이지 않아 바로 이어 보기를 쓰지 않습니다)
+    static func video(_ id: Int) async throws -> URL {
+        let dest = videoFolder.appendingPathComponent("\(id).mov")
+        if FileManager.default.fileExists(atPath: dest.path) { return dest }
+        let request = try await makeRequest("api/phone/photos/\(id)/video", [:], useCache: false)
+        let (temp, response) = try await session.download(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            try? FileManager.default.removeItem(at: temp)
+            throw status == 202 ? ServerPhotoError.converting : ServerPhotoError.http(status)
+        }
+        try FileManager.default.createDirectory(at: videoFolder, withIntermediateDirectories: true)
+        try? FileManager.default.removeItem(at: dest)
+        try FileManager.default.moveItem(at: temp, to: dest)
+        return dest
+    }
+
+    /// 지난번에 본 동영상 파일을 지웁니다 (앱을 새로 열 때 한 번).
+    nonisolated static func clearVideos() {
+        try? FileManager.default.removeItem(at: videoFolder)
+    }
+
+    // MARK: 도우미
+
+    nonisolated private static var videoFolder: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("ServerVideos")
+    }
+
+    nonisolated private static func decode(_ data: Data) async -> UIImage? {
+        guard let image = UIImage(data: data) else { return nil }
+        return await image.byPreparingForDisplay() ?? image
+    }
+
+    private static func fetch(_ path: String, _ query: [String: String], useCache: Bool) async throws -> Data {
+        let request = try await makeRequest(path, query, useCache: useCache)
+        do {
+            let (data, response) = try await session.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard status == 200 else { throw ServerPhotoError.http(status) }
+            return data
+        } catch let error as URLError where error.code != .cancelled {
+            cached = nil   // 집을 나왔거나 들어왔을 수 있으니 다음에는 주소를 다시 고릅니다
+            throw error
+        }
+    }
+
+    private static func makeRequest(_ path: String, _ query: [String: String], useCache: Bool) async throws -> URLRequest {
+        let endpoint = try await currentEndpoint()
+        var parts = URLComponents(url: endpoint.serverURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)
+        if !query.isEmpty { parts?.queryItems = query.map { URLQueryItem(name: $0.key, value: $0.value) } }
+        guard let url = parts?.url else { throw ServerPhotoError.notConfigured }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 60
+        request.cachePolicy = useCache ? .useProtocolCachePolicy : .reloadIgnoringLocalCacheData
+        CleanupAPI.applyAuth(&request, endpoint)
+        return request
+    }
+
+    private static func currentEndpoint() async throws -> APIEndpoint {
+        guard let routes = AppSettings.shared.apiRoutes else { throw ServerPhotoError.notConfigured }
+        let key = [routes.localURL?.absoluteString ?? "", routes.externalURL?.absoluteString ?? "", routes.token].joined(separator: "|")
+        if let cached, cached.key == key, Date().timeIntervalSince(cached.at) < endpointLife { return cached.endpoint }
+        // 썸네일 여러 장이 한꺼번에 물어도 주소 확인은 한 번만 합니다
+        let task = resolving ?? Task { await CleanupAPI.resolveEndpoint(routes) }
+        resolving = task
+        let found = await task.value
+        resolving = nil
+        guard let found else { throw ServerPhotoError.notConfigured }
+        cached = (key: key, endpoint: found, at: Date())
+        return found
+    }
+}

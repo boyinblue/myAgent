@@ -119,7 +119,7 @@ enum CleanupAPI {
         var errorDescription: String? { message }
     }
 
-    private static func resolveEndpoint(_ routes: APIRoutes) async -> APIEndpoint? {
+    static func resolveEndpoint(_ routes: APIRoutes) async -> APIEndpoint? {
         let local = routes.localURL.map { routes.endpoint($0, external: false) }
         let external = routes.externalURL.map { routes.endpoint($0, external: true) }
         if let local, await probe(local) { return local }
@@ -142,7 +142,7 @@ enum CleanupAPI {
         }
     }
 
-    private static func applyAuth(_ req: inout URLRequest, _ endpoint: APIEndpoint) {
+    static func applyAuth(_ req: inout URLRequest, _ endpoint: APIEndpoint) {
         req.setValue("Bearer \(endpoint.token)", forHTTPHeaderField: "Authorization")
         if endpoint.isExternal { req.setValue("1", forHTTPHeaderField: "ngrok-skip-browser-warning") }
     }

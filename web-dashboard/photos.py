@@ -613,6 +613,11 @@ def _filters(ignore_year=False, conn=None, cfg=None, ignore_month=False):
                      " OR p.sha256 IN (SELECT pf2.sha256 FROM photo_faces pf2 JOIN people pe ON pe.id = pf2.person_id"
                      " WHERE LOWER(pe.name) = ? AND COALESCE(pf2.ignored, 0) = 0 AND pe.no_label = 0))")
         params += [tag_l, *variants, tag_l]
+    if a.get("album") and conn is not None:
+        import photo_albums   # photo_albums 가 이 모듈을 불러오므로 여기서 늦게 부릅니다
+        clause, values = photo_albums.topic_where(conn, a["album"])
+        where.append(clause)
+        params += values
     # 날짜 범위 (YYYY-MM-DD). 촬영일이 없으면 파일 이름·수정일로 짐작한 날짜로 찾습니다.
     for key, op in (("from", ">="), ("to", "<=")):
         v = (a.get(key) or "").strip()

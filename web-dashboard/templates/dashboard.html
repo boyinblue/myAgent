@@ -3805,6 +3805,7 @@
             <button type="button" class="photo-mode" data-mode="days" onclick="setPhotoMode('days')">📅 주차별</button>
             <button type="button" class="photo-mode" data-mode="folders" onclick="setPhotoMode('folders')">📁 폴더</button>
             <button type="button" class="photo-mode" data-mode="tags" onclick="setPhotoMode('tags')">🏷 태그</button>
+            <button type="button" class="photo-mode" data-mode="albums" onclick="setPhotoMode('albums')">📚 앨범</button>
             <button type="button" class="photo-mode" data-mode="map" onclick="setPhotoMode('map')">🗺 지도</button>
           </div>
           <span class="photo-sort-group">
@@ -9511,6 +9512,7 @@
     if (photoState.mode === 'all') {
       if (val('photoSort') === 'random') p.set('seed', photoState.seed);
       if (photoState.dir) p.set('dir', photoState.dir.key);
+      if (photoState.album) p.set('album', photoState.album.key);
     }
     if (photoState.mode === 'similar' && val('photoDistance')) p.set('max_distance', val('photoDistance'));
     if (photoState.mode === 'similar' && val('photoBurstGap')) p.set('max_gap', val('photoBurstGap'));
@@ -10199,6 +10201,7 @@
     else if (photoState.mode === 'days') { const n = pick(/사진이 있는 날\s*([\d,]+)일/); if (n) count = `${n}일`; }
     else if (photoState.mode === 'map') { const n = pick(/지도에\s*([\d,]+)장/); if (n) count = `${n}장`; }
     else if (photoState.mode === 'folders') { const n = pick(/폴더\s*([\d,]+)개/); if (n) count = `${n}개`; }
+    else if (photoState.mode === 'albums') { const n = pick(/앨범\s*([\d,]+)개/); if (n) count = `${n}개`; }
     else if (photoState.mode === 'tags') { const n = pick(/태그\s*([\d,]+)개/); if (n) count = `${n}개`; }
     el.textContent = count;
   }
@@ -10266,6 +10269,7 @@
       .forEach((id) => { document.getElementById(id).value = ''; });
     document.getElementById('photoSort').value = photoState.mode === 'days' ? 'taken_asc' : 'uploaded_desc';
     photoState.dir = null;
+    photoState.album = null;
     photoState.personTag = null;
     photoState.dayYear = '';   // 하루씩 보기의 연도 선택도 초기화
     photoState.dayMonth = '';  // 하루씩 보기의 달 선택도 초기화 (다시 들어가면 이번 달 기본)
@@ -10288,6 +10292,10 @@
 
   function renderDirChip() {
     const el = document.getElementById('photoDirChip');
+    if (photoState.album) {
+      el.innerHTML = `<span class="photo-chip">📚 ${escapeHtml(photoState.album.title)} <button type="button" onclick="clearPhotoAlbum()" title="앨범 필터 해제">✕</button></span>`;
+      return;
+    }
     el.innerHTML = photoState.dir
       ? `<span class="photo-chip">📁 ${escapeHtml(photoState.dir.label)} <button type="button" onclick="clearPhotoDir()" title="폴더 필터 해제">✕</button></span>` : '';
   }
@@ -10315,6 +10323,12 @@
   function onPhotoTagSelectChange() {
     photoState.personTag = null;
     renderTagChip();
+    reloadPhotos();
+  }
+
+  function clearPhotoAlbum() {
+    photoState.album = null;
+    renderDirChip();
     reloadPhotos();
   }
 
@@ -10383,6 +10397,76 @@
     results.innerHTML = `<p style="color:var(--text-muted);font-size:13px;margin-bottom:8px;">폴더 ${list.length.toLocaleString()}개 — 누르면 그 폴더 사진을 촬영 순서대로 봅니다</p>
       <div class="photo-folder-grid">${list.map(card).join('')}</div>`;
     updatePhotoMobileCount();
+  }
+
+  // 📚 앨범: 연도·월은 촬영일로 저절로, 주제는 관리자가 이름과 태그로 만듭니다 (아이폰 앱의 앨범 탭과 같은 목록)
+  async function renderAlbumList() {
+    const results = photoResultsEl();
+    photoState.albums = await readApiJson(await fetch(`/api/photos/albums?${photoParams()}`));
+    drawAlbumList(results);
+  }
+
+  function setAlbumKind(kind) {
+    photoState.albumKind = kind;
+    drawAlbumList(photoResultsEl());
+  }
+
+  function drawAlbumList(results) {
+    const kind = photoState.albumKind || 'topics';
+    const list = (photoState.albums || {})[kind] || [];
+    const admin = photoState.admin && kind === 'topics';
+    const tab = (k, label) => `<button type="button" class="photo-mode${k === kind ? ' active' : ''}" aria-pressed="${k === kind}" onclick="setAlbumKind('${k}')">${label}</button>`;
+    const card = (a, i) => `<div class="photo-folder-card" onclick="openPhotoAlbum(${i})" title="${escapeHtml((a.tags || []).map((t) => '#' + t).join(' '))}">
+        <div class="cover">${a.cover ? `<img loading="lazy" src="${photoImgUrl(a.cover)}" alt="" onerror="this.remove()">` : ''}</div>
+        <div class="meta"><b>${escapeHtml(a.title)}</b>${Number(a.count).toLocaleString()}장${admin ? ` <button type="button" onclick="event.stopPropagation(); deletePhotoAlbum(${i})" title="앨범 지우기 (사진은 그대로)" aria-label="${escapeHtml(a.title)} 앨범 지우기">🗑</button>` : ''}</div></div>`;
+    results.innerHTML = `<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:8px;">
+        ${tab('topics', '주제')}${tab('years', '연도')}${tab('months', '월')}
+        ${admin ? '<button type="button" onclick="createPhotoAlbum()">＋ 앨범</button>' : ''}</div>
+      <p style="color:var(--text-muted);font-size:13px;margin-bottom:8px;">앨범 ${list.length.toLocaleString()}개</p>
+      <div class="photo-folder-grid">${list.map(card).join('')}</div>`;
+    updatePhotoMobileCount();
+  }
+
+  function openPhotoAlbum(index) {
+    const kind = photoState.albumKind || 'topics';
+    const album = ((photoState.albums || {})[kind] || [])[index];
+    if (!album) return;
+    closePhotoViewer();
+    resetPhotoFilterInputs();
+    if (kind === 'topics') {
+      photoState.album = { key: album.key, title: album.title };
+    } else {
+      const [year, month] = album.key.split('-');
+      const sel = document.getElementById('photoYear');
+      if (![...sel.options].some((o) => o.value === year)) sel.insertAdjacentHTML('beforeend', `<option value="${escapeHtml(year)}">${escapeHtml(year)}</option>`);
+      sel.value = year;
+      onPhotoYearChange(false);   // 그 해의 달 목록을 채운 뒤 달을 고릅니다
+      if (month) document.getElementById('photoMonth').value = month;
+    }
+    document.getElementById('photoSort').value = 'taken_desc';
+    renderDirChip();
+    if (kind === 'topics') onPhotoYearChange(false);
+    setPhotoMode('all', true);
+  }
+
+  async function createPhotoAlbum() {
+    const title = (prompt('새 앨범 이름') || '').trim();
+    if (!title) return;
+    const tags = prompt('이 앨범에 담을 태그 (쉼표로 구분 — 하나라도 붙은 사진이 담깁니다)', title);
+    if (tags === null) return;
+    try {
+      const made = await postJson('/api/photos/albums', { title, tags: tags.split(',').map((t) => t.trim()).filter(Boolean) });
+      if (!made.count) alert('앨범을 만들었지만 이 태그가 붙은 사진이 아직 없습니다. 사진을 골라 태그를 붙이면 담깁니다.');
+      await renderAlbumList();
+    } catch (e) { alert(`앨범을 만들지 못했습니다: ${e.message}`); }
+  }
+
+  async function deletePhotoAlbum(index) {
+    const album = ((photoState.albums || {}).topics || [])[index];
+    if (!album || !confirm(`‘${album.title}’ 앨범을 지울까요? 사진과 태그는 그대로 남습니다.`)) return;
+    const { resp, data } = await adminSend(`/api/photos/albums/${album.key}`, { method: 'DELETE' });
+    if (!resp.ok) { alert(`앨범을 지우지 못했습니다: ${data.error || resp.status}`); return; }
+    await renderAlbumList();
   }
 
   // 태그별 보기: 태그마다 표지 사진과 사진 수. 누르면 그 태그 사진만 봅니다
@@ -10862,6 +10946,8 @@
         await renderFolderList();
       } else if (photoState.mode === 'tags') {
         await renderTagList();
+      } else if (photoState.mode === 'albums') {
+        await renderAlbumList();
       } else if (photoState.mode === 'map') {
         await renderPhotoMap(results);
       } else if (photoState.mode === 'days') {
