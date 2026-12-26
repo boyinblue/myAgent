@@ -204,14 +204,15 @@ class DecodeEntryNameTest(ArchiveBaseCase):
 class ExtractionRuleTest(ArchiveBaseCase):
     def test_single_top_folder_extracts_to_zip_parent(self):
         folder = self.root / "sub"
-        zpath = make_zip(folder / "album.zip", {"Album/a.jpg": b"a", "Album/nested/b.jpg": b"b"})
+        # zip 이름(stem)과 안의 최상위 폴더 이름을 다르게 둡니다 (Windows 대소문자 무시 파일 시스템에서도 구분되도록)
+        zpath = make_zip(folder / "vacation.zip", {"Album/a.jpg": b"a", "Album/nested/b.jpg": b"b"})
         result = self.extract(zpath)
         self.assertTrue(result.extracted, result.error)
         self.assertEqual(result.destination, folder)
         self.assertEqual(result.entries, 2)
         self.assertEqual((folder / "Album" / "a.jpg").read_bytes(), b"a")
         self.assertEqual((folder / "Album" / "nested" / "b.jpg").read_bytes(), b"b")
-        self.assertFalse((folder / "album").exists())       # <stem> 폴더를 만들지 않음
+        self.assertFalse((folder / "vacation").exists())       # <stem> 폴더를 만들지 않음
         self.assertFalse(zpath.exists())
         self.assertEqual(self.delete_calls, [(zpath, False)])
         self.assertTrue(result.deleted)
@@ -307,7 +308,8 @@ class ZipSlipTest(ArchiveBaseCase):
         for name in ("top/file.txt:stream", "top/CON", "NUL.txt", "com1.jpg", "aux"):
             with mock.patch.object(archive_extract.os, "name", "nt"):
                 self.assertTrue(archive_extract._entry_is_unsafe(name), name)
-            self.assertFalse(archive_extract._entry_is_unsafe(name), name)
+            if os.name != "nt":
+                self.assertFalse(archive_extract._entry_is_unsafe(name), name)
         with mock.patch.object(archive_extract.os, "name", "nt"):
             self.assertFalse(archive_extract._entry_is_unsafe("top/console.txt"))
             self.assertFalse(archive_extract._entry_is_unsafe("top/a.txt"))
@@ -704,9 +706,9 @@ class FormatTest(unittest.TestCase):
         message = archive_extract.format_confirm_message("/hdd", scan)
         self.assertIn("압축파일(.zip) 25개 (총 25KB)를 찾았습니다", message)
         self.assertIn("해제에 성공한 압축파일만 삭제합니다", message)
-        self.assertIn("/hdd/sub/a0.zip (1KB)", message)
-        self.assertIn(f"/hdd/sub/a{archive_extract.SAMPLE_LIMIT - 1}.zip", message)
-        self.assertNotIn("/hdd/sub/a24.zip", message)
+        self.assertIn(f"{Path('/hdd/sub/a0.zip')} (1KB)", message)
+        self.assertIn(str(Path(f"/hdd/sub/a{archive_extract.SAMPLE_LIMIT - 1}.zip")), message)
+        self.assertNotIn(str(Path("/hdd/sub/a24.zip")), message)
         self.assertIn("… 외 5개", message)
         self.assertIn("휴지통으로 이동", message)
         self.assertNotIn("영구 삭제합니다", message)
