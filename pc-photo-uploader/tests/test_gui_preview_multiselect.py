@@ -17,6 +17,7 @@ tkinter 창을 띄우지 않고, 실제 Tk 위젯 대신 가짜 트리/라벨/�
 
 import inspect
 import queue
+from datetime import datetime
 import sys
 import tempfile
 import threading
@@ -516,7 +517,8 @@ class PreviewMultiselectGuiTest(unittest.TestCase):
         self.assertIn("upload_a.jpg", info)
         self.assertIn("400×300", info)
         self.assertIn("1000B", info)
-        self.assertIn("2023-11-15", info)
+        # 수정 날짜는 PC 로컬 시간대 기준 — 시간대에 따라 날짜가 달라지므로 같은 계산으로 비교합니다
+        self.assertIn(datetime.fromtimestamp(self.up1.mtime).strftime("%Y-%m-%d"), info)
         self.assertIn(self.p(self.up1), info)
         self.assertEqual(app.preview_open_btn.options.get("state"), "normal")
         self.assertEqual(app._preview_path, self.p(self.up1))
