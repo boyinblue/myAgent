@@ -5,7 +5,7 @@ name: iOS 사진 앱 빌드 (서명 없는 IPA)
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, feat/ios-albums-delete-sync]   # 임시: main 에 합치기 전에 뒤의 브랜치를 뺍니다
     paths:
       - "ios-photo-uploader/**"
       - ".github/workflows/ios-build.yml"
@@ -46,6 +46,8 @@ jobs:
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             CURRENT_PROJECT_VERSION=${{ github.run_number }} \
             | tee build.log | grep -E "error:|warning:|BUILD (SUCCEEDED|FAILED)" || true
+          # 컴파일 오류를 실행 화면에 바로 표시합니다 (로그를 내려받지 않아도 보이게)
+          grep -E "error:" build.log | sort -u | head -10 | sed "s#^$PWD/##; s/^/::error::/" || true
           test -d build/Build/Products/Release-iphoneos/MyAgentPhotos.app
 
       - name: 동적 라이브러리가 앱에 들어 있는지 확인
