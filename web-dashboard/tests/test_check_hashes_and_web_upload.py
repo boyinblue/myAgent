@@ -323,6 +323,18 @@ class WebUploadTest(_Base):
         self.assertEqual(sorted(p.name for p in self.media_files()), ["IMG_5678.JFIF", "photo.jfif"])
         self.assertEqual(self.after_saved.call_count, 2)
 
+    def test_psd_extension_is_accepted_and_saved(self):
+        # .psd (Photoshop) — 웹 업로드 화이트리스트(DEFAULT_EXTENSIONS)에 포함, 대소문자 무시
+        resp = self.upload([(b"psd-doc-one", "design.PSD"), (b"psd-doc-two", "poster.psd")])
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertEqual(data["summary"], {"saved": 2, "duplicate": 0, "deleted": 0, "error": 0})
+        by_name = {r["name"]: r for r in data["results"]}
+        self.assertEqual(by_name["design.PSD"]["status"], "saved")
+        self.assertEqual(by_name["poster.psd"]["status"], "saved")
+        self.assertEqual(sorted(p.name for p in self.media_files()), ["design.PSD", "poster.psd"])
+        self.assertEqual(self.after_saved.call_count, 2)
+
     def test_multiple_files_mixed_results(self):
         dup = b"already-on-server"
         trashed = b"deleted-in-trash"

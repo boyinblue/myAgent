@@ -14,7 +14,7 @@ from pathlib import Path
 
 # myAgent 사진 인덱서(tools/photo_index.py 의 DEFAULT_EXTENSIONS)와 같은 확장자
 MEDIA_EXTENSIONS = frozenset({
-    ".jpg", ".jpeg", ".jfif", ".png", ".heic", ".heif", ".gif", ".webp", ".bmp", ".tif", ".tiff",
+    ".jpg", ".jpeg", ".jfif", ".png", ".heic", ".heif", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".psd",
     ".dng", ".cr2", ".cr3", ".nef", ".arw", ".orf", ".rw2",
     ".mp4", ".mov", ".m4v", ".3gp", ".avi", ".mkv", ".mts", ".m2ts", ".wmv", ".mpg", ".mpeg", ".webm",
 })

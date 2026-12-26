@@ -1,4 +1,4 @@
-# MyAgent 사진 업로더 (MyAgentUploader.exe) — v1.1.12
+# MyAgent 사진 업로더 (MyAgentUploader.exe) — v1.1.13
 
 Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 사진 보관함과 파일 내용(`sha256`)으로 대조해
 
@@ -9,12 +9,12 @@ Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 
 | **서버에서 지운 사진** | 서버 정리함(`photo_trash`)에서 지운 사진 | 다시 올리지 않도록 별도 표시 · **기본 체크 해제** · 체크 후 **⬆ 선택 강제 업로드**(Yes/No 확인) 또는 **🗑 선택 파일 삭제**(외장하드 로컬 정리) |
 
 으로 나눠 보여 주는 데스크톱 앱입니다. Python 표준 라이브러리(tkinter) + 사진 썸네일용 **Pillow**(선택적 `pillow-heif`)로 단일 `.exe`를 빌드합니다.
-현재 버전은 창 제목(`MyAgent 사진 업로더 v1.1.12`)과 상단 헤더에 표시되고, 새 버전은 앱 안에서 확인·교체합니다.
+현재 버전은 창 제목(`MyAgent 사진 업로더 v1.1.13`)과 상단 헤더에 표시되고, 새 버전은 앱 안에서 확인·교체합니다.
 버전의 단일 진실 공급원은 `version.py` 의 `APP_VERSION` 입니다.
 
 ## 받기 · 실행
 
-1. GitHub 저장소 → **Releases** 의 최신 릴리스(`v1.1.12` 이상)에서 `MyAgentUploader.exe` 를 내려받습니다.
+1. GitHub 저장소 → **Releases** 의 최신 릴리스(`v1.1.13` 이상)에서 `MyAgentUploader.exe` 를 내려받습니다.
    (Actions 실행의 아티팩트 **`MyAgentUploader-exe`** 에도 같은 파일이 올라옵니다 — 이쪽은 GitHub 로그인이 필요합니다.)
 2. `MyAgentUploader.exe` 를 두 번 눌러 실행합니다. 설치가 필요 없습니다. (Windows 10/11 64비트)
 3. 처음 실행하면 창이 열리고, 토큰·주소는 이 PC의 로컬 설정 파일에만 저장됩니다:
@@ -38,7 +38,7 @@ Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 
 ### 2) 외장하드 스캔
 
 **📁 폴더 선택…** 으로 외장하드(또는 사진 폴더)를 고르고 **🔍 스캔 시작**.
-- 하위 폴더까지 재귀 스캔합니다. 확장자: JPG/JPEG/JFIF/PNG/HEIC/HEIF/GIF/WEBP/BMP/TIF/TIFF, RAW(DNG/CR2/CR3/NEF/ARW/ORF/RW2), 동영상(MP4/MOV/M4V/3GP/AVI/MKV/MTS/M2TS/WMV/MPG/MPEG/WEBM)
+- 하위 폴더까지 재귀 스캔합니다. 확장자: JPG/JPEG/JFIF/PSD/PNG/HEIC/HEIF/GIF/WEBP/BMP/TIF/TIFF, RAW(DNG/CR2/CR3/NEF/ARW/ORF/RW2), 동영상(MP4/MOV/M4V/3GP/AVI/MKV/MTS/M2TS/WMV/MPG/MPEG/WEBM)
 - `$RECYCLE.BIN` · `System Volume Information` · `.photo_trash` · `.incoming` · 점(`.`)으로 시작하는 숨김 폴더/파일은 건너뜁니다.
 - 파일마다 `sha256` 을 계산하고, 서버 `POST /api/phone/check-hashes` 에 **500개씩 배치**로 물어 세 목록으로 나눕니다.
   서버는 해시의 존재/삭제 여부만 돌려주며 경로·파일 이름·민감/숨김 정보는 보내지 않습니다.
@@ -87,6 +87,14 @@ Windows PC에 꽂은 **외장하드의 사진·동영상**을 myAgent 서버의 
 - Windows 카메라·스크린샷 도구 등이 저장하는 **`.jfif`(JPEG 파일) 확장자**를 사진으로 스캔·업로드·미리보기합니다(대소문자 무시 — `.JFIF` 포함).
 - 스캔 대상 확장자(`scanner.MEDIA_EXTENSIONS`)와 미리보기 이미지 확장자(`preview.IMAGE_EXTENSIONS`)에 `.jfif` 를 추가해 JPEG(`.jpg`/`.jpeg`)와 똑같이 다룹니다 — EXIF 촬영일(`X-Created-At`)도 파일 내용(JPEG)으로 읽으므로 그대로 동작합니다.
 - 서버(`tools/photo_index.py` · 웹 대시보드 업로드 · MIME)도 `.jfif` 를 함께 지원합니다(v1.1.12, 같은 커밋).
+
+### 2-6) `.psd` 확장자 지원 (v1.1.13)
+
+- Photoshop 문서 **`.psd` 확장자**를 사진처럼 스캔·업로드·미리보기합니다(대소문자 무시 — `.PSD` 포함).
+- 스캔 대상 확장자(`scanner.MEDIA_EXTENSIONS`)와 미리보기 이미지 확장자(`preview.IMAGE_EXTENSIONS`)에 `.psd` 를 추가했습니다. Pillow 가 PSD 합성 이미지를 읽어 260×260 썸네일로 보여 주며, CMYK·LAB·팔레트 같은 특수 색상 모드는 미리보기 전에 RGB 로 바꿉니다.
+- 미리보기를 만들지 못하는 PSD(손상·특수 레이어 구조 등)는 앱이 멈추지 않고 `미리보기를 불러오지 못했습니다 (더블클릭으로 열기)` 안내로 폴백합니다.
+- PSD 는 EXIF 촬영일을 읽는 컨테이너(JPEG·TIFF·PNG·WebP)가 아니므로 `X-Created-At` 은 파일 수정시각(`mtime`)으로 보내지고, 원본 파일에는 EXIF 를 쓰지 않습니다(파일 손상 방지).
+- 서버(`tools/photo_index.py` · 웹 대시보드 업로드 · MIME)도 `.psd` 를 함께 지원합니다(v1.1.13, 같은 커밋). 서버는 PSD 합성 이미지를 썸네일 JPEG 로 렌더링해 보여 주고(원본 `<img>` 직접 표시 대신), 원본 내려받기는 `image/vnd.adobe.photoshop` 형식으로 보냅니다.
 
 ### 3) 업로드
 
@@ -203,7 +211,7 @@ GitHub Actions `.github/workflows/build-pc-uploader-2.yml` 이 `windows-latest` 
 | `myagent_uploader.py` | 진입점 (`MyAgentUploader.exe` 로 빌드되는 스크립트) |
 | `version.py` | 버전 단일 진실 공급원 (`APP_VERSION`, `window_title()`, 릴리스 저장소/자산 이름) |
 | `gui.py` | tkinter 한국어 GUI (버전 헤더 · 연결 설정 · 스캔/캐시 · 빈 폴더 정리 · 압축 일괄 해제 · 3개 목록 탭(더블클릭으로 열기) · 업로드/삭제 진행률 · 업데이트 확인) |
-| `scanner.py` | 재귀 스캔(JPG·JPEG·JFIF 등) · sha256 · 3분류 · 삭제 전 안전 검증 (순수 로직) |
+| `scanner.py` | 재귀 스캔(JPG·JPEG·JFIF·PSD 등) · sha256 · 3분류 · 삭제 전 안전 검증 (순수 로직) |
 | `exif_time.py` | EXIF 촬영일 추출(JPEG·TIFF·PNG·WebP, 표준 라이브러리) → `X-Created-At` 값(ISO 8601), 없으면 mtime fallback |
 | `scan_cache.py` | SQLite 로컬 스캔 캐시 (`path+size+mtime` → sha256 · 마지막 분류/서버 상태, 복원·재사용·정리) |
 | `updater.py` | GitHub Releases 확인 · SHA-256 검증 다운로드 · `.bat` 교체 스크립트 |
@@ -230,3 +238,4 @@ GitHub Actions `.github/workflows/build-pc-uploader-2.yml` 이 `windows-latest` 
 | `tests/test_archive_extract.py` | 압축 일괄 해제(v1.1.11) — 재귀 탐색(대소문자 무시 · 심볼릭 링크 · 시스템 폴더 제외) · 단일 최상위 폴더/`<zip_stem>/` 해제 규칙 · Zip Slip 차단 + 원본 보존 · 손상/암호/CRC 실패 + rollback · cp949 · UTF-8 한글 파일명 · 이름 충돌 `_1`/`_2` · 전량 성공 시에만 삭제(휴지통/영구) · 취소 · GUI 확인 창·완료 요약·버튼 배선 테스트 |
 | `tests/test_gui_preview_multiselect.py` | 미리보기 헬퍼(EXIF 회전·리사이즈·동영상/없는 파일/손상 파일·세대 토큰) · Shift/Ctrl 클릭 비가로채기 · 다중 선택 일괄 체크 · Space · Ctrl+A · `selectmode="extended"` 테스트 |
 | `tests/test_jfif_support.py` | `.jfif` 확장자 지원(v1.1.12) — Pillow JPEG 을 `.jfif` 로 저장해 스캔(대소문자 무시) · sha256·분류 · mock 서버 업로드 · 미리보기 썸네일 테스트 |
+| `tests/test_psd_support.py` | `.psd` 확장자 지원(v1.1.13) — 최소 유효 PSD 바이너리(RGB·CMYK·LAB·손상)로 스캔(대소문자 무시) · sha256·분류 · mock 서버 업로드 · 미리보기(CMYK·LAB → RGB · 손상 폴백) · EXIF 미기록(mtime fallback) 테스트 |

@@ -191,7 +191,7 @@ def scan_running():
 
 
 DEFAULT_EXTENSIONS = [
-    ".jpg", ".jpeg", ".jfif", ".png", ".heic", ".heif", ".gif", ".webp", ".bmp", ".tif", ".tiff",
+    ".jpg", ".jpeg", ".jfif", ".png", ".heic", ".heif", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".psd",
     ".dng", ".cr2", ".cr3", ".nef", ".arw", ".orf", ".rw2",
     ".mp4", ".mov", ".m4v", ".3gp", ".avi", ".mkv", ".mts", ".m2ts", ".wmv", ".mpg", ".mpeg", ".webm",
 ]
@@ -1186,6 +1186,22 @@ def image_quality(img, np):
     return round(float(sum(top) / len(top)), 2), round(clipped, 4), round(brightness, 1)
 
 
+def _rgb_for_analysis(img):
+    """해시·품질 계산 전 이미지 색상 모드를 안전하게 RGB 로 맞춥니다.
+
+    .psd(Photoshop) 합성 이미지는 CMYK·LAB·팔레트 같은 특수 모드일 수 있습니다. Pillow 는 LAB→L 변환을
+    지원하지 않아(예: 'conversion from LAB to RGB not supported') 그대로 convert("L") 하면 실패하므로,
+    PSD 이거나 CMYK·LAB 이면 먼저 RGB 로 바꿉니다. 원본 파일은 건드리지 않고 메모리의 이미지만 바꿉니다.
+    변환도 못 하면 예외가 그대로 올라가 호출부가 error 를 기록합니다 (파일 자체는 보존).
+    """
+    fmt = str(getattr(img, "format", "") or "").upper()
+    if img.mode == "RGB":
+        return img
+    if fmt == "PSD" or img.mode in ("CMYK", "LAB"):
+        return img.convert("RGB")
+    return img
+
+
 def _analyze_image_source(source):
     """Pillow 로 열 수 있는 이미지(경로 또는 파일 같은 객체)에서 정보를 읽어 dict 로. 실패하면 error 에 사유."""
     from PIL import Image, ExifTags
@@ -1209,8 +1225,13 @@ def _analyze_image_source(source):
             if dpi:
                 r["dpi_x"], r["dpi_y"] = _num(dpi[0]), _num(dpi[1])
             r["has_icc_profile"] = 1 if img.info.get("icc_profile") else 0
-            r["is_animated"] = 1 if getattr(img, "is_animated", False) else 0
-            r["frame_count"] = getattr(img, "n_frames", 1)
+            if str(img.format or "").upper() == "PSD":
+                # .psd 의 레이어는 장면(frame)이 아니고, 레이어 정보를 파싱하다 실패하면 합성 이미지를 못 쓰게 됩니다 — 합성 이미지만으로 봅니다
+                r["is_animated"] = 0
+                r["frame_count"] = 1
+            else:
+                r["is_animated"] = 1 if getattr(img, "is_animated", False) else 0
+                r["frame_count"] = getattr(img, "n_frames", 1)
 
             exif = img.getexif()
             tags = {}
@@ -1280,8 +1301,9 @@ def _analyze_image_source(source):
 
             img.draft("L", (QUALITY_SIZE, QUALITY_SIZE))  # JPEG은 축소 디코딩으로 훨씬 빠름
             img.load()
-            r["phash"], r["dhash"], r["phash_variants"] = perceptual_hashes(img, np)
-            r["sharpness"], r["clipped_ratio"], r["brightness"] = image_quality(img, np)
+            work = _rgb_for_analysis(img)   # .psd 합성 이미지(CMYK·LAB 등)는 해시·품질 전에 RGB 로
+            r["phash"], r["dhash"], r["phash_variants"] = perceptual_hashes(work, np)
+            r["sharpness"], r["clipped_ratio"], r["brightness"] = image_quality(work, np)
     except Exception as exc:
         r["error"] = f"{type(exc).__name__}: {exc}"[:300]
     return r
@@ -1774,6 +1796,7 @@ def _name_datetime(name, now=None):
 #   WebP : EXIF 청크가 이미 있을 때만 그 내용을 바꿈 (없는 파일에 새로 넣으려면 구조를 크게 고쳐야 해 건너뜀)
 #   그 밖(HEIC·TIFF·RAW·GIF 등): 건너뛰고 사유를 알립니다
 # 기존 EXIF(제조사·회전·GPS·MakerNote·썸네일)는 값 그대로 옮기고 위치(오프셋)만 다시 계산합니다.
+# ⚠️ .psd(Photoshop)는 절대 여기에 넣지 않습니다 — PSD 는 EXIF APP1/eXIf 를 끼워 넣는 컨테이너가 아니라 파일이 손상됩니다
 EXIF_DATE_EXTENSIONS = {".jpg", ".jpeg", ".jfif", ".png", ".webp"}
 EXIF_DATE_FORMAT = "%Y:%m:%d %H:%M:%S"
 TIFF_TYPE_SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4}
@@ -4944,7 +4967,13 @@ def make_thumbnail(src, dest, size_key, rotation=0, crop=None, highlights=None):
         opened = open_image_for_read(src)
     with opened as img:
         img.draft("RGB", (target, target))  # JPEG 은 축소 디코딩
+        is_psd = str(getattr(img, "format", "") or "").upper() == "PSD"
+        if is_psd and img.mode != "RGB":
+            # .psd 합성 이미지(CMYK·LAB·팔레트 등)는 RGB 로 바꿔야 회전·축소·저장이 안전합니다
+            img = img.convert("RGB")
         img = ImageOps.exif_transpose(img)
+        if img.mode in ("CMYK", "LAB"):
+            img = img.convert("RGB")
         if rotation:
             img = img.rotate(-rotation, expand=True)  # rotate()는 반시계 방향
         img = _apply_crop(img, crop)

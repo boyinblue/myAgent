@@ -2461,10 +2461,13 @@ def _download_content_disposition(filename):
     return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name, safe='')}"
 
 
+# mimetypes 가 모르는 확장자의 MIME — .jfif(JPEG), .psd(Photoshop) 는 인덱스의 mime_type 이 비어 있어도 지정합니다
+_EXTRA_MIMETYPES = {".jfif": "image/jpeg", ".psd": "image/vnd.adobe.photoshop"}
+
+
 def _download_mimetype(src, row):
-    # mimetypes 가 모르는 JPEG 확장자(.jfif) — 인덱스의 mime_type 이 비어 있어도 image/jpeg 로 보냅니다
     ext = src.suffix.lower()
-    mime = PLAYABLE_VIDEO.get(ext) or (ext == ".jfif" and "image/jpeg")
+    mime = PLAYABLE_VIDEO.get(ext) or _EXTRA_MIMETYPES.get(ext)
     if mime:
         return mime
     return mimetypes.guess_type(src.name)[0] or row["mime_type"] or "application/octet-stream"

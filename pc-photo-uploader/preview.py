@@ -5,6 +5,7 @@ GUI(gui.py)는 백그라운드 스레드에서 build_preview() 를 부르고, Pr
 방향키를 빠르게 훑을 때 늦게 끝난 이전 요청의 결과를 버립니다(v1.1.8).
 
   - 이미지: Image.open → ImageOps.exif_transpose(정방향) → thumbnail((260, 260))
+  - PSD(.psd): Pillow 로 합성 이미지를 읽어 썸네일을 만들고, CMYK·LAB 등은 RGB 로 바꿔 표시 · 못 읽으면 안내 문구로 폴백
   - HEIC/HEIF: pillow_heif 가 설치돼 있을 때만 표시, 없으면 친절한 안내 문구
   - 동영상/RAW: 이미지로 열지 않고 안내 문구
 """
@@ -16,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 # myAgent 사진 인덱서(scanner.MEDIA_EXTENSIONS)와 같은 구분
-IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".jfif", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff"})
+IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".jfif", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".psd"})
 HEIF_EXTENSIONS = frozenset({".heic", ".heif"})
 VIDEO_EXTENSIONS = frozenset({
     ".mp4", ".mov", ".m4v", ".3gp", ".avi", ".mkv", ".mts", ".m2ts", ".wmv", ".mpg", ".mpeg", ".webm",
@@ -150,7 +151,10 @@ def build_preview(path, max_size=THUMB_SIZE) -> PreviewResult:
     try:
         with Image.open(target) as raw:
             raw.load()
-            oriented = ImageOps.exif_transpose(raw) or raw
+            # .psd 합성 이미지(CMYK·LAB·팔레트 등)는 RGB 로 바꿔야 미리보기·썸네일이 안전합니다 (LAB 은 변환 미지원)
+            is_psd = str(getattr(raw, "format", "") or "").upper() == "PSD"
+            base = raw.convert("RGB") if ((is_psd and raw.mode != "RGB") or raw.mode in ("CMYK", "LAB")) else raw
+            oriented = ImageOps.exif_transpose(base) or base
             width, height = oriented.size
             display = _to_display_mode(oriented)
             if display is oriented:
