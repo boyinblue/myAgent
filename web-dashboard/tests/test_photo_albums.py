@@ -179,6 +179,65 @@ class AlbumsTest(AlbumTestCase):
         self.assertEqual(self.phone(f"/api/photos/{self.new}/image?size=l").status_code, 401)  # 원래 경로는 그대로 막힘
 
 
+class PhoneYearLimitTest(AlbumTestCase):
+    """아이폰 앱 연도·월 앨범은 2016년 이후만 — 웹 대시보드는 제한 없이 그대로."""
+
+    def setUp(self):
+        super().setUp()
+        self.y2015 = self.add_photo("2015-12-31T23:00:00")
+        self.y2016 = self.add_photo("2016-01-01T00:00:00")
+        self.y2026 = self.add_photo("2026-12-19T10:00:00")
+        for pid in (self.y2015, self.y2026):
+            self.run_sql("INSERT INTO photo_tags (sha256, tag, source) VALUES (?, '옛날', 'user')", (self.sha_of(pid),))
+
+    def create(self, **body):
+        return self.client.post("/api/photos/albums", json=body)
+
+    def test_phone_albums_hide_years_before_2016(self):
+        data = self.phone("/api/phone/albums").get_json()
+        self.assertEqual([(a["key"], a["count"], a["cover"]) for a in data["years"]],
+                         [("2026", 1, self.y2026), ("2016", 1, self.y2016)])
+        self.assertEqual([a["key"] for a in data["months"]], ["2026-12", "2016-01"])
+
+    def test_phone_album_photos_block_before_2016(self):
+        for kind, key in (("year", "2015"), ("month", "2015-12")):
+            resp = self.phone(f"/api/phone/albums/photos?kind={kind}&key={key}")
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.get_json(), {"items": [], "total": 0, "page": 1})
+        # 경계인 2016년과 그 이후는 그대로 조회됩니다
+        self.assertEqual([i["id"] for i in self.phone("/api/phone/albums/photos?kind=year&key=2016").get_json()["items"]],
+                         [self.y2016])
+        self.assertEqual([i["id"] for i in self.phone("/api/phone/albums/photos?kind=month&key=2016-01").get_json()["items"]],
+                         [self.y2016])
+        self.assertEqual([i["id"] for i in self.phone("/api/phone/albums/photos?kind=year&key=2026").get_json()["items"]],
+                         [self.y2026])
+
+    def test_web_dashboard_keeps_all_years(self):
+        self.phone("/api/phone/albums")   # 아이폰 조회가 공용 캐시를 2016년 이후로 좁혀 두지 않아야 합니다
+        self.admin()
+        photo_albums._cache.clear()
+        base.photos._data_stamp_cache.update(path=None, at=0.0, value=None)
+        data = self.client.get("/api/photos/albums").get_json()
+        self.assertEqual([a["key"] for a in data["years"]], ["2026", "2016", "2015"])
+        self.assertEqual([a["key"] for a in data["months"]], ["2026-12", "2016-01", "2015-12"])
+        conn = self.db()
+        try:
+            years, months = photo_albums._date_albums(conn)
+        finally:
+            conn.close()
+        self.assertEqual([a["key"] for a in years], ["2026", "2016", "2015"])
+        self.assertEqual([a["key"] for a in months], ["2026-12", "2016-01", "2015-12"])
+
+    def test_topic_album_unchanged_for_phone(self):
+        self.admin()
+        made = self.create(title="옛날", tags=["옛날"]).get_json()
+        login.logout(self.client)
+        data = self.phone("/api/phone/albums").get_json()
+        self.assertEqual([(a["key"], a["count"]) for a in data["topics"]], [(str(made["id"]), 2)])
+        got = self.phone(f"/api/phone/albums/photos?kind=topic&key={made['id']}").get_json()
+        self.assertEqual([i["id"] for i in got["items"]], [self.y2026, self.y2015])
+
+
 class KeptDownloadTest(AlbumTestCase):
     """서버에서 정리한 사진 목록의 대표(kept) 사진 정보와 기기 토큰 원본 내려받기."""
 

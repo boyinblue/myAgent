@@ -6,8 +6,10 @@
   나중에 태그를 붙인 사진도 저절로 들어옵니다. 앨범을 지워도 사진·태그는 그대로입니다.
 
 대시보드 (로그인):  GET /api/photos/albums · POST /api/photos/albums · DELETE /api/photos/albums/<id> (변경은 관리자)
+  대시보드는 연도·월 앨범을 모두 보여 줍니다.
 아이폰 앱 (Bearer 기기 토큰, 비관리자 기준이라 민감·숨김 사진은 나오지 않음):
   GET /api/phone/albums · GET /api/phone/albums/photos · GET /api/phone/photos/<id>/image · …/video · …/raw
+  아이폰 앱의 연도·월 앨범은 2016년 이후(PHONE_MIN_ALBUM_YEAR)만 보여 주고 조회할 수 있습니다. 주제 앨범은 그대로입니다.
   GET /api/phone/deleted — 이 기기가 올린 사진 중 서버에서 정리(삭제)한 것 (대신 남긴 대표 사진 정보 포함)
 """
 
@@ -27,6 +29,7 @@ bp = Blueprint("photo_albums", __name__)
 
 TITLE_MAX = 40
 PHONE_PAGE_MAX = 300
+PHONE_MIN_ALBUM_YEAR = 2016           # 아이폰 앱 연도·월 앨범은 이 해 이후만 (웹 대시보드는 제한 없음)
 ALBUMS_TTL = 60
 IOS_VIDEO = (".mp4", ".m4v", ".mov")   # 아이폰이 그대로 재생하는 형식. 나머지는 H.264 변환본을 보냅니다
 KEEPER_HOPS = 10                       # 대신 남긴 사진도 정리된 경우 따라가는 최대 단계
@@ -140,6 +143,12 @@ def _date_albums(conn):
     return tuple([{k: v for k, v in a.items() if k != "liked_at"} for a in albums.values()] for albums in (years, months))
 
 
+def _album_year(key):
+    """날짜 앨범 키('2026' · '2026-12')의 연도. 숫자 네 자리가 아니면 None."""
+    head = str(key or "")[:4]
+    return int(head) if len(head) == 4 and head.isdigit() else None
+
+
 def _albums(conn, cfg):
     topics = _topic_rows(conn)
 
@@ -160,17 +169,33 @@ def _albums(conn, cfg):
 
 # ---------------------------------------------------------------- 대시보드
 
-@bp.route("/api/photos/albums")
-def api_albums():
+def _albums_data():
+    """앨범 목록 (캐시된 dict 그대로). 권한이 없으면 (None, 거절 응답)."""
     if not photos._auth["is_authenticated"]():
-        return photos._unauthorized()
+        return None, photos._unauthorized()
     conn, cfg = photos._db()
     if conn is None:
-        return jsonify({"years": [], "months": [], "topics": []})
+        return {"years": [], "months": [], "topics": []}, None
     try:
-        return jsonify(_albums(conn, cfg))
+        return _albums(conn, cfg), None
     finally:
         conn.close()
+
+
+def _phone_date_albums(data):
+    """아이폰 앱용 앨범 목록 — 2016년 미만의 연도·월 앨범을 뺍니다. 캐시된 원본을 바꾸지 않게 새 dict 로 돌려줍니다."""
+    def keep(album):
+        year = _album_year(album.get("key"))
+        return year is None or year >= PHONE_MIN_ALBUM_YEAR
+    return {"years": [a for a in data["years"] if keep(a)],
+            "months": [a for a in data["months"] if keep(a)],
+            "topics": data["topics"]}
+
+
+@bp.route("/api/photos/albums")
+def api_albums():
+    data, denied = _albums_data()
+    return denied or jsonify(data)
 
 
 @bp.route("/api/photos/albums", methods=["POST"])
@@ -238,7 +263,13 @@ def _device_denied():
 
 @bp.route("/api/phone/albums")
 def api_phone_albums():
-    return _device_denied() or api_albums()
+    denied = _device_denied()
+    if denied:
+        return denied
+    data, denied = _albums_data()
+    if denied:
+        return denied
+    return jsonify(_phone_date_albums(data))
 
 
 @bp.route("/api/phone/albums/photos")
@@ -257,6 +288,10 @@ def api_phone_album_photos():
         if kind == "topic":
             where, params = topic_where(conn, key)
         elif kind in ("year", "month") and len(key) == (4 if kind == "year" else 7):
+            year = _album_year(key)
+            if year is not None and year < PHONE_MIN_ALBUM_YEAR:
+                # 2016년 미만 연도·월 앨범은 아이폰 앱에서 빈 결과 (기존 응답 규격 그대로)
+                return jsonify({"items": [], "total": 0, "page": page})
             where, params = "p.taken_at >= ? AND p.taken_at < ? AND substr(p.taken_at, 1, ?) = ?", [key, key + "~", len(key), key]
         else:
             return jsonify({"error": "kind 는 year · month · topic 이어야 합니다"}), 400
