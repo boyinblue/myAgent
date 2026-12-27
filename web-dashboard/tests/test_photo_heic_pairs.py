@@ -320,6 +320,16 @@ class PictureCheckTest(unittest.TestCase):
         self.assertIn("비율", self.reason(self.img.crop((0, 0, 1600, 900))))
         self.assertIn("방향", self.reason(self.img.rotate(90, expand=True)))
 
+    def test_ultra_wide_panorama_thumbnail_rounding_is_not_a_ratio_mismatch(self):
+        """아주 긴 파노라마는 1000px 썸네일의 정수 반올림(1000×270 vs 1000×271) 때문에 '가로세로 비율이 다름'
+        으로 떨어지지 않고 픽셀 비교를 합니다 (2024-10-27 IMG_0802 ↔ HEIC 파노라마)."""
+        from PIL import Image
+        heic = Image.new("RGB", (1000, 270), (120, 120, 120))
+        jpg = Image.new("RGB", (1000, 271), (120, 120, 120))
+        self.assertEqual(hp._diff_images(heic, jpg)[0], 0)
+        cropped = Image.new("RGB", (1000, 240), (120, 120, 120))     # 실제로 비율이 다른 그림은 계속 제외
+        self.assertIsNone(hp._diff_images(heic, cropped)[0])
+
 
 class ThumbCompareTest(unittest.TestCase):
     """🖼 썸네일 우선 비교 — 확실할 때만 빠르게, 경계값·규약 불일치·썸네일 없음은 원본으로 폴백."""

@@ -15,6 +15,8 @@
 규칙 2 — 원본 > 크기를 줄인 사본:
   그림이 같고 한쪽이 확실히 원본(화소 수가 사본의 1/0.75 배 이상 크고 촬영 시각이 있음)이면 원본을 남기고
   사본을 휴지통으로 옮깁니다. 해상도가 비슷하거나 색·글자·모자이크 같은 편집 흔적이 있으면 자동 처리하지 않습니다.
+  지각 해시(dHash ≤ 1 · pHash ≤ 2)가 엄격히 같은 짝에 한해서는 다시 압축·축소하며 생기는 오차를 감안해
+  평균 ≤ 4.0 · 칸 ≤ 15.0 까지 '같음' 으로 봅니다 (썸네일 빠른 비교가 '확실히 다름' 으로 저장한 근사값은 제외).
 규칙 3 — 크기가 같은 JPG 사본:
   촬영 정보(EXIF 등)만 다르고 압축된 그림 데이터가 바이트까지 같은 JPG 끼리는 photo_diff.best_same() 순서로 한 장만 남깁니다.
   비슷한 정도로 판단하지 않습니다. 민감·숨김 사진은 이 규칙으로만, 그것도 두 장의 민감·숨김 지정이 같을 때만 정리합니다.
@@ -24,6 +26,11 @@
   남길 사진: 한쪽이 '자동 올리기' 폴더이고 다른 쪽이 일반 정리 폴더면 정리 폴더 쪽이 용량이 크거나 비슷할 때(≥ 90%) 정리 폴더를 유지합니다.
   둘 다 정리 폴더(같은 폴더)거나 둘 다 '자동 올리기'면 용량이 큰 쪽(동률이면 먼저 등록된 first_seen_at 쪽)을 유지합니다.
   서로 다른 정리 폴더에 있거나, 사본에만 JPEG 끝(EOI) 뒤 데이터(모션 포토 등)가 붙어 있으면 보류(conflict)합니다.
+규칙 5 — 회전만 다른 사본 (2026-12-28 세진 님 승인: 2024-10-26~27 회전 90° 중복 정리):
+  같은 형식(HEIF↔HEIF 또는 JPEG↔JPEG)이고 화소 수가 같은 두 사진이, 촬영 시각이 같고 90°/180°/270° 돌리면
+  픽셀까지 같은 그림(평균 ≤ 1.0 · 칸 ≤ 4.0)이며, 보기 회전(photo_flags.rotation)까지 반영한 화면 방향이 같으면 사본을 정리합니다.
+  남길 사진은 규칙 4 와 같은 방법(정리 폴더 사본이 '자동 올리기' 사본의 90% 이상이면 정리 폴더 유지 …)으로 고릅니다.
+  화면 방향이 다르거나 보기 회전이 모자라면(옆으로 누운 사진이 남게 됨) 보류(conflict)합니다.
 충돌·애매한 것 (절대 자동으로 옮기지 않고 관리자 알림으로):
   메모·제목이 서로 다름 · 자르기/강조 박스 편집 · 사본에만 보기 회전 · 좋아요/비추천이 서로 반대 ·
   민감·숨김 지정이 다름 · 같은 얼굴에 다른 이름 · 음성 메모 · 연표 사진 · 행사 폴더에만 있음 ·
@@ -69,20 +76,29 @@ DHASH_MAX = 1                           # EXIF 회전을 보정한 dHash 거리 
 AUTO_DEDUPE_BUDGET = 600.0              # 스캔 끝 자동 비교(after_scan)에 쓸 기본 시간(초). config photo_index.auto_dedupe_budget 로 바꿀 수 있음
 HEIC_MAX_DIFF, HEIC_MAX_LOCAL = heic.MAX_DIFF, heic.MAX_LOCAL_DIFF   # 1.0 · 4.0 (같은 크기 HEIC·JPG)
 RESIZE_MAX_DIFF, RESIZE_MAX_LOCAL = 3.0, 10.0                         # 크기를 줄인 사본 (photo_diff 실측 기준 — 이보다 다르면 확인 필요)
+RESIZE_RELAX_MAX_DIFF, RESIZE_RELAX_MAX_LOCAL = 4.0, 15.0            # 크기 다른 사본 중 지각 해시(dHash≤1·pHash≤2)가 엄격히 같은 짝만 허용하는 완화 기준 (다시 압축·축소 오차)
+# 썸네일 빠른 비교가 '확실히 다름' 으로 저장한 값(기준 + 여유: 평균 ≥ 5.0 또는 칸 ≥ 16.0)은
+# 실제 픽셀 차이보다 작게 적혀 있을 수 있어(썸네일에서만 잰 값), 완화 기준은 그 경계 안쪽에서만 씁니다.
+# 이 안쪽 값은 전체 해상도 비교 결과입니다.
+_RESIZE_THUMB_REJECT_DIFF = RESIZE_MAX_DIFF + 2.0     # 5.0 (photo_heic_pairs.THUMB_DIFF_MARGIN)
+_RESIZE_THUMB_REJECT_LOCAL = RESIZE_MAX_LOCAL + 6.0   # 16.0 (photo_heic_pairs.THUMB_LOCAL_MARGIN)
 ORIGINAL_PIXEL_RATIO = 0.75             # 사본 화소 수가 원본의 75% 이하여야 '명확히 원본'
 KIND_HEIC = "HEIC·JPG"
 KIND_RESIZED = "크기 다른 사본"
 KIND_SAME = "크기 같은 사본"
 KIND_RECOMP = "재압축 JPG 사본"
+KIND_ROTATED = "회전 사본"
 KIND_MIXED = "여러 장"
 HEIC_RULE = "heic"
 ORIGINAL_RULE = "original"
 SAME_RULE = "same"
 RECOMP_RULE = "recomp"
+ROTATED_RULE = "rotated"
 RULE_LABELS = {HEIC_RULE: "HEIC 원본 유지", ORIGINAL_RULE: "원본 유지", SAME_RULE: "같은 그림 한 장만 유지",
-               RECOMP_RULE: "재압축 JPG 사본 정리"}
+               RECOMP_RULE: "재압축 JPG 사본 정리", ROTATED_RULE: "회전 사본 정리"}
 SAME_DETAIL = "그림 데이터가 바이트까지 같음"
 RECOMP_DETAIL = "같은 해상도·같은 촬영 시각에 다시 압축한 사본"
+ROTATED_DETAIL = "같은 해상도·같은 촬영 시각에 회전만 다른 사본"
 RECOMP_MAX_DIFF, RECOMP_MAX_LOCAL = HEIC_MAX_DIFF, HEIC_MAX_LOCAL   # 1.0 · 4.0 (같은 크기 HEIC·JPG 와 같은 기준)
 RECOMP_FORMATS = ("JPEG",)              # 규칙 4 는 JPEG ↔ JPEG 만 (MPO 등 제외)
 AUTO_UPLOAD_FOLDER = "자동 올리기"        # 자동 업로드 사본이 모이는 폴더 — 정리 폴더 사본이 용량이 크거나 비슷하면 정리 폴더를 유지
@@ -253,6 +269,16 @@ def _hash_gate_blocks(rule, pixel_same, a, b, source, cache):
     return not hashes_strict(a, b, source, cache)
 
 
+def _resize_relax_allowed(row, strict_hash):
+    """크기가 다른 사본을 완화 기준(RESIZE_RELAX_*)까지 '같음' 으로 봐도 되는지.
+    지각 해시(dHash·pHash)가 엄격히 같고, 저장된 픽셀 비교 값이 전체 해상도 비교 결과여야 합니다.
+    썸네일 빠른 비교가 '확실히 다름' 으로 저장한 값(평균 ≥ 5.0 또는 칸 ≥ 16.0)은 썸네일에서만 잰
+    근사치라 실제 차이를 작게 적어 둘 수 있으므로(예: 저장 3.59·23 → 실제 10.21·52) 완화하지 않습니다."""
+    if not strict_hash or row is None or row["diff"] is None:
+        return False
+    return row["diff"] < _RESIZE_THUMB_REJECT_DIFF and (row["local_diff"] or 0) < _RESIZE_THUMB_REJECT_LOCAL
+
+
 def _jpeg_picture_digest_data(data):
     """JPEG 바이트에서 촬영 정보(EXIF·XMP·주석 등)를 뺀 나머지의 SHA-256. 구조가 이상하면 None."""
     if data[:2] != b"\xff\xd8":
@@ -355,6 +381,28 @@ def _recomp_eligible(a, b):
     if not (_full_time(a) and _full_time(b)):
         return False
     return (a.get("taken_at") or "")[:19] == (b.get("taken_at") or "")[:19]
+
+
+def _rotated_eligible(a, b, row):
+    """규칙 5 대상 — 같은 형식·같은 화소 수의 두 사진이 90°/180°/270° 돌린 그림까지 같고(평균·칸 한계 안),
+    촬영 시각이 같으며, 보기 회전까지 반영한 화면 방향이 같은 짝.
+    (화면 방향 = EXIF 방향을 편 그림에 보기 회전(시계 방향 rotation°)을 더한 것.
+     row["turn"] 은 EXIF 보정 그림을 turn°(반시계) 돌리면 같아진다는 뜻이라, 쪽 순서는 pair_order 와 같게 봅니다.)"""
+    if not row or row["diff"] is None or not row["turn"]:
+        return False
+    if a.get("format") != b.get("format"):
+        return False
+    if row["diff"] > HEIC_MAX_DIFF or row["local_diff"] > HEIC_MAX_LOCAL:
+        return False
+    if _shape(a) != _shape(b) or _pixels(a) != _pixels(b):
+        return False
+    if not (_full_time(a) and _full_time(b)):
+        return False
+    if (a.get("taken_at") or "")[:19] != (b.get("taken_at") or "")[:19]:
+        return False
+    first, second = photo_diff.pair_order(a, b)
+    kr1, kr2 = int(first.get("rotation") or 0) % 360, int(second.get("rotation") or 0) % 360
+    return (kr1 - kr2) % 360 == row["turn"] % 360
 
 
 def _is_auto_upload_folder(folder):
@@ -709,6 +757,7 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
     # 2단계 — HEIC·JPG 짝을 최신 비교 결과로 다시 분류
     pairs_state = {}    # frozenset ids → dict(state, kind, reasons)
     edges = []
+    rotated_edges = []  # 규칙 5 — 회전만 다른 사본 후보 (3-4단계에서 남길 쪽을 고름)
     conflict, conflict_keys = [], set()
     dhash_cache = {}
 
@@ -775,8 +824,12 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
         if verdict == "pending":
             note_pair(a_id, b_id, "pending", KIND_RESIZED, [detail])
             continue
+        # 지각 해시(dHash·pHash)가 엄격히 같은 짝만 완화 기준까지 '같음' 으로 봅니다
+        strict_hash = hashes_strict(a, b, source_path, dhash_cache)
+        if verdict == "different" and _resize_relax_allowed(row, strict_hash):
+            verdict, detail, _lim = pixel_verdict(row, RESIZE_RELAX_MAX_DIFF, RESIZE_RELAX_MAX_LOCAL)
         if verdict == "different":
-            if hashes_strict(a, b, source_path, dhash_cache):
+            if strict_hash:
                 # 지각 해시는 거의 같은데 픽셀이 다름 → 색조·글자 편집 또는 재압축 의심 → 확인 필요
                 note_pair(a_id, b_id, "conflict", KIND_RESIZED,
                           [f"그림이 조금 다름 (색조·글자 편집 또는 재압축 의심) — {detail}"])
@@ -786,10 +839,13 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
                 note_pair(a_id, b_id, "skip", KIND_RESIZED, [detail])
             continue
         if verdict == "rotated":
+            if _rotated_eligible(a, b, row):
+                rotated_edges.append((a_id, b_id))
+                continue
             note_pair(a_id, b_id, "conflict", KIND_RESIZED, [detail])
             add_conflict(KIND_RESIZED, [a_id, b_id], [detail])
             continue
-        if not hashes_strict(a, b, source_path, dhash_cache):
+        if not strict_hash:
             note_pair(a_id, b_id, "skip", KIND_RESIZED, ["지각 해시가 엄격 기준과 다름"])
             continue
         pa, pb = _pixels(a), _pixels(b)
@@ -901,8 +957,13 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
     for keeper, drop, rule in keeper_pairs:
         kp, dp = photos[keeper], photos[drop]
         row = _check_row(checks, kp, dp)
-        lim = (HEIC_MAX_DIFF, HEIC_MAX_LOCAL) if _shape(kp) == _shape(dp) else (RESIZE_MAX_DIFF, RESIZE_MAX_LOCAL)
+        same_shape = _shape(kp) == _shape(dp)
+        lim = (HEIC_MAX_DIFF, HEIC_MAX_LOCAL) if same_shape else (RESIZE_MAX_DIFF, RESIZE_MAX_LOCAL)
         verdict, detail, _ = pixel_verdict(row, *lim)
+        if verdict == "different" and not same_shape and _resize_relax_allowed(
+                row, hashes_strict(kp, dp, source_path, dhash_cache)):
+            # 크기 다른 사본은 지각 해시가 엄격히 같은 짝에 한해 완화 기준까지 '같음' 으로 봅니다
+            verdict, detail, _ = pixel_verdict(row, RESIZE_RELAX_MAX_DIFF, RESIZE_RELAX_MAX_LOCAL)
         kind = {HEIC_RULE: KIND_HEIC, SAME_RULE: KIND_SAME}.get(rule, KIND_RESIZED)
         if verdict == "pending":
             note_pair(keeper, drop, "pending", kind, [detail])
@@ -992,6 +1053,58 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
                     "keep_rel": _rel_path(conn, keeper), "drop_rel": _rel_path(conn, drop),
                     "detail": f"{RECOMP_DETAIL} — {detail}",
                     "reason": f"{RULE_LABELS[RECOMP_RULE]} · {RECOMP_DETAIL} — {detail}",
+                })
+
+    # 3-4단계 (규칙 5) — 회전만 다른 사본 (같은 형식·같은 화소 수·같은 촬영 시각·돌리면 픽셀까지 같은 그림·
+    #   보기 회전까지 반영한 화면 방향이 같음). 남길 쪽은 규칙 4 와 같은 방법으로 고릅니다.
+    if rotated_edges:
+        busy = {m for g in groups for m in g}     # 다른 규칙(HEIC·크기 다른 사본·규칙 3)으로 이미 묶인 사진
+        if recomp_edges:
+            busy |= {m for g in _union_groups(recomp_edges) for m in g}
+        for members in _union_groups(rotated_edges):
+            if any(m in busy for m in members):
+                for i, x in enumerate(members):
+                    for y in members[i + 1:]:
+                        note_pair(x, y, "skip", KIND_ROTATED, ["다른 규칙으로 정리 중인 사진과 겹침"])
+                continue
+            keeper, why = _recomp_keeper(members, photos)
+            if keeper is None:
+                for i, x in enumerate(members):
+                    for y in members[i + 1:]:
+                        note_pair(x, y, "conflict", KIND_ROTATED, why)
+                        add_conflict(KIND_ROTATED, [x, y], why)
+                continue
+            kp = photos[keeper]
+            drops = [m for m in members if m != keeper]
+            blocked_drops = []
+            for drop in drops:
+                dp = photos[drop]
+                row = _check_row(checks, kp, dp)
+                reasons = pair_conflicts(conn, kp, dp, skip_folder_names=(AUTO_UPLOAD_FOLDER,))
+                reasons += _same_conflicts(kp, dp)
+                if not _rotated_eligible(kp, dp, row):
+                    reasons.append("회전해 맞는 같은 그림이 아님")
+                if reasons:
+                    note_pair(keeper, drop, "conflict", KIND_ROTATED, reasons)
+                    add_conflict(KIND_ROTATED, [keeper, drop], reasons, keep_id=keeper, drop_id=drop)
+                    blocked_drops.append(drop)
+            if blocked_drops:
+                for drop in drops:
+                    if drop not in blocked_drops:
+                        note_pair(keeper, drop, "conflict", KIND_ROTATED, ["같은 묶음의 다른 사본과 충돌이 있어 함께 보류"])
+                continue
+            keep_path = source_path(keeper)
+            for drop in drops:
+                dp = photos[drop]
+                row = _check_row(checks, kp, dp)
+                note_pair(keeper, drop, "same", KIND_ROTATED)
+                detail = f"{ROTATED_DETAIL} — {row['turn']}° 회전하면 같은 그림 (평균 {row['diff']} · 칸 {row['local_diff']})"
+                auto.append({
+                    "rule": ROTATED_RULE, "kind": KIND_ROTATED, "keep_id": keeper, "drop_id": drop,
+                    "private": _blocked(kp), "keep_sha": kp["sha256"], "drop_sha": dp["sha256"],
+                    "keep_path": str(keep_path) if keep_path is not None else None,
+                    "keep_rel": _rel_path(conn, keeper), "drop_rel": _rel_path(conn, drop),
+                    "detail": detail, "reason": f"{RULE_LABELS[ROTATED_RULE]} · {detail}",
                 })
 
     # 분류 단계에서 남긴 충돌 중 아직 결과에 없는 것
@@ -1245,7 +1358,7 @@ def _fmt_photos(conn, ids):
 
 def _print_plan(conn, plan, show=20):
     auto = plan["auto"]
-    by_rule = {HEIC_RULE: 0, ORIGINAL_RULE: 0, SAME_RULE: 0, RECOMP_RULE: 0}
+    by_rule = {HEIC_RULE: 0, ORIGINAL_RULE: 0, SAME_RULE: 0, RECOMP_RULE: 0, ROTATED_RULE: 0}
     for d in auto:
         by_rule[d["rule"]] = by_rule.get(d["rule"], 0) + 1
     conf = plan["conflict"]
@@ -1254,7 +1367,7 @@ def _print_plan(conn, plan, show=20):
     print("=" * 70)
     print("♻️ 자동 중복 정리 — DRY-RUN (파일을 옮기지 않았습니다)")
     print(f"  자동 처리 대상      : {len(auto)}건  (HEIC 원본 유지 {by_rule[HEIC_RULE]}건 · 크기 다른 사본 정리 {by_rule[ORIGINAL_RULE]}건 · "
-          f"크기 같은 사본 정리 {by_rule[SAME_RULE]}건 · 재압축 JPG 사본 정리 {by_rule[RECOMP_RULE]}건)")
+          f"크기 같은 사본 정리 {by_rule[SAME_RULE]}건 · 재압축 JPG 사본 정리 {by_rule[RECOMP_RULE]}건 · 회전 사본 정리 {by_rule[ROTATED_RULE]}건)")
     print(f"  확인 필요(충돌)     : {len(conf)}건  (HEIC·JPG {heic_conf}건 · 그 밖 {other_conf}건) → 관리자 알림 대상")
     print(f"  그림 비교 대기      : {plan['pending']}쌍 (다음 실행에서 이어서)")
     print(f"  중복 아님(건너뜀)   : {plan['skipped']}쌍")
@@ -1300,6 +1413,7 @@ def main(argv=None):
                        "original_auto": sum(1 for d in plan["auto"] if d["rule"] == ORIGINAL_RULE),
                        "same_auto": sum(1 for d in plan["auto"] if d["rule"] == SAME_RULE),
                        "recomp_auto": sum(1 for d in plan["auto"] if d["rule"] == RECOMP_RULE),
+                       "rotated_auto": sum(1 for d in plan["auto"] if d["rule"] == ROTATED_RULE),
                        "heic_conflict": sum(1 for c in plan["conflict"] if c.get("kind") == KIND_HEIC),
                        "other_conflict": sum(1 for c in plan["conflict"] if c.get("kind") != KIND_HEIC),
                        "pending": plan["pending"], "skipped": plan["skipped"], "compared": plan["compared"],

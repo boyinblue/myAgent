@@ -640,6 +640,102 @@ class AutoDedupeTest(base.BurstTestCase):
         self.assertTrue(any("확인할 수 없음" in s["reason"] for s in body["skipped"]))
         self.assertTrue((self.root / "Pictures/IMG_1601.JPG").exists())
 
+    # ---- 규칙 2 완화: 지각 해시가 엄격히 같은 크기 다른 사본은 평균 ≤ 4.0 · 칸 ≤ 15.0 까지 ----
+    def _resize_check(self, a, b, turn, diff, local):
+        """photo_pair_checks 행을 직접 채웁니다 (크기 다른 사본 판정용)."""
+        loaded = auto.load_photos(self.conn, [a, b])
+        first, second = photo_diff.pair_order(loaded[a], loaded[b])
+        self.conn.execute(
+            "INSERT OR REPLACE INTO photo_pair_checks (heic_sha256, jpg_sha256, version, turn, diff, local_diff, error, checked_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, NULL, ?)",
+            (first["sha256"], second["sha256"], hp.CHECK_VERSION, turn, diff, local, pix.now_iso()))
+        self.conn.commit()
+
+    def test_resized_copy_with_strict_hash_passes_relaxed_pixel_limit(self):
+        """크기 다른 사본이 엄격 기준(3.0/10.0)은 살짝 넘지만 완화 기준(4.0/15.0) 안이고 지각 해시가 엄격히 같으면 정리한다."""
+        big = self.photo("Orig.jpg", size=(640, 480))
+        small = self.photo("Small.jpg", size=(480, 360), taken=None)
+        self.pair(big, small, 0)
+        self._resize_check(big, small, 0, 3.5, 14.0)     # 2024-10-27 IMG_0786 ↔ HEIC 같은 경우
+        plan = self.plan()
+        self.assertEqual(self.autos(plan), [("original", big, small)])
+        self.assertEqual(plan["conflict"], [])
+
+        # 지각 해시(dHash)가 엄격히 같지 않으면 완화하지 않는다
+        self.flip_dhash(small, 3)
+        plan = self.plan()
+        self.assertEqual(plan["auto"], [])
+        self.assertTrue((self.root / "Pictures/Small.jpg").exists())
+
+    def test_resized_copy_beyond_relaxed_limit_stays_conflict(self):
+        big = self.photo("Orig2.jpg", size=(640, 480))
+        small = self.photo("Small2.jpg", size=(480, 360), taken=None)
+        self.pair(big, small, 0)
+        self._resize_check(big, small, 0, 3.5, 16.0)     # 칸 16 — 완화 기준(15) 밖
+        plan = self.plan()
+        self.assertEqual(plan["auto"], [])
+        self.assertTrue(any("그림이 조금 다름" in r for c in plan["conflict"] for r in c["reasons"]))
+        self.assertTrue((self.root / "Pictures/Small2.jpg").exists())
+
+    def test_thumbnail_approx_different_row_is_not_relaxed(self):
+        """썸네일 빠른 비교가 '확실히 다름' 으로 저장한 근사값(평균 ≥ 5.0 또는 칸 ≥ 16.0)은 완화하지 않는다."""
+        self.assertFalse(auto._resize_relax_allowed({"diff": 3.593, "local_diff": 23.0}, True))   # 실제 10.21·52 인 짝
+        self.assertFalse(auto._resize_relax_allowed({"diff": 3.5, "local_diff": 14.0}, False))   # 해시 불일치
+        self.assertFalse(auto._resize_relax_allowed({"diff": None, "local_diff": None}, True))   # 비율 다름
+        self.assertTrue(auto._resize_relax_allowed({"diff": 3.5, "local_diff": 14.0}, True))
+
+    # ---- 규칙 5: 회전만 다른 사본 ----
+    def _match_display_rotation(self, keep, drop):
+        """pair_order 쪽에 맞춰 남길 사진(정리 폴더)의 보기 회전을 계산해 줍니다: (kr_first - kr_second) % 360 == turn."""
+        loaded = auto.load_photos(self.conn, [keep, drop])
+        row = auto._check_row(photo_diff.load_checks(self.conn), loaded[keep], loaded[drop])
+        self.assertIsNotNone(row)
+        self.assertNotEqual(row["turn"], 0)
+        first, _second = photo_diff.pair_order(loaded[keep], loaded[drop])
+        self.flag(keep, rotation=row["turn"] if first["id"] == keep else (-row["turn"]) % 360)
+        return row
+
+    def test_rotated_heic_copy_with_matching_display_is_cleaned(self):
+        """같은 화소 수 HEIF 끼리, 돌리면 픽셀까지 같고 화면 방향(보기 회전 포함)도 같으면 사본을 정리합니다 (2024-10-26 IMG_0708)."""
+        keep = self.photo("IMG_0708.HEIC", kind="heic", folder="Pictures/24년도/202410")
+        drop = self.photo("P_0708.HEIC", kind="heic", folder="Pictures/자동 올리기", rotate=90)
+        self.pair(keep, drop, 0)
+        plan = self.plan()                       # 1차: 픽셀 비교만 채워짐 — 보기 회전이 없으면 화면 방향이 달라 자동 아님
+        self.assertEqual(plan["auto"], [])
+        self.assertTrue(any(c.get("kind") == auto.KIND_RESIZED for c in plan["conflict"]))
+        self._match_display_rotation(keep, drop)
+        plan = self.plan()
+        self.assertEqual(self.autos(plan), [("rotated", keep, drop)])
+        self.assertEqual(plan["auto"][0]["kind"], auto.KIND_ROTATED)
+        self.assertEqual(plan["conflict"], [])
+        res = auto.apply_plan(self.conn, self.cfg, plan)
+        self.assertEqual(res["moved"], 1)
+        self.assertTrue((self.root / "Pictures/24년도/202410/IMG_0708.HEIC").exists())
+        self.assertFalse((self.root / "Pictures/자동 올리기/P_0708.HEIC").exists())
+        self.assertEqual(self.plan()["auto"], [])
+
+    def test_rotated_copy_without_matching_display_rotation_is_held(self):
+        keep = self.photo("IMG_0710.HEIC", kind="heic", folder="Pictures/24년도/202410")
+        drop = self.photo("P_0710.HEIC", kind="heic", folder="Pictures/자동 올리기", rotate=90)
+        self.pair(keep, drop, 0)
+        plan = self.plan()                       # 보기 회전 없음 → 옆으로 누운 사진이 남게 되므로 보류
+        self.assertEqual(plan["auto"], [])
+        self.assertTrue(any(c.get("kind") == auto.KIND_RESIZED and any("방향" in r for r in c["reasons"])
+                            for c in plan["conflict"]))
+
+    def test_rotated_copy_keeps_conflict_safeguards(self):
+        keep = self.photo("IMG_0711.HEIC", kind="heic", folder="Pictures/24년도/202410")
+        drop = self.photo("P_0711.HEIC", kind="heic", folder="Pictures/자동 올리기", rotate=90)
+        self.pair(keep, drop, 0)
+        self.plan()
+        self._match_display_rotation(keep, drop)
+        self.flag(drop, crop_json='{"x": 0.1, "y": 0.1, "w": 0.8, "h": 0.8}')   # 사본에만 자르기 편집
+        plan = self.plan()
+        self.assertEqual(plan["auto"], [])
+        self.assertTrue(any(c.get("kind") == auto.KIND_ROTATED and any("자르기" in r for r in c["reasons"])
+                            for c in plan["conflict"]))
+        self.assertTrue((self.root / "Pictures/자동 올리기/P_0711.HEIC").exists())
+
     # ---- DB 잠김(database is locked) 대비 ----
     def test_apply_ensures_busy_timeout_for_db_lock(self):
         """apply_plan 은 DB 연결에 잠김 대비 busy_timeout(30초 이상)을 보장합니다."""

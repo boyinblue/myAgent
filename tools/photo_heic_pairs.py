@@ -94,7 +94,11 @@ def _diff_images(heic, jpg, size=400, grid=25):
     best = (None, None, None)
     for turn in (0, 90, 180, 270):
         turned = jpg.rotate(turn, expand=True)
-        if abs(turned.width / turned.height - heic.width / heic.height) > 0.01:
+        gap = abs(turned.width / turned.height - heic.width / heic.height)
+        # 썸네일 정수 크기 반올림(±1px)까지 같은 비율로 봅니다 — 아주 긴 파노라마는 반올림 때문에
+        # 비율 차이가 0.01 을 넘어 엉뚱하게 '가로세로 비율이 다름' 이 되지 않도록
+        rounding_ok = abs(turned.width * heic.height - heic.width * turned.height) <= max(turned.width, turned.height, heic.width, heic.height) * 1.5
+        if gap > 0.01 and not rounding_ok:
             continue
         delta = ImageChops.difference(base, turned.resize((size, size))).convert("L")
         diff = ImageStat.Stat(delta).mean[0]
