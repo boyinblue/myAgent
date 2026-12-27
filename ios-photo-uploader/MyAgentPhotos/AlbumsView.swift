@@ -28,7 +28,7 @@ struct AlbumsView: View {
                 } else if failed {
                     RetryButton { await load() }
                 } else {
-                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                    LoadingNotice(message: "서버에서 앨범 목록 불러오는 중…")
                 }
             }
             .navigationBarTitleDisplayMode(.inline)
@@ -85,6 +85,29 @@ struct AlbumsView: View {
     }
 }
 
+/// 로딩 중 안내 — 무엇을 기다리는지 문구로 보여 주고, 2초 넘게 걸리면 보조 문구를 덧붙입니다.
+private struct LoadingNotice: View {
+    let message: String
+    @State private var slow = false
+
+    var body: some View {
+        VStack(spacing: 10) {
+            ProgressView()
+            Text(message).font(.subheadline)
+            if slow {
+                Text("서버에서 앨범을 집계하고 있을 수 있어요")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task {
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled { slow = true }
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
 private struct RetryButton: View {
     let action: () async -> Void
 
@@ -135,6 +158,7 @@ private struct AlbumPhotosView: View {
     @State private var photos: [ServerPhoto] = []
     @State private var nextPage = 1
     @State private var finished = false
+    @State private var loaded = false
     @State private var loading = false
     @State private var failed = false
     @State private var viewer: ViewerStart?
@@ -143,6 +167,8 @@ private struct AlbumPhotosView: View {
         Group {
             if photos.isEmpty && failed {
                 RetryButton { await loadMore() }
+            } else if photos.isEmpty && !loaded {
+                LoadingNotice(message: "앨범 사진 불러오는 중…")
             } else {
                 ScrollView {
                     LazyVGrid(columns: MediaCell.columns, spacing: 2) {
@@ -152,7 +178,13 @@ private struct AlbumPhotosView: View {
                                 .onAppear { prefetch(index) }
                         }
                     }
-                    if loading { ProgressView().padding() }
+                    if loading {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("앨범 사진 불러오는 중…").font(.caption).foregroundStyle(.secondary)
+                        }
+                        .padding()
+                    }
                 }
             }
         }
@@ -184,6 +216,7 @@ private struct AlbumPhotosView: View {
             photos += page.items.filter { !known.contains($0.id) }
             finished = page.items.count < Self.perPage
             nextPage += 1
+            loaded = true
         } catch {
             failed = true
         }

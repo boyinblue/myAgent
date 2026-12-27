@@ -70,6 +70,11 @@ enum ServerPhotos {
         return image
     }
 
+    /// 사진 원본 파일 그대로 (GIF 는 움직이는 원본 · 동영상도 원본). 서버에 남은 대표 사진을 보관함에 저장할 때 씁니다.
+    static func raw(_ id: Int) async throws -> Data {
+        try await fetch("api/phone/photos/\(id)/raw", [:], useCache: false)
+    }
+
     /// 동영상을 임시 폴더로 받아 재생할 파일 주소를 돌려줍니다.
     /// (AVPlayer 는 집 서버의 자체 서명 인증서를 받아들이지 않아 바로 이어 보기를 쓰지 않습니다)
     static func video(_ id: Int) async throws -> URL {

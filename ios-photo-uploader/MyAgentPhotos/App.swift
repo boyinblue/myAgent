@@ -20,7 +20,7 @@ struct MyAgentPhotosApp: App {
             switch newPhase {
             case .active:
                 Task { await Uploader.shared.sync(reason: "앱 열림") }
-                Task { await DeletionSync.shared.syncOnOpen() }   // 서버에서 정리한 사진을 아이폰에서도 정리 (iOS 확인 창)
+                Task { await DeletionSync.shared.syncOnOpen() }   // 서버에서 정리한 사진 목록만 받아 🗑 배지 갱신 (자동으로 지우지 않음)
                 Task { _ = await WidgetBridge.refresh() }   // 홈 화면 위젯(가상 사무실·추천 사진)도 새로 받아 둡니다
             case .background: BackgroundScheduler.schedule()
             default: break
