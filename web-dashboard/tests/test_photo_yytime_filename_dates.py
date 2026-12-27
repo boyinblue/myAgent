@@ -9,8 +9,9 @@
 - 달력·시계에 없는 값, 2000년 미만, 지금(KST)+1일보다 뒤(미래), 긴 숫자열의 일부는 거부.
 - `20130624001086_0_59_20130624181902.jpeg` 처럼 앞쪽 숫자열이 잘못된 시각이어도 뒤의 정상 시각을 읽음.
 - 이 이름들의 시각은 원본 EXIF 에 쓰지 않고(저장 시각일 수 있음) DB taken_at 에만 씁니다.
-- backfill_yytime_filename_dates: taken_at 이 빈 사진만 채움 · dry-run · 멱등 · photo_auto_log + photo_history(date_changed).
-- backfill_yytime_after_scan: 스캔 뒤 자동 채움, 실패해도 예외를 올리지 않음.
+- backfill_filename_time_dates: taken_at 이 빈 사진만 채움(파일 이름의 시각 — 4자리 연도·유닉스·새 두 자리 연도 형식) ·
+  dry-run · 멱등 · photo_auto_log + photo_history(date_changed). 날짜만 있는 이름(filename_ms·filename_yymmdd)은 건너뜀.
+- backfill_filename_time_after_scan: 스캔 뒤 자동 채움, 실패해도 예외를 올리지 않음.
 
 실행: cd web-dashboard && python3 -m unittest discover -s tests -v
 """
@@ -187,11 +188,11 @@ class YytimeBackfillTest(unittest.TestCase):
         self.conn.execute("INSERT INTO media (id, name, fs_uuid, fs_type, label) VALUES (1, 'SSD', 'u1', 'ext4', 'SSD')")
         self.conn.commit()
 
-    def _add_photo(self, rel_path, taken_at=None, *, missing=0, file_name=None):
+    def _add_photo(self, rel_path, taken_at=None, *, missing=0, file_name=None, exif_modified_at=None):
         sha = hashlib.sha256(rel_path.encode()).hexdigest()
         pid = self.conn.execute(
-            "INSERT INTO photos (sha256, size_bytes, format, media_type, taken_at, first_indexed_at) "
-            "VALUES (?, 100, 'JPEG', 'image', ?, ?)", (sha, taken_at, pix.now_iso())).lastrowid
+            "INSERT INTO photos (sha256, size_bytes, format, media_type, taken_at, exif_modified_at, first_indexed_at) "
+            "VALUES (?, 100, 'JPEG', 'image', ?, ?, ?)", (sha, taken_at, exif_modified_at, pix.now_iso())).lastrowid
         name = file_name or rel_path.rsplit("/", 1)[-1]
         self.conn.execute(
             "INSERT INTO photo_files (photo_id, media_id, rel_path, file_name, missing) VALUES (?, 1, ?, ?, ?)",
@@ -208,36 +209,44 @@ class YytimeBackfillTest(unittest.TestCase):
         d_id, _ = self._add_photo("21-03-14-21-01-17-956_deco.jpg", taken_at=None)
         t_id, _ = self._add_photo("Untitled_31012018_081523_002.jpg", taken_at=None)
         c_id, _ = self._add_photo("0406161702513010852612.jpeg", taken_at=None)
+        f_id, _ = self._add_photo("20130624001086_0_59_20130624181902.jpeg", taken_at=None)
+        s_id, _ = self._add_photo("Resized_Screenshot_20260107_133514_KakaoTalk.jpeg", taken_at=None)
+        unix_id, _ = self._add_photo("kakaotalk_1404707634212.jpg", taken_at=None)
         kept_id, _ = self._add_photo("_210214_100000_111.jpg", taken_at="2020-01-01T09:00:00")
         plain_id, _ = self._add_photo("IMG_1234.jpg", taken_at=None)
         invalid_id, _ = self._add_photo("_211345_163653_425.jpg", taken_at=None)
         future_id, _ = self._add_photo("_300101_163653_425.jpg", taken_at=None)
         missing_id, _ = self._add_photo("_210217_163653_425.jpg", taken_at=None, missing=1)
-        unix_id, _ = self._add_photo("kakaotalk_1404707634212.jpg", taken_at=None)
-        yymmdd_id, _ = self._add_photo("230615_foo.jpg", taken_at=None)
+        yymmdd_id, _ = self._add_photo("230615_foo.jpg", taken_at=None)        # 날짜만 이름 — 다른 백필 소관
+        ms_id, _ = self._add_photo("img_20230324180337012.jpg", taken_at=None)  # 날짜만 이름 — 다른 백필 소관
 
-        preview = pix.backfill_yytime_filename_dates(self.conn, dry_run=True, now=NOW)
-        self.assertEqual(preview["candidates"], 4)
+        preview = pix.backfill_filename_time_dates(self.conn, dry_run=True, now=NOW)
+        self.assertEqual(preview["candidates"], 7)
         self.assertEqual(preview["updated"], 0)
         self.assertEqual(preview["by_source"], {})
-        self.assertEqual({i["photo_id"] for i in preview["items"]}, {u_id, d_id, t_id, c_id})
+        self.assertEqual({i["photo_id"] for i in preview["items"]},
+                         {u_id, d_id, t_id, c_id, f_id, s_id, unix_id})
         self.assertIsNone(self._taken_at(u_id))
 
-        res = pix.backfill_yytime_filename_dates(self.conn, now=NOW)
-        self.assertEqual((res["candidates"], res["updated"]), (4, 4))
+        res = pix.backfill_filename_time_dates(self.conn, now=NOW)
+        self.assertEqual((res["candidates"], res["updated"]), (7, 7))
         self.assertEqual(res["by_source"],
-                         {"filename_yymmdd_hms": 2, "filename_ddmmyyyy_hms": 1, "filename_yymmddhhmmss": 1})
+                         {"filename_yymmdd_hms": 2, "filename_ddmmyyyy_hms": 1, "filename_yymmddhhmmss": 1,
+                          "filename": 2, "filename_unix": 1})
         self.assertEqual(self._taken_at(u_id), "2021-02-13T16:36:53")
         self.assertEqual(self._taken_at(d_id), "2021-03-14T21:01:17")
         self.assertEqual(self._taken_at(t_id), "2018-01-31T08:15:23")
         self.assertEqual(self._taken_at(c_id), "2004-06-16T17:02:51")
+        self.assertEqual(self._taken_at(f_id), "2013-06-24T18:19:02")
+        self.assertEqual(self._taken_at(s_id), "2026-01-07T13:35:14")
+        self.assertEqual(self._taken_at(unix_id), "2014-07-07T13:33:54")
         self.assertEqual(self._taken_at(kept_id), "2020-01-01T09:00:00")   # 덮어쓰지 않음
-        for pid in (plain_id, invalid_id, future_id, missing_id, unix_id, yymmdd_id):
+        for pid in (plain_id, invalid_id, future_id, missing_id, yymmdd_id, ms_id):
             self.assertIsNone(self._taken_at(pid))
 
         log = self.conn.execute(
             "SELECT action, photo_id, sha256, target, detail FROM photo_auto_log ORDER BY id").fetchall()
-        self.assertEqual(len(log), 4)
+        self.assertEqual(len(log), 7)
         self.assertTrue(all(r["action"] == "exif_fill" for r in log))
         self.assertEqual(log[0]["photo_id"], u_id)
         self.assertEqual(log[0]["sha256"], u_sha)
@@ -246,8 +255,8 @@ class YytimeBackfillTest(unittest.TestCase):
 
         hist = self.conn.execute(
             "SELECT photo_id, sha256, event_type, actor, detail FROM photo_history ORDER BY id").fetchall()
-        self.assertEqual(len(hist), 4)
-        self.assertEqual({r["photo_id"] for r in hist}, {u_id, d_id, t_id, c_id})
+        self.assertEqual(len(hist), 7)
+        self.assertEqual({r["photo_id"] for r in hist}, {u_id, d_id, t_id, c_id, f_id, s_id, unix_id})
         self.assertTrue(all(r["event_type"] == "date_changed" and r["actor"] == "자동" for r in hist))
         first = hist[0]
         self.assertEqual(first["sha256"], u_sha)
@@ -255,31 +264,31 @@ class YytimeBackfillTest(unittest.TestCase):
         self.assertIn("_210213_163653_425.jpg", first["detail"])
         self.assertIn("2021-02-13T16:36:53", first["detail"])
 
-        again = pix.backfill_yytime_filename_dates(self.conn, now=NOW)
+        again = pix.backfill_filename_time_dates(self.conn, now=NOW)
         self.assertEqual((again["candidates"], again["updated"]), (0, 0))   # 멱등
 
     def test_backfill_limit(self):
         ids = [self._add_photo(name, taken_at=None)[0]
                for name in ("_210213_163653_425.jpg", "21-03-14-21-01-17-956_deco.jpg")]
-        res = pix.backfill_yytime_filename_dates(self.conn, limit=1, now=NOW)
+        res = pix.backfill_filename_time_dates(self.conn, limit=1, now=NOW)
         self.assertEqual((res["candidates"], res["updated"]), (1, 1))
         self.assertEqual([self._taken_at(i) for i in ids], ["2021-02-13T16:36:53", None])
 
     def test_after_scan_fills_and_failure_does_not_raise(self):
         self._add_photo("_210213_163653_425.jpg", taken_at=None)
-        self.assertEqual(pix.backfill_yytime_after_scan(self.conn), 1)
+        self.assertEqual(pix.backfill_filename_time_after_scan(self.conn), 1)
         self.assertEqual(self.conn.execute("SELECT taken_at FROM photos").fetchone()[0], "2021-02-13T16:36:53")
-        self.assertEqual(pix.backfill_yytime_after_scan(self.conn), 0)
-        with mock.patch.object(pix, "backfill_yytime_filename_dates",
+        self.assertEqual(pix.backfill_filename_time_after_scan(self.conn), 0)
+        with mock.patch.object(pix, "backfill_filename_time_dates",
                                side_effect=sqlite3.OperationalError("no such table: photos")):
-            self.assertEqual(pix.backfill_yytime_after_scan(sqlite3.connect(":memory:")), 0)
+            self.assertEqual(pix.backfill_filename_time_after_scan(sqlite3.connect(":memory:")), 0)
 
-    def test_cli_parser_has_backfill_yytime_dates_and_scan_hook(self):
-        self.assertTrue(callable(getattr(pix, "cmd_backfill_yytime_dates", None)))
+    def test_cli_parser_has_backfill_filename_time_dates_and_scan_hook(self):
+        self.assertTrue(callable(getattr(pix, "cmd_backfill_filename_time_dates", None)))
         src = (TOOLS_DIR / "photo_index.py").read_text(encoding="utf-8")
-        self.assertIn('"backfill-yytime-dates"', src)
-        self.assertIn("backfill_yytime_filename_dates", src)
-        self.assertIn("backfill_yytime_after_scan(conn)", src)
+        self.assertIn('"backfill-filename-time-dates"', src)
+        self.assertIn("backfill_filename_time_dates", src)
+        self.assertIn("backfill_filename_time_after_scan(conn)", src)
 
     def test_fill_exif_file_skips_new_pattern_name(self):
         pid, _ = self._add_photo("_210213_163653_425.jpg", taken_at=None)
@@ -309,6 +318,114 @@ class YytimeBackfillTest(unittest.TestCase):
         exif_id = pix.index_file(self.conn, {"fill_exif_dates": True}, {"name": "SSD"},
                                  media_dir.resolve(), 1, exif_path)
         self.assertEqual(self._taken_at(exif_id), "2021-01-02T03:04:05")
+
+
+class ExifModifiedBackfillTest(unittest.TestCase):
+    """EXIF DateTime(306, exif_modified_at)으로 taken_at 이 빈 사진(DSC04266 같은 리사이즈 사본)을 살리는 백필."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.db_path = self.root / "photo_index.db"
+        p = mock.patch.object(pix, "AUTO_LOG_PATH", self.root / "photo_auto.log")
+        p.start()
+        self.addCleanup(p.stop)
+        self.conn = pix.connect(self.db_path)
+        self.addCleanup(self.conn.close)
+        self.conn.execute("INSERT INTO media (id, name, fs_uuid, fs_type, label) VALUES (1, 'SSD', 'u1', 'ext4', 'SSD')")
+        self.conn.commit()
+
+    def _add_photo(self, rel_path, taken_at=None, *, missing=0, exif_modified_at=None):
+        sha = hashlib.sha256(rel_path.encode()).hexdigest()
+        pid = self.conn.execute(
+            "INSERT INTO photos (sha256, size_bytes, format, media_type, taken_at, exif_modified_at, first_indexed_at) "
+            "VALUES (?, 100, 'JPEG', 'image', ?, ?, ?)", (sha, taken_at, exif_modified_at, pix.now_iso())).lastrowid
+        name = rel_path.rsplit("/", 1)[-1]
+        self.conn.execute(
+            "INSERT INTO photo_files (photo_id, media_id, rel_path, file_name, missing) VALUES (?, 1, ?, ?, ?)",
+            (pid, rel_path, name, missing))
+        self.conn.commit()
+        return int(pid), sha
+
+    def _taken_at(self, photo_id):
+        row = self.conn.execute("SELECT taken_at FROM photos WHERE id = ?", (photo_id,)).fetchone()
+        return row["taken_at"] if row else None
+
+    def test_exif_modified_datetime_validates(self):
+        self.assertEqual(pix.exif_modified_datetime("2016-05-04T19:20:02", now=NOW), "2016-05-04T19:20:02")
+        self.assertEqual(pix.exif_modified_datetime("2016-05-04T19:20:02+0900", now=NOW), "2016-05-04T19:20:02")
+        for bad in ("1970-01-02T01:01:47", "0000-00-00T00:00:00", "2016-05-04", "", None,
+                    "not-a-date", "2099-01-01T00:00:00", "1999-12-31T23:59:59"):
+            with self.subTest(value=bad):
+                self.assertIsNone(pix.exif_modified_datetime(bad, now=NOW))
+
+    def test_backfill_fills_from_exif_modified_with_history(self):
+        d1, d1_sha = self._add_photo("Pictures/자동 올리기/DSC04266.JPG", taken_at=None,
+                                     exif_modified_at="2016-05-04T19:20:02")
+        d2, _ = self._add_photo("Pictures/자동 올리기/DSC04268.JPG", taken_at=None,
+                                exif_modified_at="2016-05-04T19:20:03")
+        old, _ = self._add_photo("Pictures/03년도/시리즈1/001.JPG", taken_at=None,
+                                 exif_modified_at="2003-09-08T23:59:05")
+        kept, _ = self._add_photo("Pictures/자동 올리기/kept.JPG", taken_at="2020-01-01T09:00:00",
+                                  exif_modified_at="2016-05-04T19:20:02")
+        epoch, _ = self._add_photo("Pictures/자동 올리기/DSC_0050.JPG", taken_at=None,
+                                   exif_modified_at="1970-01-02T01:01:47")
+        future, _ = self._add_photo("Pictures/자동 올리기/future.JPG", taken_at=None,
+                                    exif_modified_at="2099-01-01T00:00:00")
+        none1, _ = self._add_photo("Pictures/자동 올리기/IMG_0001.JPG", taken_at=None)
+        miss, _ = self._add_photo("Pictures/자동 올리기/miss.JPG", taken_at=None, missing=1,
+                                  exif_modified_at="2013-10-13T14:04:36")
+
+        preview = pix.backfill_exif_modified_dates(self.conn, dry_run=True, now=NOW)
+        self.assertEqual(preview["candidates"], 3)
+        self.assertEqual(preview["skipped_invalid"], 2)   # 1970 · 미래
+        self.assertEqual(preview["updated"], 0)
+        self.assertIsNone(self._taken_at(d1))
+
+        res = pix.backfill_exif_modified_dates(self.conn, now=NOW)
+        self.assertEqual((res["candidates"], res["updated"], res["skipped_invalid"]), (3, 3, 2))
+        self.assertEqual(self._taken_at(d1), "2016-05-04T19:20:02")
+        self.assertEqual(self._taken_at(d2), "2016-05-04T19:20:03")
+        self.assertEqual(self._taken_at(old), "2003-09-08T23:59:05")
+        self.assertEqual(self._taken_at(kept), "2020-01-01T09:00:00")     # 덮어쓰지 않음
+        for pid in (epoch, future, none1, miss):
+            self.assertIsNone(self._taken_at(pid))
+
+        log = self.conn.execute(
+            "SELECT action, photo_id, sha256, detail FROM photo_auto_log ORDER BY id").fetchall()
+        self.assertEqual(len(log), 3)
+        self.assertEqual(log[0]["action"], "exif_fill")
+        self.assertEqual(log[0]["photo_id"], d1)
+        self.assertEqual(log[0]["sha256"], d1_sha)
+        self.assertIn("date_source=exif_modified", log[0]["detail"])
+        self.assertIn("2016-05-04T19:20:02", log[0]["detail"])
+
+        hist = self.conn.execute(
+            "SELECT photo_id, sha256, event_type, actor, detail FROM photo_history ORDER BY id").fetchall()
+        self.assertEqual(len(hist), 3)
+        self.assertEqual({r["photo_id"] for r in hist}, {d1, d2, old})
+        self.assertTrue(all(r["event_type"] == "date_changed" and r["actor"] == "자동" for r in hist))
+        self.assertIn("EXIF 수정시각(DateTime)", hist[0]["detail"])
+        self.assertIn("2016-05-04T19:20:02", hist[0]["detail"])
+        self.assertEqual(hist[0]["sha256"], d1_sha)
+
+        again = pix.backfill_exif_modified_dates(self.conn, now=NOW)
+        self.assertEqual((again["candidates"], again["updated"]), (0, 0))   # 멱등
+
+    def test_backfill_limit(self):
+        ids = [self._add_photo(f"Pictures/자동 올리기/{n}.JPG", taken_at=None,
+                               exif_modified_at=em)[0]
+               for n, em in (("a", "2016-05-04T19:20:02"), ("b", "2016-05-04T19:20:03"))]
+        res = pix.backfill_exif_modified_dates(self.conn, limit=1, now=NOW)
+        self.assertEqual((res["candidates"], res["updated"]), (1, 1))
+        self.assertEqual([self._taken_at(i) for i in ids], ["2016-05-04T19:20:02", None])
+
+    def test_cli_parser_has_backfill_exif_modified_dates(self):
+        self.assertTrue(callable(getattr(pix, "cmd_backfill_exif_modified_dates", None)))
+        src = (TOOLS_DIR / "photo_index.py").read_text(encoding="utf-8")
+        self.assertIn('"backfill-exif-modified-dates"', src)
+        self.assertIn("backfill_exif_modified_dates", src)
 
 
 if __name__ == "__main__":
