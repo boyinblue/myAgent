@@ -9,6 +9,8 @@
 - 색조 편집·애매한 해상도 → 스킵 + 알림, 글자 편집(그림 자체가 다름) → 중복 아님으로 건너뜀
 - 판정 통일: HEIC·JPG 짝 화면의 '확인 필요' 짝은 '그림이 같은 사본'에서 빠지고,
   /api/photos/cleanup/similar 는 HEIC·JPG 짝을 정리할 때 HEIC 해시 재확인 + carry_over 를 거친다
+- 실제 픽셀 비교(photo_pair_checks)를 통과한 HEIC·JPG 짝은 저장 dHash 가 2~3비트 어긋나거나
+  EXIF orientation=8 로 돌아간 픽셀의 해시여도 자동 정리된다 (충돌 안전장치는 그대로 보류)
 
 실행: cd web-dashboard/tests && python3 -m unittest test_photo_auto_dedupe -v
 """
@@ -41,8 +43,9 @@ class AutoDedupeTest(base.BurstTestCase):
 
     # ---- 도우미 ----
     def photo(self, name, *, taken=T, sub="123", kind="jpg", size=(640, 480), text=False, quality=90,
-              tone=None, folder="Pictures", camera="iPhone 13 mini"):
-        """실제 그림 파일을 만들고 photos·photo_files 에 넣습니다 (pHash·dHash 는 색인처럼 계산)."""
+              tone=None, folder="Pictures", camera="iPhone 13 mini", orientation=None, rotate=0):
+        """실제 그림 파일을 만들고 photos·photo_files 에 넣습니다 (pHash·dHash 는 색인처럼 계산).
+        orientation: EXIF Orientation 태그 (8 = 저장 픽셀을 90° 돌려 두고 화면에 바로 세움). rotate: 저장 픽셀 회전(°)."""
         self._n += 1
         img = Image.radial_gradient("L").resize((640, 480)).convert("RGB")
         ImageDraw.Draw(img).rectangle((60, 60, 260, 200), fill=(200, 60, 40))
@@ -54,11 +57,17 @@ class AutoDedupeTest(base.BurstTestCase):
             img = ImageEnhance.Brightness(img).enhance(1.25)
         elif tone == "contrast":
             img = ImageEnhance.Contrast(img).enhance(1.4)
+        if rotate:
+            img = img.rotate(rotate, expand=True)     # 저장 픽셀만 돌림 (화면 방향은 EXIF Orientation 이 정함)
         rel = f"{folder}/{name}"
         path = self.root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         if kind == "heic":
             img.save(path, format="HEIF", quality=95)
+        elif orientation:
+            exif_img = Image.Exif()
+            exif_img[0x0112] = orientation
+            img.save(path, format="JPEG", quality=quality, exif=exif_img.tobytes())
         else:
             img.save(path, format="JPEG", quality=quality)
         meta = pix.analyze_image(path, path.suffix.lower())
@@ -66,11 +75,11 @@ class AutoDedupeTest(base.BurstTestCase):
         exif = json.dumps({"SubsecTimeOriginal": sub} if sub else {})
         pid = self.conn.execute(
             """INSERT INTO photos (sha256, size_bytes, format, media_type, taken_at, camera_model, width, height,
-                   phash, phash_variants, dhash, brightness, sharpness, clipped_ratio, exif_json, first_indexed_at)
-               VALUES (?, ?, ?, 'image', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)""",
+                   phash, phash_variants, dhash, orientation, brightness, sharpness, clipped_ratio, exif_json, first_indexed_at)
+               VALUES (?, ?, ?, 'image', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)""",
             (sha, path.stat().st_size, meta["format"], taken, camera, meta["width"], meta["height"],
-             meta["phash"], meta["phash_variants"], meta["dhash"], meta.get("brightness"), meta.get("sharpness"),
-             exif, taken)).lastrowid
+             meta["phash"], meta["phash_variants"], meta["dhash"], meta.get("orientation"),
+             meta.get("brightness"), meta.get("sharpness"), exif, taken)).lastrowid
         self.conn.execute(
             """INSERT INTO photo_files (photo_id, media_id, rel_path, file_name, size_bytes, missing)
                VALUES (?, 1, ?, ?, ?, 0)""", (pid, rel, path.name, path.stat().st_size))
@@ -86,6 +95,16 @@ class AutoDedupeTest(base.BurstTestCase):
         for col, val in cols.items():
             self.conn.execute(f"UPDATE photo_flags SET {col} = ? WHERE sha256 = ?", (val, sha))
         self.conn.commit()
+
+    def set_photo(self, pid, **cols):
+        for col, val in cols.items():
+            self.conn.execute(f"UPDATE photos SET {col} = ? WHERE id = ?", (val, pid))
+        self.conn.commit()
+
+    def flip_dhash(self, pid, bits):
+        """저장 dHash 의 아래 bits 비트만 뒤집어, 실제 픽셀은 같은데 해시만 어긋난 상태를 만듭니다."""
+        value = int(self.conn.execute("SELECT dhash FROM photos WHERE id = ?", (pid,)).fetchone()[0], 16)
+        self.set_photo(pid, dhash=f"{value ^ ((1 << bits) - 1):016x}")
 
     def flags(self, pid):
         sha = self.conn.execute("SELECT sha256 FROM photos WHERE id = ?", (pid,)).fetchone()[0]
@@ -149,6 +168,67 @@ class AutoDedupeTest(base.BurstTestCase):
         self.assertEqual((fh["note"], fh["liked"], fh["view_count"], fh["click_count"]),
                          ("공원에서", 1, 4, 2))
         self.assertIn("여행", self.tags(h))
+
+    # ---- 규칙 1: 실제 픽셀 비교 통과 · dHash 차이·EXIF 회전 ----
+    def test_heic_jpg_pair_passing_pixel_check_is_cleaned_despite_dhash_gap(self):
+        """실제 픽셀 비교를 통과한 HEIC·JPG 짝은 저장 dHash 가 2~3비트 어긋나도 자동 정리된다 (IMG_0799·IMG_0608·IMG_0603)."""
+        src = lambda pid: pix._find_source(self.conn, {"SSD": self.root}, pid)   # noqa: E731
+        for bits in (2, 3):
+            look = {} if bits == 2 else {"tone": "contrast"}     # 두 짝의 그림 파일이 서로 다르게 (sha256 중복 방지)
+            h = self.photo(f"IMG_18{bits}0.HEIC", kind="heic", sub=f"18{bits}", **look)
+            j = self.photo(f"IMG_18{bits}0.JPG", sub=f"18{bits}", **look)
+            self.flip_dhash(j, bits)                    # 그림은 같은데 저장 dHash 만 2~3비트 다름
+            loaded = auto.load_photos(self.conn, [h, j])
+            self.assertFalse(auto.hashes_strict(loaded[h], loaded[j], src, {}))   # 예전 엄격 해시 기준이면 탈락
+            plan = self.plan()
+            self.assertEqual(self.autos(plan), [("heic", h, j)])
+            self.assertEqual(plan["conflict"], [])
+            self.assertEqual(auto.apply_plan(self.conn, self.cfg, plan)["moved"], 1)
+            self.assertTrue((self.root / f"Pictures/IMG_18{bits}0.HEIC").exists())
+            self.assertFalse((self.root / f"Pictures/IMG_18{bits}0.JPG").exists())
+
+    def test_heic_jpg_pair_with_exif_orientation_8_is_cleaned_despite_uncorrected_hash(self):
+        """EXIF orientation=8 로 저장 픽셀이 돌아간 JPG (IMG_0605) — 저장 dHash 가 어긋나도 실제 픽셀 비교가 통과하면 정리한다."""
+        src = lambda pid: pix._find_source(self.conn, {"SSD": self.root}, pid)   # noqa: E731
+        h = self.photo("IMG_1850.HEIC", kind="heic", sub="185")
+        j = self.photo("IMG_1850.JPG", sub="185", orientation=8, rotate=-90)   # 저장 픽셀 90° 회전 + EXIF 8
+        self.assertEqual(self.conn.execute("SELECT orientation, width, height FROM photos WHERE id = ?", (j,)).fetchone()[:],
+                         (8, 480, 640))
+        # 1) orientation 값을 알면 EXIF 회전 보정 dHash 로 통과 (지금과 같은 동작)
+        loaded = auto.load_photos(self.conn, [h, j])
+        self.assertTrue(auto.hashes_strict(loaded[h], loaded[j], src, {}))
+        self.assertEqual(self.autos(self.plan()), [("heic", h, j)])
+        # 2) DB 에 orientation 값이 없으면 저장 dHash(돌아간 픽셀 기준)만 보고 엄격 해시 기준은 탈락하지만,
+        #    실제 픽셀 비교(exif_transpose)를 통과했으므로 자동 정리한다
+        self.set_photo(j, orientation=None)
+        loaded = auto.load_photos(self.conn, [h, j])
+        self.assertFalse(auto.hashes_strict(loaded[h], loaded[j], src, {}))
+        plan = self.plan()
+        self.assertEqual(self.autos(plan), [("heic", h, j)])
+        self.assertEqual(auto.apply_plan(self.conn, self.cfg, plan)["moved"], 1)
+        self.assertTrue((self.root / "Pictures/IMG_1850.HEIC").exists())
+        self.assertFalse((self.root / "Pictures/IMG_1850.JPG").exists())
+
+    def test_dhash_gap_pair_keeps_conflict_safeguards(self):
+        """dHash 가 어긋난 HEIC·JPG 짝이어도 설명·보기 회전 같은 충돌이 있으면 자동 정리하지 않는다."""
+        h = self.photo("IMG_1860.HEIC", kind="heic", sub="186")
+        j = self.photo("IMG_1860.JPG", sub="186")
+        self.flip_dhash(j, 3)
+        self.flag(h, note="설명 A")
+        self.flag(j, note="설명 B")
+        plan = self.plan()
+        self.assertEqual(plan["auto"], [])
+        self.assertTrue(any("설명" in r for c in plan["conflict"] for r in c["reasons"]))
+        self.assertTrue((self.root / "Pictures/IMG_1860.JPG").exists())
+
+        h2 = self.photo("IMG_1861.HEIC", kind="heic", sub="187", tone="contrast")
+        j2 = self.photo("IMG_1861.JPG", sub="187", tone="contrast")
+        self.flip_dhash(j2, 2)
+        self.flag(j2, rotation=270)                     # 사본에만 보기 회전
+        plan = self.plan()
+        self.assertEqual(plan["auto"], [])
+        self.assertTrue(any("보기 회전" in r for c in plan["conflict"] for r in c["reasons"]))
+        self.assertTrue((self.root / "Pictures/IMG_1861.JPG").exists())
 
     # ---- 충돌 → 알림 ----
     def test_conflicting_note_skips_auto_and_notifies_admin(self):

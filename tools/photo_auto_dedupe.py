@@ -7,8 +7,11 @@
 어드민에게 알려줘서 처리되도록 하자."
 
 규칙 1 — HEIC > JPG:
-  같은 순간에 찍힌 HEIC(아이폰 원본) 와 거기서 변환된 JPG 가 그림까지 같으면(EXIF 회전 보정 뒤
-  dHash ≤ 1 · pHash ≤ 2 · 실제 그림 비교 통과) 충돌이 없을 때 JPG 만 휴지통으로 옮기고 HEIC 를 남깁니다.
+  같은 순간에 찍힌 HEIC(아이폰 원본) 와 거기서 변환된 JPG 가 그림까지 같으면 충돌이 없을 때 JPG 만 휴지통으로
+  옮기고 HEIC 를 남깁니다. 그림이 같은지는 photo_pair_checks 의 실제 픽셀 비교(오류 없음 · 평균 차이 ≤ 1.0 ·
+  칸 차이 ≤ 4.0 · 돌림 0°)로 판단하고, 실제 픽셀 비교를 통과한 짝은 저장 해시(dHash·pHash)가 1비트 넘게
+  어긋나거나(예: dHash 2~3) EXIF orientation 이 보정되지 않은 값이어도 막지 않습니다.
+  픽셀 비교 결과가 없을 때만 EXIF 회전 보정 dHash ≤ 1 · pHash ≤ 2 를 함께 봅니다.
 규칙 2 — 원본 > 크기를 줄인 사본:
   그림이 같고 한쪽이 확실히 원본(화소 수가 사본의 1/0.75 배 이상 크고 촬영 시각이 있음)이면 원본을 남기고
   사본을 휴지통으로 옮깁니다. 해상도가 비슷하거나 색·글자·모자이크 같은 편집 흔적이 있으면 자동 처리하지 않습니다.
@@ -190,6 +193,16 @@ def hashes_strict(a, b, source, cache):
     if da is None or db is None:
         return False
     return (da ^ db).bit_count() <= DHASH_MAX
+
+
+def _hash_gate_blocks(rule, pixel_same, a, b, source, cache):
+    """지각 해시(dHash·pHash) 엄격 기준 때문에 자동 정리를 막아야 하는지.
+    규칙 1(HEIC·JPG)은 photo_pair_checks 의 실제 픽셀 비교가 오류 없이 통과(돌림 0° · 평균 ≤ 1.0 · 칸 ≤ 4.0)한
+    짝이면, 저장 해시가 조금 어긋나거나(예: dHash 2~3비트 차이, EXIF orientation 미보정 해시) 해도 막지 않습니다.
+    규칙 2(크기 다른 사본)는 지금처럼 엄격한 해시 기준을 그대로 씁니다."""
+    if rule == HEIC_RULE and pixel_same:
+        return False
+    return not hashes_strict(a, b, source, cache)
 
 
 def jpeg_picture_digest(path):
@@ -568,8 +581,11 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
                 note_pair(a_id, b_id, "conflict", KIND_HEIC, conf)
                 add_conflict(KIND_HEIC, [a_id, b_id], conf or ["확인 필요"])
                 continue
-            # kind == same — 여기에선 pHash/dHash 엄격 기준과 추가 충돌만 확인
-            if not hashes_strict(a, b, source_path, dhash_cache):
+            # kind == same — 여기에선 지각 해시(pHash·dHash) 엄격 기준과 추가 충돌만 확인
+            # 실제 픽셀 비교가 오류 없이 통과한 HEIC·JPG 짝은 저장 해시가 1비트 넘게 달라도(예: dHash=2~3,
+            # EXIF orientation 미보정 값) 여기서 막지 않습니다 — 충돌 안전장치는 아래 pair_conflicts 가 그대로 봅니다.
+            pixel_same = pixel_verdict(_check_row(checks, a, b), HEIC_MAX_DIFF, HEIC_MAX_LOCAL)[0] == "same"
+            if _hash_gate_blocks(HEIC_RULE, pixel_same, a, b, source_path, dhash_cache):
                 note_pair(a_id, b_id, "conflict", KIND_HEIC, ["지각 해시(dHash·pHash)가 엄격 기준을 넘지 못함"])
                 continue
             extra = pair_conflicts(conn, a, b)
@@ -718,7 +734,9 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
                 add_conflict(kind, [keeper, drop], [detail], keep_id=keeper, drop_id=drop)
             continue
         # 바이트까지 같은 그림은 해시를 다시 볼 필요가 없음 (저장된 해시는 색인 시점에 따라 조금 다를 수 있음)
-        if rule != SAME_RULE and not hashes_strict(kp, dp, source_path, dhash_cache):
+        # HEIC·JPG(규칙 1)는 실제 픽셀 비교를 통과(HEIC 기준)했으면 지각 해시가 어긋나도 막지 않습니다
+        heic_pixel_same = pixel_verdict(row, HEIC_MAX_DIFF, HEIC_MAX_LOCAL)[0] == "same"
+        if rule != SAME_RULE and _hash_gate_blocks(rule, heic_pixel_same, kp, dp, source_path, dhash_cache):
             note_pair(keeper, drop, "conflict", kind, ["지각 해시(dHash·pHash)가 엄격 기준을 넘지 못함"])
             add_conflict(kind, [keeper, drop], ["지각 해시(dHash·pHash)가 엄격 기준을 넘지 못함"],
                          keep_id=keeper, drop_id=drop)
