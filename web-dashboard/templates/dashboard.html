@@ -617,6 +617,15 @@
     .photo-sel-bar button.danger { background: var(--danger-solid); border-color: var(--danger); }
     .photo-sel-bar button:disabled { opacity: 0.55; cursor: default; }
     /* 사진 내려받기·내보내기 안내 (하단 잠깐 떠오르는 토스트) */
+    /* 📄 스크린샷·문서 감지 정리: 썸네일 위 감지 근거 배지(AI: 스크린샷·AI: 문서·파일명/폴더)와 ⚠ 보호 표시 */
+    .photo-cell .photo-doc-ev { position: absolute; left: 4px; right: 4px; bottom: 34px; z-index: 2; display: flex; flex-wrap: wrap; gap: 3px; pointer-events: none; }
+    .photo-cell .photo-doc-badge { font-size: 10px; line-height: 1.35; padding: 1px 6px; border-radius: 10px; background: rgba(15,23,42,0.82); color: #fff; font-weight: 600; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+    .photo-cell .photo-doc-badge.screenshot { background: rgba(37,99,235,0.9); }
+    .photo-cell .photo-doc-badge.document { background: rgba(13,148,136,0.92); }
+    .photo-cell .photo-doc-badge.filename, .photo-cell .photo-doc-badge.folder { background: rgba(71,85,105,0.92); }
+    .photo-cell .photo-doc-warn { font-size: 10px; line-height: 1.35; padding: 1px 6px; border-radius: 10px; background: rgba(217,119,6,0.95); color: #fff; font-weight: 700; white-space: nowrap; }
+    .photo-cell:has(.photo-doc-warn) { box-shadow: inset 0 0 0 2px rgba(217,119,6,0.85); }
+    .docs-modes { align-items: center; }
     .photo-toast { position: fixed; left: 50%; bottom: 84px; transform: translateX(-50%) translateY(8px); z-index: 1500; max-width: calc(100vw - 32px);
       padding: 9px 14px; border-radius: 999px; background: rgba(15, 23, 42, 0.92); color: #fff; font-size: 13px; font-weight: 600;
       box-shadow: 0 6px 18px rgba(15, 23, 42, 0.35); opacity: 0; pointer-events: none; transition: opacity 0.18s, transform 0.18s; }
@@ -3383,6 +3392,7 @@
          - 선택 동그라미(.photo-check)는 선택 중(.selecting / .selected)이거나 '☑ 선택' 모드(.photo-pick)일 때만
          - 투표(👍/👎)·민감 자물쇠는 지정된(.on) 사진에만 작은 아이콘으로 */
       .photo-cell .photo-cap { display: none; }
+      .photo-cell .photo-doc-ev { bottom: 4px; }
       .photo-cell .photo-check { display: none; top: 3px; left: 3px; width: 22px; height: 22px; font-size: 12px; line-height: 18px; }
       body.selecting .photo-cell .photo-check,
       body.photo-pick .photo-cell .photo-check,
@@ -5090,14 +5100,15 @@
               <header class="settings-card-head">
                 <span class="settings-card-icon" aria-hidden="true">👯</span>
                 <div class="settings-card-title">
-                  <h3>같은 사진 · 비슷한 사진 · 휴지통 정리</h3>
-                  <p>내용이 같은 사진(SHA-256)과 비슷한 사진, 휴지통, 민감 사진을 모아 보고 정리합니다. ● 표시한 파일을 남기고 나머지를 휴지통으로 옮깁니다.</p>
+                  <h3>같은 사진 · 비슷한 사진 · 스크린샷·문서 · 휴지통 정리</h3>
+                  <p>내용이 같은 사진(SHA-256)과 비슷한 사진, 스크린샷·문서, 휴지통, 민감 사진을 모아 보고 정리합니다. ● 표시한 파일을 남기고 나머지를 휴지통으로 옮깁니다.</p>
                 </div>
               </header>
               <div class="settings-card-body">
                 <div class="photo-modes">
                   <button type="button" class="photo-mode" data-mode="duplicates" onclick="setPhotoMode('duplicates')">👯 같은 사진 정리</button>
                   <button type="button" class="photo-mode" data-mode="similar" onclick="setPhotoMode('similar')" title="비슷한 사진과 이어서 찍은 사진을 묶어 대표만 남기거나, GIF 로 만들거나, 모두 지웁니다">🪞 비슷한 사진 정리</button>
+                  <button type="button" class="photo-mode" data-mode="docs" onclick="setPhotoMode('docs')" title="AI가 스크린샷·문서로 분류했거나 파일 이름·폴더 이름으로 감지한 사진을 모아 봅니다 — 감지 근거 배지를 보고 휴지통으로 옮깁니다">📄 스크린샷·문서 정리</button>
                   <button type="button" class="photo-mode" data-mode="trash" id="photoManageTrashBtn" style="display:none;" onclick="setPhotoMode('trash')">🗑 휴지통</button>
                   <button type="button" class="photo-mode" data-mode="sensitive" id="photoManageSensitiveModeBtn" onclick="openSensitiveManageMode()" title="민감 사진만 모아 봅니다 (관리자)">🔒 민감 사진</button>
                 </div>
@@ -9568,7 +9579,7 @@
 
   // 사진은 두 곳에 그립니다. 사진 탭(#tab-photos)은 보기(전체·하루씩·폴더·태그·지도),
   // 설정 탭의 🛠 사진 관리 카드(#settingsPhotoManageGroup)는 정리(같은 사진·비슷한 사진·HEIC·JPG 짝·휴지통)와 민감 사진만 보기. 지금 보이는 쪽에만 그립니다
-  const PHOTO_MANAGE_MODES = ['duplicates', 'similar', 'heic', 'trash', 'sensitive'];
+  const PHOTO_MANAGE_MODES = ['duplicates', 'similar', 'heic', 'trash', 'sensitive', 'docs'];
   // 🛠 사진 관리 카드는 설정 탭(#tab-settings) 안에 있고, 관리자에게만 HTML 이 있습니다 (일반 사용자는 null → false)
   function onPhotoSettingsTab() { const el = document.getElementById('tab-settings'); return !!el && el.classList.contains('active'); }
   function onPhotoManagePage() { return onPhotoSettingsTab() && PHOTO_MANAGE_MODES.includes(photoState.mode); }
@@ -9934,7 +9945,7 @@
     if (!photoState.initialized) return;
     if (!document.getElementById('tab-photos').classList.contains('active') && !onPhotoManagePage()) return;   // 다음에 열 때 다시 그립니다
     photoState.adminStaleRender = false;
-    if (photoState.mode === 'trash' || photoState.mode === 'sensitive') setPhotoMode('duplicates');
+    if (photoState.mode === 'trash' || photoState.mode === 'sensitive' || photoState.mode === 'docs') setPhotoMode('duplicates');
     else reloadPhotos();
     loadPhotoAutoLog();   // 관리자 전용 기록이라, 내려오면 지우고 올라오면 다시 읽습니다
     photoHiddenRules = { rules: [], loaded: false, busy: false };
@@ -11226,6 +11237,23 @@
         document.getElementById('photoGrid').insertAdjacentHTML('beforeend', html);
         observePhotoImpressions(document.getElementById('photoGrid'));
         hasMore = data.page * data.per_page < data.total;
+      } else if (photoState.mode === 'docs') {
+        // 📄 스크린샷·문서 감지 정리 (관리자): AI 분류·파일 이름 근거와 보호 표시를 함께 받습니다
+        const params = photoParams({ filter: docsView.filter, sort: docsView.sort, page: photoState.page, per_page: 60 });
+        const data = await readApiJson(await fetch(`/api/photos/cleanup/docs?${params}`));
+        if (photoState.reloadPending) return;
+        if (!data.items) {
+          if (reset) results.innerHTML = `<p style="color:var(--danger);">${escapeHtml(data.error || '스크린샷·문서 목록을 불러오지 못했습니다')}</p>`;
+          return;
+        }
+        if (data.counts) docsView.counts = data.counts;
+        if (data.bytes) docsView.bytes = data.bytes;
+        data.items.forEach((it) => { photoState.items[it.id] = it; photoState.rot[it.id] = it.rotation || 0; });
+        if (reset) results.innerHTML = docsHeadHtml(data) + '<div class="photo-grid" id="docsGrid"></div>';
+        const docsGrid = document.getElementById('docsGrid');
+        if (docsGrid) docsGrid.insertAdjacentHTML('beforeend', data.items.map(docsCellHtml).join(''));
+        hasMore = !!data.has_more;
+        if (reset) updateDocsTrashBar();
       } else if (photoState.mode === 'trash') {
         await renderPhotoTrash(results);
       } else if (photoState.mode === 'folders') {
@@ -12137,6 +12165,7 @@
     const selExport = document.getElementById('photoSelExport');
     if (selExport) selExport.style.display = photoShareFilesSupported() ? '' : 'none';
     updateDayPhotoSelectAllBtn();
+    if (typeof updateDocsTrashBar === 'function') updateDocsTrashBar();
   }
 
   // 날짜 페이지 '그날의 사진' 헤더의 전체/해제 버튼: 그날 칸이 모두 선택됐으면 '해제', 아니면 '전체'
@@ -12168,8 +12197,14 @@
   }
 
   function selectAllVisiblePhotos() {
-    visiblePhotoCells().forEach((c) => photoState.selected.add(Number(c.dataset.id)));
+    let skipped = 0;
+    visiblePhotoCells().forEach((c) => {
+      // 📄 스크린샷·문서 정리: 메모·좋아요·태그·인물 이름이 붙은 ⚠ 보호 사진은 기본 선택에서 뺍니다
+      if (photoState.mode === 'docs' && c.querySelector && c.querySelector('.photo-doc-warn')) { skipped += 1; return; }
+      photoState.selected.add(Number(c.dataset.id));
+    });
     renderPhotoSelection();
+    if (skipped && typeof showPhotoToast === 'function') showPhotoToast(`⚠ 보호 표시가 있는 사진 ${skipped}장은 기본 선택에서 뺐습니다`);
   }
 
   // 선택한 사진을 바꾼 뒤 지금 보고 있는 화면을 다시 불러옵니다
@@ -15686,6 +15721,112 @@
     alert(cleanupSummary(total, permanent ? '완전히 지웠습니다' : '휴지통으로 옮겼습니다') +
       (total.left ? `\n⚠️ ${total.left.toLocaleString()}개는 지우지 못해 휴지통에 남았습니다.` : '') + error);
     if (onSimilarHeicView()) reloadPhotos();
+  }
+
+  // ---- 📄 스크린샷·문서 감지 정리 (관리자) ----
+  // AI 분류(photo_tags source='ai' · tag '스크린샷'/'문서')와 파일 이름·폴더 이름(screenshot · 스크린샷 · 화면캡처 ·
+  // 문서 · 계약서 · 영수증 …)으로 감지한 사진을 모아 봅니다. 감지 근거 배지로 오탐을 거르고,
+  // 정리(이동)는 기존 /api/photos/bulk/delete(정리함 .photo_trash · reason='manual')를 그대로 씁니다 — 자동 삭제 없음.
+  const docsView = { filter: 'all', sort: 'taken_desc', counts: null, bytes: null };
+
+  function setDocsFilter(filter) {
+    if (docsView.filter === filter) return;
+    docsView.filter = filter;
+    reloadPhotos();
+  }
+
+  function onDocsSortChange(value) {
+    const sort = ['taken_desc', 'taken_asc', 'size_desc'].includes(value) ? value : 'taken_desc';
+    if (docsView.sort === sort) return;
+    docsView.sort = sort;
+    reloadPhotos();
+  }
+
+  function docsFormatBytes(n) {
+    n = Number(n) || 0;
+    if (n >= 1e9) return `${(n / 1e9).toFixed(2)}GB`;
+    if (n >= 1e6) return `${(n / 1e6).toFixed(1)}MB`;
+    if (n >= 1e3) return `${Math.round(n / 1e3)}KB`;
+    return `${n}B`;
+  }
+
+  function docsSortLabel() {
+    return docsView.sort === 'taken_asc' ? '오래된 촬영순' : docsView.sort === 'size_desc' ? '용량 큰 순' : '최신 촬영순';
+  }
+
+  function docsHeadHtml(d) {
+    const c = d.counts || {};
+    const bytes = d.bytes || {};
+    const tab = (filter, label) => `<button type="button" class="photo-mode${docsView.filter === filter ? ' active' : ''}" onclick="setDocsFilter('${filter}')">${label} ${Number(c[filter] || 0).toLocaleString()}</button>`;
+    const opt = (value, label) => `<option value="${value}"${docsView.sort === value ? ' selected' : ''}>${label}</option>`;
+    const curBytes = docsView.filter === 'all' ? bytes.all : bytes[docsView.filter];
+    return `<div class="photo-modes docs-modes">${tab('all', '전체')}${tab('screenshot', '📸 스크린샷')}${tab('document', '📄 문서')}
+        <span class="photo-sort-group"><select id="docsSort" onchange="onDocsSortChange(this.value)" title="정렬">
+          ${opt('taken_desc', '최신순')}${opt('taken_asc', '오래된순')}${opt('size_desc', '💾 용량 큰 순')}
+        </select></span>
+        <button type="button" id="docsTrashBtn" class="photo-cleanup-btn" onclick="docsTrashSelected()" disabled title="선택한 사진을 각 매체의 정리함(.photo_trash)으로 옮깁니다 (되돌릴 수 있음)">🗑 선택 항목 휴지통 이동</button>
+      </div>
+      <p class="photo-cleanup-note">📄 AI가 <b>스크린샷</b>·<b>문서</b>로 분류했거나 파일 이름·폴더 이름으로 감지한 사진 <b>${Number(c.all || 0).toLocaleString()}장</b> (${docsFormatBytes(bytes.all)})입니다.
+        사진마다 <b>AI: 스크린샷</b> · <b>AI: 문서</b> · <b>파일명: Screenshot</b> 같은 근거 배지를 보여 주니 오탐은 남기세요.
+        <b>메모·제목·좋아요·태그·인물 이름</b>이 붙은 사진은 ⚠ 보호 표시가 붙고 ‘전체 선택’에서 빠집니다.
+        정리는 휴지통(.photo_trash)으로 옮기며 🛠 사진 관리 → 🗑 휴지통에서 되돌릴 수 있습니다. 자동 삭제는 하지 않습니다.</p>
+      ${d.total ? `<p class="photo-cleanup-note docs-count">${docsView.filter === 'all' ? '전체' : docsView.filter === 'screenshot' ? '📸 스크린샷' : '📄 문서'} <b>${Number(d.total).toLocaleString()}장</b> (${docsFormatBytes(curBytes)})${c.both ? ` · 스크린샷·문서 둘 다 해당 ${Number(c.both).toLocaleString()}장` : ''} — ${docsSortLabel()}</p>`
+        : '<p style="color:var(--text-muted);">해당하는 사진이 없습니다.</p>'}`;
+  }
+
+  function docsCellHtml(item) {
+    const ev = Array.isArray(item.docs_evidence) ? item.docs_evidence : [];
+    const badges = ev.map((e) => `<span class="photo-doc-badge ${escapeHtml(e.kind || '')} ${escapeHtml(e.category || '')}" title="${escapeHtml(e.label || '')}">${escapeHtml(e.label || '')}</span>`).join('');
+    const safety = Array.isArray(item.docs_safety) ? item.docs_safety : [];
+    const warn = safety.length ? `<span class="photo-doc-warn" title="정리 전 꼭 확인하세요: ${escapeHtml(safety.join(' · '))}">⚠ ${escapeHtml(safety.join(' · '))}</span>` : '';
+    const extra = `<div class="photo-doc-ev">${badges}${warn}</div>`;
+    return photoCell(item, null, extra);
+  }
+
+  function docsSelectedCells() {
+    return [...document.querySelectorAll('#docsGrid .photo-cell[data-id]')]
+      .filter((c) => photoState.selected.has(Number(c.dataset.id)));
+  }
+
+  function updateDocsTrashBar() {
+    const btn = document.getElementById('docsTrashBtn');
+    if (!btn) return;
+    const cells = photoState.mode === 'docs' ? docsSelectedCells() : [];
+    const ids = cells.map((c) => Number(c.dataset.id));
+    const bytes = ids.reduce((sum, id) => sum + (Number((photoState.items[id] || {}).size_bytes) || 0), 0);
+    const prot = cells.filter((c) => c.querySelector && c.querySelector('.photo-doc-warn')).length;
+    btn.disabled = ids.length === 0;
+    btn.textContent = ids.length
+      ? `🗑 선택 항목 휴지통 이동 (${ids.length.toLocaleString()}장 · ${docsFormatBytes(bytes)}${prot ? ` · ⚠ 보호 ${prot}장` : ''})`
+      : '🗑 선택 항목 휴지통 이동';
+  }
+
+  async function docsTrashSelected() {
+    if (!(await ensurePhotoAdmin())) return;
+    const cells = docsSelectedCells();
+    const ids = cells.map((c) => Number(c.dataset.id));
+    if (!ids.length) { alert('휴지통으로 옮길 사진을 선택하세요.'); return; }
+    const bytes = ids.reduce((sum, id) => sum + (Number((photoState.items[id] || {}).size_bytes) || 0), 0);
+    const prot = cells.filter((c) => c.querySelector && c.querySelector('.photo-doc-warn')).length;
+    const warn = prot ? `\n⚠ 보호 표시(메모·제목·좋아요·태그·인물 이름)가 붙은 사진 ${prot}장이 포함되어 있습니다.` : '';
+    if (!confirm(`선택한 사진 ${ids.length.toLocaleString()}장 (${docsFormatBytes(bytes)})을 휴지통으로 옮길까요?\n\n각 매체의 정리함(.photo_trash)으로 옮기며 되돌릴 수 있습니다.${warn}\n🛠 사진 관리 → 🗑 휴지통에서 되돌리기`)) return;
+    let data;
+    try {
+      data = await postJson('/api/photos/bulk/delete', { ids });   // 기존 휴지통 이동 경로 (reason='manual')
+    } catch (e) {
+      const ed = e && e.data ? e.data : null;
+      if (ed && ed.code === 'source_missing') { await promptBulkAbsentPurge(ed.absent_photo_ids || [], ed.absent_file_ids || []); return; }
+      alert('❌ ' + (e && e.message ? e.message : e));
+      return;
+    }
+    alert(cleanupSummary(data));
+    closePhotoOverlays();
+    const gone = Array.isArray(data.deleted_photo_ids) ? data.deleted_photo_ids : ids.filter((id) => !(data.absent_photo_ids || []).includes(id));
+    if (gone.length) removePhotosFromView(gone);
+    clearPhotoSelection();
+    photoState.tags = null;
+    photoMissing.loaded = false;
+    if (photoState.mode === 'docs') reloadPhotos();   // 탭 숫자·목록 갱신
   }
 
   // ---- 🎞 연속 사진 GIF 단계별 마법사 (1 사진·대표 → 2 간격·미리보기 → 3 저장·정리 → 4 확인) ----

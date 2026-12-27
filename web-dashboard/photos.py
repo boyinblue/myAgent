@@ -60,6 +60,8 @@ _mount_lock = threading.Lock()
 _similar_cache = {}
 _same_pairs_cache = {}   # 그림이 같은지 비교해 볼 쌍 (열쇠는 _similar_cache 와 같음)
 _heic_count_cache = {}   # HEIC·JPG 짝 묶음 수 (비슷한 사진 정리 탭에 표시, 열쇠는 _similar_cache 와 같음)
+_docs_cleanup_cache = {"key": None, "at": 0.0, "value": None}   # 📄 스크린샷·문서 감지 후보 (열쇠: 가시성 조건 + 내용 서명)
+_docs_cleanup_lock = threading.Lock()
 # DB 연결 설정 — busy_timeout 60초: 스캔·AI 분석·얼굴 스캔이 쓰는 동안 잠김 error(500) 대신 잠깐 기다립니다.
 DB_BUSY_TIMEOUT_MS = 60000
 DB_LOCK_RETRIES = 3
@@ -1015,6 +1017,8 @@ def _invalidate_caches():
     _invalidate_facets()
     _invalidate_weight_cache()
     _invalidate_tags_cache()
+    with _docs_cleanup_lock:
+        _docs_cleanup_cache.update(key=None, at=0.0, value=None)   # 📄 스크린샷·문서 감지 후보 캐시도 비웁니다
     with _data_stamp_lock:
         _data_stamp_cache["value"] = None   # 다음 요청에서 내용 서명을 새로 셉니다
 
@@ -3820,6 +3824,222 @@ def api_photo_trash():
                FROM photo_trash WHERE ? = '' OR batch < ? GROUP BY batch ORDER BY batch DESC LIMIT 51""",
             (before, before)).fetchall()
         return jsonify({"batches": [dict(r) for r in rows[:50]], "next": rows[49]["batch"] if len(rows) > 50 else None})
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- 📄 스크린샷·문서 감지 정리 (관리자)
+# AI 분류(tools/photo_ai.py CATEGORIES 의 '스크린샷' · '문서', photo_tags.source='ai')가 붙은 사진과,
+# 파일 이름·폴더 이름(screenshot · 스크린샷 · 화면캡처 · 문서 · 계약서 · 영수증 …)으로 감지한 사진을 모읍니다.
+# 정리(이동)는 이 API 가 하지 않고 기존 /api/photos/bulk/delete(정리함 .photo_trash · reason='manual')를 그대로 씁니다.
+DOCS_CLEANUP_FILTERS = ("all", "screenshot", "document")
+DOCS_CLEANUP_SORTS = ("taken_desc", "taken_asc", "size_desc")
+DOCS_AI_KEYWORDS = {"screenshot": ("스크린샷",), "document": ("문서",)}
+DOCS_NAME_KEYWORDS = {
+    "screenshot": ("screenshot", "screen shot", "screen-shot", "screen_shot",
+                   "스크린샷", "스크린 샷", "화면캡처", "화면 캡처", "화면캡쳐", "화면 캡쳐"),
+    "document": ("문서", "document", "영수증", "계약서", "명세서", "확인서", "증명서", "진단서",
+                 "청구서", "고지서", "등본", "초본", "receipt", "invoice", "스캔", "scan"),
+}
+DOCS_CLEANUP_TTL = 60   # 초 — 후보 계산(파일 경로 LIKE 스캔)을 잠깐 재사용
+DOCS_MAX_PAGE = 200
+
+
+def _docs_find_keyword(text, kw):
+    """text 안에서 kw(대소문자 무시)를 찾아 원래 표기를 돌려줍니다. 없으면 None."""
+    low, k = str(text or "").lower(), kw.lower()
+    i = low.find(k)
+    return text[i:i + len(kw)] if i >= 0 else None
+
+
+def _docs_name_hits(rel_path):
+    """파일 경로에서 스크린샷·문서 감지 근거를 찾습니다 — 파일 이름을 먼저, 없으면 폴더 이름.
+    돌려주는 값: [{kind: 'filename'|'folder', category: 'screenshot'|'document', label, keyword}]"""
+    path = str(rel_path or "")
+    name = path.rsplit("/", 1)[-1]
+    folder = path[: -(len(name) + 1)] if "/" in path else ""
+    out = []
+    for cat, kws in DOCS_NAME_KEYWORDS.items():
+        for kw in kws:
+            hit = _docs_find_keyword(name, kw)
+            if hit:
+                out.append({"kind": "filename", "category": cat, "label": f"파일명: {hit}", "keyword": hit})
+                break
+            hit = _docs_find_keyword(folder, kw)
+            if hit:
+                out.append({"kind": "folder", "category": cat, "label": f"폴더: {hit}", "keyword": hit})
+                break
+    return out
+
+
+def _docs_cleanup_key(conn, cfg):
+    """후보 캐시 열쇠: 이번 요청의 가시성 조건(민감·숨김 보기 포함) + DB 내용 서명."""
+    return (_visibility_clause(), _data_stamp(conn, cfg.get("db_path") if cfg else None))
+
+
+def _docs_cleanup_data(conn, cfg):
+    """가시성 조건 안에서 스크린샷·문서 후보와 감지 근거를 계산합니다 (TTL 캐시).
+    돌려주는 값: {"items": [{id, taken_at, size_bytes, sha256, types, evidence}], "counts": {...}, "bytes": {...}}.
+    숨김·민감 사진 제외와 비관리자 허용 태그 제한은 _visibility_clause 와 같은 규칙을 조인으로 씁니다."""
+    key = _docs_cleanup_key(conn, cfg)
+    now = time.time()
+    with _docs_cleanup_lock:
+        hit = _docs_cleanup_cache
+        if hit["key"] == key and hit["at"] > now:
+            return hit["value"]
+    vis = _vis_join_clause("fl")
+    ev = {}   # photo_id -> 감지 근거 목록
+    # 1) AI 분류 태그 (photo_tags tag·sha256 인덱스 사용)
+    for cat, tags in DOCS_AI_KEYWORDS.items():
+        marks = ",".join("?" * len(tags))
+        rows = conn.execute(
+            f"""SELECT DISTINCT p.id AS id, t.tag AS tag
+                  FROM photo_tags t JOIN photos p ON p.sha256 = t.sha256
+                  LEFT JOIN photo_flags fl ON fl.sha256 = p.sha256
+                 WHERE t.source = 'ai' AND t.tag IN ({marks}) AND {vis}
+                   AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)""",
+            list(tags)).fetchall()
+        for r in rows:
+            ev.setdefault(r["id"], []).append(
+                {"kind": "ai", "category": cat, "label": f"AI: {r['tag']}", "keyword": r["tag"]})
+    # 2) 파일 이름·폴더 이름 감지 — 한 번만 LIKE 스캔하고, 근거 문구는 파이썬에서 만듭니다
+    all_kw = sorted({kw.lower() for kws in DOCS_NAME_KEYWORDS.values() for kw in kws})
+    like_sql = " OR ".join(["LOWER(f.rel_path) LIKE ?"] * len(all_kw))
+    rows = conn.execute(
+        f"""SELECT p.id AS id, f.rel_path AS rel_path
+              FROM photo_files f JOIN photos p ON p.id = f.photo_id
+              LEFT JOIN photo_flags fl ON fl.sha256 = p.sha256
+             WHERE f.missing = 0 AND {vis} AND ({like_sql})
+             ORDER BY p.id, f.id""",
+        [f"%{kw}%" for kw in all_kw]).fetchall()
+    for r in rows:
+        for h in _docs_name_hits(r["rel_path"]):
+            ev.setdefault(r["id"], []).append(h)
+    # 3) 후보 메타데이터 (사진별로 중복 근거는 한 번만)
+    items = []
+    for chunk in _chunks(list(ev)):
+        rows = conn.execute(
+            f"SELECT p.id, p.taken_at, p.size_bytes, p.sha256 FROM photos p WHERE p.id IN ({','.join('?' * len(chunk))})",
+            chunk).fetchall()
+        for r in rows:
+            seen, evidence = set(), []
+            for e in ev.get(r["id"], []):
+                sig = (e["kind"], e["category"], e["label"])
+                if sig in seen:
+                    continue
+                seen.add(sig)
+                evidence.append(e)
+            types = sorted({e["category"] for e in evidence})
+            items.append({"id": r["id"], "taken_at": r["taken_at"], "size_bytes": r["size_bytes"] or 0,
+                          "sha256": r["sha256"], "types": types, "evidence": evidence})
+    counts = {
+        "all": len(items),
+        "screenshot": sum(1 for it in items if "screenshot" in it["types"]),
+        "document": sum(1 for it in items if "document" in it["types"]),
+    }
+    counts["both"] = sum(1 for it in items if len(it["types"]) > 1)
+    sizes = {
+        "all": sum(it["size_bytes"] for it in items),
+        "screenshot": sum(it["size_bytes"] for it in items if "screenshot" in it["types"]),
+        "document": sum(it["size_bytes"] for it in items if "document" in it["types"]),
+    }
+    value = {"items": items, "counts": counts, "bytes": sizes}
+    with _docs_cleanup_lock:
+        _docs_cleanup_cache.update(key=key, at=now + DOCS_CLEANUP_TTL, value=value)
+    return value
+
+
+def _docs_safety_map(conn, rows):
+    """페이지에 담긴 사진들의 보호 표시 사유 — 메모·제목·좋아요·사용자 태그·수동 인물 이름.
+    이런 표시가 붙은 사진은 화면의 '전체 선택'에서 기본으로 빠지고 ⚠ 보호 배지가 붙습니다."""
+    if not rows:
+        return {}
+    by_sha = {r["sha256"]: r["id"] for r in rows}
+    shas = list(by_sha)
+    out = {pid: [] for pid in by_sha.values()}
+    marks = ",".join("?" * len(shas))
+    for r in conn.execute(
+            f"SELECT sha256, note, user_title, liked FROM photo_flags WHERE sha256 IN ({marks})", shas):
+        reasons = out[by_sha[r["sha256"]]]
+        if (r["note"] or "").strip():
+            reasons.append("메모")
+        if (r["user_title"] or "").strip():
+            reasons.append("제목")
+        if r["liked"]:
+            reasons.append("좋아요")
+    for sha, n in conn.execute(
+            f"SELECT sha256, COUNT(*) FROM photo_tags WHERE sha256 IN ({marks}) AND source = 'user' GROUP BY sha256", shas):
+        if n:
+            out[by_sha[sha]].append(f"태그 {n}")
+    try:   # 수동 얼굴 이름(인물 라벨링) — 무시·라벨링금지가 아닌 얼굴만
+        for sha, n in conn.execute(
+                f"""SELECT pf.sha256, COUNT(DISTINCT pf.person_id) FROM photo_faces pf
+                      JOIN people pe ON pe.id = pf.person_id
+                     WHERE pf.sha256 IN ({marks}) AND pf.person_id IS NOT NULL
+                       AND COALESCE(pf.ignored, 0) = 0 AND COALESCE(pe.no_label, 0) = 0
+                     GROUP BY pf.sha256""", shas):
+            if n:
+                out[by_sha[sha]].append(f"인물 이름 {n}")
+    except sqlite3.Error:
+        pass   # 예전 DB 에 photo_faces·people 이 없어도 나머지 보호 표시는 계속
+    return out
+
+
+@bp.route("/api/photos/cleanup/docs")
+def api_photo_cleanup_docs():
+    """📄 스크린샷·문서 감지 정리 (관리자) — AI 분류(스크린샷·문서)와 파일 이름·폴더 이름으로 감지한 사진 목록.
+    ?filter=all|screenshot|document &sort=taken_desc|taken_asc|size_desc &page= &per_page=
+    숨김·민감 사진은 기존 가시성 규칙(show_hidden=1 · show_sensitive=1)을 그대로 따릅니다.
+    사진마다 docs_types · docs_evidence(감지 근거 배지) · docs_safety(보호 사유) · docs_protected 를 담아 돌려줍니다.
+    정리(이동)는 이 API 가 아니라 기존 /api/photos/bulk/delete(정리함 · reason='manual')로 합니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    flt = request.args.get("filter") or "all"
+    if flt not in DOCS_CLEANUP_FILTERS:
+        return jsonify({"error": f"filter 는 {', '.join(DOCS_CLEANUP_FILTERS)} 중 하나입니다"}), 400
+    sort = request.args.get("sort") or "taken_desc"
+    if sort not in DOCS_CLEANUP_SORTS:
+        return jsonify({"error": f"sort 는 {', '.join(DOCS_CLEANUP_SORTS)} 중 하나입니다"}), 400
+    page = max(1, request.args.get("page", 1, type=int))
+    per_page = min(DOCS_MAX_PAGE, max(1, request.args.get("per_page", 60, type=int)))
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        data = _docs_cleanup_data(conn, cfg)
+        pool = data["items"] if flt == "all" else [it for it in data["items"] if flt in it["types"]]
+        if sort == "taken_asc":
+            pool = sorted(pool, key=lambda it: (it["taken_at"] is None, it["taken_at"] or "", it["id"]))
+        elif sort == "size_desc":
+            pool = sorted(pool, key=lambda it: (it["size_bytes"] or 0, it["id"]), reverse=True)
+        else:   # taken_desc (최신순) — 촬영일 없는 사진은 뒤로
+            pool = sorted(pool, key=lambda it: (it["taken_at"] is not None, it["taken_at"] or "", it["id"]),
+                          reverse=True)
+        total = len(pool)
+        page_items = pool[(page - 1) * per_page: page * per_page]
+        rows = []
+        if page_items:
+            ids = [it["id"] for it in page_items]
+            rows = conn.execute(f"{SUMMARY_SELECT} WHERE p.id IN ({','.join('?' * len(ids))})", ids).fetchall()
+            order = {it["id"]: i for i, it in enumerate(page_items)}
+            rows.sort(key=lambda r: order.get(r["id"], 0))
+        summaries = {s["id"]: s for s in _photo_summaries(conn, rows, _auth["is_admin"](), cfg=cfg)}
+        safety = _docs_safety_map(conn, rows)
+        out_items = []
+        for it in page_items:
+            s = summaries.get(it["id"])
+            if s is None:
+                continue
+            reasons = safety.get(it["id"], [])
+            s["docs_types"] = it["types"]
+            s["docs_evidence"] = it["evidence"]
+            s["docs_safety"] = reasons
+            s["docs_protected"] = bool(reasons)
+            out_items.append(s)
+        return jsonify({"items": out_items, "total": total, "page": page, "per_page": per_page,
+                        "has_more": page * per_page < total, "filter": flt, "sort": sort,
+                        "counts": data["counts"], "bytes": data["bytes"]})
     finally:
         conn.close()
 
