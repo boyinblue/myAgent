@@ -61,6 +61,19 @@ struct SettingsView: View {
                         Label("고급", systemImage: "wrench.and.screwdriver")
                     }
                 }
+
+                Section {
+                    NavigationLink { AppInfoView() } label: {
+                        HStack {
+                            Label("정보", systemImage: "info.circle")
+                            Spacer(minLength: 8)
+                            Text(AppVersion.display)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                    }
+                }
             }
             .navigationTitle("설정")
             .navigationBarTitleDisplayMode(.inline)
@@ -383,5 +396,98 @@ struct MaintenanceSettingsView: View {
         } else if !uploader.recordSyncStatus.isEmpty {
             Text(uploader.recordSyncStatus).font(.footnote).foregroundStyle(.secondary)
         }
+    }
+}
+
+/// 앱 번들(Info.plist)에서 읽는 버전 정보 — 새 IPA 를 설치하면 빌드마다 자동으로 바뀝니다.
+/// CI 는 CURRENT_PROJECT_VERSION 을 Actions 실행 번호로 넣으므로 빌드 번호 = `MyAgentPhotos-<번호>.ipa` 의 번호입니다.
+enum AppVersion {
+    /// 표시 이름 (myAgent 사진)
+    static var appName: String {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String)
+            ?? "myAgent 사진"
+    }
+
+    /// 버전 (CFBundleShortVersionString, 예: 1.0)
+    static var short: String {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "—"
+    }
+
+    /// 빌드 번호 (CFBundleVersion, 예: 42)
+    static var build: String {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "—"
+    }
+
+    /// 한눈에 보는 "1.0 (42)" 형식
+    static var display: String { "\(short) (\(build))" }
+
+    static var bundleId: String { Bundle.main.bundleIdentifier ?? "com.myagent.photos" }
+}
+
+/// 설정 › 정보: 앱 이름 · 버전 · 빌드 번호. 값은 모두 앱 번들(Info.plist)에서 읽습니다.
+struct AppInfoView: View {
+    @EnvironmentObject var settings: AppSettings
+
+    var body: some View {
+        Form {
+            Section {
+                VStack(spacing: 6) {
+                    Text(AppVersion.appName)
+                        .font(.title3.weight(.semibold))
+                    Text("버전 \(AppVersion.display)")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .textSelection(.enabled)
+                        .accessibilityLabel("버전 \(AppVersion.short), 빌드 \(AppVersion.build)")
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+            }
+
+            Section {
+                LabeledContent("앱 이름", value: AppVersion.appName)
+                LabeledContent("버전 (빌드)", value: AppVersion.display)
+                LabeledContent("버전", value: AppVersion.short)
+                LabeledContent("빌드 번호", value: AppVersion.build)
+            } header: {
+                Text("버전 정보")
+            } footer: {
+                Text("값은 앱 번들(Info.plist)에서 읽습니다. `MyAgentPhotos-<번호>.ipa` 의 번호가 빌드 번호입니다.")
+            }
+
+            Section {
+                LabeledContent("번들 ID") {
+                    Text(AppVersion.bundleId)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+                LabeledContent("집 LAN 주소") {
+                    Text(serverURLText)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+                if !settings.externalURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    LabeledContent("외부 주소") {
+                        Text(settings.externalURL)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                }
+            } header: {
+                Text("연결")
+            }
+        }
+        .navigationTitle("정보")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var serverURLText: String {
+        let text = settings.serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? "설정 안 함" : text
     }
 }

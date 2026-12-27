@@ -193,11 +193,21 @@ private struct AlbumPhotosView: View {
                 ScrollView {
                     LazyVGrid(columns: MediaCell.columns, spacing: 2) {
                         ForEach(Array(photos.enumerated()), id: \.element.id) { index, photo in
-                            ServerCell(photo: photo)
-                                .overlay { busyOverlay(photo) }
-                                .onTapGesture { viewer = ViewerStart(id: index) }
-                                .contextMenu { menu(photo: photo, index: index) }
-                                .onAppear { prefetch(index) }
+                            // 탭 = 크게 보기(Button), 길게 누르기 = 팝업 메뉴(.contextMenu).
+                            // .onTapGesture 를 같은 뷰에 겹치면 길게 누르기가 탭 제스처와 부딪혀 메뉴가 뜨지 않으므로
+                            // 탭은 Button 에 맡기고, 길게 누르기 판정 영역은 .interaction contentShape 로 잡습니다.
+                            Button {
+                                viewer = ViewerStart(id: index)
+                            } label: {
+                                ServerCell(photo: photo)
+                                    .overlay { busyOverlay(photo) }
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .contentShape(.interaction, Rectangle())
+                            .contentShape(.contextMenuPreview, Rectangle())
+                            .contextMenu { menu(photo: photo, index: index) }
+                            .onAppear { prefetch(index) }
                         }
                     }
                     if loading {
