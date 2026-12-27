@@ -16,6 +16,7 @@ import test_phone_cleanup as base
 import _login_helper as login
 import photo_albums
 import photo_index as pix
+from unittest import mock
 
 
 class AlbumTestCase(base.PhoneCleanupTest):
@@ -59,6 +60,11 @@ class AlbumTestCase(base.PhoneCleanupTest):
         resp = self.phone(f"/api/phone/deleted?device_id={device}")
         self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
         return {i["asset_id"]: (i["kept"], i["kept_asset_ids"]) for i in resp.get_json()["items"]}
+
+    def deleted_items(self, device=base.DEVICE):
+        resp = self.phone(f"/api/phone/deleted?device_id={device}")
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        return {i["asset_id"]: i for i in resp.get_json()["items"]}
 
 
 for _name in [n for n in dir(base.PhoneCleanupTest) if n.startswith("test_")]:
@@ -171,6 +177,239 @@ class AlbumsTest(AlbumTestCase):
         self.assertEqual(self.phone(f"/api/phone/photos/{self.new}/image", token="wrong-token-0123456789").status_code, 401)
         self.assertEqual(self.phone(f"/api/phone/photos/{self.new}/video").status_code, 404)   # 동영상이 아님
         self.assertEqual(self.phone(f"/api/photos/{self.new}/image?size=l").status_code, 401)  # 원래 경로는 그대로 막힘
+
+
+class KeptDownloadTest(AlbumTestCase):
+    """서버에서 정리한 사진 목록의 대표(kept) 사진 정보와 기기 토큰 원본 내려받기."""
+
+    def raw(self, pid, token=base.TOKEN):
+        return self.client.get(f"/api/phone/photos/{pid}/raw", headers=self.auth(token))
+
+    def test_kept_image_and_raw_download(self):
+        phone_keeper = self.sent("K")
+        self.trash(self.sent("on-phone"), phone_keeper)
+        items = self.deleted_items()
+        item = items["on-phone"]
+        self.assertEqual((item["kept"], item["kept_asset_ids"]), (True, ["K"]))
+        self.assertEqual(item["kept_photo_id"], phone_keeper)
+        self.assertEqual(item["kept_kind"], "image")
+        self.assertTrue(item["kept_filename"].endswith(".jpg"))
+        self.assertGreater(item["kept_size"], 0)
+        resp = self.raw(phone_keeper)
+        try:
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.mimetype, "image/jpeg")
+            self.assertEqual(resp.data[:2], b"\xff\xd8")   # 원본 파일 그대로
+        finally:
+            resp.close()
+        self.assertEqual(self.raw(phone_keeper, token=None).status_code, 401)
+        self.assertEqual(self.raw(phone_keeper, token="wrong-token-0123456789").status_code, 401)
+
+    def test_kept_gif_by_animation_and_extension(self):
+        # 연속 사진 GIF 마법사 결과(is_animated=1)
+        gif = self.sent("G")
+        self.run_sql("UPDATE photos SET is_animated = 1, format = 'GIF' WHERE id = ?", (gif,))
+        self.trash(self.sent("burst"), gif)
+        # 확장자가 .gif 인 원본
+        by_ext = self.add_photo("2026-12-19T10:00:00")
+        conn = self.db()
+        rel = conn.execute("SELECT rel_path FROM photo_files WHERE photo_id = ?", (by_ext,)).fetchone()[0]
+        conn.close()
+        new_rel = rel[:-4] + ".gif"
+        (self.root / rel).rename(self.root / new_rel)
+        self.run_sql("UPDATE photo_files SET rel_path = ?, file_name = ? WHERE photo_id = ?",
+                     (new_rel, new_rel.rsplit("/", 1)[-1], by_ext))
+        self.trash(self.sent("ext"), by_ext)
+        items = self.deleted_items()
+        self.assertEqual((items["burst"]["kept_photo_id"], items["burst"]["kept_kind"]), (gif, "gif"))
+        self.assertEqual((items["ext"]["kept_photo_id"], items["ext"]["kept_kind"]), (by_ext, "gif"))
+        self.assertTrue(items["ext"]["kept_filename"].endswith(".gif"))
+        resp = self.raw(by_ext)
+        try:
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.mimetype, "image/gif")
+        finally:
+            resp.close()
+
+    def test_invisible_keeper_is_not_offered(self):
+        sens = self.add_photo("2026-12-19T10:00:00")
+        self.run_sql("INSERT INTO photo_flags (sha256, sensitive) VALUES (?, 1)", (self.sha_of(sens),))
+        hid = self.add_photo("2026-12-19T10:00:00")
+        self.run_sql("INSERT INTO photo_flags (sha256, hidden) VALUES (?, 1)", (self.sha_of(hid),))
+        self.trash(self.sent("S"), sens)
+        self.trash(self.sent("H"), hid)
+        items = self.deleted_items()
+        for asset in ("S", "H"):
+            self.assertTrue(items[asset]["kept"])
+            self.assertIsNone(items[asset]["kept_photo_id"])
+            self.assertIsNone(items[asset]["kept_kind"])
+            self.assertIsNone(items[asset]["kept_filename"])
+            self.assertIsNone(items[asset]["kept_size"])
+        self.assertEqual(self.raw(sens).status_code, 404)
+        self.assertEqual(self.raw(hid).status_code, 404)
+
+    def test_no_kept_media_fields_are_null(self):
+        self.trash(self.sent("A"))
+        item = self.deleted_items()["A"]
+        self.assertFalse(item["kept"])
+        self.assertIsNone(item["kept_photo_id"])
+        self.assertIsNone(item["kept_kind"])
+
+    def test_keeper_chain_resolves_final_photo(self):
+        final = self.add_photo("2026-12-19T10:00:00")
+        middle = self.add_photo("2026-12-19T09:00:00")
+        self.trash(self.sent("A"), middle)   # A → middle
+        self.trash(middle, final)             # middle → final (middle 도 나중에 정리됨)
+        item = self.deleted_items()["A"]
+        self.assertTrue(item["kept"])
+        self.assertEqual(item["kept_photo_id"], final)
+        self.assertEqual(item["kept_kind"], "image")
+        resp = self.raw(final)
+        try:
+            self.assertEqual(resp.status_code, 200)
+        finally:
+            resp.close()
+
+
+class DateAlbumsTest(AlbumTestCase):
+    """날짜 앨범 집계 — SQL GROUP BY 결과가 예전 행 루프와 한 글자도 다르지 않은지 경계 사례까지 확인."""
+
+    def flag(self, pid, **cols):
+        sets = ", ".join(f"{k} = excluded.{k}" for k in cols)
+        self.run_sql(f"INSERT INTO photo_flags (sha256, {', '.join(cols)}) VALUES (?, {', '.join('?' * len(cols))}) "
+                     f"ON CONFLICT(sha256) DO UPDATE SET {sets}", (self.sha_of(pid), *cols.values()))
+
+    def tag(self, pid, tag):
+        self.run_sql("INSERT INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'user')", (self.sha_of(pid), tag))
+
+    def albums_json(self, query=""):
+        photo_albums._cache.clear()
+        base.photos._data_stamp_cache.update(path=None, at=0.0, value=None)
+        resp = self.client.get("/api/photos/albums" + query)
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        return resp.get_json()
+
+    def date_albums(self):
+        conn = self.db()
+        try:
+            return photo_albums._date_albums(conn)
+        finally:
+            conn.close()
+
+    def reference(self):
+        """예전 구현(77,000행 파이썬 루프) 그대로 — 새 SQL 집계와 달라선 안 됩니다."""
+        conn = self.db()
+        try:
+            rows = conn.execute(
+                f"""SELECT substr(p.taken_at, 1, 7) AS month, p.id, COALESCE(fl.liked, 0) AS liked
+                    FROM photos p LEFT JOIN photo_flags fl ON fl.sha256 = p.sha256
+                    WHERE p.taken_at IS NOT NULL AND {base.photos._vis_join_clause('fl')} AND {base.photos.LIVE_FILE_SQL}
+                    ORDER BY p.taken_at DESC, p.id DESC""").fetchall()
+        finally:
+            conn.close()
+        years, months = {}, {}
+        for r in rows:
+            for albums, key in ((years, r["month"][:4]), (months, r["month"])):
+                a = albums.setdefault(key, {"key": key, "title": key.replace("-", "."), "count": 0, "cover": r["id"], "liked": 0})
+                a["count"] += 1
+                if r["liked"] and not a["liked"]:
+                    a.update(cover=r["id"], liked=1)
+        return tuple([{k: v for k, v in a.items() if k != "liked"} for a in albums.values()] for albums in (years, months))
+
+    def build(self):
+        f = {}
+        f["y2023"] = self.add_photo("2023-01-05T10:00:00")
+        self.flag(f["y2023"], hidden=1)
+        f["m05a"] = self.add_photo("2024-05-01T10:00:00")
+        f["m05b"] = self.add_photo("2024-05-10T10:00:00")
+        f["m05c"] = self.add_photo("2024-05-20T10:00:00")
+        self.flag(f["m05c"], hidden=1)
+        f["m06d"] = self.add_photo("2024-06-01T10:00:00")
+        self.flag(f["m06d"], liked=1)
+        f["m06e"] = self.add_photo("2024-06-15T10:00:00")
+        f["m06f"] = self.add_photo("2024-06-15T10:00:00")
+        self.flag(f["m06f"], liked=1)
+        f["m06g"] = self.add_photo("2024-06-20T10:00:00")
+        f["m07h"] = self.add_photo("2024-07-01T10:00:00")
+        f["m07j"] = self.add_photo("2024-07-08T10:00:00")
+        f["m07i"] = self.add_photo("2024-07-15T10:00:00")
+        self.flag(f["m07i"], sensitive=1)
+        f["m08"] = self.add_photo("2024-08-01T10:00:00")
+        self.run_sql("UPDATE photo_files SET missing = 1 WHERE photo_id = ?", (f["m08"],))
+        f["m01k"] = self.add_photo("2025-01-10T10:00:00")
+        self.flag(f["m01k"], liked=1)
+        f["m01l"] = self.add_photo("2025-01-12T10:00:00")
+        f["m02a"] = self.add_photo("2025-02-03T10:00:00")
+        f["m02b"] = self.add_photo("2025-02-04T10:00:00")
+        f["y26m03"] = self.add_photo("2026-03-01T10:00:00")
+        self.flag(f["y26m03"], liked=1)
+        f["y26m04a"] = self.add_photo("2026-04-02T10:00:00")
+        f["y26m04b"] = self.add_photo("2026-04-02T10:00:00")
+        f["none"] = self.add_photo(None)
+        return f
+
+    def test_sql_matches_row_loop_and_covers(self):
+        f = self.build()
+        self.assertEqual(self.date_albums(), self.reference())
+        months = self.date_albums()[1]
+        self.assertEqual([(a["key"], a["count"], a["cover"]) for a in months], [
+            ("2026-04", 2, f["y26m04b"]),   # 같은 촬영시각은 더 큰 id
+            ("2026-03", 1, f["y26m03"]),
+            ("2025-02", 2, f["m02b"]),
+            ("2025-01", 2, f["m01k"]),       # 좋아요가 최근 촬영보다 우선
+            ("2024-07", 2, f["m07j"]),       # 민감 사진 제외
+            ("2024-06", 4, f["m06f"]),       # 좋아요 중 가장 최근 (같은 시각이면 더 큰 id)
+            ("2024-05", 2, f["m05b"]),       # 숨김 사진 제외
+        ])
+        years = self.date_albums()[0]
+        self.assertEqual([(a["key"], a["count"], a["cover"]) for a in years], [
+            ("2026", 3, f["y26m03"]),   # 연도 표지는 그 해의 가장 최근 좋아요 사진 (최근 달 2026-04 에 없어도)
+            ("2025", 4, f["m01k"]),
+            ("2024", 8, f["m06f"]),
+        ])
+
+    def test_admin_show_hidden_and_sensitive(self):
+        f = self.build()
+        self.admin()
+        data = self.albums_json("?show_hidden=1&show_sensitive=1")
+        self.assertEqual([(a["key"], a["count"], a["cover"]) for a in data["months"]], [
+            ("2026-04", 2, f["y26m04b"]),
+            ("2026-03", 1, f["y26m03"]),
+            ("2025-02", 2, f["m02b"]),
+            ("2025-01", 2, f["m01k"]),
+            ("2024-07", 3, f["m07i"]),
+            ("2024-06", 4, f["m06f"]),
+            ("2024-05", 3, f["m05c"]),
+            ("2023-01", 1, f["y2023"]),
+        ])
+        self.assertEqual([(a["key"], a["count"], a["cover"]) for a in data["years"]], [
+            ("2026", 3, f["y26m03"]), ("2025", 4, f["m01k"]), ("2024", 10, f["m06f"]), ("2023", 1, f["y2023"]),
+        ])
+        # 기본 보기(숨김·민감 제외)로 돌아오면 다시 빠집니다
+        login.logout(self.client)
+        login.login_viewer(self.client)
+        data = self.albums_json()
+        self.assertNotIn("2023-01", [a["key"] for a in data["months"]])
+        self.assertEqual([(a["key"], a["count"]) for a in data["months"]][-1], ("2024-05", 2))
+
+    def test_allowed_tags_restrict_date_albums(self):
+        f = self.build()
+        self.tag(f["m05a"], "선우")
+        self.tag(f["m05b"], "선우")
+        self.tag(f["m06f"], "가족")
+        self.tag(f["m06g"], "선우")
+        with base.dashboard_app.app.test_request_context("/api/photos/albums"), \
+                mock.patch.dict(base.photos._auth, {"allowed_tags": lambda: ["선우"]}):
+            conn = self.db()
+            try:
+                got = photo_albums._date_albums(conn)
+                ref = self.reference()
+            finally:
+                conn.close()
+        self.assertEqual(got, ref)
+        self.assertEqual([(a["key"], a["count"], a["cover"]) for a in got[1]],
+                         [("2024-06", 1, f["m06g"]), ("2024-05", 2, f["m05b"])])
+        self.assertEqual([(a["key"], a["count"], a["cover"]) for a in got[0]], [("2024", 3, f["m06g"])])
 
 
 del AlbumTestCase

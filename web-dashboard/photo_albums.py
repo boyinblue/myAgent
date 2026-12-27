@@ -7,8 +7,8 @@
 
 대시보드 (로그인):  GET /api/photos/albums · POST /api/photos/albums · DELETE /api/photos/albums/<id> (변경은 관리자)
 아이폰 앱 (Bearer 기기 토큰, 비관리자 기준이라 민감·숨김 사진은 나오지 않음):
-  GET /api/phone/albums · GET /api/phone/albums/photos · GET /api/phone/photos/<id>/image · …/video
-  GET /api/phone/deleted — 이 기기가 올린 사진 중 서버에서 정리(삭제)한 것
+  GET /api/phone/albums · GET /api/phone/albums/photos · GET /api/phone/photos/<id>/image · …/video · …/raw
+  GET /api/phone/deleted — 이 기기가 올린 사진 중 서버에서 정리(삭제)한 것 (대신 남긴 대표 사진 정보 포함)
 """
 
 import json
@@ -92,20 +92,51 @@ def _summary(conn, where="1", params=()):
 
 
 def _date_albums(conn):
-    """촬영일로 묶은 (연도별, 월별) 앨범. 최신 순, 표지는 좋아요 → 최근 촬영."""
-    rows = conn.execute(
-        f"""SELECT substr(p.taken_at, 1, 7) AS month, p.id, COALESCE(fl.liked, 0) AS liked
-            FROM photos p LEFT JOIN photo_flags fl ON fl.sha256 = p.sha256
-            WHERE p.taken_at IS NOT NULL AND {photos._vis_join_clause('fl')} AND {photos.LIVE_FILE_SQL}
-            ORDER BY p.taken_at DESC, p.id DESC""").fetchall()
-    years, months = {}, {}
-    for r in rows:
-        for albums, key in ((years, r["month"][:4]), (months, r["month"])):
-            a = albums.setdefault(key, {"key": key, "title": key.replace("-", "."), "count": 0, "cover": r["id"], "liked": 0})
-            a["count"] += 1
-            if r["liked"] and not a["liked"]:
-                a.update(cover=r["id"], liked=1)
-    return tuple([{k: v for k, v in a.items() if k != "liked"} for a in albums.values()] for albums in (years, months))
+    """촬영일로 묶은 (연도별, 월별) 앨범. 최신 순, 표지는 좋아요 → 최근 촬영.
+
+    예전에는 사진 77,000여 행을 파이썬으로 모두 받아 루프를 돌았는데(0.5초 안팎),
+    이제는 SQL 이 달마다 한 줄(운영 DB 280줄 안팎)로 집계해 돌려줍니다.
+    - 달별 건수·최신 촬영일: GROUP BY 한 번 (photo_flags 는 커버링 인덱스로 조인)
+    - 달별 표지(최근 촬영): idx_photos_taken 범위를 거꾸로 훑어 처음 보이는 사진 1장
+    - 좋아요 표지: 좋아요가 붙은 소수만 photo_flags → photos 로 훑어 달별로 가장 최근 1장
+    결과의 순서·건수·표지는 예전 루프와 같습니다.
+    """
+    vis, live = photos._vis_join_clause("fl"), photos.LIVE_FILE_SQL
+    cover_vis = photos._vis_join_clause("fl2")   # 안쪽 조회도 같은 가시성 규칙 (p 별칭이 안쪽 photos 를 가리키도록 그대로 p 를 씁니다)
+    # 숨김·민감 사진을 모두 함께 보는 관리자(조건 없음)면 photo_flags 조인을 건너뛰어 taken_at 인덱스만으로 셉니다
+    flags_join = "" if vis == "1=1" else "LEFT JOIN photo_flags fl INDEXED BY idx_photo_flags_cov ON fl.sha256 = p.sha256"
+    cover_join = "" if cover_vis == "1=1" else "LEFT JOIN photo_flags fl2 ON fl2.sha256 = p.sha256"
+    months = {}
+    for r in conn.execute(
+            f"""SELECT m.month, m.count, m.latest,
+                       (SELECT p.id FROM photos p {cover_join}
+                         WHERE p.taken_at >= m.month AND p.taken_at < m.month || '~'
+                           AND substr(p.taken_at, 1, 7) = m.month AND {cover_vis} AND {live}
+                         ORDER BY p.taken_at DESC, p.id DESC LIMIT 1) AS cover
+                  FROM (SELECT substr(p.taken_at, 1, 7) AS month, COUNT(*) AS count, MAX(p.taken_at) AS latest
+                          FROM photos p {flags_join}
+                         WHERE p.taken_at IS NOT NULL AND {vis} AND {live}
+                         GROUP BY substr(p.taken_at, 1, 7)) m
+                 ORDER BY m.latest DESC"""):
+        months[r["month"]] = {"key": r["month"], "title": r["month"].replace("-", "."),
+                              "count": r["count"], "cover": r["cover"], "liked_at": None}
+    # 좋아요 표지가 있는 달은 좋아요 사진 중 가장 최근 것으로 표지를 바꿉니다 (연도 표지에도 쓰도록 촬영일을 기억)
+    for r in conn.execute(
+            f"""SELECT substr(p.taken_at, 1, 7) AS month, p.id, p.taken_at
+                  FROM photo_flags fl CROSS JOIN photos p ON p.sha256 = fl.sha256
+                 WHERE COALESCE(fl.liked, 0) <> 0 AND p.taken_at IS NOT NULL AND {vis} AND {live}
+                 ORDER BY p.taken_at DESC, p.id DESC"""):
+        a = months.get(r["month"])
+        if a is not None and a["liked_at"] is None:
+            a["cover"], a["liked_at"] = r["id"], r["taken_at"]
+    years = {}
+    for a in months.values():
+        year = a["key"][:4]
+        y = years.setdefault(year, {"key": year, "title": year, "count": 0, "cover": a["cover"], "liked_at": None})
+        y["count"] += a["count"]
+        if a["liked_at"] is not None and (y["liked_at"] is None or a["liked_at"] > y["liked_at"]):
+            y["cover"], y["liked_at"] = a["cover"], a["liked_at"]
+    return tuple([{k: v for k, v in a.items() if k != "liked_at"} for a in albums.values()] for albums in (years, months))
 
 
 def _albums(conn, cfg):
@@ -263,15 +294,29 @@ def api_phone_photo_video(photo_id):
     return photos._compat_status(row["sha256"], src, row["duration"]), 202
 
 
+@bp.route("/api/phone/photos/<int:photo_id>/raw")
+def api_phone_photo_raw(photo_id):
+    """기기 토큰으로 사진 원본 파일을 내려받습니다 (GIF 는 움직이는 원본 그대로 · 동영상도 원본).
+    서버에서 정리하며 대신 남긴 대표 사진을 아이폰 보관함에 저장할 때 씁니다.
+    볼 수 없는 사진(민감·숨김·허용 태그 밖)은 404, 원본이 있는 매체가 꺼져 있으면 404 입니다."""
+    denied = _device_denied()
+    if denied:
+        return denied
+    return photos.api_photo_download(photo_id)
+
+
 # ---------------------------------------------------------------- 아이폰 앱: 서버에서 정리한 사진
 
 @bp.route("/api/phone/deleted")
 def api_phone_deleted():
     """이 기기가 올린 사진 중 서버에서 정리(삭제)한 것. ?device_id=…  서버는 알려 주기만 하고 지우지 않습니다.
 
-    items: [{asset_id, kept, kept_asset_ids}]
+    items: [{asset_id, kept, kept_asset_ids, kept_photo_id, kept_kind, kept_filename, kept_size}]
       kept=false — 서버에 남은 사진이 없습니다 (직접 지운 사진).
       kept=true  — 비슷한 사진·HEIC 짝 등 대신 남긴 사진이 서버에 있습니다. kept_asset_ids 는 남긴 사진의 이 기기 asset 입니다.
+      kept_photo_id — 서버에 살아 있는 대표(남긴) 사진의 photos.id. 아이폰이 GET /api/phone/photos/<id>/raw 로 원본을 받아
+                      보관함에 저장할 수 있습니다. 지금 이 기기가 볼 수 없는 사진(민감·숨김 등)이거나 파일이 살아 있지 않으면 null.
+      kept_kind — "gif" · "video" · "image" (kept_photo_id 가 없으면 null), kept_filename·kept_size 는 내려받기 표시용.
     넣지 않는 것: 살아 있는 파일이 하나라도 있는 사진, 휴지통에서 되돌린 사진, 같은 내용의 사본만 정리한 사진
     (남긴 사본이 디스크에서 안 보이는 것은 지운 것이 아닐 수 있음), 휴지통 기록 없이 사라진 사진."""
     if not phone_upload._authorized():
@@ -294,40 +339,69 @@ def api_phone_deleted():
             keepers.setdefault(r["sha256"], set()).add((r["kept_photo_id"], r["kept_photo_id"] == r["photo_id"]))
         items = []
         for sha, found in keepers.items():
-            others = [pid for pid, same in found if pid is None or not same]
+            others = sorted((pid for pid, same in found if pid is None or not same), key=lambda pid: (pid is None, pid or 0))
             if not others:
                 continue   # 같은 내용의 사본만 정리한 사진
-            kept, kept_assets = False, set()
+            kept, kept_assets, media = False, set(), None
             for pid in others:
-                state, keeper_sha = _keeper_state(conn, pid, sha)
+                state, keeper_sha, keeper_id = _keeper_state(conn, pid, sha)
                 if state == "gone":
                     continue
                 kept = True
                 if keeper_sha:
                     kept_assets |= {r[0] for r in conn.execute(
                         "SELECT asset_id FROM phone_uploads WHERE device_id = ? AND sha256 = ?", (device_id, keeper_sha))}
-            items += [{"asset_id": a, "kept": kept, "kept_asset_ids": sorted(kept_assets)} for a in sorted(assets_by_sha[sha])]
+                    if media is None:
+                        media = _kept_media(conn, keeper_id)
+            info = media or {"kept_photo_id": None, "kept_kind": None, "kept_filename": None, "kept_size": None}
+            items += [{"asset_id": a, "kept": kept, "kept_asset_ids": sorted(kept_assets), **info}
+                      for a in sorted(assets_by_sha[sha])]
         return jsonify({"items": items, "total": len(items)})
     finally:
         conn.close()
 
 
+def _kept_media(conn, photo_id):
+    """서버에 남은 대표 사진 — 아이폰이 원본을 내려받을 정보. 지금 이 기기가 볼 수 없거나(민감·숨김 등)
+    살아 있는 파일(missing=0)이 없으면 None."""
+    row = conn.execute(
+        f"""SELECT p.id, p.is_animated, p.media_type, p.size_bytes,
+                   f.file_name, f.rel_path, f.size_bytes AS file_size
+              FROM photos p
+              LEFT JOIN photo_flags fl ON fl.sha256 = p.sha256
+              LEFT JOIN photo_files f ON f.photo_id = p.id AND f.missing = 0
+             WHERE p.id = ? AND {photos._vis_join_clause('fl')}
+             ORDER BY f.id LIMIT 1""", (photo_id,)).fetchone()
+    if row is None or (row["file_name"] is None and row["rel_path"] is None):
+        return None   # 볼 수 없거나 살아 있는 파일이 없음
+    name = row["file_name"] or (row["rel_path"] or "").rsplit("/", 1)[-1] or f"photo_{row['id']}"
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    if row["is_animated"] or ext == "gif":
+        kind = "gif"
+    elif (row["media_type"] or "image") == "video":
+        kind = "video"
+    else:
+        kind = "image"
+    return {"kept_photo_id": row["id"], "kept_kind": kind, "kept_filename": name,
+            "kept_size": row["file_size"] if row["file_size"] is not None else row["size_bytes"]}
+
+
 def _keeper_state(conn, photo_id, origin_sha):
-    """대신 남긴 사진을 따라갑니다. ("live", sha) 서버에 있음 · ("gone", None) 그것도 지움 · ("unknown", None) 알 수 없음."""
+    """대신 남긴 사진을 따라갑니다. ("live", sha, photo_id) 서버에 있음 · ("gone", None, None) 그것도 지움 · ("unknown", None, None) 알 수 없음."""
     seen = set()
     for _ in range(KEEPER_HOPS):
         if photo_id is None:
-            return "gone", None
+            return "gone", None, None
         if photo_id in seen:
-            return "unknown", None
+            return "unknown", None, None
         seen.add(photo_id)
         row = conn.execute("SELECT sha256 FROM photos WHERE id = ?", (photo_id,)).fetchone()
         if row and row["sha256"] != origin_sha and phone_upload._sha_is_live(conn, row["sha256"]):
-            return "live", row["sha256"]
+            return "live", row["sha256"], photo_id
         nexts = [r[0] for r in conn.execute(
             """SELECT DISTINCT kept_photo_id FROM photo_trash WHERE photo_id = ? AND restored_at IS NULL
                AND (kept_photo_id IS NULL OR kept_photo_id != photo_id)""", (photo_id,))]
         if not nexts:
-            return "unknown", None   # 지운 기록이 없는데 파일이 안 보임 — 지운 것으로 단정하지 않습니다
+            return "unknown", None, None   # 지운 기록이 없는데 파일이 안 보임 — 지운 것으로 단정하지 않습니다
         photo_id = next((n for n in nexts if n is not None), None)
-    return "unknown", None
+    return "unknown", None, None
