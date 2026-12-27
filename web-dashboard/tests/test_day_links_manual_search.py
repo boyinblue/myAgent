@@ -317,6 +317,42 @@ class ManualSearchApiTest(_ManualSearchFixture):
         self.assertEqual(self.call("get", f"/api/day-links/search?q=&day={DAY}").status_code, 400)
         self.assertEqual(self.call("get", "/api/day-links/search?q=제주&day=bad").status_code, 400)
 
+    def test_naver_url_search_and_fetch(self):
+        url = "https://blog.naver.com/someone/224532608012"
+        # 본문에 그 주소를 인용한 다른 글은 '그 글'로 잡히면 안 됩니다
+        self.add_post2(30, "인용한 글", "https://blog.naver.com/someone/224000000001")
+        self.add_body("https://blog.naver.com/someone/224000000001", f"지난 글 {url}")
+        forms = (url, "m.blog.naver.com/someone/224532608012", url + "?trackingCode=blog_x&a=1",
+                 "https://blog.naver.com/PostView.naver?blogId=someone&logNo=224532608012")
+        for bad in ("제주", "https://blog.naver.com/someone", "https://evil.com/someone/224532608012",
+                    "https://blog.naver.com.evil.com/someone/224532608012", None):
+            self.assertEqual(pdl.naver_post_url(bad), "")
+
+        def search(q):
+            return self.call("get", "/api/day-links/search", query_string={"q": q, "day": DAY}).get_json()
+
+        with mock.patch.object(day_links.crawl_runner, "start_crawl", return_value=(True, "ok")) as start, \
+                mock.patch.object(day_links.crawl_runner, "last_run", return_value={"finished_at": "T0"}):
+            self.login(False)
+            self.assertEqual(self.call("post", "/api/day-links/fetch", json={"url": url}).status_code, 403)
+            self.login(True)
+            self.assertEqual(self.call("post", "/api/day-links/fetch", json={"url": "https://evil.com/a/224532608012"}).status_code, 400)
+            start.assert_not_called()
+            for q in forms:
+                data = search(q)
+                self.assertEqual((data["items"], data["fetch_url"]), ([], url), q)
+            resp = self.call("post", "/api/day-links/fetch", json={"url": forms[1]})
+            self.assertEqual(resp.get_json(), {"success": True, "url": url, "last_finished_at": "T0"})
+            start.assert_called_once_with(url, ["--no-follow"])
+            start.return_value = (False, "이미 크롤링이 실행 중입니다.")
+            self.assertEqual(self.call("post", "/api/day-links/fetch", json={"url": url}).status_code, 409)
+        self.assertEqual(search("제주")["fetch_url"], "")
+        # 수집된 뒤에는 어떤 형태의 주소로도 그 글 하나만 나옵니다
+        self.add_post2(31, "새 글", url)
+        for q in forms:
+            data = search(q)
+            self.assertEqual(([it["post_id"] for it in data["items"]], data["fetch_url"]), ([31], ""), q)
+
     def test_manual_add_endpoint_flow_and_permissions(self):
         # 일반 사용자 POST → 403
         self.login(False)
@@ -403,6 +439,7 @@ class ManualSearchTemplateTest(unittest.TestCase):
         for needle in (
             "function resetDayLinkSearch()", "function toggleDayLinkSearch()", "function dayLinkSearchItemHtml(item)",
             "async function searchDayLinkPosts()", "async function addManualDayLink(postId, btn)",
+            "async function fetchAndAddDayLink(btn)", "adminSend('/api/day-links/fetch'",
             "function setDayLinkSearchRowLinked(postId, linked)", "function syncDayLinkBadgeState(day, has)",
             "fetch(`/api/day-links/search?${params}`)", "adminSend('/api/day-links/manual'",
             "day-link-search-add", "day-link-search-linked", "연결됨", "결과가 없습니다",

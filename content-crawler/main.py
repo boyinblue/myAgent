@@ -952,6 +952,11 @@ def main():
         help="단건 URL만 아카이브 처리 (플랫폼 자동 판별)",
     )
     parser.add_argument(
+        "--no-follow",
+        action="store_true",
+        help="--url 처리 때 본문 속 내부 링크를 따라가지 않고 그 글 하나만 저장",
+    )
+    parser.add_argument(
         "--url-list",
         action="append",
         help="한 줄에 URL 하나인 네이버 블로그 URL 목록 파일을 아카이브 (여러 번 지정 가능)",
@@ -1106,7 +1111,7 @@ def main():
 
             follow_internal_links = bool(
                 blog_info.get("follow_internal_links", False)
-            )
+            ) and not args.no_follow
 
             if follow_internal_links:
                 crawler = NaverBlogCrawler(

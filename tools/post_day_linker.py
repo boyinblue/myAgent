@@ -38,7 +38,7 @@ import sys
 from collections import Counter, defaultdict
 from datetime import date, datetime, timezone
 from pathlib import Path
-from urllib.parse import quote, urlparse
+from urllib.parse import parse_qs, quote, urlparse, urlsplit
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _TOOLS_DIR = PROJECT_ROOT / "tools"
@@ -1110,6 +1110,32 @@ def _like_escape(value):
     return str(value).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def naver_post_url(text):
+    """검색어가 네이버 블로그 글 주소면 DB에 저장되는 형태(https://blog.naver.com/<아이디>/<글번호>)로, 아니면 ''.
+
+    모바일(m.) 주소, PostView 주소, ?뒤 추적 값이 붙은 공유 주소, https:// 없는 주소를 모두 받습니다.
+    """
+    value = str(text or "").strip()
+    if not value or re.search(r"\s", value):
+        return ""
+    if not re.match(r"https?://", value, re.I):
+        value = "https://" + value
+    try:
+        parts = urlsplit(value)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return ""
+    if host not in ("blog.naver.com", "m.blog.naver.com"):
+        return ""
+    path = [p for p in parts.path.split("/") if p]
+    if path and path[0].lower() in ("postview.naver", "postview.nhn"):
+        params = parse_qs(parts.query)
+        path = [(params.get("blogId") or [""])[0], (params.get("logNo") or [""])[0]]
+    if len(path) < 2 or not re.fullmatch(r"[A-Za-z0-9_-]+", path[0]) or not re.fullmatch(r"[0-9]{6,20}", path[1]):
+        return ""
+    return f"https://blog.naver.com/{path[0]}/{path[1]}"
+
+
 def _search_tokens(query, max_tokens=6):
     """검색어를 공백 기준 토큰으로 나눕니다. 비어 있으면 [] ."""
     tokens = []
@@ -1168,6 +1194,7 @@ def search_archive_posts(archive_db, photo_db, query, day, limit=25):
     """키워드로 archive_index.db 의 블로그 글·컨텐츠를 찾아, 그 날짜에 이미 연결됐는지 표시합니다.
 
     - 제목·키워드·태그·URL·설명(comment)·본문(post_bodies) 안에서 공백으로 나눈 모든 단어를 찾습니다 (AND).
+    - 네이버 블로그 글 주소를 넣으면 그 글만 찾습니다 (본문에 그 주소를 인용한 다른 글은 제외).
     - 숨김(is_hidden=1) 글과 제목 없는 글은 제외합니다. archive_index.db 는 읽기 전용입니다.
     - 모든 값은 SQLite 파라미터 바인딩으로 넘기고, 반환 필드는 화면 표시용 값만 고릅니다.
     """
@@ -1196,7 +1223,11 @@ def search_archive_posts(archive_db, photo_db, query, day, limit=25):
         fields = [name for name in ("title", "keywords", "tags", "comment", "media_name") if name in cols]
         where = []
         params = []
-        for token in tokens:
+        exact_url = naver_post_url(query) if "url" in cols else ""
+        if exact_url:
+            where.append("p.url = ?")
+            params.append(exact_url)
+        for token in ([] if exact_url else tokens):
             like = f"%{_like_escape(token)}%"
             ors = []
             for name in fields:

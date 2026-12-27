@@ -3839,7 +3839,7 @@
         {% if is_admin_user %}
         <div class="day-link-search" id="dayLinkSearchPanel" style="display:none;">
           <div class="day-link-search-row">
-            <input type="search" id="dayLinkQuery" placeholder="키워드로 블로그 글·컨텐츠 검색" autocomplete="off" onkeydown="if(event.key==='Enter'){event.preventDefault(); searchDayLinkPosts();}">
+            <input type="search" id="dayLinkQuery" placeholder="키워드 또는 네이버 블로그 글 주소" autocomplete="off" onkeydown="if(event.key==='Enter'){event.preventDefault(); searchDayLinkPosts();}">
             <button type="button" class="day-btn" id="dayLinkSearchBtn" onclick="searchDayLinkPosts()">🔍 검색</button>
           </div>
           <div class="day-link-search-results" id="dayLinkSearchResults"></div>
@@ -8588,13 +8588,58 @@
       if (data.error) throw new Error(data.error);
       const items = Array.isArray(data.items) ? data.items : [];
       if (!items.length) {
-        box.innerHTML = '<p class="day-note-empty">검색 결과가 없습니다.</p>';
+        box.innerHTML = data.fetch_url
+          ? `<p class="day-note-empty">아직 수집되지 않은 글입니다. <button type="button" class="day-link-search-add day-btn" data-url="${escapeHtml(data.fetch_url)}" onclick="fetchAndAddDayLink(this)">가져와서 추가</button></p>`
+          : '<p class="day-note-empty">검색 결과가 없습니다.</p>';
         return;
       }
       box.innerHTML = items.map(dayLinkSearchItemHtml).join('');
     } catch (e) {
       if (seq !== dayLinkSearchSeq || dayState.date !== date) return;
       box.innerHTML = `<p style="color:var(--danger);">검색하지 못했습니다: ${escapeHtml(e && e.message ? e.message : e)}</p>`;
+    }
+  }
+
+  // 아직 수집되지 않은 네이버 글: 그 글만 수집을 시작하고, DB에 들어오면 이 날에 연결합니다
+  async function fetchAndAddDayLink(btn) {
+    const date = dayState.date;
+    const url = btn.dataset.url;
+    const box = document.getElementById('dayLinkSearchResults');
+    if (!(await ensureAdmin('글을 가져오려면 관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요.'))) return;
+    const seq = ++dayLinkSearchSeq;
+    const stale = () => seq !== dayLinkSearchSeq || dayState.date !== date;
+    btn.disabled = true;
+    btn.textContent = '가져오는 중…';
+    try {
+      const { resp, data } = await adminSend('/api/day-links/fetch', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }),
+      }, '글을 가져오려면 관리자 로그인이 필요합니다.');
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      const params = new URLSearchParams({ q: url, day: date });
+      for (let i = 0; i < 60; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        if (stale()) return;
+        // 끝났는지 먼저 보고 나서 찾아야, 그 사이에 저장된 글을 놓치지 않습니다
+        const status = await readApiJson(await fetch('/api/crawl-status'));
+        const finishedAt = (status.last_run && status.last_run.finished_at) || '';
+        const finished = !status.running && finishedAt !== data.last_finished_at;
+        const found = await readApiJson(await fetch(`/api/day-links/search?${params}`));
+        if (stale()) return;
+        if (found.error) throw new Error(found.error);
+        const item = (found.items || [])[0];
+        if (item) {
+          box.innerHTML = dayLinkSearchItemHtml(item);
+          if (!item.already_linked) await addManualDayLink(item.post_id, box.querySelector('.day-link-search-add'));
+          return;
+        }
+        if (finished) throw new Error('글을 읽지 못했습니다. 삭제·숨김 처리된 글인지, 주소가 맞는지 확인해 주세요.');
+      }
+      throw new Error('시간이 오래 걸립니다. 잠시 뒤 같은 주소로 다시 검색해 주세요.');
+    } catch (e) {
+      if (stale()) return;
+      btn.disabled = false;
+      btn.textContent = '가져와서 추가';
+      alert('❌ 글을 가져오지 못했습니다: ' + (e && e.message ? e.message : e));
     }
   }
 

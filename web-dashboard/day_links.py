@@ -5,6 +5,7 @@
   GET  /api/day-links/<day>                 (로그인 사용자) 그 날짜에 연결된 글 목록 (dismissed=0)
   GET  /api/day-links/dates?from=&to=       (로그인 사용자) 달력·하루씩 보기 배지용 연결 글이 있는 날짜 목록
   GET  /api/day-links/search?q=&day=        (관리자) 키워드로 블로그 글·컨텐츠 검색 + 그 날짜 연결 여부(already_linked)
+  POST /api/day-links/fetch                 (관리자) 아직 수집되지 않은 네이버 글 하나를 주소로 바로 수집 시작
   POST /api/day-links/manual                (관리자) 검색으로 고른 글을 그 날짜에 수동 연결(source='manual')
   POST /api/day-links/run                   (관리자) 백그라운드 스레드로 네이버 블로그 pHash 매칭 실행
   GET  /api/day-links/status                (관리자) 매칭 진행 상태 + 마지막 스캔 요약
@@ -31,6 +32,7 @@ _TOOLS_DIR = PROJECT_ROOT / "tools"
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
+import crawl_runner  # noqa: E402
 import post_day_linker as pdl  # noqa: E402
 import photo_index as pix  # noqa: E402
 
@@ -289,13 +291,32 @@ def api_day_link_search():
     query = (request.args.get("q") or "").strip()
     if not query:
         return jsonify({"error": "검색어를 입력해 주세요"}), 400
-    query = query[:100]
+    fetch_url = pdl.naver_post_url(query)
+    query = fetch_url or query[:100]
     valid = _valid_day(request.args.get("day"))
     if not valid:
         return jsonify({"error": "날짜는 YYYY-MM-DD 형식이어야 합니다"}), 400
     paths = _paths()
     items = pdl.search_archive_posts(paths["archive_db"], paths["photo_db"], query, valid, limit=25)
-    return jsonify({"q": query, "day": valid, "items": items, "total": len(items)})
+    # 네이버 글 주소인데 아직 수집 전이면 화면에서 '가져와서 추가'를 보여 줄 수 있게 주소를 돌려줍니다
+    return jsonify({"q": query, "day": valid, "items": items, "total": len(items),
+                    "fetch_url": fetch_url if fetch_url and not items else ""})
+
+
+@bp.route("/api/day-links/fetch", methods=["POST"])
+def api_day_link_fetch():
+    """아직 수집되지 않은 네이버 블로그 글 하나를 백그라운드로 수집합니다 (관리자 · 내부 링크는 따라가지 않음)."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    url = pdl.naver_post_url(_json_object().get("url"))
+    if not url:
+        return jsonify({"error": "네이버 블로그 글 주소가 아닙니다"}), 400
+    before = crawl_runner.last_run().get("finished_at") or ""
+    ok, message = crawl_runner.start_crawl(url, ["--no-follow"])
+    if not ok:
+        return jsonify({"error": message}), 409
+    return jsonify({"success": True, "url": url, "last_finished_at": before})
 
 
 @bp.route("/api/day-links/manual", methods=["POST"])
