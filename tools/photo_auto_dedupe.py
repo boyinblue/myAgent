@@ -28,6 +28,12 @@
 파일은 apply_plan() 이 photo_index.trash_files() 로 옮기며(되돌릴 수 있음), 기본 실행은 dry-run(plan) 입니다.
 스캔 끝의 자동 실행은 config.json photo_index.auto_dedupe 가 참일 때만 돕니다.
 
+DB 잠김(database is locked) 대비:
+  연결에 busy_timeout 60초·WAL 을 보장하고, 이관·사진 이력·자동 처리 로그·missing 갱신 같은 쓰기는
+  잠기면 짧은 지수 백오프로 다시 시도합니다. 파일은 APPLY_CHUNK_SIZE(20)개 묶음 단위로 옮기고 항목마다
+  이관·기록을 한 트랜잭션으로 커밋하며, 다시 시도해도 잠김이 풀리지 않으면 그 묶음을 원래 위치로 되돌리고
+  안전하게 멈춥니다 — '파일만 휴지통 · 이관 누락' 고아를 남기지 않습니다.
+
 사용법:
   photo_auto_dedupe.py plan [--budget SEC] [--json] [--show N]     지금 바로 자동 처리될 건수 · 충돌 알림 건수 (파일 안 옮김)
   photo_auto_dedupe.py apply [--budget SEC] [--yes]                plan 결과대로 자동 정리 실행
@@ -37,6 +43,7 @@ import argparse
 import hashlib
 import json
 import re
+import sqlite3
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -66,6 +73,9 @@ ORIGINAL_RULE = "original"
 SAME_RULE = "same"
 RULE_LABELS = {HEIC_RULE: "HEIC 원본 유지", ORIGINAL_RULE: "원본 유지", SAME_RULE: "같은 그림 한 장만 유지"}
 SAME_DETAIL = "그림 데이터가 바이트까지 같음"
+APPLY_CHUNK_SIZE = 20                   # 파일 이동·이관·기록을 묶는 단위 (잠김에 끊겨도 이 묶음 안에서만 되돌림)
+LOCK_RETRY_DELAYS = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0)   # DB 잠김(locked/busy) 재시도 간격 — 짧은 지수 백오프(초)
+AUTO_BUSY_TIMEOUT_MS = 60000            # DB 잠김 대비 busy_timeout (pix.connect 기본값과 같은 60초)
 # HEIC·JPG 짝 화면에서 '중복이 아닌 다른 사진' 으로 보는 이유 (그림 자체가 다름) — 자동 정리 대상도 알림 대상도 아님
 _NOT_DUPLICATE_PREFIXES = ("이미지가 다름", "가로세로 비율이 다름", "색이나 글자 등 그림이 다름")
 _PENDING_PREFIXES = ("아직 그림을 비교하지 않음", "원본을 읽지 못해 그림을 비교하지 못함")
@@ -105,6 +115,23 @@ def _chunks(items, size=400):
 
 def _table_exists(conn, name):
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone() is not None
+
+
+def _ensure_connection(conn):
+    """이 모듈이 쓰는 연결에 DB 잠김 대비 busy_timeout(60초)·WAL·synchronous=NORMAL 을 보장합니다."""
+    try:
+        pix.tune_connection(conn, busy_timeout_ms=AUTO_BUSY_TIMEOUT_MS)
+    except Exception:   # noqa: BLE001 — PRAGMA 를 못 걸어도 아래 재시도로 버팀
+        try:
+            conn.execute(f"PRAGMA busy_timeout = {AUTO_BUSY_TIMEOUT_MS}")
+        except Exception:   # noqa: BLE001
+            pass
+
+
+def _write(conn, fn):
+    """한 트랜잭션으로 커밋하는 DB 쓰기 — 잠기면 짧은 지수 백오프(LOCK_RETRY_DELAYS)로 다시 시도합니다.
+    fn 은 실패한 시도가 rollback 된 뒤 다시 실행해도 같은 결과가 되는(멱등) 작업이어야 합니다."""
+    return pix.with_db_retry(conn, fn, immediate=True, commit=True, delays=tuple(LOCK_RETRY_DELAYS))
 
 
 def _make_source(conn, cfg):
@@ -473,6 +500,7 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
     """자동 정리 계획. 파일은 옮기지 않고, 부족한 그림 비교(photo_pair_checks)만 채웁니다.
     반환: {"auto": [...], "conflict": [...], "pending": n, "skipped": n, "compared": n, "secs": ...}"""
     started = time.monotonic()
+    _ensure_connection(conn)
     if source_path is None:
         source_path = _make_source(conn, cfg)
     live = {r[0] for r in conn.execute("SELECT DISTINCT photo_id FROM photo_files WHERE missing = 0")}
@@ -770,9 +798,35 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
 
 # ---------------------------------------------------------------- 실행 (apply)
 
+def _restore_drops(conn, cfg, batch, drop_ids):
+    """방금 휴지통으로 옮긴 사본(드롭)을 표준 restore_trash_files 로 원래 위치에 되돌립니다."""
+    drop_ids = list(drop_ids or ())
+    if not drop_ids:
+        return 0
+    ids = [r[0] for r in conn.execute(
+        f"SELECT id FROM photo_trash WHERE batch = ? AND restored_at IS NULL AND purged_at IS NULL\n"
+        f"  AND photo_id IN ({','.join('?' * len(drop_ids))})", (batch, *drop_ids))]
+    if not ids:
+        return 0
+    try:
+        return int(pix.restore_trash_files(conn, cfg, ids).get("restored", 0))
+    except Exception as exc:   # noqa: BLE001 — 되돌리기마저 잠겨도 원래 오류를 가리지 않고 기록만 남김
+        print(f"[!] 잠긴 항목 되돌림 실패: {type(exc).__name__}: {exc}", flush=True)
+        return 0
+
+
 def apply_plan(conn, cfg, plan, *, actor=_ACTOR):
     """계획의 auto 항목을 실행합니다 — 남길 사진 원본 SHA-256 확인 → 사본 파일을 휴지통(reason=duplicate)으로 →
-    비충돌 정보 이관 → photo_history·photo_auto_log 기록."""
+    비충돌 정보 이관 → photo_history·photo_auto_log 기록.
+
+    DB 잠김(database is locked) 대비:
+      · 연결에 busy_timeout(60초)을 보장하고, 쓰기는 잠기면 짧은 지수 백오프로 다시 시도합니다(_write).
+      · APPLY_CHUNK_SIZE 묶음 단위로 옮기고, 항목마다 이관·이력·로그를 한 트랜잭션으로 커밋합니다.
+        (파일을 옮기기 전에 DB 쓰기 잠금을 잡을 수 있는지도 먼저 확인합니다.)
+      · 이관·기록을 다시 시도해도 잠김이 풀리지 않으면 그 항목을 포함해 같은 묶음에서 옮긴 사본을
+        모두 원래 위치로 되돌리고 안전하게 멈춥니다 — '파일만 휴지통 · 이관 누락' 고아를 남기지 않습니다.
+    """
+    _ensure_connection(conn)
     decisions = list(plan.get("auto") or [])
     out = {"moved": 0, "batch": None, "skipped": [], "carried": [], "done": []}
     if not decisions:
@@ -792,33 +846,76 @@ def apply_plan(conn, cfg, plan, *, actor=_ACTOR):
         ready.append(d)
     if not ready:
         return out
-    batch = pix.new_batch("duplicate")
-    drop_ids = sorted({d["drop_id"] for d in ready})
-    file_ids = [r[0] for r in conn.execute(
-        f"SELECT id FROM photo_files WHERE missing = 0 AND photo_id IN ({','.join('?' * len(drop_ids))})", drop_ids)]
-    kept = {d["drop_id"]: (d["keep_id"], d.get("keep_rel")) for d in ready}
-    res = pix.trash_files(conn, cfg, file_ids, "duplicate", batch, kept)
-    out["batch"] = batch
-    out["skipped"] += [{"path": p, "reason": r} for p, r in res["skipped"]]
-    moved = {r[0]: r[1] for r in conn.execute(
-        "SELECT photo_id, rel_path FROM photo_trash WHERE batch = ?", (batch,))}
-    for d in ready:
-        if d["drop_id"] not in moved:
-            continue
+
+    def finish_item(batch, d):
+        """항목 하나의 이관 + 사진 이력 + 자동 처리 로그 (부르는 쪽 트랜잭션 안에서, 다시 실행해도 같은 결과)."""
         keep_id, drop_id = d["keep_id"], d["drop_id"]
         copied = carry_over(conn, keep_id, d["keep_sha"], drop_id, d["drop_sha"], actor=actor)
-        conn.commit()
         pix.record_photo_history(conn, drop_id, "duplicate_cleanup", actor=actor, sha256=d["drop_sha"],
                                  detail=f"중복 사본 정리 — #{keep_id} 유지 · {d['reason']} · 휴지통({batch})")
         detail = f"#{keep_id} 유지 · #{drop_id} 휴지통 ({d['reason']})"
         if copied:
             detail += f" — 옮김: {', '.join(copied)}"
-        pix.record_auto_log(conn, AUTO_ACTION, target=(f"#{drop_id}" if d.get("private") else d.get("drop_rel") or f"#{drop_id}"), detail=detail,
-                            photo_id=drop_id, sha256=d["drop_sha"])
-        conn.commit()
-        out["moved"] += 1
-        out["carried"] += copied
-        out["done"].append({"keep_id": keep_id, "drop_id": drop_id, "rule": d["rule"], "carried": copied})
+        pix.record_auto_log(conn, AUTO_ACTION,
+                            target=(f"#{drop_id}" if d.get("private") else d.get("drop_rel") or f"#{drop_id}"),
+                            detail=detail, photo_id=drop_id, sha256=d["drop_sha"])
+        return copied
+
+    batch = pix.new_batch("duplicate")
+    out["batch"] = batch
+    for start in range(0, len(ready), APPLY_CHUNK_SIZE):
+        chunk = ready[start:start + APPLY_CHUNK_SIZE]
+        # 파일을 옮기기 전에 DB 쓰기 잠금이 잡히는지 먼저 확인 — 잠겨 있으면 옮기지 않고 멈춥니다
+        try:
+            _write(conn, lambda: None)
+        except sqlite3.Error as exc:
+            out["skipped"].append({"reason": f"DB 잠김으로 남은 {len(ready) - start}건을 시작하지 못함 ({exc})"})
+            print(f"[!] DB 잠김으로 자동 정리를 멈춥니다 — 남은 {len(ready) - start}건은 다음 실행에서 이어서", flush=True)
+            break
+        drop_ids = sorted({d["drop_id"] for d in chunk})
+        file_ids = [r[0] for r in conn.execute(
+            f"SELECT id FROM photo_files WHERE missing = 0 AND photo_id IN ({','.join('?' * len(drop_ids))})", drop_ids)]
+        kept = {d["drop_id"]: (d["keep_id"], d.get("keep_rel")) for d in chunk}
+        try:
+            # 파일 하나씩 옮기며 사진함 기록(photo_trash · photo_files.missing)을 남깁니다 — 잠기면 이어서 다시 시도
+            res = _write(conn, lambda: pix.trash_files(conn, cfg, file_ids, "duplicate", batch, kept))
+        except Exception as exc:   # noqa: BLE001 — 잠김으로 기록을 마치지 못하면 이 묶음의 사본을 되돌리고 안전 중단
+            moved_now = {r[0] for r in conn.execute(
+                "SELECT photo_id FROM photo_trash WHERE batch = ? AND restored_at IS NULL", (batch,))}
+            put_back = _restore_drops(conn, cfg, batch, [d["drop_id"] for d in chunk if d["drop_id"] in moved_now])
+            out["skipped"].append({"reason": f"DB 잠김으로 파일 이동을 마치지 못해 되돌림 {put_back}장 ({exc})"})
+            print(f"[!] 파일 이동 중 DB 오류로 이 묶음 {put_back}장을 되돌렸습니다: {type(exc).__name__}: {exc}",
+                  flush=True)
+            if not isinstance(exc, sqlite3.Error):
+                raise
+            break
+        out["skipped"] += [{"path": p, "reason": r} for p, r in res["skipped"]]
+        moved = {r[0] for r in conn.execute(
+            "SELECT photo_id FROM photo_trash WHERE batch = ? AND restored_at IS NULL", (batch,))}
+        moved_in_chunk = [d for d in chunk if d["drop_id"] in moved]
+        failed = None
+        for i, d in enumerate(moved_in_chunk):
+            keep_id, drop_id = d["keep_id"], d["drop_id"]
+            try:
+                copied = _write(conn, lambda d=d: finish_item(batch, d))
+            except Exception as exc:   # noqa: BLE001 — 잠김(OperationalError)이면 이 묶음을 되돌리고 안전 중단
+                failed = exc
+                put_back = _restore_drops(conn, cfg, batch, [x["drop_id"] for x in moved_in_chunk[i:]])
+                out["skipped"].append({"keep_id": keep_id, "drop_id": drop_id,
+                                       "reason": f"DB 잠김으로 이관·기록을 마치지 못해 되돌림 {put_back}장 ({exc})"})
+                print(f"[!] #{drop_id} 이관·기록 실패로 이 묶음 {put_back}장을 되돌렸습니다: {type(exc).__name__}: {exc}",
+                      flush=True)
+                if not isinstance(exc, sqlite3.Error):
+                    raise
+                break
+            out["moved"] += 1
+            out["carried"] += copied
+            out["done"].append({"keep_id": keep_id, "drop_id": drop_id, "rule": d["rule"], "carried": copied})
+        if failed is not None:
+            left = len(ready) - (start + len(chunk))
+            if left:
+                print(f"[!] DB 잠김으로 자동 정리를 여기서 멈춥니다 ({left}건은 다음 실행에서 이어서)", flush=True)
+            break
     return out
 
 
@@ -857,8 +954,8 @@ def record_conflicts(conn, plan, *, now=None):
                         f"#{a} ↔ #{b}", f"#{a} ↔ #{b} ({c.get('kind') or KIND_MIXED}): {reasons}"))
     if not entries:
         return 0
-    pix.record_auto_log_many(conn, [(e[0], e[1], e[2], e[3], e[4]) for e in entries], created_at=now_dt.isoformat())
-    conn.commit()
+    payload = [(e[0], e[1], e[2], e[3], e[4]) for e in entries]
+    _write(conn, lambda: pix.record_auto_log_many(conn, payload, created_at=now_dt.isoformat()))
     return len(entries)
 
 
@@ -1003,9 +1100,16 @@ def main(argv=None):
             res = apply_plan(conn, cfg, plan)
             n_conf = record_conflicts(conn, plan)
             print(f"[+] 자동 정리 실행: {res['moved']}장 휴지통 · 배치 {res['batch']} · 충돌 알림 기록 {n_conf}건")
+            if res.get("skipped"):
+                print(f"[!] 옮기지 못한 항목 {len(res['skipped'])}건")
+                for s in res["skipped"][:10]:
+                    print(f"    - {s.get('path') or s.get('drop_id') or '묶음'} — {s.get('reason')}")
         elif args.cmd == "apply":
             print("[i] --yes 가 없어 실행하지 않았습니다 (dry-run 과 같음).")
         return 0
+    except sqlite3.OperationalError as exc:
+        print(f"[!] 사진 DB 가 잠겨 있어 마치지 못했습니다: {exc} — 잠시 후 다시 실행하세요.", flush=True)
+        return 2
     finally:
         conn.close()
 

@@ -11,13 +11,19 @@
   /api/photos/cleanup/similar 는 HEIC·JPG 짝을 정리할 때 HEIC 해시 재확인 + carry_over 를 거친다
 - 실제 픽셀 비교(photo_pair_checks)를 통과한 HEIC·JPG 짝은 저장 dHash 가 2~3비트 어긋나거나
   EXIF orientation=8 로 돌아간 픽셀의 해시여도 자동 정리된다 (충돌 안전장치는 그대로 보류)
+- DB 잠김(database is locked) 대비: busy_timeout 보장 · 짧은 백오프 재시도로 그대로 마침 ·
+  잠김이 계속되면 작은 묶음만 되돌리고 안전 중단(파일만 휴지통 · 이관 누락 고아 없음)
 
 실행: cd web-dashboard/tests && python3 -m unittest test_photo_auto_dedupe -v
 """
 
 import json
+import sqlite3
+import threading
 import time
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from PIL import Image, ImageDraw, ImageEnhance
 
@@ -33,6 +39,33 @@ import photo_heic_pairs as hp  # noqa: E402
 import photo_index as pix  # noqa: E402
 
 T = "2025-03-31T20:33:47+09:00"
+
+
+class _WriteLock(threading.Thread):
+    """별도 DB 연결로 BEGIN IMMEDIATE 쓰기 잠금을 hold_seconds 동안 잡고 있는 스레드."""
+
+    def __init__(self, db_path, hold_seconds):
+        super().__init__(daemon=True)
+        self.db_path, self.hold_seconds = Path(db_path), hold_seconds
+        self.ready = threading.Event()
+        self.error = None
+
+    def run(self):
+        conn = sqlite3.connect(str(self.db_path), timeout=30)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("BEGIN IMMEDIATE")
+            self.ready.set()
+            time.sleep(self.hold_seconds)
+        except Exception as exc:   # noqa: BLE001
+            self.error = exc
+            self.ready.set()
+        finally:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            conn.close()
 
 
 class AutoDedupeTest(base.BurstTestCase):
@@ -459,6 +492,158 @@ class AutoDedupeTest(base.BurstTestCase):
         self.assertEqual(body["moved"], 0)
         self.assertTrue(any("확인할 수 없음" in s["reason"] for s in body["skipped"]))
         self.assertTrue((self.root / "Pictures/IMG_1601.JPG").exists())
+
+    # ---- DB 잠김(database is locked) 대비 ----
+    def test_apply_ensures_busy_timeout_for_db_lock(self):
+        """apply_plan 은 DB 연결에 잠김 대비 busy_timeout(30초 이상)을 보장합니다."""
+        self.conn.execute("PRAGMA busy_timeout = 0")
+        auto.apply_plan(self.conn, self.cfg, {"auto": []})
+        self.assertGreaterEqual(self.conn.execute("PRAGMA busy_timeout").fetchone()[0], 30000)
+
+    def test_apply_retries_after_database_locked(self):
+        """이관·기록을 쓰는 중 database is locked 이 나면 짧은 백오프로 다시 시도해 그대로 마칩니다."""
+        h = self.photo("IMG_1900.HEIC", kind="heic", sub="190")
+        j = self.photo("IMG_1900.JPG", sub="190")
+        self.flag(j, note="잠김 재시도 메모", view_count=3)
+        plan = self.plan()
+        real_carry = auto.carry_over
+        calls = {"n": 0}
+
+        def flaky(*a, **kw):
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                raise sqlite3.OperationalError("database is locked")
+            return real_carry(*a, **kw)
+
+        with mock.patch.object(auto, "LOCK_RETRY_DELAYS", (0.01, 0.01, 0.01, 0.01)), \
+                mock.patch.object(auto, "carry_over", side_effect=flaky):
+            res = auto.apply_plan(self.conn, self.cfg, plan)
+        self.assertEqual(calls["n"], 3)                    # 잠김 두 번 → 세 번째에 성공
+        self.assertEqual(res["moved"], 1)
+        self.assertEqual(self.flags(h)["note"], "잠김 재시도 메모")
+        self.assertEqual(self.flags(h)["view_count"], 3)   # 조회수도 한 번만(중복 합산 없음) 이관
+        self.assertFalse((self.root / "Pictures/IMG_1900.JPG").exists())
+        self.assertEqual(len([r for r in self.trash_rows() if r["restored_at"] is None]), 1)
+
+    def test_apply_stops_safely_when_database_stays_locked(self):
+        """잠김이 계속되면 이관 없이 파일만 휴지통에 남기지 않도록 방금 옮긴 사본을 되돌리고 멈춥니다."""
+        h = self.photo("IMG_1901.HEIC", kind="heic", sub="191")
+        j = self.photo("IMG_1901.JPG", sub="191")
+        plan = self.plan()
+
+        def always_locked(*a, **kw):
+            raise sqlite3.OperationalError("database is locked")
+
+        with mock.patch.object(auto, "LOCK_RETRY_DELAYS", (0.0, 0.0)), \
+                mock.patch.object(auto, "carry_over", side_effect=always_locked):
+            res = auto.apply_plan(self.conn, self.cfg, plan)
+        self.assertEqual(res["moved"], 0)
+        self.assertTrue(any("DB 잠김" in s.get("reason", "") for s in res["skipped"]))
+        # 파일은 원래 자리로 되돌아옴 — '파일만 휴지통 · 이관 누락' 고아가 없음
+        self.assertTrue((self.root / "Pictures/IMG_1901.JPG").exists())
+        self.assertTrue((self.root / "Pictures/IMG_1901.HEIC").exists())
+        self.assertEqual(self.conn.execute("SELECT missing FROM photo_files WHERE photo_id = ?", (j,)).fetchone()[0], 0)
+        tr = self.trash_rows()
+        self.assertEqual((len(tr), tr[0]["restored_at"] is not None), (1, True))
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM photo_history WHERE event_type = 'duplicate_cleanup'").fetchone()[0], 0)
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM photo_auto_log WHERE action = ?", (auto.AUTO_ACTION,)).fetchone()[0], 0)
+        # 잠김이 풀린 다음 실행에서는 다시 자동 대상으로 올라와 그대로 정리됨
+        self.assertEqual(self.autos(self.plan()), [("heic", h, j)])
+        plan2 = self.plan()
+        self.assertEqual(auto.apply_plan(self.conn, self.cfg, plan2)["moved"], 1)
+        self.assertFalse((self.root / "Pictures/IMG_1901.JPG").exists())
+
+    def test_apply_chunk_failure_rolls_back_chunk_and_leaves_rest_untouched(self):
+        """작은 묶음(APPLY_CHUNK_SIZE) 단위로 옮기므로 잠김 실패는 그 묶음만 되돌리고 나머지는 손대지 않습니다."""
+        for k, look in enumerate(({}, {"tone": "contrast"}, {"text": True})):
+            self.photo(f"IMG_191{k}.HEIC", kind="heic", sub=f"19{k}", **look)
+            self.photo(f"IMG_191{k}.JPG", sub=f"19{k}", **look)
+        plan = self.plan()
+        order = self.autos(plan)
+        self.assertEqual(len(order), 3)
+        fail_drop = order[1][2]            # 두 번째 묶음의 두 번째 항목에서 잠김
+        real_carry = auto.carry_over
+
+        def flaky(conn_, keep_id, keep_sha, drop_id, drop_sha, actor=None):
+            if drop_id == fail_drop:
+                raise sqlite3.OperationalError("database is locked")
+            return real_carry(conn_, keep_id, keep_sha, drop_id, drop_sha, actor=actor)
+
+        with mock.patch.object(auto, "APPLY_CHUNK_SIZE", 2), \
+                mock.patch.object(auto, "LOCK_RETRY_DELAYS", (0.0, 0.0)), \
+                mock.patch.object(auto, "carry_over", side_effect=flaky):
+            res = auto.apply_plan(self.conn, self.cfg, plan)
+        self.assertEqual(res["moved"], 1)                  # 첫 항목만 정리됨
+        self.assertFalse((self.root / self.rel(order[0][2])).exists())
+        self.assertTrue((self.root / self.rel(order[1][2])).exists())     # 잠긴 항목은 되돌림
+        self.assertTrue((self.root / self.rel(order[2][2])).exists())     # 다음 묶음은 손대지 않음
+        self.assertEqual(self.conn.execute(
+            "SELECT missing FROM photo_files WHERE photo_id = ?", (order[2][2],)).fetchone()[0], 0)
+        self.assertTrue(any("DB 잠김" in s.get("reason", "") for s in res["skipped"]))
+
+    def test_apply_retries_trash_when_database_locked(self):
+        """파일 이동 기록(photo_trash) 중 database is locked 이 나도 이어서 다시 시도해 마칩니다."""
+        h = self.photo("IMG_1903.HEIC", kind="heic", sub="193")
+        j = self.photo("IMG_1903.JPG", sub="193")
+        plan = self.plan()
+        real_trash = pix.trash_files
+        calls = {"n": 0}
+
+        def flaky(conn_, cfg_, file_ids, reason, batch, kept=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return real_trash(conn_, cfg_, file_ids, reason, batch, kept)
+
+        with mock.patch.object(auto, "LOCK_RETRY_DELAYS", (0.01, 0.01, 0.01)), \
+                mock.patch.object(pix, "trash_files", side_effect=flaky):
+            res = auto.apply_plan(self.conn, self.cfg, plan)
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(res["moved"], 1)
+        self.assertFalse((self.root / "Pictures/IMG_1903.JPG").exists())
+
+    def test_apply_trash_lock_failure_restores_chunk(self):
+        """파일 이동 기록이 계속 잠겨 실패하면 파일을 원래 자리로 되돌리고 안전하게 멈춥니다."""
+        h = self.photo("IMG_1904.HEIC", kind="heic", sub="194")
+        j = self.photo("IMG_1904.JPG", sub="194")
+        plan = self.plan()
+        real_trash = pix.trash_files
+        calls = {"n": 0}
+
+        def move_then_lock(conn_, cfg_, file_ids, reason, batch, kept=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                real_trash(conn_, cfg_, file_ids, reason, batch, kept)   # 파일은 옮겨졌지만 기록 도중 잠김
+            raise sqlite3.OperationalError("database is locked")
+
+        with mock.patch.object(auto, "LOCK_RETRY_DELAYS", (0.0, 0.0)), \
+                mock.patch.object(pix, "trash_files", side_effect=move_then_lock):
+            res = auto.apply_plan(self.conn, self.cfg, plan)
+        self.assertEqual(res["moved"], 0)
+        self.assertTrue(any("파일 이동" in s.get("reason", "") for s in res["skipped"]))
+        self.assertTrue((self.root / "Pictures/IMG_1904.JPG").exists())
+        self.assertTrue((self.root / "Pictures/IMG_1904.HEIC").exists())
+        self.assertEqual(self.conn.execute(
+            "SELECT missing FROM photo_files WHERE photo_id = ?", (j,)).fetchone()[0], 0)
+
+    def test_apply_waits_out_real_database_lock(self):
+        """다른 연결이 실제 쓰기 잠금(BEGIN IMMEDIATE)을 잡고 있어도 재시도로 그대로 마칩니다."""
+        h = self.photo("IMG_1902.HEIC", kind="heic", sub="192")
+        j = self.photo("IMG_1902.JPG", sub="192")
+        plan = self.plan()
+        lock = _WriteLock(self.db_path, hold_seconds=0.3)
+        self.addCleanup(lock.join, 5)
+        lock.start()
+        self.assertTrue(lock.ready.wait(5))
+        self.assertIsNone(lock.error)
+        with mock.patch.object(auto, "AUTO_BUSY_TIMEOUT_MS", 100), \
+                mock.patch.object(auto, "LOCK_RETRY_DELAYS", (0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1)):
+            res = auto.apply_plan(self.conn, self.cfg, plan)
+        self.assertEqual(res["moved"], 1)
+        self.assertFalse((self.root / "Pictures/IMG_1902.JPG").exists())
+        self.assertTrue((self.root / "Pictures/IMG_1902.HEIC").exists())
 
 
 if __name__ == "__main__":
