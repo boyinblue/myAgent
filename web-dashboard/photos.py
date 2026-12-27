@@ -11,6 +11,7 @@
 숨김 지정·해제는 관리자만 할 수 있습니다.
 """
 
+import ctypes
 import hashlib
 import io
 import json
@@ -27,7 +28,7 @@ import threading
 import time
 import uuid
 import zipfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
@@ -2255,6 +2256,132 @@ def _get_visible_photo(conn, photo_id, allow_sensitive=False):
     return row
 
 
+# ── 🗂️ 파일 시각 메타데이터 (상세보기 정보 패널의 '파일 수정 시각'·'파일 생성 시각') ──────────────
+# taken_at(EXIF 촬영일)이나 photo_files.modified_at(스캔 때 DB에 적은 UTC 수정 시각)과 별개로,
+# 정보 패널에는 지금 디스크에 있는 그 파일 자체의 시각을 보여 줍니다.
+#   · 파일 수정 시각 = stat.st_mtime
+#   · 파일 생성 시각 = 리눅스 ext4 등의 birth time (statx STATX_BTIME, 또는 GNU stat --format=%W)
+#     — 파일시스템이 birth time 을 지원하지 않으면(일부 FAT/NTFS·SMB) null 입니다.
+# 두 값 모두 KST(UTC+9) 'YYYY-MM-DDTHH:MM:SS' ISO 표기 — photos.taken_at 과 같은 형식입니다.
+FILE_TIME_KST = timezone(timedelta(hours=9))
+_STATX_BTIME = 0x800            # STATX_BTIME (linux/stat.h)
+_AT_FDCWD = -100
+_statx_fn = None
+_statx_checked = False
+
+
+class _StatxTimestamp(ctypes.Structure):
+    _fields_ = [("tv_sec", ctypes.c_int64), ("tv_nsec", ctypes.c_uint32), ("__reserved", ctypes.c_int32)]
+
+
+class _Statx(ctypes.Structure):
+    """struct statx (linux/stat.h) — 커널이 256바이트를 채우므로 크기를 정확히 맞춥니다."""
+    _fields_ = [
+        ("stx_mask", ctypes.c_uint32), ("stx_blksize", ctypes.c_uint32),
+        ("stx_attributes", ctypes.c_uint64),
+        ("stx_nlink", ctypes.c_uint32), ("stx_uid", ctypes.c_uint32), ("stx_gid", ctypes.c_uint32),
+        ("stx_mode", ctypes.c_uint16), ("__spare0", ctypes.c_uint16),
+        ("stx_ino", ctypes.c_uint64), ("stx_size", ctypes.c_uint64), ("stx_blocks", ctypes.c_uint64),
+        ("stx_attributes_mask", ctypes.c_uint64),
+        ("stx_atime", _StatxTimestamp), ("stx_btime", _StatxTimestamp),
+        ("stx_ctime", _StatxTimestamp), ("stx_mtime", _StatxTimestamp),
+        ("stx_rdev_major", ctypes.c_uint32), ("stx_rdev_minor", ctypes.c_uint32),
+        ("stx_dev_major", ctypes.c_uint32), ("stx_dev_minor", ctypes.c_uint32),
+        ("stx_mnt_id", ctypes.c_uint64), ("stx_dio_mem_align", ctypes.c_uint32),
+        ("stx_dio_offset_align", ctypes.c_uint32),
+        ("__spare3", ctypes.c_uint64 * 12),
+    ]
+
+
+def _statx_birthtime_epoch(path):
+    """statx 로 birth time(epoch 초). statx 를 부를 수 없거나 파일시스템이 birth time 을 안 주면 None.
+    반환: (statx사용가능여부, epoch 또는 None)"""
+    global _statx_fn, _statx_checked
+    if not _statx_checked:
+        _statx_checked = True
+        try:
+            fn = ctypes.CDLL(None, use_errno=True).statx
+            fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint, ctypes.POINTER(_Statx)]
+            fn.restype = ctypes.c_int
+            _statx_fn = fn
+        except (OSError, AttributeError):
+            _statx_fn = None
+    if _statx_fn is None:
+        return False, None
+    buf = _Statx()
+    try:
+        rc = _statx_fn(_AT_FDCWD, os.fsencode(str(path)), 0, _STATX_BTIME, ctypes.byref(buf))
+    except (OSError, ValueError, ctypes.ArgumentError):
+        return True, None
+    if rc != 0:
+        return False, None
+    if not (buf.stx_mask & _STATX_BTIME) or buf.stx_btime.tv_sec <= 0:
+        return True, None
+    return True, buf.stx_btime.tv_sec + buf.stx_btime.tv_nsec / 1e9
+
+
+def _file_birthtime_epoch(path):
+    """파일 생성 시각(birth time, epoch 초 float). 지원하지 않으면 None.
+    statx 가 없는 환경(구 glibc·구 커널)에서만 GNU stat --format=%W 를 대신 씁니다."""
+    ok, epoch = _statx_birthtime_epoch(path)
+    if ok:
+        return epoch
+    try:
+        out = subprocess.run(["stat", "--format=%W", "--", str(path)], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    try:
+        sec = int((out.stdout or "").strip())
+    except ValueError:
+        return None
+    return float(sec) if sec > 0 else None
+
+
+def _kst_iso_from_epoch(epoch):
+    """epoch 초 → KST 'YYYY-MM-DDTHH:MM:SS' (taken_at 과 같은 ISO 표기). 이상한 값이면 None."""
+    if epoch is None:
+        return None
+    try:
+        epoch = float(epoch)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(epoch) or epoch <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(epoch, FILE_TIME_KST).strftime("%Y-%m-%dT%H:%M:%S")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _kst_iso_from_db(text):
+    """photo_files.modified_at (UTC ISO, '…+00:00') → KST 'YYYY-MM-DDTHH:MM:SS'. 해석 못 하면 None."""
+    s = (text or "").strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)   # modified_at 컬럼은 UTC 로 저장됩니다
+    try:
+        return dt.astimezone(FILE_TIME_KST).strftime("%Y-%m-%dT%H:%M:%S")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _file_time_metadata(path):
+    """디스크의 실제 파일에서 (파일 수정 시각, 파일 생성 시각) KST ISO 를 읽습니다.
+    수정 시각 = st_mtime, 생성 시각 = birth time(미지원 파일시스템이면 None). stat 실패 시 (None, None)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None, None
+    return _kst_iso_from_epoch(st.st_mtime), _kst_iso_from_epoch(_file_birthtime_epoch(path))
+
+
 @bp.route("/api/photos/<int:photo_id>")
 def api_photo_detail(photo_id):
     if not _auth["is_authenticated"]():
@@ -2295,6 +2422,7 @@ def api_photo_detail(photo_id):
         for name in media_names:
             if name in cfg_map and media_ok.get(name, True):
                 roots[name] = _media_root(cfg, {"name": name})   # 바로 위 fresh 확인이 채운 캐시를 씁니다
+        main_file_path = None   # 시각(st_mtime·birth time)을 읽을 실제 파일 — 살아 있는 첫 파일 (미리보기·다운로드와 같은 순서)
         for f in detail["files"]:
             f["in_trash"] = bool(f.get("in_trash"))
             name = f.get("media")
@@ -2307,12 +2435,24 @@ def api_photo_detail(photo_id):
             else:
                 root = roots.get(name)
                 exists = False
+                file_path = None
                 if root is not None:
                     try:
-                        exists = _media_file_path(root, f["rel_path"], cfg) is not None
+                        file_path = _media_file_path(root, f["rel_path"], cfg)
+                        exists = file_path is not None
                     except OSError:
                         exists = False
                 f["exists"] = bool(exists)
+                if exists and main_file_path is None:
+                    main_file_path = file_path
+        # 🗂️ 파일 수정·생성 시각: 디스크에서 실제로 stat 한 값을 우선하고, 매체가 연결되지 않아 파일을 볼 수 없으면
+        # DB 에 기록된 photo_files.modified_at(UTC)을 KST 로 바꿔 수정 시각으로 대신합니다 (생성 시각은 null).
+        modified_kst, created_kst = _file_time_metadata(main_file_path) if main_file_path is not None else (None, None)
+        if modified_kst is None:
+            db_file = next((f for f in detail["files"] if not f["missing"]), detail["files"][0] if detail["files"] else None)
+            modified_kst = _kst_iso_from_db(db_file.get("modified_at")) if db_file else None
+        detail["modified_at"] = modified_kst
+        detail["created_at"] = created_kst
         live_files = [f for f in detail["files"] if not f["missing"]]
         connected_live = [f for f in live_files if f["media_connected"]]
         existing_live = [f for f in connected_live if f["exists"] is not False]   # exists=None(확인 불가)은 살아 있음으로
