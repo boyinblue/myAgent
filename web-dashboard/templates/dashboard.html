@@ -635,7 +635,7 @@
     .photo-cell .photo-doc-warn { font-size: 10px; line-height: 1.35; padding: 1px 6px; border-radius: 10px; background: rgba(217,119,6,0.95); color: #fff; font-weight: 700; white-space: nowrap; }
     .photo-cell:has(.photo-doc-warn) { box-shadow: inset 0 0 0 2px rgba(217,119,6,0.85); }
     .docs-modes { align-items: center; }
-    .photo-toast { position: fixed; left: 50%; bottom: 84px; transform: translateX(-50%) translateY(8px); z-index: 1500; max-width: calc(100vw - 32px);
+    .photo-toast { position: fixed; left: 50%; bottom: 84px; transform: translateX(-50%) translateY(8px); z-index: 1500; max-width: calc(100vw - 32px); white-space: pre-line;
       padding: 9px 14px; border-radius: 999px; background: rgba(15, 23, 42, 0.92); color: #fff; font-size: 13px; font-weight: 600;
       box-shadow: 0 6px 18px rgba(15, 23, 42, 0.35); opacity: 0; pointer-events: none; transition: opacity 0.18s, transform 0.18s; }
     .photo-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
@@ -10809,7 +10809,7 @@
       body: JSON.stringify({ media_id: o.media_id, keep_dir: keep, remove_dir: remove }) });
     const data = await readApiJson(resp);
     if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
-    alert(cleanupSummary(data));
+    showCleanupResult(cleanupSummary(data), !data.moved || (data.skipped || []).length > 0);
     photoState.folders = null;
     reloadPhotos();
   }
@@ -12339,8 +12339,10 @@
       alert('❌ ' + (e && e.message ? e.message : e));
       return;
     }
-    alert(cleanupSummary({ moved: data.purged, skipped: data.skipped }, `완전히 지웠습니다 (${size(data.bytes)})`) +
-      (data.left_in_trash ? `\n⚠️ ${data.left_in_trash.toLocaleString()}개는 지우지 못해 휴지통에 남았습니다.` : ''));
+    const summary = cleanupSummary({ moved: data.purged, skipped: data.skipped }, `완전히 지웠습니다 (${size(data.bytes)})`) +
+      (data.left_in_trash ? `\n⚠️ ${data.left_in_trash.toLocaleString()}개는 지우지 못해 휴지통에 남았습니다.` : '');
+    // 지우지 못해 휴지통에 남은 파일·건너뛴 파일이 있으면 경고를 놓치지 않도록 알림창으로 보여 줍니다
+    showCleanupResult(summary, !data.purged || !!data.left_in_trash || (data.skipped || []).length > 0);
     closePhotoOverlays();
     const gone = data.deleted_photo_ids || [];
     if (gone.includes(photoState.viewerId) && document.getElementById('photoViewer').style.display !== 'none') closePhotoViewer();
@@ -12370,7 +12372,7 @@
       alert('❌ ' + (e && e.message ? e.message : e));
       return;
     }
-    alert(cleanupSummary(data));
+    showCleanupResult(cleanupSummary(data), !data.moved || (data.skipped || []).length > 0);
     closePhotoOverlays();
     // 전체 목록을 다시 부르지 않고 이번에 사라진 사진 카드만 즉시 치웁니다
     const gone = Array.isArray(data.deleted_photo_ids) ? data.deleted_photo_ids
@@ -15716,7 +15718,7 @@
     try {
       const data = await postJson(url, body);
       const skipped = (data.skipped || []).length;
-      alert(cleanupSummary(data, '휴지통으로 옮겼습니다'));
+      showCleanupResult(cleanupSummary(data, '휴지통으로 옮겼습니다'), skipped > 0 || !data.moved);
       if (skipped) reloadPhotos(); else finishSimilarGroup(gi, left);
     } catch (e) {
       alert('❌ ' + (e && e.message ? e.message : e));
@@ -15863,8 +15865,10 @@
       error = `\n\n❌ ${e && e.message ? e.message : e}`;
     }
     heicPairs.busy = false;
-    alert(cleanupSummary(total, permanent ? '완전히 지웠습니다' : '휴지통으로 옮겼습니다') +
-      (total.left ? `\n⚠️ ${total.left.toLocaleString()}개는 지우지 못해 휴지통에 남았습니다.` : '') + error);
+    const summary = cleanupSummary(total, permanent ? '완전히 지웠습니다' : '휴지통으로 옮겼습니다') +
+      (total.left ? `\n⚠️ ${total.left.toLocaleString()}개는 지우지 못해 휴지통에 남았습니다.` : '') + error;
+    // 일부라도 실패·건너뜀·오류가 있으면 알림창으로 보여 주고, 모두 깨끗이 끝났을 때만 3초 토스트로 안내합니다
+    showCleanupResult(summary, !!error || !total.moved || !!total.left || total.skipped.length > 0);
     if (onSimilarHeicView()) reloadPhotos();
   }
 
@@ -15964,7 +15968,7 @@
       alert('❌ ' + (e && e.message ? e.message : e));
       return;
     }
-    alert(cleanupSummary(data));
+    showCleanupResult(cleanupSummary(data), !data.moved || (data.skipped || []).length > 0);
     closePhotoOverlays();
     const gone = Array.isArray(data.deleted_photo_ids) ? data.deleted_photo_ids : ids.filter((id) => !(data.absent_photo_ids || []).includes(id));
     if (gone.length) removePhotosFromView(gone);
@@ -16666,6 +16670,14 @@
     return msg;
   }
 
+  // 정리·삭제 완료 안내: 문제없이 끝났으면 3초(3000ms) 뒤 스스로 닫히는 하단 토스트(.photo-toast)로,
+  // 건너뜀·남은 파일·오류처럼 사용자가 꼭 봐야 하는 경고는 기존 알림창(alert)으로 보여 줍니다.
+  const CLEANUP_TOAST_MS = 3000;
+  function showCleanupResult(msg, warn = false) {
+    if (warn) alert(msg);
+    else showPhotoToast(msg, CLEANUP_TOAST_MS);
+  }
+
   function duplicateGroupHtml(g) {
     const pid = g.photo.id;
     photoState.rot[pid] = g.photo.rotation || 0;
@@ -16691,7 +16703,7 @@
     const resp = await fetch('/api/photos/cleanup/duplicates', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ groups }) });
     const data = await readApiJson(resp);
     if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
-    alert(cleanupSummary(data));
+    showCleanupResult(cleanupSummary(data), !data.moved || (data.skipped || []).length > 0);
     pids.forEach((pid) => { const el = document.getElementById(`photoDup${pid}`); if (el) el.remove(); });
     loadPhotoFacets();
   }
@@ -17133,7 +17145,7 @@
     if (!confirm('이 묶음의 파일을 원래 위치로 되돌릴까요?')) return;
     const data = await postTrashRestore({ batch });
     if (!data) return;
-    alert(restoreSummary(data));
+    showCleanupResult(restoreSummary(data), !data.restored || !!data.unindexed || (data.skipped || []).length > 0);
     reloadPhotos();
   }
 
