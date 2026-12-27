@@ -231,6 +231,14 @@ class KeptDownloadTest(AlbumTestCase):
         finally:
             resp.close()
 
+    def test_mpo_still_image_is_not_gif(self):
+        # iPhone 듀얼 카메라 JPEG(MPO)·RAW(ARW)은 is_animated=1 이어도 정지 사진 — GIF 로 잘못 내려오면 안 됩니다
+        mpo = self.sent("M")
+        self.run_sql("UPDATE photos SET is_animated = 1, format = 'MPO' WHERE id = ?", (mpo,))
+        self.trash(self.sent("mpo-origin"), mpo)
+        item = self.deleted_items()["mpo-origin"]
+        self.assertEqual((item["kept_photo_id"], item["kept_kind"]), (mpo, "image"))
+
     def test_invisible_keeper_is_not_offered(self):
         sens = self.add_photo("2026-12-19T10:00:00")
         self.run_sql("INSERT INTO photo_flags (sha256, sensitive) VALUES (?, 1)", (self.sha_of(sens),))

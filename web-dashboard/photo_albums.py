@@ -18,6 +18,7 @@ import threading
 from flask import Blueprint, g, jsonify, request
 
 import phone_upload
+import photo_burst
 import photo_index as pix
 import photo_system_tags as pst
 import photos
@@ -317,6 +318,7 @@ def api_phone_deleted():
       kept_photo_id — 서버에 살아 있는 대표(남긴) 사진의 photos.id. 아이폰이 GET /api/phone/photos/<id>/raw 로 원본을 받아
                       보관함에 저장할 수 있습니다. 지금 이 기기가 볼 수 없는 사진(민감·숨김 등)이거나 파일이 살아 있지 않으면 null.
       kept_kind — "gif" · "video" · "image" (kept_photo_id 가 없으면 null), kept_filename·kept_size 는 내려받기 표시용.
+                      "gif" 는 .gif 확장자·GIF·움직이는 그림(MPO·ARW 같은 정지 사진은 is_animated=1 이어도 image).
     넣지 않는 것: 살아 있는 파일이 하나라도 있는 사진, 휴지통에서 되돌린 사진, 같은 내용의 사본만 정리한 사진
     (남긴 사본이 디스크에서 안 보이는 것은 지운 것이 아닐 수 있음), 휴지통 기록 없이 사라진 사진."""
     if not phone_upload._authorized():
@@ -365,7 +367,7 @@ def _kept_media(conn, photo_id):
     """서버에 남은 대표 사진 — 아이폰이 원본을 내려받을 정보. 지금 이 기기가 볼 수 없거나(민감·숨김 등)
     살아 있는 파일(missing=0)이 없으면 None."""
     row = conn.execute(
-        f"""SELECT p.id, p.is_animated, p.media_type, p.size_bytes,
+        f"""SELECT p.id, p.is_animated, p.media_type, p.size_bytes, p.format,
                    f.file_name, f.rel_path, f.size_bytes AS file_size
               FROM photos p
               LEFT JOIN photo_flags fl ON fl.sha256 = p.sha256
@@ -376,7 +378,10 @@ def _kept_media(conn, photo_id):
         return None   # 볼 수 없거나 살아 있는 파일이 없음
     name = row["file_name"] or (row["rel_path"] or "").rsplit("/", 1)[-1] or f"photo_{row['id']}"
     ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
-    if row["is_animated"] or ext == "gif":
+    fmt = (row["format"] or "").strip().upper()
+    # GIF·움직이는 그림은 원본을 그대로 받아야 애니메이션이 살아 있습니다.
+    # MPO(iPhone 듀얼 카메라 JPEG)·ARW RAW 도 is_animated=1 이지만 정지 사진이라 photo_burst.is_animated_image 가 걸러 줍니다
+    if ext == "gif" or fmt == "GIF" or photo_burst.is_animated_image(fmt, row["is_animated"]):
         kind = "gif"
     elif (row["media_type"] or "image") == "video":
         kind = "video"
