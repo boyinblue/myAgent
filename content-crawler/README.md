@@ -177,6 +177,22 @@ Blogger JSON 피드(`feeds/posts/default?alt=json`)에서 본문 HTML 전체를 
 - `.env`에 `NAVER_COOKIE`(네이버 로그인 브라우저의 Cookie 헤더, `NID_AUT`/`NID_SES` 포함)가 있어야 합니다.
 - 쿠키로도 본문이 없던 글은 `[system] 로그인 쿠키로도 본문 접근 불가` 표시 후 건너뜁니다 (`--retry-locked`로 재시도).
 
+## 이메일 .eml 증분 수집 📧
+
+크롤러(Crawler) 일과의 마지막 단계에서 Gmail·Daum·Naver 받은메일함(INBOX)을 IMAP(SSL 993)으로
+읽어 `<Mails 루트>/{Gmail,Daum,Naver}/`에 `.eml`로 저장합니다 (`content-crawler/mail_collector.py`).
+Mails 루트는 `config.json`의 `mail_sync.root`, 없으면 `photo_index.media[0].path/Mails`(대시보드 메일 탭과 같은 폴더)입니다.
+
+- 파일 이름: `YYYYMMDD_HHMM_<보낸이 주소>_<제목>.eml`
+- 자격증명: 루트 `.env`의 `GOOGLE_EMAIL`/`GOOGLE_APP_PASSWORD`, `DAUM_EMAIL`/`DAUM_APP_PASSWORD`, `NAVER_EMAIL`/`NAVER_APP_PASSWORD`
+- 증분: `.runtime/mail_sync_state.json`의 UIDVALIDITY·UIDNEXT·마지막 UID 와 Message-ID 목록으로 다시 실행해도 중복 0통
+- `BODY.PEEK[]`로 읽어 읽음 표시를 남기지 않습니다. `mail_sync.enabled: false`면 꺼집니다.
+
+```bash
+python main.py --only mail       # 이메일 수집만
+python mail_collector.py         # 단독 실행
+```
+
 ## 사진 보관 · 본문 검색 · 백업 📦
 
 ### 사진 로컬 보관

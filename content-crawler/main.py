@@ -44,6 +44,7 @@ from utils.kakao_notifier import KakaoNotifier
 from utils.telegram_notifier import TelegramNotifier
 from utils.error_collector import ErrorCollector
 from scheduler import DailyDigestScheduler
+from mail_collector import collect_mail
 
 # 버전 정보 (아카이브 업데이트를 추적하기 위해)
 CRAWLER_VERSION = "2.2"
@@ -969,8 +970,8 @@ def main():
     parser.add_argument(
         "--only",
         action="append",
-        choices=["youtube", "naver", "urllist", "tistory", "blogger", "github"],
-        help="지정한 플랫폼만 크롤링 (여러 번 지정 가능, 예: --only blogger)",
+        choices=["youtube", "naver", "urllist", "tistory", "blogger", "github", "mail"],
+        help="지정한 플랫폼만 크롤링 (여러 번 지정 가능, 예: --only blogger · --only mail 은 이메일 수집만)",
     )
     parser.add_argument(
         "--recrawl",
@@ -1206,6 +1207,7 @@ def main():
     tistory_posts: List[Dict] = []
     naver_posts: List[Dict] = []
     blogger_posts: List[Dict] = []
+    mail_result: Dict = {}
     
     # 에러 수집 시작
     error_collector = ErrorCollector()
@@ -1237,6 +1239,10 @@ def main():
             if want("github"):
                 all_posts.extend(crawl_github_pages(config, args, archive_mgr))
 
+            if want("mail"):
+                # 크롤러(Crawler) 일과: 3사(Gmail·Daum·Naver) 받은메일함 .eml 증분 수집
+                mail_result = collect_mail(config)
+
     new_archived_count_youtube = get_number_of_new_archived(youtube_videos)
     new_archived_count_naver = get_number_of_new_archived(naver_posts)
     new_archived_count_tistory = get_number_of_new_archived(tistory_posts)
@@ -1252,6 +1258,10 @@ def main():
     print(f"  - 네이버 블로그 포스트: {len(naver_posts)}개 발견 / {new_archived_count_naver}개 추가")
     print(f"  - 티스토리 블로그 포스트: {len(tistory_posts)}개 발견 / {new_archived_count_tistory}개 추가")
     print(f"  - Blogger 포스트: {len(blogger_posts)}개 발견 / {new_archived_count_blogger}개 추가")
+    if mail_result:
+        mail_accounts = mail_result.get("accounts") or {}
+        mail_detail = " / ".join(f"{k} {v.get('saved', 0):,}통" for k, v in mail_accounts.items())
+        print(f"  - 이메일(.eml): 신규 {mail_result.get('saved', 0):,}통 저장 ({mail_detail})")
     duplicate_metrics = archive_mgr.get_duplicate_url_file_metrics()
     print(
         "  - URL 중복 md 상태: "
