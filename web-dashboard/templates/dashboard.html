@@ -5772,12 +5772,17 @@
       if (!keywordState.loaded) loadKeywords();
       loadCrawlStatus();
       loadCrawlProgress();
+      // 촬영일이 바뀐 뒤 달력 화면을 다시 열면(보고 있는 중) 한 번만 새로 받습니다
+      if (currentView === 'calendar' && photoState.staleViews && photoState.staleViews.calendar) { photoState.staleViews.calendar = false; loadCalendar(); }
     } else if (tabName === 'photos') {
       // 사진 관리 페이지에서 돌아왔으면 그 전에 보던 보기(전체·하루씩 등)로
       if (PHOTO_MANAGE_MODES.includes(photoState.mode)) setPhotoMode(photoBrowseMode());
       initPhotos();
       // 그사이 관리자에서 내려왔으면, 남아 있던 목록의 관리자 버튼을 지우려고 다시 그립니다
       if (photoState.adminStaleRender) { photoState.adminStaleRender = false; reloadPhotos(); }
+      // 촬영일·숨김이 바뀌어 오래된 보기(하루씩·앨범 등)로 돌아오면 그때 한 번만 다시 불러옵니다
+      else if (photoState.initialized && photoState.staleViews && photoState.staleViews[photoState.mode]) reloadPhotos();
+      else if (photoState.facetsStale) loadPhotoFacets();
       placeFirstPhotoCursor(photoResultsEl().id);   // 이미 불러 둔 목록으로 돌아온 경우
     } else if (tabName === 'history') {
       window.historyTab.open();
@@ -8922,9 +8927,20 @@
     try {
       const data = await postDayHidden(true);
       if (dayState.date !== date) return;
+      // 목록을 다시 불러오지 않고 지금 보이는 카드만 제자리에서 치웁니다
+      const ids = [...document.querySelectorAll('#dayPhotos .photo-cell[data-id]')].map((c) => Number(c.dataset.id));
       dayState.showHidden = false;
+      applyHiddenToPhotosInPlace(ids, true);
       await loadDayHiddenStatus();
-      renderDayPhotos(true);
+      const grid = document.getElementById('dayPhotos');
+      if (grid && !grid.querySelector('.photo-cell[data-id]')) {
+        const hiddenN = photoState.admin && dayState.dayHidden ? Number(dayState.dayHidden.hidden_count || 0) : 0;
+        grid.innerHTML = dayPhotoEmptyHtml(date, hiddenN);
+        const countEl = document.getElementById('dayPhotoCount');
+        if (countEl) countEl.textContent = '';
+        const moreBtn = document.getElementById('dayPhotoMore');
+        if (moreBtn) moreBtn.style.display = 'none';
+      }
       alert(`🙈 ${date} 사진 ${Number(data.updated || 0).toLocaleString()}장을 숨김 사진으로 처리했습니다.`);
     } catch (e) { alert('❌ ' + e.message); }
   }
@@ -8936,11 +8952,50 @@
     try {
       const data = await postDayHidden(false);
       if (dayState.date !== date) return;
+      const wasViewingHidden = !!dayState.showHidden;
+      const ids = [...document.querySelectorAll('#dayPhotos .photo-cell[data-id]')].map((c) => Number(c.dataset.id));
       dayState.showHidden = false;
-      await loadDayHiddenStatus();
-      renderDayPhotos(true);
+      if (wasViewingHidden) {
+        // 숨김 보기로 보고 있던 카드의 배지만 제자리에서 벗깁니다
+        applyHiddenToPhotosInPlace(ids, false);
+        await loadDayHiddenStatus();
+      } else {
+        // 화면에 없던 숨김 사진 카드만 받아 와서 덧붙입니다 (목록을 비우거나 맨 위로 올리지 않음)
+        markPhotoCachesStale();
+        await loadDayHiddenStatus();
+        await mergeDayPhotosInPlace();
+      }
       alert(`👁 숨김 사진 ${Number(data.updated || 0).toLocaleString()}장을 다시 보이게 했습니다.`);
     } catch (e) { alert('❌ ' + e.message); }
+  }
+
+  // 하루 보기의 사진 목록을 지우지 않고, 화면에 없는 사진 카드만 받아 와서 뒤에 덧붙입니다
+  async function mergeDayPhotosInPlace() {
+    const date = dayState.date;
+    const grid = document.getElementById('dayPhotos');
+    if (!date || !grid) return;
+    const daySort = (dayState.photoSort === 'name_asc' || dayState.photoSort === 'name_desc') ? dayState.photoSort : 'taken_asc';
+    const q = new URLSearchParams({ from: date, to: date, sort: daySort, page: 1, per_page: 120 });
+    if (photoSensitiveOn()) q.set('show_sensitive', '1');
+    if (photoState.admin && dayState.showHidden) q.set('show_hidden', '1');
+    try {
+      const data = await readApiJson(await fetch(`/api/photos?${q}`));
+      if (data.error || dayState.date !== date) return;
+      const items = data.items || [];
+      items.forEach((it) => { photoState.items[it.id] = it; photoState.rot[it.id] = it.rotation || 0; });
+      const have = new Set([...grid.querySelectorAll('.photo-cell[data-id]')].map((c) => Number(c.dataset.id)));
+      const missing = items.filter((it) => !have.has(Number(it.id)));
+      const empty = grid.querySelector('.day-photo-empty');
+      if (empty && items.length) empty.remove();
+      if (missing.length) {
+        grid.insertAdjacentHTML('beforeend', missing.map((it) => photoCell(it)).join(''));
+        observePhotoImpressions(grid);
+      }
+      const suffix = photoState.admin && dayState.showHidden ? ' (숨김 포함)' : '';
+      const countEl = document.getElementById('dayPhotoCount');
+      if (countEl) countEl.textContent = items.length ? `${Number(data.total || items.length).toLocaleString()}장${suffix}` : '';
+      updateDayPhotoSelectAllBtn();
+    } catch (e) { /* 목록은 그대로 둡니다 */ }
   }
 
   // 🙈 숨김 사진 보기 버튼 상태 (그날보기 헤더 · 관리자 전용) — 🔒 민감 사진 보기 토글 옆의 같은 방식 토글
@@ -9639,7 +9694,7 @@
   }
 
   // ---------------- Photos 탭 ----------------
-  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], items: {}, total: 0, rot: {}, thumbBust: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, personTag: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null, viewerFaces: null, viewerTagSources: {}, liked: {}, disliked: {}, enhance: null, enhanceMode: 'auto', showHidden: false, dayLinkDates: null, dayMonth: '', perRow: 0, viewerVoice: null, autoplayOnOpen: false, viewerEdit: null, viewerShowOriginal: false, sortPicked: false, searchAbort: null, searchSeq: 0 };
+  const photoState = { mode: 'all', page: 1, loading: false, initialized: false, admin: false, adminCheckedAt: 0, adminStaleRender: false, selecting: false, selected: new Set(), facets: null, groups: [], items: {}, total: 0, rot: {}, thumbBust: {}, seed: Math.floor(Math.random() * 2147483647), dir: null, personTag: null, folders: null, overlaps: [], prevBrowseMode: 'all', manageMode: 'duplicates', viewerId: null, viewerToken: 0, viewerNav: null, viewerFaces: null, viewerTagSources: {}, liked: {}, disliked: {}, enhance: null, enhanceMode: 'auto', showHidden: false, dayLinkDates: null, dayMonth: '', perRow: 0, viewerVoice: null, autoplayOnOpen: false, viewerEdit: null, viewerShowOriginal: false, sortPicked: false, searchAbort: null, searchSeq: 0, staleViews: {}, facetsStale: false };
 
   // 사진은 두 곳에 그립니다. 사진 탭(#tab-photos)은 보기(전체·하루씩·폴더·태그·지도),
   // 설정 탭의 🛠 사진 관리 카드(#settingsPhotoManageGroup)는 정리(같은 사진·비슷한 사진·HEIC·JPG 짝·휴지통)와 민감 사진만 보기. 지금 보이는 쪽에만 그립니다
@@ -10089,6 +10144,7 @@
       return;
     }
     photoState.facets = data;
+    photoState.facetsStale = false;
     updatePhotoErrorOptionCount(data.error_count);
     document.getElementById('photoSummary').textContent =
       (data.media.length ? `매체: ${data.media.map((m) => m.label).join(', ')}` : '연결된 매체 없음') +
@@ -10872,7 +10928,8 @@
     results.innerHTML = '<p style="color:var(--text-muted);">불러오는 중...</p>';
     updatePhotoFilterBadge();
     updatePhotoMobileCount();
-    if (photoState.admin) loadPhotoFacets();
+    if (photoState.staleViews) photoState.staleViews[photoState.mode] = false;   // 방금 다시 불러온 보기의 오래됨 표시를 해제합니다
+    if (photoState.admin) { photoState.facetsStale = false; loadPhotoFacets(); }
     loadMorePhotos(true);
   }
 
@@ -10974,6 +11031,8 @@
     if (bestId !== null && item.id === bestId) cls.push('keep');
     if (item.sensitive) cls.push('sensitive');
     if (item.hidden) cls.push('hidden-photo');
+    // 카드의 날짜 정렬 키 (촬영일이 없으면 서버가 알려 준 짐작 날짜 day)
+    const dayKey = item.day || (item.taken_at ? String(item.taken_at).slice(0, 10) : '');
     if (photoState.selected.has(item.id)) cls.push('selected');
     if (item.liked) cls.push('liked');
     if (item.disliked) cls.push('disliked');
@@ -11012,7 +11071,7 @@
     const dbPurgeBtn = photoState.admin && missingIds.length && disconnectReason !== 'media_unmounted'
       ? `<button type="button" class="photo-dbpurge-btn" data-file-ids="${missingIds.join(',')}" data-photo-id="${item.id}" data-disconnected="${disconnected ? '1' : '0'}" onclick="event.stopPropagation(); purgePhotoMissing(this)" title="DB에서 삭제 — 사라진 파일 행을 DB에서 정리합니다 (디스크 원본은 건드리지 않음)" aria-label="DB에서 삭제">🗑 DB</button>`
       : '';
-    return `<div class="${cls.join(' ')}" data-id="${item.id}" onclick="onPhotoClick(${item.id}, this, event)" ondblclick="onPhotoDblClick(${item.id}, this, event)" title="${escapeHtml((item.path || '') + sharp)}">
+    return `<div class="${cls.join(' ')}" data-id="${item.id}" data-day="${escapeHtml(dayKey)}" data-taken-at="${escapeHtml(item.taken_at || '')}" onclick="onPhotoClick(${item.id}, this, event)" ondblclick="onPhotoDblClick(${item.id}, this, event)" title="${escapeHtml((item.path || '') + sharp)}">
       <button type="button" class="photo-check" onclick="event.stopPropagation(); togglePhotoSelected(${item.id}, this.parentElement, event)" title="선택">✓</button>
       <img loading="lazy" src="${photoImgUrl(item.id, 's', item.rotation)}"${photoGifPreviewAttrs(gifItem)} alt="${escapeHtml(titleText)}" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'photo-noimg',textContent:'미리보기 없음'}))">
       ${badge}${extra}${voteBtns}${adminPhotoBtns}${dbPurgeBtn}<div class="photo-cap">${cap}</div>${shortCap ? `<span class="photo-cap-short">${shortCap}</span>` : ''}</div>`;
@@ -13648,7 +13707,7 @@
     applyPhotoTakenAt(id, data);
   }
 
-  // 바뀐 촬영일을 보기 창·하루 보기 버튼·목록에 바로 반영합니다
+  // 바뀐 촬영일을 보기 창·하루 보기 버튼·목록에 바로 반영합니다 (목록 전체를 다시 부르지 않고 제자리 갱신)
   function applyPhotoTakenAt(id, data) {
     photoState.viewerTakenAt = data.taken_at || '';
     const dd = document.getElementById('photoTakenAtRow');
@@ -13656,7 +13715,133 @@
     const dayBox = document.getElementById('photoViewerDay');
     if (dayBox) dayBox.innerHTML = photoViewerDayBtnHtml(data.day);
     if (typeof refreshViewerHistory === 'function') refreshViewerHistory(id);
-    refreshAfterBulk();  // 지금 보는 목록·달력·개수 다시 불러오기
+    if (typeof applyPhotoTakenAtInView === 'function') applyPhotoTakenAtInView(id, data);   // 목록·묶음·이웃은 제자리에서 맞춥니다 (전체 새로고침 없음)
+  }
+
+  // 사진의 날짜 키 — 서버가 알려 준 day(촬영일이 없으면 파일명·수정일로 짐작한 날) 우선, 없으면 taken_at 의 날짜
+  function photoDayKey(item) {
+    if (!item) return '';
+    if (item.day) return String(item.day);
+    return item.taken_at ? String(item.taken_at).slice(0, 10) : '';
+  }
+
+  // 촬영일이 바뀐 사진이 지금 보고 있는 날짜 필터(하루 보기·기간·연도·월·날짜 없음)에 아직 속하는지
+  function photoMatchesCurrentDateView(id) {
+    const it = photoState.items[id] || {};
+    const day = photoDayKey(it);
+    const takenAt = it.taken_at ? String(it.taken_at) : '';
+    const dayTab = document.getElementById('tab-day');
+    if (dayTab && dayTab.classList.contains('active')) return !dayState.date || day === dayState.date;
+    if (photoState.mode !== 'all') return true;   // 다른 보기는 날짜 필터를 쓰지 않습니다 (캐시만 오래됨으로 표시)
+    const val = (elId) => { const el = document.getElementById(elId); return el ? String(el.value || '').trim() : ''; };
+    const from = val('photoFrom'), to = val('photoTo');
+    if (from && !(day && day >= from)) return false;
+    if (to && !(day && day <= to)) return false;
+    const year = val('photoYear');
+    if (year === 'none') { if (takenAt) return false; }
+    else if (year && takenAt.slice(0, 4) !== year) return false;
+    const month = val('photoMonth');
+    if (month && takenAt.slice(5, 7) !== String(month).padStart(2, '0')) return false;
+    const hasConds = val('photoHas').split(',').map((s) => s.trim()).filter(Boolean);
+    if (hasConds.includes('no_date') && takenAt) return false;
+    return true;
+  }
+
+  // 바뀐 촬영일을 photoState(목록 항목·묶음·뷰어·이웃 줄)의 같은 사진 객체들에 즉시 반영합니다
+  function updatePhotoTakenAtState(id, takenAt, day) {
+    const t = takenAt || null;
+    const d = day || (t ? String(t).slice(0, 10) : null);
+    const apply = (obj) => { obj.taken_at = t; if (d) obj.day = d; else delete obj.day; };
+    const hit = (o) => o && typeof o === 'object' && Number(o.id) === Number(id);
+    if (photoState.items[id]) apply(photoState.items[id]);
+    if (hit(photoState.viewerDetail)) apply(photoState.viewerDetail);
+    (photoState.groups || []).forEach((g) => {
+      if (!g || typeof g !== 'object') return;
+      if (hit(g.photo)) apply(g.photo);
+      if (hit(g.heic)) apply(g.heic);
+      ['photos', 'allPhotos'].forEach((k) => { if (Array.isArray(g[k])) g[k].forEach((p) => { if (hit(p)) apply(p); }); });
+      if (Array.isArray(g.jpgs)) g.jpgs.forEach((j) => { if (j && hit(j.photo)) apply(j.photo); });
+    });
+    const nav = photoState.viewerNav;
+    if (nav && Number(nav.id) === Number(photoState.viewerId)) {
+      if (hit(nav.current)) apply(nav.current);
+      ['prevItems', 'nextItems'].forEach((k) => { if (Array.isArray(nav[k])) nav[k].forEach((p) => { if (hit(p)) apply(p); }); });
+    }
+    if (typeof burstWizard !== 'undefined' && burstWizard && Array.isArray(burstWizard.photos)) {
+      burstWizard.photos.forEach((p) => { if (hit(p)) apply(p); });
+    }
+  }
+
+  // 목록 카드에 적힌 날짜 캡션·정렬 키(data-day · data-taken-at)만 다시 씁니다 — 썸네일은 그대로입니다
+  function refreshPhotoDateCards(id) {
+    const it = photoState.items[id];
+    if (!it) return;
+    const dayKey = photoDayKey(it);
+    document.querySelectorAll(`.photo-cell[data-id="${id}"]`).forEach((cell) => {
+      cell.dataset.day = dayKey;
+      cell.dataset.takenAt = it.taken_at || '';
+      const cap = cell.querySelector('.photo-cap');
+      if (cap) cap.innerHTML = photoCapHtml(it);
+      const shortEl = cell.querySelector('.photo-cap-short');
+      if (shortEl) {
+        const shortHtml = photoShortCapHtml(it);
+        if (shortHtml) shortEl.innerHTML = shortHtml; else shortEl.remove();
+      }
+    });
+  }
+
+  // 사진이 모두 빠진 묶음(같은 사진·비슷한 사진·HEIC 짝)은 머리글도 함께 치웁니다
+  function pruneEmptyPhotoGroups() {
+    document.querySelectorAll('.photo-group').forEach((g) => { if (!g.querySelector('.photo-cell[data-id]')) g.remove(); });
+  }
+
+  // 전체 재조회가 정말 필요한 화면(하루씩·앨범·지도·폴더·태그·달력·필터 선택지)은 지금 다시 부르지 않고
+  // 오래됨 표시만 해 두어 다음에 그 화면을 열 때 갱신합니다
+  function markPhotoCachesStale() {
+    photoState.staleViews = photoState.staleViews || {};
+    ['days', 'albums', 'map', 'folders', 'tags'].forEach((m) => { photoState.staleViews[m] = true; });
+    photoState.staleViews.calendar = true;
+    photoState.facetsStale = true;
+    photoState.tags = null;
+  }
+
+  // 현재 날짜 필터에 더 이상 속하지 않는 사진 카드만 제자리에서 빼고 개수를 줄입니다 (전체 새로고침 없음)
+  function removePhotoDateCardFromView(id) {
+    const cells = [...document.querySelectorAll(`.photo-cell[data-id="${id}"]`)];
+    if (!cells.length) return 0;
+    closePhotoOverlays();
+    cells.forEach((c) => c.remove());
+    pruneEmptyPhotoGroups();
+    forgetRemovedPhotoSelection(id);
+    const onDay = !!(document.getElementById('tab-day') && document.getElementById('tab-day').classList.contains('active'));
+    if (onDay) {
+      bumpDayPhotoCount(-cells.length);
+      const grid = document.getElementById('dayPhotos');
+      if (grid && !grid.querySelector('.photo-cell[data-id]')) {
+        const hiddenN = photoState.admin && dayState.dayHidden ? Number(dayState.dayHidden.hidden_count || 0) : 0;
+        grid.innerHTML = dayPhotoEmptyHtml(dayState.date, hiddenN);
+        const moreBtn = document.getElementById('dayPhotoMore');
+        if (moreBtn) moreBtn.style.display = 'none';
+      }
+      loadDayHiddenStatus();
+    } else if (photoState.mode === 'all' || photoState.mode === 'sensitive') {
+      bumpPhotoTotal(-cells.length);
+    }
+    return cells.length;
+  }
+
+  // 촬영일 변경을 현재 화면에 제자리 반영합니다 — 목록 전체를 다시 부르지 않습니다
+  function applyPhotoTakenAtInView(id, data) {
+    const takenAt = data && data.taken_at ? data.taken_at : null;
+    const day = data && data.day ? data.day : (takenAt ? String(takenAt).slice(0, 10) : null);
+    updatePhotoTakenAtState(id, takenAt, day);
+    refreshPhotoDateCards(id);
+    if (typeof renderViewerStrip === 'function') renderViewerStrip();
+    markPhotoCachesStale();
+    const it = photoState.items[id];
+    if (it && !photoMatchesCurrentDateView(id)) removePhotoDateCardFromView(id);
+    // 뷰어가 열려 있으면 이웃(촬영 시간순)도 새 날짜 기준으로 다시 확인합니다 — 목록 새로고침이 아닙니다
+    if (photoState.viewerId === id && typeof loadViewerNeighbors === 'function') loadViewerNeighbors(id, photoState.viewerToken);
   }
 
   // 사람이 입력하는 설명·태그·관련 링크. 사진 내용 기준이라 같은 사진의 다른 사본에도 함께 보입니다
@@ -14716,11 +14901,13 @@
 
   // 🙈 숨김 사진 토글 (관리자 — 민감 사진 🔒 과 별개)
   // 숨김 사진을 숨긴 채로 지정하면 칸을 치우고, 숨김 사진만 보기에서 해제해도 칸을 치웁니다
+  // 목록 전체를 다시 부르지 않고 해당 사진 카드·상태만 제자리에서 바꿉니다
   async function toggleHidden(id) {
     if (!(await ensurePhotoAdmin('숨김 사진은 관리자만 바꿀 수 있습니다. 로그인한 뒤 다시 시도해 주세요.'))) return;
     const cells = [...document.querySelectorAll(`.photo-cell[data-id="${id}"]`)];
     const viewed = photoState.viewerDetail && photoState.viewerDetail.id === id ? photoState.viewerDetail : null;
-    const current = viewed ? !!viewed.hidden : cells.some((c) => c.classList.contains('hidden-photo'));
+    const item = photoState.items[id];
+    const current = item && item.hidden != null ? !!item.hidden : (viewed ? !!viewed.hidden : cells.some((c) => c.classList.contains('hidden-photo')));
     const next = !current;
     const { resp, data } = await adminSend('/api/photos/hidden', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids: [id], hidden: next }) }, '숨김 사진은 관리자만 바꿀 수 있습니다. 로그인한 뒤 다시 시도해 주세요.');
@@ -14730,32 +14917,110 @@
       return;
     }
     const on = !!data.hidden;
-    if (viewed) viewed.hidden = on;
     const onDay = document.getElementById('tab-day').classList.contains('active');
-    const viewingHiddenOnDay = onDay && dayState.showHidden && photoState.admin;
-    const hiddenOnly = !onDay && document.getElementById('photoHas') && document.getElementById('photoHas').value === 'hidden';
-    const gone = hiddenOnly ? !on : (on && !viewingHiddenOnDay);
+    // 관리자가 '숨김 보기'(그날 보기 · 사진 탭)를 켜고 보는 중이면 숨김 사진도 목록에 남아 있으므로 배지·버튼만 바꿉니다
+    const viewingHidden = onDay ? !!(dayState.showHidden && photoState.admin) : photoHiddenOn();
+    const hasSel = document.getElementById('photoHas');
+    const hiddenOnly = !onDay && !!(hasSel && hasSel.value === 'hidden');   // 🙈 숨김 사진만 보기
+    const gone = hiddenOnly ? !on : (on && !viewingHidden);
     if (gone) {
       closePhotoOverlays();
+      // 뷰어로 보고 있는 사진이면 카드를 치우기 전에 다음(없으면 이전) 사진을 먼저 찾아 둡니다
+      const viewerOpen = document.getElementById('photoViewer').style.display !== 'none' && photoState.viewerId === id;
+      const nav = viewerOpen ? viewerNavTargets() : null;
       cells.forEach((c) => c.remove());
       forgetRemovedPhotoSelection(id);
-      if (!onDay && (photoState.mode === 'all' || photoState.mode === 'sensitive')) bumpPhotoTotal(-1);
-      if (['duplicates', 'similar', 'heic'].includes(photoState.mode)) { if (!onDay) reloadPhotos(); }
-      if (document.getElementById('photoViewer').style.display !== 'none') closePhotoViewer();
-      if (onDay) { loadDayHiddenStatus(); renderDayPhotos(true); }
+      applyPhotoHiddenState(id, on);
+      pruneEmptyPhotoGroups();
+      if (onDay) { bumpDayPhotoCount(-1); loadDayHiddenStatus(); }
+      else if (photoState.mode === 'all' || photoState.mode === 'sensitive') bumpPhotoTotal(-1);
+      markPhotoCachesStale();
+      if (typeof refreshViewerHistory === 'function') refreshViewerHistory(id);
+      if (viewerOpen) advanceViewerAfterHidden(nav);   // 뷰어 안이면 다음 사진으로 자연스럽게 이동 (없으면 닫기)
       return;
     }
     closePhotoOverlays();
-    cells.forEach((c) => {
-      c.classList.toggle('hidden-photo', on);
-      const badge = c.querySelector('.photo-hidden-badge');
-      if (on && !badge) c.insertAdjacentHTML('afterbegin', '<span class="photo-hidden-badge" title="숨김 사진">🙈</span>');
-      else if (!on && badge) badge.remove();
-      syncHiddenBtn(c.querySelector('.photo-hidden-btn'), on);
-    });
+    applyPhotoHiddenState(id, on);
+    cells.forEach((c) => syncHiddenCell(c, on));
     if (viewed && document.getElementById('photoViewer').style.display !== 'none') syncViewerHidden(on);
     if (onDay) loadDayHiddenStatus();
+    markPhotoCachesStale();
     if (typeof refreshViewerHistory === 'function') refreshViewerHistory(id);
+  }
+
+  // 숨김 상태를 photoState(목록 항목·묶음·뷰어)의 같은 사진 객체들에 즉시 반영합니다
+  function applyPhotoHiddenState(id, on) {
+    const flag = !!on;
+    const hit = (o) => o && typeof o === 'object' && Number(o.id) === Number(id);
+    if (photoState.items[id]) photoState.items[id].hidden = flag;
+    if (hit(photoState.viewerDetail)) photoState.viewerDetail.hidden = flag;
+    (photoState.groups || []).forEach((g) => {
+      if (!g || typeof g !== 'object') return;
+      if (hit(g.photo)) g.photo.hidden = flag;
+      if (hit(g.heic)) g.heic.hidden = flag;
+      ['photos', 'allPhotos'].forEach((k) => { if (Array.isArray(g[k])) g[k].forEach((p) => { if (hit(p)) p.hidden = flag; }); });
+      if (Array.isArray(g.jpgs)) g.jpgs.forEach((j) => { if (j && hit(j.photo)) j.photo.hidden = flag; });
+    });
+    if (typeof burstWizard !== 'undefined' && burstWizard && Array.isArray(burstWizard.photos)) {
+      burstWizard.photos.forEach((p) => { if (hit(p)) p.hidden = flag; });
+    }
+  }
+
+  // 카드 한 장의 숨김 모양(🙈 배지·테두리·버튼)을 상태에 맞춥니다
+  function syncHiddenCell(cell, on) {
+    if (!cell) return;
+    cell.classList.toggle('hidden-photo', !!on);
+    const badge = cell.querySelector('.photo-hidden-badge');
+    if (on && !badge) cell.insertAdjacentHTML('afterbegin', '<span class="photo-hidden-badge" title="숨김 사진">🙈</span>');
+    else if (!on && badge) badge.remove();
+    syncHiddenBtn(cell.querySelector('.photo-hidden-btn'), on);
+  }
+
+  // 뷰어에서 숨긴 사진이 목록에서 빠지면 그 자리에 다음(없으면 이전) 사진을 이어서 보여 줍니다
+  function advanceViewerAfterHidden(nav) {
+    const nextId = nav && nav.next != null ? nav.next : (nav && nav.prev != null ? nav.prev : null);
+    if (nextId != null) openPhotoViewer(nextId);
+    else closePhotoViewer();
+  }
+
+  // 여러 사진의 숨김/해제를 제자리에서 반영합니다 — 목록 전체를 다시 부르지 않습니다
+  // 반환: { removed: 화면에서 치운 사진 수, kept: 상태만 바꾼 사진 수, removedIds, keptIds }
+  function applyHiddenToPhotosInPlace(ids, on) {
+    const idList = [...new Set((ids || []).map(Number).filter((n) => n > 0))];
+    const out = { removed: 0, kept: 0, removedIds: [], keptIds: [] };
+    if (!idList.length) return out;
+    const onDay = !!(document.getElementById('tab-day') && document.getElementById('tab-day').classList.contains('active'));
+    const viewingHidden = onDay ? !!(dayState.showHidden && photoState.admin) : photoHiddenOn();
+    const hasSel = document.getElementById('photoHas');
+    const hiddenOnly = !onDay && !!(hasSel && hasSel.value === 'hidden');
+    const gone = hiddenOnly ? !on : (on && !viewingHidden);
+    const viewerOpen = document.getElementById('photoViewer').style.display !== 'none';
+    let removedCells = 0;
+    idList.forEach((id) => {
+      applyPhotoHiddenState(id, on);
+      const cells = [...document.querySelectorAll(`.photo-cell[data-id="${id}"]`)];
+      if (gone) {
+        cells.forEach((c) => c.remove());
+        removedCells += cells.length;
+        forgetRemovedPhotoSelection(id);
+        out.removed += 1;
+        out.removedIds.push(id);
+      } else {
+        cells.forEach((c) => syncHiddenCell(c, on));
+        out.kept += 1;
+        out.keptIds.push(id);
+        if (viewerOpen && photoState.viewerId === id) syncViewerHidden(on);
+      }
+      if (typeof refreshViewerHistory === 'function') refreshViewerHistory(id);
+    });
+    if (gone && removedCells) {
+      pruneEmptyPhotoGroups();
+      if (onDay) bumpDayPhotoCount(-removedCells);
+      else if (photoState.mode === 'all' || photoState.mode === 'sensitive') bumpPhotoTotal(-removedCells);
+    }
+    if (onDay) loadDayHiddenStatus();
+    markPhotoCachesStale();
+    return out;
   }
 
   function syncViewerHidden(on) {
@@ -17442,7 +17707,20 @@
       const data = await readApiJson(resp);
       if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
       if (status) status.textContent = `✅ ${data.applied_count}장 반영` + (data.skipped_count ? ` · ${data.skipped_count}장 건너뜀` : '');
-      if (photoState.initialized) { reloadPhotos(); loadPhotoFacets(); }
+      // 목록 전체를 다시 부르지 않고 새 촬영일을 사진 정보·카드에 제자리 반영합니다
+      const applied = Array.isArray(data.applied) ? data.applied : [];
+      applied.forEach((a) => {
+        const pid = Number(a.photo_id);
+        if (!pid) return;
+        const t = a.taken_at || null;
+        const d = t ? String(t).slice(0, 10) : null;
+        if (photoState.items[pid]) { updatePhotoTakenAtState(pid, t, d); refreshPhotoDateCards(pid); }
+      });
+      applied.forEach((a) => {
+        const pid = Number(a.photo_id);
+        if (pid && photoState.items[pid] && !photoMatchesCurrentDateView(pid)) removePhotoDateCardFromView(pid);
+      });
+      if (applied.length) markPhotoCachesStale();
       loadPhotoDateCandidates(true);
     } catch (error) {
       if (status) status.textContent = '';
@@ -20938,11 +21216,18 @@
     const { resp, data } = await adminSend('/api/photos/hidden', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids, hidden }) }, '숨김 사진은 관리자만 바꿀 수 있습니다. 로그인한 뒤 다시 시도해 주세요.');
     if (!resp.ok) { alert('❌ ' + (data.error || resp.status)); return; }
+    const on = !!data.hidden;
+    // 뷰어로 보고 있는 사진이 치워질 사진이면 카드를 치우기 전에 다음(없으면 이전) 사진을 먼저 찾아 둡니다
+    const viewerOpen = document.getElementById('photoViewer').style.display !== 'none';
+    const viewingId = viewerOpen ? photoState.viewerId : null;
+    const nav = viewingId != null && ids.map(Number).includes(Number(viewingId)) ? viewerNavTargets() : null;
     closePhotoOverlays();
+    // 목록을 다시 불러오지 않고 고른 사진 카드·상태만 제자리에서 바꿉니다
+    const res = applyHiddenToPhotosInPlace(ids, on);
     clearPhotoSelection();
     photoState.tags = null;
-    if (document.getElementById('tab-day').classList.contains('active')) { renderDayPhotos(true); loadDayHiddenStatus(); }
-    else { reloadPhotos(); }
+    if (nav && res.removedIds.includes(Number(viewingId))) advanceViewerAfterHidden(nav);
+    return res;
   }
 
   // ---- 사진 내려받기 · 스마트폰 내보내기(공유 시트) ----
