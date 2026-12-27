@@ -1956,6 +1956,18 @@ def _burst_frame_ms(source):
     return photo_burst.parse_frame_ms(raw)
 
 
+def _burst_use_enhanced(source):
+    """GIF 재료로 캐시된 ✨ 자동 보정본을 쓸지 (기본 True — 보정본이 있는 프레임만 보정본, 나머지는 원본)."""
+    if not isinstance(source, dict):
+        return True
+    raw = source.get("use_enhanced", True)
+    if raw is None:
+        return True
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
 class BurstGifError(Exception):
     """연속 사진 GIF 생성이 거부된 사유 (HTTP 상태·기계 판독 코드 포함)."""
 
@@ -1991,7 +2003,7 @@ def resolve_cleanup_mode(body):
 
 def create_burst_gif_for_ids(ids, keep_id, max_distance=SIMILAR_FILTER_DISTANCE, max_gap=None,
                              size=800, delay_ms=300, cleanup=False, actor="대시보드", output_dir=None,
-                             selection=False, cleanup_mode=None):
+                             selection=False, cleanup_mode=None, use_enhanced=True):
     """연속으로 찍은 사진 id 들로 GIF 를 만들어 저장합니다.
 
     관리자 화면(/api/photos/bursts/gif)과 아이폰 정리 탭(/api/phone/bursts/gif)이 함께 씁니다.
@@ -1999,6 +2011,8 @@ def create_burst_gif_for_ids(ids, keep_id, max_distance=SIMILAR_FILTER_DISTANCE,
     output_dir: 매체 루트 기준 저장 폴더 (None 이면 대표 사진과 같은 폴더). 잘못된 경로는 BurstGifError(400).
     cleanup_mode: keep_all(원본 유지) | keep_rep(대표 사진만 남김) | delete_all(모든 원본 정리함으로).
                   None 이면 예전 cleanup 불리언과 하위 호환합니다 (cleanup=True → keep_rep, False → keep_all).
+    use_enhanced: True(기본)면 ✨ 자동 보정 캐시(.runtime/enhanced_cache)가 있는 프레임만 보정본 JPEG 로 넣고,
+                  캐시가 없는 프레임은 원본+보기 회전으로 넣습니다. False 면 모두 원본으로 만듭니다.
     selection=True 면 연속 촬영 묶음이 아닌 임의로 고른 사진(photo_ids)으로도 만듭니다. 이때 사진이 실제로
     있는지·이미지인지(동영상·움직이는 GIF 아님)·관리자가 다룰 수 있는지 확인하고 촬영 시각 순으로 정렬합니다.
     selection=False(기본)면 DB 기준으로 연속 촬영 묶음인지 다시 확인하고, 성공하면 result dict 를 돌려줍니다.
@@ -2064,8 +2078,17 @@ def create_burst_gif_for_ids(ids, keep_id, max_distance=SIMILAR_FILTER_DISTANCE,
             raise BurstGifError(f"원본이 연결된 매체에 없는 사진이 {len(lost)}장 있어 만들지 않았습니다",
                                 409, "source_missing")
         try:
+            # ✨ 자동 보정 캐시 경로는 enhance.py 헬퍼를 그대로 재사용합니다 (캐시 파일이 없으면 원본 사용)
+            finder = None
+            if use_enhanced:
+                try:
+                    import enhance as enhance_api
+                    finder = enhance_api.find_cached_enhanced
+                except Exception:
+                    finder = None
             gif = photo_burst.create_burst_gif(conn, cfg, ids, keep_id, sources, size, delay_ms, actor=actor,
-                                               output_dir=output_dir)
+                                               output_dir=output_dir, use_enhanced=bool(use_enhanced),
+                                               enhanced_finder=finder)
         except photo_burst.BurstError as exc:
             raise BurstGifError(str(exc), 409)
         except sqlite3.OperationalError as exc:
@@ -2078,7 +2101,8 @@ def create_burst_gif_for_ids(ids, keep_id, max_distance=SIMILAR_FILTER_DISTANCE,
                   "frames": len(ids), "batch": None, "moved": 0, "skipped": [],
                   "frame_ms": delay_ms, "delay_ms": delay_ms, "note": gif.get("note"),
                   "output_dir": os.path.dirname(gif["path"]), "cleanup_mode": mode,
-                  "width": gif.get("width"), "height": gif.get("height")}
+                  "width": gif.get("width"), "height": gif.get("height"),
+                  "use_enhanced": bool(use_enhanced), "enhanced_frames": int(gif.get("enhanced_frames") or 0)}
         if mode != "keep_all":
             # delete_all 은 대표 사진까지 포함해 모든 원본을, keep_rep 는 대표만 남기고 나머지를 정리함으로 옮깁니다.
             # 여기에 오기 전에 create_burst_gif 가 GIF 파일 저장·색인·메타데이터 기록을 모두 끝냈습니다.
@@ -2129,6 +2153,7 @@ def api_photo_burst_gif():
     frame_ms: 프레임 간격 80~2000ms (기본 300). output_dir: 매체 루트 기준 저장 폴더 (기본: 대표 사진과 같은 폴더).
     cleanup_mode: keep_all(원본 유지) | keep_rep(대표 사진만 남기기) | delete_all(모든 원본을 정리함으로).
     없으면 예전 cleanup 불리언과 하위 호환합니다 (cleanup=true → keep_rep, cleanup=false/미지정 → keep_all).
+    use_enhanced: ✨ 자동 보정 캐시가 있는 프레임은 보정본으로, 없으면 원본으로 만듭니다 (기본 true, false 면 전부 원본).
     GIF 저장·등록이 끝난 뒤에만 원본을 정리함으로 옮기고 (되돌릴 수 있음), 응답에 cleanup_mode·moved·batch·skipped 를 돌려줍니다.
     새 GIF 의 photo_flags.note·photo_history 에 원본 목록·대표·간격·해상도·용량·정리함 이동을 기록합니다."""
     denied = _require_admin()
@@ -2166,6 +2191,7 @@ def api_photo_burst_gif():
     output_dir = body.get("output_dir")
     if output_dir is not None and not isinstance(output_dir, str):
         return jsonify({"error": "output_dir 은 폴더 경로 문자열이어야 합니다"}), 400
+    use_enhanced = _burst_use_enhanced(body)
     if len(wanted) < 2 or keep_id not in wanted:
         return jsonify({"error": "대표 사진을 포함해 두 장 이상 골라야 합니다"}), 400
     if len(wanted) > photo_burst.GIF_MAX_FRAMES:
@@ -2175,7 +2201,7 @@ def api_photo_burst_gif():
     try:
         result = create_burst_gif_for_ids(wanted, keep_id, max_distance, max_gap, size, frame_ms,
                                           cleanup=body.get("cleanup") is True, cleanup_mode=cleanup_mode,
-                                          output_dir=output_dir, selection=selection)
+                                          output_dir=output_dir, selection=selection, use_enhanced=use_enhanced)
     except BurstGifError as exc:
         return exc.response()
     return jsonify(result)

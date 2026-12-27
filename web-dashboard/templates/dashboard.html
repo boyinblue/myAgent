@@ -616,6 +616,15 @@
     .photo-sel-bar button:hover { background: var(--bg-inverse); }
     .photo-sel-bar button.danger { background: var(--danger-solid); border-color: var(--danger); }
     .photo-sel-bar button:disabled { opacity: 0.55; cursor: default; }
+    /* ✨ 자동 보정 일괄 진행 막대 (관리자 · 선택한 사진을 1장씩 차례로 보정) */
+    .enhance-batch-bar { position: fixed; left: 50%; bottom: 84px; transform: translateX(-50%); z-index: 1490; display: flex; align-items: center; gap: 10px;
+      max-width: calc(100vw - 24px); padding: 9px 14px; border-radius: 14px; background: rgba(15,23,42,0.94); color: #fff; font-size: 13px;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.35); }
+    .enhance-batch-bar[hidden] { display: none; }
+    .enhance-batch-track { width: 140px; height: 6px; border-radius: 999px; background: rgba(255,255,255,0.22); overflow: hidden; flex: none; }
+    .enhance-batch-fill { height: 100%; width: 0; background: var(--accent-solid, #3b82f6); transition: width 0.2s; }
+    .enhance-batch-bar button { background: var(--danger-solid); border: none; border-radius: 8px; color: #fff; padding: 4px 10px; font-size: 12px; cursor: pointer; flex: none; }
+    .enhance-batch-bar button:disabled { opacity: 0.5; cursor: default; }
     /* 사진 내려받기·내보내기 안내 (하단 잠깐 떠오르는 토스트) */
     /* 📄 스크린샷·문서 감지 정리: 썸네일 위 감지 근거 배지(AI: 스크린샷·AI: 문서·파일명/폴더)와 ⚠ 보호 표시 */
     .photo-cell .photo-doc-ev { position: absolute; left: 4px; right: 4px; bottom: 34px; z-index: 2; display: flex; flex-wrap: wrap; gap: 3px; pointer-events: none; }
@@ -3981,12 +3990,22 @@
         <button type="button" onclick="markSelectedPhotos(false)">민감 해제</button>
         <button type="button" onclick="markSelectedHidden(true)" title="숨김 사진으로 지정 (민감 사진과 별개)">🙈 숨김</button>
         <button type="button" onclick="markSelectedHidden(false)" title="숨김 해제">👁 숨김 해제</button>
+        <button type="button" id="photoSelEnhance" onclick="bulkEnhanceSelected()" title="고른 사진에 ✨ 자동 보정을 차례로 실행합니다 (관리자 · 동영상·움직이는 GIF 제외 · 보정본은 서버 캐시에 저장)">✨ 자동 보정</button>
         <button type="button" class="danger" onclick="bulkDeleteSelected()" title="휴지통으로 옮깁니다 (Delete)">🗑 삭제</button>
         <button type="button" class="danger" onclick="bulkDeletePermanently()" title="휴지통을 거치지 않고 바로 완전히 지웁니다. 되돌릴 수 없습니다 (Shift+Delete)">⛔ 완전 삭제</button>
       </span>
       {% endif %}
       <button type="button" onclick="clearPhotoSelection()" title="선택 해제">✕</button>
     </div>
+
+    {% if is_admin_user %}
+    <!-- ✨ 자동 보정 일괄 진행 막대 (관리자 · 선택한 사진을 1장씩 차례로 보정) -->
+    <div id="enhanceBatchBar" class="enhance-batch-bar" hidden role="status" aria-live="polite">
+      <span id="enhanceBatchText">✨ 자동 보정 준비 중…</span>
+      <div class="enhance-batch-track" aria-hidden="true"><div id="enhanceBatchFill" class="enhance-batch-fill"></div></div>
+      <button type="button" id="enhanceBatchCancel" onclick="cancelEnhanceBatch()">취소</button>
+    </div>
+    {% endif %}
 
     <div id="photoViewer" class="photo-viewer" role="dialog" aria-modal="true" aria-label="사진 상세보기" style="display:none;" onclick="if(event.target===this) closePhotoViewer()">
       <div class="photo-viewer-body">
@@ -12054,6 +12073,8 @@
         items.push({ icon: '🎞️', text: excludedNote ? `GIF 만들기 (${excludedNote} 제외)` : 'GIF 만들기',
           run: () => openBurstWizardForPhotos(imageIds, keepId, videoCount, animatedCount) });
       }
+      // ✨ 자동 보정 일괄: 고른 사진을 1장씩 차례로 보정합니다 (동영상·움직이는 GIF 는 자동 제외)
+      items.push({ icon: '✨', text: one ? '자동 보정' : `자동 보정 (${ids.length.toLocaleString()}장)`, run: bulkEnhanceSelected });
       if (one && !sensitive) items.push({ icon: '✨', text: '제미나이에게 물어보기', run: async () => {
         await openPhotoViewer(id);   // 의견 입력칸과 결과는 크게 보기의 AI 칸에 있습니다
         if (photoState.viewerDetail?.id === id) askPhotoAi(id, 'gemini');
@@ -13162,6 +13183,110 @@
     syncViewerEnhance();
     applyViewerEnhanceImage(id, st.url);
     return true;
+  }
+
+  // ---- ✨ 자동 보정 일괄 (관리자 전용): 선택한 사진을 단건 API 로 1장씩 차례로 보정합니다 ----
+  // 원본 파일은 그대로 두고 서버가 .runtime/enhanced_cache/ 에 보정본 JPEG 를 영속 캐시합니다(GET /enhanced).
+  // 캐시가 있으면 다시 보정하지 않고 재사용하며, 1GB 상한을 넘으면 오래된 보정본부터 정리됩니다.
+  const enhanceBatch = { running: false, cancelled: false, total: 0, done: 0, ok: 0, failed: 0, cached: 0, skipped: 0,
+    failedIds: [], mode: 'auto', current: null, lastError: '' };
+  const ENHANCE_BATCH_FATAL = /LLM PC에 연결하지 못했습니다|LLM Dashboard 토큰|LLM Dashboard 주소|LLM 자동 보정 엔진|requests 모듈/;
+
+  // 동영상·움직이는 GIF 는 자동 제외합니다 (나머지는 보정 대상)
+  function enhanceTargetIds(ids) {
+    const targets = [], videos = [], animated = [];
+    (ids || []).forEach((pid) => {
+      if (photoIsVideoItem(pid)) videos.push(pid);
+      else if (photoIsAnimatedImageItem(pid)) animated.push(pid);
+      else targets.push(pid);
+    });
+    return { targets, videos, animated };
+  }
+
+  function renderEnhanceBatchBar() {
+    const bar = document.getElementById('enhanceBatchBar');
+    if (!bar) return;
+    bar.hidden = !enhanceBatch.running;
+    const total = enhanceBatch.total || 0;
+    const done = Math.min(enhanceBatch.done, total);
+    const text = document.getElementById('enhanceBatchText');
+    if (text) text.textContent = `✨ 자동 보정 ${done} / ${total}${enhanceBatch.cancelled ? ' · 취소 중…' : (enhanceBatch.current ? ` · #${enhanceBatch.current}` : '')}`;
+    const fill = document.getElementById('enhanceBatchFill');
+    if (fill) fill.style.width = `${total ? Math.round((done / total) * 100) : 0}%`;
+    const cancel = document.getElementById('enhanceBatchCancel');
+    if (cancel) { cancel.disabled = !enhanceBatch.running || enhanceBatch.cancelled; cancel.textContent = enhanceBatch.cancelled ? '취소 중…' : '취소'; }
+  }
+
+  function cancelEnhanceBatch() {
+    if (!enhanceBatch.running) return;
+    enhanceBatch.cancelled = true;
+    renderEnhanceBatchBar();
+  }
+
+  async function bulkEnhanceSelected() {
+    if (!(await ensurePhotoAdmin('사진 자동 보정은 관리자만 할 수 있습니다.'))) return;
+    if (enhanceBatch.running) { alert('이미 자동 보정을 실행 중입니다. 끝나거나 취소한 뒤 다시 시도해 주세요.'); return; }
+    const ids = [...photoState.selected];
+    if (!ids.length) return;
+    const { targets, videos, animated } = enhanceTargetIds(ids);
+    const excluded = [];
+    if (videos.length) excluded.push(`동영상 ${videos.length}장`);
+    if (animated.length) excluded.push(`움직이는 GIF ${animated.length}장`);
+    if (!targets.length) {
+      alert(`자동 보정할 이미지 사진이 없습니다.\n제외: ${excluded.join(' · ') || '없음'}`);
+      return;
+    }
+    const mode = 'auto';
+    const lines = [
+      `✨ 자동 보정을 ${targets.length.toLocaleString()}장에 차례로 실행할까요?`,
+      `모드 ${mode}(자동) · 강도 0.85 · 1장씩 순서대로 (동시 1건)`,
+    ];
+    if (excluded.length) lines.push(`자동 제외: ${excluded.join(' · ')}`);
+    lines.push('', '원본 파일은 그대로 두고 보정본 JPEG 를 서버 캐시(.runtime/enhanced_cache)에 저장합니다.',
+      '캐시가 있으면 다시 보정하지 않고 재사용합니다 (1GB 상한, 넘으면 오래된 것부터 정리).');
+    if (!confirm(lines.join('\n'))) return;
+    Object.assign(enhanceBatch, { running: true, cancelled: false, total: targets.length, done: 0, ok: 0, failed: 0,
+      cached: 0, skipped: videos.length + animated.length, failedIds: [], mode, current: null, lastError: '' });
+    renderEnhanceBatchBar();
+    const sens = photoSensitiveOn() ? '?show_sensitive=1' : '';
+    for (const pid of targets) {
+      if (enhanceBatch.cancelled) break;
+      enhanceBatch.current = pid;
+      renderEnhanceBatchBar();
+      let fatal = false;
+      try {
+        const { resp, data: body } = await adminSend(`/api/photos/${pid}/enhance${sens}`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode, strength: 0.85, force: false }),
+        }, '사진 자동 보정은 관리자만 할 수 있습니다.');
+        if (!resp.ok) throw new Error((body && body.error) || resp.status);
+        enhanceBatch.ok += 1;
+        if (body && body.cached) enhanceBatch.cached += 1;
+      } catch (e) {
+        enhanceBatch.failed += 1;
+        enhanceBatch.failedIds.push(pid);
+        const msg = String(e && e.message ? e.message : e);
+        if (ENHANCE_BATCH_FATAL.test(msg)) { enhanceBatch.lastError = msg; fatal = true; }
+      }
+      enhanceBatch.done += 1;
+      renderEnhanceBatchBar();
+      if (fatal) break;
+      if (enhanceBatch.done < targets.length) await new Promise((r) => setTimeout(r, 120));   // 서버·LLM PC 잠깐 쉬어 가기
+    }
+    enhanceBatch.running = false;
+    enhanceBatch.current = null;
+    renderEnhanceBatchBar();
+    const remain = Math.max(0, targets.length - enhanceBatch.done);
+    const summary = `✨ 자동 보정 완료 — 성공 ${enhanceBatch.ok} · 실패 ${enhanceBatch.failed} · 건너뜀 ${enhanceBatch.skipped + remain}` +
+      (enhanceBatch.cached ? ` (캐시 재사용 ${enhanceBatch.cached})` : '');
+    const detail = [];
+    if (excluded.length) detail.push(`제외: ${excluded.join(' · ')}`);
+    if (enhanceBatch.failed) detail.push(`실패: ${enhanceBatch.failed}장`);
+    if (remain) detail.push(`취소로 남김: ${remain}장`);
+    if (enhanceBatch.lastError) detail.push(`마지막 오류: ${enhanceBatch.lastError}`);
+    detail.push('보정본은 서버 캐시에 저장되어 사진을 열면 ✨ 자동 보정 · 보정본 보기로 바로 볼 수 있습니다.');
+    showPhotoToast(summary, 5000);
+    alert(summary + '\n' + detail.join('\n'));
   }
 
   // ---- 👥 인물 다시 분석 (관리자 전용): 이 사진 한 장의 얼굴 검출·라벨링만 즉시 다시 ----
@@ -15065,6 +15190,26 @@
       photoState.items[id].rotation = data.rotation;
       if (data.edit_sig != null) photoState.items[id].edit_sig = data.edit_sig;
     }
+    // 🎞 GIF 마법사·비슷한 사진 묶음이 들고 있는 사진 정보에도 새 회전을 즉시 반영합니다
+    // (예전 rotation 이 남아 있으면 회전 직후 연 GIF 마법사 미리보기가 되돌아가 보입니다)
+    if (Array.isArray(photoState.groups)) {
+      photoState.groups.forEach((g) => {
+        [...(g.photos || []), ...(g.allPhotos || [])].forEach((p) => {
+          if (p && Number(p.id) === Number(id)) {
+            p.rotation = data.rotation;
+            if (data.edit_sig != null) p.edit_sig = data.edit_sig;
+          }
+        });
+      });
+    }
+    if (typeof burstWizard !== 'undefined' && Array.isArray(burstWizard.photos)) {
+      burstWizard.photos.forEach((p) => {
+        if (p && Number(p.id) === Number(id)) {
+          p.rotation = data.rotation;
+          if (data.edit_sig != null) p.edit_sig = data.edit_sig;
+        }
+      });
+    }
     const viewed = photoState.viewerDetail && photoState.viewerDetail.id === id ? photoState.viewerDetail : null;
     const viewerOpen = document.getElementById('photoViewer').style.display !== 'none';
     if (viewed) {
@@ -15836,7 +15981,7 @@
   const BURST_WIZARD_MAX_MS = 1500;
   const BURST_WIZARD_MAX_FRAMES = 60;   // 서버 GIF_MAX_FRAMES 와 같은 상한
   const burstWizard = { open: false, gi: null, selection: false, excludedVideos: 0, excludedAnimated: 0, trimmedCount: 0, step: 1, photos: [], included: new Set(), keep: null, frameMs: 300,
-    outputMode: 'same', outputDir: '', cleanupMode: 'keep_rep', folders: null, folderMedia: '', previewIdx: 0, previewTimer: null,
+    outputMode: 'same', outputDir: '', cleanupMode: 'keep_rep', useEnhanced: true, folders: null, folderMedia: '', previewIdx: 0, previewTimer: null,
     previewPlaying: true, busy: false, result: null };
 
   function burstWizardPhoto(id) { return burstWizard.photos.find((p) => p.id === id) || photoState.items[id] || null; }
@@ -15870,10 +16015,16 @@
   function bwFrameLabel(ms) { return `${(ms / 1000).toFixed(2)}초 (${ms}ms)`; }
   function bwKstNow() { return new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 19).replace('T', ' ') + ' KST'; }
 
+  function bwApplyLatestRotation(p) {
+    // 회전 직후 photoState.rot 의 최신 값이 묶음 정보의 rotation 보다 앞섭니다 (묶음 정보가 예전 값일 수 있음)
+    const rot = photoState.rot && photoState.rot[p.id];
+    return rot != null && Number(rot) !== Number(p.rotation || 0) ? { ...p, rotation: rot } : p;
+  }
+
   function openBurstWizard(gi) {
     const g = photoState.groups[gi];
     if (!g) return;
-    const photos = g.photos;   // 이어서 찍은 장면만 (딸린 비슷한 사진은 넣지 않습니다)
+    const photos = g.photos.map(bwApplyLatestRotation);   // 이어서 찍은 장면만 (딸린 비슷한 사진은 넣지 않습니다)
     const included = photos.map((p) => p.id).filter((id) => !g.skip.has(id));
     if (included.length < 2) { alert('GIF 를 만들려면 두 장 이상 있어야 합니다.'); return; }
     const delaySel = document.getElementById('photoBurstDelay');
@@ -15882,7 +16033,7 @@
     Object.assign(burstWizard, {
       open: true, gi, selection: false, excludedVideos: 0, excludedAnimated: 0, trimmedCount: 0, step: 1, photos, included: new Set(included),
       keep: included.includes(g.keep) ? g.keep : included[0], frameMs,
-      outputMode: 'same', outputDir: '', cleanupMode: 'keep_rep', folders: null, folderMedia: '',
+      outputMode: 'same', outputDir: '', cleanupMode: 'keep_rep', useEnhanced: true, folders: null, folderMedia: '',
       previewIdx: 0, previewPlaying: true, busy: false, result: null,
     });
     setBurstWizardTitle(false);
@@ -15921,7 +16072,7 @@
       open: true, gi: null, selection: true, excludedVideos: Math.max(0, Number(videoCount) || 0),
       excludedAnimated: Math.max(0, Number(animatedCount) || 0), trimmedCount: trimmed,
       step: 1, photos, included: new Set(photos.map((p) => p.id)), keep, frameMs,
-      outputMode: 'same', outputDir: '', cleanupMode: 'keep_rep', folders: null, folderMedia: '',
+      outputMode: 'same', outputDir: '', cleanupMode: 'keep_rep', useEnhanced: true, folders: null, folderMedia: '',
       previewIdx: 0, previewPlaying: true, busy: false, result: null,
     });
     setBurstWizardTitle(true);
@@ -16175,6 +16326,8 @@
           <span><b>🗑 모두 지우기 (GIF만 남김)</b> — 대표 사진까지 모든 원본 ${bwIncludedIds().length}장을 정리함(.photo_trash)으로 옮깁니다.</span></label>
       </div>
       <p class="bw-cleanup-warn" id="bwCleanupWarn" ${w.cleanupMode === 'delete_all' ? '' : 'hidden'}>⚠️ 대표 사진까지 모두 정리함으로 이동합니다. 복원 가능 — 🛠 사진 관리 → 🗑 휴지통에서 되돌릴 수 있습니다.</p>
+      <label class="bw-cleanup bw-use-enhanced" title="✨ 자동 보정으로 미리 만들어 둔 보정본(서버 캐시)이 있는 사진만 보정본으로 쓰고, 없는 사진은 원본으로 만듭니다"><input type="checkbox" id="bwUseEnhanced" ${w.useEnhanced ? 'checked' : ''} onchange="bwSetUseEnhanced(this.checked)">
+        <span><b>✨ 보정본이 있는 사진은 보정본으로 만들기</b> — 보정본이 없는 사진은 원본 그대로 만듭니다.</span></label>
       <p class="bw-hint">저장 폴더는 매체 안의 상대 경로만 쓸 수 있습니다 (절대 경로·..·숨김 폴더 불가).</p>`;
   }
 
@@ -16198,6 +16351,11 @@
 
   function bwSetCleanupMode(mode) {
     burstWizard.cleanupMode = (mode === 'keep_all' || mode === 'delete_all') ? mode : 'keep_rep';
+    renderBurstWizard();
+  }
+
+  function bwSetUseEnhanced(on) {
+    burstWizard.useEnhanced = !!on;
     renderBurstWizard();
   }
 
@@ -16231,6 +16389,7 @@
     if (cleanupMode !== 'keep_all') noteLines.push(`정리함 이동(${removedNames.length}장): ${removedNames.join(', ')}`);
     noteLines.push(`저장 폴더: ${w.outputMode === 'custom' ? (customDir || '최상위') : (parts.dir || '최상위')}`);
     noteLines.push(`프레임: ${list.length}장 · ${(w.frameMs / 1000).toFixed(2)}초(${w.frameMs}ms) · 무한 반복 · ${bwEstimateSize()}`);
+    if (w.useEnhanced) noteLines.push('보정본: ✨ 자동 보정 캐시가 있는 사진만 사용 (없으면 원본)');
     noteLines.push(`용량: 원본 ${origBytes.toLocaleString()} B → GIF 크기 (생성 후 기록)`);
     const cleanupSummary = cleanupMode === 'delete_all'
       ? `대표 사진까지 모두 ${removedNames.length}장을 정리함으로 이동 (되돌릴 수 있음 — GIF 만 남김)`
@@ -16242,6 +16401,7 @@
         <tr><th>간격</th><td>${bwFrameLabel(w.frameMs)} · GIF 크기 ${sizeVal}px</td></tr>
         <tr><th>저장 위치</th><td>${escapeHtml(outputText)}</td></tr>
         <tr><th>원본 정리</th><td>${cleanupSummary}</td></tr>
+        <tr><th>보정본</th><td>${w.useEnhanced ? '✨ 보정본(서버 캐시)이 있는 사진은 보정본으로 · 없는 사진은 원본 그대로' : '원본 그대로 (보정본 사용 안 함)'}</td></tr>
       </table>
       <p class="bw-hint" style="margin-top:10px;">GIF 에 아래 메타데이터가 설명(note)과 사진 기록(히스토리)으로 자동 저장됩니다:</p>
       <div class="bw-note-preview">${escapeHtml(noteLines.join('\n'))}</div>`;
@@ -16251,8 +16411,9 @@
     const d = burstWizard.result || {};
     const skipped = (d.skipped || []).map((s) => `<br>건너뜀: ${escapeHtml(s.path)} — ${escapeHtml(s.reason)}`).join('');
     const moved = d.moved ? ` · 원본 ${d.moved}개 파일을 정리함으로 옮겼습니다` : '';
+    const enhanced = d.enhanced_frames ? ` · ✨ 보정본 ${d.enhanced_frames}장 사용` : '';
     return `<h4>✅ ${d.existing ? '이미 만들어 둔 GIF 입니다' : `${d.frames}장으로 GIF 를 만들었습니다`}</h4>
-      <p class="photo-cleanup-note">${escapeHtml(d.path || '')}${moved}${skipped}</p>
+      <p class="photo-cleanup-note">${escapeHtml(d.path || '')}${moved}${enhanced}${skipped}</p>
       <img class="photo-burst-result" src="${photoAnimationUrl(d.gif_id)}" alt="만든 GIF">
       ${d.note ? `<p class="bw-hint" style="margin-top:10px;">사진 설명·기록에 남긴 메타데이터:</p><div class="bw-note-preview">${escapeHtml(d.note)}</div>` : ''}`;
   }
@@ -16270,6 +16431,7 @@
       : { ids, keep_id: w.keep, ...cleanupOpt, max_distance: val('photoDistance'), max_gap: val('photoBurstGap'),
         size: val('photoBurstSize'), frame_ms: w.frameMs };
     if (w.outputMode === 'custom' && w.outputDir.trim()) body.output_dir = w.outputDir.trim();
+    body.use_enhanced = !!w.useEnhanced;
     w.busy = true; renderBurstWizard();
     try {
       const data = await postJson('/api/photos/bursts/gif', body);

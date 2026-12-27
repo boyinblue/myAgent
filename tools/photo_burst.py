@@ -163,6 +163,8 @@ def format_gif_note(meta):
     loop_text = "무한 반복" if loop == 0 else f"{loop}회 반복"
     ms = int(meta["delay_ms"])
     lines.append(f"프레임: {meta['frames']}장 · {ms / 1000:.2f}초({ms}ms) · {loop_text} · {meta['width']}×{meta['height']}")
+    if meta.get("enhanced"):
+        lines.append(f"보정본: {int(meta['enhanced'])}장 사용 (✨ 자동 보정 캐시 · 나머지 {int(meta['frames']) - int(meta['enhanced'])}장은 원본)")
     lines.append(f"용량: 원본 {int(meta.get('original_bytes') or 0):,} B → GIF {int(meta.get('gif_bytes') or 0):,} B")
     note = "\n".join(lines)
     if len(note) > GIF_NOTE_MAX:
@@ -457,7 +459,8 @@ def align_turns(images, keep):
 
 
 def make_gif(frames, dest, size=800, delay_ms=300, keep=0):
-    """frames: [(원본 경로, 보기 회전 각도)] 를 순서대로 담은 반복 재생 GIF 를 dest 에 만듭니다.
+    """frames: [(원본 경로, 보기 회전 각도)] 또는 [(이미 회전이 반영된 경로, 0, True)] 를 순서대로 담은 반복 재생 GIF 를 dest 에 만듭니다.
+    세 번째 값이 True 인 프레임(✨ 자동 보정 캐시 — prepare_source 가 이미 보기 회전을 반영해 저장)은 회전을 다시 돌리지 않습니다.
     방향과 크기는 대표 사진(frames[keep])에 맞추고, 그래도 비율이 다른 사진은 검은 여백을 둡니다."""
     from PIL import Image, ImageOps
     try:
@@ -466,13 +469,17 @@ def make_gif(frames, dest, size=800, delay_ms=300, keep=0):
     except ImportError:
         pass
     shots = []
-    for src, rotation in frames:
+    for frame in frames:
+        src = frame[0]
+        rotation = frame[1]
+        already_rotated = bool(frame[2]) if len(frame) > 2 else False
         # RAW(ARW 등)는 짝 JPG 또는 내장 미리보기 JPEG 으로 엽니다. MPO 는 첫 번째 대표 장면만 씁니다
         with pix.open_image_for_read(src) as img:
             img.draft("RGB", (size, size))
             img = ImageOps.exif_transpose(img).convert("RGB")
         img.thumbnail((size, size), Image.LANCZOS)
-        shots.append(img.rotate(-rotation, expand=True) if rotation else img)
+        # 보정본은 회전이 이미 반영되어 있으므로 여기서 또 돌리지 않습니다 (중복 회전 방지)
+        shots.append(img.rotate(-rotation, expand=True) if (rotation and not already_rotated) else img)
     canvas = shots[keep].size
     images = []
     for img, turn in zip(shots, align_turns(shots, keep)):
@@ -517,7 +524,7 @@ def _common_tags(conn, shas):
 
 
 def create_burst_gif(conn, cfg, ids, keep_id, sources, size=800, delay_ms=300, actor="대시보드",
-                     output_dir=None, frame_ms=None):
+                     output_dir=None, frame_ms=None, use_enhanced=True, enhanced_finder=None):
     """ids(촬영 순서)로 GIF 를 만들어 저장하고 색인합니다.
 
     sources: {photo_id: 원본 경로}. 민감·숨김 사진이 한 장이라도 있으면 GIF 도 민감·숨김으로 지정합니다.
@@ -525,10 +532,12 @@ def create_burst_gif(conn, cfg, ids, keep_id, sources, size=800, delay_ms=300, a
     output_dir: 매체 루트 기준 저장 폴더 (None 이면 대표 사진과 같은 폴더, ''·'.' 이면 매체 최상위).
                 절대 경로·상위 경로(..)·숨김 폴더는 거부합니다.
     frame_ms: delay_ms 의 별칭 (프레임 간격 ms, 80~2000). 둘 다 주면 frame_ms 를 씁니다.
+    use_enhanced / enhanced_finder: True 이고 enhanced_finder(sha256, rotation) 가 ✨ 자동 보정 캐시 경로를
+                돌려주면 그 프레임만 보정본 JPEG(회전이 이미 반영됨)로 넣고, 없는 프레임은 원본+보기 회전으로 넣습니다.
     photo_flags.note 와 photo_history(gif_created) 에 생성 출처·시각, 원본 파일 목록, 대표,
     프레임 수·간격·반복·해상도, 용량 변화를 기록합니다.
     원본 사진은 건드리지 않습니다.
-    반환: {"photo_id", "path", "existing", "note", "frame_ms", "output_dir", "width", "height", "frames"}
+    반환: {"photo_id", "path", "existing", "note", "frame_ms", "output_dir", "width", "height", "frames", "enhanced_frames"}
     """
     if frame_ms is not None:
         delay_ms = frame_ms
@@ -584,11 +593,12 @@ def create_burst_gif(conn, cfg, ids, keep_id, sources, size=800, delay_ms=300, a
     original_bytes = sum(int(rows[i]["size_bytes"] or 0) for i in ids)
     tmp = dest_dir / f".burst-{os.getpid()}-{threading.get_ident()}.part"
     dest = None
+    enhanced_used = []   # ✨ 자동 보정 캐시로 넣은 프레임 id
 
     def build_meta(gif_bytes, width, height, gif_rel):
         return {"created_at": _kst_stamp(), "originals": originals, "keep_name": keep_name, "trashed": [],
                 "delay_ms": delay_ms, "frames": len(ids), "width": width, "height": height, "loop": 0,
-                "original_bytes": original_bytes, "gif_bytes": gif_bytes,
+                "original_bytes": original_bytes, "gif_bytes": gif_bytes, "enhanced": len(enhanced_used),
                 "output_dir": os.path.dirname(gif_rel)}
 
     def write_metadata(photo_id, meta, note, sha):
@@ -602,8 +612,22 @@ def create_burst_gif(conn, cfg, ids, keep_id, sources, size=800, delay_ms=300, a
                                  detail=format_gif_history_detail(meta, note), sha256=sha)
 
     try:
-        info = make_gif([(sources[i], rows[i]["rotation"]) for i in ids], tmp, size, delay_ms,
-                        keep=ids.index(keep_id))
+        frames = []
+        for i in ids:
+            rot = rows[i]["rotation"]
+            cache_path = None
+            if use_enhanced and enhanced_finder is not None:
+                try:
+                    cache_path = enhanced_finder(rows[i]["sha256"], rot)
+                except Exception:
+                    cache_path = None
+            if cache_path is not None:
+                # 보정본 JPEG 는 prepare_source 가 보기 회전을 이미 반영해 저장했습니다 → 회전을 다시 돌리지 않습니다
+                frames.append((cache_path, 0, True))
+                enhanced_used.append(i)
+            else:
+                frames.append((sources[i], rot))
+        info = make_gif(frames, tmp, size, delay_ms, keep=ids.index(keep_id))
         sha = pix.sha256_file(tmp)
         same = conn.execute("""SELECT p.id, f.rel_path FROM photos p JOIN photo_files f ON f.photo_id = p.id
                                WHERE p.sha256 = ? AND f.media_id = ? AND f.missing = 0""", (sha, media_id)).fetchone()
@@ -629,7 +653,8 @@ def create_burst_gif(conn, cfg, ids, keep_id, sources, size=800, delay_ms=300, a
                 cur_note = note
             return {"photo_id": same["id"], "path": same["rel_path"], "existing": True, "note": cur_note,
                     "frame_ms": delay_ms, "delay_ms": delay_ms, "output_dir": os.path.dirname(same["rel_path"]),
-                    "width": info["width"], "height": info["height"], "frames": len(ids)}
+                    "width": info["width"], "height": info["height"], "frames": len(ids),
+                    "enhanced_frames": len(enhanced_used)}
         dest = _publish(tmp, dest_dir, f"{started:%Y%m%d_%H%M%S}_연속사진_{len(ids)}장")
         os.utime(dest, (started.timestamp(), started.timestamp()))
         photo_id = pix.index_file_retry(conn, cfg, medium, root, media_id, dest, actor=actor)
@@ -661,7 +686,8 @@ def create_burst_gif(conn, cfg, ids, keep_id, sources, size=800, delay_ms=300, a
         pix.with_db_retry(conn, finish, immediate=True)
         return {"photo_id": photo_id, "path": gif_rel, "existing": False, "note": note,
                 "frame_ms": delay_ms, "delay_ms": delay_ms, "output_dir": os.path.dirname(gif_rel),
-                "width": info["width"], "height": info["height"], "frames": len(ids)}
+                "width": info["width"], "height": info["height"], "frames": len(ids),
+                "enhanced_frames": len(enhanced_used)}
     except Exception:
         conn.rollback()
         if dest is not None:

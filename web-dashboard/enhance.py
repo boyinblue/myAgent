@@ -115,6 +115,35 @@ def meta_path_for(cache_path):
     return cache_path.with_name(cache_path.name + ".json")
 
 
+def find_cached_enhanced(sha256, rotation=0):
+    """이 사진 내용(sha256)·보기 회전으로 이미 만들어 둔 보정본 캐시 경로를 돌려줍니다.
+    여러 모드·강도가 캐시에 있으면 가장 최근에 만든 것(mtime), 같으면 기본 auto 를 고릅니다. 없으면 None.
+    돌려주는 보정본 JPEG 는 prepare_source 가 보기 회전을 이미 반영해 저장한 파일입니다."""
+    sha = str(sha256 or "")
+    if len(sha) < 24:
+        return None
+    deg = _norm_rotation(rotation)
+    prefix = f"{sha[:24]}_{deg}_"
+    best = None
+    try:
+        entries = list(CACHE_DIR.iterdir())
+    except OSError:
+        return None
+    for p in entries:
+        if p.suffix != ".jpg" or not p.name.startswith(prefix):
+            continue
+        try:
+            if not p.is_file():
+                continue
+            mtime = p.stat().st_mtime
+        except OSError:
+            continue
+        key = (mtime, 1 if p.name.startswith(prefix + "auto_") else 0)
+        if best is None or key > best[0]:
+            best = (key, p)
+    return best[1] if best else None
+
+
 def _load_meta(cache_path):
     try:
         data = json.loads(meta_path_for(cache_path).read_text(encoding="utf-8"))
