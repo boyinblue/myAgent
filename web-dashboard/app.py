@@ -17,7 +17,7 @@ import threading
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from flask import Flask, render_template, request, jsonify, redirect, url_for, session, g, abort
+from flask import Flask, render_template, request, jsonify, redirect, url_for, session, g, abort, send_file
 from pathlib import Path
 from contextlib import redirect_stdout
 
@@ -1773,8 +1773,8 @@ def _fix_naver_image_url(url: str) -> str:
     return url
 
 
-def _extract_first_image(value: str) -> str:
-    """images 컬럼이 JSON 배열([{"url": "..."}])이면 첫 번째 URL을 반환, 아니면 그대로 반환."""
+def _first_image_url(value: str) -> str:
+    """images 컬럼이 JSON 배열([{"url": "..."}])이면 첫 번째 URL을 그대로 반환, 아니면 그대로 반환."""
     if not value:
         return ''
     if value.startswith('['):
@@ -1783,13 +1783,99 @@ def _extract_first_image(value: str) -> str:
             if items and isinstance(items, list):
                 first = items[0]
                 if isinstance(first, dict):
-                    url = first.get('url', '')
-                else:
-                    url = str(first)
-                return _fix_naver_image_url(url)
+                    return str(first.get('url') or '')
+                return str(first)
         except Exception:
             pass
-    return _fix_naver_image_url(value)
+    return value
+
+
+def _extract_first_image(value: str) -> str:
+    """images 컬럼이 JSON 배열([{"url": "..."}])이면 첫 번째 URL을 브라우저용으로 보정해 반환"""
+    return _fix_naver_image_url(_first_image_url(value))
+
+
+# ---- 글 본문 사진 로컬 보관본(archive/assets) ----
+# content-crawler/image_store.py 가 글의 본문 사진을 archive/assets/<platform>/<media>/<post-key>/NNN.ext
+# 와 manifest.json(원래 이미지 주소 identity → 파일 이름)으로 보관합니다. 티스토리 CDN 서명 URL 은
+# 월 단위로 만료되므로, 로컬 보관본이 있으면 만료와 상관없이 이 영구 주소를 먼저 씁니다.
+POST_ASSET_EXTS = frozenset({'.jpg', '.jpeg', '.png', '.gif', '.webp', '.heic', '.bmp'})
+POST_ASSET_MIMETYPES = {
+    '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif',
+    '.webp': 'image/webp', '.heic': 'image/heic', '.bmp': 'image/bmp',
+}
+_POST_ASSET_NAME_RE = re.compile(r'^[0-9A-Za-z][0-9A-Za-z._-]{0,80}$')
+
+
+def _is_safe_post_asset_name(name: str) -> bool:
+    """글 로컬 사진 파일 이름으로 안전한지 — 한 조각짜리 이름 + 사진 확장자만 (경로 이탈 차단)."""
+    if not isinstance(name, str) or not _POST_ASSET_NAME_RE.match(name) or '..' in name:
+        return False
+    return Path(name).suffix.lower() in POST_ASSET_EXTS
+
+
+def _post_asset_dir(row):
+    """글의 로컬 본문 사진 폴더(archive/assets/<platform>/<media>/<post-key>). 없으면 None.
+    경로는 content-crawler/image_store.py 의 post_dir 와 같은 규약이고, assets 밖으로 나가면 None."""
+    platform = (row.get('platform') or '').strip()
+    media = (row.get('media_name') or '').strip()
+    url = (row.get('url') or '').strip()
+    if not (platform and media and url):
+        return None
+    try:
+        from image_store import _safe, post_key
+        assets_root = (project_root / 'archive' / 'assets').resolve()
+        folder = (assets_root / _safe(platform) / _safe(media) / post_key(url)).resolve()
+        folder.relative_to(assets_root)
+    except Exception:
+        return None
+    return folder if folder.is_dir() else None
+
+
+def _first_numbered_post_asset(folder: Path) -> str:
+    """manifest 대응이 없을 때 대표로 쓸 폴더의 첫 번째 사진 파일(001.jpg → 002.png 순)."""
+    best = None
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return ''
+    for entry in entries:
+        if not entry.is_file() or not _is_safe_post_asset_name(entry.name):
+            continue
+        m = re.match(r'^(\d+)', entry.name)
+        key = (0, int(m.group(1)), entry.name) if m else (1, 0, entry.name)
+        if best is None or key < best[0]:
+            best = (key, entry.name)
+    return best[1] if best else ''
+
+
+def _local_post_asset_filename(row, image_urls=None) -> str:
+    """글 대표 이미지로 쓸 로컬 보관 사진 파일 이름. 로컬 보관본이 없으면 ''.
+    manifest.json 에서 대표 이미지 URL 들의 identity(host+path)를 먼저 찾고,
+    대응이 없으면(옛 보관본·빈 manifest) 폴더의 첫 번째 사진 파일을 씁니다."""
+    folder = _post_asset_dir(row)
+    if folder is None:
+        return ''
+    manifest = {}
+    try:
+        loaded = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
+        if isinstance(loaded, dict):
+            manifest = loaded
+    except Exception:
+        manifest = {}
+    if manifest:
+        try:
+            from image_store import image_identity
+        except Exception:
+            image_identity = None
+        if image_identity is not None:
+            for url in image_urls or []:
+                if not url:
+                    continue
+                name = manifest.get(image_identity(url))
+                if isinstance(name, str) and _is_safe_post_asset_name(name) and (folder / name).is_file():
+                    return name
+    return _first_numbered_post_asset(folder)
 
 
 def _normalize_relative_date(value: str) -> str:
@@ -1832,9 +1918,14 @@ def _get_youtube_thumbnail(url: str) -> str:
 def _to_post_preview(row):
     pub = row.get('published_date') or ''
     created = row.get('created_at') or ''
-    img = _extract_first_image(row.get('representative_image') or '')
+    raw_img = _first_image_url(row.get('representative_image') or '')
+    img = _fix_naver_image_url(raw_img)
     if not img and row.get('platform') == 'YouTube':
         img = _get_youtube_thumbnail(row.get('url') or '')
+    # 1순위: 로컬 보관본(archive/assets)이 있으면 만료 없는 영구 로컬 자산 주소
+    local_name = _local_post_asset_filename(row, [raw_img, img])
+    if local_name:
+        img = f"/api/posts/{row.get('id')}/asset/{local_name}"
     return {
         'id': row.get('id'),
         'title': row.get('title') or '(제목 없음)',
@@ -2323,7 +2414,7 @@ def api_posts():
             'total': total,
             'page': page,
             'per_page': per_page,
-            'posts': [_to_post_preview(dict(row)) for row in posts]
+            'posts': _to_previews(posts)
         })
     finally:
         conn.close()
@@ -2633,7 +2724,8 @@ def _to_previews(rows):
 
 @app.route('/api/posts/<int:post_id>/thumbnail')
 def api_post_thumbnail(post_id):
-    """만료된 Tistory 썸네일을 글 페이지에서 새로 찾아 그 주소로 보냅니다."""
+    """만료된 Tistory 썸네일을 글 페이지에서 새로 찾아 그 주소로 보냅니다.
+    로컬 보관본(archive/assets)이 있으면 만료와 상관없이 영구 로컬 자산 주소로 보냅니다."""
     if not is_authenticated():
         return jsonify({'error': 'Unauthorized'}), 403
     conn = get_db_connection()
@@ -2645,11 +2737,52 @@ def api_post_thumbnail(post_id):
         conn.close()
     if not row:
         return jsonify({'error': 'Post not found'}), 404
-    preview = _refresh_tistory_thumbnail(_to_post_preview(dict(row)))
+    preview = _to_post_preview(dict(row))
+    if preview['representative_image'] and not _thumbnail_expired(preview):
+        response = redirect(preview['representative_image'])
+        response.headers['Cache-Control'] = 'private, max-age=600'
+        return response
+    preview = _refresh_tistory_thumbnail(preview)
     if not preview['representative_image'] or _thumbnail_expired(preview):
         return jsonify({'error': 'No thumbnail'}), 404
     response = redirect(preview['representative_image'])
     response.headers['Cache-Control'] = 'private, max-age=600'
+    return response
+
+
+@app.route('/api/posts/<int:post_id>/asset/<path:filename>')
+def api_post_asset(post_id, filename):
+    """글 본문 사진의 로컬 영구 보관본(archive/assets/<platform>/<media>/<post-key>/)을 서빙합니다.
+    인증 정책은 /api/posts/<id>/thumbnail 과 같습니다(로그인 사용자). 경로 이탈·다른 확장자는 404."""
+    if not is_authenticated():
+        return jsonify({'error': 'Unauthorized'}), 403
+    if not _is_safe_post_asset_name(filename):
+        return jsonify({'error': 'Asset not found'}), 404
+    conn = get_db_connection()
+    if not conn:
+        return jsonify({'error': 'Database not found'}), 500
+    try:
+        row = conn.execute('SELECT id, url, platform, media_name FROM posts WHERE id = ?', (post_id,)).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return jsonify({'error': 'Post not found'}), 404
+    folder = _post_asset_dir(dict(row))
+    if folder is None:
+        return jsonify({'error': 'Asset not found'}), 404
+    target = (folder / filename).resolve()
+    try:
+        target.relative_to(folder)
+    except ValueError:
+        return jsonify({'error': 'Asset not found'}), 404
+    if not target.is_file():
+        return jsonify({'error': 'Asset not found'}), 404
+    response = send_file(
+        str(target),
+        mimetype=POST_ASSET_MIMETYPES.get(target.suffix.lower(), 'application/octet-stream'),
+        conditional=True,
+    )
+    response.headers['Cache-Control'] = 'private, max-age=86400'
     return response
 
 
