@@ -19,11 +19,66 @@ struct ServerAlbums: Decodable {
 struct ServerPhoto: Decodable, Identifiable, Hashable {
     let id: Int
     let video: Bool
+    /// GIF·움직이는 그림 — 크게 보기에서 원본을 받아 움직이게 보여 줍니다 (예전 서버 응답에는 없을 수 있음)
+    let gif: Bool?
+
+    var isGIF: Bool { gif == true }
 }
 
 struct ServerPhotoPage: Decodable {
     let total: Int
     let items: [ServerPhoto]
+}
+
+/// 사진 한 장의 속성 — 기기 토큰 GET /api/phone/photos/<id> (앱의 '속성 보기' 시트)
+struct ServerPhotoDetail: Decodable {
+    let id: Int
+    let filename: String?
+    let relPath: String?
+    let media: String?
+    let takenAt: String?
+    let width: Int?
+    let height: Int?
+    let sizeBytes: Int?
+    let format: String?
+    let mediaType: String?
+    let kind: String?
+    let isGif: Bool?
+    let duration: Double?
+    let cameraModel: String?
+    let liked: Bool?
+    let note: String?
+    let tags: [String]?
+    let fileCount: Int?
+    let gpsLatitude: Double?
+    let gpsLongitude: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case id, filename, media, width, height, format, duration, liked, note, tags, kind
+        case relPath = "rel_path"
+        case takenAt = "taken_at"
+        case sizeBytes = "size_bytes"
+        case mediaType = "media_type"
+        case isGif = "is_gif"
+        case cameraModel = "camera_model"
+        case fileCount = "file_count"
+        case gpsLatitude = "gps_latitude"
+        case gpsLongitude = "gps_longitude"
+    }
+}
+
+/// POST /api/phone/photos/<id>/delete 응답 — 서버 휴지통(.photo_trash)으로 옮긴 결과
+struct ServerPhotoDeleteResult: Decodable {
+    let success: Bool?
+    let photoId: Int?
+    let moved: Int?
+    let deletedPhotoIds: [Int]?
+
+    enum CodingKeys: String, CodingKey {
+        case success, moved
+        case photoId = "photo_id"
+        case deletedPhotoIds = "deleted_photo_ids"
+    }
 }
 
 enum ServerPhotoError: Error {
@@ -33,7 +88,8 @@ enum ServerPhotoError: Error {
     case badData
 }
 
-/// 서버의 앨범·사진을 읽습니다 (기기 토큰 Bearer, 집 LAN → 외부 주소 자동 전환). 보기만 하고 바꾸지 않습니다.
+/// 서버의 앨범·사진을 읽습니다 (기기 토큰 Bearer, 집 LAN → 외부 주소 자동 전환).
+/// 사진 속성 보기·원본 받기·서버 휴지통으로 옮기기(삭제)도 여기서 합니다.
 @MainActor
 enum ServerPhotos {
     private static let endpointLife: TimeInterval = 60
@@ -75,6 +131,41 @@ enum ServerPhotos {
         try await fetch("api/phone/photos/\(id)/raw", [:], useCache: false)
     }
 
+    /// 사진 한 장의 속성 (파일명·촬영일시·해상도·용량·경로·형식/GIF·태그·메모·좋아요·촬영 위치)
+    static func detail(_ id: Int) async throws -> ServerPhotoDetail {
+        try await json(ServerPhotoDetail.self, "api/phone/photos/\(id)")
+    }
+
+    /// 사진을 서버 휴지통으로 옮깁니다 (되돌릴 수 있는 정리함 이동 — 영구 삭제 아님)
+    static func delete(_ id: Int) async throws -> ServerPhotoDeleteResult {
+        let raw = try await post("api/phone/photos/\(id)/delete")
+        return try JSONDecoder().decode(ServerPhotoDeleteResult.self, from: raw)
+    }
+
+    /// GIF·움직이는 그림의 원본을 받아 프레임이 살아 있는 UIImage 로 돌려줍니다.
+    static func animatedImage(_ id: Int) async throws -> UIImage {
+        let data = try await raw(id)
+        guard let image = UIImage(data: data) else { throw ServerPhotoError.badData }
+        return image
+    }
+
+    /// 큰 원본 파일(동영상 등)을 임시 폴더로 내려받아 파일 주소를 돌려줍니다 — 사진 보관함에 저장할 때 씁니다.
+    static func rawFile(_ id: Int, fileExtension: String = "") async throws -> URL {
+        let request = try await makeRequest("api/phone/photos/\(id)/raw", [:], useCache: false)
+        let (temp, response) = try await session.download(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            try? FileManager.default.removeItem(at: temp)
+            throw ServerPhotoError.http(status)
+        }
+        try FileManager.default.createDirectory(at: rawFolder, withIntermediateDirectories: true)
+        let ext = fileExtension.trimmingCharacters(in: CharacterSet(charactersIn: ". ")).lowercased()
+        let dest = rawFolder.appendingPathComponent(ext.isEmpty ? "\(id)-\(UUID().uuidString)" : "\(id)-\(UUID().uuidString).\(ext)")
+        try? FileManager.default.removeItem(at: dest)
+        try FileManager.default.moveItem(at: temp, to: dest)
+        return dest
+    }
+
     /// 동영상을 임시 폴더로 받아 재생할 파일 주소를 돌려줍니다.
     /// (AVPlayer 는 집 서버의 자체 서명 인증서를 받아들이지 않아 바로 이어 보기를 쓰지 않습니다)
     static func video(_ id: Int) async throws -> URL {
@@ -93,15 +184,20 @@ enum ServerPhotos {
         return dest
     }
 
-    /// 지난번에 본 동영상 파일을 지웁니다 (앱을 새로 열 때 한 번).
+    /// 지난번에 본 동영상·임시 원본 파일을 지웁니다 (앱을 새로 열 때 한 번).
     nonisolated static func clearVideos() {
         try? FileManager.default.removeItem(at: videoFolder)
+        try? FileManager.default.removeItem(at: rawFolder)
     }
 
     // MARK: 도우미
 
     nonisolated private static var videoFolder: URL {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("ServerVideos")
+    }
+
+    nonisolated private static var rawFolder: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("ServerRaw")
     }
 
     nonisolated private static func decode(_ data: Data) async -> UIImage? {
@@ -118,6 +214,24 @@ enum ServerPhotos {
             return data
         } catch let error as URLError where error.code != .cancelled {
             cached = nil   // 집을 나왔거나 들어왔을 수 있으니 다음에는 주소를 다시 고릅니다
+            throw error
+        }
+    }
+
+    /// 본문 없이 POST (기기 토큰 인증은 makeRequest 가 붙입니다)
+    private static func post(_ path: String, _ query: [String: String] = [:]) async throws -> Data {
+        var request = try await makeRequest(path, query, useCache: false)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data("{}".utf8)
+        do {
+            let (data, response) = try await session.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard status == 200 else { throw ServerPhotoError.http(status) }
+            return data
+        } catch let error as URLError where error.code != .cancelled {
+            cached = nil
             throw error
         }
     }

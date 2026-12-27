@@ -338,6 +338,136 @@ class KeptDownloadTest(AlbumTestCase):
             resp.close()
 
 
+class PhonePhotoDetailDeleteTest(AlbumTestCase):
+    """아이폰 앱 '속성 보기'(GET /api/phone/photos/<id>) · '삭제'(POST /api/phone/photos/<id>/delete).
+
+    - 속성: 파일명·촬영일시·해상도·용량·경로·형식/GIF·태그·메모·좋아요 — 권한은 앨범 목록과 같은 비관리자 기준
+    - 삭제: 영구 삭제가 아니라 서버 휴지통(.photo_trash) 이동 — 웹 삭제와 같은 pix.trash_files(reason='manual')
+    """
+
+    def detail(self, pid, token=base.TOKEN):
+        return self.phone(f"/api/phone/photos/{pid}", token=token)
+
+    def delete(self, pid, token=base.TOKEN):
+        return self.client.post(f"/api/phone/photos/{pid}/delete", json={}, headers=self.auth(token))
+
+    def test_detail_fields(self):
+        pid = self.add_photo("2026-12-19T10:00:00")
+        sha = self.sha_of(pid)
+        self.run_sql("INSERT INTO photo_tags (sha256, tag, source) VALUES (?, '가족', 'user')", (sha,))
+        self.run_sql("INSERT INTO photo_tags (sha256, tag, source) VALUES (?, '바다', 'ai')", (sha,))
+        self.run_sql("INSERT INTO photo_tags (sha256, tag, source) VALUES (?, '선우', 'face')", (sha,))
+        self.run_sql("INSERT INTO photo_flags (sha256, liked, note) VALUES (?, 1, '제주도 여행')", (sha,))
+        resp = self.detail(pid)
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        d = resp.get_json()
+        self.assertEqual(d["id"], pid)
+        self.assertEqual(d["filename"], "IMG_0001.jpg")
+        self.assertEqual(d["taken_at"], "2026-12-19T10:00:00")
+        self.assertEqual((d["width"], d["height"]), (320, 240))
+        self.assertEqual(d["rel_path"], "Pictures/IMG_0001.jpg")
+        self.assertEqual(d["size_bytes"], (self.root / d["rel_path"]).stat().st_size)
+        self.assertEqual(d["media"], "SSD")
+        self.assertEqual(d["format"], "JPEG")
+        self.assertEqual(d["media_type"], "image")
+        self.assertEqual(d["kind"], "image")
+        self.assertFalse(d["is_gif"])
+        self.assertTrue(d["liked"])
+        self.assertEqual(d["note"], "제주도 여행")
+        self.assertEqual(d["tags"], ["가족", "바다", "선우"])       # 사람 태그·AI 태그도 함께
+        self.assertEqual(d["file_count"], 1)
+        self.assertEqual([f["rel_path"] for f in d["files"]], ["Pictures/IMG_0001.jpg"])
+
+    def test_detail_gif_video_and_mpo(self):
+        gif = self.add_photo("2026-12-19T10:00:00")
+        self.run_sql("UPDATE photos SET format = 'GIF', is_animated = 1 WHERE id = ?", (gif,))
+        d = self.detail(gif).get_json()
+        self.assertEqual((d["kind"], d["is_gif"]), ("gif", True))
+        mpo = self.add_photo("2026-12-19T10:00:00")
+        self.run_sql("UPDATE photos SET format = 'MPO', is_animated = 1 WHERE id = ?", (mpo,))
+        d = self.detail(mpo).get_json()
+        self.assertEqual((d["kind"], d["is_gif"]), ("image", False))
+        video = self.add_photo("2026-12-19T10:00:00")
+        self.run_sql("UPDATE photos SET media_type = 'video', format = 'MP4', duration = 12.5 WHERE id = ?", (video,))
+        d = self.detail(video).get_json()
+        self.assertEqual((d["kind"], d["is_gif"], d["media_type"]), ("video", False, "video"))
+        self.assertEqual(d["duration"], 12.5)
+
+    def test_album_photos_marks_gif(self):
+        gif = self.add_photo("2026-12-19T10:00:00")
+        plain = self.add_photo("2026-12-19T11:00:00")
+        self.run_sql("UPDATE photos SET format = 'GIF', is_animated = 1 WHERE id = ?", (gif,))
+        got = self.phone("/api/phone/albums/photos?kind=year&key=2026").get_json()
+        flags = {i["id"]: (i["video"], i["gif"]) for i in got["items"]}
+        self.assertEqual(flags, {gif: (False, True), plain: (False, False)})
+
+    def test_detail_auth_visibility_and_missing_file(self):
+        pid = self.add_photo("2026-12-19T10:00:00")
+        self.assertEqual(self.detail(pid, token=None).status_code, 401)
+        self.assertEqual(self.detail(pid, token="wrong-token-0123456789").status_code, 401)
+        login.login_viewer(self.client)                       # 로그인 세션만으로는 기기 토큰 경로를 열 수 없음
+        self.assertEqual(self.client.get(f"/api/phone/photos/{pid}").status_code, 401)
+        login.logout(self.client)
+        self.assertEqual(self.detail(999999).status_code, 404)
+        for col in ("sensitive", "hidden"):
+            hidden = self.add_photo("2026-12-19T10:00:00")
+            self.run_sql(f"INSERT INTO photo_flags (sha256, {col}) VALUES (?, 1)", (self.sha_of(hidden),))
+            self.assertEqual(self.detail(hidden).status_code, 404)
+        gone = self.add_photo("2026-12-19T10:00:00")
+        self.run_sql("UPDATE photo_files SET missing = 1 WHERE photo_id = ?", (gone,))
+        self.assertEqual(self.detail(gone).status_code, 404)   # 살아 있는 파일이 없으면 없는 사진
+
+    def test_delete_moves_to_server_trash(self):
+        pid = self.add_photo("2026-12-19T10:00:00")
+        before = self.phone("/api/phone/albums").get_json()
+        self.assertEqual([(a["key"], a["count"]) for a in before["years"]], [("2026", 1)])
+        resp = self.delete(pid)
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        got = resp.get_json()
+        self.assertTrue(got["success"])
+        self.assertEqual((got["photo_id"], got["moved"]), (pid, 1))
+        self.assertEqual(got["deleted_photo_ids"], [pid])
+        self.assertTrue(got["batch"])
+        # 파일은 지워지지 않고 .photo_trash/<batch>/ 안으로 옮겨져 되돌릴 수 있음
+        moved = self.root / ".photo_trash" / got["batch"] / "Pictures/IMG_0001.jpg"
+        self.assertTrue(moved.is_file())
+        self.assertFalse((self.root / "Pictures/IMG_0001.jpg").exists())
+        conn = self.db()
+        try:
+            row = conn.execute("SELECT reason, restored_at, purged_at, photo_id, sha256 FROM photo_trash").fetchone()
+            self.assertEqual((row["reason"], row["restored_at"], row["purged_at"]), ("manual", None, None))
+            self.assertEqual((row["photo_id"], row["sha256"]), (pid, self.sha_of(pid)))
+            self.assertEqual(conn.execute("SELECT missing FROM photo_files WHERE photo_id = ?", (pid,)).fetchone()[0], 1)
+        finally:
+            conn.close()
+        self.assertEqual(self.detail(pid).status_code, 404)
+        self.assertEqual(self.phone("/api/phone/albums/photos?kind=year&key=2026").get_json()["items"], [])
+        after = self.phone("/api/phone/albums").get_json()   # 캐시를 바로 비워 줄어든 건수
+        self.assertEqual(after["years"], [])
+        again = self.delete(pid)                              # 두 번째 삭제는 이미 정리됨
+        self.assertEqual(again.status_code, 409)
+        self.assertEqual(again.get_json()["code"], "already_missing")
+
+    def test_delete_auth_visibility_and_errors(self):
+        pid = self.add_photo("2026-12-19T10:00:00")
+        self.assertEqual(self.delete(pid, token=None).status_code, 401)
+        self.assertEqual(self.delete(pid, token="wrong-token-0123456789").status_code, 401)
+        login.login_viewer(self.client)
+        self.assertEqual(self.client.post(f"/api/phone/photos/{pid}/delete", json={}).status_code, 401)
+        login.logout(self.client)
+        self.assertEqual(self.delete(999999).status_code, 404)
+        hid = self.add_photo("2026-12-19T10:00:00")
+        self.run_sql("INSERT INTO photo_flags (sha256, hidden) VALUES (?, 1)", (self.sha_of(hid),))
+        self.assertEqual(self.delete(hid).status_code, 404)   # 숨김 사진은 지울 수 없음
+        self.assertTrue((self.root / "Pictures/IMG_0002.jpg").is_file())
+        (self.root / "Pictures/IMG_0001.jpg").unlink()        # 디스크에 파일이 없으면 409 · 옮긴 것 없음
+        missing = self.delete(pid)
+        self.assertEqual(missing.status_code, 409)
+        self.assertEqual(missing.get_json()["code"], "file_not_found")
+        self.assertEqual(self.phone(f"/api/phone/photos/{pid}").status_code, 200)   # DB 는 그대로 — 지운 것이 없음
+        self.assertEqual(self.phone("/api/phone/albums/photos?kind=year&key=2026").get_json()["total"], 1)
+
+
 class DateAlbumsTest(AlbumTestCase):
     """날짜 앨범 집계 — SQL GROUP BY 결과가 예전 행 루프와 한 글자도 다르지 않은지 경계 사례까지 확인."""
 

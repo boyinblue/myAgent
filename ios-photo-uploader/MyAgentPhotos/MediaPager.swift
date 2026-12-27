@@ -164,6 +164,10 @@ extension MediaPage {
                               for large in [false, true] {
                                   if let image = try? await ServerPhotos.image(photo.id, large: large) { continuation.yield(image) }
                               }
+                              // GIF·움직이는 그림은 원본을 받아 프레임이 살아 있게 바꿔 보여 줍니다
+                              if photo.isGIF, let moving = try? await ServerPhotos.animatedImage(photo.id) {
+                                  continuation.yield(moving)
+                              }
                               continuation.finish()
                           }
                           continuation.onTermination = { _ in task.cancel() }
@@ -244,6 +248,17 @@ struct ServerCell: View {
 
     var body: some View {
         MediaCell(image: image, isVideo: photo.video)
+            .overlay(alignment: .topLeading) {
+                if photo.isGIF {
+                    Text("GIF")
+                        .font(.caption2.weight(.heavy))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5).padding(.vertical, 2)
+                        .background(Color.orange, in: RoundedRectangle(cornerRadius: 4))
+                        .padding(4)
+                        .accessibilityHidden(true)
+                }
+            }
             .task(id: photo.id) { image = try? await ServerPhotos.image(photo.id, large: false) }
     }
 }
