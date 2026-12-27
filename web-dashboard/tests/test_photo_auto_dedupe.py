@@ -6,6 +6,9 @@
 - 메모·얼굴 이름 충돌 → 자동 정리 스킵 + 관리자 알림(photo_auto_log: auto_dedupe_conflict)
 - 고해상도+촬영일 원본 vs 저해상도 사본 → 원본 유지 · 사본 휴지통 (비충돌 정보 이관)
 - 촬영 정보만 다르고 그림 데이터가 바이트까지 같은 JPG → 한 장만 유지 (민감·숨김은 지정이 같을 때만)
+- 규칙 4: 같은 해상도 · 같은 촬영 시각에 다시 압축한 JPG 사본 → 정리 폴더 사본(용량이 크거나 비슷할 때) 또는 용량이 큰 쪽 유지 ·
+  동률이면 먼저 등록(first_seen_at) 쪽 · '자동 올리기' 사본 정리 · 픽셀 차이/다른 촬영 시각은 제외 ·
+  서로 다른 정리 폴더·보기 회전·쌓인 설명·JPEG 뒤 데이터 충돌은 보류(conflict)
 - 색조 편집·애매한 해상도 → 스킵 + 알림, 글자 편집(그림 자체가 다름) → 중복 아님으로 건너뜀
 - 판정 통일: HEIC·JPG 짝 화면의 '확인 필요' 짝은 '그림이 같은 사본'에서 빠지고,
   /api/photos/cleanup/similar 는 HEIC·JPG 짝을 정리할 때 HEIC 해시 재확인 + carry_over 를 거친다
@@ -375,6 +378,15 @@ class AutoDedupeTest(base.BurstTestCase):
         self.pair(pid, new, 0)
         return new
 
+    def add_tail(self, pid, tail):
+        """JPEG 끝(EOI) 뒤에 데이터(모션 포토 등)를 붙이고 DB 의 sha256·용량을 맞춥니다."""
+        path = self.root / self.rel(pid)
+        path.write_bytes(path.read_bytes() + tail)
+        size = path.stat().st_size
+        self.conn.execute("UPDATE photos SET sha256 = ?, size_bytes = ? WHERE id = ?", (pix.sha256_file(path), size, pid))
+        self.conn.execute("UPDATE photo_files SET size_bytes = ? WHERE photo_id = ?", (size, pid))
+        self.conn.commit()
+
     def autos(self, plan):
         return [(d["rule"], d["keep_id"], d["drop_id"]) for d in plan["auto"]]
 
@@ -407,12 +419,147 @@ class AutoDedupeTest(base.BurstTestCase):
         self.assertEqual(self.plan()["auto"], [])
         self.assertIn("폴더에만 있음", self.plan()["conflict"][0]["reasons"][0])
 
-    def test_recompressed_or_trailing_data_is_not_auto_cleaned(self):
-        a = self.photo("a.jpg", quality=90)
-        self.pair(a, self.photo("b.jpg", quality=95), 0)
-        self.twin(a, "motion.jpg", tail=b"MotionPhoto_Data" * 9)   # 한쪽에만 동영상이 붙어 있음
+    # ---- 규칙 4: 같은 해상도 재압축 JPG 사본 ----
+    def test_recompressed_jpg_keeps_organized_folder_and_cleans_auto_upload_copy(self):
+        keep = self.photo("2019-12-27-20-56-07-110.jpg", folder="Pictures/19년도/1912", quality=95)
+        drop = self.photo("2019-12-27-20-56-07-110.jpg", folder="Pictures/자동 올리기", quality=75)
+        self.pair(keep, drop, 0)
+        self.flag(drop, note="공원에서", view_count=3, click_count=2)
+        self.tag(drop, "여행")
+        plan = self.plan()
+        self.assertEqual(self.autos(plan), [("recomp", keep, drop)])
+        self.assertEqual(plan["conflict"], [])
+        self.assertEqual(plan["auto"][0]["kind"], auto.KIND_RECOMP)
+        self.assertIn("재압축 JPG 사본", plan["auto"][0]["reason"])
+
+        res = auto.apply_plan(self.conn, self.cfg, plan)
+        self.assertEqual(res["moved"], 1)
+        self.assertTrue((self.root / "Pictures/19년도/1912/2019-12-27-20-56-07-110.jpg").exists())
+        self.assertFalse((self.root / "Pictures/자동 올리기/2019-12-27-20-56-07-110.jpg").exists())
+        tr = self.trash_rows()
+        self.assertEqual((tr[0]["reason"], tr[0]["kept_photo_id"], tr[0]["kept_rel_path"]),
+                         ("duplicate", keep, "Pictures/19년도/1912/2019-12-27-20-56-07-110.jpg"))
+        # 기존 carry_over 그대로 — 설명·조회수·태그가 남길 사진으로 이관
+        fk = self.flags(keep)
+        self.assertEqual((fk["note"], fk["view_count"], fk["click_count"]), ("공원에서", 3, 2))
+        self.assertIn("여행", self.tags(keep))
+        hist = self.conn.execute("SELECT event_type, detail FROM photo_history WHERE photo_id = ?", (drop,)).fetchall()
+        self.assertTrue(any(r[0] == "duplicate_cleanup" and f"#{keep}" in r[1] for r in hist))
+        log = self.conn.execute("SELECT detail FROM photo_auto_log WHERE action = ?", (auto.AUTO_ACTION,)).fetchone()
+        self.assertIn(f"#{keep} 유지", log["detail"])
+        self.assertIn(f"#{drop} 휴지통", log["detail"])
+        self.assertEqual(self.plan()["auto"], [])      # 정리한 뒤에는 다시 대상이 아님
+
+    def test_recompressed_jpg_in_same_folder_keeps_the_larger_one(self):
+        small = self.photo("a.jpg", quality=75, folder="Pictures/07년도/070717_반야봉")
+        big = self.photo("b.jpg", quality=95, folder="Pictures/07년도/070717_반야봉")
+        self.pair(small, big, 0)
+        plan = self.plan()
+        self.assertEqual(self.autos(plan), [("recomp", big, small)])
+        self.assertEqual(plan["conflict"], [])
+
+    def test_recompressed_jpg_both_in_auto_upload_keeps_the_larger_one(self):
+        big = self.photo("a.jpg", quality=95, folder="Pictures/자동 올리기")
+        small = self.photo("b.jpg", quality=75, folder="Pictures/자동 올리기")
+        self.pair(big, small, 0)
+        self.assertEqual(self.autos(self.plan()), [("recomp", big, small)])
+
+    def test_recompressed_jpg_size_tie_keeps_earlier_first_seen(self):
+        early = self.photo("a.jpg", quality=90, folder="Pictures/자동 올리기")
+        late = self.photo("b.jpg", quality=95, folder="Pictures/자동 올리기")
+        size = self.conn.execute("SELECT size_bytes FROM photos WHERE id = ?", (early,)).fetchone()[0]
+        self.set_photo(late, size_bytes=size)           # 용량 동률 상황 (파일 내용은 서로 다름)
+        self.conn.execute("UPDATE photo_files SET first_seen_at = ? WHERE photo_id = ?",
+                          ("2026-12-01T00:00:00+00:00", late))
+        self.conn.execute("UPDATE photo_files SET first_seen_at = ? WHERE photo_id = ?",
+                          ("2026-12-13T00:00:00+00:00", early))
+        self.conn.commit()
+        self.pair(early, late, 0)
+        self.assertEqual(self.autos(self.plan()), [("recomp", late, early)])
+
+    def test_recompressed_jpg_with_pixel_difference_is_not_cleaned(self):
+        keep = self.photo("a.jpg", folder="Pictures/19년도/1912", quality=95)
+        edited = self.photo("b.jpg", folder="Pictures/자동 올리기", quality=95, tone="bright")
+        self.pair(keep, edited, 0)
         plan = self.plan()
         self.assertEqual((plan["auto"], plan["conflict"]), ([], []))
+        self.assertGreaterEqual(plan["skipped"], 1)
+
+    def test_recompressed_jpg_with_local_difference_over_limit_is_not_cleaned(self):
+        keep = self.photo("a.jpg", folder="Pictures/19년도/1912", quality=95)
+        drop = self.photo("b.jpg", folder="Pictures/자동 올리기", quality=75)
+        self.pair(keep, drop, 0)
+        loaded = auto.load_photos(self.conn, [keep, drop])
+        first, second = photo_diff.pair_order(loaded[keep], loaded[drop])
+        self.conn.execute(
+            "INSERT OR REPLACE INTO photo_pair_checks (heic_sha256, jpg_sha256, version, turn, diff, local_diff, error, checked_at)"
+            " VALUES (?, ?, ?, 0, 0.4, 4.5, NULL, ?)",
+            (first["sha256"], second["sha256"], hp.CHECK_VERSION, pix.now_iso()))
+        self.conn.commit()
+        plan = self.plan()
+        self.assertEqual((plan["auto"], plan["conflict"]), ([], []))
+        self.assertGreaterEqual(plan["skipped"], 1)
+
+    def test_recompressed_jpg_with_different_taken_at_is_not_cleaned(self):
+        keep = self.photo("a.jpg", folder="Pictures/19년도/1912", quality=95)
+        other = self.photo("b.jpg", folder="Pictures/자동 올리기", quality=75, taken="2025-03-31T20:33:50")
+        size = self.conn.execute("SELECT size_bytes FROM photos WHERE id = ?", (keep,)).fetchone()[0]
+        # same_candidates 의 '다른 촬영 시각 + 다른 용량' 사전 제외를 피해 규칙 4 의 촬영 시각 조건을 직접 확인합니다
+        self.set_photo(other, size_bytes=size)
+        self.pair(keep, other, 0)
+        plan = self.plan()
+        self.assertEqual((plan["auto"], plan["conflict"]), ([], []))
+        self.assertGreaterEqual(plan["skipped"], 1)
+
+    def test_recompressed_jpg_in_different_organized_folders_is_held(self):
+        a = self.photo("a.jpg", folder="Pictures/18년도/1811", quality=95)
+        b = self.photo("b.jpg", folder="Pictures/다낭여행/ComGaTa", quality=75)
+        self.pair(a, b, 0)
+        plan = self.plan()
+        self.assertEqual(plan["auto"], [])
+        self.assertEqual(len(plan["conflict"]), 1)
+        self.assertEqual(plan["conflict"][0]["kind"], auto.KIND_RECOMP)
+        self.assertIn("서로 다른 정리 폴더", plan["conflict"][0]["reasons"][0])
+        self.assertTrue((self.root / "Pictures/다낭여행/ComGaTa/b.jpg").exists())
+
+    def test_recompressed_jpg_copy_with_view_rotation_is_held(self):
+        keep = self.photo("a.jpg", folder="Pictures/19년도/1912", quality=95)
+        drop = self.photo("b.jpg", folder="Pictures/자동 올리기", quality=75)
+        self.flag(drop, rotation=270)
+        self.pair(keep, drop, 0)
+        plan = self.plan()
+        self.assertEqual(plan["auto"], [])
+        self.assertTrue(any("보기 회전" in r for c in plan["conflict"] for r in c["reasons"]))
+        self.assertTrue((self.root / "Pictures/자동 올리기/b.jpg").exists())
+
+    def test_recompressed_jpg_pair_keeps_existing_conflict_safeguards(self):
+        keep = self.photo("a.jpg", folder="Pictures/19년도/1912", quality=95)
+        drop = self.photo("b.jpg", folder="Pictures/자동 올리기", quality=75)
+        self.flag(keep, note="A 설명")
+        self.flag(drop, note="B 설명")
+        self.pair(keep, drop, 0)
+        plan = self.plan()
+        self.assertEqual(plan["auto"], [])
+        self.assertTrue(any("설명" in r for c in plan["conflict"] for r in c["reasons"]))
+
+    def test_recompressed_jpg_with_smaller_organized_copy_is_held(self):
+        keep = self.photo("a.jpg", folder="Pictures/19년도/1912", quality=75)      # 정리 폴더 쪽이 더 작음
+        bigger = self.photo("b.jpg", folder="Pictures/자동 올리기", quality=95)
+        self.pair(keep, bigger, 0)
+        plan = self.plan()
+        self.assertEqual(plan["auto"], [])
+        self.assertTrue(any("정리 폴더 사본이 자동 올리기 사본보다 작아" in r
+                            for c in plan["conflict"] for r in c["reasons"]))
+
+    def test_recompressed_jpg_copy_with_extra_tail_is_held(self):
+        keep = self.photo("a.jpg", folder="Pictures/19년도/1912", quality=95)
+        drop = self.photo("b.jpg", folder="Pictures/자동 올리기", quality=75)
+        self.pair(keep, drop, 0)
+        self.add_tail(drop, b"MotionPhoto_Data" * 2)      # 사본에만 모션 포토 데이터가 붙음
+        plan = self.plan()
+        self.assertEqual(plan["auto"], [])
+        self.assertTrue(any("JPEG 끝 뒤 데이터" in r for c in plan["conflict"] for r in c["reasons"]))
+        self.assertTrue((self.root / "Pictures/자동 올리기/b.jpg").exists())
 
     def test_same_picture_holds_back_when_date_would_be_lost(self):
         liked = self.photo("liked.jpg", taken=None)

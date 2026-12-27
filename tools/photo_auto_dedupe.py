@@ -18,6 +18,12 @@
 규칙 3 — 크기가 같은 JPG 사본:
   촬영 정보(EXIF 등)만 다르고 압축된 그림 데이터가 바이트까지 같은 JPG 끼리는 photo_diff.best_same() 순서로 한 장만 남깁니다.
   비슷한 정도로 판단하지 않습니다. 민감·숨김 사진은 이 규칙으로만, 그것도 두 장의 민감·숨김 지정이 같을 때만 정리합니다.
+규칙 4 — 같은 해상도 재압축 JPG 사본 (2026-12-28 세진 님 승인: "재압축 jpg는 용량 큰 쪽이나 기존 폴더에 있는거 남기고 정리"):
+  둘 다 JPEG 이고, 회전을 보정한 해상도가 같으며, 둘 다 유효한 촬영 시각이 같고, 실제 픽셀 비교(photo_pair_checks)가
+  오류 없이 통과(돌림 0° · 평균 ≤ 1.0 · 칸 ≤ 4.0)했는데도 압축된 그림 데이터(바이트)는 다른 사본(JPG 를 다시 압축한 사본)을 정리합니다.
+  남길 사진: 한쪽이 '자동 올리기' 폴더이고 다른 쪽이 일반 정리 폴더면 정리 폴더 쪽이 용량이 크거나 비슷할 때(≥ 90%) 정리 폴더를 유지합니다.
+  둘 다 정리 폴더(같은 폴더)거나 둘 다 '자동 올리기'면 용량이 큰 쪽(동률이면 먼저 등록된 first_seen_at 쪽)을 유지합니다.
+  서로 다른 정리 폴더에 있거나, 사본에만 JPEG 끝(EOI) 뒤 데이터(모션 포토 등)가 붙어 있으면 보류(conflict)합니다.
 충돌·애매한 것 (절대 자동으로 옮기지 않고 관리자 알림으로):
   메모·제목이 서로 다름 · 자르기/강조 박스 편집 · 사본에만 보기 회전 · 좋아요/비추천이 서로 반대 ·
   민감·숨김 지정이 다름 · 같은 얼굴에 다른 이름 · 음성 메모 · 연표 사진 · 행사 폴더에만 있음 ·
@@ -67,12 +73,20 @@ ORIGINAL_PIXEL_RATIO = 0.75             # 사본 화소 수가 원본의 75% 이
 KIND_HEIC = "HEIC·JPG"
 KIND_RESIZED = "크기 다른 사본"
 KIND_SAME = "크기 같은 사본"
+KIND_RECOMP = "재압축 JPG 사본"
 KIND_MIXED = "여러 장"
 HEIC_RULE = "heic"
 ORIGINAL_RULE = "original"
 SAME_RULE = "same"
-RULE_LABELS = {HEIC_RULE: "HEIC 원본 유지", ORIGINAL_RULE: "원본 유지", SAME_RULE: "같은 그림 한 장만 유지"}
+RECOMP_RULE = "recomp"
+RULE_LABELS = {HEIC_RULE: "HEIC 원본 유지", ORIGINAL_RULE: "원본 유지", SAME_RULE: "같은 그림 한 장만 유지",
+               RECOMP_RULE: "재압축 JPG 사본 정리"}
 SAME_DETAIL = "그림 데이터가 바이트까지 같음"
+RECOMP_DETAIL = "같은 해상도·같은 촬영 시각에 다시 압축한 사본"
+RECOMP_MAX_DIFF, RECOMP_MAX_LOCAL = HEIC_MAX_DIFF, HEIC_MAX_LOCAL   # 1.0 · 4.0 (같은 크기 HEIC·JPG 와 같은 기준)
+RECOMP_FORMATS = ("JPEG",)              # 규칙 4 는 JPEG ↔ JPEG 만 (MPO 등 제외)
+AUTO_UPLOAD_FOLDER = "자동 올리기"        # 자동 업로드 사본이 모이는 폴더 — 정리 폴더 사본이 용량이 크거나 비슷하면 정리 폴더를 유지
+AUTO_UPLOAD_KEEP_RATIO = 0.9             # '용량도 크거나 비슷함' 기준 (정리 폴더 사본 크기 ≥ 자동 올리기 사본 크기 × 0.9)
 APPLY_CHUNK_SIZE = 20                   # 파일 이동·이관·기록을 묶는 단위 (잠김에 끊겨도 이 묶음 안에서만 되돌림)
 LOCK_RETRY_DELAYS = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0)   # DB 잠김(locked/busy) 재시도 간격 — 짧은 지수 백오프(초)
 AUTO_BUSY_TIMEOUT_MS = 60000            # DB 잠김 대비 busy_timeout (pix.connect 기본값과 같은 60초)
@@ -158,6 +172,7 @@ def load_photos(conn, ids):
                            note, user_title, crop_json, highlights_json
                     FROM photo_flags WHERE sha256 IN ({marks})""", chunk):
             flags[r["sha256"]] = dict(r)
+    seen = {}
     for chunk in _chunks(ids):
         marks = ",".join("?" * len(chunk))
         for r in conn.execute(f"SELECT id, dhash, orientation, camera_model, software FROM photos WHERE id IN ({marks})", chunk):
@@ -170,6 +185,12 @@ def load_photos(conn, ids):
                         "note", "user_title", "crop_json", "highlights_json"):
                 p[key] = f.get(key) or (0 if key in ("sensitive", "hidden", "rotation", "liked", "disliked",
                                                      "view_count", "click_count") else None)
+        for r in conn.execute(
+                f"""SELECT photo_id, MIN(first_seen_at) AS first_seen_at FROM photo_files
+                    WHERE missing = 0 AND photo_id IN ({marks}) GROUP BY photo_id""", chunk):
+            seen[r["photo_id"]] = r["first_seen_at"]
+    for pid, p in photos.items():
+        p["first_seen_at"] = seen.get(pid)    # 규칙 4 남길 사진 동률 기준 (먼저 등록된 쪽)
     return photos
 
 
@@ -232,14 +253,8 @@ def _hash_gate_blocks(rule, pixel_same, a, b, source, cache):
     return not hashes_strict(a, b, source, cache)
 
 
-def jpeg_picture_digest(path):
-    """JPEG 에서 촬영 정보(EXIF·XMP·주석 등)를 뺀 나머지의 SHA-256. JPEG 가 아니거나 구조가 이상하면 None.
-    색에 영향을 주는 ICC·MPF(APP2)·Adobe(APP14) 와 그림 뒤에 붙은 데이터(모션 포토 동영상 등)는 비교에 넣습니다."""
-    try:
-        with open(path, "rb") as f:
-            data = f.read()
-    except OSError:
-        return None
+def _jpeg_picture_digest_data(data):
+    """JPEG 바이트에서 촬영 정보(EXIF·XMP·주석 등)를 뺀 나머지의 SHA-256. 구조가 이상하면 None."""
     if data[:2] != b"\xff\xd8":
         return None
     digest, i = hashlib.sha256(), 2
@@ -263,8 +278,39 @@ def jpeg_picture_digest(path):
     return None
 
 
+def jpeg_picture_digest(path):
+    """JPEG 에서 촬영 정보(EXIF·XMP·주석 등)를 뺀 나머지의 SHA-256. JPEG 가 아니거나 구조가 이상하면 None.
+    색에 영향을 주는 ICC·MPF(APP2)·Adobe(APP14) 와 그림 뒤에 붙은 데이터(모션 포토 동영상 등)는 비교에 넣습니다."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    return _jpeg_picture_digest_data(data)
+
+
+def _tail_length(data):
+    """JPEG 바이트에서 끝(EOI, FFD9) 뒤에 붙은 데이터의 길이. JPEG 가 아니거나 EOI 가 없으면 None."""
+    if data[:2] != b"\xff\xd8":
+        return None
+    i = data.rfind(b"\xff\xd9")
+    if i < 0:
+        return None
+    return len(data) - (i + 2)
+
+
+def jpeg_info(path):
+    """(jpeg_picture_digest, jpeg_tail_length) — 파일을 한 번만 읽습니다. JPEG 가 아니면 (None, None)."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None, None
+    return _jpeg_picture_digest_data(data), _tail_length(data)
+
+
 def _same_conflicts(keep, drop):
-    """규칙 3 에서만 더 보는 충돌 — 남길 사진에 없는 촬영 정보가 정리할 사본에 있으면 멈춥니다."""
+    """규칙 3·4 에서만 더 보는 충돌 — 남길 사진에 없는 촬영 정보가 정리할 사본에 있으면 멈춥니다."""
     why = []
     if (keep.get("orientation") or 1) != (drop.get("orientation") or 1):
         why.append("사진 방향 정보가 다름")
@@ -278,6 +324,98 @@ def _same_conflicts(keep, drop):
 def _check_row(checks, a, b):
     first, second = photo_diff.pair_order(a, b)
     return checks.get((first["sha256"], second["sha256"]))
+
+
+def jpeg_tail_length(path):
+    """JPEG 끝(EOI, FFD9) 뒤에 붙은 데이터의 길이 (모션 포토·제조사 정보 등). JPEG 가 아니면 None."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    return _tail_length(data)
+
+
+def _oriented_shape(p):
+    """EXIF 방향(90° 회전 5~8)을 보정한 화면 기준 (가로, 세로)."""
+    w, h = p.get("width") or 0, p.get("height") or 0
+    if (p.get("orientation") or 1) in (5, 6, 7, 8):
+        return (h, w)
+    return (w, h)
+
+
+def _recomp_eligible(a, b):
+    """규칙 4 대상 조건 — 둘 다 JPEG · 회전 보정 해상도가 같음 · 둘 다 유효한 촬영 시각이 같음.
+    (픽셀 비교 통과 · turn 0° · diff ≤ 1.0 · local_diff ≤ 4.0 은 부르는 쪽에서 pixel_verdict 로 확인)"""
+    if a.get("format") not in RECOMP_FORMATS or b.get("format") not in RECOMP_FORMATS:
+        return False
+    shape = _oriented_shape(a)
+    if not shape[0] or not shape[1] or shape != _oriented_shape(b):
+        return False
+    if not (_full_time(a) and _full_time(b)):
+        return False
+    return (a.get("taken_at") or "")[:19] == (b.get("taken_at") or "")[:19]
+
+
+def _is_auto_upload_folder(folder):
+    return AUTO_UPLOAD_FOLDER in (folder or "").split("/")
+
+
+def _folder_kind(p):
+    """사진이 있는 폴더 종류: auto(자동 올리기만) · other(정리 폴더만) · mixed(둘 다) · none."""
+    dirs = list(p.get("folders") or ())
+    auto = [d for d in dirs if _is_auto_upload_folder(d)]
+    other = [d for d in dirs if not _is_auto_upload_folder(d)]
+    if auto and other:
+        return "mixed"
+    if auto:
+        return "auto"
+    if other:
+        return "other"
+    return "none"
+
+
+def _seen_key(p):
+    seen = p.get("first_seen_at")
+    return (seen is None, seen or "", p["id"])
+
+
+def _size_key(p):
+    """정렬 키(작을수록 먼저) — 용량 큰 쪽 → 동률이면 first_seen_at 이 빠른 쪽."""
+    return (-(p.get("size_bytes") or 0), _seen_key(p))
+
+
+def _recomp_keeper(members, photos):
+    """규칙 4 묶음에서 남길 사진을 고릅니다 → (keeper_id 또는 None, 충돌 이유 목록).
+    한쪽이 자동 올리기이고 다른 쪽이 정리 폴더면 정리 폴더 사본이 용량이 크거나 비슷할 때 정리 폴더를 유지합니다.
+    둘 다 정리 폴더(같은 폴더)거나 둘 다 자동 올리기면 용량이 큰 쪽(동률이면 먼저 등록된 쪽)입니다."""
+    ps = [photos[m] for m in members]
+    kinds = {p["id"]: _folder_kind(p) for p in ps}
+    if any(k == "mixed" for k in kinds.values()):
+        return None, ["자동 올리기와 다른 폴더에 함께 있는 사진이라 유지할 사진을 정하지 못함"]
+    if any(k == "none" for k in kinds.values()):
+        return None, ["폴더 정보가 없어 유지할 사진을 정하지 못함"]
+    autos = [p for p in ps if kinds[p["id"]] == "auto"]
+    others = [p for p in ps if kinds[p["id"]] == "other"]
+    if autos and others:
+        if len(others) != 1:
+            return None, ["정리 폴더에 있는 사진이 여러 장이라 유지할 사진을 정하지 못함"]
+        other, auto_p = others[0], min(autos, key=_size_key)
+        if (other.get("size_bytes") or 0) >= (auto_p.get("size_bytes") or 0) * AUTO_UPLOAD_KEEP_RATIO:
+            return other["id"], []
+        return None, [f"정리 폴더 사본이 자동 올리기 사본보다 작아 보류 (정리 폴더 {other.get('size_bytes') or 0:,}B · "
+                      f"자동 올리기 {auto_p.get('size_bytes') or 0:,}B)"]
+    if autos:
+        return min(autos, key=_size_key)["id"], []
+    # 둘 다 정리 폴더 — 사본의 폴더가 모두 남길 사진 쪽 폴더에 들어가는 사진만 남길 수 있음.
+    # 서로 다른 정리 폴더에 있으면 어느 쪽도 고르지 못해 보류(conflict).
+    dirs = {p["id"]: set(p.get("folders") or ()) for p in others}
+    candidates = [p for p in others
+                  if all(dirs[q["id"]] <= dirs[p["id"]] for q in others if q["id"] != p["id"])]
+    if not candidates:
+        return None, ["서로 다른 정리 폴더에 있음 (" + " ↔ ".join(
+            ", ".join(sorted(dirs[p["id"]])) for p in others) + ")"]
+    return min(candidates, key=_size_key)["id"], []
 
 
 def _needs_compare(row):
@@ -340,8 +478,9 @@ def _face_conflict(conn, keep_sha, drop_sha):
     return False
 
 
-def pair_conflicts(conn, keep, drop):
-    """자동 정리를 막아야 하는 충돌 사유 목록 (비어 있으면 충돌 없음 — 이관할 수 있는 것만 남음)."""
+def pair_conflicts(conn, keep, drop, skip_folder_names=()):
+    """자동 정리를 막아야 하는 충돌 사유 목록 (비어 있으면 충돌 없음 — 이관할 수 있는 것만 남음).
+    skip_folder_names: 사본에만 있다는 이유로 들어도 충돌로 보지 않을 폴더 이름 (규칙 4 의 '자동 올리기')."""
     why = []
     for col, label in (("note", "설명"), ("user_title", "제목")):
         k, d = (keep.get(col) or "").strip(), (drop.get(col) or "").strip()
@@ -378,6 +517,8 @@ def pair_conflicts(conn, keep, drop):
         if d in keep_dirs:
             continue
         name = d.rpartition("/")[2]
+        if name in skip_folder_names:
+            continue
         if name and not heic._DATE_FOLDER.match(name) and name not in seen:
             seen.add(name)
             why.append(f"'{name}' 폴더에만 있음")
@@ -664,14 +805,17 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
         note_pair(a_id, b_id, "same", KIND_RESIZED)
         edges.append((a_id, b_id))
 
-    # 3-2단계 — 크기가 같은 JPG: 그림 데이터가 바이트까지 같은 것만
-    digests, same_edges = {}, []
+    # 3-2단계 — 크기가 같은 JPG: 그림 데이터가 바이트까지 같은 사본(규칙 3) · 같은 해상도 재압축 사본(규칙 4)
+    infos, same_edges, recomp_edges = {}, [], []      # pid → (그림 데이터 digest, JPEG 끝 뒤 데이터 길이)
+
+    def info_of(pid):
+        if pid not in infos:
+            path = source_path(pid)
+            infos[pid] = jpeg_info(path) if path is not None else (None, None)
+        return infos[pid]
 
     def digest_of(pid):
-        if pid not in digests:
-            path = source_path(pid)
-            digests[pid] = jpeg_picture_digest(path) if path is not None else None
-        return digests[pid]
+        return info_of(pid)[0]
 
     for a_id, b_id in same_size:
         a, b = photos[a_id], photos[b_id]
@@ -679,18 +823,26 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
         if verdict == "pending":
             note_pair(a_id, b_id, "pending", KIND_SAME, [detail])
             continue
-        if verdict != "same" or digest_of(a_id) is None or digest_of(a_id) != digest_of(b_id):
-            # 다시 압축한 사본 등은 지금처럼 '그림이 같은 사본' 보기에서 직접 고릅니다
-            note_pair(a_id, b_id, "skip", KIND_SAME, [detail])
-            continue
-        mixed = [f"{label} 지정이 서로 다름" for col, label in (("sensitive", "민감"), ("hidden", "숨김"))
-                 if bool(a.get(col)) != bool(b.get(col))]
-        if mixed:
-            note_pair(a_id, b_id, "conflict", KIND_SAME, mixed)
-            add_conflict(KIND_SAME, [a_id, b_id], mixed)
-            continue
-        note_pair(a_id, b_id, "same", KIND_SAME)
-        same_edges.append((a_id, b_id))
+        if verdict == "same":
+            da, db = digest_of(a_id), digest_of(b_id)
+            if da is not None and db is not None:
+                if da == db:
+                    # 규칙 3 — 크기가 같고 그림 데이터가 바이트까지 같은 JPG 사본
+                    mixed = [f"{label} 지정이 서로 다름" for col, label in (("sensitive", "민감"), ("hidden", "숨김"))
+                             if bool(a.get(col)) != bool(b.get(col))]
+                    if mixed:
+                        note_pair(a_id, b_id, "conflict", KIND_SAME, mixed)
+                        add_conflict(KIND_SAME, [a_id, b_id], mixed)
+                        continue
+                    note_pair(a_id, b_id, "same", KIND_SAME)
+                    same_edges.append((a_id, b_id))
+                    continue
+                if _recomp_eligible(a, b):
+                    # 규칙 4 — 같은 해상도·같은 촬영 시각에 다시 압축한 JPG 사본 (3-3단계에서 남길 쪽을 고름)
+                    recomp_edges.append((a_id, b_id))
+                    continue
+        # 그림이 다르거나 · 돌려야 맞거나 · 촬영 시각·해상도가 달라 자동 정리 대상이 아님
+        note_pair(a_id, b_id, "skip", KIND_SAME, [detail])
     edges += same_edges
     same_sets = [set(g) for g in _union_groups(same_edges)]
 
@@ -784,6 +936,63 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
             "keep_rel": _rel_path(conn, keeper), "drop_rel": _rel_path(conn, drop),
             "detail": detail, "reason": f"{RULE_LABELS[rule]} · {detail}",
         })
+
+    # 3-3단계 (규칙 4) — 같은 해상도·같은 촬영 시각에 다시 압축한 JPG 사본
+    #   남길 쪽: 한쪽이 '자동 올리기'면 정리 폴더 사본이 용량이 크거나 비슷할 때 정리 폴더(그 반대면 보류),
+    #   둘 다 정리 폴더(같은 폴더)거나 둘 다 '자동 올리기'면 용량이 큰 쪽(동률이면 먼저 등록된 first_seen_at 쪽).
+    if recomp_edges:
+        busy = {m for g in groups for m in g}      # 다른 규칙(HEIC·크기 다른 사본·규칙 3)으로 이미 묶인 사진
+
+        def tail_of(pid):
+            return info_of(pid)[1]                 # 3-2단계에서 이미 읽은 파일의 JPEG 끝 뒤 데이터 길이
+
+        for members in _union_groups(recomp_edges):
+            if any(m in busy for m in members):
+                for i, x in enumerate(members):
+                    for y in members[i + 1:]:
+                        note_pair(x, y, "skip", KIND_RECOMP, ["다른 규칙으로 정리 중인 사진과 겹침"])
+                continue
+            keeper, why = _recomp_keeper(members, photos)
+            if keeper is None:
+                for i, x in enumerate(members):
+                    for y in members[i + 1:]:
+                        note_pair(x, y, "conflict", KIND_RECOMP, why)
+                        add_conflict(KIND_RECOMP, [x, y], why)
+                continue
+            kp = photos[keeper]
+            drops = [m for m in members if m != keeper]
+            blocked_drops = []
+            for drop in drops:
+                dp = photos[drop]
+                detail = pixel_verdict(_check_row(checks, kp, dp), RECOMP_MAX_DIFF, RECOMP_MAX_LOCAL)[1]
+                reasons = pair_conflicts(conn, kp, dp, skip_folder_names=(AUTO_UPLOAD_FOLDER,))
+                reasons += _same_conflicts(kp, dp)
+                drop_tail, keep_tail = tail_of(drop), tail_of(keeper)
+                if drop_tail and drop_tail != keep_tail:
+                    reasons.append("사본에만 JPEG 끝 뒤 데이터가 붙어 있음 (모션 포토 등)")
+                if reasons:
+                    note_pair(keeper, drop, "conflict", KIND_RECOMP, reasons)
+                    add_conflict(KIND_RECOMP, [keeper, drop], reasons, keep_id=keeper, drop_id=drop)
+                    blocked_drops.append(drop)
+            if blocked_drops:
+                # 한 사본이라도 충돌하면 이 묶음 전체를 자동 정리하지 않습니다
+                for drop in drops:
+                    if drop not in blocked_drops:
+                        note_pair(keeper, drop, "conflict", KIND_RECOMP, ["같은 묶음의 다른 사본과 충돌이 있어 함께 보류"])
+                continue
+            keep_path = source_path(keeper)
+            for drop in drops:
+                dp = photos[drop]
+                detail = pixel_verdict(_check_row(checks, kp, dp), RECOMP_MAX_DIFF, RECOMP_MAX_LOCAL)[1]
+                note_pair(keeper, drop, "same", KIND_RECOMP)
+                auto.append({
+                    "rule": RECOMP_RULE, "kind": KIND_RECOMP, "keep_id": keeper, "drop_id": drop,
+                    "private": _blocked(kp), "keep_sha": kp["sha256"], "drop_sha": dp["sha256"],
+                    "keep_path": str(keep_path) if keep_path is not None else None,
+                    "keep_rel": _rel_path(conn, keeper), "drop_rel": _rel_path(conn, drop),
+                    "detail": f"{RECOMP_DETAIL} — {detail}",
+                    "reason": f"{RULE_LABELS[RECOMP_RULE]} · {RECOMP_DETAIL} — {detail}",
+                })
 
     # 분류 단계에서 남긴 충돌 중 아직 결과에 없는 것
     for key, st in pairs_state.items():
@@ -1036,7 +1245,7 @@ def _fmt_photos(conn, ids):
 
 def _print_plan(conn, plan, show=20):
     auto = plan["auto"]
-    by_rule = {HEIC_RULE: 0, ORIGINAL_RULE: 0, SAME_RULE: 0}
+    by_rule = {HEIC_RULE: 0, ORIGINAL_RULE: 0, SAME_RULE: 0, RECOMP_RULE: 0}
     for d in auto:
         by_rule[d["rule"]] = by_rule.get(d["rule"], 0) + 1
     conf = plan["conflict"]
@@ -1044,7 +1253,8 @@ def _print_plan(conn, plan, show=20):
     other_conf = len(conf) - heic_conf
     print("=" * 70)
     print("♻️ 자동 중복 정리 — DRY-RUN (파일을 옮기지 않았습니다)")
-    print(f"  자동 처리 대상      : {len(auto)}건  (HEIC 원본 유지 {by_rule[HEIC_RULE]}건 · 크기 다른 사본 정리 {by_rule[ORIGINAL_RULE]}건 · 크기 같은 사본 정리 {by_rule[SAME_RULE]}건)")
+    print(f"  자동 처리 대상      : {len(auto)}건  (HEIC 원본 유지 {by_rule[HEIC_RULE]}건 · 크기 다른 사본 정리 {by_rule[ORIGINAL_RULE]}건 · "
+          f"크기 같은 사본 정리 {by_rule[SAME_RULE]}건 · 재압축 JPG 사본 정리 {by_rule[RECOMP_RULE]}건)")
     print(f"  확인 필요(충돌)     : {len(conf)}건  (HEIC·JPG {heic_conf}건 · 그 밖 {other_conf}건) → 관리자 알림 대상")
     print(f"  그림 비교 대기      : {plan['pending']}쌍 (다음 실행에서 이어서)")
     print(f"  중복 아님(건너뜀)   : {plan['skipped']}쌍")
@@ -1089,6 +1299,7 @@ def main(argv=None):
                        "heic_auto": sum(1 for d in plan["auto"] if d["rule"] == HEIC_RULE),
                        "original_auto": sum(1 for d in plan["auto"] if d["rule"] == ORIGINAL_RULE),
                        "same_auto": sum(1 for d in plan["auto"] if d["rule"] == SAME_RULE),
+                       "recomp_auto": sum(1 for d in plan["auto"] if d["rule"] == RECOMP_RULE),
                        "heic_conflict": sum(1 for c in plan["conflict"] if c.get("kind") == KIND_HEIC),
                        "other_conflict": sum(1 for c in plan["conflict"] if c.get("kind") != KIND_HEIC),
                        "pending": plan["pending"], "skipped": plan["skipped"], "compared": plan["compared"],
