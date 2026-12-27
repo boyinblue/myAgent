@@ -1525,6 +1525,50 @@
     }
     .photo-viewer-close { position: absolute; top: 8px; right: 8px; z-index: 2; }
     .photo-viewer-body > .photo-viewer-close { width: 28px; height: 28px; padding: 0; border-radius: 50%; font-size: 13px; line-height: 1; background: rgba(15,23,42,0.65); }
+    /* 🔍 비슷한 사진 2장 비교 보기 — 크게 나란히(모바일은 위/아래) · 차이 강조(흑백+빨강) */
+    .similar-compare { position: fixed; inset: 0; z-index: 1250; background: rgba(15,23,42,0.86); display: flex; align-items: center; justify-content: center; padding: 10px; box-sizing: border-box; overscroll-behavior: contain; }
+    .similar-compare-body { position: relative; background: var(--bg-surface); color: var(--text); border-radius: 12px; width: min(1280px, 100%); max-height: 96dvh; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 18px 50px rgba(0,0,0,0.4); }
+    .similar-compare-head { flex: none; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 12px; border-bottom: 1px solid var(--border); }
+    .similar-compare-head b { font-size: 14px; }
+    .similar-compare-title { flex: 1 1 160px; min-width: 0; color: var(--text-muted); font-size: 12px; }
+    .similar-compare-head button { padding: 5px 10px; font-size: 12px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--bg-surface); color: var(--text); cursor: pointer; }
+    .similar-compare-head button:disabled { opacity: 0.4; cursor: default; }
+    .similar-compare-head button.is-on { border-color: var(--danger-border); background: var(--danger-soft); color: var(--danger); font-weight: 600; }
+    .similar-compare-nav { display: inline-flex; gap: 4px; }
+    .similar-compare-head .similar-compare-close { width: 28px; height: 28px; padding: 0; border-radius: 50%; font-size: 13px; line-height: 1; }
+    .similar-compare-scroll { overflow: auto; padding: 10px 12px 14px; }
+    .similar-compare-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .similar-compare-pane { min-width: 0; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--bg-inset); display: flex; flex-direction: column; }
+    .similar-compare-imgwrap { display: flex; align-items: center; justify-content: center; background: #0b1220; min-height: 160px; height: min(48vh, 480px); }
+    .similar-compare-imgwrap img { max-width: 100%; max-height: 100%; object-fit: contain; display: block; }
+    .similar-compare-meta { padding: 8px 10px; font-size: 12px; line-height: 1.5; display: flex; flex-direction: column; gap: 3px; }
+    .similar-compare-role { font-weight: 700; font-size: 12px; color: var(--accent); }
+    .similar-compare-name { font-weight: 600; word-break: break-all; }
+    .similar-compare-verdict { color: var(--text-muted); word-break: break-word; }
+    .similar-compare-spec { color: var(--text-muted); font-variant-numeric: tabular-nums; word-break: break-word; }
+    .similar-compare-open { align-self: flex-start; margin-top: 4px; padding: 4px 9px; font-size: 12px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--bg-surface); color: var(--text); cursor: pointer; }
+    .similar-compare-picker { display: flex; gap: 6px; overflow-x: auto; padding: 10px 0 2px; }
+    .similar-compare-picker[hidden] { display: none; }
+    .similar-compare-pick { flex: none; display: flex; flex-direction: column; align-items: center; gap: 3px; width: 84px; padding: 4px; border: 2px solid transparent; border-radius: 8px; background: var(--bg-inset); color: var(--text-muted); font-size: 11px; cursor: pointer; }
+    .similar-compare-pick img { width: 72px; height: 54px; object-fit: cover; border-radius: 5px; display: block; }
+    .similar-compare-pick span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .similar-compare-pick.is-on { border-color: var(--accent); color: var(--text); font-weight: 700; }
+    .similar-compare-pick:disabled { opacity: 0.55; cursor: default; }
+    .similar-compare-diff { margin-top: 12px; border: 1px solid var(--border); border-radius: 10px; padding: 10px; background: var(--bg-inset); }
+    .similar-compare-diff[hidden] { display: none; }
+    .similar-compare-diff-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; font-size: 12px; }
+    .similar-compare-diff-head button { padding: 4px 9px; font-size: 12px; border: 1px solid var(--border-strong); border-radius: 999px; background: var(--bg-surface); color: var(--text); cursor: pointer; }
+    .similar-compare-diff-head button.is-on { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent); font-weight: 700; }
+    .similar-compare-diff canvas { display: block; max-width: 100%; max-height: 60vh; margin: 0 auto; border-radius: 6px; background: #111827; }
+    .similar-compare-diff canvas[hidden] { display: none; }
+    .similar-compare-diff-status { margin: 6px 0 0; font-size: 12px; color: var(--text-muted); line-height: 1.45; }
+    .similar-hidden-toggle { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .similar-hidden-toggle button { padding: 4px 10px; font-size: 12px; border: 1px solid var(--border-strong); border-radius: 999px; background: var(--bg-surface); color: var(--text); cursor: pointer; }
+    @media (max-width: 760px) {
+      .similar-compare-grid { grid-template-columns: 1fr; }
+      .similar-compare-imgwrap { height: min(36vh, 340px); }
+      .similar-compare-body { max-height: 98dvh; }
+    }
     .photo-subtitle { margin: 10px 0; }
     .photo-subtitle summary { cursor: pointer; font-weight: 600; font-size: 13px; }
     .photo-subtitle ul { list-style: none; margin: 6px 0 0; padding: 0; max-height: 260px; overflow-y: auto; }
@@ -3955,6 +3999,38 @@
         <div class="photo-viewer-info" id="photoViewerInfo"></div>
       </div>
     </div>
+
+    {% if is_admin_user %}
+    <!-- 🔍 비슷한 사진 2장 비교 보기: 대표와 비교 대상을 크게 나란히(모바일은 위/아래) 보고, 차이 강조(흑백+빨강)로 다른 부분을 표시합니다 -->
+    <div id="similarCompare" class="similar-compare" role="dialog" aria-modal="true" aria-label="비슷한 사진 비교 보기" style="display:none;" onclick="if(event.target===this) closeSimilarCompare()">
+      <div class="similar-compare-body">
+        <div class="similar-compare-head">
+          <b>🔍 비교 보기</b><span class="similar-compare-title" id="similarCompareTitle"></span>
+          <span class="similar-compare-nav">
+            <button type="button" id="similarComparePrev" onclick="stepSimilarCompare(-1)" aria-label="이전 사진" title="비교 대상 이전 (←)">‹</button>
+            <button type="button" id="similarCompareNext" onclick="stepSimilarCompare(1)" aria-label="다음 사진" title="비교 대상 다음 (→)">›</button>
+          </span>
+          <button type="button" id="similarCompareDiffBtn" onclick="toggleSimilarCompareDiff()" aria-pressed="false" title="두 사진을 흑백으로 깔고 다른 픽셀을 빨간색으로 표시합니다">차이 강조(흑백+빨강)</button>
+          <button type="button" class="similar-compare-close" onclick="closeSimilarCompare()" aria-label="닫기" title="닫기 (Esc)">✕</button>
+        </div>
+        <div class="similar-compare-scroll">
+          <div id="similarCompareGrid" class="similar-compare-grid"></div>
+          <div id="similarComparePicker" class="similar-compare-picker" hidden></div>
+          <div id="similarCompareDiff" class="similar-compare-diff" hidden>
+            <div class="similar-compare-diff-head">
+              <b>차이 강조(흑백+빨강)</b>
+              <span>감도:</span>
+              <button type="button" data-level="low" onclick="setSimilarCompareLevel('low')">낮음</button>
+              <button type="button" data-level="normal" onclick="setSimilarCompareLevel('normal')">보통</button>
+              <button type="button" data-level="high" onclick="setSimilarCompareLevel('high')">민감</button>
+            </div>
+            <canvas id="similarCompareCanvas" hidden></canvas>
+            <p class="similar-compare-diff-status" id="similarCompareDiffStatus" role="status"></p>
+          </div>
+        </div>
+      </div>
+    </div>
+    {% endif %}
 
     <!-- 👤 얼굴 확대·원본 보기 모달: 인물 라벨링의 얼굴 썸네일을 누르면 크게 보이고, 원본 사진 위에 얼굴 박스를 그립니다 -->
     <div id="trashViewer" class="trash-viewer" style="display:none;" onclick="if(event.target===this) closeTrashViewer()" role="dialog" aria-modal="true" aria-labelledby="trashViewerTitle">
@@ -10709,6 +10785,7 @@
   }
 
   function reloadPhotos() {
+    closeSimilarCompare();       // 목록을 새로 그리면 비교 보기도 닫습니다 (사라진 묶음을 가리키지 않게)
     cancelPhotoSearchStream();   // 진행 중이던 검색 스트림은 즉시 중단 — 이전 검색 결과가 새 검색 화면에 섞이지 않게
     const results = photoResultsEl();
     photoMoreBtnEl().style.display = 'none';
@@ -11117,7 +11194,9 @@
           heicPairs.page += 1;
           hasMore = (heicPairs.page - 1) * data.per_page < data.total;
         } else {
-          const data = await readApiJson(await fetch(`/api/photos/similar?${photoParams({ view: similarView.view, offset: similarView.offset, per_page: 15 })}`));
+          const similarQuery = { view: similarView.view, offset: similarView.offset, per_page: 15 };
+          if (similarView.showOther) similarQuery.show_other = 1;
+          const data = await readApiJson(await fetch(`/api/photos/similar?${photoParams(similarQuery)}`));
           if (photoState.reloadPending) return;
           if (!data.groups) {
             if (reset) results.innerHTML = `<p style="color:var(--danger);">${escapeHtml(data.error || '비슷한 사진을 불러오지 못했습니다')}</p>`;
@@ -11732,7 +11811,7 @@
     if (!onPhotos && !onDay) return null;
     const viewer = document.getElementById('photoViewer');
     if (viewer && viewer.style.display !== 'none') return null;   // 상세보기 안에서는 뷰어의 키 동작을 따릅니다
-    const modalOpen = ['facePreviewModal', 'faceGroupModal', 'photoShare', 'historyModal', 'crawlModal', 'adminLoginModal', 'vocModal']
+    const modalOpen = ['facePreviewModal', 'faceGroupModal', 'photoShare', 'historyModal', 'crawlModal', 'adminLoginModal', 'vocModal', 'similarCompare']
       .some((id) => { const el = document.getElementById(id); return el && el.style.display !== 'none'; });
     if (modalOpen) return null;
     const active = document.activeElement;
@@ -11773,6 +11852,11 @@
       return;
     }
     if (['photoShare', 'historyModal', 'crawlModal', 'adminLoginModal', 'vocModal'].some(shown)) return;
+    if (shown('similarCompare')) {
+      if (ev.key === 'Escape') { ev.preventDefault(); closeSimilarCompare(); }
+      else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') { ev.preventDefault(); stepSimilarCompare(ev.key === 'ArrowLeft' ? -1 : 1); }
+      return;
+    }
     /*{% if is_admin_user %}*/if (shown('videoTrimModal')) { if (ev.key === 'Escape') { ev.preventDefault(); closeVideoTrim(); } return; }/*{% endif %}*/
     if (!shown('photoViewer') && onTrashKeydown(ev)) return;
     if (shown('photoViewer')) {
@@ -15000,9 +15084,11 @@
   // ---- 정리 (관리자): 파일은 매체 안 .photo_trash/ 로 옮겨지고 정리함에서 되돌릴 수 있습니다.
   // ---- 🪞 비슷한 사진 정리 (관리자): 이어서 찍은 사진과 그 밖의 비슷한 사진을 묶음마다
   // 대표만 남기기 · GIF 만들기(이어서 찍은 묶음만) · 모두 삭제 중에서 고릅니다. ✕ 제외한 사진은 무엇을 골라도 그대로 둡니다
-  const similarView = { view: 'all', offset: 0, counts: null };   // offset: 다음에 불러올 묶음의 순서 (정리해 사라진 묶음은 뺍니다)
+  const similarView = { view: 'all', offset: 0, counts: null, showOther: false };   // offset: 다음에 불러올 묶음의 순서 (정리해 사라진 묶음은 뺍니다)
+  // showOther: '그림이 서로 다름'만 있는 묶음(기본 숨김)을 접힌 토글에서 펼쳐 보는 중인지
 
   function setSimilarView(view) { if (similarView.view === view) return; similarView.view = view; reloadPhotos(); }
+  function toggleSimilarShowOther() { similarView.showOther = !similarView.showOther; reloadPhotos(); }
   function onSimilarHeicView() { return photoState.mode === 'similar' && similarView.view === 'heic'; }
 
   // 🔔 알림에서 '그림이 같은 사본' 보기를 바로 엽니다
@@ -15039,8 +15125,13 @@
     const tab = (view, label) => `<button type="button" class="photo-mode${similarView.view === view ? ' active' : ''}" onclick="setSimilarView('${view}')">${label} ${Number(d.counts[view] || 0).toLocaleString()}개</button>`;
     const same = similarView.view === 'same';
     const heic = similarView.view === 'heic';
-    const order = similarView.view === 'other' ? '큰 묶음부터' : '최근에 찍은 것부터';
+    const order = similarView.view === 'other' ? '큰 묶음부터' : similarView.view === 'burst' ? '장수 많은 순(같으면 최신순)부터' : '최근에 찍은 것부터';
+    const hiddenOther = Number(d.hidden_other || 0);
+    const otherToggle = hiddenOther && (similarView.view === 'all' || similarView.view === 'other')
+      ? `<p class="photo-cleanup-note similar-hidden-toggle"><button type="button" onclick="toggleSimilarShowOther()" aria-expanded="${similarView.showOther ? 'true' : 'false'}" title="두 사진을 실제로 비교해 '그림이 다름'으로 확인된 묶음입니다">${similarView.showOther ? `🙈 그림이 서로 다름 ${hiddenOther.toLocaleString()}건 숨기기` : `🙈 그림이 서로 다름 숨김 ${hiddenOther.toLocaleString()}건 · 보기`}</button><span>실제 그림을 비교해 “그림이 다름”으로 확인된 묶음은 기본 목록에서 숨깁니다.</span></p>`
+      : '';
     return `<div class="photo-modes">${tab('all', '전체')}${tab('burst', '🎞 연속으로 찍은 사진')}${tab('other', '🪞 그 밖의 비슷한 사진')}${tab('same', '🟰 그림이 같은 사본')}${tab('heic', '📎 HEIC·JPG 짝')}</div>
+      ${otherToggle}
       ${same ? `<p class="photo-cleanup-note">크기와 그림이 모두 같고 파일만 다른 사진입니다. 묶음마다 한 장만 남기면 ${Math.round(d.same_bytes / 1e6).toLocaleString()}MB가 줄어듭니다.
         좋아요·직접 쓴 설명이 있는 사진 → HEIC → 고해상도(촬영 시각 있음) 원본 JPG → 줄인 사본 순으로 대표를 정합니다. 정리하는 사진에만 있는 설명·태그·폴더는 옮겨지지 않으니 사진 아래 표시를 확인하세요.</p>` : ''}
       ${same && d.same_pending ? `<p id="similarSamePending" class="photo-cleanup-note" role="status">${similarSameText(d.same_pending)}</p>` : ''}
@@ -15054,7 +15145,7 @@
     const frames = g.burst ? g.photos.slice(0, g.frames) : g.photos;
     const extra = g.burst ? g.photos.slice(g.frames) : [];
     photoState.groups.push({ ids: g.photos.map((p) => p.id), keep: g.best_id, count: g.count, burst: g.burst, busy: false,
-      skip: new Set(g.skip), photos: frames, diffs: g.diffs });
+      skip: new Set(g.skip), photos: frames, allPhotos: g.photos, allOther: !!g.all_other, diffs: g.diffs });
     const buttons = (p) => `<button type="button" class="photo-burst-skip" onclick="event.stopPropagation(); toggleSimilarSkip(${gi}, ${p.id})">✕ 제외</button>
       <button type="button" class="photo-keep-btn" onclick="event.stopPropagation(); setSimilarKeep(${gi}, ${p.id})"${p.id === g.best_id ? ' disabled' : ''}>${p.id === g.best_id ? '📌 대표' : '대표로 지정'}</button>`;
     const grid = (photos) => `<div class="photo-grid">${photos.map((p) => `<div>${photoCell(p, g.best_id, buttons(p))}<div class="photo-diff" data-diff="${p.id}"></div></div>`).join('')}</div>`;
@@ -15069,6 +15160,7 @@
     return `<div class="photo-group photo-burst-group" id="photoGroup${gi}"><h4>${notes.join(' · ')} · <span class="photo-group-why"></span></h4>
       <div class="photo-group-actions">
         <button type="button" class="photo-cleanup-btn plain" data-act="keep" onclick="cleanupSimilarGroup(${gi})"></button>
+        ${g.photos.length > 1 ? `<button type="button" class="photo-cleanup-btn plain" onclick="openSimilarCompare(${gi})" title="대표 사진과 다른 사진을 크게 나란히 비교합니다">🔍 비교 보기</button>` : ''}
         ${g.burst ? `<button type="button" class="photo-cleanup-btn plain" data-act="gif" onclick="openBurstWizard(${gi})"></button>` : ''}
         <button type="button" class="photo-cleanup-btn" data-act="delete" onclick="deleteSimilarGroup(${gi})"></button></div>
       ${grid(frames)}${extraNote}</div>`;
@@ -15093,6 +15185,254 @@
         : count('other') ? '사본과 다른 사진이 섞여 있음' : '📐 크기만 다른 사본';
     }
     el.querySelector('.photo-group-why').textContent = why;
+    if (similarCompare.gi === gi) refreshSimilarCompareMeta();
+  }
+
+  // 비교를 마친 묶음이 '그림이 서로 다름'(other)만 남았는지 — 화면의 판정 문구와 같은 조건
+  function similarDiffsAllOther(g) {
+    if (!g || g.burst) return false;
+    const list = (g.photos || []).map((p) => g.diffs && g.diffs[p.id]).filter((d) => d && d.kind !== 'base');
+    return list.length > 0 && !list.some((d) => d.pending) && list.every((d) => d.kind === 'other');
+  }
+
+  // 🔍 비슷한 사진 2장 비교 보기 — 대표(기준)와 비교 대상을 크게 나란히(모바일은 위/아래) 보고,
+  //    필요하면 차이 강조(흑백+빨강)로 다른 부분을 표시합니다. 3장 이상이면 비교 대상을 바꿔 가며 보여 줍니다.
+  const similarCompare = { gi: null, leftId: null, rightId: null, diffOn: false, level: 'normal', token: 0 };
+  const SIMILAR_COMPARE_LEVELS = { low: { label: '낮음', threshold: 60 }, normal: { label: '보통', threshold: 32 }, high: { label: '민감', threshold: 16 } };
+
+  function similarCompareGroup() { return similarCompare.gi == null ? null : photoState.groups[similarCompare.gi] || null; }
+  function similarCompareIds(g) { return ((g && (g.allPhotos || g.photos)) || []).map((p) => p.id); }
+  function similarCompareItem(id) { return (photoState.items && photoState.items[id]) || {}; }
+
+  function similarFormatBytes(n) {
+    n = Number(n) || 0;
+    if (n >= 1e9) return `${(n / 1e9).toFixed(2)}GB`;
+    if (n >= 1e6) return `${(n / 1e6).toFixed(1)}MB`;
+    if (n >= 1e3) return `${Math.round(n / 1e3)}KB`;
+    return `${n}B`;
+  }
+  function similarFormatLabel(fmt) {
+    const f = String(fmt || '').toUpperCase();
+    if (f === 'HEIF') return 'HEIC';
+    if (f === 'JPEG' || f === 'MPO') return 'JPG';
+    return f || '?';
+  }
+  function similarCompareVerdict(id) {
+    const g = similarCompareGroup() || {};
+    const d = g.diffs && (g.diffs[id] || g.diffs[String(id)]);
+    return d && d.text ? d.text : '판정 정보 없음';
+  }
+  function similarCompareMetaHtml(id, role) {
+    const item = similarCompareItem(id);
+    const name = item.file_name || item.title || `#${id}`;
+    const spec = [similarFormatLabel(item.format), item.width && item.height ? `${item.width}×${item.height}` : '', similarFormatBytes(item.size_bytes)].filter(Boolean).join(' · ');
+    const taken = item.taken_at ? formatTakenAt(item.taken_at) : '촬영 일시 없음';
+    return `<div class="similar-compare-role">${role}</div>
+      <div class="similar-compare-name">${escapeHtml(name)}</div>
+      <div class="similar-compare-verdict" data-compare-diff="${id}">${escapeHtml(similarCompareVerdict(id))}</div>
+      <div class="similar-compare-spec">${escapeHtml(spec || '형식·해상도·용량 정보 없음')}</div>
+      <div class="similar-compare-spec">촬영일시: ${escapeHtml(taken)}</div>
+      <button type="button" class="similar-compare-open" onclick="openSimilarCompareInViewer(${id})">🔍 크게 열기</button>`;
+  }
+
+  function renderSimilarCompare() {
+    const g = similarCompareGroup();
+    const modal = document.getElementById('similarCompare');
+    if (!g || !modal) return;
+    const ids = similarCompareIds(g);
+    if (ids.length < 2) return;
+    if (!ids.includes(similarCompare.leftId)) similarCompare.leftId = ids.includes(g.keep) ? g.keep : ids[0];
+    const leftId = similarCompare.leftId;
+    const others = ids.filter((id) => id !== leftId);
+    if (!others.includes(similarCompare.rightId)) similarCompare.rightId = others[0];
+    const rightId = similarCompare.rightId;
+    const pane = (id, role) => {
+      const rot = (photoState.rot && photoState.rot[id]) || 0;
+      return `<div class="similar-compare-pane"><div class="similar-compare-imgwrap"><img src="${photoImgUrl(id, 'l', rot)}" alt="${escapeHtml(similarCompareItem(id).file_name || ('#' + id))}" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'photo-noimg',textContent:'미리보기 없음'}))"></div><div class="similar-compare-meta">${similarCompareMetaHtml(id, role)}</div></div>`;
+    };
+    document.getElementById('similarCompareGrid').innerHTML = pane(leftId, '📌 대표 (기준)') + pane(rightId, '🔎 비교 대상');
+    const title = document.getElementById('similarCompareTitle');
+    if (title) title.textContent = `${g.burst ? '🎞 연속으로 찍은 사진' : '🪞 비슷한 사진'} ${g.count}장 · 비교 대상 ${others.indexOf(rightId) + 1}/${others.length}${g.burst ? '' : (g.days > 1 ? ' · 다른 날 찍은 사진 섞여 있음' : '')}`;
+    const picker = document.getElementById('similarComparePicker');
+    if (picker) {
+      if (ids.length > 2) {
+        picker.innerHTML = ids.map((id) => {
+          const it = similarCompareItem(id);
+          const rot = (photoState.rot && photoState.rot[id]) || 0;
+          const isLeft = id === leftId;
+          const on = id === rightId;
+          const label = isLeft ? '📌 대표' : (it.file_name || `#${id}`);
+          return `<button type="button" class="similar-compare-pick${on ? ' is-on' : ''}" onclick="pickSimilarCompare(${id})"${isLeft ? ' disabled' : ''} aria-pressed="${on ? 'true' : 'false'}" title="${escapeHtml(label)}"><img src="${photoImgUrl(id, 's', rot)}" alt=""><span>${escapeHtml(String(label))}</span></button>`;
+        }).join('');
+        picker.hidden = false;
+      } else {
+        picker.innerHTML = '';
+        picker.hidden = true;
+      }
+    }
+    const prev = document.getElementById('similarComparePrev');
+    const next = document.getElementById('similarCompareNext');
+    if (prev) prev.disabled = others.length < 2;
+    if (next) next.disabled = others.length < 2;
+    const diffBtn = document.getElementById('similarCompareDiffBtn');
+    if (diffBtn) { diffBtn.classList.toggle('is-on', similarCompare.diffOn); diffBtn.setAttribute('aria-pressed', similarCompare.diffOn ? 'true' : 'false'); }
+    const diffBox = document.getElementById('similarCompareDiff');
+    if (diffBox) diffBox.hidden = !similarCompare.diffOn;
+    if (similarCompare.diffOn) drawSimilarCompareDiff();
+  }
+
+  function openSimilarCompare(gi, rightId = null) {
+    const g = photoState.groups[gi];
+    if (!g) return;
+    const ids = similarCompareIds(g);
+    if (ids.length < 2) return;
+    const leftId = ids.includes(g.keep) ? g.keep : ids[0];
+    similarCompare.gi = gi;
+    similarCompare.leftId = leftId;
+    similarCompare.rightId = (rightId && rightId !== leftId && ids.includes(rightId)) ? rightId : ids.find((id) => id !== leftId);
+    similarCompare.diffOn = false;
+    similarCompare.level = 'normal';
+    similarCompare.token += 1;
+    const modal = document.getElementById('similarCompare');
+    if (!modal) return;
+    modal.style.display = 'flex';
+    setPhotoViewerScrollLock(true);
+    renderSimilarCompare();
+  }
+
+  function closeSimilarCompare() {
+    const modal = document.getElementById('similarCompare');
+    if (!modal || modal.style.display === 'none') return;
+    similarCompare.token += 1;
+    modal.style.display = 'none';
+    similarCompare.gi = null;
+    similarCompare.leftId = null;
+    similarCompare.rightId = null;
+    similarCompare.diffOn = false;
+    const canvas = document.getElementById('similarCompareCanvas');
+    if (canvas) canvas.hidden = true;
+    const viewer = document.getElementById('photoViewer');
+    if (!viewer || viewer.style.display === 'none') setPhotoViewerScrollLock(false);
+  }
+
+  function pickSimilarCompare(id) {
+    const g = similarCompareGroup();
+    if (!g || id === similarCompare.leftId) return;
+    similarCompare.rightId = id;
+    similarCompare.token += 1;
+    renderSimilarCompare();
+  }
+
+  function stepSimilarCompare(step) {
+    const g = similarCompareGroup();
+    if (!g) return;
+    const others = similarCompareIds(g).filter((id) => id !== similarCompare.leftId);
+    if (others.length < 2) return;
+    const at = others.indexOf(similarCompare.rightId);
+    pickSimilarCompare(others[(at + step + others.length) % others.length]);
+  }
+
+  function openSimilarCompareInViewer(id) {
+    closeSimilarCompare();
+    openPhotoViewer(id);
+  }
+
+  function refreshSimilarCompareMeta() {
+    const modal = document.getElementById('similarCompare');
+    const g = similarCompareGroup();
+    if (!g || !modal || modal.style.display === 'none') return;
+    [similarCompare.leftId, similarCompare.rightId].forEach((id) => {
+      const el = document.querySelector(`#similarCompareGrid [data-compare-diff="${id}"]`);
+      if (el) el.textContent = similarCompareVerdict(id);
+    });
+  }
+
+  function toggleSimilarCompareDiff() {
+    similarCompare.diffOn = !similarCompare.diffOn;
+    const btn = document.getElementById('similarCompareDiffBtn');
+    const box = document.getElementById('similarCompareDiff');
+    if (btn) { btn.classList.toggle('is-on', similarCompare.diffOn); btn.setAttribute('aria-pressed', similarCompare.diffOn ? 'true' : 'false'); }
+    if (box) box.hidden = !similarCompare.diffOn;
+    if (similarCompare.diffOn) drawSimilarCompareDiff();
+  }
+
+  function setSimilarCompareLevel(level) {
+    if (!SIMILAR_COMPARE_LEVELS[level]) return;
+    similarCompare.level = level;
+    updateSimilarCompareLevelButtons();
+    if (similarCompare.diffOn) drawSimilarCompareDiff();
+  }
+
+  function updateSimilarCompareLevelButtons() {
+    document.querySelectorAll('#similarCompareDiff [data-level]').forEach((b) => {
+      const on = b.dataset.level === similarCompare.level;
+      b.classList.toggle('is-on', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+  }
+
+  function loadSimilarCompareImage(id) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error('image load failed'));
+      img.src = photoImgUrl(id, 'l', (photoState.rot && photoState.rot[id]) || 0);   // 서버가 보기 회전·편집을 반영한 미리보기
+    });
+  }
+
+  // 차이 강조: 두 사진을 같은 크기로 그려 픽셀별 RGB 차이를 계산합니다. 공통 배경은 흑백(살짝 어둡게),
+  // 차이가 감도 임계값을 넘는 픽셀은 빨간색(255,40,40)으로 칠합니다. 비율이 크게 다르거나 실패하면 안내만 남깁니다.
+  async function drawSimilarCompareDiff() {
+    const status = document.getElementById('similarCompareDiffStatus');
+    const canvas = document.getElementById('similarCompareCanvas');
+    if (!status || !canvas) return;
+    updateSimilarCompareLevelButtons();
+    const token = ++similarCompare.token;
+    const leftId = similarCompare.leftId, rightId = similarCompare.rightId;
+    const level = SIMILAR_COMPARE_LEVELS[similarCompare.level] || SIMILAR_COMPARE_LEVELS.normal;
+    canvas.hidden = true;
+    status.textContent = '차이 지도를 만드는 중…';
+    try {
+      const [a, b] = await Promise.all([loadSimilarCompareImage(leftId), loadSimilarCompareImage(rightId)]);
+      if (token !== similarCompare.token || !similarCompare.diffOn) return;
+      const aw = a.naturalWidth || a.width, ah = a.naturalHeight || a.height;
+      const bw = b.naturalWidth || b.width, bh = b.naturalHeight || b.height;
+      if (!aw || !ah || !bw || !bh) throw new Error('empty image');
+      const ar = aw / ah, br = bw / bh;
+      if (Math.max(ar / br, br / ar) > 1.25) {
+        status.textContent = '두 사진의 가로세로 비율이 달라 차이 강조를 표시할 수 없습니다. 나란히 보기로 확인해 주세요.';
+        return;
+      }
+      const scale = Math.min(1, 640 / Math.max(aw, ah, bw, bh));
+      const w = Math.max(1, Math.round(aw * scale)), h = Math.max(1, Math.round(ah * scale));
+      const tmp = document.createElement('canvas');
+      tmp.width = w; tmp.height = h;
+      const tctx = tmp.getContext('2d', { willReadFrequently: true });
+      tctx.drawImage(a, 0, 0, w, h);
+      const da = tctx.getImageData(0, 0, w, h).data;
+      tctx.clearRect(0, 0, w, h);
+      tctx.drawImage(b, 0, 0, w, h);
+      const db = tctx.getImageData(0, 0, w, h).data;
+      canvas.width = w; canvas.height = h;
+      const cctx = canvas.getContext('2d');
+      const out = cctx.createImageData(w, h);
+      const od = out.data;
+      let changed = 0;
+      for (let i = 0; i < da.length; i += 4) {
+        const gray = Math.round((0.299 * da[i] + 0.587 * da[i + 1] + 0.114 * da[i + 2]) * 0.72);
+        const delta = (Math.abs(da[i] - db[i]) + Math.abs(da[i + 1] - db[i + 1]) + Math.abs(da[i + 2] - db[i + 2])) / 3;
+        if (delta > level.threshold) { od[i] = 255; od[i + 1] = 40; od[i + 2] = 40; od[i + 3] = 255; changed++; }
+        else { od[i] = od[i + 1] = od[i + 2] = gray; od[i + 3] = 255; }
+      }
+      cctx.putImageData(out, 0, 0);
+      canvas.hidden = false;
+      const pct = (changed / (w * h)) * 100;
+      status.textContent = `다른 픽셀 ${pct.toFixed(1)}% (${changed.toLocaleString()} / ${(w * h).toLocaleString()}px) · 감도 ${level.label} · 회색이 같은 부분, 빨간색이 다른 부분입니다`;
+    } catch (e) {
+      if (token !== similarCompare.token) return;
+      status.textContent = '차이 지도를 만들지 못했습니다 (이미지를 읽을 수 없음). 나란히 보기로 확인해 주세요.';
+      canvas.hidden = true;
+    }
   }
 
   function similarSameText(n) { return `🔍 실제 그림을 비교하는 중입니다. 남은 ${Number(n).toLocaleString()}쌍을 비교하면 묶음이 더 나올 수 있습니다.`; }
@@ -15120,7 +15460,10 @@
             const prefix = groups[gi].burst ? old.text.slice(0, old.text.indexOf(': ') + 2) : '';   // 'N번째 장과 비교: '
             groups[gi].diffs[id] = { ...now, text: prefix + now.text };
           });
-          new Set(some.map((w) => w[0])).forEach(showSimilarDiffs);
+          const changedGroups = new Set(some.map((w) => w[0]));
+          changedGroups.forEach(showSimilarDiffs);
+          // 비교를 마친 묶음이 '그림이 서로 다름'만 남았으면 기본 목록에서 숨깁니다 (숨김 토글 숫자도 새로 받습니다)
+          if (!similarView.showOther && [...changedGroups].some((gi) => similarDiffsAllOther(groups[gi]))) { reloadPhotos(); return; }
         } else if (data.same_pending) {
           box.textContent = similarSameText(data.same_pending);
         } else {

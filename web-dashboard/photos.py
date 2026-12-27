@@ -1704,6 +1704,30 @@ def api_photo_duplicates():
 SIMILAR_VIEWS = ("all", "burst", "other", "same")
 
 
+def _similar_diffs_all_other(diffs, frames):
+    """모든 사진의 비교 결과가 'other'(그림이 다름)로 확인됐는지 — 화면의 '그림이 서로 다름' 판정과 같은 조건.
+    아직 비교하지 않은 사진(pending)이 하나라도 있으면 False(묶음을 숨기지 않음)."""
+    notes = [diffs.get(pid) for pid in frames]
+    notes = [d for d in notes if d and d.get("kind") != "base"]
+    return bool(notes) and not any(d.get("pending") for d in notes) and all(d.get("kind") == "other" for d in notes)
+
+
+def _similar_group_all_other(checks, info, g):
+    """연속 촬영이 아닌 묶음 하나가 '그림이 서로 다름'만 있는 묶음인지 (대표와 나머지를 비교한 결과로 판정)."""
+    frames = g["ids"][:photo_burst.GIF_MAX_FRAMES]
+    photos = {i: info[i] for i in frames if i in info}
+    if len(photos) != len(frames):
+        return False   # 정보가 빠진 사진이 있으면 판정하지 않고 그대로 보여 줍니다
+    try:
+        best = photo_diff.best_of(checks, [photos[i] for i in frames])
+        if best is None:
+            best = frames[0]
+        diffs = photo_diff.group_notes(checks, photos, frames, [], best, False)
+    except KeyError:
+        return False
+    return _similar_diffs_all_other(diffs, frames)
+
+
 @bp.route("/api/photos/similar")
 def api_photo_similar():
     """🪞 비슷한 사진 정리 (관리자): 이어서 찍은 사진과 그 밖의 비슷한 사진 묶음을 겹치지 않게 모아 줍니다.
@@ -1725,9 +1749,11 @@ def api_photo_similar():
         return jsonify({"error": "max_distance, max_gap 은 숫자여야 합니다"}), 400
     offset = max(0, request.args.get("offset", 0, type=int))
     per_page = max(1, min(50, request.args.get("per_page", 15, type=int)))
+    show_other = request.args.get("show_other") == "1"   # '그림이 서로 다름'만 있는 묶음을 접힌 토글에서 펼쳐 볼 때
     conn, cfg = _db()
     if conn is None:
-        return jsonify({"groups": [], "total": 0, "offset": offset, "counts": dict.fromkeys(SIMILAR_VIEWS, 0)})
+        return jsonify({"groups": [], "total": 0, "offset": offset, "counts": dict.fromkeys(SIMILAR_VIEWS, 0),
+                        "hidden_other": 0, "show_other": show_other})
     try:
         state = conn.execute("""SELECT (SELECT COUNT(*) FROM photo_similar_pairs), (SELECT COUNT(*) FROM photo_files WHERE missing = 0),
                                        (SELECT MAX(id) FROM photos), (SELECT MAX(last_scan_finished_at) FROM media),
@@ -1741,7 +1767,14 @@ def api_photo_similar():
             _similar_cache[key] = groups
         same, same_pending = _same_picture_groups(conn, key)
         checks = photo_diff.load_checks(conn)
-        counts = {"all": len(groups), "burst": sum(g["burst"] for g in groups)}
+        # 🪞 '그림이 서로 다름'(other)만 있는 묶음은 기본 목록에서 숨깁니다 — 표시 단계 필터링(photo_similar_pairs·캐시는 그대로).
+        # 연속 촬영 묶음 · 그림 같음/비슷한 그림(줄인 사본) · 아직 비교하지 않은 사진이 섞인 묶음은 그대로 보여 줍니다.
+        full_groups = groups
+        plain = [g for g in full_groups if not g["burst"]]
+        info_all = photo_diff.load(conn, [pid for g in plain for pid in g["ids"][:photo_burst.GIF_MAX_FRAMES]])
+        hidden_ids = {id(g) for g in plain if _similar_group_all_other(checks, info_all, g)}
+        hidden_other = len(hidden_ids)
+        counts = {"all": len(full_groups) - hidden_other, "burst": sum(g["burst"] for g in full_groups)}
         counts["other"] = counts["all"] - counts["burst"]
         counts["same"] = len(same)
         # 📎 HEIC·JPG 짝 탭 숫자 (짝 묶음 수). 무거운 그림 비교는 하지 않고 목록만 셉니다
@@ -1754,10 +1787,15 @@ def api_photo_similar():
         if view == "same":
             groups = [{"burst": False, "ids": [p["id"] for p in g], "extra": [], "far": [], "seconds": None, "loose": False,
                        "days": len({p["taken_at"][:10] for p in g if p["taken_at"]})} for g in same]
-        elif view != "all":
-            groups = [g for g in groups if g["burst"] == (view == "burst")]
+        else:
+            groups = list(full_groups) if view == "all" else [g for g in full_groups if g["burst"] == (view == "burst")]
+            if not show_other:
+                groups = [g for g in groups if id(g) not in hidden_ids]
         if view == "other":
             groups.sort(key=lambda g: len(g["ids"]), reverse=True)   # 큰 묶음부터 (같으면 최근 것부터)
+        elif view == "burst":
+            # 🎞 연속 사진은 장수가 많은 묶음부터 (같으면 최근에 찍은 것부터)
+            groups.sort(key=lambda g: (len(g["ids"]) + len(g["extra"]), g["latest"], g["ids"][0]), reverse=True)
         out = []
         for g in groups[offset:offset + per_page]:
             frames = g["ids"][:photo_burst.GIF_MAX_FRAMES]
@@ -1777,11 +1815,13 @@ def api_photo_similar():
             photos = _photo_summaries(conn, rows, True, cfg=cfg)
             photos.sort(key=lambda it: ids.index(it["id"]))
             out.append({"burst": g["burst"], "count": len(g["ids"]) + len(g["extra"]), "frames": len(frames),
+                        "all_other": id(g) in hidden_ids,
                         "seconds": g["seconds"], "loose": g["loose"], "days": g["days"],
                         "skip": [pid for pid in g["far"] if pid in ids],
                         "diffs": photo_diff.group_notes(checks, info, frames, ids[len(frames):], best, g["burst"]),
                         "best_id": best, "photos": photos})
         return jsonify({"total": len(groups), "offset": offset, "per_page": per_page, "groups": out, "counts": counts,
+                        "hidden_other": hidden_other, "show_other": show_other,
                         "same_pending": len(same_pending),
                         "same_bytes": sum(sum(z) - max(z) for z in ([p["size_bytes"] or 0 for p in g] for g in same)),
                         "max_distance": max_distance, "max_gap": max_gap})
