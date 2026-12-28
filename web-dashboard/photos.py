@@ -550,6 +550,19 @@ def _media_unmounted_clause(conn, cfg):
     return clause, list(unmounted_ids)
 
 
+def keyword_where(text):
+    """검색어 하나의 조건과 바인딩 값: 파일 경로, LLM 분석 설명·사진 속 글자, 키워드, 사람이 쓴 설명, 동영상 자막,
+    관련 링크 제목·주소에서 찾습니다. 대시보드 검색(q)과 아이폰 앱 검색이 함께 씁니다."""
+    return ("""(EXISTS (SELECT 1 FROM photo_files f2 WHERE f2.photo_id = p.id AND f2.missing = 0 AND f2.rel_path LIKE ?)
+                 OR EXISTS (SELECT 1 FROM photo_ai ai WHERE ai.sha256 = p.sha256
+                            AND (ai.caption LIKE ? OR ai.text_in_image LIKE ? OR ai.location LIKE ?))
+                 OR EXISTS (SELECT 1 FROM photo_tags t WHERE t.sha256 = p.sha256 AND t.tag LIKE ?)
+                 OR EXISTS (SELECT 1 FROM photo_flags fq WHERE fq.sha256 = p.sha256 AND fq.note LIKE ?)
+                 OR EXISTS (SELECT 1 FROM photo_links lq WHERE lq.sha256 = p.sha256
+                            AND (lq.title LIKE ? OR lq.url LIKE ?))
+                 OR p.subtitle LIKE ?)""", [f"%{text}%"] * 9)
+
+
 def _filters(ignore_year=False, conn=None, cfg=None, ignore_month=False):
     where, params = [], []
     a = request.args
@@ -585,16 +598,9 @@ def _filters(ignore_year=False, conn=None, cfg=None, ignore_month=False):
         folder = a["folder"].rstrip("/").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         params.append(folder + "/%")
     if a.get("q"):
-        # 파일 경로, LLM 분석 설명·사진 속 글자, 키워드, 사람이 쓴 설명, 동영상 자막, 관련 링크 제목·주소에서 찾습니다
-        where.append("""(EXISTS (SELECT 1 FROM photo_files f2 WHERE f2.photo_id = p.id AND f2.missing = 0 AND f2.rel_path LIKE ?)
-                         OR EXISTS (SELECT 1 FROM photo_ai ai WHERE ai.sha256 = p.sha256
-                                    AND (ai.caption LIKE ? OR ai.text_in_image LIKE ? OR ai.location LIKE ?))
-                         OR EXISTS (SELECT 1 FROM photo_tags t WHERE t.sha256 = p.sha256 AND t.tag LIKE ?)
-                         OR EXISTS (SELECT 1 FROM photo_flags fq WHERE fq.sha256 = p.sha256 AND fq.note LIKE ?)
-                         OR EXISTS (SELECT 1 FROM photo_links lq WHERE lq.sha256 = p.sha256
-                                    AND (lq.title LIKE ? OR lq.url LIKE ?))
-                         OR p.subtitle LIKE ?)""")
-        params += [f"%{a['q']}%"] * 9
+        clause, values = keyword_where(a["q"])
+        where.append(clause)
+        params += values
     if a.get("tag"):
         # 태그 필터: 보통 소문자로 저장된 태그를 커버링 인덱스에서 바로 뽑습니다.
         # 정형 시스템 태그는 정식 이름과 별칭(예: '라벨링금지' → '인물라벨링금지')을 모두 같은 태그로 봅니다.
@@ -2838,6 +2844,45 @@ def api_photo_image(photo_id):
         return resp
     finally:
         conn.close()
+
+
+BLUR_SOURCE_PIXELS = 20    # 이 크기까지 줄인 뒤 다시 키우므로, 받은 쪽에서 선명하게 되돌릴 수 없습니다
+BLUR_OUTPUT_PIXELS = 480
+
+
+def blurred_preview(conn, cfg, photo_id):
+    """민감 사진의 흐린 미리보기 JPEG 바이트. 민감 사진이 아니거나 숨김이거나 미리보기를 만들 수 없으면 None.
+    누가 볼 수 있는지는 부르는 쪽(아이폰 앱 검색)이 확인합니다."""
+    from PIL import Image, ImageFilter
+    row = conn.execute(f"SELECT p.sha256, {SENSITIVE_SQL} AS sensitive, {HIDDEN_SQL} AS hidden, {ROTATION_SQL} AS rotation, "
+                       f"{CROP_SQL} AS crop_json, {HIGHLIGHTS_SQL} AS highlights_json FROM photos p WHERE p.id = ?",
+                       (photo_id,)).fetchone()
+    if row is None or not row["sensitive"] or row["hidden"]:
+        return None
+    rotation = (row["rotation"] or 0) % 360
+    crop, highlights = pix.parse_crop(row["crop_json"]), pix.parse_highlights(row["highlights_json"])
+    sig = pix.edit_signature(crop, highlights)
+    thumb = pix.thumb_path(row["sha256"], "s", rotation, sig)
+    try:
+        if not thumb.exists():
+            src = _source_path(conn, cfg, photo_id)
+            if src is not None:
+                pix.make_thumbnail(_preview_source_for(src), thumb, "s", rotation, crop, highlights)
+            else:   # 원본 매체가 꺼져 있으면 이미 만들어 둔 미리보기에서
+                thumb = _thumb_without_source(row["sha256"], "s", rotation, thumb, sig, crop, highlights)
+                if thumb is None:
+                    return None
+        with Image.open(io.BytesIO(thumb) if isinstance(thumb, bytes) else thumb) as opened:
+            img = opened.convert("RGB")
+    except Exception:
+        return None
+    width, height = img.size
+    img.thumbnail((BLUR_SOURCE_PIXELS, BLUR_SOURCE_PIXELS))
+    scale = BLUR_OUTPUT_PIXELS / max(width, height)
+    img = img.resize((max(1, round(width * scale)), max(1, round(height * scale))), Image.BICUBIC)
+    out = io.BytesIO()
+    img.filter(ImageFilter.GaussianBlur(BLUR_OUTPUT_PIXELS / BLUR_SOURCE_PIXELS)).save(out, "JPEG", quality=80)
+    return out.getvalue()
 
 
 # ---------------------------------------------------------------- 사진 내려받기 (원본 파일 · 여러 장 ZIP)

@@ -11,6 +11,9 @@
   GET /api/phone/albums · GET /api/phone/albums/photos · GET /api/phone/photos/<id>/image · …/video · …/raw
   GET /api/phone/photos/<id> — 사진 한 장의 속성 (앱의 '속성 보기': 파일명·촬영일시·해상도·용량·경로·형식/GIF·태그·메모·좋아요)
   POST /api/phone/photos/<id>/delete — 서버 휴지통(.photo_trash)으로 옮기기 (영구 삭제 아님 — 웹 삭제와 같은 pix.trash_files)
+  GET /api/phone/photos/search?q=… · GET /api/phone/photos/<id>/blurred — 키워드 검색 (앱 로그인 필요).
+    관리자로 로그인했으면 민감 사진도 sensitive=true 로 나오지만, 그림은 …/blurred 의 흐린 것만 받을 수 있습니다.
+  앱이 로그인 세션(X-App-Session)을 보내면 그 계정의 허용 사진 태그가 모든 경로에 적용됩니다.
   아이폰 앱의 연도·월 앨범은 2016년 이후(PHONE_MIN_ALBUM_YEAR)만 보여 주고 조회할 수 있습니다. 주제 앨범은 그대로입니다.
   GET /api/phone/deleted — 이 기기가 올린 사진 중 서버에서 정리(삭제)한 것 (대신 남긴 대표 사진 정보 포함)
 """
@@ -19,18 +22,20 @@ import json
 import sqlite3
 import threading
 
-from flask import Blueprint, g, jsonify, request
+from flask import Blueprint, Response, g, jsonify, request
 
 import phone_upload
 import photo_burst
 import photo_index as pix
 import photo_system_tags as pst
 import photos
+import users
 
 bp = Blueprint("photo_albums", __name__)
 
 TITLE_MAX = 40
 PHONE_PAGE_MAX = 300
+SEARCH_WORDS_MAX = 8
 PHONE_MIN_ALBUM_YEAR = 2016           # 아이폰 앱 연도·월 앨범은 이 해 이후만 (웹 대시보드는 제한 없음)
 ALBUMS_TTL = 60
 IOS_VIDEO = (".mp4", ".m4v", ".mov")   # 아이폰이 그대로 재생하는 형식. 나머지는 H.264 변환본을 보냅니다
@@ -269,8 +274,22 @@ def _device_denied():
     """기기 토큰을 확인합니다. 맞으면 위젯과 같은 비관리자 열람 권한으로 사진 함수를 쓸 수 있게 하고 None."""
     if not phone_upload._authorized():
         return phone_upload._deny()
+    token = request.headers.get(users.APP_SESSION_HEADER)
+    g.phone_user = users.verify_app_session(token) if token else None
+    if token and g.phone_user is None:
+        return _login_required()
     g.device_widget = True
     return None
+
+
+def _login_required():
+    return jsonify({"error": "로그인이 필요합니다.", "code": "login_required"}), 401
+
+
+def _phone_item(row):
+    """앱 격자 한 칸. video · gif — 앱의 크게 보기가 GIF 는 원본을 받아 움직이게 보여 줄 수 있게 알려 줍니다"""
+    return {"id": row["id"], "video": row["media_type"] == "video",
+            "gif": row["media_type"] != "video" and _photo_kind(row["format"], row["is_animated"]) == "gif"}
 
 
 @bp.route("/api/phone/albums")
@@ -313,13 +332,64 @@ def api_phone_album_photos():
             f"""SELECT p.id, p.media_type, p.format, p.is_animated FROM photos p WHERE {where}
                 ORDER BY p.taken_at IS NULL, p.taken_at DESC, p.id DESC LIMIT ? OFFSET ?""",
             [*params, per_page, (page - 1) * per_page]).fetchall()
-        # video · gif — 앱의 크게 보기가 GIF 는 원본을 받아 움직이게 보여 줄 수 있게 알려 줍니다
-        return jsonify({"total": total, "page": page,
-                        "items": [{"id": r["id"], "video": r["media_type"] == "video",
-                                   "gif": r["media_type"] != "video" and _photo_kind(r["format"], r["is_animated"]) == "gif"}
-                                  for r in rows]})
+        return jsonify({"total": total, "page": page, "items": [_phone_item(r) for r in rows]})
     finally:
         conn.close()
+
+
+@bp.route("/api/phone/photos/search")
+def api_phone_photo_search():
+    """키워드 검색 (최신 촬영순). ?q=제주 바다&page=1&per_page=200 — 띄어 쓴 낱말이 모두 들어 있는 사진.
+    앱에 로그인해야 합니다. 민감 사진은 관리자에게만 sensitive=true 로 나오고, 숨김 사진은 나오지 않습니다."""
+    denied = _device_denied()
+    if denied:
+        return denied
+    if g.phone_user is None:
+        return _login_required()
+    page = max(1, request.args.get("page", 1, type=int))
+    per_page = min(PHONE_PAGE_MAX, max(1, request.args.get("per_page", 200, type=int)))
+    words = (request.args.get("q") or "").split()[:SEARCH_WORDS_MAX]
+    conn, _ = photos._db()
+    if conn is None or not words:
+        if conn is not None:
+            conn.close()
+        return jsonify({"items": [], "page": page})
+    try:
+        visible = f"NOT {photos.HIDDEN_SQL}" if g.phone_user["role"] == "admin" else photos._visibility_clause()
+        where, params = [visible, photos.LIVE_FILE_SQL], []
+        for word in words:
+            clause, values = photos.keyword_where(word)
+            where.append(clause)
+            params += values
+        # 대시보드 검색과 같이 촬영일 인덱스 순서로 읽고 전체 건수는 세지 않습니다 (전수 스캔이 몇 초 걸림)
+        rows = conn.execute(
+            f"""SELECT p.id, p.media_type, p.format, p.is_animated, {photos.SENSITIVE_SQL} AS sensitive
+                FROM photos p WHERE {" AND ".join(where)}
+                ORDER BY {photos.TAKEN_DESC_INDEX_ORDER} LIMIT ? OFFSET ?""",
+            [*params, per_page, (page - 1) * per_page]).fetchall()
+        return jsonify({"page": page, "items": [{**_phone_item(r), "sensitive": bool(r["sensitive"])} for r in rows]})
+    finally:
+        conn.close()
+
+
+@bp.route("/api/phone/photos/<int:photo_id>/blurred")
+def api_phone_photo_blurred(photo_id):
+    """민감 사진의 흐린 미리보기 (앱에 관리자로 로그인한 경우만). 선명한 그림은 앱으로 보내지 않습니다."""
+    denied = _device_denied()
+    if denied:
+        return denied
+    if g.phone_user is None:
+        return _login_required()
+    conn, cfg = photos._db()
+    if conn is None:
+        return jsonify({"error": "not found"}), 404
+    try:
+        data = photos.blurred_preview(conn, cfg, photo_id) if g.phone_user["role"] == "admin" else None
+    finally:
+        conn.close()
+    if data is None:
+        return jsonify({"error": "not found"}), 404
+    return Response(data, mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 @bp.route("/api/phone/photos/<int:photo_id>/image")

@@ -6,6 +6,8 @@ struct SettingsView: View {
     @EnvironmentObject var settings: AppSettings
     @Environment(\.dismiss) private var dismiss
     @State private var showQRScanner = false
+    @ObservedObject private var session = AppSession.shared
+    @State private var confirmLogout = false
 
     var body: some View {
         NavigationStack {
@@ -60,6 +62,20 @@ struct SettingsView: View {
                     NavigationLink { MaintenanceSettingsView() } label: {
                         Label("고급", systemImage: "wrench.and.screwdriver")
                     }
+                }
+
+                Section {
+                    LabeledContent {
+                        Text(session.user?.name ?? "")
+                    } label: {
+                        Label("계정", systemImage: "person.crop.circle")
+                    }
+                    Button("로그아웃", role: .destructive) { confirmLogout = true }
+                        .confirmationDialog("로그아웃할까요?", isPresented: $confirmLogout, titleVisibility: .visible) {
+                            Button("로그아웃", role: .destructive) { Task { await session.logout() } }
+                        } message: {
+                            Text("사진 전송은 계속됩니다.")
+                        }
                 }
 
                 Section {

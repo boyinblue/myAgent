@@ -72,7 +72,7 @@ struct AlbumsView: View {
             LazyVGrid(columns: columns, spacing: 12) {
                 ForEach(items) { album in
                     NavigationLink {
-                        AlbumPhotosView(kind: kind, album: album)
+                        ServerPhotoGrid(source: .album(kind, album))
                     } label: {
                         AlbumCard(album: album)
                     }
@@ -97,6 +97,7 @@ struct AlbumsView: View {
 /// 로딩 중 안내 — 무엇을 기다리는지 문구로 보여 주고, 2초 넘게 걸리면 보조 문구를 덧붙입니다.
 private struct LoadingNotice: View {
     let message: String
+    var slowMessage = "서버에서 앨범을 집계하고 있을 수 있어요"
     @State private var slow = false
 
     var body: some View {
@@ -104,7 +105,7 @@ private struct LoadingNotice: View {
             ProgressView()
             Text(message).font(.subheadline)
             if slow {
-                Text("서버에서 앨범을 집계하고 있을 수 있어요")
+                Text(slowMessage)
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -158,11 +159,16 @@ private struct AlbumCard: View {
     }
 }
 
-/// 앨범 안의 사진. 아래로 내리면 이어서 받습니다.
+/// 서버 사진 격자 (앨범 · 키워드 검색 결과). 아래로 내리면 이어서 받습니다.
 /// 탭 → 전체 화면 크게 보기 · 길게 누르기 → 크게 보기 · 속성 보기 · 아이폰에 저장 · 삭제
-private struct AlbumPhotosView: View {
-    let kind: AlbumsView.Kind
-    let album: ServerAlbum
+/// 민감한 사진은 흐리게만 보이고, 속성·저장·삭제는 할 수 없습니다.
+struct ServerPhotoGrid: View {
+    enum Source {
+        case album(AlbumsView.Kind, ServerAlbum)
+        case search(String)
+    }
+
+    let source: Source
 
     private static let perPage = 200
     @State private var photos: [ServerPhoto] = []
@@ -185,7 +191,13 @@ private struct AlbumPhotosView: View {
             if photos.isEmpty && failed {
                 RetryButton { await loadMore() }
             } else if photos.isEmpty && !loaded {
-                LoadingNotice(message: "앨범 사진 불러오는 중…")
+                if case .search = source {
+                    LoadingNotice(message: "검색하는 중…", slowMessage: "사진이 많으면 몇 초 걸릴 수 있어요")
+                } else {
+                    LoadingNotice(message: "앨범 사진 불러오는 중…")
+                }
+            } else if photos.isEmpty, case .search(let query) = source {
+                ContentUnavailableView.search(text: query)
             } else if photos.isEmpty {
                 Image(systemName: "photo.on.rectangle").font(.system(size: 44)).foregroundStyle(.tertiary)
                     .accessibilityLabel("사진 없음")
@@ -213,38 +225,64 @@ private struct AlbumPhotosView: View {
                     if loading {
                         HStack(spacing: 8) {
                             ProgressView()
-                            Text("앨범 사진 불러오는 중…").font(.caption).foregroundStyle(.secondary)
+                            Text("사진 더 불러오는 중…").font(.caption).foregroundStyle(.secondary)
                         }
                         .padding()
                     }
                 }
             }
         }
-        .navigationTitle(album.title)
+        .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .task { if photos.isEmpty { await loadMore() } }
         .overlay(alignment: .bottom) { noticeView }
         .fullScreenCover(item: $viewer) { start in
-            MediaViewer(count: photos.count, start: start.id) { index in
-                MediaPage(server: photos[index]).onAppear { prefetch(index) }
+            // 장수와 목록이 어긋나지 않게 같은 순간의 목록을 씁니다 (삭제하면 목록이 줄어듦)
+            MediaViewer(count: photos.count, start: start.id, delete: viewerDelete(photos)) { [photos] index in
+                MediaPage(server: photos[index])
+                    .overlay { if photos[index].isSensitive { sensitiveNotice } }
+                    .onAppear { prefetch(index) }
             }
         }
         .sheet(item: $properties) { photo in
             ServerPhotoPropertiesSheet(photo: photo)
         }
-        .alert("서버에서 삭제할까요?", isPresented: $confirmDelete) {
+        .alert("정말 삭제할까요?", isPresented: $confirmDelete) {
             Button("삭제", role: .destructive) {
                 if let photo = pendingDelete { Task { await delete(photo) } }
             }
             Button("취소", role: .cancel) { pendingDelete = nil }
         } message: {
-            Text(deleteMessage)
+            Text(pendingDelete.map { deleteMessage($0) } ?? "")
         }
         .task(id: notice) {
             guard notice != nil else { return }
             try? await Task.sleep(for: .seconds(3))
             if !Task.isCancelled { notice = nil }
         }
+    }
+
+    private var title: String {
+        if case .album(_, let album) = source { return album.title }
+        return ""
+    }
+
+    private var sensitiveNotice: some View {
+        Label("민감한 사진이라 흐리게 보여 줍니다", systemImage: "eye.slash.fill")
+            .font(.footnote).foregroundStyle(.white)
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(.black.opacity(0.5), in: Capsule())
+            .allowsHitTesting(false)
+    }
+
+    /// 크게 보기의 🗑 — 확인 창은 뷰어가 띄웁니다
+    private func viewerDelete(_ photos: [ServerPhoto]) -> ViewerDelete {
+        ViewerDelete(isAllowed: { photos.indices.contains($0) && !photos[$0].isSensitive },
+                     message: { photos.indices.contains($0) ? deleteMessage(photos[$0]) : "" },
+                     perform: { index in
+                         guard photos.indices.contains(index) else { return .failed }
+                         return await delete(photos[index])
+                     })
     }
 
     // MARK: 길게 누르기 메뉴
@@ -256,6 +294,11 @@ private struct AlbumPhotosView: View {
         } label: {
             Label("크게 보기", systemImage: "arrow.up.left.and.arrow.down.right")
         }
+        if !photo.isSensitive { fileMenu(photo) }
+    }
+
+    @ViewBuilder
+    private func fileMenu(_ photo: ServerPhoto) -> some View {
         Button {
             properties = photo
         } label: {
@@ -305,8 +348,8 @@ private struct AlbumPhotosView: View {
         }
     }
 
-    private var deleteMessage: String {
-        pendingDelete?.video == true
+    private func deleteMessage(_ photo: ServerPhoto) -> String {
+        photo.video
             ? "동영상을 서버 휴지통으로 옮깁니다. 대시보드에서 되돌릴 수 있습니다."
             : "사진을 서버 휴지통으로 옮깁니다. 대시보드에서 되돌릴 수 있습니다."
     }
@@ -338,8 +381,9 @@ private struct AlbumPhotosView: View {
     }
 
     /// 서버 휴지통으로 이동 (되돌릴 수 있음) — 성공하면 그리드에서 바로 뺍니다
-    private func delete(_ photo: ServerPhoto) async {
-        guard deletingId == nil else { return }
+    @discardableResult
+    private func delete(_ photo: ServerPhoto) async -> ViewerDelete.Outcome {
+        guard deletingId == nil else { return .failed }
         deletingId = photo.id
         defer {
             deletingId = nil
@@ -350,16 +394,19 @@ private struct AlbumPhotosView: View {
             if result.deletedPhotoIds?.contains(photo.id) ?? true {
                 photos.removeAll { $0.id == photo.id }
                 showNotice(photo.video ? "동영상을 서버 휴지통으로 옮겼습니다" : "사진을 서버 휴지통으로 옮겼습니다")
+                return .deleted
             } else {
                 showNotice("일부 사본만 휴지통으로 옮겼습니다", error: true)
             }
-        } catch ServerPhotoError.http(let status) where status == 409 {
+        } catch ServerPhotoError.alreadyGone {
             // 다른 곳에서 이미 정리된 사진 — 목록에서 뺍니다
             photos.removeAll { $0.id == photo.id }
             showNotice("이미 정리된 사진이라 목록에서 뺐습니다")
+            return .deleted
         } catch {
             showNotice("삭제하지 못했습니다. 잠시 뒤 다시 시도해 주세요", error: true)
         }
+        return .failed
     }
 
     private func prefetch(_ index: Int) {
@@ -372,9 +419,18 @@ private struct AlbumPhotosView: View {
         failed = false
         defer { loading = false }
         do {
-            let page = try await ServerPhotos.json(ServerPhotoPage.self, "api/phone/albums/photos",
-                                                   ["kind": kind.rawValue, "key": album.key,
-                                                    "page": "\(nextPage)", "per_page": "\(Self.perPage)"])
+            var query = ["page": "\(nextPage)", "per_page": "\(Self.perPage)"]
+            let path: String
+            switch source {
+            case .album(let kind, let album):
+                path = "api/phone/albums/photos"
+                query["kind"] = kind.rawValue
+                query["key"] = album.key
+            case .search(let text):
+                path = "api/phone/photos/search"
+                query["q"] = text
+            }
+            let page = try await ServerPhotos.json(ServerPhotoPage.self, path, query)
             // 보는 사이 서버에 사진이 늘면 쪽이 밀려 같은 사진이 다시 올 수 있지만
             let known = Set(photos.map(\.id))
             photos += page.items.filter { !known.contains($0.id) }

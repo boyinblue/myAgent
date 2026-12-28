@@ -683,6 +683,9 @@ import config_editor  # Settings 탭 🛠️ config.json 편집 (관리자 전�
 def current_allowed_tags():
     """지금 로그인한 사용자의 허용 사진 태그 목록. 관리자·환경변수 관리자·미설정은 [] (제한 없음).
     세션에 담아 두지 않고 매 요청 users.db 에서 새로 읽어, 관리자가 바꾸면 재로그인 없이 다음 요청부터 바로 적용됩니다."""
+    phone_user = getattr(g, 'phone_user', None)   # 아이폰 앱에 로그인한 사용자 (photo_albums 가 채움)
+    if phone_user:
+        return [] if phone_user['role'] == 'admin' else users.get_allowed_tags(phone_user['id'])
     if is_admin():
         return []
     uid = session.get('user_id')
@@ -696,6 +699,7 @@ from photos import register_photo_routes, monthly_photo_counts  # 사진 탭 API
 # allowed_tags: 비관리자에게 허용된 사진 태그만 보여 주도록 photos.py 가 모든 조회·파일 경로에서 강제합니다.
 register_photo_routes(app, is_authenticated, is_admin, is_admin, allowed_tags=current_allowed_tags)
 import photos as _photos  # noqa: E402
+import phone_upload
 from phone_upload import register_phone_routes  # 아이폰 앱 사진 업로드 API
 register_phone_routes(app, start_scan=_photos._start_scan, scan_running=_photos.pix.scan_running,
                       is_authenticated=is_authenticated, is_admin=is_admin)
@@ -997,35 +1001,74 @@ def _remember_device_for_login(response, user):
     return response
 
 
-@app.route('/api/auth/login', methods=['POST'])
-def api_auth_login():
-    """첫 페이지 로그인 창 — 아이디·비밀번호 로그인."""
+def _password_login():
+    """요청 본문의 아이디·비밀번호 확인 (웹·아이폰 앱 공용: HTTPS 확인 · 시도 제한 · 계정 잠금 · 잠금 알림).
+    (user, None) 또는 (None, 거절 응답)."""
     # CSRF 방어: 브라우저 <form> 이 보낼 수 있는 form-urlencoded·multipart·text/plain 본문은 받지 않습니다.
     if not request.is_json:
-        return jsonify({'error': 'JSON 형식의 요청만 허용됩니다.', 'code': 'json_required'}), 415
+        return None, (jsonify({'error': 'JSON 형식의 요청만 허용됩니다.', 'code': 'json_required'}), 415)
     body = request.get_json(silent=True) or {}
     username = str(body.get('username', '')).strip().lower()
     password = str(body.get('password', ''))
     if denied := _insecure_transport():
-        return denied
+        return None, denied
     if not username or not password:
-        return jsonify({'error': AUTH_INVALID_MESSAGE}), 401
+        return None, (jsonify({'error': AUTH_INVALID_MESSAGE}), 401)
     key = f"{_client_ip()}:{username}"
     if denied := _auth_login_limited(key):
-        return denied
+        return None, denied
     result = users.authenticate_ex(username, password)
     if result.get('status') == 'locked':
-        return _account_locked_response(result)   # 잠금 중에는 비밀번호가 맞아도 423
+        return None, _account_locked_response(result)   # 잠금 중에는 비밀번호가 맞아도 423
     if result.get('locked_now'):
         notify_login_lockout(result)   # 5회째 실패로 잠금 시작 → 텔레그램 즉시 리포트 (비동기)
     if denied := _auth_login_result(key, result.get('status') == 'ok'):
+        return None, denied
+    return result['user'], None
+
+
+@app.route('/api/auth/login', methods=['POST'])
+def api_auth_login():
+    """첫 페이지 로그인 창 — 아이디·비밀번호 로그인."""
+    user, denied = _password_login()
+    if denied:
         return denied
-    _apply_login_session(result['user'])
+    _apply_login_session(user)
     session.pop('sensitive_until', None)
     response = jsonify({'success': True, 'user': session_user()})
     # 일반 사용자만 이 브라우저 기기 토큰에 기억합니다 (관리자는 제외).
-    _remember_device_for_login(response, result['user'])
+    _remember_device_for_login(response, user)
     return response
+
+
+def _phone_user_json(user):
+    return {'username': user['username'], 'display_name': user.get('display_name') or '', 'role': user['role']}
+
+
+@app.route('/api/phone/login', methods=['POST'])
+def api_phone_login():
+    """아이폰 앱 로그인 (기기 토큰 + 대시보드 아이디·비밀번호). 앱은 받은 session 을 X-App-Session 헤더로 보냅니다."""
+    if not _device_token_ok():
+        return phone_upload._deny()
+    user, denied = _password_login()
+    if denied:
+        return denied
+    return jsonify({'session': users.create_app_session(user), 'user': _phone_user_json(user)})
+
+
+@app.route('/api/phone/session', methods=['GET', 'DELETE'])
+def api_phone_session():
+    """아이폰 앱 로그인 확인(GET) · 로그아웃(DELETE)."""
+    if not _device_token_ok():
+        return phone_upload._deny()
+    token = request.headers.get(users.APP_SESSION_HEADER, '')
+    if request.method == 'DELETE':
+        users.revoke_app_session(token)
+        return jsonify({'ok': True})
+    user = users.verify_app_session(token)
+    if user is None:
+        return jsonify({'error': LOGIN_REQUIRED_MESSAGE, 'code': 'login_required'}), 401
+    return jsonify({'user': _phone_user_json(user)})
 
 
 @app.route('/api/auth/logout', methods=['POST'])

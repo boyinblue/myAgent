@@ -21,12 +21,14 @@ struct ServerPhoto: Decodable, Identifiable, Hashable {
     let video: Bool
     /// GIF·움직이는 그림 — 크게 보기에서 원본을 받아 움직이게 보여 줍니다 (예전 서버 응답에는 없을 수 있음)
     let gif: Bool?
+    /// 민감한 사진 — 검색 결과에만 나오며 서버가 흐린 그림만 줍니다
+    let sensitive: Bool?
 
     var isGIF: Bool { gif == true }
+    var isSensitive: Bool { sensitive == true }
 }
 
 struct ServerPhotoPage: Decodable {
-    let total: Int
     let items: [ServerPhoto]
 }
 
@@ -84,6 +86,7 @@ struct ServerPhotoDeleteResult: Decodable {
 enum ServerPhotoError: Error {
     case notConfigured
     case converting      // 아이폰용으로 변환 중인 동영상 — 잠시 뒤 다시
+    case alreadyGone     // 다른 곳에서 이미 정리된 사진
     case http(Int)
     case badData
 }
@@ -92,6 +95,8 @@ enum ServerPhotoError: Error {
 /// 사진 속성 보기·원본 받기·서버 휴지통으로 옮기기(삭제)도 여기서 합니다.
 @MainActor
 enum ServerPhotos {
+    private struct Failure: Decodable { let code: String? }
+
     private static let endpointLife: TimeInterval = 60
     private static var cached: (key: String, endpoint: APIEndpoint, at: Date)?
     private static var resolving: Task<APIEndpoint?, Never>?
@@ -124,6 +129,20 @@ enum ServerPhotos {
         guard let image = await decode(raw) else { throw ServerPhotoError.badData }
         memory.setObject(image, forKey: key, cost: Int(image.size.width * image.size.height * image.scale * image.scale * 4))
         return image
+    }
+
+    /// 민감한 사진의 흐린 미리보기 (서버가 흐리게 만들어 보내고, 아이폰 디스크에 남기지 않습니다)
+    static func blurred(_ id: Int) async throws -> UIImage {
+        let raw = try await fetch("api/phone/photos/\(id)/blurred", [:], useCache: false)
+        guard let image = await decode(raw) else { throw ServerPhotoError.badData }
+        return image
+    }
+
+    /// 받아 둔 사진을 모두 비웁니다 (로그인·로그아웃 때)
+    static func clearCaches() {
+        memory.removeAllObjects()
+        session.configuration.urlCache?.removeAllCachedResponses()
+        clearVideos()
     }
 
     /// 사진 원본 파일 그대로 (GIF 는 움직이는 원본 · 동영상도 원본). 서버에 남은 대표 사진을 보관함에 저장할 때 씁니다.
@@ -210,6 +229,7 @@ enum ServerPhotos {
         do {
             let (data, response) = try await session.data(for: request)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            AppSession.shared.noteResponse(status: status, data: data, sentToken: request.value(forHTTPHeaderField: "X-App-Session"))
             guard status == 200 else { throw ServerPhotoError.http(status) }
             return data
         } catch let error as URLError where error.code != .cancelled {
@@ -228,6 +248,10 @@ enum ServerPhotos {
         do {
             let (data, response) = try await session.data(for: request)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            AppSession.shared.noteResponse(status: status, data: data, sentToken: request.value(forHTTPHeaderField: "X-App-Session"))
+            if status == 409, (try? JSONDecoder().decode(Failure.self, from: data))?.code == "already_missing" {
+                throw ServerPhotoError.alreadyGone
+            }
             guard status == 200 else { throw ServerPhotoError.http(status) }
             return data
         } catch let error as URLError where error.code != .cancelled {
@@ -245,6 +269,7 @@ enum ServerPhotos {
         request.timeoutInterval = 60
         request.cachePolicy = useCache ? .useProtocolCachePolicy : .reloadIgnoringLocalCacheData
         CleanupAPI.applyAuth(&request, endpoint)
+        if let token = AppSession.shared.token { request.setValue(token, forHTTPHeaderField: "X-App-Session") }
         return request
     }
 

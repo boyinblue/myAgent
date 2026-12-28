@@ -85,6 +85,25 @@ _DEVICE_TOKENS_INDEX = (
     'CREATE INDEX IF NOT EXISTS idx_device_login_tokens_user ON device_login_tokens(user_id)'
 )
 
+# 📱 아이폰 앱 로그인 — 앱이 키체인에 두는 불투명 토큰. DB 에는 SHA-256 해시만 저장합니다.
+#   · 이 토큰으로는 /api/phone/* 의 사진 보기·검색만 되고, 웹 대시보드 로그인이나 관리자 작업은 되지 않습니다.
+#     그래서 1클릭 로그인과 달리 관리자 계정도 발급합니다 (민감 사진도 흐린 그림으로만 받습니다).
+#   · 30일 동안 쓰지 않거나 비밀번호·활성 상태가 바뀌면 무효가 됩니다.
+APP_SESSION_HEADER = 'X-App-Session'
+APP_SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
+APP_SESSION_TOUCH_SECONDS = 24 * 60 * 60   # 만료 연장은 하루에 한 번만 기록
+
+_APP_SESSIONS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS phone_app_sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER,
+    username TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at REAL NOT NULL,
+    password_mac TEXT NOT NULL
+)
+"""
+
 _db_lock = threading.Lock()
 
 
@@ -179,6 +198,7 @@ def _connect(db_path: Path, create: bool = True):
             # 1클릭 로그인 기기 토큰 표 (기존 users.db 에는 자동 생성)
             conn.execute(_DEVICE_TOKENS_SCHEMA)
             conn.execute(_DEVICE_TOKENS_INDEX)
+            conn.execute(_APP_SESSIONS_SCHEMA)
             conn.commit()
         except sqlite3.Error:
             conn.close()
@@ -969,3 +989,95 @@ def forget_device_account(token, username=None, user_id=None, db_path=None, now=
                 conn.close()
     except sqlite3.Error:
         return 0
+
+
+# ── 📱 아이폰 앱 로그인 세션 ──────────────────────────────────────────
+
+def _app_password_mac(token, secret) -> str:
+    """비밀번호가 바뀌었는지 보는 값. DB 에 없는 원본 토큰을 키로 써서, DB 만으로는 비밀번호를 추측해 볼 수 없습니다."""
+    return hmac.new(str(token).encode('utf-8'), str(secret or '').encode('utf-8'), hashlib.sha256).hexdigest()
+
+
+def create_app_session(user, db_path=None, now=None) -> str:
+    """비밀번호 로그인에 성공한 사용자(authenticate_ex 의 user)의 앱 세션을 만들고 원본 토큰을 돌려줍니다."""
+    now = time.time() if now is None else float(now)
+    token = new_device_token()
+    path = resolve_db_path(db_path)
+    with _db_lock:
+        conn = _connect(path, create=True)
+        try:
+            user_id = user.get('id')
+            if user_id is None:
+                secret = _env_admin_password()
+            else:
+                secret = conn.execute('SELECT password_hash FROM users WHERE id = ?', (int(user_id),)).fetchone()[0]
+            conn.execute('DELETE FROM phone_app_sessions WHERE expires_at <= ?', (now,))
+            conn.execute(
+                'INSERT INTO phone_app_sessions (token_hash, user_id, username, created_at, expires_at, password_mac) '
+                'VALUES (?, ?, ?, ?, ?, ?)',
+                (hash_device_token(token), user_id, user['username'], _now_iso(), now + APP_SESSION_TTL_SECONDS,
+                 _app_password_mac(token, secret)))
+            conn.commit()
+        finally:
+            conn.close()
+    return token
+
+
+def verify_app_session(token, db_path=None, now=None):
+    """앱 세션 토큰의 사용자 {'id', 'username', 'display_name', 'role'}. 만료·삭제·비활성·비밀번호 변경이면 None.
+    역할은 저장해 두지 않고 매번 users 에서 읽습니다 (관리자에서 내려가면 바로 반영)."""
+    if not valid_device_token_format(token):
+        return None
+    now = time.time() if now is None else float(now)
+    path = resolve_db_path(db_path)
+    try:
+        with _db_lock:
+            conn = _connect(path, create=False)
+            if conn is None:
+                return None
+            try:
+                token_hash = hash_device_token(token)
+                row = conn.execute('SELECT * FROM phone_app_sessions WHERE token_hash = ? AND expires_at > ?',
+                                   (token_hash, now)).fetchone()
+                if row is None:
+                    return None
+                if row['user_id'] is None:
+                    secret = _env_admin_password()
+                    if not secret or row['username'] != _env_admin_username():
+                        return None
+                    user = {'id': None, 'username': row['username'],
+                            'display_name': ENV_ADMIN_DISPLAY_NAME, 'role': 'admin'}
+                else:
+                    found = conn.execute('SELECT id, username, display_name, password_hash, role, is_active '
+                                         'FROM users WHERE id = ?', (row['user_id'],)).fetchone()
+                    if found is None or int(found['is_active'] or 0) != 1:
+                        return None
+                    secret = found['password_hash']
+                    user = {'id': found['id'], 'username': found['username'],
+                            'display_name': found['display_name'] or '', 'role': found['role'] or 'user'}
+                if not hmac.compare_digest(row['password_mac'], _app_password_mac(token, secret)):
+                    return None
+                if row['expires_at'] < now + APP_SESSION_TTL_SECONDS - APP_SESSION_TOUCH_SECONDS:
+                    conn.execute('UPDATE phone_app_sessions SET expires_at = ? WHERE token_hash = ?',
+                                 (now + APP_SESSION_TTL_SECONDS, token_hash))
+                    conn.commit()
+                return user
+            finally:
+                conn.close()
+    except sqlite3.OperationalError as exc:
+        if 'no such table' in str(exc):   # 아직 아무도 앱으로 로그인하지 않은 users.db
+            return None
+        raise   # DB 가 잠깐 바쁜 것을 로그아웃으로 알리지 않습니다
+
+
+def revoke_app_session(token, db_path=None) -> None:
+    """앱 로그아웃 — 이 토큰만 지웁니다."""
+    if not valid_device_token_format(token):
+        return
+    with _db_lock:
+        conn = _connect(resolve_db_path(db_path), create=True)
+        try:
+            conn.execute('DELETE FROM phone_app_sessions WHERE token_hash = ?', (hash_device_token(token),))
+            conn.commit()
+        finally:
+            conn.close()

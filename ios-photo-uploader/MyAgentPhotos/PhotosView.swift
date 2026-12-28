@@ -35,7 +35,7 @@ final class LocalLibrary: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
     }
 }
 
-/// 첫 화면: 아이폰에 있는 사진
+/// 첫 화면: 아이폰에 있는 사진. 키워드로 검색하면 서버 사진에서 찾은 결과를 대신 보여 줍니다.
 struct PhotosView: View {
     @EnvironmentObject var uploader: Uploader
     @EnvironmentObject var settings: AppSettings
@@ -44,11 +44,23 @@ struct PhotosView: View {
     @State private var viewer: ViewerStart?
     @State private var showSettings = false
     @State private var showDeleted = false
+    @State private var searchText = ""
+    @State private var query = ""     // 검색 버튼을 누른 검색어. 비어 있으면 아이폰 사진
 
     var body: some View {
         NavigationStack {
-            content
+            Group {
+                if query.isEmpty {
+                    content
+                } else {
+                    ServerPhotoGrid(source: .search(query)).id(query)
+                }
+            }
                 .navigationBarTitleDisplayMode(.inline)
+                .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always),
+                            prompt: "서버 사진 검색 (장소·사물·글자·태그)")
+                .onSubmit(of: .search) { query = searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .onChange(of: searchText) { if searchText.isEmpty { query = "" } }
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
                         if !deletion.items.isEmpty { deletedButton }
@@ -133,6 +145,28 @@ private struct AssetViewer: View {
     }
 
     var body: some View {
-        MediaViewer(count: assets.count, start: start) { MediaPage(asset: assets.object(at: $0)) }
+        MediaViewer(count: assets.count, start: start, delete: delete) { MediaPage(asset: assets.object(at: $0)) }
+    }
+
+    private var delete: ViewerDelete {
+        ViewerDelete(isAllowed: { assets.object(at: $0).canPerform(.delete) },
+                     message: { index in
+                         let sent = Uploader.shared.sentIds.contains(assets.object(at: index).localIdentifier)
+                         return "아이폰에서 지웁니다. ‘최근 삭제된 항목’에서 30일 안에 되돌릴 수 있습니다.\n"
+                             + (sent ? "서버에 올라간 사본은 지우지 않습니다." : "⚠️ 아직 서버에 올라가지 않은 사진입니다.")
+                     },
+                     perform: { index in
+                         let asset = assets.object(at: index)
+                         do {
+                             try await PHPhotoLibrary.shared().performChanges {
+                                 PHAssetChangeRequest.deleteAssets([asset] as NSArray)
+                             }
+                             return .deleted
+                         } catch let error as PHPhotosError where error.code == .userCancelled {
+                             return .cancelled   // iOS 확인 창에서 취소
+                         } catch {
+                             return .failed
+                         }
+                     })
     }
 }

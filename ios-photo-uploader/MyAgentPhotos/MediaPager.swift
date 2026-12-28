@@ -3,15 +3,31 @@ import Photos
 import SwiftUI
 import UIKit
 
+/// 크게 보기의 🗑 버튼. 지금 보는 장의 번호를 받아, 한 번 더 물어본 뒤 지웁니다.
+struct ViewerDelete {
+    enum Outcome { case deleted, cancelled, failed }
+
+    let isAllowed: @MainActor (Int) -> Bool
+    let message: @MainActor (Int) -> String
+    let perform: @MainActor (Int) async -> Outcome
+}
+
 /// 전체 화면으로 좌우로 넘겨 보는 뷰어. 화면 근처의 장만 만들어 수만 장이어도 가볍습니다.
 struct MediaViewer<Page: View>: View {
     let count: Int
     let start: Int
+    var delete: ViewerDelete? = nil
     let page: (Int) -> Page
     @Environment(\.dismiss) private var dismiss
+    @State private var moved: Int?            // 넘겨서 온 장 (nil 이면 처음 연 장)
+    @State private var confirmDelete = false
+    @State private var deleting = false
+    @State private var deleteFailed = false
+
+    private var current: Int { moved ?? start }
 
     var body: some View {
-        MediaPager(count: count, start: start, page: page)
+        MediaPager(count: count, start: start, onMove: { moved = $0 }, page: page)
             .ignoresSafeArea()
             .overlay(alignment: .topTrailing) {
                 Button { dismiss() } label: {
@@ -23,13 +39,55 @@ struct MediaViewer<Page: View>: View {
                 .padding(12)
                 .accessibilityLabel("닫기")
             }
+            .overlay(alignment: .topLeading) {
+                if let delete, delete.isAllowed(current) { deleteButton }
+            }
+            .overlay { if deleting { ProgressView().tint(.white).controlSize(.large) } }
+            .allowsHitTesting(!deleting)   // 지우는 동안 다른 장으로 넘어가지 않게
+            .alert("정말 삭제할까요?", isPresented: $confirmDelete) {
+                Button("삭제", role: .destructive) { runDelete(current) }
+                Button("취소", role: .cancel) {}
+            } message: {
+                Text(delete?.message(current) ?? "")
+            }
+            .alert("삭제하지 못했습니다", isPresented: $deleteFailed) {
+                Button("확인", role: .cancel) {}
+            } message: {
+                Text("잠시 뒤 다시 시도해 주세요.")
+            }
             .statusBarHidden(true)
+    }
+
+    private var deleteButton: some View {
+        Button { confirmDelete = true } label: {
+            Image(systemName: "trash")
+                .font(.body.weight(.semibold)).foregroundStyle(.white)
+                .frame(width: 40, height: 40)
+                .background(.black.opacity(0.4), in: Circle())
+        }
+        .padding(12)
+        .accessibilityLabel("삭제")
+    }
+
+    private func runDelete(_ index: Int) {
+        guard let delete, !deleting else { return }
+        deleting = true
+        Task {
+            let outcome = await delete.perform(index)
+            deleting = false
+            switch outcome {
+            case .deleted: dismiss()
+            case .cancelled: break
+            case .failed: deleteFailed = true
+            }
+        }
     }
 }
 
 private struct MediaPager<Page: View>: UIViewControllerRepresentable {
     let count: Int
     let start: Int
+    let onMove: (Int) -> Void
     let page: (Int) -> Page
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -39,6 +97,7 @@ private struct MediaPager<Page: View>: UIViewControllerRepresentable {
                                          options: [.interPageSpacing: 16])
         pager.view.backgroundColor = UIColor(white: 17 / 255, alpha: 1)   // ZoomingScrollView 와 같은 색
         pager.dataSource = context.coordinator
+        pager.delegate = context.coordinator
         if let first = context.coordinator.host(start) {
             pager.setViewControllers([first], direction: .forward, animated: false)
         }
@@ -50,7 +109,7 @@ private struct MediaPager<Page: View>: UIViewControllerRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, UIPageViewControllerDataSource {
+    final class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
         var parent: MediaPager
 
         init(_ parent: MediaPager) { self.parent = parent }
@@ -71,6 +130,11 @@ private struct MediaPager<Page: View>: UIViewControllerRepresentable {
         func pageViewController(_ pager: UIPageViewController,
                                 viewControllerAfter controller: UIViewController) -> UIViewController? {
             host(controller.view.tag + 1)
+        }
+
+        func pageViewController(_ pager: UIPageViewController, didFinishAnimating finished: Bool,
+                                previousViewControllers: [UIViewController], transitionCompleted completed: Bool) {
+            if completed, let shown = pager.viewControllers?.first { parent.onMove(shown.view.tag) }
         }
     }
 }
@@ -157,10 +221,15 @@ extension MediaPage {
 
     /// 서버의 사진·동영상
     init(server photo: ServerPhoto) {
-        self.init(isVideo: photo.video,
+        self.init(isVideo: photo.video && !photo.isSensitive,
                   images: {
                       AsyncStream { continuation in
                           let task = Task { @MainActor in
+                              if photo.isSensitive {
+                                  if let image = try? await ServerPhotos.blurred(photo.id) { continuation.yield(image) }
+                                  continuation.finish()
+                                  return
+                              }
                               for large in [false, true] {
                                   if let image = try? await ServerPhotos.image(photo.id, large: large) { continuation.yield(image) }
                               }
@@ -259,7 +328,20 @@ struct ServerCell: View {
                         .accessibilityHidden(true)
                 }
             }
-            .task(id: photo.id) { image = try? await ServerPhotos.image(photo.id, large: false) }
+            .overlay {
+                if photo.isSensitive {
+                    Image(systemName: "eye.slash.fill").font(.title3).foregroundStyle(.white).shadow(radius: 3)
+                        .accessibilityHidden(true)
+                }
+            }
+            .accessibilityLabel(photo.isSensitive ? "민감한 사진, 흐리게 표시됨" : (photo.video ? "동영상" : "사진"))
+            .task(id: photo.id) {
+                if photo.isSensitive {
+                    image = try? await ServerPhotos.blurred(photo.id)
+                } else {
+                    image = try? await ServerPhotos.image(photo.id, large: false)
+                }
+            }
     }
 }
 
