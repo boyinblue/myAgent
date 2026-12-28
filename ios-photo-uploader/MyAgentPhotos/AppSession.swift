@@ -49,16 +49,10 @@ final class AppSession: ObservableObject {
     }
 
     func login(username: String, password: String) async throws {
-        guard let routes = AppSettings.shared.apiRoutes, var endpoint = await CleanupAPI.resolveEndpoint(routes) else {
+        guard let routes = AppSettings.shared.apiRoutes else {
             throw LoginError(message: "먼저 QR 코드로 서버에 연결해 주세요.")
         }
-        // 비밀번호는 암호화된 연결로만 보냅니다. 집 주소가 http 면 외부(https) 주소를 씁니다.
-        if endpoint.serverURL.scheme?.lowercased() != "https" {
-            guard let external = routes.externalURL, external.scheme?.lowercased() == "https" else {
-                throw LoginError(message: "비밀번호는 https 주소로만 보냅니다. 서버 설정에 https 주소를 넣어 주세요.")
-            }
-            endpoint = routes.endpoint(external, external: true)
-        }
+        let endpoint = try await Self.loginEndpoint(routes)
         var request = Self.request(endpoint, "api/phone/login", method: "POST")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: ["username": username, "password": password])
@@ -75,6 +69,36 @@ final class AppSession: ObservableObject {
         }
         store(fresh)
         notice = nil
+    }
+
+    /// 비밀번호를 보낼 주소: 암호화된 연결(https)이고 우리 서버가 답하는 곳. 집 주소를 먼저 봅니다.
+    /// 집 주소가 http 로 적혀 있어도 같은 컴퓨터의 https 를 써 봅니다.
+    /// 꺼진 ngrok 주소처럼 다른 서버가 답하는 곳에는 비밀번호를 보내지 않습니다.
+    private static func loginEndpoint(_ routes: APIRoutes) async throws -> APIEndpoint {
+        var candidates: [APIEndpoint] = []
+        if let local = routes.localURL {
+            var parts = URLComponents(url: local, resolvingAgainstBaseURL: false)
+            if parts?.scheme?.lowercased() != "https" {
+                parts?.scheme = "https"
+                parts?.port = nil
+            }
+            if let url = parts?.url { candidates.append(routes.endpoint(url, external: false)) }
+        }
+        if let external = routes.externalURL, external.scheme?.lowercased() == "https" {
+            candidates.append(routes.endpoint(external, external: true))
+        }
+        var outdated = false
+        for endpoint in candidates {
+            var request = Self.request(endpoint, "api/phone/session", method: "GET")
+            request.timeoutInterval = 5
+            guard let (data, response) = try? await URLSession.lanTrust.data(for: request),
+                  (try? JSONSerialization.jsonObject(with: data)) is [String: Any] else { continue }
+            if (response as? HTTPURLResponse)?.statusCode == 401 { return endpoint }   // 로그인 전이면 401 이 정상
+            outdated = true
+        }
+        throw LoginError(message: outdated
+            ? "서버가 로그인 요청을 처리하지 못했습니다. 대시보드가 켜져 있는지 확인해 주세요."
+            : "https 로 서버에 연결하지 못했습니다. ‘QR 연결’로 주소를 새로 받아 주세요.")
     }
 
     func logout() async {
@@ -122,7 +146,6 @@ final class AppSession: ObservableObject {
     private static func message(_ status: Int, _ data: Data) -> String {
         let failure = try? JSONDecoder().decode(Failure.self, from: data)
         switch status {
-        case 404: return "서버가 아직 앱 로그인을 지원하지 않습니다. 서버를 업데이트해 주세요."
         case 429: return "여러 번 틀려 잠시 막혔습니다. 잠시 뒤 다시 시도해 주세요."
         default: return failure?.error ?? "로그인하지 못했습니다 (HTTP \(status))."
         }

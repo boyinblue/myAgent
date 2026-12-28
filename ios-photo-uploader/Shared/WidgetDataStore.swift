@@ -4,7 +4,7 @@ import Foundation
 /// 메인 앱 번들 ID(com.myagent.photos)에 맞춰 `group.com.myagent.photos` 를 씁니다.
 enum WidgetShared {
     static let defaultAppGroup = "group.com.myagent.photos"
-    static let defaultExternalURL = "https://angelia-nonpapistic-interregionally.ngrok-free.dev"
+    static let defaultExternalURL = "https://boyinblue.duckdns.org"
     static let officeWidgetKind = "MyAgentOfficeWidget"
     static let photoWidgetKind = "MyAgentPhotoWidget"
     static let recordWidgetKind = "MyAgentRecordWidget"
