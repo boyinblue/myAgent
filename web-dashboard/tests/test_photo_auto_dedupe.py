@@ -250,32 +250,32 @@ class AutoDedupeTest(base.BurstTestCase):
         h = self.photo("IMG_1860.HEIC", kind="heic", sub="186")
         j = self.photo("IMG_1860.JPG", sub="186")
         self.flip_dhash(j, 3)
-        self.flag(h, note="설명 A")
-        self.flag(j, note="설명 B")
+        self.flag(j, crop_json='{"x": 0.1, "y": 0.1, "w": 0.8, "h": 0.8}')   # 사본에만 자르기 편집 → 충돌
         plan = self.plan()
         self.assertEqual(plan["auto"], [])
-        self.assertTrue(any("설명" in r for c in plan["conflict"] for r in c["reasons"]))
+        self.assertTrue(any("자르기" in r for c in plan["conflict"] for r in c["reasons"]))
         self.assertTrue((self.root / "Pictures/IMG_1860.JPG").exists())
 
         h2 = self.photo("IMG_1861.HEIC", kind="heic", sub="187", tone="contrast")
         j2 = self.photo("IMG_1861.JPG", sub="187", tone="contrast")
         self.flip_dhash(j2, 2)
-        self.flag(j2, rotation=270)                     # 사본에만 보기 회전
+        self.flag(j2, rotation=270)                     # 사본의 보기 회전은 3원칙으로 병합 → 자동 정리
         plan = self.plan()
-        self.assertEqual(plan["auto"], [])
-        self.assertTrue(any("보기 회전" in r for c in plan["conflict"] for r in c["reasons"]))
-        self.assertTrue((self.root / "Pictures/IMG_1861.JPG").exists())
+        self.assertEqual(self.autos(plan), [("heic", h2, j2)])
+        self.assertEqual(auto.apply_plan(self.conn, self.cfg, plan)["moved"], 1)
+        self.assertEqual(self.flags(h2)["rotation"], 270)
+        self.assertFalse((self.root / "Pictures/IMG_1861.JPG").exists())
 
     # ---- 충돌 → 알림 ----
     def test_conflicting_note_skips_auto_and_notifies_admin(self):
         h = self.photo("IMG_1003.HEIC", kind="heic")
         j = self.photo("IMG_1003.JPG")
-        self.flag(h, note="설명 A")
-        self.flag(j, note="설명 B")
+        # 3원칙으로 설명은 병합하므로, 자동 정리를 막는 진짜 충돌(사본에만 자르기 편집)로 알림을 확인합니다
+        self.flag(j, crop_json='{"x": 0.1, "y": 0.1, "w": 0.8, "h": 0.8}')
         plan = self.plan()
         self.assertEqual(plan["auto"], [])
         self.assertEqual(len(plan["conflict"]), 1)
-        self.assertTrue(any("설명" in r for r in plan["conflict"][0]["reasons"]))
+        self.assertTrue(any("자르기" in r for r in plan["conflict"][0]["reasons"]))
         self.assertTrue((self.root / "Pictures/IMG_1003.JPG").exists())   # 절대 자동으로 옮기지 않음
 
         self.assertEqual(auto.record_conflicts(self.conn, plan), 1)
@@ -396,13 +396,15 @@ class AutoDedupeTest(base.BurstTestCase):
         self.tag(a, "여행")
         self.tag(b, "바다")
         plan = self.plan()
-        self.assertEqual(self.autos(plan), [("same", b, a)])
+        # 3원칙: 그림 데이터가 바이트까지 같으면 화질 차이가 없으므로(500B 차이는 같은 화질) 같은 위치에서는 먼저 등록된 a 를 남기고
+        # 설명·태그는 병합합니다.
+        self.assertEqual(self.autos(plan), [("same", a, b)])
         best = self.call("get", "/api/photos/similar?view=same").get_json()["groups"][0]["best_id"]
-        self.assertEqual(best, b)                                # 화면 추천도 같은 사진
+        self.assertEqual(best, a)                                # 화면 추천도 3원칙(같은 화질 → 기존 위치·먼저 등록)
         self.assertEqual(auto.apply_plan(self.conn, self.cfg, plan)["moved"], 1)
-        self.assertEqual(self.tags(b), {"여행", "바다"})
-        self.assertFalse((self.root / "Pictures/a.jpg").exists())
-        self.assertTrue((self.root / "Pictures/b.jpg").exists())
+        self.assertEqual(self.tags(a), {"여행", "바다"})
+        self.assertTrue((self.root / "Pictures/a.jpg").exists())
+        self.assertFalse((self.root / "Pictures/b.jpg").exists())
 
     def test_same_picture_prefers_date_then_named_folder(self):
         dated = self.photo("dated.jpg")
@@ -414,10 +416,12 @@ class AutoDedupeTest(base.BurstTestCase):
         self.assertEqual([d["keep_id"] for d in self.plan()["auto"]], [named])
 
     def test_copy_in_another_named_folder_is_held(self):
+        # 3원칙: 같은 등급(이름 붙인 폴더)이면 결정론적 타이브레이크(더 구체적인 경로 → 이름 → 먼저 등록)로 남길 위치를 고릅니다
         a = self.photo("a.jpg", folder="Pictures/모음/여행")
-        self.twin(a, "b.jpg", extra=b"x", folder="Pictures/모음/가족")
-        self.assertEqual(self.plan()["auto"], [])
-        self.assertIn("폴더에만 있음", self.plan()["conflict"][0]["reasons"][0])
+        b = self.twin(a, "b.jpg", extra=b"x", folder="Pictures/모음/가족")
+        plan = self.plan()
+        self.assertEqual(self.autos(plan), [("same", a, b)])
+        self.assertEqual(plan["conflict"], [])
 
     # ---- 규칙 4: 같은 해상도 재압축 JPG 사본 ----
     def test_recompressed_jpg_keeps_organized_folder_and_cleans_auto_upload_copy(self):
@@ -512,15 +516,46 @@ class AutoDedupeTest(base.BurstTestCase):
         self.assertGreaterEqual(plan["skipped"], 1)
 
     def test_recompressed_jpg_in_different_organized_folders_is_held(self):
+        # 3원칙: 화질 좋은 이미지(A, 큰 용량)를 위치 좋은 폴더(B, 이름 붙인 폴더)로 옮겨 남깁니다 (A≠B)
         a = self.photo("a.jpg", folder="Pictures/18년도/1811", quality=95)
         b = self.photo("b.jpg", folder="Pictures/다낭여행/ComGaTa", quality=75)
         self.pair(a, b, 0)
         plan = self.plan()
-        self.assertEqual(plan["auto"], [])
-        self.assertEqual(len(plan["conflict"]), 1)
-        self.assertEqual(plan["conflict"][0]["kind"], auto.KIND_RECOMP)
-        self.assertIn("서로 다른 정리 폴더", plan["conflict"][0]["reasons"][0])
+        self.assertEqual(plan["conflict"], [])
+        self.assertEqual(self.autos(plan), [("recomp", a, b)])
+        reloc = plan["auto"][0]["relocate"]
+        self.assertEqual((reloc["from_rel"], reloc["to_rel"], reloc["location_id"]),
+                         ("Pictures/18년도/1811/a.jpg", "Pictures/다낭여행/ComGaTa/b.jpg", b))
+        self.assertEqual(plan["auto"][0]["keep_rel_final"], "Pictures/다낭여행/ComGaTa/b.jpg")
+        res = auto.apply_plan(self.conn, self.cfg, plan)
+        self.assertEqual(res["moved"], 1)
+        self.assertEqual(len(res["relocated"]), 1)
+        # 위치(B)에는 없어지지 않고 화질 좋은 A 의 이미지 내용이 옮겨져 남습니다
+        moved_path = self.root / "Pictures/다낭여행/ComGaTa/b.jpg"
+        self.assertTrue(moved_path.exists())
+        self.assertFalse((self.root / "Pictures/18년도/1811/a.jpg").exists())
+        self.assertEqual(pix.sha256_file(moved_path), self.conn.execute(
+            "SELECT sha256 FROM photos WHERE id = ?", (a,)).fetchone()[0])
+        frow = self.conn.execute("SELECT rel_path, size_bytes FROM photo_files WHERE photo_id = ? AND missing = 0", (a,)).fetchone()
+        self.assertEqual(frow["rel_path"], "Pictures/다낭여행/ComGaTa/b.jpg")
+        self.assertEqual(frow["size_bytes"], moved_path.stat().st_size)
+        # B 의 옛 파일은 휴지통에 복원 가능하게 백업됨
+        tr = self.trash_rows()
+        self.assertEqual((tr[0]["photo_id"], tr[0]["rel_path"], tr[0]["kept_photo_id"], tr[0]["kept_rel_path"]),
+                         (b, "Pictures/다낭여행/ComGaTa/b.jpg", a, "Pictures/다낭여행/ComGaTa/b.jpg"))
+        self.assertTrue((self.root / tr[0]["trash_rel_path"]).exists())
+        relocs = [dict(r) for r in self.conn.execute("SELECT * FROM photo_relocations")]
+        self.assertEqual(len(relocs), 1)
+        self.assertEqual((relocs[0]["from_rel"], relocs[0]["to_rel"], relocs[0]["drop_photo_id"]),
+                         ("Pictures/18년도/1811/a.jpg", "Pictures/다낭여행/ComGaTa/b.jpg", b))
+        # 묶음을 되돌리면 A 는 원래 자리로, B 파일은 원래 자리로 복원됩니다
+        restored = pix.restore_batch(self.conn, self.cfg, tr[0]["batch"])
+        self.assertEqual(restored["restored"], 1)
+        self.assertTrue((self.root / "Pictures/18년도/1811/a.jpg").exists())
         self.assertTrue((self.root / "Pictures/다낭여행/ComGaTa/b.jpg").exists())
+        self.assertEqual(self.rel(a), "Pictures/18년도/1811/a.jpg")
+        self.assertEqual(self.conn.execute("SELECT rel_path FROM photo_files WHERE photo_id = ? AND missing = 0", (b,)).fetchone()[0],
+                         "Pictures/다낭여행/ComGaTa/b.jpg")
 
     def test_recompressed_jpg_copy_with_view_rotation_is_held(self):
         keep = self.photo("a.jpg", folder="Pictures/19년도/1912", quality=95)
@@ -528,28 +563,43 @@ class AutoDedupeTest(base.BurstTestCase):
         self.flag(drop, rotation=270)
         self.pair(keep, drop, 0)
         plan = self.plan()
-        self.assertEqual(plan["auto"], [])
-        self.assertTrue(any("보기 회전" in r for c in plan["conflict"] for r in c["reasons"]))
-        self.assertTrue((self.root / "Pictures/자동 올리기/b.jpg").exists())
+        self.assertEqual(self.autos(plan), [("recomp", keep, drop)])   # 보기 회전은 3원칙으로 병합
+        self.assertEqual(auto.apply_plan(self.conn, self.cfg, plan)["moved"], 1)
+        self.assertEqual(self.flags(keep)["rotation"], 270)
+        self.assertFalse((self.root / "Pictures/자동 올리기/b.jpg").exists())
 
     def test_recompressed_jpg_pair_keeps_existing_conflict_safeguards(self):
         keep = self.photo("a.jpg", folder="Pictures/19년도/1912", quality=95)
         drop = self.photo("b.jpg", folder="Pictures/자동 올리기", quality=75)
         self.flag(keep, note="A 설명")
         self.flag(drop, note="B 설명")
+        self.flag(drop, crop_json='{"x": 0.1, "y": 0.1, "w": 0.8, "h": 0.8}')   # 자르기 편집은 병합할 수 없음
         self.pair(keep, drop, 0)
         plan = self.plan()
         self.assertEqual(plan["auto"], [])
-        self.assertTrue(any("설명" in r for c in plan["conflict"] for r in c["reasons"]))
+        self.assertTrue(any("자르기" in r for c in plan["conflict"] for r in c["reasons"]))
 
     def test_recompressed_jpg_with_smaller_organized_copy_is_held(self):
-        keep = self.photo("a.jpg", folder="Pictures/19년도/1912", quality=75)      # 정리 폴더 쪽이 더 작음
+        # 화질 좋은 이미지(A, 자동 올리기의 큰 용량)를 위치 좋은 폴더(B, 정리 폴더)로 옮겨 남깁니다 (A≠B)
+        organized = self.photo("a.jpg", folder="Pictures/19년도/1912", quality=75)
         bigger = self.photo("b.jpg", folder="Pictures/자동 올리기", quality=95)
-        self.pair(keep, bigger, 0)
+        self.pair(organized, bigger, 0)
         plan = self.plan()
-        self.assertEqual(plan["auto"], [])
-        self.assertTrue(any("정리 폴더 사본이 자동 올리기 사본보다 작아" in r
-                            for c in plan["conflict"] for r in c["reasons"]))
+        self.assertEqual(plan["conflict"], [])
+        self.assertEqual(self.autos(plan), [("recomp", bigger, organized)])
+        reloc = plan["auto"][0]["relocate"]
+        self.assertEqual((reloc["from_rel"], reloc["to_rel"]),
+                         ("Pictures/자동 올리기/b.jpg", "Pictures/19년도/1912/a.jpg"))
+        res = auto.apply_plan(self.conn, self.cfg, plan)
+        self.assertEqual((res["moved"], len(res["relocated"])), (1, 1))
+        moved_path = self.root / "Pictures/19년도/1912/a.jpg"
+        self.assertTrue(moved_path.exists())
+        self.assertFalse((self.root / "Pictures/자동 올리기/b.jpg").exists())
+        self.assertEqual(pix.sha256_file(moved_path), self.conn.execute(
+            "SELECT sha256 FROM photos WHERE id = ?", (bigger,)).fetchone()[0])
+        # 남길 사진(bigger)의 DB 내용(sha·용량·해상도)은 그대로, 파일 경로만 위치 폴더로 바뀜
+        row = self.conn.execute("SELECT rel_path FROM photo_files WHERE photo_id = ? AND missing = 0", (bigger,)).fetchone()
+        self.assertEqual(row[0], "Pictures/19년도/1912/a.jpg")
 
     def test_recompressed_jpg_copy_with_extra_tail_is_held(self):
         keep = self.photo("a.jpg", folder="Pictures/19년도/1912", quality=95)
@@ -566,22 +616,22 @@ class AutoDedupeTest(base.BurstTestCase):
         self.twin(liked, "dated.jpg", extra=b"x")
         self.flag(liked, liked=1)
         plan = self.plan()
-        self.assertEqual(plan["auto"], [])
-        self.assertIn("촬영 시각이 사본에만 있음", plan["conflict"][0]["reasons"])
+        # 3원칙: 사본에만 있는 촬영 시각은 충돌이 아니라 남길 사진의 빈 칸으로 채웁니다
+        self.assertEqual(self.autos(plan), [("same", liked, 2)])
+        self.assertEqual(plan["conflict"], [])
+        self.assertEqual(auto.apply_plan(self.conn, self.cfg, plan)["moved"], 1)
+        self.assertEqual(self.conn.execute("SELECT taken_at FROM photos WHERE id = ?", (liked,)).fetchone()[0], T)
 
     def test_sensitive_twins_are_cleaned_only_when_flags_match(self):
         a = self.photo("a.jpg")
         b = self.twin(a, "b.jpg", extra=b"x" * 50)
-        self.flag(a, sensitive=1)
+        self.flag(b, sensitive=1)     # 한쪽만 민감이어도 병합(OR)으로 남길 사진도 민감이 됨 — 안전한 쪽으로
         plan = self.plan()
-        self.assertEqual(plan["auto"], [])
-        self.assertIn("민감 지정이 서로 다름", plan["conflict"][0]["reasons"])
-        self.assertEqual(auto.record_conflicts(self.conn, plan), 0)    # 민감 사진은 알림으로 남기지 않음
-        self.flag(b, sensitive=1)
-        plan = self.plan()
-        self.assertEqual(self.autos(plan), [("same", b, a)])
+        self.assertEqual(self.autos(plan), [("same", a, b)])
+        self.assertEqual(plan["conflict"], [])
+        self.assertEqual(auto.record_conflicts(self.conn, plan), 0)
         self.assertEqual(auto.apply_plan(self.conn, self.cfg, plan)["moved"], 1)
-        self.assertEqual(self.flags(b)["sensitive"], 1)
+        self.assertEqual(self.flags(a)["sensitive"], 1)
         self.assertNotIn("a.jpg", self.conn.execute("SELECT target FROM photo_auto_log").fetchone()[0])
 
     def test_twins_with_a_smaller_copy_and_with_heic(self):
@@ -589,7 +639,7 @@ class AutoDedupeTest(base.BurstTestCase):
         b = self.twin(a, "b.jpg", extra=b"x" * 50)
         small = self.photo("s.jpg", size=(480, 360), taken=None)
         self.pair(a, small, 0)
-        self.assertEqual(sorted(self.autos(self.plan())), [("original", b, small), ("same", b, a)])
+        self.assertEqual(sorted(self.autos(self.plan())), [("original", a, small), ("same", a, b)])
         self.conn.execute("DELETE FROM photo_similar_pairs")
         j = self.photo("IMG_9.JPG", tone="contrast", sub="9")
         j2 = self.twin(j, "IMG_9 (1).JPG", extra=b"x" * 50)
@@ -606,11 +656,11 @@ class AutoDedupeTest(base.BurstTestCase):
         allowed = {h, j}
         self.compare_heic_pairs()
         self.assertEqual(len(photo_diff.same_candidates(self.conn, allowed)), 1)   # 그림 같음 → 보임
-        self.flag(j, rotation=270)                                                 # JPG 에만 보기 회전 → 확인 필요
+        self.flag(j, crop_json='{"x": 0.1, "y": 0.1, "w": 0.8, "h": 0.8}')      # JPG 에만 자르기 편집 → 확인 필요
         self.assertEqual(photo_diff.same_candidates(self.conn, allowed), [])   # 같은 쌍을 '그림 같음'으로 추천하지 않음
         plan = self.plan()
         self.assertEqual(plan["auto"], [])
-        self.assertTrue(any("보기 회전" in r for c in plan["conflict"] for r in c["reasons"]))
+        self.assertTrue(any("자르기" in r for c in plan["conflict"] for r in c["reasons"]))
 
     def test_cleanup_similar_on_heic_pair_carries_over_and_checks_hash(self):
         h = self.photo("IMG_1600.HEIC", kind="heic")
@@ -696,14 +746,10 @@ class AutoDedupeTest(base.BurstTestCase):
         return row
 
     def test_rotated_heic_copy_with_matching_display_is_cleaned(self):
-        """같은 화소 수 HEIF 끼리, 돌리면 픽셀까지 같고 화면 방향(보기 회전 포함)도 같으면 사본을 정리합니다 (2024-10-26 IMG_0708)."""
+        """같은 화소 수 HEIF 끼리, 돌리면 픽셀까지 같은 사본은 3원칙의 회전 병합으로 정리합니다 (2024-10-26 IMG_0708)."""
         keep = self.photo("IMG_0708.HEIC", kind="heic", folder="Pictures/24년도/202410")
         drop = self.photo("P_0708.HEIC", kind="heic", folder="Pictures/자동 올리기", rotate=90)
         self.pair(keep, drop, 0)
-        plan = self.plan()                       # 1차: 픽셀 비교만 채워짐 — 보기 회전이 없으면 화면 방향이 달라 자동 아님
-        self.assertEqual(plan["auto"], [])
-        self.assertTrue(any(c.get("kind") == auto.KIND_RESIZED for c in plan["conflict"]))
-        self._match_display_rotation(keep, drop)
         plan = self.plan()
         self.assertEqual(self.autos(plan), [("rotated", keep, drop)])
         self.assertEqual(plan["auto"][0]["kind"], auto.KIND_ROTATED)
@@ -712,16 +758,20 @@ class AutoDedupeTest(base.BurstTestCase):
         self.assertEqual(res["moved"], 1)
         self.assertTrue((self.root / "Pictures/24년도/202410/IMG_0708.HEIC").exists())
         self.assertFalse((self.root / "Pictures/자동 올리기/P_0708.HEIC").exists())
+        self.assertNotEqual(self.flags(keep).get("rotation", 0), 0)   # 사본의 화면 방향에 맞춰 보기 회전을 병합
         self.assertEqual(self.plan()["auto"], [])
 
     def test_rotated_copy_without_matching_display_rotation_is_held(self):
         keep = self.photo("IMG_0710.HEIC", kind="heic", folder="Pictures/24년도/202410")
         drop = self.photo("P_0710.HEIC", kind="heic", folder="Pictures/자동 올리기", rotate=90)
         self.pair(keep, drop, 0)
-        plan = self.plan()                       # 보기 회전 없음 → 옆으로 누운 사진이 남게 되므로 보류
-        self.assertEqual(plan["auto"], [])
-        self.assertTrue(any(c.get("kind") == auto.KIND_RESIZED and any("방향" in r for r in c["reasons"])
-                            for c in plan["conflict"]))
+        plan = self.plan()
+        # 보기 회전이 없어도 그림 방향차(turn)로 남길 사진의 보기 회전을 정해 화면 방향을 맞춥니다 (방향 정보 보완 병합)
+        self.assertEqual(self.autos(plan), [("rotated", keep, drop)])
+        self.assertEqual(plan["conflict"], [])
+        self.assertEqual(auto.apply_plan(self.conn, self.cfg, plan)["moved"], 1)
+        self.assertIn(self.flags(keep).get("rotation", 0), (90, 270))
+        self.assertFalse((self.root / "Pictures/자동 올리기/P_0710.HEIC").exists())
 
     def test_rotated_copy_keeps_conflict_safeguards(self):
         keep = self.photo("IMG_0711.HEIC", kind="heic", folder="Pictures/24년도/202410")
@@ -735,6 +785,81 @@ class AutoDedupeTest(base.BurstTestCase):
         self.assertTrue(any(c.get("kind") == auto.KIND_ROTATED and any("자르기" in r for r in c["reasons"])
                             for c in plan["conflict"]))
         self.assertTrue((self.root / "Pictures/자동 올리기/P_0711.HEIC").exists())
+
+    # ---- 3원칙(2026-12-28): 화질 · 위치 · 병합, 이미지 A ≠ 위치 B ----
+    def test_heic_in_auto_upload_relocates_into_named_jpg_folder(self):
+        h = self.photo("IMG_2001.HEIC", kind="heic", folder="Pictures/자동 올리기")
+        j = self.photo("IMG_2001.JPG", folder="Pictures/제주여행")
+        plan = self.plan()
+        self.assertEqual(plan["conflict"], [])
+        self.assertEqual(self.autos(plan), [("heic", h, j)])
+        reloc = plan["auto"][0]["relocate"]
+        self.assertEqual(reloc["from_rel"], "Pictures/자동 올리기/IMG_2001.HEIC")
+        # 확장자가 다르면(HEIC↔JPG) 위치 폴더에 HEIC 이름 그대로 들어갑니다
+        self.assertEqual(reloc["to_rel"], "Pictures/제주여행/IMG_2001.HEIC")
+        res = auto.apply_plan(self.conn, self.cfg, plan)
+        self.assertEqual((res["moved"], len(res["relocated"])), (1, 1))
+        self.assertTrue((self.root / "Pictures/제주여행/IMG_2001.HEIC").exists())
+        self.assertFalse((self.root / "Pictures/자동 올리기/IMG_2001.HEIC").exists())
+        self.assertFalse((self.root / "Pictures/제주여행/IMG_2001.JPG").exists())
+        self.assertEqual(self.rel(h), "Pictures/제주여행/IMG_2001.HEIC")
+        tr = self.trash_rows()
+        self.assertEqual((tr[0]["photo_id"], tr[0]["kept_photo_id"], tr[0]["kept_rel_path"]),
+                         (j, h, "Pictures/제주여행/IMG_2001.HEIC"))
+        # 휴지통 복원 시 HEIC 도 원래 자리로 돌아갑니다
+        pix.restore_batch(self.conn, self.cfg, tr[0]["batch"])
+        self.assertTrue((self.root / "Pictures/자동 올리기/IMG_2001.HEIC").exists())
+        self.assertTrue((self.root / "Pictures/제주여행/IMG_2001.JPG").exists())
+
+    def test_metadata_merge_rotation_gps_note_title_tags_and_counts(self):
+        h = self.photo("IMG_2002.HEIC", kind="heic", folder="Pictures/19년도/1912")
+        j = self.photo("IMG_2002.JPG", folder="Pictures/자동 올리기")
+        self.flag(h, note="기존 메모", user_title="제목 A", view_count=1, click_count=0)
+        self.flag(j, note="새 메모", user_title="제목 B", liked=1, rotation=270, view_count=3, click_count=2)
+        self.tag(h, "가족")
+        self.tag(j, " 여행".strip())
+        self.conn.execute("INSERT INTO photo_tags (sha256, tag, source) VALUES (?, '바다', 'ai')",
+                          (self.conn.execute("SELECT sha256 FROM photos WHERE id = ?", (j,)).fetchone()[0],))
+        self.conn.execute("UPDATE photos SET gps_latitude = 37.5, gps_longitude = 127.0, gps_altitude = 12.0 WHERE id = ?", (j,))
+        self.conn.commit()
+        plan = self.plan()
+        self.assertEqual(self.autos(plan), [("heic", h, j)])
+        self.assertEqual(auto.apply_plan(self.conn, self.cfg, plan)["moved"], 1)
+        fh = self.flags(h)
+        self.assertEqual(fh["note"], "기존 메모\n새 메모")               # 설명은 둘 다 남김
+        self.assertEqual(fh["user_title"], "제목 A / 제목 B")            # 제목도 합침
+        self.assertEqual((fh["liked"], fh["rotation"], fh["view_count"], fh["click_count"]), (1, 270, 4, 2))
+        self.assertEqual(self.tags(h), {"가족", "여행", "바다"})          # user·ai 태그 모두 병합
+        self.assertEqual(self.conn.execute("SELECT gps_latitude, gps_longitude FROM photos WHERE id = ?", (h,)).fetchone()[:],
+                         (37.5, 127.0))                                    # 빈 GPS 채움
+
+    def test_rotated_original_in_date_folder_keeps_original_and_cleans_auto_copy(self):
+        # 2021-10-14 3쌍과 같은 모양: 날짜 폴더의 큰 원본(JPEG) vs 자동 올리기의 작은 회전 사본
+        keep = self.photo("orig.jpg", folder="Pictures/21년도/202110", quality=95)
+        drop = self.photo("copy.jpg", folder="Pictures/자동 올리기", quality=75, rotate=90)
+        self.pair(keep, drop, 0)
+        plan = self.plan()
+        self.assertEqual(self.autos(plan), [("rotated", keep, drop)])
+        reloc = plan["auto"][0]["relocate"]
+        self.assertIsNone(reloc)   # 화질(큰 원본)도 위치(날짜 폴더)도 원본이 앞서 이동이 필요 없음
+        self.assertEqual(plan["conflict"], [])
+        self.assertEqual(auto.apply_plan(self.conn, self.cfg, plan)["moved"], 1)
+        self.assertTrue((self.root / "Pictures/21년도/202110/orig.jpg").exists())
+        self.assertFalse((self.root / "Pictures/자동 올리기/copy.jpg").exists())
+
+    def test_cleanup_similar_relocates_best_image_into_best_location_and_merges(self):
+        a = self.photo("a.jpg", folder="Pictures/18년도/1811", quality=95)
+        b = self.photo("b.jpg", folder="Pictures/다낭여행/ComGaTa", quality=75)
+        self.pair(a, b, 0)
+        self.flag(b, note="다낭에서")
+        self.call("post", "/api/photos/similar/compare", json={"same": True})
+        res = self.call("post", "/api/photos/cleanup/similar", json={"keep_id": a, "remove_ids": [b]}).get_json()
+        self.assertEqual((res["moved"], res["skipped"]), (1, []))
+        self.assertEqual(res["relocated"], {"from": "Pictures/18년도/1811/a.jpg", "to": "Pictures/다낭여행/ComGaTa/b.jpg"})
+        self.assertTrue((self.root / "Pictures/다낭여행/ComGaTa/b.jpg").exists())
+        self.assertFalse((self.root / "Pictures/18년도/1811/a.jpg").exists())
+        self.assertEqual(self.rel(a), "Pictures/다낭여행/ComGaTa/b.jpg")
+        self.assertEqual(self.flags(a)["note"], "다낭에서")
 
     # ---- DB 잠김(database is locked) 대비 ----
     def test_apply_ensures_busy_timeout_for_db_lock(self):

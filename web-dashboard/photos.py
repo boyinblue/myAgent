@@ -35,6 +35,7 @@ from urllib.parse import quote, urlparse
 from flask import Blueprint, Response, has_request_context, jsonify, make_response, request, send_file, session, stream_with_context
 
 import photo_ai
+import photo_auto_dedupe
 import photo_burst
 import photo_diff
 import photo_faces as pf
@@ -3903,6 +3904,19 @@ def api_cleanup_similar():
                             heic_map[g["heic"]["id"]] = (j, g["heic"])
         heic_remove = [i for i in remove_ids if i in heic_map]
         other_remove = [i for i in remove_ids if i not in heic_map]
+        # 3원칙(2026-12-28): 지울 사진이 모두 '같은 그림 사본'이면
+        #  화질 좋은 이미지(A)를 위치 좋은 폴더(B)로 옮겨 남기고, 메타데이터는 남길 사진으로 병합합니다.
+        loaded = photo_auto_dedupe.load_photos(conn, all_ids)
+        checks = photo_diff.load_checks(conn)
+        dup_ids = {pid for pid in remove_ids
+                   if pid in heic_map or (keep_id in loaded and pid in loaded
+                                           and photo_diff.compare(checks, loaded[keep_id], loaded[pid])[0] in ("same", "resized"))}
+        reloc, reloc_why = None, None
+        if len(dup_ids) == len(remove_ids) and keep_id in loaded:
+            reloc, reloc_why = photo_auto_dedupe.plan_relocation(conn, keep_id, all_ids, loaded)
+            if reloc_why:
+                return jsonify({"error": f"화질 좋은 이미지를 남길 폴더로 옮길 수 없어 정리하지 않았습니다: {reloc_why}"}), 409
+        final_keep_rel = reloc["to_rel"] if reloc else keep_rel
         moved, skipped, batches = 0, [], []
         if heic_remove:
             source = _source_path(conn, cfg, keep_id)
@@ -3919,7 +3933,7 @@ def api_cleanup_similar():
             file_ids = [r[0] for r in conn.execute(
                 f"SELECT id FROM photo_files WHERE missing = 0 AND photo_id IN ({','.join('?' * len(heic_remove))})",
                 heic_remove)]
-            kept = {pid: (keep_id, keep_rel) for pid in heic_remove}
+            kept = {pid: (keep_id, final_keep_rel) for pid in heic_remove}
             batch = pix.new_batch("heic")
             res = pix.trash_files(conn, cfg, file_ids, "heic", batch, kept)
             moved, skipped, batches = moved + res["moved"], skipped + res["skipped"], batches + [batch]
@@ -3927,7 +3941,11 @@ def api_cleanup_similar():
 
             def carry():
                 for pid in done_ids:
-                    heic_pairs.carry_over(conn, *heic_map[pid], actor="관리자")
+                    if pid in loaded and keep_id in loaded:
+                        photo_auto_dedupe.carry_over(conn, keep_id, loaded[keep_id]["sha256"], pid,
+                                                    loaded[pid]["sha256"], actor="관리자")
+                    else:
+                        heic_pairs.carry_over(conn, *heic_map[pid], actor="관리자")
 
             if done_ids:
                 pix.with_db_retry(conn, carry, immediate=True, commit=True)
@@ -3935,13 +3953,40 @@ def api_cleanup_similar():
             file_ids = [r[0] for r in conn.execute(
                 f"SELECT id FROM photo_files WHERE missing = 0 AND photo_id IN ({','.join('?' * len(other_remove))})",
                 other_remove)]
-            kept = {pid: (keep_id, keep_rel) for pid in other_remove}
+            kept = {pid: (keep_id, final_keep_rel) for pid in other_remove}
             batch = pix.new_batch("similar")
             res = pix.trash_files(conn, cfg, file_ids, "similar", batch, kept)
             moved, skipped, batches = moved + res["moved"], skipped + res["skipped"], batches + [batch]
+            done_other = [r[0] for r in conn.execute("SELECT DISTINCT photo_id FROM photo_trash WHERE batch = ?", (batch,))]
+            carry_ids = [pid for pid in done_other if pid in dup_ids and keep_id in loaded and pid in loaded]
+            if carry_ids:
+                def carry_other():
+                    for pid in carry_ids:
+                        photo_auto_dedupe.carry_over(conn, keep_id, loaded[keep_id]["sha256"], pid,
+                                                    loaded[pid]["sha256"], actor="관리자")
+
+                pix.with_db_retry(conn, carry_other, immediate=True, commit=True)
+        relocated = None
+        if reloc:
+            loc_id = reloc.get("location_id")
+            trow = conn.execute("SELECT batch FROM photo_trash WHERE photo_id = ? AND restored_at IS NULL "
+                                "ORDER BY id DESC LIMIT 1", (loc_id,)).fetchone()
+            try:
+                pix.relocate_file(
+                    conn, cfg, reloc["keep_file_id"], reloc["to_rel"], actor="관리자",
+                    batch=trow["batch"] if trow else (batches[-1] if batches else None),
+                    keep_photo_id=keep_id, keep_sha256=loaded[keep_id]["sha256"],
+                    drop_photo_id=loc_id, drop_sha256=(loaded.get(loc_id) or {}).get("sha256"),
+                    detail=f"이미지 위치 이동: {reloc['from_rel']} → {reloc['to_rel']} (위치 좋은 폴더로)")
+                relocated = {"from": reloc["from_rel"], "to": reloc["to_rel"]}
+            except ValueError as exc:
+                skipped.append((reloc["from_rel"], f"이미지 위치 이동을 하지 못했습니다: {exc}"))
         _invalidate_caches()
-        return jsonify({"success": True, "batch": batches[-1] if batches else None, "batches": batches,
-                        "moved": moved, "skipped": [{"path": p, "reason": r} for p, r in skipped]})
+        out = {"success": True, "batch": batches[-1] if batches else None, "batches": batches,
+               "moved": moved, "skipped": [{"path": p, "reason": r} for p, r in skipped]}
+        if relocated:
+            out["relocated"] = relocated
+        return jsonify(out)
     finally:
         conn.close()
 
@@ -3988,12 +4033,32 @@ def api_cleanup_heic_pairs():
                     intact[heic["id"]] = False
         ready = [i for i in ids if intact[pairs[i][0]["id"]]]
         broken += [(pairs[i][1]["paths"][0], "남길 HEIC 원본을 확인할 수 없음") for i in ids if i not in ready]
-        batch, res, purged = None, {"moved": 0, "skipped": []}, {"purged": 0, "bytes": 0}
+        # 3원칙(2026-12-28): JPG 가 이름 붙은 폴더(=더 좋은 위치)에 있으면 HEIC 원본을 그 폴더로 옮겨 남깁니다
+        loaded = photo_auto_dedupe.load_photos(conn, [i for i in ready] + [pairs[i][0]["id"] for i in ready])
+        moved_heic = {}
+        for i in ready:
+            moved_heic.setdefault(pairs[i][0]["id"], []).append(i)
+        reloc_plan = {}
+        for hid, jids in list(moved_heic.items()):
+            reloc, why = photo_auto_dedupe.plan_relocation(conn, hid, [hid, *jids], loaded)
+            if why:
+                for jid in jids:
+                    broken.append((pairs[jid][1]["paths"][0] if pairs[jid][1].get("paths") else str(jid),
+                                   f"화질 좋은 이미지를 남길 폴더로 옮길 수 없음: {why}"))
+                moved_heic.pop(hid)
+            else:
+                reloc_plan[hid] = reloc
+        ready = [i for jids in moved_heic.values() for i in jids]
+        batch, res, purged, relocated = None, {"moved": 0, "skipped": []}, {"purged": 0, "bytes": 0}, []
         if ready:
             marks = ",".join("?" * len(ready))
             file_ids = [r[0] for r in conn.execute(
                 f"SELECT id FROM photo_files WHERE missing = 0 AND photo_id IN ({marks})", ready)]
-            kept = {i: (pairs[i][0]["id"], pairs[i][0]["paths"][0]) for i in ready}
+            kept = {}
+            for i in ready:
+                hid = pairs[i][0]["id"]
+                reloc = reloc_plan.get(hid)
+                kept[i] = (hid, reloc["to_rel"] if reloc else pairs[i][0]["paths"][0])
             # 완전 삭제가 같은 초에 버린 다른 묶음까지 지우지 않도록 묶음 이름을 따로 짓습니다
             batch = f"{pix.new_batch('heic-direct')}-{uuid.uuid4().hex[:8]}" if permanent else pix.new_batch("heic")
             res = pix.trash_files(conn, cfg, file_ids, "heic", batch, kept)
@@ -4001,17 +4066,39 @@ def api_cleanup_heic_pairs():
 
             def carry():
                 for i in moved:
-                    heic_pairs.carry_over(conn, *pairs[i], actor="관리자")
+                    hid = pairs[i][0]["id"]
+                    if hid in loaded and i in loaded:
+                        photo_auto_dedupe.carry_over(conn, hid, loaded[hid]["sha256"], i, loaded[i]["sha256"],
+                                                    actor="관리자")
+                    else:
+                        heic_pairs.carry_over(conn, *pairs[i], actor="관리자")
 
             pix.with_db_retry(conn, carry, immediate=True, commit=True)
+            for hid, jids in moved_heic.items():
+                reloc = reloc_plan.get(hid)
+                if not reloc or not any(j in moved for j in jids):
+                    continue
+                loc_id = reloc.get("location_id")
+                try:
+                    pix.relocate_file(
+                        conn, cfg, reloc["keep_file_id"], reloc["to_rel"], actor="관리자", batch=batch,
+                        keep_photo_id=hid, keep_sha256=loaded[hid]["sha256"], drop_photo_id=loc_id,
+                        drop_sha256=(loaded.get(loc_id) or {}).get("sha256"),
+                        detail=f"이미지 위치 이동: {reloc['from_rel']} → {reloc['to_rel']} (위치 좋은 폴더로)")
+                    relocated.append({"from": reloc["from_rel"], "to": reloc["to_rel"]})
+                except ValueError as exc:
+                    broken.append((reloc["from_rel"], f"이미지 위치 이동을 하지 못했습니다: {exc}"))
             if permanent and res["moved"]:   # 정보를 HEIC 로 옮긴 다음에만 지웁니다
                 purged = pix.purge_trash(conn, cfg, ids=[r[0] for r in conn.execute(
                     "SELECT id FROM photo_trash WHERE batch = ?", (batch,))])
         _invalidate_caches()
-        return jsonify({"success": True, "batch": batch, "moved": res["moved"],
-                        "skipped": [{"path": p, "reason": r} for p, r in broken + res["skipped"]],
-                        **({"permanent": True, "purged": purged["purged"], "bytes": purged["bytes"],
-                            "left_in_trash": res["moved"] - purged["purged"]} if permanent else {})})
+        out = {"success": True, "batch": batch, "moved": res["moved"],
+               "skipped": [{"path": p, "reason": r} for p, r in broken + res["skipped"]],
+               **({"permanent": True, "purged": purged["purged"], "bytes": purged["bytes"],
+                   "left_in_trash": res["moved"] - purged["purged"]} if permanent else {})}
+        if relocated:
+            out["relocated"] = relocated
+        return jsonify(out)
     finally:
         conn.close()
 

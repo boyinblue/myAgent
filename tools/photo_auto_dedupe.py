@@ -55,6 +55,7 @@ DB 잠김(database is locked) 대비:
 import argparse
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -336,15 +337,30 @@ def jpeg_info(path):
 
 
 def _same_conflicts(keep, drop):
-    """규칙 3·4 에서만 더 보는 충돌 — 남길 사진에 없는 촬영 정보가 정리할 사본에 있으면 멈춥니다."""
-    why = []
-    if (keep.get("orientation") or 1) != (drop.get("orientation") or 1):
-        why.append("사진 방향 정보가 다름")
-    if drop.get("taken_at") and not keep.get("taken_at"):
-        why.append("촬영 시각이 사본에만 있음")
-    if drop.get("gps_latitude") is not None and keep.get("gps_latitude") is None:
-        why.append("위치 정보가 사본에만 있음")
-    return why
+    """규칙 3·4 에서만 더 보는 충돌 — 3원칙(회전·촬영 시각·GPS 병합)으로 모두 풀려 지금은 추가 충돌이 없습니다.
+    (저장된 EXIF 방향이 다르면 그림 방향차(turn)로 남길 사진의 보기 회전을 병합하고,
+     촬영 시각·GPS 가 사본에만 있는 것은 carry_over 가 남길 사진의 빈 칸으로 채웁니다.)"""
+    return []
+
+
+def pair_turn_for(conn, keep, drop):
+    """(turn, keep_is_first) — photo_pair_checks 의 그림 방향차. 비교 결과가 없으면 방향 정보가 같을 때만 0."""
+    first, second = photo_diff.pair_order({"format": keep.get("format"), "sha256": keep["sha256"]},
+                                          {"format": drop.get("format"), "sha256": drop["sha256"]})
+    keep_is_first = first["sha256"] == keep["sha256"]
+    row = conn.execute("SELECT turn, diff, error, version FROM photo_pair_checks WHERE heic_sha256 = ? AND jpg_sha256 = ?",
+                       (first["sha256"], second["sha256"])).fetchone()
+    if row is not None and row["version"] == heic.CHECK_VERSION and not row["error"] and row["diff"] is not None:
+        return int(row["turn"] or 0) % 360, keep_is_first
+    if _shape(keep) == _shape(drop) and (keep.get("orientation") or 1) == (drop.get("orientation") or 1):
+        return 0, keep_is_first
+    return None, keep_is_first
+
+
+def rotation_merge_plan(conn, keep, drop):
+    """남길 사진의 보기 회전을 사본의 화면 방향에 맞게 병합한 결과 (새 회전 또는 None, 이유)."""
+    turn, keep_is_first = pair_turn_for(conn, keep, drop)
+    return photo_diff.merged_rotation(keep.get("rotation"), drop.get("rotation"), turn, keep_is_first)
 
 
 def _check_row(checks, a, b):
@@ -383,87 +399,100 @@ def _recomp_eligible(a, b):
     return (a.get("taken_at") or "")[:19] == (b.get("taken_at") or "")[:19]
 
 
-def _rotated_eligible(a, b, row):
-    """규칙 5 대상 — 같은 형식·같은 화소 수의 두 사진이 90°/180°/270° 돌린 그림까지 같고(평균·칸 한계 안),
-    촬영 시각이 같으며, 보기 회전까지 반영한 화면 방향이 같은 짝.
-    (화면 방향 = EXIF 방향을 편 그림에 보기 회전(시계 방향 rotation°)을 더한 것.
-     row["turn"] 은 EXIF 보정 그림을 turn°(반시계) 돌리면 같아진다는 뜻이라, 쪽 순서는 pair_order 와 같게 봅니다.)"""
+def _rotated_merge_ok(keeper, drop, row, *, same_size=True):
+    """회전만 다른 사본 — 픽셀 차이 한계 안이고, 보기 회전까지 반영한 화면 방향을 병합할 수 있으면 True.
+    keep(남길 이미지)의 보기 회전을 drop(버려지는 사본)의 화면 방향에 맞게 photo_diff.merged_rotation 이 정합니다."""
     if not row or row["diff"] is None or not row["turn"]:
         return False
-    if a.get("format") != b.get("format"):
+    lim = (HEIC_MAX_DIFF, HEIC_MAX_LOCAL) if same_size else (RESIZE_MAX_DIFF, RESIZE_MAX_LOCAL)
+    if row["diff"] > lim[0] or row["local_diff"] > lim[1]:
         return False
-    if row["diff"] > HEIC_MAX_DIFF or row["local_diff"] > HEIC_MAX_LOCAL:
+    if not (_full_time(keeper) and _full_time(drop)):
+        return False
+    if (keeper.get("taken_at") or "")[:19] != (drop.get("taken_at") or "")[:19]:
+        return False
+    first, _second = photo_diff.pair_order(keeper, drop)
+    keep_is_first = first.get("sha256") == keeper.get("sha256")
+    rot, _why = photo_diff.merged_rotation(keeper.get("rotation"), drop.get("rotation"),
+                                           int(row["turn"]) % 360, keep_is_first)
+    return rot is not None
+
+
+def _rotated_eligible(a, b, row):
+    """규칙 5 대상 — 같은 형식·같은 화소 수의 두 사진이 돌리면 같은 그림이고(한계 안) 화면 방향을 병합할 수 있는 짝."""
+    if a.get("format") != b.get("format"):
         return False
     if _shape(a) != _shape(b) or _pixels(a) != _pixels(b):
         return False
-    if not (_full_time(a) and _full_time(b)):
-        return False
-    if (a.get("taken_at") or "")[:19] != (b.get("taken_at") or "")[:19]:
-        return False
-    first, second = photo_diff.pair_order(a, b)
-    kr1, kr2 = int(first.get("rotation") or 0) % 360, int(second.get("rotation") or 0) % 360
-    return (kr1 - kr2) % 360 == row["turn"] % 360
+    return _rotated_merge_ok(a, b, row, same_size=True)
 
 
 def _is_auto_upload_folder(folder):
     return AUTO_UPLOAD_FOLDER in (folder or "").split("/")
 
 
-def _folder_kind(p):
-    """사진이 있는 폴더 종류: auto(자동 올리기만) · other(정리 폴더만) · mixed(둘 다) · none."""
-    dirs = list(p.get("folders") or ())
-    auto = [d for d in dirs if _is_auto_upload_folder(d)]
-    other = [d for d in dirs if not _is_auto_upload_folder(d)]
-    if auto and other:
-        return "mixed"
-    if auto:
-        return "auto"
-    if other:
-        return "other"
-    return "none"
+def _pick_keeper(members, photos):
+    """3원칙 대표 — 화질(HEIC·해상도·용량)로 이미지를 고르고, 화질이 같으면 위치로 고릅니다."""
+    return photo_diff.pick_keeper([photos[m] for m in members])
 
 
-def _seen_key(p):
-    seen = p.get("first_seen_at")
-    return (seen is None, seen or "", p["id"])
+def _free_target_rel(conn, media_id, folder, kfile_rel, loc_file_rel, loc_photo_id):
+    """남길 폴더에 화질 좋은 이미지를 놓을 경로 → (target_rel, None) 또는 (None, 이유).
+    같은 형식이면 남길 위치의 파일 이름 그대로, 확장자가 다르면(HEIC↔JPG) 이미지 쪽 이름을 씁니다."""
+    k_base, l_base = os.path.basename(kfile_rel), os.path.basename(loc_file_rel)
+    k_ext = os.path.splitext(k_base)[1]
+    l_stem = os.path.splitext(l_base)[0]
+    candidates = []
+    if k_ext.lower() == os.path.splitext(l_base)[1].lower():
+        candidates.append(loc_file_rel)                 # 같은 형식 — 남길 위치의 이름 그대로
+    candidates.append(f"{folder}/{k_base}" if folder else k_base)
+    candidates.append(f"{folder}/{l_stem}{k_ext}" if folder else f"{l_stem}{k_ext}")
+    seen = set()
+    for target in candidates:
+        if not target or target in seen:
+            continue
+        seen.add(target)
+        row = conn.execute("SELECT id, photo_id, missing FROM photo_files WHERE media_id = ? AND rel_path = ?",
+                           (media_id, target)).fetchone()
+        if row is None:
+            return target, None
+        if target == loc_file_rel and row["photo_id"] == loc_photo_id:
+            return target, None    # 정리할 사본이 있던 자리 — 휴지통으로 옮기면 비워짐 (계획 시점엔 아직 살아 있음)
+    return None, "남길 폴더에 같은 이름의 파일이 이미 있음"
 
 
-def _size_key(p):
-    """정렬 키(작을수록 먼저) — 용량 큰 쪽 → 동률이면 first_seen_at 이 빠른 쪽."""
-    return (-(p.get("size_bytes") or 0), _seen_key(p))
-
-
-def _recomp_keeper(members, photos):
-    """규칙 4 묶음에서 남길 사진을 고릅니다 → (keeper_id 또는 None, 충돌 이유 목록).
-    한쪽이 자동 올리기이고 다른 쪽이 정리 폴더면 정리 폴더 사본이 용량이 크거나 비슷할 때 정리 폴더를 유지합니다.
-    둘 다 정리 폴더(같은 폴더)거나 둘 다 자동 올리기면 용량이 큰 쪽(동률이면 먼저 등록된 쪽)입니다."""
-    ps = [photos[m] for m in members]
-    kinds = {p["id"]: _folder_kind(p) for p in ps}
-    if any(k == "mixed" for k in kinds.values()):
-        return None, ["자동 올리기와 다른 폴더에 함께 있는 사진이라 유지할 사진을 정하지 못함"]
-    if any(k == "none" for k in kinds.values()):
-        return None, ["폴더 정보가 없어 유지할 사진을 정하지 못함"]
-    autos = [p for p in ps if kinds[p["id"]] == "auto"]
-    others = [p for p in ps if kinds[p["id"]] == "other"]
-    if autos and others:
-        if len(others) != 1:
-            return None, ["정리 폴더에 있는 사진이 여러 장이라 유지할 사진을 정하지 못함"]
-        other, auto_p = others[0], min(autos, key=_size_key)
-        if (other.get("size_bytes") or 0) >= (auto_p.get("size_bytes") or 0) * AUTO_UPLOAD_KEEP_RATIO:
-            return other["id"], []
-        return None, [f"정리 폴더 사본이 자동 올리기 사본보다 작아 보류 (정리 폴더 {other.get('size_bytes') or 0:,}B · "
-                      f"자동 올리기 {auto_p.get('size_bytes') or 0:,}B)"]
-    if autos:
-        return min(autos, key=_size_key)["id"], []
-    # 둘 다 정리 폴더 — 사본의 폴더가 모두 남길 사진 쪽 폴더에 들어가는 사진만 남길 수 있음.
-    # 서로 다른 정리 폴더에 있으면 어느 쪽도 고르지 못해 보류(conflict).
-    dirs = {p["id"]: set(p.get("folders") or ()) for p in others}
-    candidates = [p for p in others
-                  if all(dirs[q["id"]] <= dirs[p["id"]] for q in others if q["id"] != p["id"])]
-    if not candidates:
-        return None, ["서로 다른 정리 폴더에 있음 (" + " ↔ ".join(
-            ", ".join(sorted(dirs[p["id"]])) for p in others) + ")"]
-    return min(candidates, key=_size_key)["id"], []
+def plan_relocation(conn, keeper_id, member_ids, photos):
+    """3원칙: 화질로 고른 이미지(keeper)가 위치로 고른 폴더(location)에 없으면 그 폴더로 옮길 계획.
+    반환: (reloc dict 또는 None, 충돌 이유 또는 None).
+    reloc: keep_file_id · from_rel · to_rel · location_id(위치를 가진 사진) · location_file_rel · media_id · target_folder"""
+    kp = photos.get(keeper_id)
+    members = [photos[m] for m in member_ids if m in photos]
+    if kp is None or len(members) < 2:
+        return None, None
+    loc_id = photo_diff.location_pick(members)
+    if loc_id is None or loc_id == keeper_id:
+        return None, None
+    loc_file = photo_diff.best_file(photos[loc_id])
+    if not loc_file or not loc_file.get("rel_path") or loc_file.get("media_id") is None:
+        return None, "남길 위치의 파일 경로를 알 수 없음"
+    target_folder = loc_file["rel_path"].rpartition("/")[0]
+    kfiles = [f for f in (kp.get("files") or []) if f.get("rel_path")]
+    if not kfiles:
+        return None, "남길 사진의 파일 정보가 없음"
+    if any(f["rel_path"].rpartition("/")[0] == target_folder for f in kfiles):
+        return None, None        # 이미 위치로 고른 폴더에 있음
+    same_media = [f for f in kfiles if f.get("media_id") == loc_file.get("media_id")]
+    if not same_media:
+        return None, "화질 좋은 이미지와 남길 폴더가 서로 다른 매체에 있음"
+    kfile = min(same_media, key=lambda f: (f.get("id") or 0))
+    target_rel, why = _free_target_rel(conn, loc_file["media_id"], target_folder, kfile["rel_path"],
+                                        loc_file["rel_path"], loc_id)
+    if target_rel is None:
+        return None, why
+    return {"keep_file_id": kfile["id"], "from_rel": kfile["rel_path"], "to_rel": target_rel,
+            "location_id": loc_id, "location_file_rel": loc_file["rel_path"],
+            "location_file_id": loc_file.get("id"), "media_id": loc_file["media_id"],
+            "target_folder": target_folder}, None
 
 
 def _needs_compare(row):
@@ -528,28 +557,19 @@ def _face_conflict(conn, keep_sha, drop_sha):
 
 def pair_conflicts(conn, keep, drop, skip_folder_names=()):
     """자동 정리를 막아야 하는 충돌 사유 목록 (비어 있으면 충돌 없음 — 이관할 수 있는 것만 남음).
-    skip_folder_names: 사본에만 있다는 이유로 들어도 충돌로 보지 않을 폴더 이름 (규칙 4 의 '자동 올리기')."""
+    3원칙(2026-12-28)으로 설명·제목·좋아요·민감/숨김·보기 회전·폴더 차이는 충돌이 아니라 병합/위치 선택으로
+    처리합니다. 자르기·강조 편집, 촬영 시각이 다름, 음성 메모, 연표 사진, 같은 얼굴에 다른 이름만 막습니다.
+    skip_folder_names 는 옛 호출과 호환용으로만 받습니다 (폴더 차이는 이제 위치 선택·이동으로 풉니다)."""
     why = []
-    for col, label in (("note", "설명"), ("user_title", "제목")):
-        k, d = (keep.get(col) or "").strip(), (drop.get(col) or "").strip()
-        if d and k and d != k:
-            why.append(f"{label}이(가) 서로 다름")
     kc, dc = _json_text(keep.get("crop_json")), _json_text(drop.get("crop_json"))
     if dc and dc != kc:
         why.append("자르기 편집이 서로 다름" if kc else "사본에만 자르기 편집이 있음")
     kh, dh = _json_text(keep.get("highlights_json")), _json_text(drop.get("highlights_json"))
     if dh and dh != kh:
         why.append("강조 박스 편집이 서로 다름" if kh else "사본에만 강조 박스 편집이 있음")
-    dr, kr = int(drop.get("rotation") or 0), int(keep.get("rotation") or 0)
-    if dr and dr != kr:
-        why.append(f"사본에만 보기 회전이 있음 ({dr}°)")
-    kl, kdl = bool(keep.get("liked")), bool(keep.get("disliked"))
-    dl, ddl = bool(drop.get("liked")), bool(drop.get("disliked"))
-    if (kl and ddl) or (kdl and dl):
-        why.append("좋아요·비추천이 서로 다름")
-    for col, label in (("sensitive", "민감"), ("hidden", "숨김")):
-        if bool(keep.get(col)) != bool(drop.get(col)):
-            why.append(f"{label} 지정이 서로 다름")
+    rot, why_rot = rotation_merge_plan(conn, keep, drop)
+    if rot is None:
+        why.append(why_rot or "보기 회전을 병합할 수 없음")
     kt, dt = keep.get("time"), drop.get("time")
     if kt and dt and kt != dt:
         why.append("촬영 시각이 다름")
@@ -559,17 +579,6 @@ def pair_conflicts(conn, keep, drop, skip_folder_names=()):
     if _table_exists(conn, "history_events") and conn.execute(
             "SELECT 1 FROM history_events WHERE photo_sha256 = ? LIMIT 1", (drop["sha256"],)).fetchone():
         why.append("연표 사진으로 쓰임")
-    keep_dirs = set(keep.get("folders") or ())      # folders 는 파일 이름을 뺀 폴더 경로 (photo_diff.load)
-    seen = set()
-    for d in sorted(drop.get("folders") or ()):
-        if d in keep_dirs:
-            continue
-        name = d.rpartition("/")[2]
-        if name in skip_folder_names:
-            continue
-        if name and not heic._DATE_FOLDER.match(name) and name not in seen:
-            seen.add(name)
-            why.append(f"'{name}' 폴더에만 있음")
     if _table_exists(conn, "photo_faces") and _face_conflict(conn, keep["sha256"], drop["sha256"]):
         why.append("같은 얼굴에 다른 이름이 지정됨")
     return why
@@ -802,7 +811,7 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
             # kind == same — 여기에선 지각 해시(pHash·dHash) 엄격 기준과 추가 충돌만 확인
             # 실제 픽셀 비교가 오류 없이 통과한 HEIC·JPG 짝은 저장 해시가 1비트 넘게 달라도(예: dHash=2~3,
             # EXIF orientation 미보정 값) 여기서 막지 않습니다 — 충돌 안전장치는 아래 pair_conflicts 가 그대로 봅니다.
-            pixel_same = pixel_verdict(_check_row(checks, a, b), HEIC_MAX_DIFF, HEIC_MAX_LOCAL)[0] == "same"
+            pixel_same = pixel_verdict(_check_row(checks, a, b), HEIC_MAX_DIFF, HEIC_MAX_LOCAL)[0] in ("same", "rotated")
             if _hash_gate_blocks(HEIC_RULE, pixel_same, a, b, source_path, dhash_cache):
                 note_pair(a_id, b_id, "conflict", KIND_HEIC, ["지각 해시(dHash·pHash)가 엄격 기준을 넘지 못함"])
                 continue
@@ -839,11 +848,8 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
                 note_pair(a_id, b_id, "skip", KIND_RESIZED, [detail])
             continue
         if verdict == "rotated":
-            if _rotated_eligible(a, b, row):
-                rotated_edges.append((a_id, b_id))
-                continue
-            note_pair(a_id, b_id, "conflict", KIND_RESIZED, [detail])
-            add_conflict(KIND_RESIZED, [a_id, b_id], [detail])
+            # 회전만 다른 사본 — 3-4단계에서 남길 이미지를 고른 뒤 화면 방향을 병합할 수 있는지 확인합니다
+            rotated_edges.append((a_id, b_id))
             continue
         if not strict_hash:
             note_pair(a_id, b_id, "skip", KIND_RESIZED, ["지각 해시가 엄격 기준과 다름"])
@@ -884,12 +890,7 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
             if da is not None and db is not None:
                 if da == db:
                     # 규칙 3 — 크기가 같고 그림 데이터가 바이트까지 같은 JPG 사본
-                    mixed = [f"{label} 지정이 서로 다름" for col, label in (("sensitive", "민감"), ("hidden", "숨김"))
-                             if bool(a.get(col)) != bool(b.get(col))]
-                    if mixed:
-                        note_pair(a_id, b_id, "conflict", KIND_SAME, mixed)
-                        add_conflict(KIND_SAME, [a_id, b_id], mixed)
-                        continue
+                    # (민감·숨김 지정이 다르면 3원칙의 병합으로 남길 사진에 하나라도 지정된 쪽을 남깁니다)
                     note_pair(a_id, b_id, "same", KIND_SAME)
                     same_edges.append((a_id, b_id))
                     continue
@@ -902,10 +903,11 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
     edges += same_edges
     same_sets = [set(g) for g in _union_groups(same_edges)]
 
-    # 4단계 — 그림이 같은 것끼리 묶고, 묶음마다 남길 사진을 고름
+    # 4단계 — 그림이 같은 것끼리 묶고, 묶음마다 3원칙으로 이미지(화질)와 남길 사진을 고름
     auto = []
     groups = _union_groups(edges)
     keeper_pairs = []   # (keep_id, drop_id, rule)
+    group_members = {}  # keeper_id → 묶음 전체 id (위치 이동 계획에 씀)
     for members in groups:
         heifs = [m for m in members if (photos[m].get("format") == "HEIF")]
         twins = set()       # 남길 사진과 그림 데이터가 바이트까지 같은 사본 (규칙 3)
@@ -920,15 +922,19 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
                 continue
         else:
             ordered = sorted(members, key=lambda m: (-_pixels(photos[m]), m))
-            keeper = ordered[0]
-            top_px = _pixels(photos[keeper])
+            top_px = _pixels(photos[ordered[0]])
             tops = {m for m in members if _pixels(photos[m]) == top_px}
-            if len(tops) > 1 and any(tops <= s for s in same_sets):
-                keeper = photo_diff.best_same([photos[m] for m in sorted(tops)],
-                                              {m for m in tops if photos[m].get("liked")})
+            if len(tops) > 1:
+                if not any(tops <= s for s in same_sets):
+                    add_conflict(KIND_RESIZED, members, ["가장 큰 사진이 여러 장이라 원본을 고르지 못함"])
+                    continue
+                # 바이트까지 같은 사본끼리면 3원칙(용량·위치)으로 남길 사진을 고릅니다
+                keeper = _pick_keeper(sorted(tops), photos)
                 twins = tops - {keeper}
+            else:
+                keeper = ordered[0]
             rest = [m for m in ordered if m != keeper and m not in twins]
-            if top_px <= 0 or any(_pixels(photos[m]) == top_px for m in rest):
+            if top_px <= 0:
                 add_conflict(KIND_RESIZED, members, ["가장 큰 사진이 여러 장이라 원본을 고르지 못함"])
                 continue
             if any(_pixels(photos[m]) / top_px > ORIGINAL_PIXEL_RATIO for m in rest):
@@ -940,6 +946,7 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
                 add_conflict(KIND_RESIZED, members, ["원본 후보에 촬영 시각이 없음"])
                 continue
             rule = ORIGINAL_RULE
+        group_members[keeper] = members
         for drop in members:
             if drop != keeper:
                 keeper_pairs.append((keeper, drop, SAME_RULE if drop in twins else rule))
@@ -954,6 +961,7 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
                                          source_path, budget=left)
             checks = photo_diff.load_checks(conn)
 
+    reloc_cache = {}
     for keeper, drop, rule in keeper_pairs:
         kp, dp = photos[keeper], photos[drop]
         row = _check_row(checks, kp, dp)
@@ -968,7 +976,10 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
         if verdict == "pending":
             note_pair(keeper, drop, "pending", kind, [detail])
             continue
-        if verdict != "same":
+        if verdict == "rotated" and rule == HEIC_RULE:
+            # HEIC·JPG 짝의 그림 방향은 회전 병합으로 맞춥니다 (pair_conflicts 가 호환 여부를 봅니다)
+            detail = f"그림 같음 — {detail}"
+        elif verdict != "same":
             state = "conflict" if verdict == "rotated" else "skip"
             note_pair(keeper, drop, state, kind, [detail])
             if state == "conflict":
@@ -976,7 +987,7 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
             continue
         # 바이트까지 같은 그림은 해시를 다시 볼 필요가 없음 (저장된 해시는 색인 시점에 따라 조금 다를 수 있음)
         # HEIC·JPG(규칙 1)는 실제 픽셀 비교를 통과(HEIC 기준)했으면 지각 해시가 어긋나도 막지 않습니다
-        heic_pixel_same = pixel_verdict(row, HEIC_MAX_DIFF, HEIC_MAX_LOCAL)[0] == "same"
+        heic_pixel_same = pixel_verdict(row, HEIC_MAX_DIFF, HEIC_MAX_LOCAL)[0] in ("same", "rotated")
         if rule != SAME_RULE and _hash_gate_blocks(rule, heic_pixel_same, kp, dp, source_path, dhash_cache):
             note_pair(keeper, drop, "conflict", kind, ["지각 해시(dHash·pHash)가 엄격 기준을 넘지 못함"])
             add_conflict(kind, [keeper, drop], ["지각 해시(dHash·pHash)가 엄격 기준을 넘지 못함"],
@@ -989,18 +1000,27 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
         if why:
             add_conflict(kind, [keeper, drop], why, keep_id=keeper, drop_id=drop)
             continue
+        if keeper not in reloc_cache:
+            reloc_cache[keeper] = plan_relocation(conn, keeper, group_members.get(keeper, [keeper, drop]), photos)
+        reloc, reloc_why = reloc_cache[keeper]
+        if reloc_why:
+            add_conflict(kind, [keeper, drop], [f"이미지를 위치로 고른 폴더로 옮길 수 없음 — {reloc_why}"],
+                         keep_id=keeper, drop_id=drop)
+            continue
         keep_path = source_path(keeper)
         auto.append({
             "rule": rule, "kind": kind, "keep_id": keeper, "drop_id": drop,
             "private": _blocked(kp), "keep_sha": kp["sha256"], "drop_sha": dp["sha256"],
             "keep_path": str(keep_path) if keep_path is not None else None,
             "keep_rel": _rel_path(conn, keeper), "drop_rel": _rel_path(conn, drop),
+            "keep_rel_final": reloc["to_rel"] if reloc else _rel_path(conn, keeper),
+            "relocate": reloc,
             "detail": detail, "reason": f"{RULE_LABELS[rule]} · {detail}",
         })
 
     # 3-3단계 (규칙 4) — 같은 해상도·같은 촬영 시각에 다시 압축한 JPG 사본
-    #   남길 쪽: 한쪽이 '자동 올리기'면 정리 폴더 사본이 용량이 크거나 비슷할 때 정리 폴더(그 반대면 보류),
-    #   둘 다 정리 폴더(같은 폴더)거나 둘 다 '자동 올리기'면 용량이 큰 쪽(동률이면 먼저 등록된 first_seen_at 쪽).
+    #   3원칙: 화질(용량 2% 이상 차이)로 이미지를 고르고, 화질이 비슷하면 위치(이름 붙인 폴더 > 날짜 폴더 > 자동 올리기)로
+    #   고릅니다. 고른 이미지가 다른 폴더(위치)에 있으면 그 폴더로 이미지를 옮겨 남깁니다(plan_relocation).
     if recomp_edges:
         busy = {m for g in groups for m in g}      # 다른 규칙(HEIC·크기 다른 사본·규칙 3)으로 이미 묶인 사진
 
@@ -1013,12 +1033,12 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
                     for y in members[i + 1:]:
                         note_pair(x, y, "skip", KIND_RECOMP, ["다른 규칙으로 정리 중인 사진과 겹침"])
                 continue
-            keeper, why = _recomp_keeper(members, photos)
+            keeper = _pick_keeper(members, photos)
             if keeper is None:
                 for i, x in enumerate(members):
                     for y in members[i + 1:]:
-                        note_pair(x, y, "conflict", KIND_RECOMP, why)
-                        add_conflict(KIND_RECOMP, [x, y], why)
+                        note_pair(x, y, "conflict", KIND_RECOMP, ["폴더 정보가 없어 유지할 사진을 정하지 못함"])
+                        add_conflict(KIND_RECOMP, [x, y], ["폴더 정보가 없어 유지할 사진을 정하지 못함"])
                 continue
             kp = photos[keeper]
             drops = [m for m in members if m != keeper]
@@ -1041,6 +1061,13 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
                     if drop not in blocked_drops:
                         note_pair(keeper, drop, "conflict", KIND_RECOMP, ["같은 묶음의 다른 사본과 충돌이 있어 함께 보류"])
                 continue
+            reloc, reloc_why = plan_relocation(conn, keeper, members, photos)
+            if reloc_why:
+                for drop in drops:
+                    note_pair(keeper, drop, "conflict", KIND_RECOMP, [reloc_why])
+                    add_conflict(KIND_RECOMP, [keeper, drop], [f"이미지를 위치로 고른 폴더로 옮길 수 없음 — {reloc_why}"],
+                                 keep_id=keeper, drop_id=drop)
+                continue
             keep_path = source_path(keeper)
             for drop in drops:
                 dp = photos[drop]
@@ -1051,12 +1078,14 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
                     "private": _blocked(kp), "keep_sha": kp["sha256"], "drop_sha": dp["sha256"],
                     "keep_path": str(keep_path) if keep_path is not None else None,
                     "keep_rel": _rel_path(conn, keeper), "drop_rel": _rel_path(conn, drop),
+                    "keep_rel_final": reloc["to_rel"] if reloc else _rel_path(conn, keeper),
+                    "relocate": reloc,
                     "detail": f"{RECOMP_DETAIL} — {detail}",
                     "reason": f"{RULE_LABELS[RECOMP_RULE]} · {RECOMP_DETAIL} — {detail}",
                 })
 
-    # 3-4단계 (규칙 5) — 회전만 다른 사본 (같은 형식·같은 화소 수·같은 촬영 시각·돌리면 픽셀까지 같은 그림·
-    #   보기 회전까지 반영한 화면 방향이 같음). 남길 쪽은 규칙 4 와 같은 방법으로 고릅니다.
+    # 3-4단계 (규칙 5) — 회전만 다른 사본 (같은 화소 수 또는 크기를 줄인 사본, 촬영 시각이 같고 돌리면 같은 그림).
+    #   남길 이미지는 3원칙(화질·위치)으로 고르고, 버려지는 사본의 화면 방향은 보기 회전 병합으로 맞춥니다.
     if rotated_edges:
         busy = {m for g in groups for m in g}     # 다른 규칙(HEIC·크기 다른 사본·규칙 3)으로 이미 묶인 사진
         if recomp_edges:
@@ -1067,12 +1096,12 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
                     for y in members[i + 1:]:
                         note_pair(x, y, "skip", KIND_ROTATED, ["다른 규칙으로 정리 중인 사진과 겹침"])
                 continue
-            keeper, why = _recomp_keeper(members, photos)
+            keeper = _pick_keeper(members, photos)
             if keeper is None:
                 for i, x in enumerate(members):
                     for y in members[i + 1:]:
-                        note_pair(x, y, "conflict", KIND_ROTATED, why)
-                        add_conflict(KIND_ROTATED, [x, y], why)
+                        note_pair(x, y, "conflict", KIND_ROTATED, ["폴더 정보가 없어 유지할 사진을 정하지 못함"])
+                        add_conflict(KIND_ROTATED, [x, y], ["폴더 정보가 없어 유지할 사진을 정하지 못함"])
                 continue
             kp = photos[keeper]
             drops = [m for m in members if m != keeper]
@@ -1082,7 +1111,8 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
                 row = _check_row(checks, kp, dp)
                 reasons = pair_conflicts(conn, kp, dp, skip_folder_names=(AUTO_UPLOAD_FOLDER,))
                 reasons += _same_conflicts(kp, dp)
-                if not _rotated_eligible(kp, dp, row):
+                same_size = _shape(kp) == _shape(dp) and _pixels(kp) == _pixels(dp)
+                if not _rotated_merge_ok(kp, dp, row, same_size=same_size):
                     reasons.append("회전해 맞는 같은 그림이 아님")
                 if reasons:
                     note_pair(keeper, drop, "conflict", KIND_ROTATED, reasons)
@@ -1092,6 +1122,13 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
                 for drop in drops:
                     if drop not in blocked_drops:
                         note_pair(keeper, drop, "conflict", KIND_ROTATED, ["같은 묶음의 다른 사본과 충돌이 있어 함께 보류"])
+                continue
+            reloc, reloc_why = plan_relocation(conn, keeper, members, photos)
+            if reloc_why:
+                for drop in drops:
+                    note_pair(keeper, drop, "conflict", KIND_ROTATED, [reloc_why])
+                    add_conflict(KIND_ROTATED, [keeper, drop], [f"이미지를 위치로 고른 폴더로 옮길 수 없음 — {reloc_why}"],
+                                 keep_id=keeper, drop_id=drop)
                 continue
             keep_path = source_path(keeper)
             for drop in drops:
@@ -1104,6 +1141,8 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
                     "private": _blocked(kp), "keep_sha": kp["sha256"], "drop_sha": dp["sha256"],
                     "keep_path": str(keep_path) if keep_path is not None else None,
                     "keep_rel": _rel_path(conn, keeper), "drop_rel": _rel_path(conn, drop),
+                    "keep_rel_final": reloc["to_rel"] if reloc else _rel_path(conn, keeper),
+                    "relocate": reloc,
                     "detail": detail, "reason": f"{RULE_LABELS[ROTATED_RULE]} · {detail}",
                 })
 
@@ -1150,7 +1189,7 @@ def apply_plan(conn, cfg, plan, *, actor=_ACTOR):
     """
     _ensure_connection(conn)
     decisions = list(plan.get("auto") or [])
-    out = {"moved": 0, "batch": None, "skipped": [], "carried": [], "done": []}
+    out = {"moved": 0, "batch": None, "skipped": [], "carried": [], "done": [], "relocated": []}
     if not decisions:
         return out
     ready = []
@@ -1165,11 +1204,19 @@ def apply_plan(conn, cfg, plan, *, actor=_ACTOR):
             out["skipped"].append({"keep_id": d["keep_id"], "drop_id": d["drop_id"],
                                    "reason": "남길 사진 원본을 확인할 수 없음"})
             continue
+        reloc = d.get("relocate") or None
+        if reloc:
+            frow = conn.execute("SELECT id, photo_id, rel_path, size_bytes FROM photo_files WHERE id = ? AND missing = 0",
+                                (reloc.get("keep_file_id"),)).fetchone()
+            if frow is None or frow["photo_id"] != d["keep_id"] or frow["rel_path"] != reloc.get("from_rel"):
+                out["skipped"].append({"keep_id": d["keep_id"], "drop_id": d["drop_id"],
+                                       "reason": "이미지 위치 이동 계획이 지금 파일과 맞지 않음"})
+                continue
         ready.append(d)
     if not ready:
         return out
 
-    def finish_item(batch, d):
+    def finish_item(batch, d, extra_note=None):
         """항목 하나의 이관 + 사진 이력 + 자동 처리 로그 (부르는 쪽 트랜잭션 안에서, 다시 실행해도 같은 결과)."""
         keep_id, drop_id = d["keep_id"], d["drop_id"]
         copied = carry_over(conn, keep_id, d["keep_sha"], drop_id, d["drop_sha"], actor=actor)
@@ -1178,6 +1225,8 @@ def apply_plan(conn, cfg, plan, *, actor=_ACTOR):
         detail = f"#{keep_id} 유지 · #{drop_id} 휴지통 ({d['reason']})"
         if copied:
             detail += f" — 옮김: {', '.join(copied)}"
+        if extra_note:
+            detail += f" — {extra_note}"
         pix.record_auto_log(conn, AUTO_ACTION,
                             target=(f"#{drop_id}" if d.get("private") else d.get("drop_rel") or f"#{drop_id}"),
                             detail=detail, photo_id=drop_id, sha256=d["drop_sha"])
@@ -1197,7 +1246,7 @@ def apply_plan(conn, cfg, plan, *, actor=_ACTOR):
         drop_ids = sorted({d["drop_id"] for d in chunk})
         file_ids = [r[0] for r in conn.execute(
             f"SELECT id FROM photo_files WHERE missing = 0 AND photo_id IN ({','.join('?' * len(drop_ids))})", drop_ids)]
-        kept = {d["drop_id"]: (d["keep_id"], d.get("keep_rel")) for d in chunk}
+        kept = {d["drop_id"]: (d["keep_id"], d.get("keep_rel_final") or d.get("keep_rel")) for d in chunk}
         try:
             # 파일 하나씩 옮기며 사진함 기록(photo_trash · photo_files.missing)을 남깁니다 — 잠기면 이어서 다시 시도
             res = _write(conn, lambda: pix.trash_files(conn, cfg, file_ids, "duplicate", batch, kept))
@@ -1216,12 +1265,42 @@ def apply_plan(conn, cfg, plan, *, actor=_ACTOR):
             "SELECT photo_id FROM photo_trash WHERE batch = ? AND restored_at IS NULL", (batch,))}
         moved_in_chunk = [d for d in chunk if d["drop_id"] in moved]
         failed = None
+        relocated_keeps = set()      # 이번 실행에서 이미 위치 이동한 남길 사진
+        item_relocs = []             # (첫 항목 순번, relocation_id) — 실패한 항목부터 되돌리기 위해
         for i, d in enumerate(moved_in_chunk):
             keep_id, drop_id = d["keep_id"], d["drop_id"]
+            extra_note = None
+            reloc = d.get("relocate") or None
             try:
-                copied = _write(conn, lambda d=d: finish_item(batch, d))
+                if reloc and keep_id not in relocated_keeps:
+                    # 3원칙: 화질 좋은 이미지(A)를 위치 좋은 폴더(B)로 옮겨 남깁니다 — B 옛 파일은 이미 휴지통
+                    loc_sha = conn.execute("SELECT sha256 FROM photos WHERE id = ?", (reloc.get("location_id"),)).fetchone()
+                    try:
+                        reloc_res = pix.relocate_file(
+                            conn, cfg, reloc["keep_file_id"], reloc["to_rel"], actor=actor, batch=batch,
+                            keep_photo_id=keep_id, keep_sha256=d["keep_sha"], drop_photo_id=reloc.get("location_id"),
+                            drop_sha256=loc_sha[0] if loc_sha else None,
+                            detail=f"이미지 위치 이동: {reloc['from_rel']} → {reloc['to_rel']} (위치 좋은 폴더로)")
+                    except ValueError as exc:
+                        out["skipped"].append({"keep_id": keep_id, "drop_id": drop_id,
+                                               "reason": f"이미지 위치 이동을 하지 못했습니다: {exc}"})
+                        extra_note = f"위치 이동 보류: {exc}"
+                    else:
+                        relocated_keeps.add(keep_id)
+                        if reloc_res.get("relocation_id"):
+                            item_relocs.append((i, reloc_res["relocation_id"]))
+                        out["relocated"].append({"keep_id": keep_id, "from_rel": reloc["from_rel"],
+                                                 "to_rel": reloc["to_rel"], "location_id": reloc.get("location_id")})
+                        extra_note = f"이미지 이동: {reloc['from_rel']} → {reloc['to_rel']}"
+                copied = _write(conn, lambda d=d, extra_note=extra_note: finish_item(batch, d, extra_note))
             except Exception as exc:   # noqa: BLE001 — 잠김(OperationalError)이면 이 묶음을 되돌리고 안전 중단
                 failed = exc
+                for idx, rid in reversed(item_relocs):    # 이 항목부터 새로 옮긴 이미지를 먼저 원래 자리로 되돌립니다
+                    if idx >= i:
+                        try:
+                            pix.undo_relocation(conn, cfg, rid, actor=actor)
+                        except Exception:   # noqa: BLE001
+                            pass
                 put_back = _restore_drops(conn, cfg, batch, [x["drop_id"] for x in moved_in_chunk[i:]])
                 out["skipped"].append({"keep_id": keep_id, "drop_id": drop_id,
                                        "reason": f"DB 잠김으로 이관·기록을 마치지 못해 되돌림 {put_back}장 ({exc})"})
@@ -1375,10 +1454,19 @@ def _print_plan(conn, plan, show=20):
     if auto:
         print("\n[자동 처리 대상]" + (f" (앞 {show}건)" if len(auto) > show else ""))
         info = {r["id"]: r for r in _fmt_photos(conn, [i for d in auto for i in (d["keep_id"], d["drop_id"])])}
+        portable = [d for d in auto if d.get("relocate")]
+        if portable:
+            print(f"\n[이미지 이동 — 화질 좋은 이미지를 위치 좋은 폴더로] {len(portable)}건")
+            for d in portable[:show]:
+                r = d["relocate"]
+                print(f"  - 유지 #{d['keep_id']} 이미지: {r['from_rel']} → {r['to_rel']} (위치 사진 #{r.get('location_id')})")
         for d in auto[:show]:
             k, p = info.get(d["keep_id"], {}), info.get(d["drop_id"], {})
             print(f"  - 유지 #{d['keep_id']} {k.get('rel')} ({k.get('format')} {k.get('width')}×{k.get('height')} {k.get('taken_at') or '날짜없음'})")
             print(f"    정리 #{d['drop_id']} {p.get('rel')} ({p.get('format')} {p.get('width')}×{p.get('height')} {p.get('taken_at') or '날짜없음'}) — {d['reason']}")
+            if d.get("relocate"):
+                r = d["relocate"]
+                print(f"    ↪ 이미지 이동: {r['from_rel']} → {r['to_rel']} (위치: #{r.get('location_id')} 사진의 폴더)")
     if conf:
         print("\n[확인 필요 — 자동 정리 보류]" + (f" (앞 {show}건)" if len(conf) > show else ""))
         ids = [i for c in conf[:show] for i in (c.get("ids") or [])]
@@ -1414,6 +1502,7 @@ def main(argv=None):
                        "same_auto": sum(1 for d in plan["auto"] if d["rule"] == SAME_RULE),
                        "recomp_auto": sum(1 for d in plan["auto"] if d["rule"] == RECOMP_RULE),
                        "rotated_auto": sum(1 for d in plan["auto"] if d["rule"] == ROTATED_RULE),
+                       "relocate_auto": sum(1 for d in plan["auto"] if d.get("relocate")),
                        "heic_conflict": sum(1 for c in plan["conflict"] if c.get("kind") == KIND_HEIC),
                        "other_conflict": sum(1 for c in plan["conflict"] if c.get("kind") != KIND_HEIC),
                        "pending": plan["pending"], "skipped": plan["skipped"], "compared": plan["compared"],

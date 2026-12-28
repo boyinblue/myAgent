@@ -15626,7 +15626,7 @@
     return `<div class="photo-modes">${tab('all', '전체')}${tab('burst', '🎞 연속으로 찍은 사진')}${tab('other', '🪞 그 밖의 비슷한 사진')}${tab('same', '🟰 그림이 같은 사본')}${tab('heic', '📎 HEIC·JPG 짝')}</div>
       ${otherToggle}
       ${same ? `<p class="photo-cleanup-note">크기와 그림이 모두 같고 파일만 다른 사진입니다. 묶음마다 한 장만 남기면 ${Math.round(d.same_bytes / 1e6).toLocaleString()}MB가 줄어듭니다.
-        좋아요·직접 쓴 설명이 있는 사진 → HEIC → 고해상도(촬영 시각 있음) 원본 JPG → 줄인 사본 순으로 대표를 정합니다. 정리하는 사진에만 있는 설명·태그·폴더는 옮겨지지 않으니 사진 아래 표시를 확인하세요.</p>` : ''}
+        화질(HEIC → 큰 해상도 → 큰 용량)로 남길 이미지를 고르고, 이름 붙인 폴더 → 날짜 폴더 → 자동 올리기 순서로 보관 위치를 정합니다. 설명·태그·좋아요·회전은 대표로 합쳐지고, 화질 좋은 이미지가 다른 폴더에 있으면 더 좋은 위치로 옮겨 남깁니다.</p>` : ''}
       ${same && d.same_pending ? `<p id="similarSamePending" class="photo-cleanup-note" role="status">${similarSameText(d.same_pending)}</p>` : ''}
       ${heic ? '' : `<p class="photo-cleanup-note">묶음마다 📌 대표 사진만 남기거나, 🎞 GIF 로 만들거나(연속으로 찍은 묶음만), 🗑 모두 삭제할 수 있습니다. 그대로 둘 사진은 ✕ 제외를 누르세요.
         정리하거나 삭제한 사진은 휴지통에서 되돌릴 수 있습니다. ${order} 보여 줍니다.</p>
@@ -16048,7 +16048,7 @@
     const g = photoState.groups[gi];
     const remove = similarPicked(g).filter((id) => id !== g.keep);
     if (!remove.length || g.busy) return;
-    if (!confirm(`📌 대표 사진 1장만 남기고 ${remove.length}장을 휴지통으로 옮길까요?\n휴지통에서 되돌릴 수 있습니다.${similarLeftNote(g)}`)) return;
+    if (!confirm(`📌 대표 사진 1장만 남기고 ${remove.length}장을 휴지통으로 옮길까요?\n설명·태그·좋아요·회전은 대표로 합쳐지고, 화질 좋은 이미지가 더 좋은 폴더의 사진에 있으면 그 폴더로 옮겨 남깁니다.\n휴지통에서 되돌릴 수 있습니다.${similarLeftNote(g)}`)) return;
     const val = (id) => Number(document.getElementById(id).value);
     await runSimilarAction(gi, '/api/photos/cleanup/similar',
       { keep_id: g.keep, remove_ids: remove, max_distance: val('photoDistance'), max_gap: val('photoBurstGap') }, g.count - remove.length);
@@ -16072,7 +16072,7 @@
     return `<div class="photo-modes">${tab('same', `✅ 정리해도 되는 JPG ${d.counts.same.toLocaleString()}장 (${Math.round(d.bytes.same / 1e6).toLocaleString()}MB)`)}${tab('check', `⚠️ 확인 필요 ${d.counts.check.toLocaleString()}장`)}</div>
       <p class="photo-cleanup-note">같은 아이폰으로 같은 순간(소수점 이하 초까지)에 찍힌 HEIC 와 JPG 입니다. ${heicPairs.kind === 'same'
         ? '이미지도 같아서 JPG 를 정리해도 HEIC 원본이 남습니다.' : '편집본이거나 JPG 에만 있는 정보가 있습니다. 이유를 확인하고 고르세요.'}
-        정리할 JPG 를 체크하세요. JPG 에 붙인 설명·태그·좋아요는 HEIC 로 옮겨집니다. 휴지통으로 보낸 JPG 는 되돌릴 수 있고, 완전 삭제한 JPG 는 되돌릴 수 없습니다.</p>
+        정리할 JPG 를 체크하세요. JPG 에 붙인 설명·태그·좋아요·회전은 HEIC 로 합쳐지고, JPG 가 이름 붙은 폴더에 있으면 HEIC 원본을 그 폴더로 옮겨 남깁니다. 휴지통으로 보낸 JPG 는 되돌릴 수 있고, 완전 삭제한 JPG 는 되돌릴 수 없습니다.</p>
       <p id="heicPairPending" class="photo-cleanup-note" role="status"${d.pending ? '' : ' hidden'}>${heicPendingText(d.pending)}</p>
       ${d.total ? '' : '<p style="color:var(--text-muted);">해당하는 짝이 없습니다.</p>'}
       <div id="heicPairList" class="heic-pair-list"></div>

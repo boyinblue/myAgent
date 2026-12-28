@@ -127,11 +127,11 @@ class PhotoDiffTest(base.BurstTestCase):
         return self.get(query)["groups"][0]["best_id"]
 
     def test_heic_is_recommended_when_only_one_of_two(self):
-        jpg, heic = self.shot(NOON, sharpness=3000), self.shot(NOON, size=(320, 240), sharpness=300)
+        jpg, heic = self.shot(NOON, sharpness=3000), self.shot(NOON, sharpness=300)
         self.pair(jpg, heic, 0)
         self.assertEqual(self.best(), jpg)    # 둘 다 HEIC 가 아니면 지금까지의 기준
         self.as_heic(heic)
-        self.assertEqual(self.best(), heic)   # 더 작고 덜 선명해도 HEIC
+        self.assertEqual(self.best(), heic)   # 같은 해상도의 정상 원본이면 HEIC 우선 (덜 선명해도)
         self.flag(jpg, "liked", 1)
         self.assertEqual(self.best(), jpg)    # 좋아요가 먼저
         self.flag(heic, "liked", 1)
@@ -167,10 +167,11 @@ class PhotoDiffTest(base.BurstTestCase):
         self.conn.execute("UPDATE photos SET format = 'JPEG' WHERE id = ?", (heic,))
         self.conn.commit()
         self.assertEqual(self.best(), big)                     # HEIC 가 없으면 고해상도 원본 JPG > 선명한 줄인 사본
+        # 3원칙: HEIC 우선은 리사이즈·저해상도가 아닌 정상 원본 기준 — 작은 HEIC(1000×750)보다 큰 JPG(4032×3024)가 먼저
         self.assertEqual(photo_diff.best_keep([
             {"id": 1, "format": "JPEG", "media_type": "image", "taken_at": NOON, "width": 4032, "height": 3024},
             {"id": 2, "format": "HEIF", "media_type": "image", "taken_at": None, "width": 1000, "height": 750},
-        ]), 2)
+        ]), 1)
 
     def test_heic_is_recommended_in_same_view(self):
         jpg, heic = self.shot(NOON), self.shot(None)
@@ -179,7 +180,7 @@ class PhotoDiffTest(base.BurstTestCase):
         self.compare(same=True)
         self.assertEqual(self.best("?view=same"), heic)   # 촬영 시각이 없어도 HEIC
         self.flag(jpg, "note", "메모")
-        self.assertEqual(self.best("?view=same"), jpg)    # 직접 쓴 설명은 옮겨지지 않으므로 먼저
+        self.assertEqual(self.best("?view=same"), heic)   # 직접 쓴 설명은 버리지 않고 남길 사진으로 병합 — 대표는 HEIC 그대로
 
     def test_same_view_lists_only_identical_pictures(self):
         a, stripped, edited = self.shot(NOON), self.shot(None, sharpness=5000), self.shot(NOON, text="x")
@@ -214,7 +215,35 @@ class PhotoDiffTest(base.BurstTestCase):
         kind, text = got[0]
         self.assertEqual(kind, "same")
         self.assertRegex(text, r"^🟰 그림 같음 · JPG · 640×480 · \d+KB · 촬영 시각 없음 · ✏️ 직접 쓴 설명·태그 있음$")
-        self.assertEqual(self.get("?view=same")["groups"][0]["best_id"], b)
+        # 설명은 남길 사진으로 병합하므로 대표를 바꾸지 않습니다 (같은 화질·같은 폴더면 먼저 등록된 쪽)
+        self.assertEqual(self.get("?view=same")["groups"][0]["best_id"], a)
+
+    def test_three_principles_image_size_then_location(self):
+        # 3원칙: 어떤 이미지를 쓸지는 HEIC·용량, 화질이 비슷하면 어디에 있는지(이름 붙인 폴더 > 날짜 > 자동 올리기)
+        small_auto = self.shot(NOON, folder="자동 올리기")
+        big_date = self.shot(NOON, folder="21년도/202110")
+        self.conn.execute("UPDATE photos SET size_bytes = 1200000 WHERE id = ?", (small_auto,))
+        self.conn.execute("UPDATE photos SET size_bytes = 2800000 WHERE id = ?", (big_date,))
+        self.conn.commit()
+        self.pair(small_auto, big_date, 0)
+        self.compare(same=True)
+        self.assertEqual(self.best("?view=same"), big_date)   # 자동 올리기 1.2MB vs 날짜 폴더 2.8MB → 큰 용량
+
+        # 용량 차이가 2% 안이면 같은 화질 → 이름 붙인 폴더 > 날짜 폴더 > 자동 올리기
+        self.conn.execute("UPDATE photos SET size_bytes = 2810000 WHERE id = ?", (small_auto,))
+        self.conn.commit()
+        self.assertEqual(self.best("?view=same"), big_date)   # 자동 올리기는 이름 붙인 폴더가 아님 → 날짜 폴더 우선
+        moved = self.shot(NOON, folder="제주여행")
+        self.conn.execute("UPDATE photos SET size_bytes = 2810000 WHERE id = ?", (moved,))
+        self.conn.commit()
+        self.pair(big_date, moved, 0)
+        self.pair(small_auto, moved, 0)
+        self.compare(same=True)
+        self.assertEqual(self.best("?view=same"), moved)       # 이름 붙인 폴더 > 날짜 폴더
+        self.assertEqual(photo_diff.location_pick([
+            {"id": 1, "folders": {"Pictures/자동 올리기"}, "files": [{"id": 1, "media_id": 1, "rel_path": "Pictures/자동 올리기/a.jpg", "first_seen_at": "2026-01-01"}]},
+            {"id": 2, "folders": {"Pictures/21년도/202110"}, "files": [{"id": 2, "media_id": 1, "rel_path": "Pictures/21년도/202110/b.jpg", "first_seen_at": "2026-01-02"}]},
+        ]), 2)
 
     def test_unreadable_original_is_reported_once(self):
         a, b = self.shot(NOON), self.shot(NOON)

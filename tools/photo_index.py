@@ -363,6 +363,24 @@ CREATE TABLE IF NOT EXISTS photo_trash (
     purged_at TEXT                      -- 정리함에서 완전히 지운 시각
 );
 
+-- 3원칙(화질·위치·병합) 중 '화질 좋은 이미지(A)를 위치 좋은 폴더(B)로 옮겨 남김' 기록.
+-- 정리 묶음(batch)을 되돌릴 때 이 기록으로 A 파일을 원래 자리로 돌리고 B 의 휴지통 파일을 복원합니다.
+CREATE TABLE IF NOT EXISTS photo_relocations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch TEXT,                         -- photo_trash.batch 와 같은 정리 묶음
+    media_id INTEGER NOT NULL,
+    file_id INTEGER NOT NULL,           -- 옮긴 photo_files.id (남긴 사진의 파일)
+    keep_photo_id INTEGER NOT NULL,
+    keep_sha256 TEXT,
+    drop_photo_id INTEGER,              -- 위치를 내준(휴지통으로 간) 사진
+    drop_sha256 TEXT,
+    from_rel TEXT NOT NULL,             -- 이미지가 원래 있던 상대 경로
+    to_rel TEXT NOT NULL,               -- 옮겨 남긴 상대 경로 (위치 좋은 폴더)
+    deleted_row_json TEXT,              -- to_rel 에 있던 missing photo_files 행 (되돌릴 때 복원)
+    moved_at TEXT NOT NULL,
+    undone_at TEXT
+);
+
 -- LLM(비전 모델) 분석 결과 (tools/photo_ai.py). 사진 내용(sha256) 기준이라 재인덱싱·다른 매체 사본에도 그대로 적용됩니다.
 CREATE TABLE IF NOT EXISTS photo_ai (
     sha256 TEXT PRIMARY KEY,
@@ -4953,6 +4971,153 @@ def sync_original_filenames(conn, items, *, actor="iPhone 앱", dry_run=False):
     return summary, details
 
 
+def ensure_relocations_table(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS photo_relocations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, batch TEXT, media_id INTEGER NOT NULL, file_id INTEGER NOT NULL,
+        keep_photo_id INTEGER NOT NULL, keep_sha256 TEXT, drop_photo_id INTEGER, drop_sha256 TEXT,
+        from_rel TEXT NOT NULL, to_rel TEXT NOT NULL, deleted_row_json TEXT, moved_at TEXT NOT NULL, undone_at TEXT)""")
+
+
+def _ext_of(rel):
+    return os.path.splitext(rel or "")[1].lower()
+
+
+def relocate_file(conn, cfg, file_id, target_rel, *, actor=None, batch=None, keep_photo_id=None, keep_sha256=None,
+                  drop_photo_id=None, drop_sha256=None, detail=None):
+    """3원칙: 화질 좋은 이미지(A)의 파일을 위치로 고른 폴더(B)의 경로로 옮기고 DB(photo_files.rel_path)를 고칩니다.
+    B 경로의 옛 파일은 이미 휴지통으로 옮겨져 missing=1 행만 남아 있어야 하며(drop_photo_id), 그 행은 지우고
+    내용을 photo_relocations 에 남깁니다 — 정리 묶음을 되돌리면 이 파일을 원래 자리로 돌립니다.
+    같은 매체 안 os.rename 만 씁니다. 실패하면 파일·DB 를 원상태로 되돌리고 ValueError/sqlite3.Error 를 올립니다.
+    반환: {rel_path, old_rel, deleted_row, relocation_id, already}"""
+    ensure_relocations_table(conn)
+    row = conn.execute("""SELECT f.id, f.photo_id, f.media_id, f.rel_path, f.file_name, f.extension, f.size_bytes, f.missing,
+                               m.name AS media
+                        FROM photo_files f JOIN media m ON m.id = f.media_id WHERE f.id = ?""", (file_id,)).fetchone()
+    if row is None:
+        raise ValueError("파일을 찾을 수 없습니다")
+    old_rel = row["rel_path"]
+    if old_rel == target_rel:
+        return {"rel_path": target_rel, "old_rel": old_rel, "deleted_row": None, "relocation_id": None, "already": True}
+    if row["missing"]:
+        raise ValueError("이미 정리된 파일입니다")
+    root = _media_roots(conn, cfg, [row["media_id"]]).get(row["media_id"])
+    if root is None:
+        raise ValueError("매체가 연결되어 있지 않습니다")
+    src, dest = (root / old_rel).resolve(), (root / target_rel).resolve()
+    if not (_inside(root, src) and _inside(root, dest)) or _inside(root / TRASH_DIR, dest):
+        raise ValueError("옮길 수 없는 경로입니다")
+    conflict = conn.execute(
+        """SELECT * FROM photo_files WHERE media_id = ? AND rel_path = ? AND id != ?""",
+        (row["media_id"], target_rel, file_id)).fetchone()
+    if conflict is not None:
+        if not conflict["missing"] or (drop_photo_id is not None and conflict["photo_id"] != drop_photo_id):
+            raise ValueError("옮길 위치에 다른 파일이 있습니다")
+    # 파일 이동 — 이전 시도가 파일만 옮기고 DB 를 못 마쳤을 수 있어 두 경우 모두 받아 줍니다(재시도 안전)
+    moved = False
+    if src.is_file():
+        if row["size_bytes"] is not None and src.stat().st_size != row["size_bytes"]:
+            raise ValueError("인덱싱 후 파일이 바뀌었습니다 (다시 스캔 필요)")
+        if dest.exists():
+            raise ValueError("옮길 위치에 파일이 이미 있습니다")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(src, dest)
+        moved = True
+    elif dest.is_file() and not src.exists():
+        if row["size_bytes"] is not None and dest.stat().st_size != row["size_bytes"]:
+            raise ValueError("옮길 위치의 파일 크기가 다릅니다")
+        moved = True
+    else:
+        raise ValueError("원본 파일이 없습니다")
+    deleted = dict(conflict) if conflict is not None else None
+    now = now_iso()
+    try:
+        if conflict is not None:
+            conn.execute("DELETE FROM photo_files WHERE id = ?", (conflict["id"],))
+        conn.execute(
+            """UPDATE photo_files SET rel_path = ?, file_name = ?, extension = ?, missing = 0, changed_at = ?, last_seen_at = ?
+               WHERE id = ?""",
+            (target_rel, os.path.basename(target_rel), _ext_of(target_rel), now, now, file_id))
+        rid = conn.execute(
+            """INSERT INTO photo_relocations (batch, media_id, file_id, keep_photo_id, keep_sha256, drop_photo_id, drop_sha256,
+                   from_rel, to_rel, deleted_row_json, moved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (batch, row["media_id"], file_id, keep_photo_id or row["photo_id"], keep_sha256, drop_photo_id, drop_sha256,
+             old_rel, target_rel, json.dumps(deleted, ensure_ascii=False) if deleted else None, now)).lastrowid
+        record_photo_history(conn, keep_photo_id or row["photo_id"], "moved", actor=actor,
+                             detail=detail or f"{row['media']}:{old_rel} → {target_rel}", sha256=keep_sha256)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        if moved and dest.exists() and not src.exists():
+            try:
+                os.rename(dest, src)   # DB 기록이 실패하면 파일을 원래 자리로 되돌립니다
+            except OSError:
+                pass
+        raise
+    return {"rel_path": old_rel, "old_rel": old_rel, "deleted_row": deleted, "relocation_id": rid, "already": False}
+
+
+def undo_relocation(conn, cfg, relocation_id, *, actor=None):
+    """photo_relocations 한 건을 되돌립니다 — 남긴 사진 파일을 원래 자리(from_rel)로 돌리고
+    옮길 때 지운 위치 사진의 photo_files 행(deleted_row_json)을 되살립니다. 묶음 되돌리기(restore) 전에 부릅니다."""
+    ensure_relocations_table(conn)
+    row = conn.execute("SELECT * FROM photo_relocations WHERE id = ? AND undone_at IS NULL", (relocation_id,)).fetchone()
+    if row is None:
+        return False
+    root = _media_roots(conn, cfg, [row["media_id"]]).get(row["media_id"])
+    if root is None:
+        return False
+    src, dest = (root / row["to_rel"]).resolve(), (root / row["from_rel"]).resolve()
+    if not (_inside(root, src) and _inside(root, dest)):
+        return False
+    moved = False
+    if src.is_file():
+        if dest.exists():
+            return False            # 원래 자리에 다른 파일이 생겼음
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(src, dest)
+        moved = True
+    elif not dest.is_file():
+        return False
+    now = now_iso()
+    try:
+        def work():
+            conn.execute("UPDATE photo_files SET rel_path = ?, file_name = ?, extension = ?, changed_at = ? WHERE id = ?",
+                         (row["from_rel"], os.path.basename(row["from_rel"]), _ext_of(row["from_rel"]), now, row["file_id"]))
+            if row["deleted_row_json"]:
+                deleted = json.loads(row["deleted_row_json"])
+                cols = list(deleted)
+                conn.execute(f"INSERT OR IGNORE INTO photo_files ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                             [deleted[c] for c in cols])
+            conn.execute("UPDATE photo_relocations SET undone_at = ? WHERE id = ?", (now, relocation_id))
+            record_photo_history(conn, row["keep_photo_id"], "moved", actor=actor or "되돌리기",
+                                 detail=f"위치 이동 되돌림: {row['to_rel']} → {row['from_rel']}", sha256=row["keep_sha256"])
+            conn.commit()
+        with_db_retry(conn, work, immediate=True)
+    except Exception:
+        if moved and dest.exists() and not src.exists():
+            try:
+                os.rename(dest, src)
+            except OSError:
+                pass
+        raise
+    return True
+
+
+def _undo_relocations_for_restore(conn, cfg, trash_row):
+    """복원할 휴지통 행에 딸린 위치 이동(photo_relocations)을 먼저 되돌립니다."""
+    try:
+        relocs = [r[0] for r in conn.execute(
+            "SELECT id FROM photo_relocations WHERE batch = ? AND drop_photo_id = ? AND undone_at IS NULL ORDER BY id",
+            (trash_row["batch"], trash_row["photo_id"]))]
+    except sqlite3.Error:
+        return 0
+    done = 0
+    for rid in relocs:
+        if undo_relocation(conn, cfg, rid, actor="되돌리기"):
+            done += 1
+    return done
+
+
 def restore_batch(conn, cfg, batch):
     """정리 묶음을 원래 위치로 되돌립니다. 원래 위치에 이미 파일이 있으면 건너뜁니다."""
     rows = conn.execute("""SELECT t.*, m.name AS media FROM photo_trash t JOIN media m ON m.id = t.media_id
@@ -4981,6 +5146,7 @@ def _restore_rows(conn, cfg, rows):
         if root is None:
             skipped.append((label, "매체가 연결되어 있지 않음"))
             continue
+        _undo_relocations_for_restore(conn, cfg, r)   # 위치 이동을 먼저 되돌려 원래 자리를 비웁니다
         src, dest = resolve_trash_path(cfg, root, r["trash_rel_path"]), (root / r["rel_path"]).resolve()
         dest_ok = _inside(root, dest) or any(_inside(lr, dest) for lr in linked_roots(cfg))
         if src is None or not dest_ok:

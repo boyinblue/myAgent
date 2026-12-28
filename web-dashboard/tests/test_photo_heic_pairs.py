@@ -139,7 +139,8 @@ class HeicPairsTest(unittest.TestCase):
                              VALUES (?, 0, 0, 1, 1, 7, 'manual', ?, ?)""", (self.sha(face), T, T))
         self.conn.execute("INSERT INTO photo_flags (sha256, crop_json) VALUES (?, '{}')", (self.sha(crop),))
         self.conn.commit()
-        self.assertEqual([self.pairs()[p][1] for p in (face, crop)], ["check", "check"])
+        # 3원칙: JPG 에만 있는 얼굴 이름은 병합(carry_over)하므로 'same', 자르기 편집은 병합할 수 없어 'check'
+        self.assertEqual([self.pairs()[p][1] for p in (face, crop)], ["same", "check"])
 
     def test_similar_api_exposes_heic_tab_count(self):
         self.add("202506/IMG_1.HEIC")
@@ -161,13 +162,18 @@ class HeicPairsTest(unittest.TestCase):
         self.add("202506/IMG_1.HEIC")
         jpg = self.add("2506/1.JPG")
         for result, word in (((0, 1.9, 7.0), "그림이 다름"), ((0, 0.3, 70.0), "그림이 다름"),
-                             ((270, 0.3, 1.0), "방향"), ((None, None, None), "비율")):
+                             ((None, None, None), "비율")):
             self.conn.execute("DELETE FROM photo_pair_checks")
             self.conn.commit()
             self.compare.return_value = result
             _, kind, reasons = self.pairs()[jpg]
             self.assertEqual((kind, len(reasons)), ("check", 1), result)
             self.assertIn(word, reasons[0])
+        # 3원칙: 그림 방향이 달라도(turn) 회전 병합으로 화면 방향을 맞출 수 있으면 'same'
+        self.conn.execute("DELETE FROM photo_pair_checks")
+        self.conn.commit()
+        self.compare.return_value = (270, 0.3, 1.0)
+        self.assertEqual(self.pairs()[jpg][1:], ("same", []))
 
     def test_unreadable_original_needs_check_and_is_retried_later(self):
         self.add("202506/IMG_1.HEIC")
@@ -181,24 +187,33 @@ class HeicPairsTest(unittest.TestCase):
         self.assertEqual(self.pairs()[jpg][1], "same")
 
     def test_event_folder_without_heic_needs_check(self):
+        # 3원칙: 이름 붙인 폴더(20250611_여행)가 날짜 폴더(202506)보다 위치가 좋으므로
+        # 확인 필요가 아니라, HEIC 원본을 그 폴더로 옮겨 남기는 'same' 후보가 됩니다.
         heic = self.add("202506/IMG_1.HEIC")
         jpg = self.add("20250611_여행/1.JPG")
+        self.check()
         _, kind, reasons = self.pairs()[jpg]
-        self.assertEqual(kind, "check")
-        self.assertIn("20250611_여행", reasons[0])
-        self.conn.execute("UPDATE photo_files SET rel_path = '20250611_여행/IMG_1.HEIC' WHERE photo_id = ?", (heic,))
-        self.conn.commit()
-        self.assertEqual(hp.find_pairs(self.conn)[0]["jpgs"][0]["kind"], "same")
+        self.assertEqual((kind, reasons), ("same", []))
+        res = self.clean(jpg).get_json()
+        self.assertEqual((res["moved"], res["skipped"]), (1, []))
+        self.assertFalse((self.root / "202506/IMG_1.HEIC").exists())
+        self.assertTrue((self.root / "20250611_여행/IMG_1.HEIC").exists())   # HEIC 원본이 이름 붙인 폴더로 이동
+        self.assertFalse((self.root / "20250611_여행/1.JPG").exists())
+        frow = self.conn.execute("SELECT rel_path FROM photo_files WHERE photo_id = ? AND missing = 0", (heic,)).fetchone()
+        self.assertEqual(frow[0], "20250611_여행/IMG_1.HEIC")
 
     def test_jpg_only_rotation_needs_check(self):
         heic = self.add("202506/IMG_1.HEIC")
         jpg = self.add("2506/1.JPG")
         self.conn.execute("INSERT INTO photo_flags (sha256, rotation) VALUES (?, 270)", (self.sha(jpg),))
         self.conn.commit()
-        self.assertEqual(self.pairs()[jpg][1:], ("check", ["JPG 에만 보기 회전이 있음"]))
-        self.conn.execute("INSERT INTO photo_flags (sha256, rotation) VALUES (?, 270)", (self.sha(heic),))
-        self.conn.commit()
-        self.assertEqual(self.pairs()[jpg][1], "same")
+        # 3원칙: JPG 에만 있는 보기 회전은 확인 필요가 아니라 HEIC 로 병합됩니다
+        self.check()
+        self.assertEqual(self.pairs()[jpg][1:], ("same", []))
+        res = self.clean(jpg).get_json()
+        self.assertEqual((res["moved"], res["skipped"]), (1, []))
+        self.assertEqual(self.conn.execute("SELECT rotation FROM photo_flags WHERE sha256 = ?",
+                                           (self.sha(heic),)).fetchone()[0], 270)
 
     def test_list_api_compares_within_budget_and_reports_pending(self):
         self.add("202506/IMG_1.HEIC")
@@ -247,7 +262,9 @@ class HeicPairsTest(unittest.TestCase):
         self.assertEqual(list(self.pairs()), [stay])
         self.assertEqual(tuple(self.conn.execute(
             "SELECT note, user_title, liked FROM photo_flags WHERE sha256 = ?", (hs,)).fetchone()), ("메모", "HEIC 제목", 1))
-        self.assertEqual([r[0] for r in self.conn.execute("SELECT tag FROM photo_tags WHERE sha256 = ?", (hs,))], ["가족"])
+        # 직접 쓴 태그(user)와 AI 태그 모두 남길 사진으로 병합됩니다
+        self.assertEqual(sorted(r[0] for r in self.conn.execute("SELECT tag FROM photo_tags WHERE sha256 = ?", (hs,))),
+                         ["가족", "자동"])
         t = self.conn.execute("SELECT id, reason, kept_photo_id FROM photo_trash").fetchone()
         self.assertEqual((t["reason"], t["kept_photo_id"]), ("heic", heic))
         self.client.post("/api/photos/trash/restore", json={"ids": [t["id"]]}, environ_base=LOCAL)
@@ -318,7 +335,8 @@ class PictureCheckTest(unittest.TestCase):
         self.assertIn("그림이 다름", self.reason(text))
         self.assertIn("그림이 다름", self.reason(ImageEnhance.Brightness(self.img).enhance(1.06)))
         self.assertIn("비율", self.reason(self.img.crop((0, 0, 1600, 900))))
-        self.assertIn("방향", self.reason(self.img.rotate(90, expand=True)))
+        # 3원칙: 방향이 다른 사본은 회전 병합으로 처리하므로 확인 필요 사유가 비어 있습니다
+        self.assertIsNone(self.reason(self.img.rotate(90, expand=True)))
 
     def test_ultra_wide_panorama_thumbnail_rounding_is_not_a_ratio_mismatch(self):
         """아주 긴 파노라마는 1000px 썸네일의 정수 반올림(1000×270 vs 1000×271) 때문에 '가로세로 비율이 다름'
@@ -438,8 +456,8 @@ class ThumbCompareTest(unittest.TestCase):
         orig = hp.compare_images(self.root / "a.heic", self.root / "turn.jpg")
         self.assertNotIn(orig[0], (0, None))
         self.assertEqual(got[0], orig[0])
-        self.assertEqual(hp._picture_reason({"version": hp.CHECK_VERSION, "error": None, "turn": got[0],
-                                              "diff": got[1], "local_diff": got[2]})[0], "사진 방향이 다름")
+        self.assertIsNone(hp._picture_reason({"version": hp.CHECK_VERSION, "error": None, "turn": got[0],
+                                              "diff": got[1], "local_diff": got[2]})[0])
 
     def test_check_pairs_saves_thumbnail_result_and_budget(self):
         same = self.add("same.jpg", 2)

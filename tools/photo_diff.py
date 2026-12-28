@@ -7,6 +7,7 @@
 아직 비교하지 않은 사진은 pending 으로 알려 줍니다. 화면이 check_pairs 를 나눠 부른 뒤 다시 설명을 받습니다.
 """
 
+import os
 import re
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -22,6 +23,27 @@ SMALLER = 0.95               # 화소 수가 이 비율보다 적으면 줄인 �
 # 크기를 줄인 사본은 다시 압축하며 조금 달라집니다 (실제 사진 표본에서 대부분 평균 3·칸 10 이하)
 RESIZED_DIFF, RESIZED_LOCAL_DIFF = heic_pairs.RESIZED_MAX_DIFF, heic_pairs.RESIZED_MAX_LOCAL_DIFF
 SAME_BYTES = 0.001           # 찍은 시각이 다른 사진은 파일 크기까지 거의 같을 때만 같은 그림인지 비교합니다
+
+# ---------------------------------------------------------------- 중복 사진 3원칙 (화질 · 위치 · 병합)
+# 세진 님 지시(2026-12-28): "어떤 이미지를 쓸 것인지는 heic나 용량으로 결정하고, 어디에 있는 것을 남길지는
+# 구체적인 디렉토리명으로 결정하고, 회전이나 설명이나 테그는 병합하는걸로 하자."
+#   1) image_pick  — HEIC(정상 원본) > 큰 해상도 > 큰 용량. 용량 차이가 SIZE_TIE_RATIO 안이면 같은 화질로 봅니다.
+#   2) location_pick — 이름 붙인 폴더 > 날짜 폴더 > 일반/루트 > '자동 올리기'. 같은 등급이면 먼저 등록된(기존) 폴더.
+#   3) merge       — 설명·태그·좋아요·민감/숨김·회전·GPS·촬영시각·조회수를 남길 사진으로 합칩니다(photo_auto_dedupe.carry_over).
+AUTO_UPLOAD_FOLDER = "자동 올리기"   # 자동 업로드 사본이 모이는 폴더 — 이름 붙인 폴더로 보지 않습니다
+SIZE_TIE_RATIO = 0.02        # 용량이 2% 안이면 화질 차이 없음으로 보고 위치(어디에 있는지)로 고릅니다
+SIZE_TIE_ABS = 1024          # 1KB 안의 차이(EXIF·주석 몇 바이트)도 화질 차이로 보지 않습니다
+_DATE_FOLDER_RE = re.compile(r"^(?:\d{2,4}년도?|\d{4}|\d{6}|\d{8}|\d{2,4}[-_.]\d{1,2}(?:[-_.]\d{1,2})?)$")
+# 폴더 이름에는 있지만 무슨 일·장소인지 말해 주지 않는 일반 이름
+_GENERIC_FOLDERS = {
+    "pictures", "picture", "photos", "photo", "images", "image", "사진", "저장된 사진", "기타", "etc", "misc",
+    "동영상", "videos", "video", "download", "downloads", "다운로드", "camera", "카메라", "dcim", "dcim1",
+    "100andro", "새 폴더", "new folder", "카카오톡", "kakaotalk", "screenshots", "스크린샷", "temp", "tmp",
+    "backup", "백업", "sdcard", "sd카드", "sd 카드",
+}
+LOCATION_NAMED, LOCATION_DATE, LOCATION_GENERIC, LOCATION_AUTO_UPLOAD = 3, 2, 1, 0
+LOCATION_TIER_LABELS = {LOCATION_NAMED: "이름 붙인 폴더", LOCATION_DATE: "날짜 폴더",
+                        LOCATION_GENERIC: "일반 폴더", LOCATION_AUTO_UPLOAD: "자동 올리기"}
 
 
 def _pixels(p):
@@ -41,15 +63,20 @@ def _time(p):
 
 
 def load(conn, ids):
-    """설명에 필요한 사진 정보 {id: {...}}. mine: 직접 붙인 설명·제목·태그가 있는지, folders: 들어 있는 폴더들."""
-    out, folders = {}, defaultdict(set)
+    """설명에 필요한 사진 정보 {id: {...}}. mine: 직접 붙인 설명·제목·태그가 있는지, folders: 들어 있는 폴더들.
+    files: 살아 있는 파일 행(id, media_id, rel_path, first_seen_at, size_bytes) · folder_seen: 폴더별 처음 등록한 시각."""
+    out, folders, files = {}, defaultdict(set), defaultdict(list)
     for chunk in heic_pairs._chunks(set(ids)):
         marks = ",".join("?" * len(chunk))
-        for f in conn.execute(f"SELECT photo_id, rel_path FROM photo_files WHERE missing = 0 AND photo_id IN ({marks})", chunk):
+        for f in conn.execute(
+                f"""SELECT photo_id, id, media_id, rel_path, first_seen_at, size_bytes FROM photo_files
+                    WHERE missing = 0 AND photo_id IN ({marks}) ORDER BY id""", chunk):
             folders[f["photo_id"]].add(f["rel_path"].rpartition("/")[0])
+            files[f["photo_id"]].append({"id": f["id"], "media_id": f["media_id"], "rel_path": f["rel_path"],
+                                          "first_seen_at": f["first_seen_at"], "size_bytes": f["size_bytes"]})
         for r in conn.execute(
                 f"""SELECT id, sha256, format, COALESCE(media_type, 'image') AS media_type, taken_at, width, height, size_bytes,
-                           sharpness, clipped_ratio, phash, phash_variants, gps_latitude, exif_json,
+                           sharpness, clipped_ratio, phash, phash_variants, gps_latitude, exif_json, error,
                            EXISTS (SELECT 1 FROM photo_flags f WHERE f.sha256 = p.sha256
                                    AND (COALESCE(f.note, '') <> '' OR COALESCE(f.user_title, '') <> ''))
                            OR EXISTS (SELECT 1 FROM photo_tags t WHERE t.sha256 = p.sha256 AND t.source = 'user') AS mine
@@ -57,6 +84,13 @@ def load(conn, ids):
             out[r["id"]] = {**dict(r), "time": _time(r), "subsec": photo_burst._subsec(r["exif_json"])}
     for pid, p in out.items():
         p["folders"] = folders[pid]
+        p["files"] = files[pid]
+        seen = {}
+        for f in p["files"]:
+            folder, ts = f["rel_path"].rpartition("/")[0], f.get("first_seen_at")
+            if folder not in seen or (ts and (not seen[folder] or ts < seen[folder])):
+                seen[folder] = ts
+        p["folder_seen"] = seen
     return out
 
 
@@ -120,8 +154,9 @@ def _facts(ref, p):
 
 
 def _named_folders(ref, p):
-    names = {f.rpartition("/")[2] for f in p["folders"] - ref["folders"]}
-    return [f"📁 {n}" for n in sorted(names) if n and not heic_pairs._DATE_FOLDER.match(n)]
+    """기준 사진에 없고 p 에만 있는 '이름 붙인 폴더'(날짜 폴더·자동 올리기는 제외) 이름들."""
+    names = {f.rpartition("/")[2] for f in p["folders"] - ref["folders"] if folder_tier(f) == LOCATION_NAMED}
+    return [f"📁 {n}" for n in sorted(names) if n]
 
 
 def _format_label(p):
@@ -277,11 +312,141 @@ def heic_of_two(photos):
     return heic[0] if len(photos) == 2 and len(heic) == 1 and all(p["media_type"] == "image" for p in photos) else None
 
 
+# ---------------------------------------------------------------- 중복 사진 3원칙 — 화질 · 위치
+
+def _seen_epoch(seen):
+    if not seen:
+        return None
+    try:
+        return datetime.fromisoformat(str(seen).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def folder_tier(folder):
+    """폴더 등급 — 3 이름 붙인 폴더(행사·주제) · 2 날짜 폴더 · 1 일반/루트 · 0 '자동 올리기'."""
+    parts = [p for p in (folder or "").replace("\\", "/").split("/") if p]
+    if AUTO_UPLOAD_FOLDER in parts:
+        return LOCATION_AUTO_UPLOAD
+    tier = LOCATION_GENERIC
+    for part in parts:
+        if _DATE_FOLDER_RE.match(part):
+            tier = max(tier, LOCATION_DATE)
+        elif part.strip().lower() in _GENERIC_FOLDERS:
+            continue
+        else:
+            tier = LOCATION_NAMED
+    return tier
+
+
+def folder_key(folder, seen=None):
+    """폴더 하나의 위치 순위(클수록 좋음): 등급 → 먼저 등록된(기존) 폴더 → 더 구체적인 하위 경로.
+    다 같으면 location_key 가 먼저 등록된 사진(-id) 순으로 결정론적으로 고릅니다."""
+    parts = [p for p in (folder or "").replace("\\", "/").split("/") if p]
+    ts = _seen_epoch(seen)
+    earlier = -ts if ts is not None else float("-inf")
+    return (folder_tier(folder), earlier, len(parts))
+
+
+def best_file(p):
+    """사진이 살아 있는 파일 가운데 위치가 가장 좋은 파일 행."""
+    files = p.get("files") or []
+    if files:
+        return max(files, key=lambda f: (*folder_key(f["rel_path"].rpartition("/")[0], f.get("first_seen_at")),
+                                         -int(f.get("id") or 0)))
+    folders = p.get("folders") or ()
+    if not folders:
+        return None
+    seen = p.get("folder_seen") or {}
+    folder = max(folders, key=lambda f: folder_key(f, seen.get(f)))
+    return {"rel_path": f"{folder}/{p.get('file_name') or ''}".strip("/"), "first_seen_at": seen.get(folder),
+            "media_id": None, "id": None}
+
+
+def location_key(p):
+    """어디에 있는 것을 남길지 — 이 사진의 가장 좋은 폴더의 위치 순위(클수록 좋음).
+    같은 순위면 먼저 등록된 사진(-id)을 고릅니다 (결정론적 타이브레이크)."""
+    bf = best_file(p)
+    if bf is None:
+        return (*folder_key("", None), -int(p.get("id") or 0))
+    folder = bf["rel_path"].rpartition("/")[0]
+    return (*folder_key(folder, bf.get("first_seen_at")), -int(p.get("id") or 0))
+
+
+def location_pick(photos):
+    """남길 위치(폴더)를 가진 사진 — 이름 붙인 폴더 > 날짜 폴더 > 일반/루트 > '자동 올리기'.
+    같은 등급이면 먼저 등록된(기존) 폴더 → 더 구체적인 하위 경로 → 이름 → 먼저 등록된 사진 순."""
+    if not photos:
+        return None
+    return max(photos, key=location_key)["id"]
+
+
+def _image_base(p, max_px):
+    is_img = 1 if p.get("media_type", "image") == "image" else 0
+    ok = 1 if is_img and not p.get("error") else 0
+    px = _pixels(p)
+    normal = 1 if (is_img and max_px and px >= max_px * SMALLER) else 0
+    heic = 1 if p.get("format") == "HEIF" else 0
+    return (is_img, ok, normal, heic, px)
+
+
+def image_better(a, b, max_px=None):
+    """a 의 이미지가 b 보다 좋은지: 1(a) · -1(b) · 0(같은 화질 — 용량 차이가 SIZE_TIE_RATIO 안).
+    HEIC(리사이즈·손상·저해상도가 아닌 정상 원본) > 고해상도 > 큰 용량 순."""
+    if max_px is None:
+        max_px = max((_pixels(p) for p in (a, b) if p.get("media_type", "image") == "image"), default=0)
+    ka, kb = _image_base(a, max_px), _image_base(b, max_px)
+    if ka != kb:
+        return 1 if ka > kb else -1
+    sa, sb = a.get("size_bytes") or 0, b.get("size_bytes") or 0
+    if abs(sa - sb) <= max(SIZE_TIE_ABS, SIZE_TIE_RATIO * max(sa, sb)):
+        return 0
+    return 1 if sa > sb else -1
+
+
+def pick_keeper(photos):
+    """3원칙 대표(남길 사진) id — 화질(HEIC·해상도·용량)로 이미지를 고르고,
+    화질이 같으면 위치(이름 붙인 폴더 > 날짜 폴더 > '자동 올리기')로 고릅니다."""
+    if not photos:
+        return None
+    max_px = max((_pixels(p) for p in photos if p.get("media_type", "image") == "image"), default=0)
+    best = None
+    for p in sorted(photos, key=lambda x: (location_key(x), -int(x.get("id") or 0)), reverse=True):
+        if best is None:
+            best = p
+            continue
+        if image_better(p, best, max_px) > 0:
+            best = p
+    return best["id"]
+
+
+def merged_rotation(keep_rot, drop_rot, turn, keep_is_first):
+    """버려지는 사본(drop)의 화면 방향을 남길 사진(keep)으로 병합할 때 keep 에 둘 보기 회전 각도.
+    turn: photo_pair_checks.turn (second 를 반시계로 turn° 돌리면 first 와 같은 그림).
+    같은 화면 방향 조건은 (회전_first - 회전_second) % 360 == turn % 360 입니다.
+    돌려줍니다: (새 회전 각도 또는 None, 못 옮기는 이유 또는 None).
+      · 사본의 화면 방향(보기 회전 + 그림 방향차)에 맞도록 keep 의 보기 회전을 정합니다.
+      · keep 에 사용자가 이미 돌려 둔 보기 회전이 있고 그 방향이 사본과 다르면 None (사용자 회전 충돌).
+      · turn(그림 방향 비교 결과)이 없으면 사본의 보기 회전을 안전하게 옮길 수 없을 때 None."""
+    kr, dr = int(keep_rot or 0) % 360, int(drop_rot or 0) % 360
+    if turn is None:
+        if dr == 0:
+            return kr, None
+        if kr == 0:
+            return None, "사본의 보기 회전을 옮기려면 그림 방향 비교가 필요함"
+        return (kr, None) if kr == dr else (None, "보기 회전이 서로 다름")
+    desired = (dr + int(turn)) % 360 if keep_is_first else (dr - int(turn)) % 360
+    if kr == desired:
+        return kr, None
+    if kr == 0:
+        return desired, None
+    return None, f"보기 회전이 서로 다름 (남길 쪽 {kr}° · 사본 {dr}° · 방향차 {int(turn)}°)"
+
+
 def best_keep(photos, liked=()):
-    """비슷한 사진 묶음에서 남길 대표 id — 모든 보기(전체·연속·그 밖·그림 같은 사본)에 같은 규칙을 씁니다.
-    좋아요 → 직접 쓴 설명·제목·태그 → HEIC → 고해상도(촬영 시각 있음) 원본 JPG → 줄인 사본 순.
-    같은 단계에서는 선명도·노출·해상도 품질 점수 → 촬영 시각 → 위치 → 촬영 정보 → 용량 → id 순입니다.
-    '충돌·편집·회전' 안전장치는 photo_diff.same_candidates / cleanup 쪽에서 그대로 막습니다."""
+    """그림이 서로 다른(연속 촬영 등) 묶음의 대표 — 기존 품질 순서를 그대로 씁니다.
+    좋아요 → 직접 쓴 설명·제목·태그 → HEIC(정상 원본) → 고해상도(촬영 시각 있음) 원본 JPG → 줄인 사본 순.
+    같은 단계에서는 선명도·노출·해상도 품질 점수 → 촬영 시각 → 위치 → 촬영 정보 → 용량 → id 순입니다."""
     if not photos:
         return None
     liked = set(liked or ())
@@ -292,11 +457,11 @@ def best_keep(photos, liked=()):
     def tier(p):
         if p.get("media_type", "image") != "image":
             return -1
-        if p.get("format") == "HEIF":
-            return 3
         px = _pixels(p)
         if max_px and px < max_px * SMALLER:
-            return 0                      # 줄인 사본
+            return 0                      # 줄인 사본 (HEIC 라도 저해상도면 앞에 두지 않음)
+        if p.get("format") == "HEIF":
+            return 3                      # 정상 해상도 HEIC 원본
         if _time(p) is not None:
             return 2                      # 고해상도(날짜 있음) 원본
         return 1                          # 고해상도지만 촬영 시각 없음
@@ -314,25 +479,19 @@ def best_keep(photos, liked=()):
     return max(photos, key=key)["id"]
 
 
-def best_same(photos, liked):
-    """그림이 같은 사본 묶음의 대표. 크기가 같은 JPG 끼리는 화질 차이가 없으므로
-    좋아요 → 직접 쓴 설명·태그 → 촬영 시각 → 위치 → 이름 붙인 폴더 → 촬영 정보가 많은(파일이 큰) 것 → 먼저 등록된 것 순이고,
-    그 밖에는 best_keep 과 같습니다. 자동 정리(photo_auto_dedupe 규칙 3)와 화면 추천이 함께 씁니다."""
-    if not photos or len({_shape(p) for p in photos}) > 1 or any(p["format"] not in heic_pairs.JPG_FORMATS for p in photos):
-        return best_keep(photos, liked)
-
-    def named(p):
-        names = (f.rpartition("/")[2] for f in p["folders"])
-        return any(n and not heic_pairs._DATE_FOLDER.match(n) for n in names)
-
-    return max(photos, key=lambda p: (p["id"] in liked, bool(p["mine"]), _time(p) is not None, p["taken_at"] is not None,
-                                      p["gps_latitude"] is not None, named(p), p["size_bytes"] or 0, -p["id"]))["id"]
+def best_same(photos, liked=()):
+    """그림이 같은 사본 묶음의 대표 — 3원칙: 어떤 이미지(HEIC·해상도·용량)를 쓸지로 고르고,
+    화질이 같으면 어디에 있는지(이름 붙인 폴더 > 날짜 폴더 > '자동 올리기')로 고릅니다.
+    좋아요·설명·태그는 버리지 않고 남길 사진으로 병합하므로 대표 선택에 쓰지 않습니다.
+    자동 정리(photo_auto_dedupe)와 화면 추천이 함께 씁니다."""
+    return pick_keeper(photos)
 
 
 def best_of(checks, photos, liked=()):
-    """화면의 추천 대표: 모두 그림이 같으면 best_same, 아니면 best_keep."""
+    """화면의 추천 대표: 그림이 같은 사본(같은 그림·줄인 사본)이면 3원칙(best_same),
+    그림이 서로 다른 연속 촬영 묶음이면 기존 품질 순서(best_keep)."""
     first = photos[0] if photos else None
-    if len(photos) > 1 and all(compare(checks, first, p)[0] == "same" for p in photos[1:]):
+    if len(photos) > 1 and all(compare(checks, first, p)[0] in ("same", "resized") for p in photos[1:]):
         return best_same(photos, liked)
     return best_keep(photos, liked)
 

@@ -233,8 +233,7 @@ def _picture_reason(row):
         return "가로세로 비율이 다름 (자르기 등 편집본으로 보임)", False
     if row["diff"] > MAX_DIFF or row["local_diff"] > MAX_LOCAL_DIFF:
         return "색이나 글자 등 그림이 다름 (편집본으로 보임)", False
-    if row["turn"]:
-        return "사진 방향이 다름", False
+    # 그림 방향이 달라도(turn) 3원칙의 회전 병합으로 남길 사진의 보기 회전을 맞춰 줍니다
     return None, False
 
 
@@ -254,13 +253,12 @@ def _by_sha(conn, sql, shas):
 
 
 def _jpg_only_info(conn, pairs):
-    """옮겨 줄 수 없어 사람이 확인해야 하는, JPG 에만 직접 붙인 정보. {jpg id: [이유]}"""
+    """옮겨 줄 수 없어 사람이 확인해야 하는, JPG 에만 직접 붙인 정보. {jpg id: [이유]}
+    설명·제목·태그·좋아요·회전·얼굴 이름은 3원칙의 병합(carry_over)으로 HEIC 에 옮겨지므로 막지 않습니다."""
     shas = {r["sha256"] for pair in pairs for r in pair}
     flags = {s: rows[0] for s, rows in _by_sha(
-        conn, "SELECT sha256, note, user_title, crop_json, highlights_json, rotation FROM photo_flags WHERE sha256 IN ({marks})",
+        conn, "SELECT sha256, crop_json, highlights_json FROM photo_flags WHERE sha256 IN ({marks})",
         shas).items()}
-    people = _by_sha(conn, """SELECT sha256, person_id, source FROM photo_faces
-                              WHERE person_id IS NOT NULL AND COALESCE(ignored, 0) = 0 AND sha256 IN ({marks})""", shas)
     voices = _by_sha(conn, "SELECT sha256 FROM photo_voice_notes WHERE sha256 IN ({marks})", shas)
     # 연표 표(history_events)는 대시보드가 만들므로 아직 없을 수 있습니다
     has_events = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'history_events'").fetchone()
@@ -268,19 +266,10 @@ def _jpg_only_info(conn, pairs):
                      shas if has_events else ())
     out = defaultdict(list)
     for heic, jpg in pairs:
-        hs, js, why = heic["sha256"], jpg["sha256"], out[jpg["id"]]
-        hf, jf = flags.get(hs), flags.get(js)
-        if jf:
-            for col, label in (("note", "설명"), ("user_title", "제목")):
-                if jf[col] and hf and hf[col] and jf[col] != hf[col]:
-                    why.append(f"{label}이 HEIC 와 다름")
-            if jf["crop_json"] or jf["highlights_json"] not in (None, "", "[]"):
-                why.append("JPG 에만 자르기·강조 편집이 있음")
-            if (jf["rotation"] or 0) != ((hf["rotation"] or 0) if hf else 0) and jf["rotation"]:
-                why.append("JPG 에만 보기 회전이 있음")
-        known = {r["person_id"] for r in people.get(hs, ())}
-        if any(r["source"] == "manual" and r["person_id"] not in known for r in people.get(js, ())):
-            why.append("JPG 에만 직접 지정한 얼굴 이름이 있음")
+        js, why = jpg["sha256"], out[jpg["id"]]
+        jf = flags.get(js)
+        if jf and (jf["crop_json"] or jf["highlights_json"] not in (None, "", "[]")):
+            why.append("JPG 에만 자르기·강조 편집이 있음")
         if js in voices:
             why.append("JPG 에 음성 메모가 있음")
         if js in events:
@@ -337,8 +326,8 @@ def find_pairs(conn, allowed_sql="1"):
                 reasons.append(why)
             if any(_EDITED_NAME.match(p.rsplit("/", 1)[-1]) for p in names[jpg["id"]]):
                 reasons.append("아이폰 편집본 이름(IMG_E…)")
-        reasons += [f"'{name}' 폴더에는 HEIC 가 없음 (정리하면 그 폴더에서 사진이 빠짐)"
-                    for name in _event_folders(names[heic["id"]], names[jpg["id"]])]
+        # 이름 붙은 폴더에 JPG 만 있는 경우는 3원칙의 위치 선택으로 HEIC 원본을 그 폴더로 옮겨 남깁니다
+        # (cleanup/heic-pairs 가 trash 뒤 relocate). '자동 올리기' 폴더는 이름 붙은 폴더로 보지 않습니다.
         if (jpg["width"] or 0) * (jpg["height"] or 0) > (heic["width"] or 0) * (heic["height"] or 0):
             reasons.append("JPG 해상도가 더 큼")
         reasons += info.get(jpg["id"], [])
@@ -357,37 +346,108 @@ def check_pair_keys(conn, allowed_sql="1"):
             for j in g["jpgs"] if j["kind"] == "check"}
 
 
+def _merge_text(keep_text, drop_text, sep="\n"):
+    """설명·제목 병합 — 한쪽이 비면 다른 쪽, 둘 다 있고 다르면 둘 다 남깁니다 (같은 말이 이미 있으면 한 번만)."""
+    k, d = (keep_text or "").strip(), (drop_text or "").strip()
+    if not d or d in k:
+        return k or None
+    if not k or k in d:
+        return d
+    return f"{k}{sep}{d}"
+
+
+def _pair_turn(conn, keep_sha, drop_sha):
+    """(turn, keep_is_first) — photo_pair_checks 기준. 비교 결과가 없으면 방향 정보가 같을 때만 0."""
+    rows = {r["sha256"]: r for r in conn.execute(
+        "SELECT sha256, format, width, height, orientation FROM photos WHERE sha256 IN (?, ?)", (keep_sha, drop_sha))}
+    kp, dp = rows.get(keep_sha), rows.get(drop_sha)
+    if kp is None or dp is None:
+        return None, False
+    first, second = sorted((keep_sha, drop_sha), key=lambda s: (rows[s]["format"] != "HEIF", s))
+    keep_is_first = first == keep_sha
+    row = conn.execute("SELECT turn, diff, error, version FROM photo_pair_checks WHERE heic_sha256 = ? AND jpg_sha256 = ?",
+                       (first, second)).fetchone()
+    if row is not None and not row["error"] and row["diff"] is not None and row["version"] == CHECK_VERSION:
+        return int(row["turn"] or 0) % 360, keep_is_first
+    same_shape = sorted((kp["width"] or 0, kp["height"] or 0)) == sorted((dp["width"] or 0, dp["height"] or 0))
+    if same_shape and (kp["orientation"] or 1) == (dp["orientation"] or 1):
+        return 0, keep_is_first
+    return None, keep_is_first
+
+
 def carry_over(conn, heic, jpg, actor=None):
-    """JPG 에 직접 붙인 정보(설명·제목·좋아요·비추천·민감·숨김·태그·링크) 중 HEIC 에 없는 것만 HEIC 로 복사합니다.
-    HEIC 에 이미 있는 값은 바꾸지 않습니다. 커밋은 부르는 쪽에서 합니다. 복사한 항목 이름 목록을 돌려줍니다."""
+    """버려지는 사진(jpg)의 정보를 남길 사진(heic)으로 병합합니다 (3원칙: 회전·설명·태그는 병합).
+    설명·제목(다르면 둘 다), 좋아요/비추천, 민감·숨김(OR), 보기 회전(방향차 반영), 직접 쓴/AI 태그, 링크,
+    비어 있는 촬영 시각·GPS 를 옮깁니다. 커밋은 부르는 쪽에서 합니다. 옮긴 항목 이름 목록을 돌려줍니다."""
     hs, js, copied = heic["sha256"], jpg["sha256"], []
     jf = conn.execute("SELECT * FROM photo_flags WHERE sha256 = ?", (js,)).fetchone()
+    hf = conn.execute("SELECT * FROM photo_flags WHERE sha256 = ?", (hs,)).fetchone()
+    def cur(col, default=0):
+        return hf[col] if hf is not None and hf[col] is not None else default
+
+    new = {}
     if jf:
-        hf = conn.execute("SELECT * FROM photo_flags WHERE sha256 = ?", (hs,)).fetchone()
-        new = {c: jf[c] for c in ("note", "user_title", *_CARRY_FLAGS) if jf[c] and not (hf and hf[c])}
-        if hf and hf["disliked"]:
-            new.pop("liked", None)   # 좋아요와 비추천은 함께 쓰지 않습니다
-        if jf["disliked"] and not (hf and (hf["liked"] or hf["disliked"])) and "liked" not in new:
-            new["disliked"] = 1
-        if new:
-            conn.execute("INSERT OR IGNORE INTO photo_flags (sha256) VALUES (?)", (hs,))
-            conn.execute(f"UPDATE photo_flags SET {', '.join(c + ' = ?' for c in new)}, updated_at = ? WHERE sha256 = ?",
-                         [*new.values(), pix.now_iso(), hs])
-            labels = {"note": "설명", "user_title": "제목", "liked": "좋아요", "disliked": "비추천",
-                      "sensitive": "민감", "hidden": "숨김"}
-            copied += [labels[c] for c in new]
-    tags = [r[0] for r in conn.execute(
-        """SELECT tag FROM photo_tags WHERE sha256 = ? AND source = 'user'
-           AND tag NOT IN (SELECT tag FROM photo_tags WHERE sha256 = ? AND source = 'user')""", (js, hs))]
-    conn.executemany("""INSERT INTO photo_tags (sha256, tag, source) VALUES (?, ?, 'user')
-                        ON CONFLICT(sha256, tag) DO UPDATE SET source = 'user'""", [(hs, t) for t in tags])
-    copied += [f"#{t}" for t in tags]
+        note = _merge_text(cur("note", ""), jf["note"], "\n")
+        if note != (cur("note", "") or None):
+            new["note"] = note
+        title = _merge_text(cur("user_title", ""), jf["user_title"], " / ")
+        if title != (cur("user_title", "") or None):
+            new["user_title"] = title
+        liked = 1 if (cur("liked") or jf["liked"]) else 0
+        if liked != (cur("liked") or 0):
+            new["liked"] = liked
+        disliked = 1 if ((cur("disliked") or jf["disliked"]) and not liked) else 0
+        if disliked != (cur("disliked") or 0):
+            new["disliked"] = disliked
+        for col in _CARRY_FLAGS[1:]:       # sensitive · hidden — 하나라도 지정돼 있으면 남깁니다 (안전한 쪽으로)
+            if (jf[col] or 0) and not (cur(col) or 0):
+                new[col] = 1
+    # 보기 회전 — 버려지는 사진의 화면 방향에 맞도록 남길 사진의 회전을 정합니다 (그림 방향차 turn 반영)
+    from photo_diff import merged_rotation
+    turn, keep_is_first = _pair_turn(conn, hs, js)
+    rot, _why = merged_rotation(cur("rotation", 0), (jf["rotation"] if jf else 0) or 0, turn, keep_is_first)
+    if rot is not None and rot != (cur("rotation") or 0):
+        new["rotation"] = rot
+    if new:
+        conn.execute("INSERT OR IGNORE INTO photo_flags (sha256) VALUES (?)", (hs,))
+        conn.execute(f"UPDATE photo_flags SET {', '.join(c + ' = ?' for c in new)}, updated_at = ? WHERE sha256 = ?",
+                     [*new.values(), pix.now_iso(), hs])
+        labels = {"note": "설명", "user_title": "제목", "liked": "좋아요", "disliked": "비추천",
+                  "sensitive": "민감", "hidden": "숨김", "rotation": "회전"}
+        copied += [labels[c] for c in new]
+    # 태그 — 직접 쓴 태그(user)와 AI 태그 모두, 남길 사진에 없는 것만 (같은 태그는 user 가 이김)
+    drop_tags = {r["tag"]: r["source"] for r in conn.execute("SELECT tag, source FROM photo_tags WHERE sha256 = ?", (js,))}
+    keep_tags = {r["tag"]: r["source"] for r in conn.execute("SELECT tag, source FROM photo_tags WHERE sha256 = ?", (hs,))}
+    added = []
+    for t, src in drop_tags.items():
+        if t not in keep_tags:
+            conn.execute("INSERT OR IGNORE INTO photo_tags (sha256, tag, source) VALUES (?, ?, ?)", (hs, t, src))
+            added.append(t)
+        elif src == "user" and keep_tags[t] != "user":
+            conn.execute("UPDATE photo_tags SET source = 'user' WHERE sha256 = ? AND tag = ?", (hs, t))
+    copied += [f"#{t}" for t in sorted(added)]
     links = conn.execute("""SELECT url, title, created_at FROM photo_links WHERE sha256 = ?
                             AND url NOT IN (SELECT url FROM photo_links WHERE sha256 = ?)""", (js, hs)).fetchall()
     conn.executemany("INSERT INTO photo_links (sha256, url, title, created_at) VALUES (?, ?, ?, ?)",
                      [(hs, *tuple(r)) for r in links])
     copied += ["링크"] * bool(links)
+    # 남길 사진에 비어 있는 촬영 시각·GPS 는 버려지는 사진의 값으로 채웁니다
+    kp = conn.execute("SELECT taken_at, gps_latitude, gps_longitude, gps_altitude, gps_timestamp FROM photos WHERE sha256 = ?", (hs,)).fetchone()
+    dp = conn.execute("SELECT taken_at, gps_latitude, gps_longitude, gps_altitude, gps_timestamp FROM photos WHERE sha256 = ?", (js,)).fetchone()
+    fill = {}
+    if kp is not None and dp is not None:
+        if not kp["taken_at"] and dp["taken_at"]:
+            fill["taken_at"] = dp["taken_at"]
+        if kp["gps_latitude"] is None and dp["gps_latitude"] is not None:
+            for col in ("gps_latitude", "gps_longitude", "gps_altitude", "gps_timestamp"):
+                fill[col] = dp[col]
+    if fill:
+        conn.execute(f"UPDATE photos SET {', '.join(c + ' = ?' for c in fill)} WHERE sha256 = ?", [*fill.values(), hs])
+        if "taken_at" in fill:
+            copied.append("촬영 시각")
+        if "gps_latitude" in fill:
+            copied.append("위치 정보")
     if copied:
         pix.record_photo_history(conn, heic["id"], "tag_updated", actor=actor or "HEIC·JPG 짝 정리", sha256=hs,
-                                 detail=f"정리한 JPG 에서 가져옴: {', '.join(copied)}")
+                                 detail=f"정리한 중복 사본에서 가져옴: {', '.join(copied)}")
     return copied
