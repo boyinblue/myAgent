@@ -375,7 +375,7 @@ def location_key(p):
 
 def location_pick(photos):
     """남길 위치(폴더)를 가진 사진 — 이름 붙인 폴더 > 날짜 폴더 > 일반/루트 > '자동 올리기'.
-    같은 등급이면 먼저 등록된(기존) 폴더 → 더 구체적인 하위 경로 → 이름 → 먼저 등록된 사진 순."""
+    같은 등급이면 먼저 등록된(기존) 폴더 → 더 구체적인 하위 경로 → 먼저 등록된 사진 순(결정론적)."""
     if not photos:
         return None
     return max(photos, key=location_key)["id"]
