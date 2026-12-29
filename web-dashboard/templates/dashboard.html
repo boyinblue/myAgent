@@ -1351,6 +1351,10 @@
     .photo-viewer-image video { max-width: 100%; max-height: 100%; background: #000; transform-origin: center center; }
     .photo-video-note { position: absolute; left: 0; right: 0; bottom: 16px; text-align: center; color: #fff; font-size: 13px; }
     .photo-video-note a { color: #a5b4fc; margin-left: 8px; }
+    /* 음성 인식 자막을 회전하지 않은 틀 기준으로 띄우는 오버레이 — <video> 가 rotate(...) 로 돌아도 자막은 정방향·화면 하단에 남습니다 */
+    .photo-video-subtitle { position: absolute; left: 50%; bottom: max(14px, 6%); transform: translateX(-50%); z-index: 2; max-width: min(88%, 960px); padding: 3px 12px; border-radius: 6px; background: rgba(0, 0, 0, 0.72); color: #fff; font-size: 20px; line-height: 1.4; text-align: center; white-space: pre-line; text-shadow: 0 1px 2px rgba(0,0,0,0.9); pointer-events: none; }
+    .photo-video-subtitle[hidden] { display: none; }
+    @media (max-width: 800px) { .photo-video-subtitle { font-size: 16px; bottom: max(12px, 6%); } }
     .photo-viewer-image { position: relative; }
     .photo-date { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; color: var(--text-muted); }
     .photo-cell .photo-noimg { display: flex; height: 100%; align-items: center; justify-content: center; color: var(--text-subtle); font-size: 12px; text-align: center; padding: 6px; }
@@ -4036,6 +4040,7 @@
             <button type="button" onclick="resetViewerZoom()" title="화면에 맞추기 (0)" aria-label="화면에 맞추기">⤢</button>
           </div>
           <video id="photoViewerVideo" controls playsinline preload="metadata" style="display:none;"></video>
+          <div id="photoVideoSubtitle" class="photo-video-subtitle" hidden></div>
           <div id="photoEditLayer" class="photo-edit-layer" hidden></div>
           <div id="photoEditBar" class="photo-edit-bar" hidden role="toolbar" aria-label="사진 편집 도구"></div></div>
         <div class="photo-viewer-strip" id="photoViewerStrip" role="group" aria-label="앞뒤 사진 미리보기"></div>
@@ -14814,14 +14819,15 @@
       else if (ev.key === '-') zoomViewerBy(1 / 1.5);
       else if (ev.key === '0') resetViewerZoom();
     });
-    const reapplyVideoRotation = () => {
-      const v = document.getElementById('photoViewerVideo');
-      if (v && v.parentElement.classList.contains('video') && v.style.display !== 'none') {
-        applyViewerVideoRotation(viewerVideoRotation(photoState.viewerDetail || {}));
-      }
-    };
+    const reapplyVideoRotation = reapplyViewerVideoRotation;
     window.addEventListener('resize', () => { applyViewerZoom(); reapplyVideoRotation(); positionPhotoFaceOverlay(); positionPhotoEditLayer(); });
     document.addEventListener('fullscreenchange', reapplyVideoRotation);
+    // iOS Safari 네이티브 전체화면(웹 Fullscreen API 가 아님)은 이 이벤트로 알려 줍니다
+    const viewerVideo = document.getElementById('photoViewerVideo');
+    if (viewerVideo) {
+      viewerVideo.addEventListener('webkitbeginfullscreen', reapplyVideoRotation);
+      viewerVideo.addEventListener('webkitendfullscreen', reapplyVideoRotation);
+    }
   }
   setupViewerZoom();
   setupPhotoTips();
@@ -20941,6 +20947,8 @@
     v.style.maxHeight = '';
     delete v.dataset.rotation;
     v.onloadedmetadata = null;
+    const sub = document.getElementById('photoVideoSubtitle');
+    if (sub) { sub.hidden = true; sub.textContent = ''; }
     document.getElementById('photoViewerImg').style.display = '';
     v.parentElement.classList.remove('video');
     const note = document.getElementById('photoVideoNote');
@@ -20964,6 +20972,7 @@
     const w = v.videoWidth || v.offsetWidth || 16, h = v.videoHeight || v.offsetHeight || 9;
     if (!W || !H || !w || !h) {
       v.style.transform = deg ? `rotate(${deg}deg)` : '';
+      syncViewerVideoSubtitle();
       return;
     }
     const base = Math.min(W / w, H / h, 1);            // 회전 전 크기를 틀 안에 맞춤
@@ -20975,6 +20984,61 @@
     v.style.height = `${h * base}px`;
     v.style.transformOrigin = 'center center';
     v.style.transform = (deg || Math.abs(scale - 1) > 1e-6) ? `rotate(${deg}deg) scale(${scale})` : '';
+    syncViewerVideoSubtitle();
+  }
+
+  // 화면 크기·전체화면이 바뀌면 회전한 동영상의 배율과 자막 모드를 다시 맞춥니다.
+  function reapplyViewerVideoRotation() {
+    const v = document.getElementById('photoViewerVideo');
+    if (!v || !v.parentElement.classList.contains('video') || v.style.display === 'none') return;
+    // 회전된 동영상이 <video> 자체 전체화면으로 열리면, 형제인 HTML 자막 오버레이가 가려집니다.
+    // 회전·자막이 함께 보이는 틀(.photo-viewer-image) 전체화면으로 바꿔 줍니다.
+    const deg = ((Number(viewerVideoRotation(photoState.viewerDetail || {})) % 360) + 360) % 360;
+    const box = v.parentElement;
+    if (deg && document.fullscreenElement === v && box && box.requestFullscreen) {
+      box.requestFullscreen().catch(() => {});
+    }
+    applyViewerVideoRotation(viewerVideoRotation(photoState.viewerDetail || {}));
+  }
+
+  // 동영상 자막(음성 인식): <video> 에 rotate(...) 가 걸리면 브라우저 기본 자막(::cue)은 영상과 함께 돌아갑니다.
+  // 회전된 영상에서는 기본 자막을 숨기고(track.mode='hidden'), 회전하지 않은 틀(.photo-viewer-image) 아래쪽에
+  // HTML 오버레이(#photoVideoSubtitle)로 같은 cue 를 띄워 자막만 항상 정방향·화면 하단에 남깁니다.
+  // 회전 0° 는 지금처럼 브라우저 기본 자막을 그대로 씁니다.
+  function viewerVideoSubtitleTrack(v) {
+    const track = v ? v.querySelector('track[kind="subtitles"]') : null;
+    return track && track.track ? track : null;
+  }
+
+  function syncViewerVideoSubtitle() {
+    const v = document.getElementById('photoViewerVideo');
+    const el = document.getElementById('photoVideoSubtitle');
+    if (!v || !el) return;
+    const trackEl = viewerVideoSubtitleTrack(v);
+    const deg = ((Number(v.dataset.rotation) || 0) % 360 + 360) % 360;
+    // iOS 네이티브 전체화면(webkitDisplayingFullscreen)은 HTML 오버레이가 보이지 않고 영상도 CSS 회전을 받지 않으므로
+    // 그때는 기본 자막을 보여 줍니다. 데스크톱 <video> 전체화면은 자막이 보이는 틀 전체화면으로 옮겨 줍니다(reapplyVideoRotation).
+    const nativeFs = !!(v.webkitDisplayingFullscreen || document.fullscreenElement === v);
+    const useOverlay = !!trackEl && deg !== 0 && !nativeFs;
+    if (trackEl && trackEl.track) trackEl.track.mode = useOverlay ? 'hidden' : 'showing';
+    if (!useOverlay) {
+      el.hidden = true;
+      el.textContent = '';
+      return;
+    }
+    renderViewerVideoSubtitleCues();
+  }
+
+  function renderViewerVideoSubtitleCues() {
+    const v = document.getElementById('photoViewerVideo');
+    const el = document.getElementById('photoVideoSubtitle');
+    if (!v || !el) return;
+    const deg = ((Number(v.dataset.rotation) || 0) % 360 + 360) % 360;
+    const trackEl = viewerVideoSubtitleTrack(v);
+    const cues = (trackEl && trackEl.track && trackEl.track.activeCues) || null;
+    const text = cues && deg ? Array.from(cues).map((c) => (c && c.text) || '').filter(Boolean).join('\n').trim() : '';
+    el.textContent = text;
+    el.hidden = !text;
   }
 
   // 동영상: 미리보기 장면을 포스터로 두고 원본을 스트리밍. 브라우저가 못 여는 형식(AVI, WMV, 일부 HEVC)은 내려받기 안내
@@ -21004,8 +21068,10 @@
       // 포스터는 회전 0 썸네일을 쓰고 회전은 <video> CSS 변환 한 곳에서만 적용합니다 (이중 회전 방지)
       v.poster = photoImgUrl(d.id, 'l', 0);
       if (d.subtitle) {
-        v.replaceChildren(Object.assign(document.createElement('track'), { kind: 'subtitles', label: '음성 인식', srclang: 'ko',
-          src: `/api/photos/${d.id}/subtitle.vtt?x=1${sens}`, default: true }));
+        const track = Object.assign(document.createElement('track'), { kind: 'subtitles', label: '음성 인식', srclang: 'ko',
+          src: `/api/photos/${d.id}/subtitle.vtt?x=1${sens}`, default: true });
+        track.addEventListener('cuechange', renderViewerVideoSubtitleCues);
+        v.replaceChildren(track);
       }
       v.src = src;
       v.style.display = '';

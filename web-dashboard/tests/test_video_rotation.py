@@ -173,8 +173,10 @@ class VideoRotationTemplateTest(unittest.TestCase):
     def test_viewer_reapplies_video_rotation_on_resize_and_fullscreen(self):
         body = _fn("setupViewerZoom")
         self.assertIn("reapplyVideoRotation", body)
-        self.assertIn("applyViewerVideoRotation(viewerVideoRotation(photoState.viewerDetail || {}));", body)
+        self.assertIn("const reapplyVideoRotation = reapplyViewerVideoRotation;", body)
         self.assertIn("fullscreenchange", body)
+        reapply = _fn("reapplyViewerVideoRotation")
+        self.assertIn("applyViewerVideoRotation(viewerVideoRotation(photoState.viewerDetail || {}));", reapply)
 
     def test_main_script_passes_esprima(self):
         import esprima
