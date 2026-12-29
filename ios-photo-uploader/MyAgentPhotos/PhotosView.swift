@@ -7,36 +7,47 @@ final class LocalLibrary: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
     static let shared = LocalLibrary()
     @Published private(set) var assets: PHFetchResult<PHAsset>?
     private var started = false
+    private var reloadGeneration = 0
 
     /// 권한을 받은 뒤에 부릅니다 (그 전에 부르면 iOS가 빈 목록을 줍니다).
+    /// 사진 탭에 다시 들어올 때도 불리므로, 두 번째부터도 목록을 새로 읽습니다.
     func start() async {
-        guard !started else { return }
-        started = true
-        PHPhotoLibrary.shared().register(self)
+        if !started {
+            started = true
+            PHPhotoLibrary.shared().register(self)
+        }
         await reload()
     }
 
     func reload() async {
-        assets = await Task.detached(priority: .userInitiated) {
+        reloadGeneration += 1
+        let generation = reloadGeneration
+        let result = await Task.detached(priority: .userInitiated) {
             let options = PHFetchOptions()
             options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
             options.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d",
                                             PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
-            options.wantsIncrementalChangeDetails = false
             return PHAsset.fetchAssets(with: options)
         }.value
+        guard generation == reloadGeneration else { return }   // 늦게 끝난 이전 조회 결과로 되돌리지 않게
+        assets = result
     }
 
     nonisolated func photoLibraryDidChange(_ change: PHChange) {
         Task { @MainActor in
-            guard let assets = self.assets, let details = change.changeDetails(for: assets) else { return }
-            self.assets = details.fetchResultAfterChanges
+            guard let assets = self.assets else { return }
+            if let details = change.changeDetails(for: assets) {
+                self.assets = details.fetchResultAfterChanges
+            } else {
+                await self.reload()   // 증분 변화를 받지 못하면 전체를 다시 읽습니다
+            }
         }
     }
 }
 
 /// 첫 화면: 아이폰에 있는 사진. 키워드로 검색하면 서버 사진에서 찾은 결과를 대신 보여 줍니다.
 struct PhotosView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject var uploader: Uploader
     @EnvironmentObject var settings: AppSettings
     @ObservedObject private var library = LocalLibrary.shared
@@ -46,6 +57,7 @@ struct PhotosView: View {
     @State private var showDeleted = false
     @State private var searchText = ""
     @State private var query = ""     // 검색 버튼을 누른 검색어. 비어 있으면 아이폰 사진
+    @State private var resumeReloadAt = Date.distantPast
 
     var body: some View {
         NavigationStack {
@@ -70,11 +82,19 @@ struct PhotosView: View {
         }
         .task(id: uploader.isAuthorized) {
             if uploader.isAuthorized {
-                await library.start()
+                await library.start()   // 사진 탭에 다시 들어올 때도 목록을 새로 읽습니다
                 Task { await deletion.syncOnOpen() }   // 탭을 옮겨도 끊기지 않게 따로 돌립니다
             } else if uploader.authorization == .notDetermined {
                 Task { await uploader.requestAccess() }   // 허용하는 순간 이 task 가 다시 시작되며 취소되므로 따로 돌립니다
             }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // 백그라운드에 있다가 돌아오면 보관함 목록을 다시 읽습니다 (처음 불러오기 전에는 하지 않음)
+            guard phase == .active, library.assets != nil else { return }
+            let now = Date()
+            guard now.timeIntervalSince(resumeReloadAt) > 1.5 else { return }   // 연이은 복귀 알림으로 중복 조회하지 않게
+            resumeReloadAt = now
+            Task { await library.reload() }
         }
         .sheet(isPresented: $showSettings) { SettingsView() }
         .sheet(isPresented: $showDeleted) { ServerDeletedView() }
@@ -161,6 +181,7 @@ private struct AssetViewer: View {
                              try await PHPhotoLibrary.shared().performChanges {
                                  PHAssetChangeRequest.deleteAssets([asset] as NSArray)
                              }
+                             await LocalLibrary.shared.reload()   // 보관함 변경 알림을 기다리지 않고 목록에서 바로 빠지게
                              return .deleted
                          } catch let error as PHPhotosError where error.code == .userCancelled {
                              return .cancelled   // iOS 확인 창에서 취소
