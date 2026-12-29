@@ -975,8 +975,8 @@ class PorterLiveWorkAndProfileTest(unittest.TestCase):
                       "pollAgain", "cache: 'no-store'", "sizeText", "current_file"):
             self.assertIn(token, js)
         self.assertIn("fetch(`/api/office${fresh ? '?fresh=1' : ''}`, { cache: 'no-store' })", js)
-        self.assertIn("const fresh = Boolean(reportKey) || hasLiveTransfers();", js)
-        self.assertIn("return hasLiveTransfers() ? FAST_POLL_MS : POLL_MS;", js)
+        self.assertIn("const fresh = Boolean(reportKey) || hasLiveTransfers() || hasPendingDetach();", js)
+        self.assertIn("return (hasLiveTransfers() || hasPendingDetach()) ? FAST_POLL_MS : POLL_MS;", js)
         self.assertIn("if (polling) { pollAgain = true; return; }", js)
         poll_body = js[js.index("async function poll()"):js.index("// 탭이 안 보일 때는")]
         self.assertIn("if (reportKey) renderStaffReport();", poll_body)

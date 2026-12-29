@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from unittest import mock
 
+import disk_detach
 import staff_hold
 import upload_pause
 
@@ -22,6 +23,7 @@ _state_dir = Path(tempfile.mkdtemp(prefix="myagent-test-"))
 atexit.register(shutil.rmtree, _state_dir, ignore_errors=True)
 upload_pause.STORE_FILE = _state_dir / "upload_pause.json"
 staff_hold.STORE_FILE = _state_dir / "staff_hold.json"
+disk_detach.STORE_FILE = _state_dir / "disk_detach.json"
 
 
 def login_viewer(client, username="tester"):

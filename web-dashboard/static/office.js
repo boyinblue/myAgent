@@ -152,11 +152,39 @@ const gb = (n) => (n >= 1e12 ? `${(n / 1e12).toFixed(2)}TB` : `${(n / 1e9).toFix
 let lastStorage = [];
 let diskBusy = null;   // 켜거나 끄는 중인 디스크 이름
 const DISK_STATES = { on: '켜짐', standby: '꺼짐 · 쓰면 켜짐', off: '분리됨', absent: '꽂혀 있지 않음', unset: '준비 안 됨' };
+const DETACH_ACTIVE_STATES = new Set(['draining', 'unmounting']);
 const DISK_ACTIONS = {
   on: ['켜기', ''],
   sleep: ['끄기', ''],
-  detach: ['분리', '디스크를 뽑을 수 있게 분리합니다. 다시 켜기를 누르거나 재부팅할 때까지 이 디스크의 사진 원본을 볼 수 없고 사진 업로드도 멈춥니다 (다시 켜면 이어서 받음). 분리할까요?'],
+  detach: ['분리', '디스크를 분리합니다. 진행 중인 작업(사진 스캔·백업 등)은 새 일을 멈추고 하던 것만 마친 뒤 자동으로 분리됩니다. 최대 120초까지 기다리며, 대기 중에는 취소할 수 있습니다. 분리하면 다시 켜기를 누르거나 재부팅할 때까지 이 디스크의 사진 원본을 볼 수 없고 사진 업로드도 멈춥니다 (다시 켜면 이어서 받음). 분리할까요?'],
 };
+
+// 💾 디스크 안전 분리 상태 도우미 — 서버(/api/office storage.detach)가 알려 주는 draining/unmounting/failed/detached
+function diskDetachOf(s) {
+  const d = s && s.detach;
+  return d && typeof d === 'object' ? d : null;
+}
+
+function diskDetachActive(s) {
+  const d = diskDetachOf(s);
+  return Boolean(d && DETACH_ACTIVE_STATES.has(d.state));
+}
+
+function detachBlockerText(d) {
+  const blockers = Array.isArray(d && d.blockers) ? d.blockers.filter(Boolean) : [];
+  return blockers.length ? `${blockers.join(', ')} 끝나는 중` : '진행 중인 작업 끝나는 중';
+}
+
+function detachActiveText(d) {
+  if (!d) return '';
+  const base = d.state === 'unmounting' ? '분리 준비 중 · 마운트 해제 중' : `분리 준비 중 · ${detachBlockerText(d)}`;
+  const sec = d.remaining_seconds != null ? ` (${Math.max(0, Number(d.remaining_seconds) || 0)}초 남음)` : '';
+  return base + sec;
+}
+
+function hasPendingDetach() {
+  return (lastStorage || []).some((s) => diskDetachActive(s));
+}
 
 // 디스크 이름 옆에 붙는 매체 종류 배지 (SD · NVMe · SSD · HDD). 서버가 알려 주지 않으면 표시하지 않습니다.
 function diskMediaBadge(kind, label) {
@@ -169,6 +197,10 @@ function diskMediaBadge(kind, label) {
 function diskButtons(s) {
   // Backup 디스크는 아직 표시만 합니다 (켜기/끄기·백업은 디스크를 준비한 뒤에)
   if (!window.dashboardAdminAuthenticated || s.state === 'absent' || s.role === 'backup') return '';
+  if (diskDetachActive(s)) {
+    // 분리 준비 중(작업이 끝나기를 기다리는 중 · 마운트 해제 중) — 취소 버튼만 보여 줍니다
+    return `<span class="disk-buttons"><button type="button" class="disk-detach-cancel" data-disk-detach-cancel="${escapeHtml(s.name || '')}" data-label="${escapeHtml(s.label || s.name || '')}">취소</button></span>`;
+  }
   if (diskBusy === s.name) return '<span class="disk-buttons">처리하는 중...</span>';
   const actions = { on: s.auto ? ['sleep', 'detach'] : ['detach'], standby: ['on', 'detach'], off: ['on'] }[s.state] || [];
   return `<span class="disk-buttons">${actions.map((a) =>
@@ -219,6 +251,8 @@ async function toggleUploads(paused) {
 storageList.addEventListener('click', async (event) => {
   const pauseButton = event.target.closest('button[data-uploads-pause]');
   if (pauseButton) { toggleUploads(pauseButton.dataset.uploadsPause === '1'); return; }
+  const cancelDetachButton = event.target.closest('button[data-disk-detach-cancel]');
+  if (cancelDetachButton) { cancelDiskDetach(cancelDetachButton); return; }
   const trigger = event.target.closest('.disk-activity-trigger');
   if (trigger) {
     event.preventDefault();
@@ -249,7 +283,9 @@ storageList.addEventListener('click', async (event) => {
     }
     if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
     lastStorage = lastStorage.map((s) => (s.name === disk
-      ? { ...s, state: data.state, connected: data.state === 'on' || data.state === 'standby' } : s));
+      ? { ...s, state: data.state, connected: data.state === 'on' || data.state === 'standby',
+          ...(data.detach ? { detach: data.detach } : {}) } : s));
+    if (resp.status === 202 || data.accepted) toast(`${shown}: 분리 준비를 시작했습니다 — 진행 중인 작업이 끝나면 자동으로 분리합니다`);
   } catch (e) {
     alert(`${shown} ${label} 실패: ${e.message}`);
   } finally {
@@ -259,25 +295,56 @@ storageList.addEventListener('click', async (event) => {
   }
 });
 
+async function cancelDiskDetach(btn) {
+  const shown = btn.dataset.label || btn.dataset.diskDetachCancel || '';
+  btn.disabled = true;
+  try {
+    const send = () => fetch('/api/disks/detach/cancel', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+    });
+    let resp = await send();
+    let data = await resp.json();
+    if (resp.status === 403 && data.code === 'admin_required' && window.adminLogin) {
+      if (!(await window.adminLogin(data.error))) throw new Error('관리자 로그인이 필요합니다.');
+      resp = await send();
+      data = await resp.json();
+    }
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    toast(data.cancelling ? '분리 대기를 취소하는 중...' : `${shown}: 분리 대기를 취소했습니다 — 디스크를 그대로 둡니다`);
+  } catch (e) {
+    alert(`${shown} 분리 취소 실패: ${e.message}`);
+  } finally {
+    if (typeof poll === 'function') poll();
+  }
+}
+
 function renderStorage(storage) {
   lastStorage = storage;
   storageList.innerHTML = storage.map((s) => {
     const usb = s.usb ? ` · USB ${s.usb.version}` : '';
     const usbTitle = s.usb ? ` title="현재 연결 속도 ${s.usb.mbps >= 1000 ? `${s.usb.mbps / 1000}Gbps` : `${s.usb.mbps}Mbps`}"` : '';
     const badge = diskMediaBadge(s.media_type, s.media_label);
-    const name = `${escapeHtml(s.label || s.name)} ${badge ? `${badge} ` : ''}<small${usbTitle}>${DISK_STATES[s.state] || ''}${escapeHtml(usb)}</small>`;
+    const d = diskDetachOf(s);
+    const detachActive = diskDetachActive(s);
+    // 분리 준비 중이면 상태 줄에 '분리 준비 중 · ○○ 끝나는 중 (Ns)' 을 보여 줍니다
+    const stateLabel = detachActive ? escapeHtml(detachActiveText(d)) : (DISK_STATES[s.state] || '');
+    const name = `${escapeHtml(s.label || s.name)} ${badge ? `${badge} ` : ''}<small${usbTitle}>${stateLabel}${detachActive ? '' : escapeHtml(usb)}</small>`;
     const attrs = diskLineAttrs(s);
+    const detachFailed = d && d.state === 'failed' && (d.disk == null || d.disk === s.name);
+    const detachNote = detachFailed
+      ? `<div class="disk-detach-msg failed" role="alert">⚠ ${escapeHtml(d.error || '디스크를 분리하지 못했습니다')}${Array.isArray(d.blockers) && d.blockers.length ? ` — 남은 작업: ${escapeHtml(d.blockers.join(', '))}` : ''}</div>`
+      : '';
     if (s.role === 'backup' && !s.configured) {
       return `<li><div${attrs}><b>${name}</b><span>디스크를 준비하면 설정(config.json의 photo_index.backup.path)에 경로를 적어 주세요</span></div></li>`;
     }
     if (!s.connected || !s.total) {
-      return `<li><div${attrs}><b>${name}</b><span>${s.connected ? '용량은 켜지면 표시됩니다' : ''}</span></div>${diskButtons(s)}</li>`;
+      return `<li><div${attrs}><b>${name}</b><span>${s.connected ? '용량은 켜지면 표시됩니다' : ''}</span></div>${detachActive ? `<div class="disk-detach-msg">${escapeHtml(detachActiveText(d))}</div>` : detachNote}${diskButtons(s)}</li>`;
     }
     const percent = Math.round((s.used / s.total) * 100);
     const level = percent >= 95 ? 'full' : percent >= 90 ? 'high' : '';
     return `<li>
       <div${attrs}><b>${name}</b><span><strong>${gb(s.free)}</strong> 남음 · ${gb(s.used)} / ${gb(s.total)} 사용 (${percent}%)</span></div>
-      <div class="storage-bar ${level}" role="img" aria-label="${percent}% 사용"><i style="width:${percent}%"></i></div>${diskButtons(s)}</li>`;
+      <div class="storage-bar ${level}" role="img" aria-label="${percent}% 사용"><i style="width:${percent}%"></i></div>${detachNote}${diskButtons(s)}</li>`;
   }).join('') || '<li class="home-empty">등록된 디스크가 없습니다.</li>';
   storageList.insertAdjacentHTML('beforeend', uploadsRow());
   if (typeof window !== 'undefined' && typeof window.onOfficeStorageRendered === 'function') window.onOfficeStorageRendered();
@@ -997,10 +1064,15 @@ function reelWorkHtml(s) {
     </section>`;
 }
 
-// 클라우드 팝업: 사진 디스크 → SD카드 백업의 마지막 결과
+// 클라우드 팝업: 사진 디스크 → SD카드 백업 · PC 외장하드(Toshiba) 백업의 마지막 결과
 function cloudWorkHtml(s) {
   const b = s.disk_backup || {};
-  return diskBackupHtml('SD카드 백업', b) + (b.second ? diskBackupHtml(`2차 백업 (${b.second.label})`, b.second) : '');
+  const pc = b.pc_backup || null;
+  const pcHtml = pc ? `<section class="office-report-section">
+      <h4 class="office-report-label">${escapeHtml(pc.label || 'PC 외장하드 백업')}</h4>
+      <dl class="office-report-meta"><div><dt>상태</dt><dd>${pc.running ? '🔄 백업 중' : '대기 중'}</dd></div>${pc.last_at ? `<div><dt>마지막 실행</dt><dd>${escapeHtml(whenText(pc.last_at))}</dd></div>` : ''}</dl>
+    </section>` : '';
+  return diskBackupHtml('SD카드 백업', b) + (b.second ? diskBackupHtml(`2차 백업 (${b.second.label})`, b.second) : '') + pcHtml;
 }
 
 function diskBackupHtml(title, b) {
@@ -1264,7 +1336,7 @@ function hasLiveTransfers() {
 }
 
 function pollDelay() {
-  return hasLiveTransfers() ? FAST_POLL_MS : POLL_MS;
+  return (hasLiveTransfers() || hasPendingDetach()) ? FAST_POLL_MS : POLL_MS;
 }
 
 function schedulePoll() {
@@ -1278,8 +1350,8 @@ async function poll() {
   if (polling) { pollAgain = true; return; }
   polling = true;
   try {
-    // 팝업이 열려 있거나 전달 중이면 서버의 2초 캐시를 건너뛰고 최신 상태를 받습니다
-    const fresh = Boolean(reportKey) || hasLiveTransfers();
+    // 팝업이 열려 있거나 전달 중·분리 준비 중이면 서버의 2초 캐시를 건너뛰고 최신 상태를 받습니다
+    const fresh = Boolean(reportKey) || hasLiveTransfers() || hasPendingDetach();
     const resp = await fetch(`/api/office${fresh ? '?fresh=1' : ''}`, { cache: 'no-store' });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const { staff, storage, handoffs = [], uploads = null } = await resp.json();

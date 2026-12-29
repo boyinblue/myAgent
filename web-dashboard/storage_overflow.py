@@ -47,6 +47,7 @@ from pathlib import Path
 
 from flask import Blueprint, jsonify, request
 
+import disk_detach
 import photo_index as pix
 
 PROJECT_ROOT = pix.PROJECT_ROOT
@@ -79,6 +80,14 @@ _store_lock = threading.RLock()
 _tick_lock = threading.Lock()
 _migration_hooks = []          # 이동이 끝난 뒤 부르는 콜백(예: phone_upload 인덱싱)
 _hooks_lock = threading.Lock()
+
+
+def is_running():
+    """지금 저장공간 정리(임시 저장 항목 이동)가 도는지 — 디스크 분리 blocker 판단용."""
+    try:
+        return bool(_tick_lock.locked())
+    except Exception:
+        return False
 
 _watcher_lock = threading.Lock()
 _watcher_thread = None
@@ -491,6 +500,9 @@ def run_migrate_tick(force=False):
         out["reason"] = "tick_busy"
         return out
     try:
+        if disk_detach.active():   # 💾 디스크 분리 준비 중 — 새 이동을 시작하지 않습니다
+            out["reason"] = "disk_detaching"
+            return out
         settings = load_settings()
         if not force and not settings.get("auto_migrate", True):
             out["reason"] = "auto_migrate_off"
@@ -504,6 +516,9 @@ def run_migrate_tick(force=False):
         threshold = max(0.0, float(settings.get("min_free_gb") or 0)) * GB
         last_reason = None
         for item in staged:
+            if disk_detach.active():
+                last_reason = "disk_detaching"
+                break
             res = _migrate_one(item, settings, threshold)
             if res == "migrated":
                 out["migrated"] += 1

@@ -21,6 +21,7 @@ if str(WEB_DASHBOARD_DIR) not in sys.path:
 
 import app as dashboard_app  # noqa: E402
 from _login_helper import login_viewer  # noqa: E402
+import disk_detach  # noqa: E402
 import faces  # noqa: E402
 import office  # noqa: E402
 import photo_ai  # noqa: E402
@@ -162,6 +163,32 @@ class WorkStopTest(HoldBase):
             with self.assertRaises(pix.TranscodeStopped):
                 pix.transcode_compat(self.root / "in.mov", dest, should_stop=lambda: any(dest.parent.iterdir()))
         self.assertEqual(list(dest.parent.iterdir()), [])
+
+    def test_disk_detach_drain_also_stops_workers(self):
+        """디스크 분리 준비(drain) 중에도 직원들이 staff_hold 와 똑같이 새 일을 시작하지 않습니다."""
+        with mock.patch.object(disk_detach, "STORE_FILE", self.root / "disk_detach.json"):
+            disk_detach.start("SSD", timeout_seconds=60)
+            self.addCleanup(disk_detach.clear)
+            with mock.patch.object(photo_ai, "pick_model") as pick, \
+                    mock.patch.object(photo_stt, "check_model") as check, \
+                    mock.patch.object(pix, "transcode_todo") as todo:
+                photo_ai.cmd_analyze(None, {}, {}, argparse.Namespace(model=None, limit=0))
+                photo_stt.cmd_run(None, {}, {}, argparse.Namespace(redo=False, limit=0))
+                self.assertEqual(pix.cmd_transcode(None, {}), 0)
+            for m in (pick, check, todo):
+                m.assert_not_called()
+            with mock.patch.object(pix, "_connected_roots", return_value={}), \
+                    mock.patch.object(photo_ai, "_analyze_with_reconnect") as serial, \
+                    mock.patch.object(photo_ai, "_analyze_job_remote") as remote:
+                args = argparse.Namespace(verbose=False)
+                self.assertFalse(photo_ai._analyze_rows_serial(None, {"base_url": ""}, {"media": []}, args, "m", self.ROWS))
+                self.assertFalse(photo_ai._analyze_rows_parallel(None, {"base_url": ""}, {"media": []}, args, "m", self.ROWS, concurrency=2))
+            serial.assert_not_called()
+            remote.assert_not_called()
+            with mock.patch.object(pix, "_connected_roots", return_value={}), \
+                    mock.patch.object(photo_stt, "_process_with_reconnect") as process:
+                self.assertFalse(photo_stt._run_rows(None, {"stt_model": "m"}, {}, None, self.ROWS))
+            process.assert_not_called()
 
 
 class OfficeHoldTest(HoldBase):

@@ -28,6 +28,7 @@ import photo_ai
 import photo_faces as pf
 import photos as photos_api
 import staff_hold
+import disk_detach   # 💾 디스크 안전 분리 — drain 중에는 얼굴 스캔을 시작하지 않음
 import photo_index as pix
 
 # ⚠️ ImageFile.LOAD_TRUNCATED_IMAGES 전역 설정은 건드리지 않습니다 (기본 False 유지 — 손상 감지 보존).
@@ -193,7 +194,8 @@ def _execute_scan(limit, only_people, redo, progress, log):
             pass
         ai_cfg = photo_ai.load_ai_config()
         return pf.scan_faces(conn, cfg, ai_cfg, limit=limit, only_people=only_people, redo=redo,
-                             log=log, progress=progress, should_stop=lambda: staff_hold.held("face"),
+                             log=log, progress=progress,
+                             should_stop=lambda: staff_hold.held("face") or disk_detach.active(),
                              local_only=local_only)
     finally:
         conn.close()
@@ -1404,6 +1406,9 @@ def auto_trigger_face_scan(source=AUTO_SCAN_SOURCE, photo_ids=None, reason="", a
             return out
         if staff_hold.held("face"):
             out.update(reason="held", message="Face 가 쉬는 중입니다.")
+            return out
+        if disk_detach.active():
+            out.update(reason="disk_detaching", message="디스크 분리 준비 중이라 얼굴 스캔을 시작하지 않습니다.")
             return out
         with _SCAN_LOCK:
             if _scan_state.get("running"):

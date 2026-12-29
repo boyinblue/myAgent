@@ -30,6 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import disks  # noqa: E402
+import disk_detach  # noqa: E402  💾 디스크 안전 분리 — drain 중에는 새 백업을 시작하지 않음
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCK = ROOT / ".runtime" / "disk_backup.lock"
@@ -291,6 +292,9 @@ def backup(src, dst, dry_run=False, force=False, now=None):
 
 def run(force=False):
     """백업하고 결과를 STATUS 에 남깁니다. 성공하면 2차 백업도 합니다."""
+    if disk_detach.active():
+        say("[i] 디스크 분리 준비 중이라 백업을 건너뜁니다")
+        return
     started = now_text()
     write_status(state="running", started_at=started)
     try:
@@ -309,6 +313,9 @@ def run(force=False):
 def run_second(force=False):
     """Backup 디스크 → 2차 백업 디스크. 설정하지 않았으면 아무것도 하지 않습니다."""
     if not disks.load_backup2_config()["path"]:
+        return
+    if disk_detach.active():
+        say("[i] 디스크 분리 준비 중이라 2차 백업을 건너뜁니다")
         return
     started = now_text()
     write_second(state="running", started_at=started)
@@ -353,6 +360,9 @@ def main():
     parser.add_argument("--auto", action="store_true", help="자동 실행용: 실패하면 텔레그램(설정 시 카카오톡도)으로 알림")
     args = parser.parse_args()
     try:
+        if disk_detach.active():
+            say("[i] 디스크 분리 준비 중이라 백업을 건너뜁니다")
+            return 0
         import fcntl
         LOCK.parent.mkdir(parents=True, exist_ok=True)
         with open(LOCK, "a") as lock:

@@ -347,7 +347,7 @@ class GifPreviewTemplateTest(unittest.TestCase):
         cell = _fn("photoCell")
         self.assertIn("photoGifPreviewAttrs(gifItem)", cell)
         self.assertIn("photoGifBadgeHtml(gifItem)", cell)
-        self.assertIn('<img loading="lazy" src="${photoImgUrl(item.id, \'s\', item.rotation)}"${photoGifPreviewAttrs(gifItem)}', cell)
+        self.assertIn("<img loading=\"lazy\" src=\"${lockedSensitive ? `/api/photos/${item.id}/blurred` : photoImgUrl(item.id, 's', item.rotation)}\"${lockedSensitive ? '' : photoGifPreviewAttrs(gifItem)}", cell)
         self.assertIn("gifBadge +", cell)
         self.assertIn("${badge}${extra}", cell)
         day = _fn("photoDayCell")

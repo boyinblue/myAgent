@@ -276,7 +276,8 @@ class DiskActivityLogicTest(unittest.TestCase):
     def test_active_jobs_match_locks_and_affected_disks(self):
         def fake_locked(path, fallback=None):
             return path in (pix.SCAN_LOCK, pix.TRANSCODE_LOCK, office.disk_backup.LOCK,
-                            office.drive_backup.LOCK, photo_ai.AI_LOCK, photo_stt.STT_LOCK)
+                            office.drive_backup.LOCK, photo_ai.AI_LOCK, photo_stt.STT_LOCK,
+                            office.crawl_runner.LOCK_PATH, office.WSL_TOSHIBA_LOCK)
 
         with mock.patch.object(office, "_is_locked", side_effect=fake_locked), \
              mock.patch.object(office, "_progress", return_value="40/275 (15%)"), \
@@ -288,6 +289,7 @@ class DiskActivityLogicTest(unittest.TestCase):
                                return_value={"copied": 12, "total": 30, "current_file": "IMG_1.HEIC"}), \
              mock.patch.object(phone_upload, "upload_activity",
                                return_value={"in_flight": 1, "current": {"file_name": "a.mov"}}), \
+             mock.patch.object(office.storage_overflow, "is_running", return_value=True), \
              mock.patch.object(office.faces, "get_scan_state", return_value={"running": True, "done": 3, "total": 10}):
             jobs = office._active_jobs(TARGETS)
         by_key = {j["key"]: j for j in jobs}
@@ -306,6 +308,10 @@ class DiskActivityLogicTest(unittest.TestCase):
         self.assertEqual(by_key["phone_upload"]["detail"], "a.mov")
         self.assertEqual(by_key["face_scan"]["label"], "🙂 얼굴 스캔 중")
         self.assertEqual(by_key["face_scan"]["detail"], "3/10")
+        self.assertEqual(by_key["crawler"]["label"], "🕷️ 크롤러 실행 중")
+        self.assertEqual(by_key["wsl_toshiba"]["label"], "☁️ PC 외장하드 백업 중")
+        self.assertEqual(by_key["wsl_toshiba"]["detail"], "WSL Toshiba 백업")
+        self.assertEqual(by_key["storage_overflow"]["label"], "📦 저장공간 정리 중")
         # Data 디스크에는 전부, MyPassport 에는 Data↔Backup 복사(💾 백업)만 해당됩니다
         self.assertEqual({j["key"] for j in jobs if "/mnt/ssd" in j["paths"]}, set(by_key))
         self.assertEqual([j["key"] for j in jobs if "/mnt/mypassport" in j["paths"]], ["disk_backup"])
@@ -464,6 +470,7 @@ JSON.stringify(out);
         prelude = r"""
 const escapeHtml = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const DISK_STATES = { on: '켜짐', standby: '꺼짐 · 쓰면 켜짐', off: '분리됨', absent: '꽂혀 있지 않음', unset: '준비 안 됨' };
+const DETACH_ACTIVE_STATES = new Set(['draining', 'unmounting']);
 const gb = (n) => (n >= 1e12 ? `${(n / 1e12).toFixed(2)}TB` : `${(n / 1e9).toFixed(1)}GB`);
 let lastStorage = [];
 let lastUploads = null;
@@ -471,6 +478,10 @@ let storageList = { innerHTML: '', insertAdjacentHTML(pos, html) { this.innerHTM
 function diskMediaBadge(kind, label) { return kind ? `<span class="disk-media-badge ${String(kind).toLowerCase()}">${kind}</span>` : ''; }
 function diskButtons() { return ''; }
 function uploadsRow() { return ''; }
+function diskDetachOf(s) { const d = s && s.detach; return d && typeof d === 'object' ? d : null; }
+function diskDetachActive(s) { const d = diskDetachOf(s); return Boolean(d && DETACH_ACTIVE_STATES.has(d.state)); }
+function detachBlockerText(d) { const b = Array.isArray(d && d.blockers) ? d.blockers.filter(Boolean) : []; return b.length ? `${b.join(', ')} 끝나는 중` : '진행 중인 작업 끝나는 중'; }
+function detachActiveText(d) { if (!d) return ''; const base = d.state === 'unmounting' ? '분리 준비 중 · 마운트 해제 중' : `분리 준비 중 · ${detachBlockerText(d)}`; const sec = d.remaining_seconds != null ? ` (${Math.max(0, Number(d.remaining_seconds) || 0)}초 남음)` : ''; return base + sec; }
 """
         ctx.eval(prelude + "\n" + region + "\n" + r"""
 renderStorage([

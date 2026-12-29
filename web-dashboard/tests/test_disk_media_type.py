@@ -305,12 +305,17 @@ class DiskMediaUiTest(unittest.TestCase):
         prelude = r"""
 const escapeHtml = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const DISK_STATES = { on: '켜짐', standby: '꺼짐 · 쓰면 켜짐', off: '분리됨', absent: '꽂혀 있지 않음', unset: '준비 안 됨' };
+const DETACH_ACTIVE_STATES = new Set(['draining', 'unmounting']);
 const gb = (n) => (n >= 1e12 ? `${(n / 1e12).toFixed(2)}TB` : `${(n / 1e9).toFixed(1)}GB`);
 let lastStorage = [];
 let lastUploads = null;
 let storageList = { innerHTML: '', insertAdjacentHTML(pos, html) { this.innerHTML += html; } };
 function diskButtons() { return ''; }
 function uploadsRow() { return ''; }
+function diskDetachOf(s) { const d = s && s.detach; return d && typeof d === 'object' ? d : null; }
+function diskDetachActive(s) { const d = diskDetachOf(s); return Boolean(d && DETACH_ACTIVE_STATES.has(d.state)); }
+function detachBlockerText(d) { const b = Array.isArray(d && d.blockers) ? d.blockers.filter(Boolean) : []; return b.length ? `${b.join(', ')} 끝나는 중` : '진행 중인 작업 끝나는 중'; }
+function detachActiveText(d) { if (!d) return ''; const base = d.state === 'unmounting' ? '분리 준비 중 · 마운트 해제 중' : `분리 준비 중 · ${detachBlockerText(d)}`; const sec = d.remaining_seconds != null ? ` (${Math.max(0, Number(d.remaining_seconds) || 0)}초 남음)` : ''; return base + sec; }
 """
         ctx.eval(prelude + "\n" + badge_fn + "\n" + render_fn + """
 renderStorage([

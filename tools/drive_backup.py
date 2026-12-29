@@ -43,6 +43,8 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import disk_detach   # 💾 디스크 안전 분리 — drain 중에는 새 Drive 백업을 시작하지 않음
+
 ROOT = Path(os.environ.get("MYAGENT_BACKUP_ROOT_DIR") or Path(__file__).resolve().parents[1])   # 환경 변수는 시험용
 RUNTIME = ROOT / ".runtime"
 LOCK = RUNTIME / "drive_backup.lock"
@@ -661,7 +663,7 @@ def wait_for_phone(until):
     """같은 Wi-Fi 를 쓰는 사진 전송이 크게 느려지므로, 자동 백업은 전송이 끝나기를 기다립니다."""
     if phone_busy():
         step("아이폰 사진 전송이 끝나기를 기다리는 중")
-        while time.time() < until and phone_busy():
+        while time.time() < until and phone_busy() and not disk_detach.active():
             time.sleep(60)
 
 
@@ -670,10 +672,16 @@ def cmd_backup(force=False, auto=False):
     if auto and not settings["enabled"]:
         say("자동 백업이 꺼져 있어 건너뜁니다.")
         return
+    if disk_detach.active():   # 💾 디스크 분리 준비 중 — 새 백업을 시작하지 않습니다
+        say("디스크 분리 준비 중이라 Drive 백업을 건너뜁니다.")
+        return
     with job("backup"):
         phone_until = time.time() + PHONE_WAIT_HOURS * 3600
         if auto:
             wait_for_phone(phone_until)
+        if disk_detach.active():
+            say("디스크 분리 준비 중이라 Drive 백업을 건너뜁니다.")
+            return
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         refresh_points()
         known = stamps()
@@ -724,6 +732,9 @@ def cmd_backup(force=False, auto=False):
 
         # 이미지: 한 번 받으면 바뀌지 않는 파일이라 크롤러를 막지 않습니다
         try:
+            if disk_detach.active():
+                say("디스크 분리 준비 중이라 글 이미지 백업을 건너뜁니다.")
+                return
             if auto:
                 wait_for_phone(phone_until)
             step("글 이미지 올리는 중")

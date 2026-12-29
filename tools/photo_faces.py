@@ -60,6 +60,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import photo_index as pix  # noqa: E402
 import photo_ai  # noqa: E402
+import disk_detach  # noqa: E402  💾 디스크 안전 분리 — drain 중에는 새 얼굴 스캔을 시작하지 않음
 import photo_system_tags as pst  # noqa: E402
 import llm_health  # noqa: E402  LLM 서버 마지막 성공·끊김 기록
 
@@ -2082,6 +2083,8 @@ def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
     돌려줌: {"scanned", "faces", "matched", "failed", "no_source", "stopped", "yielded", "engine"}
     """
     detect = detect_fn or detect_faces_remote
+    _inner_stop = should_stop
+    should_stop = (lambda: bool(_inner_stop() or disk_detach.active())) if _inner_stop else disk_detach.active
     settings = load_face_settings()
     force_local = bool(force_local)
     local_only = bool(local_only)
@@ -2851,6 +2854,9 @@ def main(argv=None):
         elif args.cmd == "cluster":
             cmd_cluster(conn, args.threshold)
         elif args.cmd == "scan":
+            if disk_detach.active():
+                print("[i] 디스크 분리 준비 중이라 얼굴 스캔을 건너뜁니다")
+                return 0
             ai_cfg = photo_ai.load_ai_config()
             scan_faces(conn, pcfg, ai_cfg, limit=args.limit, only_people=args.only_people,
                        redo=args.redo, max_side=args.max_side, concurrency=args.concurrency,

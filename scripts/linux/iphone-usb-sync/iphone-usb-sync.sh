@@ -423,6 +423,16 @@ if ! flock -n 9; then
   exit 0
 fi
 
+# 💾 디스크 안전 분리(대시보드에서 분리를 누르고 진행 중 작업이 끝나기를 기다리는 중)면 새 복사를 시작하지 않습니다
+if [ -n "${REPO_DIR:-}" ] && [ -f "$REPO_DIR/tools/disk_detach.py" ]; then
+  _dd_py="python3"
+  if [ -x "$REPO_DIR/.venv/bin/python" ]; then _dd_py="$REPO_DIR/.venv/bin/python"; fi
+  if ( cd "$REPO_DIR" && "$_dd_py" "$REPO_DIR/tools/disk_detach.py" active ) 9>&- >/dev/null 2>&1; then
+    log INFO "디스크 분리 준비 중이라 이번 아이폰 USB 복사는 건너뜁니다"
+    exit 0
+  fi
+fi
+
 # ---------------------------------------------------------------- 5. 정리(항상 마운트 해제·임시 파일 삭제)
 MOUNTED_DIR=""
 MOUNT_TEMP_CREATED=0

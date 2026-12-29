@@ -35,6 +35,7 @@ import access_log
 import backup
 import crawl_runner
 import disk_backup
+import disk_detach
 import disks
 import drive_backup
 import external_access
@@ -47,6 +48,7 @@ import photo_share
 import photo_stt
 import photos
 import staff_hold
+import storage_overflow
 import upload_pause
 import wol
 import iphone_usb
@@ -59,6 +61,15 @@ REEL_PROGRESS_CACHE_SECONDS = 20   # Reel 팝업 '전체 진행' 집계 캐시 (
 HANDOFF_MAX = 20           # 3D 사무실 전달 애니메이션용 최근 전달 기록 개수
 TRANSCODE_LOG = pix.PROJECT_ROOT / "logs" / "video_transcode.log"
 VIDEO_COMPAT_DIR = pix.PROJECT_ROOT / ".runtime" / "video_compat"
+
+# 💾 디스크 안전 분리 — 분리 버튼을 누르면 곧바로 unmount 하지 않고, 먼저 drain 플래그(disk_detach)를 켜서
+# 진행 중인 작업들이 새 일을 멈추게 한 뒤 상태가 0이 되면 자동으로 분리합니다. 대기 중 취소·시간 초과 처리도 여기서 합니다.
+DETACH_POLL_SECONDS = 1.0          # blocker 재확인 간격 (1~2초)
+WSL_TOSHIBA_LOCK = Path.home() / ".local" / "state" / "wsl_toshiba_backup.lock"
+WSL_TOSHIBA_LOG = Path.home() / "logs" / "wsl_toshiba_backup.log"
+_detach_lock = threading.Lock()
+_detach_thread = None
+_detach_wake = threading.Event()
 
 bp = Blueprint("office", __name__)
 _auth = {"is_authenticated": lambda: False, "is_admin": lambda: False}
@@ -96,6 +107,12 @@ def register_office_routes(app, is_authenticated, is_admin):
     # 대시보드가 살아 있는 동안 미스캔 인물 사진(Face)·미변환 동영상(Scribe) 대기분을 주기적으로
     # 확인해 자동으로 출근시킵니다 (테스트·DASHBOARD_OFFICE_AUTO_DISPATCH=0 이면 안 띄움)
     start_auto_dispatch_watcher(app)
+    # 대시보드가 재시작됐을 때 남아 있던 디스크 분리 대기(draining/unmounting)를 이어 갑니다 (테스트 실행 중에는 안 함)
+    if not _running_under_test_runner():
+        try:
+            resume_disk_detach()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------- 기록 읽기
@@ -276,16 +293,53 @@ def _storage():
     return _medium["storage"]
 
 
+def _wsl_toshiba_running():
+    """WSL Toshiba 백업 스크립트가 도는지 — ~/.local/state/wsl_toshiba_backup.lock flock 으로 확인합니다."""
+    try:
+        return _is_locked(WSL_TOSHIBA_LOCK, lambda: False)
+    except Exception:
+        return False
+
+
+def _face_scan_running():
+    try:
+        return bool((faces.get_scan_state() or {}).get("running"))
+    except Exception:
+        return False
+
+
+def _storage_overflow_running():
+    try:
+        return bool(storage_overflow.is_running())
+    except Exception:
+        return False
+
+
+def _data_disk(m):
+    """사진 원본이 계속 쓰이는 Data 디스크(자동 절전이 아닌 것)인지."""
+    try:
+        return not disks.mount_info(m["path"])["auto"]
+    except Exception:
+        return True
+
+
 def _disk_blockers(m, action):
     """끄면 안 되는, 지금 돌고 있는 작업 이름들. 여기 없는 것(파일 공유로 열어 둔 파일 등)은 마운트 해제가 실패해 알 수 있습니다."""
     if action == "on":
         return []
+    data_disk = _data_disk(m)
     jobs = [("사진 스캔", pix.SCAN_LOCK)]
-    if not disks.mount_info(m["path"])["auto"]:   # Data 디스크: 사진 작업이 계속 쓰는 디스크
-        jobs += [("AI 사진 분석", photo_ai.AI_LOCK), ("동영상 음성 인식", photo_stt.STT_LOCK), ("동영상 변환", pix.TRANSCODE_LOCK),
-                 ("SD카드 백업", disk_backup.LOCK)]
+    if data_disk:   # Data 디스크: 사진 작업이 계속 쓰는 디스크
+        jobs += [("AI 사진 분석", photo_ai.AI_LOCK), ("동영상 음성 인식", photo_stt.STT_LOCK),
+                 ("동영상 변환", pix.TRANSCODE_LOCK), ("SD카드 백업", disk_backup.LOCK),
+                 ("Drive 백업", drive_backup.LOCK), ("크롤러", crawl_runner.LOCK_PATH),
+                 ("WSL Toshiba 백업", WSL_TOSHIBA_LOCK)]
     names = [name for name, path in jobs if _is_locked(path, lambda path=path: pix._lock_holder(path))]
-    if not disks.mount_info(m["path"])["auto"]:
+    if data_disk:
+        if _face_scan_running():
+            names.append("얼굴 스캔")
+        if _storage_overflow_running():
+            names.append("저장공간 정리")
         uploads = _uploads()
         if uploads["receiving"]:
             names.append(f"사진 업로드 {uploads['receiving']}개")
@@ -315,26 +369,154 @@ def api_uploads_pause():
 
 
 def _control_disk(m, action):
-    """(막는 작업 이름들). 분리할 때는 먼저 새 업로드를 막고 나서 받는 중인 것이 있는지 봅니다."""
-    if action != "detach":
-        blockers = _disk_blockers(m, action)
-        if not blockers:
-            disks.control(m, action)
-            if action == "on":
-                upload_pause.set_detached(False)
-        return blockers
-    with upload_pause.detaching():
-        blockers = _disk_blockers(m, action)
-        if not blockers:
-            disks.control(m, action)
-            if not disks.mount_info(m["path"])["auto"]:
-                upload_pause.set_detached(True)
-        return blockers
+    """(막는 작업 이름들). 디스크 켜기/끄기는 지금 하는 작업이 없으면 바로 실행합니다."""
+    blockers = _disk_blockers(m, action)
+    if not blockers:
+        disks.control(m, action)
+        if action == "on":
+            upload_pause.set_detached(False)
+    return blockers
+
+
+def _detach_view():
+    """UI · /api/office 에 내려 줄 분리 상태 (경과·남은 초 포함)."""
+    st = disk_detach.state()
+    if st["state"] not in disk_detach.ACTIVE_STATES and st["state"] not in ("detached", "failed"):
+        st["state"] = "idle"
+    started = _epoch(st.get("started_at")) if st.get("started_at") else 0.0
+    timeout = st.get("timeout_seconds")
+    active = st["state"] in disk_detach.ACTIVE_STATES
+    elapsed = max(0, int(time.time() - started)) if active and started else 0
+    remaining = max(0, int(round(float(timeout) - elapsed))) if active and timeout else 0
+    return {**st, "elapsed_seconds": elapsed, "remaining_seconds": remaining}
+
+
+def run_detach_loop(m):
+    """디스크 분리 코디네이터: drain(draining) → blocker 0 → unmounting → disks.control(m, "detach").
+    취소→플래그 해제(디스크 유지), 시간 초과→failed 표기·drain 해제. 이미 성공한 분리는 취소가 와도 되돌리지 않습니다."""
+    st = disk_detach.state()
+    if st["state"] not in disk_detach.ACTIVE_STATES:
+        return st["state"]
+    started = _epoch(st.get("started_at")) or time.time()
+    timeout = float(st.get("timeout_seconds") or disk_detach.default_timeout_seconds())
+    deadline = started + timeout
+    last_error = st.get("error")
+    while True:
+        if disk_detach.cancel_requested():
+            disk_detach.clear()
+            return "cancelled"
+        now = time.time()
+        if now >= deadline:
+            blockers = _disk_blockers(m, "detach")
+            reason = f"{int(round(timeout))}초 안에 분리하지 못했습니다"
+            detail = ", ".join(blockers) if blockers else (last_error or "")
+            disk_detach.update(state="failed", blockers=blockers, cancel_requested=False,
+                               error=reason + (f": {detail}" if detail else ""))
+            return "failed"
+        blockers = _disk_blockers(m, "detach")
+        if blockers:
+            disk_detach.update(state="draining", blockers=blockers, error=None)
+            _detach_wake.wait(min(DETACH_POLL_SECONDS, max(0.01, deadline - time.time())))
+            _detach_wake.clear()
+            continue
+        # 막는 작업이 없습니다 → 마운트 해제 시도
+        disk_detach.update(state="unmounting", blockers=[], error=None)
+        try:
+            disks.control(m, "detach")
+        except disks.DiskError as exc:
+            last_error = str(exc)
+            blockers = _disk_blockers(m, "detach")
+            if time.time() >= deadline:
+                disk_detach.update(state="failed", blockers=blockers, cancel_requested=False,
+                                   error=f"{int(round(timeout))}초 안에 분리하지 못했습니다: {last_error}")
+                return "failed"
+            # 사용 중(열어 둔 파일·프로세스 등)이면 남은 시간 동안 다시 시도합니다
+            disk_detach.update(state="draining", blockers=blockers, error=last_error)
+            _detach_wake.wait(min(DETACH_POLL_SECONDS, max(0.01, deadline - time.time())))
+            _detach_wake.clear()
+            continue
+        # 성공 — unmount 중에 취소가 왔더라도 이미 분리된 것은 되돌리지 않고 detached 로 보고합니다
+        if _data_disk(m):
+            upload_pause.set_detached(True)
+        disk_detach.update(state="detached", blockers=[], error=None, cancel_requested=False)
+        invalidate_disk_cache()
+        photos.forget_mounts()
+        return "detached"
+
+
+def _detach_worker(m):
+    global _detach_thread
+    try:
+        run_detach_loop(m)
+    except Exception as exc:   # 예상 못 한 오류에도 drain 이 영원히 남지 않게 failed 로 정리
+        try:
+            disk_detach.update(state="failed", error=f"{type(exc).__name__}: {exc}", cancel_requested=False)
+        except Exception:
+            pass
+    finally:
+        with _detach_lock:
+            _detach_thread = None
+        invalidate_disk_cache()
+        _cache["at"] = 0.0
+
+
+def _start_detach_coordinator(m):
+    global _detach_thread
+    with _detach_lock:
+        if _detach_thread is not None and _detach_thread.is_alive():
+            return _detach_thread
+        _detach_wake.clear()
+        thread = threading.Thread(target=_detach_worker, args=(m,), name="disk-detach", daemon=True)
+        _detach_thread = thread
+        thread.start()
+        return thread
+
+
+def wait_detach_idle(timeout=3.0):
+    """코디네이터 스레드가 끝날 때까지 기다립니다 (테스트·취소 응답용)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with _detach_lock:
+            thread = _detach_thread
+        if thread is None or not thread.is_alive():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def resume_disk_detach():
+    """대시보드 시작 시 남아 있는 draining/unmounting 상태를 이어 갑니다.
+    이미 off(분리됨)면 detached 로 마무리하고, 아니면 코디네이터를 다시 띄웁니다."""
+    st = disk_detach.state()
+    if st["state"] not in disk_detach.ACTIVE_STATES:
+        return None
+    try:
+        m = next((m for m in pix.load_config().get("media", []) if m.get("name") == st.get("disk")), None)
+    except Exception:
+        m = None
+    if m is None:
+        disk_detach.clear()
+        return None
+    try:
+        disk_state = disks.state(m)[0]
+    except Exception:
+        disk_state = None
+    if disk_state == "off":
+        if _data_disk(m):
+            upload_pause.set_detached(True)
+        disk_detach.update(state="detached", blockers=[], error=None, cancel_requested=False)
+        invalidate_disk_cache()
+        photos.forget_mounts()
+        return "detached"
+    if st["state"] == "unmounting":
+        disk_detach.update(state="draining")
+    return _start_detach_coordinator(m)
 
 
 @bp.route("/api/disks", methods=["POST"])
 def api_disk_control():
-    """디스크 켜기/끄기 (관리자). body: {name: "MyPassport", action: "on"|"sleep"|"detach"}"""
+    """디스크 켜기/끄기 (관리자). body: {name: "MyPassport", action: "on"|"sleep"|"detach"}
+    detach 는 비동기: 먼저 drain(disk_detach)을 켜고 202 Accepted 로 돌려준 뒤, 진행 중 작업이 끝나면 자동으로 분리합니다."""
     if not _auth["is_authenticated"]() or not _auth["is_admin"]():
         return _admin_required()
     body = request.get_json(silent=True) or {}
@@ -342,6 +524,25 @@ def api_disk_control():
     action = body.get("action")
     if m is None or action not in disks.ACTIONS:
         return jsonify({"error": "잘못된 요청입니다"}), 400
+    if action == "detach":
+        current = disk_detach.state()
+        if current["state"] in disk_detach.ACTIVE_STATES:
+            if current.get("disk") == m.get("name"):
+                # 이미 같은 디스크를 분리 준비 중 — 중복 시작하지 않고 현재 상태를 돌려줍니다
+                return jsonify({"success": True, "accepted": True, "state": disks.state(m)[0],
+                                "detach": _detach_view()}), 202
+            return jsonify({"error": f"{current.get('disk') or '다른 디스크'} 분리 준비 중입니다. 먼저 취소해 주세요."}), 409
+        disk_detach.start(m.get("name"), timeout_seconds=disk_detach.default_timeout_seconds())
+        blockers = _disk_blockers(m, "detach")
+        disk_detach.update(blockers=blockers)
+        _start_detach_coordinator(m)
+        invalidate_disk_cache()
+        photos.forget_mounts()
+        _cache["at"] = 0.0
+        return jsonify({"success": True, "accepted": True, "state": disks.state(m)[0],
+                        "detach": _detach_view()}), 202
+    if disk_detach.active():
+        return jsonify({"error": "디스크 분리 준비 중입니다. 먼저 취소해 주세요."}), 409
     try:
         blockers = _control_disk(m, action)
         if blockers:
@@ -351,7 +552,36 @@ def api_disk_control():
     finally:
         invalidate_disk_cache()
         photos.forget_mounts()
+    if action == "on":
+        upload_pause.set_detached(False)
+        disk_detach.clear()
     return jsonify({"success": True, "state": disks.state(m)[0]})
+
+
+@bp.route("/api/disks/detach/cancel", methods=["POST"])
+def api_disk_detach_cancel():
+    """분리 대기 취소 (관리자) — drain 플래그를 풀고 디스크를 그대로 둡니다."""
+    if not _auth["is_authenticated"]() or not _auth["is_admin"]():
+        return _admin_required()
+    st = disk_detach.state()
+    if st["state"] not in disk_detach.ACTIVE_STATES:
+        return jsonify({"success": True, "cancelled": False, "detach": _detach_view()})
+    disk_detach.request_cancel()
+    _detach_wake.set()
+    with _detach_lock:
+        alive = _detach_thread is not None and _detach_thread.is_alive()
+    if not alive:
+        disk_detach.clear()   # 코디네이터가 없으면(재시작 직후 등) 바로 풀어 줍니다
+    else:
+        # 코디네이터가 취소를 보고 지울 때까지 잠깐 기다려 응답에 반영합니다 (최대 1초)
+        deadline = time.time() + 1.0
+        while time.time() < deadline and disk_detach.active():
+            time.sleep(0.02)
+    invalidate_disk_cache()
+    _cache["at"] = 0.0
+    active_now = disk_detach.active()
+    return jsonify({"success": True, "cancelled": not active_now, "cancelling": active_now,
+                    "detach": _detach_view()})
 
 
 # ---------------------------------------------------------------- 디스크 지금 하는 작업
@@ -600,6 +830,15 @@ def _active_jobs(targets=None):
         percent = info.get("percent")
         detail = f"{step} {percent}%" if step and percent is not None else step
         jobs.append({"key": "drive_backup", "label": "☁️ Drive 백업 중", "detail": detail, "paths": data_paths})
+    if locked(crawl_runner.LOCK_PATH):
+        jobs.append({"key": "crawler", "label": "🕷️ 크롤러 실행 중",
+                     "detail": _tail_line(crawl_runner.LOG_PATH), "paths": data_paths})
+    if _wsl_toshiba_running():
+        jobs.append({"key": "wsl_toshiba", "label": "☁️ PC 외장하드 백업 중",
+                     "detail": "WSL Toshiba 백업", "paths": data_paths})
+    if _storage_overflow_running():
+        jobs.append({"key": "storage_overflow", "label": "📦 저장공간 정리 중",
+                     "detail": "", "paths": data_paths})
     try:
         if iphone_usb._is_running():
             usb = iphone_usb._status() or {}
@@ -774,7 +1013,10 @@ def _cloud(conn):
         second = info.get("state") == "done" and (info.get("second") or {}).get("state") == "running"
         copying = "Backup 디스크를 2차 백업하는 중" if second else "사진 디스크를 SD카드로 복사하는 중"
         busy, detail = True, " · ".join(filter(None, (copying, detail)))
-    return busy, max(_mtime(drive_backup.STATUS), _mtime(disk_backup.STATUS)), detail
+    if _wsl_toshiba_running():
+        # ☁️ Cloud 의 또 다른 일 — PC 외장하드(Toshiba) 백업 (wsl_toshiba_backup.sh)
+        busy, detail = True, " · ".join(filter(None, ("PC 외장하드 백업 중", detail)))
+    return busy, max(_mtime(drive_backup.STATUS), _mtime(disk_backup.STATUS), _mtime(WSL_TOSHIBA_LOG)), detail
 
 
 def _disk_backup_view():
@@ -794,6 +1036,13 @@ def _disk_backup_view():
     target = disks.load_backup2_config()
     if target["path"]:
         view["second"] = {**second, "configured": True, "label": target["label"]}
+    # ☁️ Cloud 의 PC 외장하드 백업 (wsl_toshiba_backup) — 기존 SD카드·Drive 백업 카드와 같은 팝업에 표시
+    wsl_m = _mtime(WSL_TOSHIBA_LOG)
+    view["pc_backup"] = {
+        "label": "PC 외장하드 백업", "service": "wsl_toshiba_backup",
+        "running": _wsl_toshiba_running(),
+        "last_at": datetime.fromtimestamp(wsl_m).astimezone().isoformat(timespec="seconds") if wsl_m else None,
+    }
     return view
 
 
@@ -1404,7 +1653,7 @@ STAFF = [
     ("scribe", "Scribe", "음성 자막", _scribe),
     ("scout", "Scout", "사진 스캔", _scout),
     ("reel", "Reel", "동영상 변환", _reel),
-    ("cloud", "Cloud", "Drive·SD카드 백업", _cloud),
+    ("cloud", "Cloud", "Drive·SD카드·PC 백업", _cloud),
     ("echo", "Echo", "텔레그램 응대", _echo),
     ("face", "Face", "인물 라벨링", _face),
     ("guard", "보안관", "네트워크 보안", _guard),
@@ -1449,9 +1698,9 @@ PROFILES = {
         "color": "#7c3aed",
     },
     "cloud": {
-        "avatar": "☁️", "role": "백업 파수꾼", "dept": "Google Drive·SD카드 백업",
-        "bio": "기록은 구름 위에, 사진은 SD카드에 한 벌 더 남겨 두는 보험 담당.",
-        "hours": "매일 05:30 SD카드 · 12:30 Drive", "skills": ["드라이브 동기화", "SD카드 복사", "삭제분 30일 보관"],
+        "avatar": "☁️", "role": "백업 파수꾼", "dept": "Google Drive·SD카드·PC 외장하드 백업",
+        "bio": "기록은 구름 위에, 사진은 SD카드에 한 벌 더 남겨 두고, PC 외장하드에도 한 벌 더 챙기는 보험 담당.",
+        "hours": "매일 05:30 SD카드 · 12:30 Drive · 4회 PC 외장하드", "skills": ["드라이브 동기화", "SD카드 복사", "PC 외장하드 백업", "삭제분 30일 보관"],
         "color": "#0891b2",
     },
     "echo": {
@@ -1607,8 +1856,23 @@ def _collect():
     finally:
         if conn is not None:
             conn.close()
-    return {"staff": staff, "nap_seconds": NAP_SECONDS, "storage": _storage(), "handoffs": handoffs,
+    return {"staff": staff, "nap_seconds": NAP_SECONDS, "storage": _attach_detach(_storage()), "handoffs": handoffs,
             "uploads": _uploads()}
+
+
+def _attach_detach(storage):
+    """storage 항목(복사본)에 분리(detach) 상태를 붙입니다 — Data 디스크 항목에만."""
+    view = _detach_view()
+    out = []
+    for s in storage or []:
+        item = dict(s) if isinstance(s, dict) else s
+        if isinstance(item, dict) and item.get("role") == "data":
+            if view.get("state") == "idle" or not view.get("disk") or view.get("disk") == item.get("name"):
+                item["detach"] = view
+            else:
+                item["detach"] = {**view, "state": "idle"}   # 다른 디스크의 분리 상태
+        out.append(item)
+    return out
 
 
 @bp.route("/api/office")
@@ -1616,7 +1880,7 @@ def api_office():
     if not _auth["is_authenticated"]():
         return jsonify({"error": "Unauthorized"}), 403
     # 포터 팝업·진행 중 전달이 있으면 office.js 가 fresh=1 로 불러 2초 캐시를 건너뜁니다
-    fresh = request.args.get("fresh") == "1"
+    fresh = request.args.get("fresh") == "1" or disk_detach.active()
     with _lock:
         if fresh or _cache["data"] is None or time.time() - _cache["at"] > CACHE_SECONDS:
             _cache["data"] = _collect()
@@ -1737,6 +2001,9 @@ def api_office_call():
     key = (request.get_json(silent=True) or {}).get("key")
     if key not in CALLS:
         return jsonify({"error": "그런 직원이 없습니다."}), 404
+    if disk_detach.active():
+        return jsonify({"error": "디스크 분리 준비 중이라 새 작업을 시작할 수 없습니다. 분리가 끝나거나 취소된 뒤 다시 시도해 주세요.",
+                        "code": "disk_detaching"}), 409
     call, admin_only = CALLS[key]
     if admin_only and not _auth["is_admin"]():
         return _admin_required()
@@ -1896,6 +2163,9 @@ def _auto_dispatch_face(app=None):
     if not faces.auto_scan_enabled(app):
         out["reason"] = "disabled"
         return out
+    if disk_detach.active():
+        out["reason"] = "disk_detaching"
+        return out
     if staff_hold.held("face"):
         out["reason"] = "held"
         return out
@@ -1948,6 +2218,9 @@ def _auto_dispatch_scribe(app=None):
     out = {"checked": False, "started": False, "reason": "", "count": None, "message": ""}
     if not scribe_auto_enabled():
         out["reason"] = "disabled"
+        return out
+    if disk_detach.active():
+        out["reason"] = "disk_detaching"
         return out
     if staff_hold.held("scribe"):
         out["reason"] = "held"
@@ -2024,6 +2297,9 @@ def _auto_dispatch_pixel(app=None):
     out = {"checked": False, "started": False, "reason": "", "count": None, "message": ""}
     if not pixel_auto_enabled(app):
         out["reason"] = "disabled"
+        return out
+    if disk_detach.active():
+        out["reason"] = "disk_detaching"
         return out
     if staff_hold.held("pixel"):
         out["reason"] = "held"
@@ -2121,6 +2397,10 @@ def run_auto_dispatch_tick(app=None):
                   "pixel": {"checked": False, "started": False, "reason": "not_checked", "count": None}}
         handlers = {"face": _auto_dispatch_face, "scribe": _auto_dispatch_scribe, "pixel": _auto_dispatch_pixel}
         try:
+            if disk_detach.active():   # 💾 디스크 분리 준비 중 — 누구도 새로 출근시키지 않습니다
+                for key in handlers:
+                    result[key] = {"checked": False, "started": False, "reason": "disk_detaching", "count": None}
+                return result
             order = _dispatch_order()
             for pos, key in enumerate(order):
                 try:

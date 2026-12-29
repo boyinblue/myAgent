@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 import photo_burst
 import photo_heic_pairs as heic_pairs
 import photo_index as pix
+import disk_detach  # 💾 디스크 안전 분리 — drain 중에는 새 사본 찾기를 시작하지 않음
 
 SAME_ACTION = "same_copy_found"   # 스캔이 새로 찾은 사본의 자동 처리 기록 (photo_auto_log)
 NOTICE_DAYS = 30                  # 이 기간에 찾은 사본만 알립니다
@@ -499,6 +500,8 @@ def best_of(checks, photos, liked=()):
 def find_new_copies(conn, source_path, budget=60.0):
     """스캔 끝에 부릅니다: 아직 비교하지 않은 후보의 그림을 비교하고, 그림이 같은 사본을 자동 처리 기록에 남깁니다.
     사진은 옮기지 않습니다. budget 초를 넘으면 멈추고 나머지는 다음 스캔에서 이어 합니다. (비교한 수, 찾은 수, 남은 수)"""
+    if disk_detach.active():
+        return 0, 0, 0
     live = {r[0] for r in conn.execute("SELECT DISTINCT photo_id FROM photo_files WHERE missing = 0")}
     todo = same_groups(load_checks(conn), same_candidates(conn, live))[1]
     if not todo:

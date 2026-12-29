@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """⏸ 사진 업로드 일시 중지 — 아이폰 앱(Wi-Fi) 업로드와 USB 복사가 Data 디스크에 새로 쓰지 않게 합니다.
 
-막는 이유는 세 가지이고, 하나라도 해당하면 blocked() 가 True 입니다.
+막는 이유는 네 가지이고, 하나라도 해당하면 blocked() 가 True 입니다.
   - paused    관리자가 '업로드 일시 중지' 를 누름. 재시작해도 유지되고 '다시 받기' 를 눌러야 풀립니다.
   - detaching 디스크를 분리하는 동안만 (메모리에만 있음). 분리 도중 새 업로드가 끼어드는 것을 막습니다.
+  - disk_detach_active 디스크 안전 분리(drain: draining/unmounting) 중 — 진행 중인 작업이 끝나기를 기다릴 때도
+              새 업로드를 막아 분리가 끝까지 진행되게 합니다. 분리 취소·타임아웃·완료로 플래그가 풀리면 저절로 해제됩니다.
   - detached  디스크를 분리해 둔 상태. 디스크가 다시 연결되면 저절로 풀리므로 blocked() 에는 넣지 않고,
               매체가 없을 때 '고장' 과 '일부러 분리함' 을 구별하는 데만 씁니다 (phone_upload).
 
@@ -17,6 +19,8 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+
+import disk_detach   # 💾 디스크 안전 분리(drain) 중에도 새 업로드를 막습니다
 
 STORE_FILE = Path(os.environ.get("MYAGENT_UPLOAD_PAUSE_FILE")
                   or Path(__file__).resolve().parent.parent / ".runtime" / "upload_pause.json")
@@ -47,9 +51,10 @@ def _update(**fields):
 
 
 def status():
-    """{"paused": 관리자가 중지했는지, "since": 중지한 시각}"""
+    """{"paused": 관리자가 중지했는지, "since": 중지한 시각, "detaching": 디스크 분리 준비 중인지}"""
     data = _read()
-    return {"paused": data["paused"], "since": data["since"] if data["paused"] else None}
+    return {"paused": data["paused"], "since": data["since"] if data["paused"] else None,
+            "detaching": disk_detach.active()}
 
 
 def set_paused(paused):
@@ -60,7 +65,7 @@ def set_paused(paused):
 
 
 def blocked():
-    return _detaching > 0 or _read()["paused"]
+    return _detaching > 0 or _read()["paused"] or disk_detach.active()
 
 
 def is_detached():

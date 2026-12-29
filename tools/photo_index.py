@@ -91,6 +91,7 @@ import photo_date_tags as pdt
 import photo_system_tags as pst
 import raw_preview
 import staff_hold
+import disk_detach  # 💾 디스크 안전 분리 — drain(draining/unmounting) 중에는 새 작업을 멈춥니다
 
 # ⚠️ ImageFile.LOAD_TRUNCATED_IMAGES 는 기본값(False) 그대로 둡니다 — 잘린 사진은 분석 때 OSError 로 잡혀
 #    photos.error·파일손상 태그가 붙어야 손상 감지가 흐려지지 않습니다.
@@ -2685,6 +2686,9 @@ def cmd_fill_exif_dates(conn, cfg, media_names=None, dry_run=False, limit=0):
     if not roots:
         print("[!] 연결된 매체가 없습니다 (config.json 의 photo_index.media 와 연결 상태를 확인하세요)")
         return 0
+    if disk_detach.active():
+        print("[i] 디스크 분리 준비 중이라 원본 EXIF 쓰기를 건너뜁니다.")
+        return 0
     rows = conn.execute(
         """SELECT f.id AS file_id FROM photos p JOIN photo_files f ON f.photo_id = p.id
            JOIN media m ON m.id = f.media_id
@@ -2696,6 +2700,9 @@ def cmd_fill_exif_dates(conn, cfg, media_names=None, dry_run=False, limit=0):
     dirty = False       # 사진 행이 새로 생기거나 합쳐졌으면 비슷한 사진 쌍을 다시 계산합니다
     t0 = time.time()
     for r in rows:
+        if disk_detach.active():
+            print("[i] 디스크 분리 준비 중이라 원본 EXIF 쓰기를 중단합니다.")
+            break
         if limit and stats["filled"] + stats["planned"] + stats["db_only"] >= limit:
             break
         res = fill_exif_file(conn, roots, r["file_id"], dry_run=dry_run)
@@ -3885,6 +3892,9 @@ def _move_candidates(conn, media_id, rels):
 
 
 def scan_medium(conn, m, cfg, limit=0, force=False):
+    if disk_detach.active():
+        print(f"[i] {m.get('name')}: 디스크 분리 준비 중이라 스캔을 건너뜁니다", flush=True)
+        return False
     ok, reason, info = check_medium(m)
     if not ok:
         print(f"[i] {m.get('name')}: 건너뜀 — {reason}")
@@ -3940,8 +3950,12 @@ def scan_medium(conn, m, cfg, limit=0, force=False):
         cleared = [rel for rel in gone if rel not in held and rel not in hidden_set]
         move_candidates = _move_candidates(conn, media_id, cleared)
     iterator = files if files is not None else iter_files(root, excludes, cfg["extensions"], walk_errors)
+    aborted = False
     for n, (path, ext) in enumerate(iterator, 1):
         if limit and stats["processed"] >= limit:
+            break
+        if n % 25 == 0 and disk_detach.active():
+            aborted = True
             break
         rel = str(path.relative_to(root))
         seen.add(rel)
@@ -3956,30 +3970,39 @@ def scan_medium(conn, m, cfg, limit=0, force=False):
                   f"오류 {stats['errors']}", flush=True)
 
     if not limit:
-        newly = 0
-        for rel in in_trash + hidden:
-            newly += conn.execute("UPDATE photo_files SET missing = 1 WHERE media_id = ? AND rel_path = ? AND missing = 0",
-                                  (media_id, rel)).rowcount
-        conn.commit()   # 아래 배치 정리(_delete_gone_photo_files)가 자기 트랜잭션을 열 수 있게 먼저 커밋
-        stats["missing"] = len(gone)
-        stats["newly_missing"] = newly
-        stats["kept_in_trash"] = len(in_trash)
-        stats["kept_unreadable"] = len(hidden)
-        if hidden:
-            print(f"[!] {m['name']}: 읽지 못한 폴더가 있어 그 아래 사진 {len(hidden):,}개는 지우지 않았습니다: "
-                  + ", ".join(walk_errors[:5]), flush=True)
-        # 아무것도 찾지 못했는데 DB 에는 파일이 있으니(마운트가 잘못됐거나 공유 폴더가 빈 경우) 정리를 미룹니다
-        if cleared and not seen and len(known) >= DELETE_GONE_GUARD_MIN:
-            for rel in cleared:
+        if not aborted and disk_detach.active():
+            aborted = True
+        if aborted:
+            # 💾 파일을 끝까지 다 보기 전에 멈췄습니다 — 아직 안 살펴본 파일을 '사라짐' 으로 표시하면 안 되므로
+            # gone/cleared 계산·missing 표시·_delete_gone_photo_files()·last_scan_finished_at 갱신을 모두 건너뜁니다.
+            stats["aborted"] = 1
+            print(f"[i] {m['name']}: 디스크 분리 준비 중이라 스캔을 중단합니다 — 지금까지 처리한 내용만 저장하고 "
+                  f"사라진 파일 정리·마지막 스캔 시각 갱신은 건너뜁니다", flush=True)
+        else:
+            newly = 0
+            for rel in in_trash + hidden:
                 newly += conn.execute("UPDATE photo_files SET missing = 1 WHERE media_id = ? AND rel_path = ? AND missing = 0",
                                       (media_id, rel)).rowcount
+            conn.commit()   # 아래 배치 정리(_delete_gone_photo_files)가 자기 트랜잭션을 열 수 있게 먼저 커밋
+            stats["missing"] = len(gone)
             stats["newly_missing"] = newly
-            stats["delete_deferred"] = len(cleared)
-            print(f"[!] {m['name']}: 파일을 하나도 찾지 못했는데 DB 에는 {len(known):,}개가 있습니다 — "
-                  f"DB 정리를 미루고 사라짐으로만 표시했습니다 (매체 연결 상태를 확인하세요: {root})", flush=True)
-        elif cleared:
-            stats.update(_delete_gone_photo_files(conn, media_id, cleared))
-        conn.execute("UPDATE media SET last_scan_finished_at = ? WHERE id = ?", (now_iso(), media_id))
+            stats["kept_in_trash"] = len(in_trash)
+            stats["kept_unreadable"] = len(hidden)
+            if hidden:
+                print(f"[!] {m['name']}: 읽지 못한 폴더가 있어 그 아래 사진 {len(hidden):,}개는 지우지 않았습니다: "
+                      + ", ".join(walk_errors[:5]), flush=True)
+            # 아무것도 찾지 못했는데 DB 에는 파일이 있으니(마운트가 잘못됐거나 공유 폴더가 빈 경우) 정리를 미룹니다
+            if cleared and not seen and len(known) >= DELETE_GONE_GUARD_MIN:
+                for rel in cleared:
+                    newly += conn.execute("UPDATE photo_files SET missing = 1 WHERE media_id = ? AND rel_path = ? AND missing = 0",
+                                          (media_id, rel)).rowcount
+                stats["newly_missing"] = newly
+                stats["delete_deferred"] = len(cleared)
+                print(f"[!] {m['name']}: 파일을 하나도 찾지 못했는데 DB 에는 {len(known):,}개가 있습니다 — "
+                      f"DB 정리를 미루고 사라짐으로만 표시했습니다 (매체 연결 상태를 확인하세요: {root})", flush=True)
+            elif cleared:
+                stats.update(_delete_gone_photo_files(conn, media_id, cleared))
+            conn.execute("UPDATE media SET last_scan_finished_at = ? WHERE id = ?", (now_iso(), media_id))
     conn.commit()
     print(f"[+] {m['name']} 완료 ({time.time() - t0:.0f}초): " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
     # 새로 들어오거나 바뀐 사진이 있으면 폴더 키워드 자동 숨김 규칙을 적용합니다.
@@ -3999,6 +4022,8 @@ def scan_medium(conn, m, cfg, limit=0, force=False):
                 pass
             print(f"[!] 폴더 키워드 자동 숨김 규칙을 건너뜁니다: {type(exc).__name__}: {exc}", flush=True)
     # 비슷한 사진 쌍은 사진이 새로 생기거나 없어졌을 때만 다시 계산
+    if aborted:
+        return False
     return (stats["new_photos"] > 0 or stats.get("newly_missing", 0) > 0 or stats.get("deleted_photos", 0) > 0
             or stats.get("restructured", 0) > 0)
 
@@ -5561,8 +5586,13 @@ def _make_thumbnail(src, dest, size_key, rotation=0, crop=None, highlights=None)
     return dest
 
 
+THUMB_JOB_ABORTED = "__disk_detaching__"
+
+
 def _thumb_job(args):
     src, dest, size_key, rotation, crop, highlights = args
+    if disk_detach.active():   # 💾 디스크 분리 준비 중 — 새 썸네일을 만들지 않습니다
+        return THUMB_JOB_ABORTED
     try:
         os.nice(5)
     except (AttributeError, OSError):
@@ -5577,6 +5607,10 @@ def _thumb_job(args):
 def cmd_thumbs(conn, cfg, workers=3, limit=0, quiet=False):
     """미리보기(작은 썸네일)가 없는 사진을 미리 만들어 둡니다. 대시보드에서 처음 볼 때 기다리지 않게."""
     from concurrent.futures import ProcessPoolExecutor
+    if disk_detach.active():
+        if not quiet:
+            print("[i] 디스크 분리 준비 중이라 미리보기 만들기를 건너뜁니다.", flush=True)
+        return 0
     roots = _connected_roots(cfg)
     rows = conn.execute(
         """SELECT p.id, p.sha256, COALESCE(fl.rotation, 0) AS rotation, fl.crop_json, fl.highlights_json FROM photos p
@@ -5604,9 +5638,15 @@ def cmd_thumbs(conn, cfg, workers=3, limit=0, quiet=False):
         return 0
     print(f"[*] 미리보기 {len(jobs)}장 만들기 (작업자 {workers}개, 매체 없음 {no_source})", flush=True)
     t0 = time.time()
-    done = failed = 0
-    with ProcessPoolExecutor(max_workers=max(1, workers)) as ex:
+    done = failed = aborted = 0
+    ex = ProcessPoolExecutor(max_workers=max(1, workers))
+    try:
         for n, err in enumerate(ex.map(_thumb_job, jobs, chunksize=16), 1):
+            if err == THUMB_JOB_ABORTED:
+                aborted = 1
+                # 아직 시작하지 않은 썸네일 작업은 취소해 빨리 멈춥니다
+                ex.shutdown(wait=False, cancel_futures=True)
+                break
             if err:
                 failed += 1
                 if failed <= 20:
@@ -5615,6 +5655,11 @@ def cmd_thumbs(conn, cfg, workers=3, limit=0, quiet=False):
                 done += 1
             if n % 1000 == 0:
                 print(f"[*] {n}/{len(jobs)} ({n / max(time.time() - t0, 1e-6):.1f}/초)", flush=True)
+    finally:
+        ex.shutdown(wait=True)
+    if aborted:
+        print(f"[i] 디스크 분리 준비 중이라 미리보기 만들기를 중단했습니다 ({done}장 만듦)", flush=True)
+        return done
     print(f"[+] 미리보기 완료 ({time.time() - t0:.0f}초): {done}장, 실패 {failed}")
     return done
 
@@ -5779,6 +5824,9 @@ def cmd_transcode(conn, cfg, limit=0, quiet=False):
     if staff_hold.held("reel"):
         print("[i] Reel 이 쉬는 중이라 변환하지 않습니다 (사무실에서 부르면 다시 시작)", flush=True)
         return 0
+    if disk_detach.active():
+        print("[i] 디스크 분리 준비 중이라 동영상 변환을 건너뜁니다", flush=True)
+        return 0
     roots = _connected_roots(cfg)
     todo = transcode_todo(conn)
     if limit:
@@ -5799,7 +5847,8 @@ def cmd_transcode(conn, cfg, limit=0, quiet=False):
         print(f"[*] [{n}/{len(todo)}] 변환 중: {src.name}" + (f" ({dur})" if dur else ""), flush=True)
         t_one = time.time()
         try:
-            transcode_compat(src, compat_path(r["sha256"]), r["duration"], should_stop=lambda: staff_hold.held("reel"))
+            transcode_compat(src, compat_path(r["sha256"]), r["duration"],
+                             should_stop=lambda: staff_hold.held("reel") or disk_detach.active())
             done += 1
             print(f"[+] [{n}/{len(todo)}] 완료: {src.name} ({time.time() - t_one:.1f}초)", flush=True)
         except TranscodeStopped:
@@ -5950,12 +5999,17 @@ def cmd_reprocess_raw(conn, cfg, dry_run=False, limit=0):
     if limit:
         targets = targets[:limit]
     print(f"[*] 다시 해석할 RAW 오류 사진 {len(targets)}장")
-    if not targets:
+    if not targets or disk_detach.active():
+        if targets:
+            print("[i] 디스크 분리 준비 중이라 RAW 다시 해석을 건너뜁니다.")
         return 0
     roots = _connected_roots(cfg)
     by_name = {m.get("name"): m for m in cfg["media"]}
     done = failed = no_source = created_pairs = indexed_pairs = 0
     for r in targets:
+        if disk_detach.active():
+            print("[i] 디스크 분리 준비 중이라 RAW 다시 해석을 중단합니다.")
+            break
         root = roots.get(r["media_name"])
         if root is None:
             no_source += 1
@@ -6282,12 +6336,16 @@ def scan_codes(conn, cfg, *, limit=0, dry_run=False, recheck=False, prioritize=T
     - budget_seconds 가 있으면 그 시간이 지난 뒤 중단하고, 남은 사진은 다음 실행에서 이어 갑니다.
     돌려줌: dict(Counter) — scanned, barcode_detected, qr_detected, code_photos, tags_added,
             tags_upgraded, errors, no_source, budget_stopped."""
+    stats = Counter({"scanned": 0, "barcode_detected": 0, "qr_detected": 0,
+                     "code_photos": 0, "tags_added": 0, "tags_upgraded": 0,
+                     "errors": 0, "no_source": 0, "budget_stopped": 0, "aborted": 0})
+    if disk_detach.active():   # 💾 디스크 분리 준비 중 — 새 검사를 시작하지 않습니다
+        if not quiet:
+            print("[i] 디스크 분리 준비 중이라 바코드·QR 검사를 건너뜁니다.", flush=True)
+        return stats
     pst.ensure_code_scan_table(conn)
     settings = code_scan_settings(cfg)
     roots = _connected_roots(cfg)
-    stats = Counter({"scanned": 0, "barcode_detected": 0, "qr_detected": 0,
-                     "code_photos": 0, "tags_added": 0, "tags_upgraded": 0,
-                     "errors": 0, "no_source": 0, "budget_stopped": 0})
     if not roots:
         if not quiet:
             print("[!] 연결된 사진 매체가 없어 바코드·QR 검사를 건너뜁니다.", flush=True)
@@ -6299,6 +6357,9 @@ def scan_codes(conn, cfg, *, limit=0, dry_run=False, recheck=False, prioritize=T
     t0 = time.time()
     tag_names = {"barcode": pst.TAG_BARCODE, "qr": pst.TAG_QR, "coupon": pst.TAG_COUPON}
     for n, row in enumerate(rows, 1):
+        if disk_detach.active():
+            stats["aborted"] = 1
+            break
         if budget_seconds and (time.time() - t0) >= budget_seconds:
             stats["budget_stopped"] = 1
             break
@@ -6403,6 +6464,8 @@ def _auto_code_scan_new_photo(conn, cfg, photo_id, sha256, path, ext, stats=None
 
 def scan_codes_after_scan(conn, cfg):
     """매일 스캔 끝에 photo_code_scan 캐시가 없는 사진을 예산 안에서 조금씩 이어 검사합니다."""
+    if disk_detach.active():
+        return
     settings = code_scan_settings(cfg)
     if not settings["enabled"]:
         return
@@ -6424,6 +6487,9 @@ def find_same_copies_after_scan(conn, cfg):
     """새로 들어온 사진 가운데 크기와 그림이 같고 파일만 다른 사본을 찾아 기록합니다. 사진은 옮기지 않습니다.
     실패해도 스캔은 성공으로 둡니다 (다음 스캔에서 다시 합니다).
     이어서 config.json photo_index.auto_dedupe 가 켜져 있으면 자동 중복 정리(HEIC·JPG / 크기 다른 사본 / 크기 같은 JPG 사본)를 돌립니다."""
+    if disk_detach.active():
+        print("[i] 디스크 분리 준비 중이라 사본 찾기·자동 중복 정리를 건너뜁니다.", flush=True)
+        return
     try:
         import photo_diff
         roots = _connected_roots(cfg)
@@ -6434,6 +6500,9 @@ def find_same_copies_after_scan(conn, cfg):
     except Exception as exc:
         print(f"[!] 그림이 같은 사본을 찾지 못했습니다: {type(exc).__name__}: {exc}", flush=True)
     try:
+        if disk_detach.active():
+            print("[i] 디스크 분리 준비 중이라 자동 중복 정리를 건너뜁니다.", flush=True)
+            return
         import photo_auto_dedupe
         # 비교 예산 기본 600초(config photo_index.auto_dedupe_budget 로 바꿀 수 있음) — 대기 중인 짝이 다음 날 04:30 으로 밀리지 않게
         summary = photo_auto_dedupe.after_scan(conn, cfg)
@@ -6454,14 +6523,20 @@ def _backfill(conn, cfg, limit, where, label, compute):
         pillow_heif.register_heif_opener()
     except ImportError:
         pass
+    if disk_detach.active():
+        print(f"[i] 디스크 분리 준비 중이라 {label} 계산을 건너뜁니다.", flush=True)
+        return 0
     roots = _connected_roots(cfg)
     rows = conn.execute(f"SELECT p.id FROM photos p WHERE {where} AND p.error IS NULL ORDER BY p.id").fetchall()
     if limit:
         rows = rows[:limit]
     print(f"[*] {label}: 계산할 사진 {len(rows)}장")
-    done = failed = no_source = 0
+    done = failed = no_source = aborted = 0
     t0 = time.time()
     for n, r in enumerate(rows, 1):
+        if disk_detach.active():
+            aborted = 1
+            break
         path = _find_source(conn, roots, r["id"])
         if path is None:
             no_source += 1
@@ -6480,7 +6555,10 @@ def _backfill(conn, cfg, limit, where, label, compute):
             conn.commit()
             print(f"[*] {n}/{len(rows)} ({n / max(time.time() - t0, 1e-6):.1f}/초) 완료 {done}, 실패 {failed}, 매체 없음 {no_source}", flush=True)
     conn.commit()
-    print(f"[+] 완료 ({time.time() - t0:.0f}초): 계산 {done}, 실패 {failed}, 매체 없음 {no_source}")
+    if aborted:
+        print(f"[i] 디스크 분리 준비 중이라 {label} 계산을 중단했습니다 ({done}장 계산)", flush=True)
+    else:
+        print(f"[+] 완료 ({time.time() - t0:.0f}초): 계산 {done}, 실패 {failed}, 매체 없음 {no_source}")
     return done
 
 
@@ -6622,31 +6700,45 @@ def main():
         if not targets:
             print("[!] 스캔할 매체가 없습니다. config.json의 photo_index.media를 확인하세요.")
             return 1
+        if disk_detach.active():   # 💾 디스크 분리 준비 중 — 스캔 자체를 시작하지 않습니다
+            print("[i] 디스크 분리 준비 중이라 사진 스캔을 건너뜁니다", flush=True)
+            conn.close()
+            return 0
         changed = False
         for m in targets:
+            if disk_detach.active():
+                break
             changed = bool(scan_medium(conn, m, cfg, args.limit, force=bool(args.media))) or changed
+        if disk_detach.active():
+            print("[i] 디스크 분리 준비 중이라 스캔 후 정리(썸네일·백그라운드 시작·사본 찾기·코드 검사)를 건너뜁니다", flush=True)
+            conn.close()
+            return 0
         # 새 사진·삭제가 없어도(changed=False) 폰 업로드처럼 photos 가 이미 늘어났을 수 있으니 지문으로 한 번 더 확인
         refresh_similar_pairs_if_needed(conn, changed)
         backfill_unix_after_scan(conn)  # 촬영일이 빈 카카오톡 등 유닉스 타임스탬프 이름 사진 (날짜 태그보다 먼저)
         backfill_yymmdd_after_scan(conn)  # 촬영일이 빈 YYMMDD(230615_…) 앞자리·밀리초 이름 사진 — 날짜만 (유닉스 타임스탬프 다음)
         backfill_filename_time_after_scan(conn)  # 촬영일이 빈 파일 이름 시각(_YYMMDD_HHMMSS_mmm·YY-MM-DD-HH-MM-SS-mmm 등) 사진 — 시각까지
         apply_day_tags(conn)  # 날짜 태그를 새로 들어온 그날 사진에도 붙임
-        cmd_thumbs(conn, cfg, quiet=True)  # 새 사진의 미리보기를 미리 만들어 둠
+        cmd_thumbs(conn, cfg, quiet=True)  # 새 사진의 미리보기를 미리 만들어 둠 (분리 준비 중이면 안에서 건너뜀)
+        if disk_detach.active():
+            print("[i] 디스크 분리 준비 중이라 남은 스캔 후 작업을 건너뜁니다", flush=True)
+            conn.close()
+            return 0
         for w in bulk_date_warnings(conn):
             print(f"[!] 촬영일 없는 사진 {w['count']:,}장의 수정일이 {w['day']} 에 몰려 있습니다 (복사한 날일 수 있음): "
                   + ", ".join(w["folders"]), flush=True)
         # 새 HEVC·AVI 동영상의 브라우저용 변환본은 오래 걸리니 스캔과 따로 백그라운드에서 (스캔 잠금을 잡지 않음)
         todo = len(transcode_todo(conn))
-        if todo:
+        if todo and not disk_detach.active():
             how = start_transcode_background()
             print(f"[i] 변환할 동영상 {todo}개: " + (f"백그라운드 변환 시작 ({how}, 로그 {TRANSCODE_LOG})" if how
                                                    else "이미 변환 중입니다"), flush=True)
         # 새 사진의 AI 분석과 새 동영상의 음성 인식 (각자 잠금이 있어 이미 돌고 있으면 겹치지 않음)
         import photo_ai
         import photo_stt
-        if photo_ai.todo(conn, photo_ai.load_ai_config()):
+        if not disk_detach.active() and photo_ai.todo(conn, photo_ai.load_ai_config()):
             print(f"[i] 새 사진 AI 분석 시작 ({photo_ai.start_background()})", flush=True)
-        if photo_stt.todo(conn, photo_stt.load_stt_config()):
+        if not disk_detach.active() and photo_stt.todo(conn, photo_stt.load_stt_config()):
             print(f"[i] 새 동영상 음성 인식 시작 ({photo_stt.start_background()})", flush=True)
         find_same_copies_after_scan(conn, cfg)  # 그림이 같은 사본 찾기 (대시보드 관리자 알림) — 1분쯤 걸릴 수 있어 마지막에
         scan_codes_after_scan(conn, cfg)        # 바코드·QR 증분 검사 (photo_code_scan 캐시, 예산 안에서)

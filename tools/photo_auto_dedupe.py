@@ -67,6 +67,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import photo_diff  # noqa: E402
 import photo_heic_pairs as heic  # noqa: E402
 import photo_index as pix  # noqa: E402
+import disk_detach  # noqa: E402  💾 디스크 안전 분리 — drain 중에는 자동 중복 정리를 멈춤
 
 AUTO_ACTION = "auto_dedupe_done"        # 자동 정리 실행 기록 (photo_auto_log)
 CONFLICT_ACTION = "auto_dedupe_conflict"  # 자동으로 못 한 충돌·애매한 쌍 (관리자 알림용)
@@ -753,6 +754,8 @@ def _path_of(photos, pid):
 def build_plan(conn, cfg, *, source_path=None, budget=60.0):
     """자동 정리 계획. 파일은 옮기지 않고, 부족한 그림 비교(photo_pair_checks)만 채웁니다.
     반환: {"auto": [...], "conflict": [...], "pending": n, "skipped": n, "compared": n, "secs": ...}"""
+    if disk_detach.active():   # 💾 디스크 분리 준비 중 — 새 계획을 세우지 않습니다
+        return {"auto": [], "conflict": [], "pending": 0, "skipped": 0, "compared": 0, "secs": 0.0}
     started = time.monotonic()
     _ensure_connection(conn)
     if source_path is None:
@@ -1475,9 +1478,14 @@ def after_scan(conn, cfg, budget=None):
     예전 120초로는 대기 중인 HEIC·사본 짝 비교가 다음 날 04:30 스캔으로 밀렸습니다."""
     if not cfg.get("auto_dedupe"):
         return None
+    if disk_detach.active():   # 💾 디스크 분리 준비 중
+        return None
     if budget is None:
         budget = cfg.get("auto_dedupe_budget") or AUTO_DEDUPE_BUDGET
     plan = build_plan(conn, cfg, budget=float(budget))
+    if disk_detach.active():   # 그림 비교 도중 분리 준비가 시작됐으면 파일을 옮기지 않습니다
+        return {"auto": 0, "moved": 0, "conflict": 0, "conflict_logged": 0,
+                "pending": plan.get("pending", 0), "compared": plan.get("compared", 0)}
     res = apply_plan(conn, cfg, plan) if plan["auto"] else {"moved": 0, "carried": []}
     n_conf = record_conflicts(conn, plan)
     return {"auto": len(plan["auto"]), "moved": res.get("moved", 0), "conflict": len(plan["conflict"]),

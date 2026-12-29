@@ -34,6 +34,11 @@ from email.utils import parseaddr, parsedate_to_datetime
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+TOOLS_DIR = PROJECT_ROOT / "tools"
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+import disk_detach  # noqa: E402  💾 디스크 안전 분리 — drain 중에는 새 메일 수집을 시작하지 않음
+
 STATE_PATH = PROJECT_ROOT / ".runtime" / "mail_sync_state.json"
 STATUS_PATH = PROJECT_ROOT / ".runtime" / "mail_sync_status.json"
 STATE_VERSION = 1
@@ -303,6 +308,9 @@ def collect_mailbox(conn, state, state_key, folder, mailbox="INBOX", checkpoint=
                 "count": base_count + result["saved"], "retry_uids": sorted(set(retry_uids))}
 
     for uid in uids:
+        if disk_detach.active():   # 💾 디스크 분리 준비 중 — 남은 메일은 다음에 이어서
+            print("[i] 디스크 분리 준비 중이라 메일 수집을 멈춥니다", flush=True)
+            break
         result["checked"] += 1
         top_uid = max(top_uid, uid)
         try:
@@ -385,6 +393,9 @@ def collect_mail(config=None, accounts=None, mailboxes=None, connect=None) -> di
     if cfg.get("enabled") is False:
         print("[i] mail_sync 가 config.json 에서 꺼져 있어 이메일 수집을 건너뜁니다")
         return {"saved": 0, "accounts": {}, "disabled": True}
+    if disk_detach.active():   # 💾 디스크 분리 준비 중 — 새 수집을 시작하지 않습니다
+        print("[i] 디스크 분리 준비 중이라 이메일 수집을 건너뜁니다")
+        return {"saved": 0, "accounts": {}, "skipped": True}
     root = mail_root(config)
     state = load_state()
     mailbox_list = list(mailboxes or cfg.get("mailboxes") or DEFAULT_MAILBOXES)
@@ -394,6 +405,9 @@ def collect_mail(config=None, accounts=None, mailboxes=None, connect=None) -> di
     print(f"\n[*] 이메일 수집(IMAP → .eml) 시작: {root}")
     results = {}
     for account in account_list:
+        if disk_detach.active():
+            print("[i] 디스크 분리 준비 중이라 메일 수집을 멈춥니다", flush=True)
+            break
         results[account["key"]] = collect_account(
             account, root, state, mailboxes=mailbox_list, connect=connect,
             checkpoint=lambda: save_state(state))

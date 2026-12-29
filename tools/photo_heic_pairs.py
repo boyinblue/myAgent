@@ -20,6 +20,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
 import photo_index as pix
+import disk_detach  # 💾 디스크 안전 분리 — drain 중에는 그림 비교를 멈춤
 
 SAME_DISTANCE = 6            # pHash 거리가 이 이하이면 같은 이미지로 봅니다
 JPG_FORMATS = ("JPEG", "MPO")
@@ -199,7 +200,7 @@ def check_pairs(conn, pairs, source_path, budget=3.0):
     pairs: [(heic, jpg)], source_path(photo_id): 연결된 매체의 원본 경로 또는 None."""
     started, done = time.monotonic(), 0
     for heic, jpg in pairs:
-        if done and time.monotonic() - started > budget:
+        if done and (time.monotonic() - started > budget or disk_detach.active()):
             break
         result, error = (None, None, None), None
         try:
