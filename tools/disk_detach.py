@@ -4,7 +4,8 @@
 
 상태 파일: .runtime/disk_detach.json (환경변수 MYAGENT_DISK_DETACH_FILE 로 바꿀 수 있음)
   state           idle | draining | unmounting | detached | failed
-  disk            분리하려는 매체 이름 (예: SSD)
+  disk            분리하려는 매체 이름 (예: SSD · Backup · MyPassport)
+  kind            data | backup — kind 가 backup 인 디스크(백업 디스크)를 분리할 때는 새 사진 업로드를 막지 않습니다
   started_at      분리를 시작한 시각 (ISO 8601, 현지 시간대)
   timeout_seconds 기다릴 최대 시간 (기본 120초, MYAGENT_DETACH_TIMEOUT_SECONDS)
   cancel_requested 사용자가 대기 중 취소를 누름
@@ -13,6 +14,8 @@
   updated_at      마지막 갱신 시각
 
 active() 는 draining · unmounting 일 때만 True 입니다 (분리 완료 detached·실패 failed 는 False).
+blocks_uploads() 는 그 중 사진 매체(Data) 디스크를 분리할 때만 True 입니다 — 백업 디스크(Backup · MyPassport)
+분리는 사진 원본을 쓰지 않으므로 사진 업로드를 막지 않습니다.
 이 파일을 백그라운드 작업(photo_index·photo_ai·photo_stt·disk_backup·drive_backup·crawler 등)이
 보고 새 작업을 시작하지 않거나 다음 경계에서 멈춥니다.
 
@@ -33,6 +36,7 @@ STORE_FILE = Path(os.environ.get("MYAGENT_DISK_DETACH_FILE")
                   or PROJECT_ROOT / ".runtime" / "disk_detach.json")
 STATES = ("idle", "draining", "unmounting", "detached", "failed")
 ACTIVE_STATES = ("draining", "unmounting")
+KINDS = ("data", "backup")            # data: 사진 매체(SSD) · backup: 백업 디스크(Backup · MyPassport)
 DEFAULT_TIMEOUT_SECONDS = 120
 TIMEOUT_ENV = "MYAGENT_DETACH_TIMEOUT_SECONDS"
 
@@ -44,7 +48,7 @@ def _now():
 
 
 def _default_state():
-    return {"state": "idle", "disk": None, "started_at": None, "timeout_seconds": None,
+    return {"state": "idle", "disk": None, "kind": None, "started_at": None, "timeout_seconds": None,
             "cancel_requested": False, "blockers": [], "error": None, "updated_at": None}
 
 
@@ -55,6 +59,8 @@ def _normalize(data):
     state = str(data.get("state") or "idle")
     out["state"] = state if state in STATES else "idle"
     out["disk"] = data.get("disk") if isinstance(data.get("disk"), str) else None
+    kind = data.get("kind")
+    out["kind"] = kind if kind in KINDS else None
     out["started_at"] = data.get("started_at")
     timeout = data.get("timeout_seconds")
     try:
@@ -92,6 +98,14 @@ def should_stop():
     return active()
 
 
+def blocks_uploads():
+    """지금 사진 업로드를 막아야 하는지 — 분리 중인 디스크가 사진 매체(Data)일 때만 True.
+    백업 디스크(Backup · MyPassport) 분리는 사진 원본을 쓰지 않으므로 사진 업로드를 멈추지 않습니다.
+    kind 가 없는 예전 상태 파일은 안전하게 Data 디스크로 봅니다."""
+    data = state()
+    return data["state"] in ACTIVE_STATES and data.get("kind") != "backup"
+
+
 def cancel_requested():
     data = state()
     return data["state"] in ACTIVE_STATES and bool(data["cancel_requested"])
@@ -115,14 +129,16 @@ def _write(data):
     os.replace(tmp, STORE_FILE)
 
 
-def start(disk, timeout_seconds=None):
-    """drain 시작 — draining 상태로 기록하고 active() 가 True 가 됩니다."""
+def start(disk, timeout_seconds=None, kind="data"):
+    """drain 시작 — draining 상태로 기록하고 active() 가 True 가 됩니다.
+    kind: data(사진 매체) | backup(백업 디스크) — backup 이면 blocks_uploads() 가 False 라 사진 업로드는 계속 받습니다."""
     timeout = float(timeout_seconds) if timeout_seconds is not None else default_timeout_seconds()
     if timeout <= 0:
         timeout = DEFAULT_TIMEOUT_SECONDS
     with _lock:
         now = _now()
         data = {**_default_state(), "state": "draining", "disk": str(disk) if disk is not None else None,
+                "kind": kind if kind in KINDS else "data",
                 "started_at": now, "timeout_seconds": timeout, "updated_at": now}
         _write(data)
         return _normalize(data)

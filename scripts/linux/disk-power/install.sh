@@ -12,16 +12,20 @@ command -v hdparm >/dev/null || { echo "hdparm 이 필요합니다: apt install 
 # 설치하면서 읽은 값을 /etc/myagent-disk.conf 에 적어 두어 myagent-disk 가 그대로 쓰게 합니다.
 #   /etc/myagent-disk.conf 예:
 #     SSD_UUID=<ssd 파티션의 파일시스템 UUID>              (선택 — SSD on/off 를 쓸 때)
+#     BACKUP_UUID=<backup 파티션의 파일시스템 UUID>        (선택 — Backup(/mnt/data) 분리·켜기를 쓸 때)
 #     MYPASSPORT_UUID=<mypassport 파티션의 파일시스템 UUID> (필수)
 CONF=/etc/myagent-disk.conf
 _ENV_SSD_UUID=${SSD_UUID:-}
+_ENV_BACKUP_UUID=${BACKUP_UUID:-}
 _ENV_MYPASSPORT_UUID=${MYPASSPORT_UUID:-}
 if [ -r "$CONF" ]; then . "$CONF"; fi
 SSD_UUID=${_ENV_SSD_UUID:-${SSD_UUID:-}}
+BACKUP_UUID=${_ENV_BACKUP_UUID:-${BACKUP_UUID:-}}
 MYPASSPORT_UUID=${_ENV_MYPASSPORT_UUID:-${MYPASSPORT_UUID:-}}
 
 # 자리표시자(YOUR_...)는 없는 것으로 칩니다
 case "$SSD_UUID" in YOUR_*|'') SSD_UUID="" ;; esac
+case "$BACKUP_UUID" in YOUR_*|'') BACKUP_UUID="" ;; esac
 case "$MYPASSPORT_UUID" in YOUR_*|'') MYPASSPORT_UUID="" ;; esac
 
 fstab_uuid() {   # $1 = 마운트 지점
@@ -32,6 +36,10 @@ fstab_uuid() {   # $1 = 마운트 지점
 if [ -z "$SSD_UUID" ]; then
   SSD_UUID=$(fstab_uuid /mnt/ssd || true)
   case "$SSD_UUID" in YOUR_*) SSD_UUID="" ;; esac
+fi
+if [ -z "$BACKUP_UUID" ]; then
+  BACKUP_UUID=$(fstab_uuid /mnt/data || true)
+  case "$BACKUP_UUID" in YOUR_*) BACKUP_UUID="" ;; esac
 fi
 
 if [ -z "$MYPASSPORT_UUID" ]; then
@@ -46,6 +54,9 @@ fi
 if [ -z "$SSD_UUID" ]; then
   echo "[i] SSD_UUID 가 없습니다 — SSD 켜기/끄기를 쓰려면 /etc/myagent-disk.conf 에 SSD_UUID=<ssd 파티션 UUID> 를 추가하세요." >&2
 fi
+if [ -z "$BACKUP_UUID" ]; then
+  echo "[i] BACKUP_UUID 가 없습니다 — Backup(/mnt/data) 분리·켜기를 쓰려면 /etc/myagent-disk.conf 에 BACKUP_UUID=<backup 파티션 UUID> 를 추가하세요." >&2
+fi
 
 write_disk_conf() {
   local tmp
@@ -58,9 +69,14 @@ write_disk_conf() {
     else
       echo "# SSD_UUID=<ssd 파티션의 파일시스템 UUID>   # SSD on/off 를 쓸 때 채우세요"
     fi
+    if [ -n "$BACKUP_UUID" ]; then
+      echo "BACKUP_UUID=$BACKUP_UUID"
+    else
+      echo "# BACKUP_UUID=<backup 파티션의 파일시스템 UUID>   # Backup(/mnt/data) 분리·켜기를 쓸 때 채우세요"
+    fi
     if [ -r "$CONF" ]; then
-      # 이 두 키 외에 다른 설정(주석 포함)은 그대로 둡니다
-      grep -Ev '^[[:space:]]*(export[[:space:]]+)?(SSD_UUID|MYPASSPORT_UUID)=' "$CONF" | grep -Ev '^[[:space:]]*#' || true
+      # 이 키들 외에 다른 설정(주석 포함)은 그대로 둡니다
+      grep -Ev '^[[:space:]]*(export[[:space:]]+)?(SSD_UUID|BACKUP_UUID|MYPASSPORT_UUID)=' "$CONF" | grep -Ev '^[[:space:]]*#' || true
     fi
   } > "$tmp"
   chmod 644 "$tmp"

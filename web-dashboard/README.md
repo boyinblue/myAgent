@@ -484,6 +484,8 @@ sudo scripts/linux/disk-power/share.sh     # 선택: 공유 맨 위 쓰기 대�
 ```
 
 - Dashboard 탭의 디스크 목록에서 관리자가 **켜기**, **끄기**(MyPassport만, 쓰면 다시 켜짐), **분리**(디스크를 뽑을 때, 켜기를 누르거나 재부팅할 때까지 꺼짐)를 할 수 있습니다. 작업 중이거나 열린 파일이 있으면 거절합니다.
+- **백업 디스크(Backup · MyPassport)도 같은 버튼으로 켜기·분리**합니다(같은 `POST /api/disks`, `myagent-disk ... backup|mypassport`). 백업 디스크 분리 때 막는 작업은 **SD카드 백업** 하나뿐이고(실행 중이면 systemctl SIGTERM 정지 요청 뒤 분리), **사진 업로드는 멈추지 않습니다**(Data SSD 분리와 달리 `upload_pause.detached` 도 켜지 않음). 끄기(sleep)는 회전을 멈출 수 있는 HDD(MyPassport)만 보여 줍니다.
+- 절전 HDD 의 용량은 **새로 마운트될 때(mount_id 변경) 한 번만** 재고, 켜져 있는 동안에는 주기적으로 다시 재지 않습니다 — 마운트 경로를 조회만 해도 유휴 시간이 다시 시작되어 디스크가 절전에 못 들기 때문입니다(`tools/disks.py` `usage`). 꺼져/절전(standby·off) 중인 디스크는 상태·용량 조회에서 경로를 건드리지 않습니다.
 - USB 전원을 끊는 것은 아닙니다.
 - MyPassport 공유는 2026-12-24부터 `/mnt/mypassport`를 직접 가리킵니다. 공유 맨 위에도 폴더·파일을 만들 수 있지만, 윈도우가 용량을 계속 물어보므로 PC가 연결돼 있는 동안에는 디스크가 거의 꺼지지 않습니다. `myAgent_backup`은 실수로 지우지 않게 `veto files`로 숨깁니다.
 - 절전을 우선하려면 `share.sh`를 다시 실행합니다. 공유가 디스크 각 폴더로 가는 링크만 있는 `/srv/mypassport-share`를 가리켜 폴더를 열 때만 디스크가 켜지는 대신, 공유 맨 위에는 쓸 수 없습니다.

@@ -247,12 +247,14 @@ def _usage(m, index=0):
     """사진 매체(Data 디스크)의 용량. 연결되지 않았으면 SD카드의 용량을 잘못 보여주지 않도록 비워 둡니다."""
     info = {"name": m.get("name") or "SSD", "label": disk_label(m, index), "role": "data",
             "path": m.get("path") or "", "connected": pix.check_medium(m)[0],
-            "total": None, "used": None, "free": None, "media_type": None, "media_label": None}
+            "total": None, "used": None, "free": None, "media_type": None, "media_label": None,
+            "sleepable": False}
     info["state"], mount = disks.state(m)
     info["auto"] = mount["auto"]   # 안 쓰면 저절로 꺼지는 디스크
     info["usb"] = disks.usb_link(m)
     if info["state"] != "absent":
         info.update(disks.media_info(disks.device_for(m, mount)))
+    info["sleepable"] = info.get("media_type") == "HDD"   # 끄기(sleep)는 회전을 멈출 수 있는 HDD 만 지원합니다
     if info["connected"]:
         try:
             info.update(disks.usage(m) or {})
@@ -269,7 +271,7 @@ def _backup_usage(b, name="Backup"):
             "path": (b.get("path") or "").strip(),
             "configured": bool((b.get("path") or "").strip()), "connected": False,
             "state": "unset", "auto": False, "total": None, "used": None, "free": None,
-            "media_type": None, "media_label": None}
+            "media_type": None, "media_label": None, "sleepable": False}
     if not info["configured"]:
         return info
     try:
@@ -279,6 +281,7 @@ def _backup_usage(b, name="Backup"):
         info["connected"] = info["state"] in ("on", "standby")
         if info["state"] != "absent":
             info.update(disks.media_info(disks.device_for(b, mount)))
+        info["sleepable"] = info.get("media_type") == "HDD"   # 끄기(sleep)는 회전을 멈출 수 있는 HDD(MyPassport)만
         if info["connected"]:
             info.update(disks.usage(b) or {})
     except OSError:
@@ -316,18 +319,65 @@ def _storage_overflow_running():
         return False
 
 
-def _data_disk(m):
-    """사진 원본이 계속 쓰이는 Data 디스크(자동 절전이 아닌 것)인지."""
+def _photo_media_names():
+    """config.json 사진 매체(photo_index.media) 이름들."""
     try:
+        media = pix.load_config().get("media") or []
+    except Exception:
+        return set()
+    return {m.get("name") for m in media if isinstance(m, dict) and m.get("name")}
+
+
+def _data_disk(m):
+    """사진 원본이 계속 쓰이는 Data 디스크(config.json photo_index.media 의 사진 매체)인지.
+    Backup · MyPassport 같은 백업 디스크는 Data 디스크가 아닙니다 — 분리된 뒤 업로드 일시 중지 표시(upload_pause.detached)도
+    Data 디스크에만 적용합니다."""
+    name = (m or {}).get("name")
+    if name:
+        return name in _photo_media_names()
+    try:   # 이름을 모르면 예전처럼 '저절로 꺼지지 않는 디스크 = Data' 로 봅니다
         return not disks.mount_info(m["path"])["auto"]
     except Exception:
         return True
+
+
+def _is_backup_disk(m):
+    """Backup · MyPassport 같은 백업 디스크인지 (Data 사진 매체가 아닌 디스크)."""
+    return not _data_disk(m)
+
+
+def _disk_by_name(name):
+    """이름으로 디스크 설정 찾기 — 사진 매체(media) 와 1·2차 백업 디스크(Backup · MyPassport).
+    사진 매체는 설정 항목 그대로, 백업 디스크는 {label, path, fs_uuid, name} 으로 돌려줍니다. 없으면 None."""
+    key = str(name or "").strip()
+    if not key:
+        return None
+    try:
+        media = pix.load_config().get("media") or []
+    except Exception:
+        media = []
+    for m in media:
+        if isinstance(m, dict) and m.get("name") == key:
+            return m
+    for disk_name, getter in (("Backup", disks.load_backup_config), ("MyPassport", disks.load_backup2_config)):
+        if key != disk_name:
+            continue
+        try:
+            cfg = getter() or {}
+        except Exception:
+            cfg = {}
+        if (cfg.get("path") or "").strip():
+            return {**cfg, "name": disk_name}
+    return None
 
 
 def _disk_blockers(m, action):
     """끄면 안 되는, 지금 돌고 있는 작업 이름들. 여기 없는 것(파일 공유로 열어 둔 파일 등)은 마운트 해제가 실패해 알 수 있습니다."""
     if action == "on":
         return []
+    if _is_backup_disk(m):   # Backup · MyPassport: 이 디스크에 쓰는 백업(SD카드 백업)만 막습니다
+        jobs = [("SD카드 백업", disk_backup.LOCK)]
+        return [name for name, path in jobs if _is_locked(path, lambda path=path: pix._lock_holder(path))]
     data_disk = _data_disk(m)
     jobs = [("사진 스캔", pix.SCAN_LOCK)]
     if data_disk:   # Data 디스크: 사진 작업이 계속 쓰는 디스크
@@ -428,15 +478,17 @@ def stop_cloud_backups(target="all"):
 
 
 def _stop_detach_backups(m):
-    """디스크 분리를 막고 있는 백업(rclone·rsync)이 있으면 안전 정지(SIGTERM)를 한 번 요청합니다."""
+    """디스크 분리를 막고 있는 백업(rclone·rsync)이 있으면 안전 정지(SIGTERM)를 한 번 요청합니다.
+    백업 디스크(Backup · MyPassport) 분리면 SD카드 백업만, Data 디스크 분리면 실행 중인 Cloud 백업 전부를 멈춥니다."""
     try:
         blockers = _disk_blockers(m, "detach")
     except Exception:
         return []
     if not any(name in DETACH_BACKUP_BLOCKERS for name in blockers):
         return []
+    target = "disk_backup" if _is_backup_disk(m) else "all"
     try:
-        return stop_cloud_backups("all")
+        return stop_cloud_backups(target)
     except Exception:
         return []
 
@@ -459,7 +511,7 @@ def _control_disk(m, action):
     blockers = _disk_blockers(m, action)
     if not blockers:
         disks.control(m, action)
-        if action == "on":
+        if action == "on" and _data_disk(m):   # Data 디스크가 돌아오면 '분리됨' 표시를 풉니다 (백업 디스크는 무관)
             upload_pause.set_detached(False)
     return blockers
 
@@ -523,7 +575,7 @@ def run_detach_loop(m):
             _detach_wake.clear()
             continue
         # 성공 — unmount 중에 취소가 왔더라도 이미 분리된 것은 되돌리지 않고 detached 로 보고합니다
-        if _data_disk(m):
+        if _data_disk(m):   # Data 사진 디스크만 '분리됨 — 업로드 멈춤'. 백업 디스크 분리(upload_pause.detached)는 무관합니다
             upload_pause.set_detached(True)
         disk_detach.update(state="detached", blockers=[], error=None, cancel_requested=False)
         invalidate_disk_cache()
@@ -578,7 +630,7 @@ def resume_disk_detach():
     if st["state"] not in disk_detach.ACTIVE_STATES:
         return None
     try:
-        m = next((m for m in pix.load_config().get("media", []) if m.get("name") == st.get("disk")), None)
+        m = _disk_by_name(st.get("disk"))
     except Exception:
         m = None
     if m is None:
@@ -602,12 +654,13 @@ def resume_disk_detach():
 
 @bp.route("/api/disks", methods=["POST"])
 def api_disk_control():
-    """디스크 켜기/끄기 (관리자). body: {name: "MyPassport", action: "on"|"sleep"|"detach"}
-    detach 는 비동기: 먼저 drain(disk_detach)을 켜고 202 Accepted 로 돌려준 뒤, 진행 중 작업이 끝나면 자동으로 분리합니다."""
+    """디스크 켜기/끄기 (관리자). body: {name: "SSD"|"Backup"|"MyPassport", action: "on"|"sleep"|"detach"}
+    detach 는 비동기: 먼저 drain(disk_detach)을 켜고 202 Accepted 로 돌려준 뒤, 진행 중 작업이 끝나면 자동으로 분리합니다.
+    백업 디스크(Backup · MyPassport)도 같은 API 로 켜기·분리하며, 백업 디스크 분리는 사진 업로드를 막지 않습니다."""
     if not _auth["is_authenticated"]() or not _auth["is_admin"]():
         return _admin_required()
     body = request.get_json(silent=True) or {}
-    m = next((m for m in pix.load_config()["media"] if m.get("name") == body.get("name")), None)
+    m = _disk_by_name(body.get("name"))
     action = body.get("action")
     if m is None or action not in disks.ACTIONS:
         return jsonify({"error": "잘못된 요청입니다"}), 400
@@ -619,7 +672,8 @@ def api_disk_control():
                 return jsonify({"success": True, "accepted": True, "state": disks.state(m)[0],
                                 "detach": _detach_view()}), 202
             return jsonify({"error": f"{current.get('disk') or '다른 디스크'} 분리 준비 중입니다. 먼저 취소해 주세요."}), 409
-        disk_detach.start(m.get("name"), timeout_seconds=disk_detach.default_timeout_seconds())
+        disk_detach.start(m.get("name"), timeout_seconds=disk_detach.default_timeout_seconds(),
+                          kind="backup" if _is_backup_disk(m) else "data")
         blockers = _disk_blockers(m, "detach")
         disk_detach.update(blockers=blockers)
         _start_detach_coordinator(m)
@@ -640,8 +694,10 @@ def api_disk_control():
         invalidate_disk_cache()
         photos.forget_mounts()
     if action == "on":
-        upload_pause.set_detached(False)
-        disk_detach.clear()
+        if _data_disk(m):
+            upload_pause.set_detached(False)
+        if disk_detach.state().get("disk") in (None, m.get("name")):
+            disk_detach.clear()
     return jsonify({"success": True, "state": disks.state(m)[0]})
 
 
@@ -1968,12 +2024,12 @@ def _collect():
 
 
 def _attach_detach(storage):
-    """storage 항목(복사본)에 분리(detach) 상태를 붙입니다 — Data 디스크 항목에만."""
+    """storage 항목(복사본)에 분리(detach) 상태를 붙입니다 — Data 사진 매체와 Backup · MyPassport(백업 디스크) 모두."""
     view = _detach_view()
     out = []
     for s in storage or []:
         item = dict(s) if isinstance(s, dict) else s
-        if isinstance(item, dict) and item.get("role") == "data":
+        if isinstance(item, dict):
             if view.get("state") == "idle" or not view.get("disk") or view.get("disk") == item.get("name"):
                 item["detach"] = view
             else:

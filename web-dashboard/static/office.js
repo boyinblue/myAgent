@@ -195,16 +195,26 @@ function diskMediaBadge(kind, label) {
 }
 
 function diskButtons(s) {
-  // Backup 디스크는 아직 표시만 합니다 (켜기/끄기·백업은 디스크를 준비한 뒤에)
-  if (!window.dashboardAdminAuthenticated || s.state === 'absent' || s.role === 'backup') return '';
+  // Data(사진 매체)·백업 디스크(Backup · MyPassport) 모두 관리자에게는 켜기/끄기·분리 버튼을 보여 줍니다
+  if (!window.dashboardAdminAuthenticated || s.state === 'absent' || s.state === 'unset') return '';
   if (diskDetachActive(s)) {
     // 분리 준비 중(작업이 끝나기를 기다리는 중 · 마운트 해제 중) — 취소 버튼만 보여 줍니다
     return `<span class="disk-buttons"><button type="button" class="disk-detach-cancel" data-disk-detach-cancel="${escapeHtml(s.name || '')}" data-label="${escapeHtml(s.label || s.name || '')}">취소</button></span>`;
   }
   if (diskBusy === s.name) return '<span class="disk-buttons">처리하는 중...</span>';
-  const actions = { on: s.auto ? ['sleep', 'detach'] : ['detach'], standby: ['on', 'detach'], off: ['on'] }[s.state] || [];
+  // 끄기(sleep)는 저절로 꺼지는 회전 디스크(HDD: MyPassport)만 — Backup(SSD)은 분리만 합니다
+  const canSleep = Boolean(s.auto) && Boolean(s.sleepable);
+  const actions = { on: canSleep ? ['sleep', 'detach'] : ['detach'], standby: ['on', 'detach'], off: ['on'] }[s.state] || [];
   return `<span class="disk-buttons">${actions.map((a) =>
     `<button type="button" data-disk="${escapeHtml(s.name)}" data-label="${escapeHtml(s.label || s.name)}" data-action="${a}" ${diskBusy ? 'disabled' : ''}>${DISK_ACTIONS[a][0]}</button>`).join('')}</span>`;
+}
+
+// 백업 디스크(Backup · MyPassport) 분리 확인 문구 — 사진 원본 디스크가 아니라 사진 업로드는 멈추지 않습니다
+const DISK_BACKUP_DETACH_QUESTION = '디스크를 분리합니다. 진행 중인 백업이 있으면 새 일을 멈추고 하던 것만 마친 뒤 자동으로 분리됩니다. 최대 120초까지 기다리며, 대기 중에는 취소할 수 있습니다. 분리하면 다시 켜기를 누르거나 재부팅할 때까지 이 디스크를 백업에 쓸 수 없습니다. 사진 업로드는 멈추지 않습니다. 분리할까요?';
+
+function diskQuestion(action, s) {
+  if (action === 'detach' && s && s.role === 'backup') return DISK_BACKUP_DETACH_QUESTION;
+  return (DISK_ACTIONS[action] || ['', ''])[1] || '';
 }
 
 // 디스크 목록 아래의 사진 업로드 일시 중지 줄 (버튼은 관리자에게만). 디스크를 분리하지 않아 사진은 계속 볼 수 있습니다.
@@ -265,7 +275,9 @@ storageList.addEventListener('click', async (event) => {
   if (!button || diskBusy) return;
   const { disk, action } = button.dataset;
   const shown = button.dataset.label || disk;
-  const [label, question] = DISK_ACTIONS[action];
+  const label = (DISK_ACTIONS[action] || ['', ''])[0];
+  const target = (lastStorage || []).find((x) => x.name === disk);
+  const question = diskQuestion(action, target);
   if (question && !confirm(`${shown}: ${question}`)) return;
   diskBusy = disk;
   renderStorage(lastStorage);

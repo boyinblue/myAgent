@@ -15,7 +15,6 @@ from pathlib import Path
 
 HELPER = "/usr/local/sbin/myagent-disk"
 USAGE_CACHE = Path(__file__).resolve().parent.parent / ".runtime" / "disk_usage.json"
-USAGE_REFRESH = 1800   # 켜져 있는 동안 용량을 다시 재는 간격 (유휴 시간보다 길어야 저절로 꺼질 수 있음)
 ACTIONS = ("on", "sleep", "detach")
 SSD_RATED_TBW = 300    # 삼성 860 EVO 500GB 의 보증 쓰기량 (TB)
 
@@ -309,7 +308,11 @@ def wake(m):
 
 
 def usage(m):
-    """용량 {total, used, free}. 저절로 꺼지는 디스크는 켜질 때 한 번 재서 저장해 두고 그 값을 씁니다. 모르면 None."""
+    """용량 {total, used, free}. 저절로 꺼지는 디스크(MyPassport 같은 절전 HDD)는 켜질 때(새 마운트) 한 번 재서
+    저장해 두고 그 값을 씁니다. 모르면 None.
+
+    켜져 있는 동안 주기적으로 다시 재지 않습니다 — 마운트된 경로를 조회(statvfs)만 해도 유휴 시간이 다시 시작되어
+    디스크가 절전에 들어가지 못하기 때문입니다. 마운트가 새로 생겼을 때(mount_id 가 바뀜)만 잽니다."""
     st, info = state(m)
     if not info["auto"]:
         return shutil.disk_usage(m["path"])._asdict() if st == "on" else None
@@ -319,7 +322,7 @@ def usage(m):
         cache = {}
     name = m.get("name") or m["path"]
     old = cache.get(name) or {}
-    if st == "on" and (old.get("mount_id") != info["mount_id"] or time.time() - old.get("at", 0) > USAGE_REFRESH):
+    if st == "on" and old.get("mount_id") != info["mount_id"]:
         old = {**shutil.disk_usage(m["path"])._asdict(), "mount_id": info["mount_id"], "at": time.time()}
         cache[name] = old
         USAGE_CACHE.parent.mkdir(parents=True, exist_ok=True)

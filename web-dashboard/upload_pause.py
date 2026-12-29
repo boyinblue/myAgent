@@ -6,6 +6,8 @@
   - detaching 디스크를 분리하는 동안만 (메모리에만 있음). 분리 도중 새 업로드가 끼어드는 것을 막습니다.
   - disk_detach_active 디스크 안전 분리(drain: draining/unmounting) 중 — 진행 중인 작업이 끝나기를 기다릴 때도
               새 업로드를 막아 분리가 끝까지 진행되게 합니다. 분리 취소·타임아웃·완료로 플래그가 풀리면 저절로 해제됩니다.
+              단 사진 매체(Data) 디스크를 분리할 때만 막고, 백업 디스크(Backup · MyPassport) 분리는 사진 업로드를
+              막지 않습니다(disk_detach.blocks_uploads).
   - detached  디스크를 분리해 둔 상태. 디스크가 다시 연결되면 저절로 풀리므로 blocked() 에는 넣지 않고,
               매체가 없을 때 '고장' 과 '일부러 분리함' 을 구별하는 데만 씁니다 (phone_upload).
 
@@ -65,7 +67,7 @@ def set_paused(paused):
 
 
 def blocked():
-    return _detaching > 0 or _read()["paused"] or disk_detach.active()
+    return _detaching > 0 or _read()["paused"] or disk_detach.blocks_uploads()
 
 
 def is_detached():

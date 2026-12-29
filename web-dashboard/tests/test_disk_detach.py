@@ -9,6 +9,9 @@
   blocker 가 남아 있으면 대기(같은 디스크 재요청은 중복 시작 안 함) · 취소 즉시 해제 · 타임아웃 failed ·
   DiskError("사용 중") 재시도 · 시작 시 resume(draining/unmounting) · on 성공 시 clear ·
   /api/office storage.detach · 직원 수동 호출·자동 출근 워처 차단 · blocker 확장.
+- 백업 디스크(Backup · MyPassport): 같은 API 로 켜기·분리. 백업 디스크 분리는 upload_pause.detached 를 켜지 않고
+  사진 업로드도 막지 않음(disk_detach.blocks_uploads) · blocker 는 SD카드 백업만 · SIGTERM 정지 요청은 disk_backup 만.
+- disks.usage: 절전 디스크(MyPassport)는 새 마운트(mount_id 변경) 때만 한 번 재고, 켜져 있는 동안 다시 재지 않음.
 - upload_pause: drain 중 blocked() True, status()["detaching"], 수동 paused 와 분리 유지.
 - 백그라운드 직원 drain: photo_ai·photo_stt·photo_index(scan_medium 중단 시 missing 미기록,
   transcode/thumbs/codes), faces, disk_backup, drive_backup, storage_overflow, mail_collector, 셸 스크립트.
@@ -122,6 +125,8 @@ class DiskDetachStoreTest(unittest.TestCase):
 
 
 class DiskDetachApiBase(unittest.TestCase):
+    EXTRA_PHOTO_INDEX = {}
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -131,10 +136,12 @@ class DiskDetachApiBase(unittest.TestCase):
         config = self.root / "config.json"
         config.write_text(json.dumps({
             "photo_index": {"db": str(self.root / "photo_index.db"),
-                            "media": [{"name": "SSD", "path": str(self.media), "allow_root_filesystem": True}]},
+                            "media": [{"name": "SSD", "path": str(self.media), "allow_root_filesystem": True}],
+                            **self.EXTRA_PHOTO_INDEX},
         }), encoding="utf-8")
         for p in (
             mock.patch.object(pix, "CONFIG_PATH", config),
+            mock.patch.object(disks, "CONFIG_PATH", config),
             mock.patch.object(disk_detach, "STORE_FILE", self.root / "disk_detach.json"),
             mock.patch.object(office, "DETACH_POLL_SECONDS", 0.01),
             mock.patch.dict(os.environ, {"MYAGENT_DETACH_TIMEOUT_SECONDS": "5", "DASHBOARD_LOCAL_MODE": "1"}),
@@ -331,7 +338,9 @@ class DiskDetachApiTest(DiskDetachApiBase):
         self.assertEqual(data[0]["detach"]["state"], "draining")
         self.assertEqual(data[0]["detach"]["blockers"], ["사진 스캔"])
         self.assertIn("remaining_seconds", data[0]["detach"])
-        self.assertNotIn("detach", data[1])
+        # 다른 디스크(백업 디스크 포함)의 분리 상태는 idle 로 붙어 화면에 취소 버튼이 뜨지 않습니다
+        self.assertEqual(data[1]["detach"]["state"], "idle")
+        self.assertEqual(data[1]["detach"]["disk"], "SSD")
 
     def test_office_call_and_auto_dispatch_blocked_while_draining(self):
         disk_detach.start("SSD", timeout_seconds=60)
@@ -406,6 +415,233 @@ class DiskDetachApiTest(DiskDetachApiBase):
         self.assertEqual(view["pc_backup"]["label"], "PC 외장하드 백업")
         self.assertEqual(view["pc_backup"]["service"], "wsl_toshiba_backup")
         self.assertTrue(view["pc_backup"]["running"])
+
+
+class BackupDiskDetachApiTest(DiskDetachApiBase):
+    """Backup(/mnt/data) · MyPassport(/mnt/mypassport) 백업 디스크의 켜기·분리 (Data 사진 매체와 같은 API)."""
+
+    EXTRA_PHOTO_INDEX = {
+        "backup": {"label": "Backup", "path": "/mnt/data", "fs_uuid": "backup-uuid"},
+        "backup2": {"label": "MyPassport", "path": "/mnt/mypassport", "fs_uuid": "mypassport-uuid"},
+    }
+
+    def test_disk_by_name_resolves_data_and_backup_disks(self):
+        self.assertEqual(office._disk_by_name("SSD")["path"], str(self.media))
+        self.assertFalse(office._is_backup_disk(office._disk_by_name("SSD")))
+        for name, path in (("Backup", "/mnt/data"), ("MyPassport", "/mnt/mypassport")):
+            m = office._disk_by_name(name)
+            self.assertEqual((m["name"], m["path"]), (name, path))
+            self.assertTrue(office._is_backup_disk(m))
+        self.assertIsNone(office._disk_by_name("없는디스크"))
+        self.assertIsNone(office._disk_by_name(""))
+
+    def test_backup_disk_blockers_only_include_disk_backup(self):
+        m = office._disk_by_name("MyPassport")
+        with mock.patch.object(office, "_is_locked", return_value=True):
+            self.assertEqual(office._disk_blockers(m, "detach"), ["SD카드 백업"])
+        self.assertEqual(office._disk_blockers(m, "on"), [])
+
+    def test_backup_detach_does_not_pause_uploads_or_set_detached(self):
+        ctl = self.patch_disks(state=("on", {"auto": True}))
+        with mock.patch.object(office, "_disk_blockers", return_value=[]):
+            resp = self.call("post", "/api/disks", json={"name": "Backup", "action": "detach"})
+            self.assertEqual(resp.status_code, 202, resp.get_data(as_text=True)[:300])
+            data = resp.get_json()
+            self.assertTrue(data["accepted"])
+            self.assertEqual(data["detach"]["state"], "draining")
+            self.assertEqual(data["detach"]["kind"], "backup")
+            self.assertFalse(upload_pause.blocked())      # 백업 디스크 분리 중에도 사진 업로드는 막지 않습니다
+            st = self.wait_state({"detached"})
+        self.assertEqual((st["state"], st["disk"], st["kind"]), ("detached", "Backup", "backup"))
+        ctl.assert_called_once()
+        self.assertEqual((ctl.call_args.args[0]["name"], ctl.call_args.args[1]), ("Backup", "detach"))
+        self.assertFalse(upload_pause.is_detached())   # Data 디스크 분리 표시를 켜면 안 됩니다
+        self.assertFalse(upload_pause.blocked())
+
+    def test_mypassport_detach_waits_for_disk_backup_and_stops_only_it(self):
+        locked = {disk_backup.LOCK}
+        ctl = self.patch_disks(state=("on", {"auto": True}))
+        commands = []
+
+        def fake_run(cmd, **kw):
+            commands.append(list(cmd))
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(office, "_is_locked", side_effect=lambda path, fallback=None: path in locked), \
+                mock.patch.object(office, "subprocess") as sp:
+            sp.run.side_effect = fake_run
+            resp = self.call("post", "/api/disks", json={"name": "MyPassport", "action": "detach"})
+            self.assertEqual(resp.status_code, 202, resp.get_data(as_text=True)[:300])
+            data = resp.get_json()
+            self.assertEqual(data["detach"]["state"], "draining")
+            self.assertIn("SD카드 백업", data["detach"]["blockers"])
+            self.assertTrue(disk_detach.active())
+            self.assertFalse(upload_pause.blocked())       # 사진 업로드는 막지 않습니다
+            deadline = time.time() + 3.0
+            while time.time() < deadline and not [c for c in commands if "stop" in c]:
+                time.sleep(0.01)
+            stops = [c for c in commands if "stop" in c]
+            self.assertIn(["systemctl", "--user", "stop", "--no-block", "myagent-disk-backup.service"], stops)
+            self.assertNotIn(["systemctl", "--user", "stop", "--no-block", "myagent-drive-backup.service"], stops)
+            for c in stops:
+                self.assertNotIn("-9", c)
+                self.assertNotIn("kill", c)
+            ctl.assert_not_called()
+            locked.clear()
+            st = self.wait_state({"detached"})
+        self.assertEqual((st["state"], st["disk"], st["kind"]), ("detached", "MyPassport", "backup"))
+        ctl.assert_called_once()
+        self.assertEqual((ctl.call_args.args[0]["name"], ctl.call_args.args[1]), ("MyPassport", "detach"))
+        self.assertFalse(upload_pause.is_detached())
+
+    def test_backup_and_mypassport_on_calls_helper(self):
+        for name in ("Backup", "MyPassport"):
+            ctl = self.patch_disks(state=("off", {"auto": True}))
+            resp = self.call("post", "/api/disks", json={"name": name, "action": "on"})
+            self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:200])
+            ctl.assert_called_once()
+            self.assertEqual((ctl.call_args.args[0]["name"], ctl.call_args.args[1]), (name, "on"))
+
+    def test_on_backup_disk_keeps_data_detached_flag_and_other_detach_state(self):
+        upload_pause.set_detached(True)            # Data(SSD) 디스크가 분리된 상태
+        disk_detach.start("SSD", kind="data", timeout_seconds=60)
+        disk_detach.update(state="detached")
+        self.patch_disks(state=("on", {"auto": True}))
+        resp = self.call("post", "/api/disks", json={"name": "Backup", "action": "on"})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:200])
+        self.assertTrue(upload_pause.is_detached())   # 백업 디스크 켜기는 Data 분리 표시를 건드리지 않습니다
+        self.assertEqual(disk_detach.state()["state"], "detached")
+        self.assertEqual(disk_detach.state()["disk"], "SSD")
+
+    def test_on_same_backup_disk_clears_its_detach_state(self):
+        disk_detach.start("MyPassport", kind="backup", timeout_seconds=60)
+        disk_detach.update(state="detached")
+        upload_pause.set_detached(False)
+        self.patch_disks(state=("off", {"auto": True}))
+        resp = self.call("post", "/api/disks", json={"name": "MyPassport", "action": "on"})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:200])
+        self.assertEqual(disk_detach.state()["state"], "idle")
+
+    def test_resume_finds_backup_disk_by_name(self):
+        disk_detach.start("Backup", kind="backup", timeout_seconds=60)
+        with mock.patch.object(office.disks, "state", return_value=("off", {"auto": True})):
+            self.assertEqual(office.resume_disk_detach(), "detached")
+        self.assertEqual((disk_detach.state()["state"], disk_detach.state()["disk"]), ("detached", "Backup"))
+        self.assertFalse(upload_pause.is_detached())
+        self.assertEqual(office._detach_view()["state"], "detached")
+
+    def test_sleep_error_from_helper_is_reported(self):
+        p = mock.patch.object(disks, "control",
+                              side_effect=disks.DiskError("이 디스크는 sleep 을 쓰지 않습니다"))
+        p.start()
+        self.addCleanup(p.stop)
+        resp = self.call("post", "/api/disks", json={"name": "Backup", "action": "sleep"})
+        self.assertEqual(resp.status_code, 409)
+        self.assertIn("sleep", resp.get_json()["error"])
+
+    def test_office_storage_attaches_detach_view_to_backup_disk_too(self):
+        disk_detach.start("MyPassport", kind="backup", timeout_seconds=60)
+        disk_detach.update(blockers=["SD카드 백업"])
+        storage = [
+            {"name": "SSD", "label": "Data", "role": "data", "connected": True, "state": "on"},
+            {"name": "MyPassport", "label": "MyPassport", "role": "backup", "configured": True,
+             "connected": True, "state": "on"},
+        ]
+        with mock.patch.object(office, "_storage", return_value=storage):
+            data = self.call("get", "/api/office?fresh=1").get_json()["storage"]
+        self.assertEqual(data[0]["detach"]["state"], "idle")
+        self.assertEqual(data[1]["detach"]["state"], "draining")
+        self.assertEqual(data[1]["detach"]["blockers"], ["SD카드 백업"])
+
+
+class DiskUsageSleepTest(unittest.TestCase):
+    """MyPassport(절전 HDD)를 깨우지 않기 — off/standby 에서는 경로를 건드리지 않고, 켜져 있어도 주기적으로 다시 재지 않습니다."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        p = mock.patch.object(disks, "USAGE_CACHE", self.root / "disk_usage.json")
+        p.start()
+        self.addCleanup(p.stop)
+        self.m = {"name": "MyPassport", "path": str(self.root / "mypassport"), "fs_uuid": "mp-uuid"}
+
+    def test_auto_disk_off_and_standby_never_touch_mount_path(self):
+        touch = mock.Mock(side_effect=AssertionError("절전 중인 디스크를 깨우면 안 됩니다"))
+        with mock.patch.object(disks.shutil, "disk_usage", touch):
+            for state, auto in (("standby", True), ("off", False), ("absent", True)):
+                with mock.patch.object(disks, "state", return_value=(state, {"auto": auto, "mount_id": None})):
+                    self.assertIsNone(disks.usage(self.m), state)
+        touch.assert_not_called()
+
+    def test_auto_disk_measures_once_on_new_mount_and_never_refreshes_while_mounted(self):
+        from collections import namedtuple
+        Usage = namedtuple("Usage", "total used free")
+        measure = mock.Mock(return_value=Usage(100, 40, 60))
+        with mock.patch.object(disks.shutil, "disk_usage", measure), \
+                mock.patch.object(disks, "state", return_value=("on", {"auto": True, "mount_id": "101"})):
+            first = disks.usage(self.m)
+            self.assertEqual(first, {"total": 100, "used": 40, "free": 60})
+            # 저장 시각을 아무리 오래 전으로 돌려도 켜져 있는 동안에는 다시 재지 않습니다 (유휴 시간을 건드리지 않음)
+            data = json.loads(disks.USAGE_CACHE.read_text(encoding="utf-8"))
+            data["MyPassport"]["at"] = 0
+            disks.USAGE_CACHE.write_text(json.dumps(data), encoding="utf-8")
+            for _ in range(3):
+                self.assertEqual(disks.usage(self.m), first)
+            self.assertEqual(measure.call_count, 1)
+        # 새로 마운트되면(mount_id 변경) 그때 한 번 다시 잽니다
+        with mock.patch.object(disks.shutil, "disk_usage", mock.Mock(return_value=Usage(100, 50, 50))), \
+                mock.patch.object(disks, "state", return_value=("on", {"auto": True, "mount_id": "102"})):
+            self.assertEqual(disks.usage(self.m), {"total": 100, "used": 50, "free": 50})
+        # 절전에 들어가 마운트가 풀리면 저장해 둔 값을 돌려주고 경로는 건드리지 않습니다
+        with mock.patch.object(disks.shutil, "disk_usage", mock.Mock(side_effect=AssertionError("no touch"))), \
+                mock.patch.object(disks, "state", return_value=("standby", {"auto": True, "mount_id": None})):
+            self.assertEqual(disks.usage(self.m), {"total": 100, "used": 50, "free": 50})
+
+    def test_non_auto_data_disk_still_reads_directly(self):
+        from collections import namedtuple
+        Usage = namedtuple("Usage", "total used free")
+        ssd = {"name": "SSD", "path": str(self.root), "fs_uuid": "ssd-uuid"}
+        with mock.patch.object(disks.shutil, "disk_usage", return_value=Usage(500, 100, 400)) as touch, \
+                mock.patch.object(disks, "state", return_value=("on", {"auto": False, "mount_id": "7"})):
+            self.assertEqual(disks.usage(ssd), {"total": 500, "used": 100, "free": 400})
+            touch.assert_called_once()
+
+    def test_backup_usage_standby_mypassport_does_not_wake_disk(self):
+        b = {"label": "MyPassport", "path": "/mnt/mypassport", "fs_uuid": "mp-uuid"}
+        touch = mock.Mock(side_effect=AssertionError("절전 중인 MyPassport 를 깨우면 안 됩니다"))
+        with mock.patch.object(disks, "state", return_value=("standby", {"auto": True, "mount_id": None})), \
+                mock.patch.object(disks, "usb_link", return_value=None), \
+                mock.patch.object(disks, "device_for", return_value="/dev/sdb1"), \
+                mock.patch.object(disks, "media_info", return_value={"media_type": "HDD", "media_label": "HDD"}), \
+                mock.patch.object(disks.shutil, "disk_usage", touch):
+            info = office._backup_usage(b, "MyPassport")
+        self.assertEqual((info["state"], info["connected"], info["sleepable"]), ("standby", True, True))
+        touch.assert_not_called()
+
+    def test_backup_usage_off_backup_disk_reports_not_sleepable_ssd(self):
+        b = {"label": "Backup", "path": "/mnt/data", "fs_uuid": "bk-uuid"}
+        touch = mock.Mock(side_effect=AssertionError("분리된 디스크를 건드리면 안 됩니다"))
+        with mock.patch.object(disks, "state", return_value=("off", {"auto": False, "mount_id": None})), \
+                mock.patch.object(disks, "usb_link", return_value=None), \
+                mock.patch.object(disks, "device_for", return_value="/dev/sdc1"), \
+                mock.patch.object(disks, "media_info", return_value={"media_type": "SSD", "media_label": "SSD"}), \
+                mock.patch.object(disks.shutil, "disk_usage", touch):
+            info = office._backup_usage(b, "Backup")
+        self.assertEqual((info["state"], info["connected"], info["sleepable"]), ("off", False, False))
+        touch.assert_not_called()
+
+
+class DiskHelperScriptTest(unittest.TestCase):
+    def test_disk_helper_supports_backup_and_mypassport_detach(self):
+        text = (REPO_DIR / "scripts" / "linux" / "disk-power" / "myagent-disk").read_text(encoding="utf-8")
+        for token in ("backup)", "mypassport)", "ssd)", "MP=/mnt/data", "UNIT=mnt-data",
+                      "BACKUP_UUID", "MYPASSPORT_UUID", "SSD_UUID",
+                      '[ "$AUTO" = 1 ] && systemctl stop "$UNIT.automount"'):
+            self.assertIn(token, text)
+        # backup 은 SSD(HDD=0) 지만 자동 마운트(automount)가 있어 detach 때 automount 를 멈춥니다
+        self.assertIn("backup)     MP=/mnt/data;       UNIT=mnt-data;       UUID=$BACKUP_UUID; HDD=0; AUTO=1 ;;", text)
+        self.assertIn("mypassport) MP=/mnt/mypassport; UNIT=mnt-mypassport; UUID=$MYPASSPORT_UUID; HDD=1; AUTO=1 ;;", text)
 
 
 class WorkerStopOnDetachTest(unittest.TestCase):
@@ -672,6 +908,63 @@ JSON.stringify({ drainingHtml, drainingBtn, unmountingHtml, failedHtml, idleBtn,
         self.assertIn(".disk-detach-cancel", html)
         self.assertIn("hasPendingDetach()", js)
         self.assertIn("/api/disks/detach/cancel", js)
+
+    def test_office_js_shows_buttons_for_backup_disks_and_uses_backup_detach_question(self):
+        js = (WEB_DASHBOARD_DIR / "static" / "office.js").read_text(encoding="utf-8")
+        try:
+            import quickjs
+        except ImportError:
+            self.skipTest("quickjs 없음")
+        helpers = self._extract(js, "function diskDetachOf(s) {", "function diskMediaBadge")
+        buttons = self._extract(js, "function diskButtons(s) {", "// 디스크 목록 아래의")
+        ctx = quickjs.Context()
+        prelude = r"""
+const escapeHtml = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const DISK_STATES = { on: '켜짐', standby: '꺼짐 · 쓰면 켜짐', off: '분리됨', absent: '꽂혀 있지 않음', unset: '준비 안 됨' };
+const DETACH_ACTIVE_STATES = new Set(['draining', 'unmounting']);
+const DISK_ACTIONS = { on: ['켜기', ''], sleep: ['끄기', ''], detach: ['분리', '사진 업로드도 멈춥니다. 분리할까요?'] };
+let lastStorage = [];
+let diskBusy = null;
+var window = { dashboardAdminAuthenticated: true };
+"""
+        out = json.loads(ctx.eval(prelude + "\n" + helpers + "\n" + buttons + "\n" + r"""
+const backupOn = { name: 'Backup', label: 'Backup', role: 'backup', state: 'on', auto: true, sleepable: false };
+const backupOff = { ...backupOn, state: 'off' };
+const backupStandby = { ...backupOn, state: 'standby' };
+const backupDraining = { ...backupOn, detach: { state: 'draining', disk: 'Backup', blockers: ['SD카드 백업'], remaining_seconds: 30, error: null } };
+const mpOn = { name: 'MyPassport', label: 'MyPassport', role: 'backup', state: 'on', auto: true, sleepable: true };
+const mpOff = { ...mpOn, state: 'off' };
+const dataOn = { name: 'SSD', label: 'Data', role: 'data', state: 'on', auto: false, sleepable: false };
+JSON.stringify({
+  backupOn: diskButtons(backupOn), backupOff: diskButtons(backupOff), backupStandby: diskButtons(backupStandby),
+  backupDraining: diskButtons(backupDraining), mpOn: diskButtons(mpOn), mpOff: diskButtons(mpOff),
+  dataOn: diskButtons(dataOn), qBackup: diskQuestion('detach', backupOn), qData: diskQuestion('detach', dataOn),
+  qOn: diskQuestion('on', backupOn),
+});
+"""))
+        # Backup(SSD) 디스크: 켜져 있으면 분리만(sleep 없음), 꺼져 있으면 켜기
+        self.assertIn('data-action="detach"', out["backupOn"])
+        self.assertIn('data-disk="Backup"', out["backupOn"])
+        self.assertNotIn('data-action="sleep"', out["backupOn"])
+        self.assertIn('data-action="on"', out["backupOff"])
+        self.assertIn('data-action="on"', out["backupStandby"])
+        self.assertIn('data-action="detach"', out["backupStandby"])
+        self.assertIn('data-disk-detach-cancel', out["backupDraining"])
+        self.assertNotIn('data-action="detach"', out["backupDraining"])
+        # MyPassport(HDD): 켜져 있으면 끄기·분리, 꺼져 있으면 켜기
+        self.assertIn('data-action="sleep"', out["mpOn"])
+        self.assertIn('data-action="detach"', out["mpOn"])
+        self.assertIn('data-action="on"', out["mpOff"])
+        # Data(SSD): 예전처럼 분리만
+        self.assertIn('data-action="detach"', out["dataOn"])
+        self.assertNotIn('data-action="sleep"', out["dataOn"])
+        # 백업 디스크 분리 확인 문구는 사진 업로드가 멈추지 않는다고 안내합니다
+        self.assertIn("사진 업로드는 멈추지 않습니다", out["qBackup"])
+        self.assertIn("사진 업로드도 멈춥니다", out["qData"])
+        self.assertEqual(out["qOn"], "")
+        # 분리 요청은 디스크 이름 그대로 /api/disks 로 가고, 확인 문구는 diskQuestion 을 씁니다
+        self.assertIn("diskQuestion(action, target)", js)
+        self.assertNotIn("s.role === 'backup') return ''", js)
 
     def test_office_js_cloud_popup_shows_pc_external_backup(self):
         js = (WEB_DASHBOARD_DIR / "static" / "office.js").read_text(encoding="utf-8")
