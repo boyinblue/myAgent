@@ -86,6 +86,9 @@ class CouponRuleTest(unittest.TestCase):
         self.assertTrue(pst.coupon_text_match("상품명: 아메리카노 R 2잔\n교환처: 투썸플레이스", has_barcode=True))
         self.assertFalse(pst.coupon_text_match("영수증 합계 12,000원", has_barcode=True))
         self.assertFalse(pst.coupon_text_match("QR 코드", has_qr=True))
+        # 상품명이 있는 일반 예매 QR 화면도 쿠폰이 아닙니다
+        self.assertFalse(pst.coupon_text_match(
+            "예매번호, 예매자, 예약일시, 상품명, 이용 날짜, 좌석 정보, QR코드", has_qr=True))
 
 
 class VisualDetectionTest(unittest.TestCase):
