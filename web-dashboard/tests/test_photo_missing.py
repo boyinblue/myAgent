@@ -4,7 +4,7 @@
 
 - GET /api/photos/missing: 관리자 전용(비관리자·비로그인 403 admin_required),
   missing_files_count · orphan_photos_count · in_trash_count · items
-  (file_id·photo_id·rel_path·media_id·media·last_seen_at·orphan·in_trash) · limit/offset.
+  (file_id·photo_id·rel_path·media_id·media·last_seen_at·orphan·in_trash·size_bytes·taken_at·format·media_type) · limit/offset.
   활성 정리함(photo_trash: restored_at IS NULL AND purged_at IS NULL)에 있는 missing = 1 파일은
   정상 정리한 파일이라 목록·개수에서 제외하고 in_trash_count(제외한 수)로만 셉니다.
 - POST /api/photos/missing/purge: file_ids 지정/생략(전체) 정리. missing = 0 인 살아 있는 파일과
@@ -12,13 +12,17 @@
   살아 있는 사본이 남은 사진은 절대 건드리지 않습니다. 남은 파일이 없어진 사진은 photos 와
   딸린 정보(photo_ai·photo_flags·photo_tags·photo_links·photo_similar_pairs·photo_faces)까지
   한 트랜잭션에서 정리하고 캐시를 비웁니다.
-- dashboard.html 배선(사진 관리 페이지 · 관리자 블록 · JS 구문) 확인.
+- 서버 안전 가드(verify: true 또는 file_ids 지정): 매체 연결 fresh 확인 실패는 409 media_unmounted,
+  파일이 아직 있으면 409 file_present, 설정 밖 매체·매체 밖 경로·권한/I/O 오류는 409 verify_failed 로
+  아무것도 지우지 않고 거부합니다. 통과한 absent 대상만 정리합니다.
+- dashboard.html 배선(체크박스·전체 선택·선택 항목 정리·verify 전송·사진 관리 페이지 · 관리자 블록 · JS 구문) 확인.
 
 실행: cd web-dashboard && python3 -m unittest discover -s tests -v
 """
 
 import hashlib
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -26,6 +30,11 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+
+try:
+    import quickjs
+except Exception:  # pragma: no cover
+    quickjs = None
 
 WEB_DASHBOARD_DIR = Path(__file__).resolve().parents[1]
 TOOLS_DIR = WEB_DASHBOARD_DIR.parent / "tools"
@@ -42,16 +51,34 @@ TEMPLATE = (WEB_DASHBOARD_DIR / "templates" / "dashboard.html").read_text(encodi
 ADMIN_ERROR = "관리자 로그인이 필요합니다. 로그인한 뒤 다시 시도해 주세요."
 
 
+def _fn(name):
+    m = re.search(rf"(?:async\s+)?function\s+{name}\s*\(.*?\n  \}}", TEMPLATE, flags=re.S)
+    if m is None:
+        raise AssertionError(f"{name} 함수를 찾지 못했습니다")
+    return m.group(0)
+
+
 class PhotoMissingApiTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.db_path = Path(self.tmp.name) / "photo_index.db"
+        self.ssd_dir = Path(self.tmp.name) / "ssd"
+        self.hdd_dir = Path(self.tmp.name) / "hdd"
+        self.ssd_dir.mkdir()
+        self.hdd_dir.mkdir()
         conn = pix.connect(self.db_path)
         conn.execute("INSERT INTO media (id, name, fs_uuid, fs_type, label) VALUES (1, 'SSD', 'u1', 'ext4', 'SSD')")
         conn.execute("INSERT INTO media (id, name, fs_uuid, fs_type, label) VALUES (2, 'HDD', 'u2', 'ext4', 'HDD')")
+        conn.execute("INSERT INTO media (id, name, fs_uuid, fs_type, label) VALUES (3, 'NAS', 'u3', 'ext4', 'NAS')")
         conn.commit()
         conn.close()
+        self.media = [
+            {"name": "SSD", "path": str(self.ssd_dir), "allow_root_filesystem": True},
+            {"name": "HDD", "path": str(self.hdd_dir), "allow_root_filesystem": True},
+        ]
+        photos.forget_mounts()
+        self.addCleanup(photos.forget_mounts)
         self.client = dashboard_app.app.test_client()
         login_viewer(self.client)
         p = mock.patch.object(photos, "_db", side_effect=self._fresh_db)
@@ -64,7 +91,13 @@ class PhotoMissingApiTest(unittest.TestCase):
         conn.row_factory = sqlite3.Row
         pix.register_functions(conn)
         conn.create_function("shuffle_key", 2, pix.shuffle_key, deterministic=True)
-        return conn, {"media": [], "db_path": self.db_path}
+        return conn, {"media": self.media, "db_path": self.db_path}
+
+    def unmount_media(self, name):
+        for m in self.media:
+            if m["name"] == name:
+                m["path"] = str(Path(self.tmp.name) / f"{name}_unmounted")
+        photos.forget_mounts()
 
     def make_admin(self, on=True):
         with self.client.session_transaction() as sess:
@@ -88,8 +121,9 @@ class PhotoMissingApiTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"DASHBOARD_LOCAL_MODE": "1"}):
             return getattr(self.client, method)(path, environ_base={"REMOTE_ADDR": "127.0.0.1"}, **kw)
 
-    def add_photo(self, files, *, flags=False, tags=(), ai=False, links=(), faces=0, trash=False):
-        """files: [(media_id, rel_path, missing)] — 한 사진(같은 sha256)에 파일 행들을 붙입니다."""
+    def add_photo(self, files, *, flags=False, tags=(), ai=False, links=(), faces=0, trash=False, on_disk=()):
+        """files: [(media_id, rel_path, missing)] — 한 사진(같은 sha256)에 파일 행들을 붙입니다.
+        on_disk: 실제 파일을 만들 (media_id, rel_path) 목록."""
         self._n += 1
         sha = hashlib.sha256(f"missing-photo-{self._n}".encode()).hexdigest()
         conn = pix.connect(self.db_path)
@@ -128,6 +162,11 @@ class PhotoMissingApiTest(unittest.TestCase):
                     "INSERT INTO photo_faces (sha256, bbox_x, bbox_y, bbox_w, bbox_h, score, created_at, updated_at) "
                     "VALUES (?, 0.1, 0.1, 0.2, 0.2, 0.9, ?, ?)", (sha, now, now))
             conn.commit()
+            roots = {1: self.ssd_dir, 2: self.hdd_dir}
+            for media_id, rel in on_disk:
+                fp = roots[media_id] / rel
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_bytes(b"\xff\xd8\xff\xd9")
             return {"id": pid, "sha256": sha, "file_ids": file_ids}
         finally:
             conn.close()
@@ -180,7 +219,8 @@ class PhotoMissingApiTest(unittest.TestCase):
         self.assertEqual(len(data["items"]), 4)
         by_file = {it["file_id"]: it for it in data["items"]}
         for item in data["items"]:
-            for key in ("file_id", "photo_id", "rel_path", "media_id", "media", "last_seen_at", "orphan", "in_trash"):
+            for key in ("file_id", "photo_id", "rel_path", "media_id", "media", "last_seen_at", "orphan", "in_trash",
+                        "size_bytes", "taken_at", "format", "media_type"):
                 self.assertIn(key, item)
         a_item = by_file[a["file_ids"][0]]
         self.assertFalse(a_item["orphan"])
@@ -189,6 +229,10 @@ class PhotoMissingApiTest(unittest.TestCase):
         self.assertEqual(a_item["rel_path"], "2024/a/IMG_1.JPG")
         self.assertEqual(a_item["last_seen_at"], "2026-12-19T10:00:00")
         self.assertFalse(a_item["in_trash"])
+        self.assertEqual(a_item["size_bytes"], 1234)
+        self.assertEqual(a_item["taken_at"], "2026-12-18T09:00:00")
+        self.assertEqual(a_item["format"], "JPEG")
+        self.assertEqual(a_item["media_type"], "image")
         self.assertTrue(by_file[b["file_ids"][0]]["orphan"])
         self.assertTrue(by_file[d["file_ids"][0]]["orphan"])
         self.assertTrue(by_file[d["file_ids"][1]]["orphan"])
@@ -344,6 +388,117 @@ class PhotoMissingApiTest(unittest.TestCase):
         self.assertEqual((res["deleted_files"], res["deleted_photos"], res["skipped_in_trash"]), (1, 1, 0))
         self.assertEqual(self.scalar("SELECT COUNT(*) FROM photos WHERE id = ?", (t["id"],)), 0)
 
+    # ---- 6. 서버 안전 가드 (verify: true 또는 file_ids 지정) ----
+
+    def test_verify_rejects_file_present_all_or_nothing(self):
+        """verify=true 또는 file_ids 지정 시 디스크에 파일이 아직 있으면 409 file_present 로 거부하고
+        아무것도 지우지 않습니다 (한 요청 안의 다른 대상 파일 행도 그대로)."""
+        a = self.add_photo([(1, "2024/a/STILL.JPG", 1)], on_disk=[(1, "2024/a/STILL.JPG")])
+        b = self.add_photo([(1, "2024/b/GONE.JPG", 1)])
+        self.make_admin(True)
+        for body in ({"verify": True},
+                     {"file_ids": [a["file_ids"][0], b["file_ids"][0]], "verify": True},
+                     {"file_ids": [a["file_ids"][0]]}):
+            resp = self.call("post", "/api/photos/missing/purge", json=body)
+            self.assertEqual(resp.status_code, 409, f"{body!r} → {resp.get_data(as_text=True)[:300]}")
+            data = resp.get_json()
+            self.assertEqual(data.get("code"), "file_present")
+            self.assertEqual(data.get("present_file_ids"), [a["file_ids"][0]])
+        self.assertTrue((self.ssd_dir / "2024/a/STILL.JPG").is_file())
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM photo_files WHERE missing = 1"), 2)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM photos"), 2)
+
+    def test_verify_rejects_media_unmounted_all_or_nothing(self):
+        a = self.add_photo([(1, "2024/a/SSD.JPG", 1)])
+        b = self.add_photo([(2, "2024/b/HDD.JPG", 1)])
+        self.make_admin(True)
+        self.unmount_media("SSD")
+        for body in ({"verify": True},
+                     {"file_ids": [a["file_ids"][0], b["file_ids"][0]], "verify": True}):
+            resp = self.call("post", "/api/photos/missing/purge", json=body)
+            self.assertEqual(resp.status_code, 409, f"{body!r} → {resp.get_data(as_text=True)[:300]}")
+            data = resp.get_json()
+            self.assertEqual(data.get("code"), "media_unmounted")
+            self.assertEqual(data.get("unmounted_file_ids"), [a["file_ids"][0]])
+        # 연결된 HDD 쪽 대상도 함께 지우지 않습니다 (검증 통과 전 거부)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM photo_files WHERE missing = 1"), 2)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM photos"), 2)
+
+    def test_verify_failed_for_unknown_media_outside_path_and_oserror(self):
+        nas = self.add_photo([(3, "2024/a/NAS.JPG", 1)])            # config.media 에 없는 매체
+        escape = self.add_photo([(1, "../escape.JPG", 1)])          # 매체 루트 밖 경로
+        noperm = self.add_photo([(1, "2024/a/NOPERM.JPG", 1)])
+        self.make_admin(True)
+        resp = self.call("post", "/api/photos/missing/purge", json={"file_ids": [nas["file_ids"][0]]})
+        self.assertEqual(resp.status_code, 409, resp.get_data(as_text=True)[:300])
+        self.assertEqual((resp.get_json() or {}).get("code"), "verify_failed")
+        self.assertEqual(resp.get_json().get("unverified_file_ids"), [nas["file_ids"][0]])
+        resp = self.call("post", "/api/photos/missing/purge", json={"file_ids": [escape["file_ids"][0]]})
+        self.assertEqual(resp.status_code, 409, resp.get_data(as_text=True)[:300])
+        self.assertEqual((resp.get_json() or {}).get("code"), "verify_failed")
+        self.assertEqual(resp.get_json().get("unverified_file_ids"), [escape["file_ids"][0]])
+        target = (self.ssd_dir / "2024/a/NOPERM.JPG").resolve()
+        orig_stat = Path.stat
+
+        def fake_stat(self_path, *args, **kwargs):
+            if str(self_path) == str(target):
+                raise PermissionError(13, "Permission denied")
+            return orig_stat(self_path, *args, **kwargs)
+
+        with mock.patch.object(Path, "stat", fake_stat):
+            resp = self.call("post", "/api/photos/missing/purge", json={"verify": True})
+        self.assertEqual(resp.status_code, 409, resp.get_data(as_text=True)[:300])
+        self.assertEqual((resp.get_json() or {}).get("code"), "verify_failed")
+        unverified = resp.get_json().get("unverified_file_ids") or []
+        self.assertIn(noperm["file_ids"][0], unverified)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM photo_files WHERE missing = 1"), 3)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM photos"), 3)
+
+    def test_verify_selected_partial_purge_keeps_remaining(self):
+        """선택한 항목만 verify 통과 후 지우고, 선택하지 않은 사라진 파일은 그대로 남습니다."""
+        a = self.add_photo([(1, "2024/a/ONE.JPG", 1)])
+        b = self.add_photo([(1, "2024/b/TWO.JPG", 1)])
+        c = self.add_photo([(1, "2024/c/THREE.JPG", 1)])
+        self.make_admin(True)
+        resp = self.call("post", "/api/photos/missing/purge",
+                         json={"file_ids": [a["file_ids"][0], b["file_ids"][0]], "verify": True})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:300])
+        data = resp.get_json()
+        self.assertTrue(data["verified_absent"])
+        self.assertEqual((data["deleted_files"], data["deleted_photos"], data["remaining_missing_files"],
+                          data["remaining_orphan_photos"]), (2, 2, 1, 1))
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM photos WHERE id = ?", (a["id"],)), 0)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM photos WHERE id = ?", (b["id"],)), 0)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM photos WHERE id = ?", (c["id"],)), 1)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM photo_files WHERE id = ?", (c["file_ids"][0],)), 1)
+        # 남은 c 를 verify 전체 정리로 마저 지웁니다
+        resp = self.call("post", "/api/photos/missing/purge", json={"verify": True})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:300])
+        data = resp.get_json()
+        self.assertEqual((data["deleted_files"], data["deleted_photos"], data["remaining_missing_files"]),
+                         (1, 1, 0))
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM photos"), 0)
+
+    def test_verify_never_touches_missing_zero_or_active_trash(self):
+        """살아 있는 파일(missing=0, 디스크에 실제 존재)과 활성 정리함 행은 verify 정리에서도 건드리지 않습니다."""
+        live = self.add_photo([(1, "2024/a/LIVE.JPG", 0)], on_disk=[(1, "2024/a/LIVE.JPG")])
+        trash = self.add_photo([(1, "2024/t/TRASH.JPG", 1)], trash=True)
+        gone = self.add_photo([(1, "2024/g/GONE.JPG", 1)])
+        self.make_admin(True)
+        resp = self.call("post", "/api/photos/missing/purge",
+                         json={"file_ids": [live["file_ids"][0], trash["file_ids"][0], gone["file_ids"][0]],
+                               "verify": True})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:300])
+        data = resp.get_json()
+        self.assertTrue(data["verified_absent"])
+        self.assertEqual((data["deleted_files"], data["deleted_photos"], data["skipped_in_trash"]), (1, 1, 1))
+        self.assertEqual(self.scalar("SELECT missing FROM photo_files WHERE id = ?", (live["file_ids"][0],)), 0)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM photo_files WHERE id = ?", (trash["file_ids"][0],)), 1)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM photos WHERE id = ?", (live["id"],)), 1)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM photos WHERE id = ?", (trash["id"],)), 1)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM photos WHERE id = ?", (gone["id"],)), 0)
+        self.assertTrue((self.ssd_dir / "2024/a/LIVE.JPG").is_file())
+
 
 class PhotoMissingTemplateTest(unittest.TestCase):
     """dashboard.html 배선 확인 (사진 관리 페이지 · 관리자 전용 블록 안)."""
@@ -378,13 +533,84 @@ class PhotoMissingTemplateTest(unittest.TestCase):
         for needle in ("let photoMissing =", "function resetPhotoMissing()",
                        "async function loadPhotoMissing(force = false, more = false)",
                        "function renderPhotoMissing()", "function openPhotoMissingBox()",
-                       "async function purgeMissingFiles(fileId = null)",
+                       "async function purgeMissingFiles(mode = null)",
                        "fetch(`/api/photos/missing?${p}`", "fetch('/api/photos/missing/purge'",
                        "if (!photoState.admin)", "사라진 파일이 없습니다 ✓", "단독 원본", "다른 사본 있음",
                        "휴지통에 있음", "if (!confirm(msg)) return;",
                        "사라진 파일 ${count.toLocaleString()}건의 DB 행을 정리할까요?",
                        "loadPhotoMissing();", "loadPhotoMissing(true);", "resetPhotoMissing();"):
             self.assertIn(needle, TEMPLATE, f"템플릿에 {needle!r} 가 없습니다")
+
+    def test_checkbox_select_all_and_verify_wiring(self):
+        html = TEMPLATE
+        start = html.index('id="photoMissingBox"')
+        box_html = html[start:html.index('<!-- 🏷 폴더 키워드', start)]
+        for needle in ('id="photoMissingCheckAll"', 'id="photoMissingSelCount"', '전체 선택',
+                       'id="photoMissingPurgeSelected"', "purgeMissingFiles('selected')",
+                       '선택 항목 DB 정리', 'id="photoMissingPurgeAll"'):
+            self.assertIn(needle, box_html, f"사라진 파일 카드에 {needle!r} 가 없습니다")
+        for needle in ("selected: new Set()", "photoMissing.selected", "indeterminate",
+                       "function updatePhotoMissingSelectionUi()", "function togglePhotoMissingItem(el)",
+                       "function togglePhotoMissingCheckAll(checked)",
+                       'class="photo-missing-check"', 'data-file-id="${fileId}"',
+                       'class="photo-missing-meta"', "photoMissingSize(it.size_bytes)",
+                       "String(it.taken_at).slice(0, 10)",
+                       "async function purgeMissingFiles(mode = null)",
+                       "const selectedMode = mode === 'selected';",
+                       "선택한 사라진 파일 ${count.toLocaleString()}건의 DB 행을 정리할까요?",
+                       "단독 원본 ${orphanSelected.toLocaleString()}건은 사진의 DB 정보",
+                       "원본 파일은 디스크에서 지우지 않고 DB 행만 정리합니다",
+                       "async function photoDbPurgeRequest(endpoint, ids, useAdminSend, verify = false)",
+                       "if (verify) request.body = JSON.stringify({ file_ids: ids, verify: true });",
+                       "!!opts.verify", "verify: true",
+                       "{ total: totalFiles, keepProgress: true, verify: true }",
+                       "photoMissing.selected.delete(Number(id))"):
+            self.assertIn(needle, TEMPLATE, f"템플릿에 {needle!r} 가 없습니다")
+
+    @unittest.skipUnless(quickjs is not None, "quickjs 없음")
+    def test_js_selection_state_and_check_all_indeterminate(self):
+        ctx = quickjs.Context()
+        ctx.eval("""
+          var els = {
+            photoMissingCheckAll: { checked: false, indeterminate: false, disabled: true },
+            photoMissingSelCount: { textContent: '' },
+            photoMissingPurgeSelected: { disabled: true }
+          };
+          var checkboxEls = [];
+          var document = {
+            getElementById: function (id) { return els[id] || null; },
+            querySelectorAll: function () { return checkboxEls; }
+          };
+          var photoMissing = { loaded: true, loading: false, items: [
+            {file_id: 11, orphan: true}, {file_id: 12, orphan: false}, {file_id: 13, orphan: false}
+          ], total: 3, orphan: 1, inTrash: 0, limit: 100, selected: new Set() };
+        """)
+        for name in ("updatePhotoMissingSelectionUi", "togglePhotoMissingItem", "togglePhotoMissingCheckAll"):
+            ctx.eval(_fn(name))
+        ctx.eval("updatePhotoMissingSelectionUi()")
+        self.assertEqual(ctx.eval("els.photoMissingSelCount.textContent"), "선택 0건")
+        self.assertTrue(ctx.eval("els.photoMissingPurgeSelected.disabled"))
+        self.assertFalse(ctx.eval("els.photoMissingCheckAll.checked"))
+        self.assertFalse(ctx.eval("els.photoMissingCheckAll.indeterminate"))
+        # 하나 선택 → 부분 선택 indeterminate · 선택 N건 · 버튼 활성
+        ctx.eval("togglePhotoMissingItem({checked: true, dataset: {fileId: '11'}})")
+        self.assertEqual(ctx.eval("els.photoMissingSelCount.textContent"), "선택 1건")
+        self.assertFalse(ctx.eval("els.photoMissingPurgeSelected.disabled"))
+        self.assertTrue(ctx.eval("els.photoMissingCheckAll.indeterminate"))
+        self.assertFalse(ctx.eval("els.photoMissingCheckAll.checked"))
+        # 전체 선택 → checked · indeterminate 해제 · 선택 3건
+        ctx.eval("togglePhotoMissingCheckAll(true)")
+        self.assertEqual(ctx.eval("els.photoMissingSelCount.textContent"), "선택 3건")
+        self.assertTrue(ctx.eval("els.photoMissingCheckAll.checked"))
+        self.assertFalse(ctx.eval("els.photoMissingCheckAll.indeterminate"))
+        # 하나 해제 → 다시 indeterminate
+        ctx.eval("togglePhotoMissingItem({checked: false, dataset: {fileId: '12'}})")
+        self.assertEqual(ctx.eval("els.photoMissingSelCount.textContent"), "선택 2건")
+        self.assertTrue(ctx.eval("els.photoMissingCheckAll.indeterminate"))
+        # 전체 선택 해제 → 0건 · 버튼 비활성
+        ctx.eval("togglePhotoMissingCheckAll(false)")
+        self.assertEqual(ctx.eval("els.photoMissingSelCount.textContent"), "선택 0건")
+        self.assertTrue(ctx.eval("els.photoMissingPurgeSelected.disabled"))
 
     def test_main_script_passes_esprima(self):
         import esprima

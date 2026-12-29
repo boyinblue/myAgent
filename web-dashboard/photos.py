@@ -4690,17 +4690,23 @@ def api_photo_missing():
         rows = conn.execute(
             f"""SELECT f.id AS file_id, f.photo_id, f.rel_path, f.media_id, m.name AS media,
                       f.last_seen_at,
+                      COALESCE(f.size_bytes, p.size_bytes) AS size_bytes,
+                      p.taken_at AS taken_at, p.format AS format,
+                      COALESCE(p.media_type, 'image') AS media_type,
                       NOT EXISTS (SELECT 1 FROM photo_files fl WHERE fl.photo_id = f.photo_id
                                   AND fl.missing = 0) AS orphan,
                       {IN_ACTIVE_TRASH_SQL} AS in_trash
                FROM photo_files f LEFT JOIN media m ON m.id = f.media_id
+               LEFT JOIN photos p ON p.id = f.photo_id
                WHERE f.missing = 1 AND {NOT_IN_ACTIVE_TRASH_SQL}
                ORDER BY orphan DESC, COALESCE(f.last_seen_at, '') DESC, f.id DESC
                LIMIT ? OFFSET ?""", (limit, offset)).fetchall()
         items = [{"file_id": r["file_id"], "photo_id": r["photo_id"], "rel_path": r["rel_path"],
                   "media_id": r["media_id"], "media": r["media"] or "",
                   "last_seen_at": r["last_seen_at"], "orphan": bool(r["orphan"]),
-                  "in_trash": bool(r["in_trash"])} for r in rows]
+                  "in_trash": bool(r["in_trash"]),
+                  "size_bytes": r["size_bytes"], "taken_at": r["taken_at"],
+                  "format": r["format"], "media_type": r["media_type"] or "image"} for r in rows]
         return jsonify({"ok": True, "success": True, "missing_files_count": missing_files_count,
                         "orphan_photos_count": orphan_photos_count, "in_trash_count": in_trash_count,
                         "items": items, "limit": limit, "offset": offset})
@@ -4713,9 +4719,16 @@ def api_photo_missing():
 @bp.route("/api/photos/missing/purge", methods=["POST"])
 def api_photo_missing_purge():
     """🗑 사라진 파일(missing = 1) DB 정리 (관리자 전용).
-    body(선택): {file_ids?: [int]} — 없거나 비면 활성 정리함(photo_trash)에 없는 missing = 1 인 모든 행을 정리합니다.
+    body(선택): {file_ids?: [int], verify?: bool} — file_ids 가 없거나 비면 활성 정리함(photo_trash)에 없는
+    missing = 1 인 모든 행을 정리합니다.
     missing = 0 인 살아 있는 파일 행과 활성 정리함(photo_trash)에 있어 되돌릴 수 있는 파일 행은 절대 지우지 않습니다
     (건너뛴 정리함 파일 수는 skipped_in_trash 로 돌려줍니다).
+    verify=true 이거나 file_ids 가 주어지면 서버 안전 가드를 먼저 통과해야 합니다:
+      · 매체 연결을 새로 확인(_media_connected_map fresh) — 하나라도 끊겨 있으면 아무것도 삭제하지 않고
+        409 media_unmounted
+      · 각 대상 파일에 _media_root + _file_absent_on_disk stat 재확인 — 파일이 아직 있으면 409 file_present,
+        매체 밖 경로·설정 밖 매체·권한/I/O 오류·루트 없음은 409 verify_failed
+      · 디스크에 정말 없는(absent) 대상만 DB 행을 정리합니다.
     남은 파일 행이 하나도 없어진 사진(photos)은 딸린 정보(photo_ai·photo_flags·photo_tags·photo_links·
     photo_similar_pairs·photo_faces)까지 한 트랜잭션에서 함께 정리합니다 (디스크 원본은 건드리지 않음)."""
     denied = _require_admin()
@@ -4730,7 +4743,10 @@ def api_photo_missing_purge():
         file_ids = _missing_purge_ids(body)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
-    conn, _ = _db()
+    verify_raw = body.get("verify")
+    verify = (verify_raw is True or verify_raw == 1
+              or (isinstance(verify_raw, str) and verify_raw.strip().lower() in ("1", "true", "yes")))
+    conn, cfg = _db()
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
     try:
@@ -4751,6 +4767,43 @@ def api_photo_missing_purge():
                 skipped_in_trash += conn.execute(
                     f"SELECT COUNT(*) FROM photo_files f WHERE f.missing = 1 AND {IN_ACTIVE_TRASH_SQL} AND f.id IN ({marks})",
                     chunk).fetchone()[0]
+        # 서버 안전 가드 — verify=true 이거나 file_ids 를 지정해 정리할 때, 매체 연결과 디스크 부재를 fresh 확인합니다
+        guarded = bool(target_ids) and (verify or file_ids is not None)
+        if guarded:
+            rows = []
+            for chunk in _chunks(target_ids):
+                rows += conn.execute(
+                    f"""SELECT f.id, f.rel_path, f.media_id, m.name AS media
+                        FROM photo_files f LEFT JOIN media m ON m.id = f.media_id
+                        WHERE f.id IN ({','.join('?' * len(chunk))})""", chunk).fetchall()
+            media_names = sorted({r["media"] for r in rows if r["media"]})
+            media_ok = _media_connected_map(cfg, media_names, fresh=True) if cfg is not None else {}
+            unmounted_ids = [r["id"] for r in rows if not media_ok.get(r["media"], True)]
+            if unmounted_ids:
+                return jsonify({"error": "매체가 연결되어 있지 않아 DB에서 삭제하지 않았습니다. 매체를 다시 연결한 뒤 다시 시도해 주세요.",
+                                "code": "media_unmounted", "unmounted_file_ids": unmounted_ids}), 409
+            cfg_map = _media_config_map(cfg) if cfg is not None else {}
+            present_ids, unverified_ids = [], []
+            for r in rows:
+                name = r["media"]
+                if not name or name not in cfg_map:
+                    unverified_ids.append(r["id"])
+                    continue
+                root = _media_root(cfg, {"name": name})   # 바로 위 fresh 확인이 채운 캐시를 씁니다
+                if root is None:
+                    unverified_ids.append(r["id"])
+                    continue
+                state = _file_absent_on_disk(root, r["rel_path"])
+                if state == "present":
+                    present_ids.append(r["id"])
+                elif state != "absent":
+                    unverified_ids.append(r["id"])
+            if present_ids:
+                return jsonify({"error": "원본 파일이 아직 존재해 DB에서 삭제하지 않았습니다. 일반 삭제를 이용해 주세요.",
+                                "code": "file_present", "present_file_ids": present_ids}), 409
+            if unverified_ids:
+                return jsonify({"error": "파일이 정말 없는지 확인하지 못해 DB에서 삭제하지 않았습니다 (권한·경로·매체 설정 확인 필요).",
+                                "code": "verify_failed", "unverified_file_ids": unverified_ids}), 409
         # 정리 대상 파일이 속한 사진(중 이번 정리로 사진 자체가 사라질 수 있는 것)을 미리 모읍니다
         candidate_pids = set()
         for chunk in _chunks(target_ids):
@@ -4784,6 +4837,7 @@ def api_photo_missing_purge():
     return jsonify({"ok": True, "success": True, "deleted_files": res["deleted_files"],
                     "deleted_photos": res["deleted_photos"], "deleted_extras": res["deleted_extras"],
                     "deleted_photo_ids": deleted_photo_ids, "skipped_in_trash": skipped_in_trash,
+                    "verified_absent": bool(guarded),
                     "remaining_missing_files": remaining_missing,
                     "remaining_orphan_photos": remaining_orphan})
 

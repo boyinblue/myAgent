@@ -57,11 +57,22 @@ class PhotoDisconnectedAndViewerFacesTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.db_path = Path(self.tmp.name) / "photo_index.db"
+        self.ssd_dir = Path(self.tmp.name) / "ssd"
+        self.hdd_dir = Path(self.tmp.name) / "hdd"
+        self.ssd_dir.mkdir()
+        self.hdd_dir.mkdir()
         conn = pix.connect(self.db_path)
         conn.execute("INSERT INTO media (id, name, fs_uuid, fs_type, label) VALUES (1, 'SSD', 'u1', 'ext4', 'SSD')")
         conn.execute("INSERT INTO media (id, name, fs_uuid, fs_type, label) VALUES (2, 'HDD', 'u2', 'ext4', 'HDD')")
         conn.commit()
         conn.close()
+        # /api/photos/missing/purge 의 서버 안전 가드(매체 연결 · 디스크 부재 확인)를 위해 매체 경로를 설정합니다
+        self.media = [
+            {"name": "SSD", "path": str(self.ssd_dir), "allow_root_filesystem": True},
+            {"name": "HDD", "path": str(self.hdd_dir), "allow_root_filesystem": True},
+        ]
+        photos.forget_mounts()
+        self.addCleanup(photos.forget_mounts)
         self.client = dashboard_app.app.test_client()
         login_viewer(self.client)
         p = mock.patch.object(photos, "_db", side_effect=self._fresh_db)
@@ -74,7 +85,7 @@ class PhotoDisconnectedAndViewerFacesTest(unittest.TestCase):
         conn.row_factory = sqlite3.Row
         pix.register_functions(conn)
         conn.create_function("shuffle_key", 2, pix.shuffle_key, deterministic=True)
-        return conn, {"media": [], "db_path": self.db_path}
+        return conn, {"media": self.media, "db_path": self.db_path}
 
     def make_admin(self, on=True):
         with self.client.session_transaction() as sess:
@@ -131,6 +142,17 @@ class PhotoDisconnectedAndViewerFacesTest(unittest.TestCase):
                     (sha, bx, by, bw, bh, score, person_id, cluster_id, ignored, now, now))
                 face_ids.append(cur.lastrowid)
             conn.commit()
+            # 살아 있는 파일(missing=0)은 매체 경로에 실제로 존재하는 것으로 맞춥니다 (매체 설정 후 상세의 exists/connected 판정)
+            roots = {1: self.ssd_dir, 2: self.hdd_dir}
+            for media_id, rel, missing in files:
+                if missing:
+                    continue
+                root = roots.get(media_id)
+                if root is None:
+                    continue
+                fp = root / rel
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_bytes(b"\xff\xd8\xff\xd9")
             return {"id": int(pid), "sha256": sha, "file_ids": file_ids, "face_ids": face_ids}
         finally:
             conn.close()

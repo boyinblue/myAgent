@@ -847,6 +847,11 @@
     .photo-missing-bar button { font-size: 12px; padding: 4px 10px; background: var(--surface); color: var(--text); border: 1px solid var(--border-subtle); border-radius: var(--radius-btn); cursor: pointer; }
     .photo-missing-bar button.photo-missing-purge { background: var(--warning-solid); color: #fff; border-color: #b45309; font-weight: 600; }
     .photo-missing-bar button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .photo-missing-checkall { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--text); cursor: pointer; user-select: none; white-space: nowrap; }
+    .photo-missing-checkall input { margin: 0; cursor: pointer; }
+    .photo-missing-checkall:has(input:disabled) { opacity: 0.5; cursor: not-allowed; }
+    .photo-missing-selcount { font-size: 12px; color: var(--text-muted); white-space: nowrap; }
+    .photo-missing-check { flex: none; margin: 0; cursor: pointer; }
     .photo-missing-count { border-radius: 999px; padding: 1px 8px; font-size: 11px; font-weight: 600; background: var(--bg-inset); color: var(--text-muted); }
     .photo-missing-count.has-missing { background: var(--warning-soft); color: var(--warning-text); }
     .photo-missing-note { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 10px; padding: 7px 10px; border: 1px solid var(--warning-border); border-radius: var(--radius-card); background: var(--warning-soft); color: var(--warning-text); font-size: 12px; }
@@ -855,6 +860,7 @@
     .photo-missing-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 8px; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--surface); font-size: 12px; }
     .photo-missing-row:hover { background: var(--surface-muted); }
     .photo-missing-path { flex: 1 1 200px; min-width: 0; word-break: break-all; color: var(--text); }
+    .photo-missing-meta { flex: none; color: var(--text-muted); font-size: 11px; white-space: nowrap; }
     .photo-missing-when { flex: none; color: var(--text-muted); font-size: 11px; white-space: nowrap; }
     .photo-missing-badge { flex: none; border-radius: 999px; padding: 1px 8px; font-size: 11px; font-weight: 600; white-space: nowrap; }
     .photo-missing-badge.orphan { background: var(--danger-soft); color: var(--danger); }
@@ -5210,6 +5216,9 @@
                     <p class="photo-missing-hint">Data 디스크를 잠깐 뺀 상태라면 정리하지 마시고 다시 연결 후 스캔해 주세요. 다른 사본이 없는 항목(<b>단독 원본</b>)만 DB 사진 정보까지 함께 정리됩니다. 원본 파일은 디스크에서 지우지 않고 <b>DB 행만</b> 정리합니다.</p>
                     <div class="photo-missing-bar">
                       <button type="button" onclick="loadPhotoMissing(true)">🔄 새로고침</button>
+                      <label class="photo-missing-checkall" title="표시된 항목 전체 선택"><input type="checkbox" id="photoMissingCheckAll" onchange="togglePhotoMissingCheckAll(this.checked)" disabled> 전체 선택</label>
+                      <span class="photo-missing-selcount" id="photoMissingSelCount">선택 0건</span>
+                      <button type="button" class="photo-missing-purge" id="photoMissingPurgeSelected" onclick="purgeMissingFiles('selected')" disabled>🗑 선택 항목 DB 정리</button>
                       <button type="button" class="photo-missing-purge" id="photoMissingPurgeAll" onclick="purgeMissingFiles()" disabled>🧹 사라진 파일 DB 정리</button>
                       <span class="photo-auto-status" id="photoMissingStatus"></span>
                     </div>
@@ -20534,11 +20543,12 @@
     }, 4000);
   }
 
-  async function photoDbPurgeRequest(endpoint, ids, useAdminSend) {
+  async function photoDbPurgeRequest(endpoint, ids, useAdminSend, verify = false) {
     const request = {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ file_ids: ids }),
     };
+    if (verify) request.body = JSON.stringify({ file_ids: ids, verify: true });
     if (useAdminSend) {
       const { resp, data } = await adminSend(endpoint, request,
         '사진 DB를 정리하려면 관리자 로그인이 필요합니다.');
@@ -20572,7 +20582,7 @@
         const beforePct = total > 0 ? Math.round(processed / total * 100) : 0;
         photoDbProgressUpdate(processed, total,
           `DB 잠금 대기 중… (${processed.toLocaleString()} / ${total.toLocaleString()}, ${beforePct}%)`);
-        const data = await photoDbPurgeRequest(endpoint, chunk, !!opts.useAdminSend);
+        const data = await photoDbPurgeRequest(endpoint, chunk, !!opts.useAdminSend, !!opts.verify);
         last = data;
         deletedFiles += Number(data.deleted_files || 0);
         deletedPhotos += Number(data.deleted_photos || 0);
@@ -20627,10 +20637,10 @@
   // ---------------- 🗑 사라진 파일 (원본 없음 · missing = 1) 현황 · DB 정리 (사진 관리 페이지 · 관리자) ----------------
   // 스캔에서 보이지 않아 missing = 1 로 남은 파일과, 남은 사본이 없어 고아가 된 사진을 보여 주고
   // 관리자가 확인한 뒤 DB 행만 정리합니다 (디스크의 원본 파일은 건드리지 않음 · 관리자 전용).
-  let photoMissing = { loaded: false, loading: false, items: [], total: 0, orphan: 0, inTrash: 0, limit: 100 };
+  let photoMissing = { loaded: false, loading: false, items: [], total: 0, orphan: 0, inTrash: 0, limit: 100, selected: new Set() };
 
   function resetPhotoMissing() {
-    photoMissing = { loaded: false, loading: false, items: [], total: 0, orphan: 0, inTrash: 0, limit: 100 };
+    photoMissing = { loaded: false, loading: false, items: [], total: 0, orphan: 0, inTrash: 0, limit: 100, selected: new Set() };
     const list = document.getElementById('photoMissingList');
     if (list) list.innerHTML = '<p class="photo-auto-empty">불러오는 중…</p>';
     const countEl = document.getElementById('photoMissingCount');
@@ -20639,6 +20649,55 @@
     if (note) note.style.display = 'none';
     const purgeBtn = document.getElementById('photoMissingPurgeAll');
     if (purgeBtn) purgeBtn.disabled = true;
+    updatePhotoMissingSelectionUi();
+  }
+
+  function photoMissingSize(n) {
+    const b = Number(n || 0);
+    if (!b) return '';
+    if (b >= 1e9) return `${(b / 1e9).toFixed(1)}GB`;
+    if (b >= 1e6) return `${(b / 1e6).toFixed(1)}MB`;
+    return `${Math.max(1, Math.round(b / 1024))}KB`;
+  }
+
+  // 체크박스 선택 상태(photoMissing.selected)를 전체 선택·선택 N건·선택 정리 버튼에 반영합니다
+  function updatePhotoMissingSelectionUi() {
+    const loadedIds = (photoMissing.items || []).map((it) => Number(it.file_id)).filter((n) => n > 0);
+    const loadedSet = new Set(loadedIds);
+    for (const id of [...photoMissing.selected]) {   // 목록에 없는(정리된) 항목은 선택에서 뺍니다
+      if (!loadedSet.has(Number(id))) photoMissing.selected.delete(id);
+    }
+    const selCount = photoMissing.selected.size;
+    const checkAll = document.getElementById('photoMissingCheckAll');
+    if (checkAll) {
+      const selectedLoaded = loadedIds.filter((id) => photoMissing.selected.has(id)).length;
+      checkAll.disabled = loadedIds.length === 0 || photoMissing.loading;
+      checkAll.checked = loadedIds.length > 0 && selectedLoaded === loadedIds.length;
+      checkAll.indeterminate = selectedLoaded > 0 && selectedLoaded < loadedIds.length;
+    }
+    const selCountEl = document.getElementById('photoMissingSelCount');
+    if (selCountEl) selCountEl.textContent = `선택 ${selCount.toLocaleString()}건`;
+    const selBtn = document.getElementById('photoMissingPurgeSelected');
+    if (selBtn) selBtn.disabled = selCount === 0 || photoMissing.loading;
+  }
+
+  function togglePhotoMissingItem(el) {
+    const id = Number(el && el.dataset ? el.dataset.fileId : 0);
+    if (!id) return;
+    if (el.checked) photoMissing.selected.add(id);
+    else photoMissing.selected.delete(id);
+    updatePhotoMissingSelectionUi();
+  }
+
+  function togglePhotoMissingCheckAll(checked) {
+    for (const it of photoMissing.items) {
+      const id = Number(it.file_id);
+      if (!id) continue;
+      if (checked) photoMissing.selected.add(id);
+      else photoMissing.selected.delete(id);
+    }
+    document.querySelectorAll('#photoMissingList .photo-missing-check').forEach((cb) => { cb.checked = !!checked; });
+    updatePhotoMissingSelectionUi();
   }
 
   function photoMissingTime(iso) {
@@ -20664,6 +20723,7 @@
     const purgeBtn = document.getElementById('photoMissingPurgeAll');
     if (purgeBtn) purgeBtn.disabled = true;
     if (status) status.textContent = '불러오는 중…';
+    updatePhotoMissingSelectionUi();
     try {
       const offset = more ? photoMissing.items.length : 0;
       const p = new URLSearchParams({ limit: String(photoMissing.limit), offset: String(offset) });
@@ -20674,12 +20734,14 @@
       photoMissing = { loaded: true, loading: false,
         items: more ? photoMissing.items.concat(items) : items,
         total: data.missing_files_count || 0, orphan: data.orphan_photos_count || 0,
-        inTrash: data.in_trash_count || 0, limit: data.limit || photoMissing.limit };
+        inTrash: data.in_trash_count || 0, limit: data.limit || photoMissing.limit,
+        selected: photoMissing.selected instanceof Set ? photoMissing.selected : new Set() };
       renderPhotoMissing();
     } catch (error) {
       photoMissing.loading = false;
       if (status) status.textContent = '';
       list.innerHTML = `<p class="photo-auto-empty">${escapeHtml('불러오지 못했습니다: ' + (error && error.message ? error.message : error))}</p>`;
+      updatePhotoMissingSelectionUi();
     }
   }
 
@@ -20707,12 +20769,13 @@
           (photoMissing.orphan ? ` · 단독 원본 ${photoMissing.orphan.toLocaleString()}건` : '') +
           (photoMissing.inTrash ? ` · 정리함(휴지통)에 있어 제외 ${photoMissing.inTrash.toLocaleString()}건` : '') : '';
     }
-    if (!photoMissing.loaded) { list.innerHTML = '<p class="photo-auto-empty">불러오는 중…</p>'; return; }
+    if (!photoMissing.loaded) { list.innerHTML = '<p class="photo-auto-empty">불러오는 중…</p>'; updatePhotoMissingSelectionUi(); return; }
     if (!total) {
       const excluded = photoMissing.inTrash
         ? `<p class="photo-auto-empty">🗑 정리함(휴지통)에 있는 파일 ${photoMissing.inTrash.toLocaleString()}건은 제외했습니다 — 정상 정리한 파일은 🛠 사진 관리 → 🗑 휴지통에서 되돌릴 수 있습니다.</p>`
         : '';
       list.innerHTML = `<p class="photo-missing-empty">사라진 파일이 없습니다 ✓</p>${excluded}`;
+      updatePhotoMissingSelectionUi();
       return;
     }
     const rows = photoMissing.items.map((it) => {
@@ -20723,16 +20786,27 @@
         ? '<span class="photo-missing-badge trash" title="휴지통(.photo_trash)에 있어 🗑 휴지통에서 되돌릴 수 있습니다">휴지통에 있음</span>'
         : '';
       const path = `${it.media ? it.media + ':' : ''}${it.rel_path || ''}`;
+      const fileId = Number(it.file_id);
+      const checked = photoMissing.selected.has(fileId) ? ' checked' : '';
+      const metaParts = [];
+      if (it.size_bytes) metaParts.push(photoMissingSize(it.size_bytes));
+      if (it.taken_at) metaParts.push(String(it.taken_at).slice(0, 10));
+      const metaTitle = `파일 크기 · 촬영일${it.format ? ' · ' + it.format : ''}${it.media_type === 'video' ? ' · 동영상' : ''}`;
+      const meta = metaParts.length
+        ? `<span class="photo-missing-meta" title="${escapeHtml(metaTitle)}">${escapeHtml(metaParts.join(' · '))}</span>` : '';
       return `<div class="photo-missing-row">
+        <input type="checkbox" class="photo-missing-check" data-file-id="${fileId}"${checked} onchange="togglePhotoMissingItem(this)" title="정리할 항목 선택">
         ${badge}${trashBadge}
         <span class="photo-missing-path" title="${escapeHtml(path)}">${escapeHtml(path)}</span>
+        ${meta}
         <span class="photo-missing-when" title="마지막으로 본 시각 · ${escapeHtml(it.last_seen_at || '')}">${escapeHtml(photoMissingTime(it.last_seen_at))}</span>
-        <button type="button" class="photo-missing-one" onclick="purgeMissingFiles(${Number(it.file_id)})" title="이 항목의 DB 행만 정리">정리</button>
+        <button type="button" class="photo-missing-one" onclick="purgeMissingFiles(${fileId})" title="이 항목의 DB 행만 정리">정리</button>
       </div>`;
     }).join('');
     const more = photoMissing.items.length < total
       ? `<div class="photo-missing-more"><button type="button" onclick="loadPhotoMissing(false, true)">더 보기 (${(total - photoMissing.items.length).toLocaleString()}건 남음)</button></div>` : '';
     list.innerHTML = rows + more;
+    updatePhotoMissingSelectionUi();
   }
 
   function openPhotoMissingBox() {
@@ -20760,37 +20834,60 @@
     window.scrollTo(0, 0);
   }
 
-  async function purgeMissingFiles(fileId = null) {
+  async function purgeMissingFiles(mode = null) {
     if (!photoState.admin) return;
-    const single = fileId != null;
-    const target = single ? photoMissing.items.find((it) => Number(it.file_id) === Number(fileId)) : null;
+    const single = typeof mode === 'number';
+    const selectedMode = mode === 'selected';
+    const target = single ? photoMissing.items.find((it) => Number(it.file_id) === Number(mode)) : null;
     if (single && !target) return;
     const total = photoMissing.total || 0;
-    const count = single ? 1 : total;
-    if (!count) { alert('정리할 사라진 파일이 없습니다.'); return; }
+    const selectedIds = selectedMode
+      ? [...photoMissing.selected].map(Number).filter((n) => n > 0) : [];
+    const count = single ? 1 : (selectedMode ? selectedIds.length : total);
+    if (!count) {
+      alert(selectedMode ? '선택한 사라진 파일이 없습니다.' : '정리할 사라진 파일이 없습니다.');
+      return;
+    }
     const path = single ? `${target.media ? target.media + ':' : ''}${target.rel_path || ''}` : '';
-    const msg = single
-      ? `이 파일을 DB에서 정리할까요?\n\n${path}\n` +
+    let msg;
+    if (single) {
+      msg = `이 파일을 DB에서 정리할까요?\n\n${path}\n` +
         (target.orphan ? '⚠️ 다른 사본이 없는 단독 원본이라 사진의 DB 정보(태그·설명·플래그·얼굴 등)까지 함께 지워집니다.\n' : '다른 위치에 살아 있는 사본이 있어 이 파일 행만 정리합니다.\n') +
         (target.in_trash ? '🗑 휴지통에 있는 파일입니다. 되돌릴 파일은 🗑 휴지통에서 먼저 되돌려 주세요.\n' : '') +
-        '\n원본 파일은 디스크에서 지우지 않고 DB 행만 정리합니다 (되돌릴 수 없음).'
-      : `사라진 파일 ${count.toLocaleString()}건의 DB 행을 정리할까요?\n\n` +
+        '\n원본 파일은 디스크에서 지우지 않고 DB 행만 정리합니다 (되돌릴 수 없음).';
+    } else if (selectedMode) {
+      const selectedSet = new Set(selectedIds);
+      const orphanSelected = photoMissing.items.filter((it) => selectedSet.has(Number(it.file_id)) && it.orphan).length;
+      msg = `선택한 사라진 파일 ${count.toLocaleString()}건의 DB 행을 정리할까요?\n\n` +
+        `· 단독 원본 ${orphanSelected.toLocaleString()}건은 사진의 DB 정보(태그·설명·플래그·얼굴 등)까지 함께 지워집니다\n` +
+        `· 원본 파일은 디스크에서 지우지 않고 DB 행만 정리합니다 (되돌릴 수 없음)\n` +
+        `· 서버가 매체 연결 상태와 파일이 실제로 없는지 지금 다시 확인합니다.`;
+    } else {
+      msg = `사라진 파일 ${count.toLocaleString()}건의 DB 행을 정리할까요?\n\n` +
         `· 단독 원본 ${Number(photoMissing.orphan || 0).toLocaleString()}건은 사진의 DB 정보(태그·설명·플래그·얼굴 등)까지 함께 지워집니다\n` +
         `· 원본 파일은 디스크에서 지우지 않고 DB 행만 정리합니다 (되돌릴 수 없음)\n` +
         (photoMissing.inTrash ? `· 정리함(휴지통)에 있는 파일 ${Number(photoMissing.inTrash).toLocaleString()}건은 정리 대상에서 제외했습니다 (되돌릴 파일은 🗑 휴지통에서)\n` : '') +
         `\nData 디스크를 잠깐 뺀 상태라면 취소하고 다시 연결한 뒤 스캔해 주세요.`;
+    }
     if (!confirm(msg)) return;
     const btn = document.getElementById('photoMissingPurgeAll');
     const status = document.getElementById('photoMissingStatus');
     if (btn) btn.disabled = true;
+    updatePhotoMissingSelectionUi();
+    const selBtn = document.getElementById('photoMissingPurgeSelected');
+    if (selBtn) selBtn.disabled = true;
     if (status) status.textContent = '정리하는 중…';
-    const title = single ? '사라진 파일 DB 정리' : '사라진 파일 DB 일괄 정리';
+    const title = single ? '사라진 파일 DB 정리'
+      : (selectedMode ? '선택한 사라진 파일 DB 정리' : '사라진 파일 DB 일괄 정리');
     photoDbProgressShow(title);
     try {
       let ids, totalFiles;
       if (single) {
-        ids = [Number(fileId)];
+        ids = [Number(mode)];
         totalFiles = 1;
+      } else if (selectedMode) {
+        ids = selectedIds;
+        totalFiles = selectedIds.length;
       } else {
         totalFiles = total;
         if (photoMissing.items.length >= total && photoMissing.items.length > 0) {
@@ -20800,10 +20897,12 @@
         }
       }
       if (!ids.length) throw new Error('정리할 사라진 파일이 없습니다.');
-      const data = await runPhotoDbPurge(ids, '/api/photos/missing/purge', title, { total: totalFiles, keepProgress: true });
+      const data = await runPhotoDbPurge(ids, '/api/photos/missing/purge', title,
+        { total: totalFiles, keepProgress: true, verify: true });
       const parts = [`파일 ${Number(data.deleted_files || 0).toLocaleString()}건`];
       if (data.deleted_photos) parts.push(`사진 정보 ${Number(data.deleted_photos).toLocaleString()}건`);
       alert(`✅ 사라진 파일 DB 정리 완료\n· 정리: ${parts.join(' · ')}\n· 남은 사라진 파일: ${Number(data.remaining_missing_files || 0).toLocaleString()}건`);
+      ids.forEach((id) => photoMissing.selected.delete(Number(id)));
       photoMissing.loaded = false;
       await loadPhotoMissing(true);
       reloadPhotos();
@@ -20818,6 +20917,7 @@
       alert('❌ ' + (error && error.message ? error.message : error));
     } finally {
       if (btn) btn.disabled = !(photoMissing.total > 0) || photoMissing.loading;
+      updatePhotoMissingSelectionUi();
     }
   }
 
@@ -20849,7 +20949,8 @@
     try {
       const endpoint = verifyAbsent ? '/api/photos/absent/purge' : '/api/photos/missing/purge';
       const data = await runPhotoDbPurge(ids, endpoint,
-        verifyAbsent ? '원본 없는 사진 DB 정리' : '사진 DB 정리', { useAdminSend: true, total: ids.length });
+        verifyAbsent ? '원본 없는 사진 DB 정리' : '사진 DB 정리',
+        { useAdminSend: true, total: ids.length, verify: !verifyAbsent });
       const parts = [`파일 ${Number(data.deleted_files || 0).toLocaleString()}건`];
       if (data.deleted_photos) parts.push(`사진 정보 ${Number(data.deleted_photos).toLocaleString()}건`);
       alert(`✅ DB 정리 완료\n· 정리: ${parts.join(' · ')}\n· 남은 사라진 파일: ${Number(data.remaining_missing_files || 0).toLocaleString()}건`);
