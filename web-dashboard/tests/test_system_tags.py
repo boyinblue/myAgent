@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""🏷️ 정형 시스템 태그(파일손상·AI생성·인물라벨링금지·주민번호·날짜미상·바코드·QR·쿠폰) 회귀 테스트
+"""🏷️ 정형 시스템 태그(파일손상·AI생성·인물라벨링금지·주민번호·날짜미상·바코드·QR·쿠폰·카톡사진·키즈노트) 회귀 테스트
 
 - 레지스트리(상수·별칭): 'ai생성' / 'AI 생성' → 'AI생성', '라벨링금지' / '인물 라벨링 금지' / '얼굴라벨링금지'
   → '인물라벨링금지', '파일 손상' → '파일손상', '날짜미정확' / '날짜추정' / '추정 날짜' → '날짜미상'.
@@ -13,6 +13,8 @@
 - 인물라벨링금지: 예전 이름 '라벨링금지' 행도 얼굴 스캔·통계·차단에서 정식 이름과 똑같이 동작합니다.
 - API: 상세 응답의 system_tags(8종 상태), 원클릭 토글 POST /api/photos/<id>/system-tag (관리자 전용,
   비관리자 403). 설명·태그 저장(PUT notes)·일괄 태그(bulk/tags)도 별칭을 정식 이름으로 정규화합니다.
+- 카톡사진·키즈노트: 파일 이름(basename) 매칭(KakaoTalk_… · kakaotalk_… · 13자리 유닉스 ms 이름 · 키즈노트 CDN 주소),
+  일반 날짜 이름 등 비매칭, index_file 새 파일 스캔 시 자동 부착, 백필 멱등 · user 태그 보존 · 한글 별칭 정규화.
 - 템플릿: 사진 상세 뷰어의 시스템 태그 칩(관리자 토글 · 일반 사용자 읽기 전용)과 라이트/다크 테마 토큰.
 
 실행: cd web-dashboard && python3 -m unittest discover -s tests -p 'test_system_tags.py' -v
@@ -52,6 +54,8 @@ DATE_UNCERTAIN = "날짜미상"
 BARCODE = "바코드"
 QR = "QR"
 COUPON = "쿠폰"
+KAKAOTALK = "카톡사진"
+KIDSNOTE = "키즈노트"
 
 
 def _fn(name):
@@ -68,9 +72,10 @@ class SystemTagRegistryTest(unittest.TestCase):
         self.assertEqual(pst.CANONICAL_SYSTEM_TAGS, {
             "damaged": "파일손상", "ai_generated": "AI생성", "no_face_label": "인물라벨링금지",
             "rrn": "주민번호", "date_uncertain": "날짜미상",
-            "barcode": "바코드", "qr": "QR", "coupon": "쿠폰"})
+            "barcode": "바코드", "qr": "QR", "coupon": "쿠폰",
+            "kakaotalk": "카톡사진", "kidsnote": "키즈노트"})
         self.assertEqual(pst.SYSTEM_TAGS, ("파일손상", "AI생성", "인물라벨링금지", "주민번호", "날짜미상",
-                                           "바코드", "QR", "쿠폰"))
+                                           "바코드", "QR", "쿠폰", "카톡사진", "키즈노트"))
 
     def test_aliases_normalize_to_canonical(self):
         cases = {
@@ -86,6 +91,9 @@ class SystemTagRegistryTest(unittest.TestCase):
             "바코드": BARCODE, " #바코드 ": BARCODE, "bar code": BARCODE,
             "QR": QR, "qr": QR, "qr코드": QR, "qr 코드": QR, "큐알": QR, "큐알코드": QR,
             "쿠폰": COUPON, " #쿠폰 ": COUPON,
+            "카톡사진": KAKAOTALK, " #카톡사진 ": KAKAOTALK,
+            "카톡 사진": KAKAOTALK, "카카오톡사진": KAKAOTALK, "카카오톡 사진": KAKAOTALK,
+            "키즈노트": KIDSNOTE, " #키즈노트 ": KIDSNOTE, "키즈 노트": KIDSNOTE,
         }
         for raw, expected in cases.items():
             self.assertEqual(pst.normalize_tag(raw), expected, raw)
@@ -118,6 +126,32 @@ class SystemTagRegistryTest(unittest.TestCase):
             self.assertIn(v, variants)
         self.assertIn("'인물라벨링금지'", pst.no_label_tag_in_sql())
         self.assertIn("'라벨링금지'", pst.no_label_tag_in_sql())
+
+    def test_filename_system_tag_matches_kakaotalk_and_kidsnote(self):
+        for name in ("KakaoTalk_20160425_104122847.jpg", "kakaotalk_1404707634212.jpg",
+                     "KakaoTalk_Video_20160425_2256_34_384.mp4", "kakaotalk-1404707634.png",
+                     "1434865622435.jpeg", "1434328352030-1.jpg", "1434328352030.JPG",
+                     "1434328352030.webp", "1434328352030.gif", "1434328352030.bmp",
+                     "1434328352030.mp4", "1434328352030.mov", "1434328352030.3gp",
+                     "Pictures/2015/1434865622435.jpeg", "C:\\Photos\\kakaotalk_1404707634.jpg"):
+            with self.subTest(name=name):
+                self.assertEqual(pst.filename_system_tag(name), KAKAOTALK)
+        for name in (
+            "https___kids-i.kakaocdn.net_dn_oWQlv_btsSLrw0ecS_6oij2nI1ZBhGQ9x9S7pzO1_img.jpg",
+            "https___up-kids-kage.kakao.com_dn_bfZt5i_dJMcadIkwt6_eWEJ9ItLxk0T796xDtV8s1_img.jpg",
+            "Pictures/kids-i.kakaocdn.net_abc_img.jpg",
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(pst.filename_system_tag(name), KIDSNOTE)
+
+    def test_filename_system_tag_does_not_match_ordinary_names(self):
+        for name in ("20150925_100138.jpg", "2019-08-01-15-07-42.jpg", "Snow_2021-01-01.jpg",
+                     "IMG_1434865622435.jpg", "1434865622435_copy.jpg", "1434865622435.heic",
+                     "1434865622435", "143486562243.jpg", "14348656224350.jpg", "1434865622435.png.bak",
+                     "my_kakaotalk_1404707634212.jpg", "KakaoTalk.jpg", "kidsnote_fake.jpg",
+                     "", None):
+            with self.subTest(name=name):
+                self.assertIsNone(pst.filename_system_tag(name))
 
 
 class SystemTagDbTest(unittest.TestCase):
@@ -455,10 +489,10 @@ class SystemTagApiTest(unittest.TestCase):
         data = resp.get_json()
         by_key = {it["key"]: it for it in data["system_tags"]}
         self.assertEqual([it["tag"] for it in data["system_tags"]],
-                         [DAMAGED, AI, NOLABEL, RRN, DATE_UNCERTAIN, BARCODE, QR, COUPON])
+                         [DAMAGED, AI, NOLABEL, RRN, DATE_UNCERTAIN, BARCODE, QR, COUPON, KAKAOTALK, KIDSNOTE])
         self.assertEqual((by_key["rrn"]["on"], by_key["rrn"]["source"]), (False, None))
         self.assertEqual((by_key["date_uncertain"]["on"], by_key["date_uncertain"]["source"]), (False, None))
-        for key in ("barcode", "qr", "coupon"):
+        for key in ("barcode", "qr", "coupon", "kakaotalk", "kidsnote"):
             self.assertEqual((by_key[key]["on"], by_key[key]["source"]), (False, None))
         self.assertEqual((by_key["damaged"]["on"], by_key["damaged"]["source"]), (True, "system"))
         self.assertEqual((by_key["ai_generated"]["on"], by_key["ai_generated"]["source"]), (True, "ai"))
@@ -598,6 +632,153 @@ class SystemTagApiTest(unittest.TestCase):
         self.assertEqual(self.ids_in_list(tag=DATE_UNCERTAIN, per_page=100), {p_date["id"]})
 
 
+class FilenameSystemTagTest(unittest.TestCase):
+    """파일 이름 기반 카톡사진·키즈노트: 자동 부착 · user 보존 · 백필 멱등 · index_file 연결."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.db_path = self.root / "photo_index.db"
+        conn = pix.connect(self.db_path)
+        conn.execute("INSERT INTO media (id, name, fs_uuid, fs_type, label) VALUES (1, 'SSD', 'u', 'ext4', 'SSD')")
+        conn.commit()
+        conn.close()
+        self._n = 0
+
+    def fresh(self):
+        return pix.connect(self.db_path)
+
+    def add_photo(self, rel_path, *, missing=0, tags=()):
+        self._n += 1
+        sha = hashlib.sha256(f"filename-tag-{self._n}".encode()).hexdigest()
+        conn = self.fresh()
+        try:
+            pid = conn.execute(
+                "INSERT INTO photos (sha256, size_bytes, format, media_type, taken_at, first_indexed_at) "
+                "VALUES (?, 100, 'JPEG', 'image', '2016-04-25T10:41:22', ?)", (sha, pix.now_iso())).lastrowid
+            name = rel_path.rsplit("/", 1)[-1]
+            conn.execute(
+                "INSERT INTO photo_files (photo_id, media_id, rel_path, file_name, missing) VALUES (?, 1, ?, ?, ?)",
+                (pid, rel_path, name, missing))
+            for tag, source in tags:
+                conn.execute("INSERT OR IGNORE INTO photo_tags (sha256, tag, source) VALUES (?, ?, ?)",
+                             (sha, tag, source))
+            conn.commit()
+            return {"id": int(pid), "sha256": sha}
+        finally:
+            conn.close()
+
+    def tags_of(self, sha):
+        conn = self.fresh()
+        try:
+            return {(r[0], r[1]) for r in conn.execute(
+                "SELECT tag, source FROM photo_tags WHERE sha256 = ?", (sha,))}
+        finally:
+            conn.close()
+
+    def test_tag_filename_system_tag_attaches_idempotently_and_keeps_user(self):
+        p = self.add_photo("2016/KakaoTalk_20160425_104122847.jpg")
+        k = self.add_photo("2026/https___kids-i.kakaocdn.net_dn_oWQlv_btsSLrw0ecS_6oij2nI1ZBhGQ9x9S7pzO1_img.jpg")
+        plain = self.add_photo("2015/20150925_100138.jpg")
+        user_kept = self.add_photo("2016/kakaotalk_1404707634212.jpg", tags=[(KAKAOTALK, "user")])
+        ai_up = self.add_photo("2026/1434865622435.jpeg", tags=[(KAKAOTALK, "ai")])
+        conn = self.fresh()
+        try:
+            res = pst.tag_filename_system_tag(conn, p["sha256"], "KakaoTalk_20160425_104122847.jpg")
+            conn.commit()
+            self.assertEqual((res["tagged"], res["tag"], res["added"]), (True, KAKAOTALK, True))
+            self.assertEqual(self.tags_of(p["sha256"]), {(KAKAOTALK, "system")})
+            again = pst.tag_filename_system_tag(conn, p["sha256"], "KakaoTalk_20160425_104122847.jpg")
+            self.assertEqual((again["tagged"], again["added"]), (True, False))
+            self.assertEqual(pst.tag_filename_system_tag(conn, k["sha256"],
+                                                        "https___kids-i.kakaocdn.net_dn_x_img.jpg")["tag"], KIDSNOTE)
+            conn.commit()
+            self.assertEqual(self.tags_of(k["sha256"]), {(KIDSNOTE, "system")})
+            none = pst.tag_filename_system_tag(conn, plain["sha256"], "20150925_100138.jpg")
+            self.assertEqual((none["tagged"], none["tag"]), (False, None))
+            self.assertEqual(self.tags_of(plain["sha256"]), set())
+            # 사람이 붙인 user 태그는 그대로 둡니다
+            kept = pst.tag_filename_system_tag(conn, user_kept["sha256"], "kakaotalk_1404707634212.jpg")
+            conn.commit()
+            self.assertEqual((kept["kept_user"], kept["added"]), (True, False))
+            self.assertEqual(self.tags_of(user_kept["sha256"]), {(KAKAOTALK, "user")})
+            # ai 로만 있으면 system 으로 올립니다
+            up = pst.tag_filename_system_tag(conn, ai_up["sha256"], "1434865622435.jpeg")
+            conn.commit()
+            self.assertEqual((up["upgraded"], up["added"]), (True, False))
+            self.assertEqual(self.tags_of(ai_up["sha256"]), {(KAKAOTALK, "system")})
+        finally:
+            conn.close()
+
+    def test_backfill_filename_system_tags_dry_run_idempotent_and_skips_missing(self):
+        k1 = self.add_photo("2016/KakaoTalk_20160425_104122847.jpg")
+        k2 = self.add_photo("2015/1434865622435.jpeg")
+        kn = self.add_photo("2026/https___kids-i.kakaocdn.net_dn_oWQlv_btsSLrw0ecS_6oij2nI1ZBhGQ9x9S7pzO1_img.jpg")
+        kn2 = self.add_photo("2026/https___up-kids-kage.kakao.com_dn_bfZt5i_dJMcadIkwt6_eWEJ9ItLxk0T796xDtV8s1_img.jpg")
+        user_kept = self.add_photo("2016/kakaotalk_1404707634212.jpg", tags=[(KAKAOTALK, "user")])
+        ai_up = self.add_photo("2026/https___up-kids-kage.kakao.com_dn_x_img.jpg", tags=[(KIDSNOTE, "ai")])
+        plain = self.add_photo("2015/20150925_100138.jpg")
+        missing = self.add_photo("2016/1434865622436.jpeg", missing=1)
+        conn = self.fresh()
+        try:
+            dry = pst.backfill_filename_system_tags(conn, dry_run=True)
+            self.assertTrue(dry["dry_run"])
+            self.assertEqual(dry["matched_photos"], 6)
+            self.assertEqual((dry["by_tag"][KAKAOTALK]["matched"], dry["by_tag"][KIDSNOTE]["matched"]),
+                             (3, 3))
+            self.assertEqual((dry["newly_tagged"], dry["kept_user"], dry["upgraded"]), (4, 1, 1))
+            self.assertEqual(self.tags_of(k1["sha256"]), set())
+            self.assertEqual(self.tags_of(ai_up["sha256"]), {(KIDSNOTE, "ai")})
+
+            stats = pst.backfill_filename_system_tags(conn, dry_run=False)
+            conn.commit()
+            self.assertEqual((stats["newly_tagged"], stats["already_tagged"], stats["upgraded"],
+                              stats["kept_user"]), (4, 2, 1, 1))
+            self.assertEqual(self.tags_of(k1["sha256"]), {(KAKAOTALK, "system")})
+            self.assertEqual(self.tags_of(k2["sha256"]), {(KAKAOTALK, "system")})
+            self.assertEqual(self.tags_of(kn["sha256"]), {(KIDSNOTE, "system")})
+            self.assertEqual(self.tags_of(kn2["sha256"]), {(KIDSNOTE, "system")})
+            self.assertEqual(self.tags_of(user_kept["sha256"]), {(KAKAOTALK, "user")})
+            self.assertEqual(self.tags_of(ai_up["sha256"]), {(KIDSNOTE, "system")})
+            self.assertEqual(self.tags_of(plain["sha256"]), set())
+            self.assertEqual(self.tags_of(missing["sha256"]), set())
+            self.assertEqual(sorted(stats["by_tag"][KAKAOTALK]["photo_ids"]),
+                             sorted([k1["id"], k2["id"], user_kept["id"]]))
+            self.assertEqual(sorted(stats["by_tag"][KIDSNOTE]["photo_ids"]),
+                             sorted([kn["id"], kn2["id"], ai_up["id"]]))
+
+            again = pst.backfill_filename_system_tags(conn, dry_run=False)
+            conn.commit()
+            self.assertEqual((again["newly_tagged"], again["upgraded"], again["kept_user"]), (0, 0, 1))
+            self.assertEqual(conn.execute("PRAGMA quick_check").fetchone()[0], "ok")
+        finally:
+            conn.close()
+
+    def test_index_file_attaches_filename_system_tags_to_new_photos(self):
+        from PIL import Image
+        media_dir = self.root / "media"
+        media_dir.mkdir()
+        kakao = media_dir / "KakaoTalk_20160425_104122847.jpg"
+        Image.new("RGB", (40, 30), (10, 20, 30)).save(kakao, "JPEG")
+        kids = media_dir / "https___kids-i.kakaocdn.net_dn_oWQlv_btsSLrw0ecS_6oij2nI1ZBhGQ9x9S7pzO1_img.jpg"
+        Image.new("RGB", (40, 30), (30, 20, 10)).save(kids, "JPEG")
+        plain = media_dir / "20150925_100138.jpg"
+        Image.new("RGB", (40, 30), (20, 30, 10)).save(plain, "JPEG")
+        conn = pix.connect(self.db_path)
+        try:
+            p_kakao = pix.index_file(conn, {"fill_exif_dates": True}, {"name": "SSD"}, media_dir, 1, kakao)
+            p_kids = pix.index_file(conn, {"fill_exif_dates": True}, {"name": "SSD"}, media_dir, 1, kids)
+            p_plain = pix.index_file(conn, {"fill_exif_dates": True}, {"name": "SSD"}, media_dir, 1, plain)
+            for pid, expected in ((p_kakao, {(KAKAOTALK, "system")}),
+                                  (p_kids, {(KIDSNOTE, "system")}), (p_plain, set())):
+                self.assertTrue(pid)
+                sha = conn.execute("SELECT sha256 FROM photos WHERE id = ?", (pid,)).fetchone()[0]
+                self.assertEqual(self.tags_of(sha), expected)
+        finally:
+            conn.close()
+
+
 class SystemTagTemplateTest(unittest.TestCase):
     """템플릿: 뷰어 시스템 태그 칩 · 테마 토큰 · 관리자 전용 토글 · 일반 사용자 읽기 전용."""
 
@@ -618,13 +799,13 @@ class SystemTagTemplateTest(unittest.TestCase):
             self.assertIn(needle, apply_fn, needle)
         open_fn = _fn("openPhotoViewer")
         self.assertIn("photoErrorNoticeHtml(d) + photoSystemTagsHtml(d)", open_fn)
-        # 여덟 정식 이름과 테마 토큰(라이트·다크 공용 변수)을 씁니다
-        for name in (DAMAGED, AI, NOLABEL, RRN, DATE_UNCERTAIN, BARCODE, QR, COUPON):
+        # 열 정식 이름과 테마 토큰(라이트·다크 공용 변수)을 씁니다
+        for name in (DAMAGED, AI, NOLABEL, RRN, DATE_UNCERTAIN, BARCODE, QR, COUPON, KAKAOTALK, KIDSNOTE):
             self.assertIn(name, TEMPLATE)
         for key in ("damaged", "ai_generated", "no_face_label", "rrn", "date_uncertain",
-                    "barcode", "qr", "coupon"):
+                    "barcode", "qr", "coupon", "kakaotalk", "kidsnote"):
             self.assertIn(key + ":", TEMPLATE)
-        for name in (DAMAGED, BARCODE, QR, COUPON, DATE_UNCERTAIN):
+        for name in (DAMAGED, BARCODE, QR, COUPON, DATE_UNCERTAIN, KAKAOTALK, KIDSNOTE):
             self.assertIn(f'.system-tag-chip[data-tag="{name}"].is-on', TEMPLATE)
         for token in ("var(--danger-soft)", "var(--danger-border)", "var(--accent-soft)",
                       "var(--warning-soft)", "var(--warning-border)", "var(--text-muted)"):

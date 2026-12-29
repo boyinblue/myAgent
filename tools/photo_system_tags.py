@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """🏷️ 정형 시스템 태그 레지스트리 (photo_system_tags.py)
 
-대시보드가 시스템 차원에서 붙이고 관리하는 정형 태그 8종의 이름·별칭·정규화 규칙을 한곳에 모읍니다.
+대시보드가 시스템 차원에서 붙이고 관리하는 정형 태그 10종의 이름·별칭·정규화 규칙을 한곳에 모읍니다.
 
 1. 파일손상         (key: damaged)         — photos.error 에 실제 오류가 있는 사진과 자동 동기화
                                              (source='system'). 수동으로 켜고 끌 수도 있습니다.
@@ -21,6 +21,10 @@
                                              QR 안의 URL·토큰 같은 원문은 저장하지 않고 검출 여부만 남깁니다.
 8. 쿠폰             (key: coupon)          — 사진 속 글자(text_in_image)의 보수적 쿠폰 문구 판정, 또는 실제 바코드·QR 검출 +
                                              쿠폰성 문구 조합 (source='system'). 일반 영수증·간판은 피하도록 조합 규칙을 씁니다.
+9. 카톡사진         (key: kakaotalk)       — 파일 이름(basename)이 카카오톡 저장 형식(KakaoTalk_… · kakaotalk_… 또는
+                                             13자리 유닉스 ms 타임스탬프 이름)인 사진·동영상 (source='system').
+10. 키즈노트        (key: kidsnote)        — 파일 이름에 키즈노트 사진 주소(kids-i.kakaocdn.net · up-kids-kage.kakao.com)가
+                                             들어간 사진 (source='system').
 
 - 사람이 직접 입력한 태그(대시보드 설명·태그 저장, 일괄 태그, API)는 normalize_tag 를 거쳐
   정형 태그는 위 정식 이름으로, 나머지 태그는 예전처럼 소문자·공백 정리 형태로 저장됩니다.
@@ -48,6 +52,8 @@ TAG_DATE_UNCERTAIN = "날짜미상"
 TAG_BARCODE = "바코드"
 TAG_QR = "QR"
 TAG_COUPON = "쿠폰"
+TAG_KAKAOTALK = "카톡사진"
+TAG_KIDSNOTE = "키즈노트"
 
 # 화면·API·필터가 공유하는 정식 이름 (key → 정식 태그)
 CANONICAL_SYSTEM_TAGS = {
@@ -59,6 +65,8 @@ CANONICAL_SYSTEM_TAGS = {
     "barcode": TAG_BARCODE,
     "qr": TAG_QR,
     "coupon": TAG_COUPON,
+    "kakaotalk": TAG_KAKAOTALK,
+    "kidsnote": TAG_KIDSNOTE,
 }
 SYSTEM_TAGS = tuple(CANONICAL_SYSTEM_TAGS.values())
 SYSTEM_TAG_KEYS = tuple(CANONICAL_SYSTEM_TAGS.keys())
@@ -89,6 +97,10 @@ TAG_ALIASES = {
     "큐알코드": TAG_QR,
     "큐알 코드": TAG_QR,
     "bar code": TAG_BARCODE,
+    "카톡 사진": TAG_KAKAOTALK,
+    "카카오톡사진": TAG_KAKAOTALK,
+    "카카오톡 사진": TAG_KAKAOTALK,
+    "키즈 노트": TAG_KIDSNOTE,
 }
 
 # 손상 tag(사물 손상 사진)는 정형 태그가 아닙니다 — 절대 합치지 않습니다.
@@ -101,6 +113,8 @@ DATE_UNCERTAIN_SOURCE = "system"
 BARCODE_SOURCE = "system"
 QR_SOURCE = "system"
 COUPON_SOURCE = "system"
+KAKAOTALK_SOURCE = "system"
+KIDSNOTE_SOURCE = "system"
 CODE_SCAN_VERSION = 1   # 검출 규칙·전처리가 바뀌면 올려서 기존 캐시를 다시 검사할 수 있게 합니다.
 
 
@@ -190,7 +204,7 @@ def tag_rows_for_photo(conn, sha256):
 
 
 def tag_state_for_photo(conn, sha256):
-    """정형 시스템 태그 8종의 이 사진 상태 — 화면의 원클릭 토글 칩에 그대로 씁니다.
+    """정형 시스템 태그 10종의 이 사진 상태 — 화면의 원클릭 토글 칩에 그대로 씁니다.
     돌려줌: [{"key", "tag", "on", "source"}, ...] (정식 이름 순서)."""
     found = {}
     for tag, source in tag_rows_for_photo(conn, sha256):
@@ -517,6 +531,52 @@ def tag_coupon_from_photo_ai(conn, sha256, text_in_image, *, commit=False):
     has_qr = bool(row[1]) if row else False
     return tag_coupon_if_found(conn, sha256, text_in_image, has_barcode=has_barcode, has_qr=has_qr,
                                commit=commit)
+
+
+# ---------------------------------------------------------------- 💬 카톡사진 · 🧒 키즈노트 자동 태그 (파일 이름)
+
+# 카카오톡이 저장하는 이름 — KakaoTalk_20160425_104122847.jpg · KakaoTalk_Video_....mp4 · kakaotalk_1404707634212.png
+_KAKAOTALK_NAME_RE = re.compile(r"^kakaotalk[_-]", re.IGNORECASE)
+# 구버전 안드로이드 카톡 등 메신저가 붙인 13자리 유닉스 ms 타임스탬프 이름 — 1434865622435.jpeg · 1434328352030-1.jpg
+_UNIX_TIMESTAMP_NAME_RE = re.compile(
+    r"^\d{13}(?:-\d+)?\.(?:jpe?g|png|webp|gif|bmp|mp4|mov|3gp)$", re.IGNORECASE)
+# 키즈노트가 내려 주는 사진 주소가 파일 이름에 그대로 남은 경우
+_KIDSNOTE_HOSTS = ("kids-i.kakaocdn.net", "up-kids-kage.kakao.com")
+
+
+def _filename_base(name):
+    return str(name or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+
+
+def filename_system_tag(name):
+    """파일 이름(경로의 마지막 조각)만으로 알 수 있는 정형 태그 — '카톡사진' · '키즈노트', 아니면 None.
+    - 카카오톡 저장 이름: KakaoTalk_… / kakaotalk_… · 13자리 유닉스 ms 타임스탬프 이름(1434865622435.jpeg 등)
+    - 키즈노트 사진 주소(kids-i.kakaocdn.net · up-kids-kage.kakao.com)가 든 이름
+    - 일반 날짜 이름(20150925_100138.jpg · Snow_2021-01-01.jpg 등)은 해당하지 않습니다."""
+    base = _filename_base(name)
+    if not base:
+        return None
+    if _KAKAOTALK_NAME_RE.match(base) or _UNIX_TIMESTAMP_NAME_RE.match(base):
+        return TAG_KAKAOTALK
+    if any(host in base for host in _KIDSNOTE_HOSTS):
+        return TAG_KIDSNOTE
+    return None
+
+
+def tag_filename_system_tag(conn, sha256, name, *, commit=False):
+    """파일 이름이 카톡사진·키즈노트 형식이면 해당 정형 태그(source='system')를 붙입니다 (멱등).
+    - 이미 source='user' 로 표시돼 있으면 그대로 둡니다. 'ai' 로만 있으면 'system' 으로 올립니다.
+    돌려줌: {"tagged": bool, "tag": str|None, "added": bool, "upgraded": bool, "kept_user": bool}."""
+    tag = filename_system_tag(name)
+    out = {"tagged": False, "tag": None, "added": False, "upgraded": False, "kept_user": False}
+    if not tag:
+        return out
+    source = KAKAOTALK_SOURCE if tag == TAG_KAKAOTALK else KIDSNOTE_SOURCE
+    res = _tag_auto_system(conn, sha256, tag, source=source)
+    out.update(tag=tag, **res)
+    if commit:
+        conn.commit()
+    return out
 
 
 def _decoded_any(value):
@@ -925,13 +985,86 @@ def backfill_date_uncertain(conn, *, dry_run=False, commit=True, manifest_path=N
     return stats
 
 
+def backfill_filename_system_tags(conn, *, dry_run=False, commit=True, manifest_path=None):
+    """기존 사진의 파일 이름에서 '카톡사진'·'키즈노트'(source='system') 태그를 붙입니다.
+
+    - 실제로 있는 파일(photo_files.missing = 0)의 이름만 봅니다. 한 사진(sha256)에 파일이 여럿이면
+      하나라도 맞으면 붙입니다.
+    - 사람이 직접 붙인 source='user' 태그는 그대로 둡니다. 'ai' 로만 있으면 'system' 으로 올립니다.
+    - 멱등. 돌려줌: {dry_run, scanned_files, matched_photos, newly_tagged, already_tagged, upgraded,
+      kept_user, by_tag: {태그: {matched, newly_tagged, already_tagged, upgraded, kept_user, photo_ids}}}."""
+    ensure_schema(conn)
+    rows = conn.execute(
+        "SELECT p.id, p.sha256, f.rel_path, f.file_name "
+        "FROM photo_files f JOIN photos p ON p.id = f.photo_id "
+        "WHERE COALESCE(f.missing, 0) = 0 ORDER BY p.id, f.id").fetchall()
+    matches = {}   # sha256 -> {photo_id, tags}
+    for photo_id, sha, rel_path, file_name in rows:
+        name = file_name or str(rel_path or "").rsplit("/", 1)[-1]
+        tag = filename_system_tag(name)
+        if not tag:
+            continue
+        entry = matches.setdefault(sha, {"photo_id": int(photo_id), "tags": []})
+        if tag not in entry["tags"]:
+            entry["tags"].append(tag)
+    empty_counts = lambda: {"matched": 0, "newly_tagged": 0, "already_tagged": 0,
+                            "upgraded": 0, "kept_user": 0, "photo_ids": []}
+    by_tag = {TAG_KAKAOTALK: empty_counts(), TAG_KIDSNOTE: empty_counts()}
+    stats = {"dry_run": bool(dry_run), "scanned_files": len(rows), "matched_photos": len(matches),
+             "newly_tagged": 0, "already_tagged": 0, "upgraded": 0, "kept_user": 0,
+             "by_tag": by_tag}
+    conn.execute("SAVEPOINT backfill_filename_system_tags")
+    try:
+        for sha, entry in matches.items():
+            pid = entry["photo_id"]
+            for tag in entry["tags"]:
+                b = by_tag[tag]
+                b["matched"] += 1
+                b["photo_ids"].append(pid)
+                source = KAKAOTALK_SOURCE if tag == TAG_KAKAOTALK else KIDSNOTE_SOURCE
+                res = _tag_auto_system(conn, sha, tag, source=source)
+                if res["added"]:
+                    stats["newly_tagged"] += 1
+                    b["newly_tagged"] += 1
+                else:
+                    stats["already_tagged"] += 1
+                    b["already_tagged"] += 1
+                if res["upgraded"]:
+                    stats["upgraded"] += 1
+                    b["upgraded"] += 1
+                if res["kept_user"]:
+                    stats["kept_user"] += 1
+                    b["kept_user"] += 1
+        for b in by_tag.values():
+            b["photo_ids"].sort()
+        if dry_run:
+            conn.execute("ROLLBACK TO backfill_filename_system_tags")
+            conn.execute("RELEASE backfill_filename_system_tags")
+        else:
+            conn.execute("RELEASE backfill_filename_system_tags")
+            if commit:
+                conn.commit()
+    except Exception:
+        try:
+            conn.execute("ROLLBACK TO backfill_filename_system_tags")
+            conn.execute("RELEASE backfill_filename_system_tags")
+        except sqlite3.Error:
+            pass
+        raise
+    if manifest_path:
+        with open(manifest_path, "w", encoding="utf-8") as fh:
+            json.dump(stats, fh, ensure_ascii=False, indent=2)
+    return stats
+
+
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="정형 시스템 태그(파일손상·AI생성·인물라벨링금지·주민번호·날짜미상·바코드·QR·쿠폰) 백필 도구")
+    ap = argparse.ArgumentParser(description="정형 시스템 태그(파일손상·AI생성·인물라벨링금지·주민번호·날짜미상·바코드·QR·쿠폰·카톡사진·키즈노트) 백필 도구")
     ap.add_argument("command", choices=["backfill", "show", "backfill-rrn", "backfill-date-uncertain",
-                                       "backfill-coupon-text"],
+                                       "backfill-coupon-text", "backfill-filename-tags"],
                     help="backfill: 정형 태그 병합·파일손상 부여, show: 지금 집계만, backfill-rrn: AI 글에서 주민번호 태그 부여, "
                          "backfill-date-uncertain: '[추정 날짜]' 기록 사진·동영상에 날짜미상 태그 부여, "
-                         "backfill-coupon-text: text_in_image 쿠폰 문구로 쿠폰 태그 부여")
+                         "backfill-coupon-text: text_in_image 쿠폰 문구로 쿠폰 태그 부여, "
+                         "backfill-filename-tags: 파일 이름으로 카톡사진·키즈노트 태그 부여")
     ap.add_argument("--db", required=True, help="photo_index.db 경로")
     ap.add_argument("--dry-run", action="store_true", help="변경 없이 결과만 확인")
     ap.add_argument("--manifest", help="처리 내역 JSON 저장 경로")
@@ -941,13 +1074,19 @@ def main(argv=None):
         conn.execute("PRAGMA busy_timeout = 60000")
         if args.command == "show":
             print(json.dumps(_before_counts(conn), ensure_ascii=False, indent=2))
+            show_tags = tuple(SYSTEM_TAGS) + ("ai생성", "라벨링금지", UNTOUCHED_SIMILAR_TAG)
+            marks = ", ".join("?" * len(show_tags))
             for row in conn.execute(
-                    "SELECT tag, source, COUNT(*) FROM photo_tags WHERE tag IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                    "GROUP BY tag, source ORDER BY tag, source",
-                    (TAG_DAMAGED, TAG_AI_GENERATED, TAG_NO_FACE_LABEL, TAG_RRN, TAG_DATE_UNCERTAIN,
-                     TAG_BARCODE, TAG_QR, TAG_COUPON,
-                     "ai생성", "라벨링금지", UNTOUCHED_SIMILAR_TAG)):
+                    f"SELECT tag, source, COUNT(*) FROM photo_tags WHERE tag IN ({marks}) "
+                    "GROUP BY tag, source ORDER BY tag, source", show_tags):
                 print(f"  {row[0]} | {row[1]} | {row[2]}")
+            return 0
+        if args.command == "backfill-filename-tags":
+            stats = backfill_filename_system_tags(conn, dry_run=args.dry_run, commit=not args.dry_run,
+                                                  manifest_path=args.manifest)
+            print(json.dumps(stats, ensure_ascii=False, indent=2))
+            if not args.dry_run:
+                print("quick_check:", conn.execute("PRAGMA quick_check").fetchone()[0])
             return 0
         if args.command == "backfill-rrn":
             stats = backfill_rrn(conn, dry_run=args.dry_run, commit=not args.dry_run,

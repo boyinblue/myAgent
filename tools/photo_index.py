@@ -1462,8 +1462,11 @@ DATE_SOURCE_FILENAME_DMY_HMS = "filename_ddmmyyyy_hms"     # Untitled_31012018_0
 DATE_SOURCE_FILENAME_YY_COMPACT = "filename_yymmddhhmmss"  # 0406161702513010852612 (앞 12자리 YYMMDDHHMMSS)
 DATE_SOURCE_EXIF_MODIFIED = "exif_modified"           # EXIF DateTime(306) — DateTimeOriginal 이 사라진 사본용
 DATE_ONLY_SOURCES = (DATE_SOURCE_FILENAME_MS, DATE_SOURCE_FILENAME_YYMMDD)   # 시각 없이 날짜만 쓰는 출처 — 원본 EXIF 에는 쓰지 않습니다
-# 두 자리 연도 시각 이름 — 저장·전송한 때일 수 있어 원본 EXIF 는 그대로 두고 DB 촬영일(taken_at)에만 씁니다.
-FILENAME_TIME_NO_EXIF_SOURCES = (DATE_SOURCE_FILENAME_YY_HMS, DATE_SOURCE_FILENAME_DMY_HMS, DATE_SOURCE_FILENAME_YY_COMPACT)
+# 파일 이름의 시각을 믿기 어려운 출처 — 원본 EXIF 는 그대로 두고 DB 촬영일(taken_at)에만 씁니다.
+#  · filename_unix: 카카오톡 등이 붙인 유닉스 타임스탬프(1404707634212.jpg) — 받은·저장한 때일 수 있음
+#  · 두 자리 연도 시각 이름 — 저장·전송한 때일 수 있음
+FILENAME_TIME_NO_EXIF_SOURCES = (DATE_SOURCE_FILENAME_UNIX, DATE_SOURCE_FILENAME_YY_HMS,
+                                 DATE_SOURCE_FILENAME_DMY_HMS, DATE_SOURCE_FILENAME_YY_COMPACT)
 _ISO6709 = re.compile(r"^([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)?")
 
 
@@ -2580,16 +2583,18 @@ def sync_exif_change(conn, row, new_sha, size, mtime, ctime, taken_at):
 
 
 def _fill_exif_before_hash(path, ext, db_taken_at=None):
-    """스캔 중 새 파일·바뀐 파일: 촬영일(EXIF)이 없고 이름에 시각이 있으면(날짜·시각 또는 카카오톡 등
-    유닉스 타임스탬프) 그 시각을 EXIF 로 씁니다. 채웠으면 write_datetime_original 결과(+date_source), 아니면 None.
-    YYMMDD(230615_…)·밀리초 이름처럼 날짜만 쓰는 이름은 원본 EXIF 를 고치지 않습니다."""
+    """스캔 중 새 파일·바뀐 파일: 촬영일(EXIF)이 없고 이름에 날짜·시각이 있으면 그 시각을 EXIF 로 씁니다.
+    채웠으면 write_datetime_original 결과(+date_source), 아니면 None.
+    - YYMMDD(230615_…)·밀리초 이름처럼 날짜만 쓰는 이름은 원본 EXIF 를 고치지 않습니다.
+    - 카카오톡 등 유닉스 타임스탬프·두 자리 연도 시각 이름(FILENAME_TIME_NO_EXIF_SOURCES)은 저장·전송 시각일 수
+      있어 원본 EXIF 는 그대로 두고 DB taken_at 추정값으로만 씁니다."""
     name_dt, date_source = filename_datetime_with_source(path.name)
     if not name_dt:
         return None
     if date_source in DATE_ONLY_SOURCES:
         return None         # 날짜만 있는 이름 — 시간을 지어 EXIF 에 쓰지 않고 DB taken_at 만 날짜로 채웁니다
     if date_source in FILENAME_TIME_NO_EXIF_SOURCES:
-        return None         # 두 자리 연도 시각 이름 — 저장 시각일 수 있어 원본 EXIF 는 그대로 둡니다
+        return None         # 유닉스 타임스탬프·두 자리 연도 시각 이름 — 저장 시각일 수 있어 원본 EXIF 는 그대로 둡니다
     if db_taken_at and db_taken_at[:19] != name_dt:
         return None         # DB 에 다른 촬영일이 있으면(사람이 고친 값 등) 파일을 건드리지 않습니다
     cur = exif_taken_at(path)
@@ -3783,6 +3788,15 @@ def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None, actor=
     if pokemon_go_path_evidence([rel]) and ensure_pokemon_go_tag(conn, digest):
         stats["pokemon_tagged"] = stats.get("pokemon_tagged", 0) + 1
         record_photo_history(conn, photo_id, "auto_tagged", actor="스캔", detail=f"#{POKEMON_GO_TAG} (파일 경로 근거)")
+    # 💬 카톡사진 · 🧒 키즈노트: 파일 이름이 카카오톡·키즈노트 형식이면 정형 시스템 태그(source='system')를 붙입니다
+    try:
+        ftag = pst.tag_filename_system_tag(conn, digest, path.name)
+        if ftag["added"] or ftag["upgraded"]:
+            stats["filename_tagged"] = stats.get("filename_tagged", 0) + 1
+            record_photo_history(conn, photo_id, "auto_tagged", actor=actor or "스캔",
+                                 detail=f"#{ftag['tag']} (파일 이름 근거)", sha256=digest)
+    except Exception as exc:
+        print(f"[!] 파일 이름 시스템 태그를 건너뜁니다: {type(exc).__name__}: {exc}", flush=True)
     if filled:   # 자동으로 EXIF 촬영일을 쓴 사실을 사진 id·sha256 과 함께 남깁니다 (아래 커밋에 같이)
         record_auto_log(conn, "exif_fill", target=f"{m['name']}:{rel}", photo_id=photo_id, sha256=digest,
                         detail=f"파일명 시각 기록 ({filled['taken_at']}, date_source={filled.get('date_source', DATE_SOURCE_FILENAME)})")

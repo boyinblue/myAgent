@@ -2483,7 +2483,7 @@ def api_photo_detail(photo_id):
         # 일반 태그인지 구분해 올바르게 처리(face 는 얼굴 연결을 미분류로 되돌림)하도록 내려 줍니다.
         detail["tag_items"] = [{"tag": t["tag"], "source": t["source"] or "ai"} for t in conn.execute(
             "SELECT tag, source FROM photo_tags WHERE sha256 = ? ORDER BY rowid", (row["sha256"],))]
-        # 🏷️ 정형 시스템 태그 8종(파일손상·AI생성·인물라벨링금지·주민번호·날짜미상·바코드·QR·쿠폰) 상태 — 뷰어의 원클릭 토글 칩
+        # 🏷️ 정형 시스템 태그 10종(파일손상·AI생성·인물라벨링금지·주민번호·날짜미상·바코드·QR·쿠폰·카톡사진·키즈노트) 상태 — 뷰어의 원클릭 토글 칩
         detail["system_tags"] = pst.tag_state_for_photo(conn, row["sha256"])
         detail.update(_user_notes(conn, row["sha256"]))
         # 사진 제목: 사람이 직접 붙인 제목(user_title) → 설명·폴더·태그 기본 제목 → 파일 이름
@@ -5441,7 +5441,7 @@ def _user_notes(conn, sha256):
 
 def _clean_tags(raw):
     """["#여행", "부산 , 바다"] → ["여행", "부산", "바다"]: 쉼표로 나누고 앞의 #·공백 제거, 소문자, 중복 제거.
-    정형 시스템 태그(파일손상·AI생성·인물라벨링금지·주민번호·날짜미상·바코드·QR·쿠폰)는 별칭까지 정식 이름으로 통일합니다
+    정형 시스템 태그(파일손상·AI생성·인물라벨링금지·주민번호·날짜미상·바코드·QR·쿠폰·카톡사진·키즈노트)는 별칭까지 정식 이름으로 통일합니다
     (예: 'ai생성' · 'AI 생성' → 'AI생성', '라벨링금지' → '인물라벨링금지', '파일 손상' → '파일손상', '날짜미정확' → '날짜미상', 'qr코드' → 'QR')."""
     out = []
     for item in raw if isinstance(raw, list) else [raw]:
@@ -5584,7 +5584,7 @@ def api_photo_notes(photo_id):
 @bp.route("/api/photos/<int:photo_id>/system-tag", methods=["POST"])
 def api_photo_system_tag(photo_id):
     """🏷️ 정형 시스템 태그 원클릭 토글 (관리자) — 사진 상세 뷰어의 칩이 부릅니다.
-    body: {tag: '파일손상'|'AI생성'|'인물라벨링금지'|'주민번호'|'날짜미상'|'바코드'|'QR'|'쿠폰' (별칭 허용: '파일 손상'·'ai생성'·'라벨링금지'·'주민등록번호'·'날짜미정확'·'qr코드' ...), enabled: true|false}
+    body: {tag: '파일손상'|'AI생성'|'인물라벨링금지'|'주민번호'|'날짜미상'|'바코드'|'QR'|'쿠폰'|'카톡사진'|'키즈노트' (별칭 허용: '파일 손상'·'ai생성'·'라벨링금지'·'주민등록번호'·'날짜미정확'·'qr코드' ...), enabled: true|false}
     - 파일손상: 켜면 태그(source='user' 수동 표시) 부여·끄면 정식/별칭 행 모두 제거 (photos.error 자체는 건드리지 않음)
     - AI생성: 정식 이름 'AI생성' 하나로 부여·제거
     - 인물라벨링금지: tools/photo_faces.block_photo_labeling/unblock_photo_labeling 와 똑같이

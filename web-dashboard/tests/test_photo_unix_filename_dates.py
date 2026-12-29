@@ -5,6 +5,8 @@
 - 13자리 밀리초(kakaotalk_1404707634212.jpg) · 10자리 초(1404707634_1.jpg)를 KST(UTC+9) 시각으로.
 - 안전 범위: 2010-01-01 00:00:00 KST ~ 현재 시각+1일 — 범위 밖 숫자 ID·1970년은 거부.
 - 기존 파일 이름 날짜(20190823_212041 등)는 그대로 filename 출처.
+- 유닉스 타임스탬프 이름은 받은·저장한 시각일 수 있어 원본 EXIF 에는 절대 쓰지 않고 DB taken_at 추정값으로만 남깁니다.
+  (_fill_exif_before_hash · fill_exif_file 멈춤, index_file 은 DB taken_at 만 채움)
 - 이미 EXIF 촬영일이 있는 사진은 절대 덮어쓰지 않습니다 (_fill_exif_before_hash·backfill 모두).
 - backfill_unix_filename_dates(conn): taken_at 이 비어 있는 카톡 사진의 DB 촬영일을 채우고
   photo_auto_log 에 date_source=filename_unix 로 기록, 두 번째 실행은 멱등(0).
@@ -128,13 +130,36 @@ class UnixFilenameExifAndBackfillTest(unittest.TestCase):
         self.conn.commit()
         return int(pid), sha
 
-    def test_fill_exif_before_hash_writes_kst_time_for_unix_name(self):
-        path = self._jpeg(MS_NAME)
-        filled = pix._fill_exif_before_hash(path, ".jpg")
-        self.assertIsNotNone(filled)
-        self.assertEqual(filled["taken_at"], EXPECTED)
-        self.assertEqual(filled["date_source"], "filename_unix")
-        self.assertEqual(pix.exif_taken_at(path)["taken_at"], EXPECTED)
+    def test_fill_exif_before_hash_does_not_write_exif_for_unix_name(self):
+        # 카카오톡 파일 이름의 유닉스 타임스탬프는 받은·저장한 시각일 수 있어 원본 EXIF 를 건드리지 않습니다
+        for name in (MS_NAME, "1404707634_1.jpg", "1434865622435.jpeg"):
+            with self.subTest(name=name):
+                path = self._jpeg(name)
+                before = path.read_bytes()
+                self.assertIsNone(pix._fill_exif_before_hash(path, ".jpg"))
+                self.assertEqual(path.read_bytes(), before)
+                self.assertIsNone(pix.exif_taken_at(path)["taken_at"])
+
+    def test_fill_exif_file_skips_unix_name(self):
+        pid, _ = self._add_photo("KakaoTalk/1404707634212.jpg", taken_at=None, file_name=MS_NAME)
+        file_id = self.conn.execute("SELECT id FROM photo_files WHERE photo_id = ?", (pid,)).fetchone()["id"]
+        res = pix.fill_exif_file(self.conn, {}, file_id)
+        self.assertEqual(res["status"], "skipped")
+        self.assertIn("EXIF", res["reason"])
+
+    def test_index_file_fills_db_taken_at_without_writing_exif_for_unix_name(self):
+        from PIL import Image
+        media_dir = self.root / "media"
+        media_dir.mkdir()
+        path = media_dir / MS_NAME
+        Image.new("RGB", (40, 30), (10, 20, 30)).save(path, "JPEG")
+        before = path.read_bytes()
+        photo_id = pix.index_file(self.conn, {"fill_exif_dates": True}, {"name": "SSD"},
+                                  media_dir.resolve(), 1, path)
+        self.assertTrue(photo_id)
+        self.assertEqual(self._taken_at(photo_id), EXPECTED)     # DB taken_at 추정값만
+        self.assertEqual(path.read_bytes(), before)                # 원본 파일·EXIF 는 그대로
+        self.assertIsNone(pix.exif_taken_at(path)["taken_at"])
 
     def test_fill_exif_before_hash_never_overwrites_existing_exif(self):
         path = self._jpeg("1404707634_1.jpg", exif_taken="2012-05-06T07:08:09")
