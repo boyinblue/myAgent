@@ -14,8 +14,11 @@ struct AlbumsView: View {
         }
     }
 
+    @Environment(\.scenePhase) private var scenePhase
     @State private var albums: ServerAlbums?
     @State private var failed = false
+    @State private var loading = false
+    @State private var resumeReloadAt = Date.distantPast
     @State private var kind = Kind.year
 
     private let columns = [GridItem(.adaptive(minimum: 150), spacing: 12)]
@@ -43,6 +46,14 @@ struct AlbumsView: View {
             }
         }
         .task { await load() }
+        .onChange(of: scenePhase) { _, phase in
+            // 백그라운드에 있다가 돌아오면 앨범 목록을 다시 받습니다 (처음 불러오기 전에는 하지 않음)
+            guard phase == .active, albums != nil || failed else { return }
+            let now = Date()
+            guard now.timeIntervalSince(resumeReloadAt) > 1.5 else { return }   // 연이은 복귀 알림으로 중복 요청하지 않게
+            resumeReloadAt = now
+            Task { await load() }
+        }
     }
 
     /// 아이폰 앱은 2016년 이후의 연도·월 앨범만 봅니다 (서버가 걸러 주지만 예전 서버 응답에도 대비)
@@ -85,6 +96,9 @@ struct AlbumsView: View {
     }
 
     private func load() async {
+        guard !loading else { return }   // 당겨서 새로고침·복귀 재조회가 겹쳐도 한 번만 요청
+        loading = true
+        defer { loading = false }
         failed = false
         do {
             albums = try await ServerPhotos.json(ServerAlbums.self, "api/phone/albums")
@@ -171,7 +185,10 @@ struct ServerPhotoGrid: View {
     let source: Source
 
     private static let perPage = 200
+    @Environment(\.scenePhase) private var scenePhase
     @State private var photos: [ServerPhoto] = []
+    @State private var refreshing = false
+    @State private var resumeReloadAt = Date.distantPast
     @State private var nextPage = 1
     @State private var finished = false
     @State private var loaded = false
@@ -189,7 +206,7 @@ struct ServerPhotoGrid: View {
     var body: some View {
         Group {
             if photos.isEmpty && failed {
-                RetryButton { await loadMore() }
+                RetryButton { await reloadFirstPage() }
             } else if photos.isEmpty && !loaded {
                 if case .search = source {
                     LoadingNotice(message: "검색하는 중…", slowMessage: "사진이 많으면 몇 초 걸릴 수 있어요")
@@ -230,11 +247,23 @@ struct ServerPhotoGrid: View {
                         .padding()
                     }
                 }
+                .refreshable { await reloadFirstPage() }
             }
         }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
-        .task { if photos.isEmpty { await loadMore() } }
+        .task {
+            // 처음에는 첫 페이지를 이어 붙이고, 다시 나타날 때(탭 복귀 등)는 첫 페이지부터 새로 받습니다
+            if loaded { await reloadFirstPage() } else { await loadMore() }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // 백그라운드에 있다가 돌아오면 목록을 다시 받습니다 (처음 불러오기 전에는 하지 않음)
+            guard phase == .active, loaded || failed else { return }
+            let now = Date()
+            guard now.timeIntervalSince(resumeReloadAt) > 1.5 else { return }   // 연이은 복귀 알림으로 중복 요청하지 않게
+            resumeReloadAt = now
+            Task { await reloadFirstPage() }
+        }
         .overlay(alignment: .bottom) { noticeView }
         .fullScreenCover(item: $viewer) { start in
             // 장수와 목록이 어긋나지 않게 같은 순간의 목록을 씁니다 (삭제하면 목록이 줄어듦)
@@ -413,24 +442,28 @@ struct ServerPhotoGrid: View {
         if index >= photos.count - 60 { Task { await loadMore() } }
     }
 
+    private func requestPage(_ pageNumber: Int) async throws -> ServerPhotoPage {
+        var query = ["page": "\(pageNumber)", "per_page": "\(Self.perPage)"]
+        let path: String
+        switch source {
+        case .album(let kind, let album):
+            path = "api/phone/albums/photos"
+            query["kind"] = kind.rawValue
+            query["key"] = album.key
+        case .search(let text):
+            path = "api/phone/photos/search"
+            query["q"] = text
+        }
+        return try await ServerPhotos.json(ServerPhotoPage.self, path, query)
+    }
+
     private func loadMore() async {
-        guard !loading, !finished else { return }
+        guard !loading, !refreshing, !finished else { return }
         loading = true
         failed = false
         defer { loading = false }
         do {
-            var query = ["page": "\(nextPage)", "per_page": "\(Self.perPage)"]
-            let path: String
-            switch source {
-            case .album(let kind, let album):
-                path = "api/phone/albums/photos"
-                query["kind"] = kind.rawValue
-                query["key"] = album.key
-            case .search(let text):
-                path = "api/phone/photos/search"
-                query["q"] = text
-            }
-            let page = try await ServerPhotos.json(ServerPhotoPage.self, path, query)
+            let page = try await requestPage(nextPage)
             // 보는 사이 서버에 사진이 늘면 쪽이 밀려 같은 사진이 다시 올 수 있지만
             let known = Set(photos.map(\.id))
             photos += page.items.filter { !known.contains($0.id) }
@@ -439,6 +472,25 @@ struct ServerPhotoGrid: View {
             loaded = true
         } catch {
             failed = true
+        }
+    }
+
+    /// 첫 페이지를 다시 받아 목록을 통째로 교체합니다 (당겨서 새로고침 · 앱 복귀).
+    /// 새 응답을 받은 뒤에 바꿔 끼우므로 실패해도 보고 있던 사진은 그대로 남습니다.
+    private func reloadFirstPage() async {
+        guard !loading, !refreshing else { return }
+        refreshing = true
+        defer { refreshing = false }
+        do {
+            let page = try await requestPage(1)
+            photos = page.items
+            nextPage = 2
+            finished = page.items.count < Self.perPage
+            loaded = true
+            failed = false
+        } catch {
+            if Task.isCancelled { return }
+            if photos.isEmpty { failed = true }   // 보고 있던 사진이 있으면 그대로 둡니다
         }
     }
 }
