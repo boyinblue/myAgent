@@ -20,10 +20,14 @@
 규칙 2 — 크기를 줄인 사본: 그림이 같고 화소 수가 사본의 1/0.75 배 이상 크면 원본을 남깁니다.
   해상도가 비슷하거나 색·글자·모자이크 같은 편집 흔적이 있으면 자동 처리하지 않습니다.
   회전해서 같은 그림이면 3원칙 회전 병합으로 처리합니다.
+  양쪽 촬영 시각이 모두 초까지(19자) 있고 차이가 ±1초 이하이면서 픽셀 차이가 거의 같은 수준(평균 ≤ 1.0 · 칸 ≤ 4.0) 안이면 허용합니다.
+  (일반 축소 한계 3.0·10.0 안이라도 1초 앞 연속 컷이 둘 다 들어와(실측 2.29·9.0 / 2.39·10.0) 실제 다른 사진이 섞이므로 엄격히 조였습니다)
+  지각 해시는 엄격 기준(pHash ≤ 2 · dHash ≤ 1)을 만족하거나 pHash 가 완전히 같고(0) dHash 차이가 3비트 이하이면 허용합니다.
 규칙 3 — 크기가 같은 JPG 사본: 촬영 정보만 다르고 압축된 그림 데이터가 바이트까지 같은 JPG 끼리는
   3원칙(pick_keeper: 화질 같으면 위치)으로 한 장만 남깁니다. 비슷한 정도로 판단하지 않습니다.
 규칙 4 — 같은 해상도 재압축 JPG 사본: 둘 다 JPEG 이고 회전 보정 해상도·촬영 시각이 같고,
   픽셀 비교(돌림 0° · 평균 ≤ 1.0 · 칸 ≤ 4.0)를 통과했는데 압축 데이터는 다른 사본을 3원칙으로 정리합니다.
+  양쪽 촬영 시각이 초까지 있으면 그 값이 같아야 하고, 적어도 한쪽이 날짜만(10자 YYYY-MM-DD)이면 날짜가 같으면 허용합니다.
   사본에만 JPEG 끝(EOI) 뒤 데이터(모션 포토 등)가 붙어 있으면 보류(conflict)합니다.
 규칙 5 — 회전만 다른 사본: 같은 형식·화소 수, 촬영 시각이 같고 90/180/270° 돌리면 픽셀까지 같은 그림이면
   보기 회전을 병합(merged_rotation)해 화면 방향을 맞추고 3원칙으로 정리합니다.
@@ -73,6 +77,10 @@ AUTO_DEDUPE_BUDGET = 600.0              # 스캔 끝 자동 비교(after_scan)�
 HEIC_MAX_DIFF, HEIC_MAX_LOCAL = heic.MAX_DIFF, heic.MAX_LOCAL_DIFF   # 1.0 · 4.0 (같은 크기 HEIC·JPG)
 RESIZE_MAX_DIFF, RESIZE_MAX_LOCAL = 3.0, 10.0                         # 크기를 줄인 사본 (photo_diff 실측 기준 — 이보다 다르면 확인 필요)
 RESIZE_RELAX_MAX_DIFF, RESIZE_RELAX_MAX_LOCAL = 4.0, 15.0            # 크기 다른 사본 중 지각 해시(dHash≤1·pHash≤2)가 엄격히 같은 짝만 허용하는 완화 기준 (다시 압축·축소 오차)
+RESIZE_TIME_TOLERANCE_S = 1.0            # 크기를 줄인 사본 — 양쪽 촬영 시각이 초까지 있을 때 허용하는 최대 시각 차이(±1초)
+RESIZE_TIME_MAX_DIFF, RESIZE_TIME_MAX_LOCAL = HEIC_MAX_DIFF, HEIC_MAX_LOCAL   # ±1초 허용은 픽셀이 거의 같은 수준(1.0 · 4.0)일 때만
+RESIZE_RELAX_PHASH_MAX = 0               # 크기를 줄인 사본 지각 해시 완화 기준 — pHash 는 완전히 같을 때(0)만
+RESIZE_RELAX_DHASH_MAX = 3               # 크기를 줄인 사본 지각 해시 완화 기준 — dHash 3비트 차이까지
 # 썸네일 빠른 비교가 '확실히 다름' 으로 저장한 값(기준 + 여유: 평균 ≥ 5.0 또는 칸 ≥ 16.0)은
 # 실제 픽셀 차이보다 작게 적혀 있을 수 있어(썸네일에서만 잰 값), 완화 기준은 그 경계 안쪽에서만 씁니다.
 # 이 안쪽 값은 전체 해상도 비교 결과입니다.
@@ -106,6 +114,7 @@ AUTO_BUSY_TIMEOUT_MS = 60000            # DB 잠김 대비 busy_timeout (pix.con
 _NOT_DUPLICATE_PREFIXES = ("이미지가 다름", "가로세로 비율이 다름", "색이나 글자 등 그림이 다름")
 _PENDING_PREFIXES = ("아직 그림을 비교하지 않음", "원본을 읽지 못해 그림을 비교하지 못함")
 _PAIR_RE = re.compile(r"#(\d+)\s*↔\s*#(\d+)\s*\(([^)]*)\)")
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ACTOR = "자동 중복 정리"
 
 
@@ -121,6 +130,12 @@ def _shape(p):
 
 def _full_time(p):
     return len(p.get("taken_at") or "") >= 19
+
+
+def _date_only(p):
+    """촬영 시각이 날짜만(10자 YYYY-MM-DD) 있는지."""
+    t = p.get("taken_at") or ""
+    return len(t) == 10 and _DATE_ONLY_RE.match(t) is not None
 
 
 def _blocked(p):
@@ -255,14 +270,53 @@ def hashes_strict(a, b, source, cache):
     return (da ^ db).bit_count() <= DHASH_MAX
 
 
+def hashes_resize_ok(a, b, source, cache, strict=None):
+    """규칙 2(크기 다른 사본) 지각 해시 허용 기준 — 엄격 기준(pHash ≤ 2 · dHash ≤ 1)을 만족하거나,
+    pHash 가 완전히 같고(0) dHash 차이가 3비트 이하이면 허용합니다.
+    (픽셀 차이가 일반 축소 한계 3.0·10.0 안이라는 확인은 부르는 쪽에서 합니다)"""
+    if strict is None:
+        strict = hashes_strict(a, b, source, cache)
+    if strict:
+        return True
+    try:
+        if heic._distance(a, b) != RESIZE_RELAX_PHASH_MAX:
+            return False
+    except (TypeError, ValueError):
+        return False
+    da = _corrected_dhash(a, source, cache)
+    db = _corrected_dhash(b, source, cache)
+    if da is None or db is None:
+        return False
+    return (da ^ db).bit_count() <= RESIZE_RELAX_DHASH_MAX
+
+
 def _hash_gate_blocks(rule, pixel_same, a, b, source, cache):
-    """지각 해시(dHash·pHash) 엄격 기준 때문에 자동 정리를 막아야 하는지.
+    """지각 해시(dHash·pHash) 기준 때문에 자동 정리를 막아야 하는지.
     규칙 1(HEIC·JPG)은 photo_pair_checks 의 실제 픽셀 비교가 오류 없이 통과(돌림 0° · 평균 ≤ 1.0 · 칸 ≤ 4.0)한
     짝이면, 저장 해시가 조금 어긋나거나(예: dHash 2~3비트 차이, EXIF orientation 미보정 해시) 해도 막지 않습니다.
-    규칙 2(크기 다른 사본)는 지금처럼 엄격한 해시 기준을 그대로 씁니다."""
+    규칙 2(크기 다른 사본)는 엄격 기준 또는 pHash 0 · dHash ≤ 3 완화 기준을 씁니다."""
     if rule == HEIC_RULE and pixel_same:
         return False
+    if rule == ORIGINAL_RULE:
+        return not hashes_resize_ok(a, b, source, cache)
     return not hashes_strict(a, b, source, cache)
+
+
+def _resize_time_allowed(keep, drop, row):
+    """규칙 2(크기 다른 사본)의 촬영 시각 ±1초 허용 — 양쪽 촬영 시각이 모두 초까지(19자) 있고
+    절대 차이가 1초 이하이며, 픽셀이 거의 같음 수준(RESIZE_TIME_*: 평균 ≤ 1.0 · 칸 ≤ 4.0) 안일 때만 허용합니다.
+    일반 축소 한계(3.0·10.0) 안이라도 1초 앞 연속 컷(DSC04781↔DSC04780 2.39·10.0, DSC04793↔DSC04791 2.29·9.0)이
+    들어오는 것을 막기 위해 엄격하게 조인 기준입니다."""
+    if not (_full_time(keep) and _full_time(drop)):
+        return False
+    kt, dt = keep.get("time"), drop.get("time")
+    if kt is None or dt is None:
+        return False
+    if abs((kt - dt).total_seconds()) > RESIZE_TIME_TOLERANCE_S:
+        return False
+    if row is None or row["diff"] is None or row["local_diff"] is None:
+        return False
+    return row["diff"] <= RESIZE_TIME_MAX_DIFF and row["local_diff"] <= RESIZE_TIME_MAX_LOCAL
 
 
 def _resize_relax_allowed(row, strict_hash):
@@ -382,16 +436,23 @@ def _oriented_shape(p):
 
 
 def _recomp_eligible(a, b):
-    """규칙 4 대상 조건 — 둘 다 JPEG · 회전 보정 해상도가 같음 · 둘 다 유효한 촬영 시각이 같음.
+    """규칙 4 대상 조건 — 둘 다 JPEG · 회전 보정 해상도가 같음 · 촬영 시각이 같음.
+    둘 다 초까지 있는 촬영 시각(19자)이면 그 값이 같아야 하고, 적어도 한쪽이 날짜만(10자 YYYY-MM-DD)이면
+    날짜([:10])가 같으면 허용합니다 (재압축 JPG 의 촬영 시각이 날짜만 남는 경우 — 2020-11-06 등).
+    둘 다 19자인데 값이 다르거나 날짜가 다르면 허용하지 않습니다.
     (픽셀 비교 통과 · turn 0° · diff ≤ 1.0 · local_diff ≤ 4.0 은 부르는 쪽에서 pixel_verdict 로 확인)"""
     if a.get("format") not in RECOMP_FORMATS or b.get("format") not in RECOMP_FORMATS:
         return False
     shape = _oriented_shape(a)
     if not shape[0] or not shape[1] or shape != _oriented_shape(b):
         return False
-    if not (_full_time(a) and _full_time(b)):
+    ta, tb = a.get("taken_at") or "", b.get("taken_at") or ""
+    fa, fb = _full_time(a), _full_time(b)
+    if fa and fb:
+        return ta[:19] == tb[:19]
+    if not ((fa or _date_only(a)) and (fb or _date_only(b))):
         return False
-    return (a.get("taken_at") or "")[:19] == (b.get("taken_at") or "")[:19]
+    return ta[:10] == tb[:10]
 
 
 def _rotated_merge_ok(keeper, drop, row, *, same_size=True):
@@ -846,7 +907,7 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
             # 회전만 다른 사본 — 3-4단계에서 남길 이미지를 고른 뒤 화면 방향을 병합할 수 있는지 확인합니다
             rotated_edges.append((a_id, b_id))
             continue
-        if not strict_hash:
+        if not hashes_resize_ok(a, b, source_path, dhash_cache, strict=strict_hash):
             note_pair(a_id, b_id, "skip", KIND_RESIZED, ["지각 해시가 엄격 기준과 다름"])
             continue
         pa, pb = _pixels(a), _pixels(b)
@@ -993,6 +1054,9 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
                          keep_id=keeper, drop_id=drop)
             continue
         why = pair_conflicts(conn, kp, dp)
+        if rule == ORIGINAL_RULE and "촬영 시각이 다름" in why and _resize_time_allowed(kp, dp, row):
+            # 크기를 줄인 사본은 양쪽 촬영 시각이 초까지 있고 ±1초 이하 + 픽셀 거의 같음(1.0·4.0)이면 같은 순간으로 봅니다
+            why = [w for w in why if w != "촬영 시각이 다름"]
         if rule == SAME_RULE:
             why += _same_conflicts(kp, dp)
             detail = SAME_DETAIL

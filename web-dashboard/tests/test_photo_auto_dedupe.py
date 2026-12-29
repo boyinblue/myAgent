@@ -611,6 +611,51 @@ class AutoDedupeTest(base.BurstTestCase):
         self.assertTrue(any("JPEG 끝 뒤 데이터" in r for c in plan["conflict"] for r in c["reasons"]))
         self.assertTrue((self.root / "Pictures/자동 올리기/b.jpg").exists())
 
+    # ---- 규칙 4 완화: 재압축 JPG — 날짜만(YYYY-MM-DD) 있는 촬영 시각은 날짜가 같으면 허용 ----
+    def test_recompressed_jpg_date_only_taken_at_same_day_is_cleaned(self):
+        """재압축 JPG 사본 — 양쪽 또는 한쪽 촬영 시각이 날짜만(10자)이면 날짜가 같을 때 정리한다 (2020-11-06 4쌍)."""
+        cases = (("2020-11-06", "2020-11-06", None), ("2020-11-06", "2020-11-06T15:02:04", "bright"))
+        for i, (ta, tb, look) in enumerate(cases):
+            keep = self.photo(f"img_{i}.jpg", folder="Pictures/20년도/202011", quality=95, taken=ta, tone=look)
+            drop = self.photo(f"img_{i}.jpg", folder="Pictures/자동 올리기", quality=75, taken=tb, tone=look)
+            self.pair(keep, drop, 0)
+            plan = self.plan()
+            self.assertEqual(self.autos(plan), [("recomp", keep, drop)])
+            self.assertEqual(plan["conflict"], [])
+            self.assertEqual(auto.apply_plan(self.conn, self.cfg, plan)["moved"], 1)
+            self.assertTrue((self.root / f"Pictures/20년도/202011/img_{i}.jpg").exists())
+            self.assertFalse((self.root / f"Pictures/자동 올리기/img_{i}.jpg").exists())
+
+    def test_recompressed_jpg_date_only_different_day_is_not_cleaned(self):
+        """날짜만 있는 재압축 JPG 라도 날짜가 다르면(2020-10-21 ↔ 2020-10-23) 정리하지 않는다."""
+        keep = self.photo("a.jpg", folder="Pictures/20년도/202010", quality=95, taken="2020-10-21")
+        drop = self.photo("b.jpg", folder="Pictures/자동 올리기", quality=75, taken="2020-10-23")
+        self.pair(keep, drop, 0)
+        plan = self.plan()
+        self.assertEqual((plan["auto"], plan["conflict"]), ([], []))
+        self.assertGreaterEqual(plan["skipped"], 1)
+        self.assertTrue((self.root / "Pictures/자동 올리기/b.jpg").exists())
+
+    def test_recompressed_jpg_full_time_different_second_is_not_cleaned_even_with_one_date_only(self):
+        """한쪽이 날짜만이어도 다른 쪽 초까지 시각의 날짜가 다르면 허용하지 않는다."""
+        keep = self.photo("a.jpg", folder="Pictures/20년도/202010", quality=95, taken="2020-10-21")
+        drop = self.photo("b.jpg", folder="Pictures/자동 올리기", quality=75, taken="2020-10-23T14:46:23")
+        self.pair(keep, drop, 0)
+        plan = self.plan()
+        self.assertEqual((plan["auto"], plan["conflict"]), ([], []))
+        self.assertGreaterEqual(plan["skipped"], 1)
+
+    def test_recompressed_jpg_both_full_time_different_is_not_cleaned(self):
+        """둘 다 19자 촬영 시각이 있는데 값이 다르면 날짜가 같아도 기존처럼 보류(skip)한다."""
+        keep = self.photo("a.jpg", folder="Pictures/20년도/202011", quality=95, taken="2020-11-06T15:02:04")
+        drop = self.photo("b.jpg", folder="Pictures/자동 올리기", quality=75, taken="2020-11-06T15:02:09")
+        size = self.conn.execute("SELECT size_bytes FROM photos WHERE id = ?", (keep,)).fetchone()[0]
+        self.set_photo(drop, size_bytes=size)      # same_candidates 의 다른 시각·다른 용량 사전 제외 피함
+        self.pair(keep, drop, 0)
+        plan = self.plan()
+        self.assertEqual((plan["auto"], plan["conflict"]), ([], []))
+        self.assertGreaterEqual(plan["skipped"], 1)
+
     def test_same_picture_holds_back_when_date_would_be_lost(self):
         liked = self.photo("liked.jpg", taken=None)
         self.twin(liked, "dated.jpg", extra=b"x")
@@ -733,6 +778,129 @@ class AutoDedupeTest(base.BurstTestCase):
         self.assertFalse(auto._resize_relax_allowed({"diff": 3.5, "local_diff": 14.0}, False))   # 해시 불일치
         self.assertFalse(auto._resize_relax_allowed({"diff": None, "local_diff": None}, True))   # 비율 다름
         self.assertTrue(auto._resize_relax_allowed({"diff": 3.5, "local_diff": 14.0}, True))
+
+    # ---- 규칙 2 완화: 촬영 시각 ±1초 · pHash 0 & dHash ≤ 3 ----
+    def test_resized_copy_within_one_second_is_cleaned(self):
+        """20160214_012428 ↔ 20160214_012429 — 축소본의 촬영 시각이 1초 다르고 픽셀이 일반 한계 안이면 정리한다."""
+        big = self.photo("Orig_1s.jpg", size=(640, 480), taken="2016-02-14T01:24:28")
+        small = self.photo("Small_1s.jpg", size=(480, 360), taken="2016-02-14T01:24:29")
+        self.pair(big, small, 0)
+        plan = self.plan()
+        self.assertEqual(self.autos(plan), [("original", big, small)])
+        self.assertEqual(plan["conflict"], [])
+        res = auto.apply_plan(self.conn, self.cfg, plan)
+        self.assertEqual(res["moved"], 1)
+        self.assertTrue((self.root / "Pictures/Orig_1s.jpg").exists())
+        self.assertFalse((self.root / "Pictures/Small_1s.jpg").exists())
+
+    def test_resized_copy_over_one_second_is_held(self):
+        """시각 차이가 2초 이상이면 기존처럼 보류(충돌)한다."""
+        big = self.photo("Orig_2s.jpg", size=(640, 480), taken="2016-02-14T01:24:28")
+        small = self.photo("Small_2s.jpg", size=(480, 360), taken="2016-02-14T01:24:30")
+        self.pair(big, small, 0)
+        plan = self.plan()
+        self.assertEqual(plan["auto"], [])
+        self.assertTrue(any("촬영 시각이 다름" in r for c in plan["conflict"] for r in c["reasons"]))
+
+    def test_resized_one_second_allowed_only_when_pixels_nearly_identical(self):
+        """±1초 허용은 픽셀이 거의 같은 수준(평균 ≤ 1.0 · 칸 ≤ 4.0)일 때만 — 완화 픽셀(3.5·14.0)에서는 보류."""
+        big = self.photo("Orig_px.jpg", size=(640, 480), taken="2016-02-14T01:24:28")
+        small = self.photo("Small_px.jpg", size=(480, 360), taken="2016-02-14T01:24:29")
+        self.pair(big, small, 0)
+        self._resize_check(big, small, 0, 3.5, 14.0)
+        plan = self.plan()
+        self.assertEqual(plan["auto"], [])
+        self.assertTrue(any("촬영 시각이 다름" in r for c in plan["conflict"] for r in c["reasons"]))
+
+    def test_resized_adjacent_frames_one_second_apart_within_resize_limit_are_held(self):
+        """DSC04781↔DSC04780(2.39·10.0) · DSC04793↔DSC04791(2.29·9.0) — 일반 축소 한계 안이지만 1초 앞 연속 컷이라 보류."""
+        for i, (diff, local) in enumerate(((2.39, 10.0), (2.29, 9.0))):
+            big = self.photo(f"DSC0478{i+1}.JPG", size=(640, 480), taken="2016-05-09T03:25:23", tone=None if i == 0 else "contrast")
+            small = self.photo(f"DSC0478{i}0.JPG", size=(480, 360), taken="2016-05-09T03:25:22", tone=None if i == 0 else "contrast")
+            self.pair(big, small, 0)
+            self._resize_check(big, small, 0, diff, local)
+            plan = self.plan()
+            self.assertEqual(plan["auto"], [])
+            self.assertTrue(any("촬영 시각이 다름" in r for c in plan["conflict"] for r in c["reasons"]))
+            auto.apply_plan(self.conn, self.cfg, plan)   # 아무 것도 옮기지 않음
+            self.conn.execute("DELETE FROM photo_similar_pairs")
+            self.conn.commit()
+
+    def test_resized_consecutive_cut_one_second_apart_stays_held(self):
+        """DSC04778 ↔ DSC04776 처럼 1초 앞 연속 컷은 픽셀 차이가 커서(6.515·18.0) 절대 합치지 않는다."""
+        big = self.photo("DSC04778.JPG", size=(640, 480), taken="2016-05-09T03:23:54")
+        small = self.photo("DSC04776.JPG", size=(480, 360), taken="2016-05-09T03:23:53")
+        self.pair(big, small, 0)
+        self._resize_check(big, small, 0, 6.515, 18.0)
+        plan = self.plan()
+        self.assertEqual(plan["auto"], [])
+        self.assertTrue(any("그림이 조금 다름" in r for c in plan["conflict"] for r in c["reasons"]))
+
+    def _same_phash(self, pid, other_pid):
+        row = self.conn.execute("SELECT phash, phash_variants FROM photos WHERE id = ?", (other_pid,)).fetchone()
+        self.set_photo(pid, phash=row[0], phash_variants=row[1])
+
+    def test_resized_copy_phash_zero_dhash_up_to_3_is_cleaned(self):
+        """DSC04624 처럼 pHash 0 · dHash 2~3비트 차이인 축소본은 픽셀이 일반 한계 안이면 정리한다."""
+        for i, bits in enumerate((2, 3)):
+            look = None if i == 0 else "contrast"
+            big = self.photo(f"Orig_h{i}.jpg", size=(640, 480), taken=f"2016-02-14T01:24:2{i}", tone=look)
+            small = self.photo(f"Small_h{i}.jpg", size=(480, 360), taken=f"2016-02-14T01:24:2{i}", tone=look)
+            self._same_phash(small, big)       # pHash 완전 일치(0)
+            self.flip_dhash(small, bits)        # dHash 만 2~3비트 차이 (엄격 기준 1비트 밖)
+            self.pair(big, small, 0)
+            plan = self.plan()
+            self.assertEqual(self.autos(plan), [("original", big, small)])
+            self.assertEqual(plan["conflict"], [])
+            self.assertEqual(auto.apply_plan(self.conn, self.cfg, plan)["moved"], 1)
+            self.assertTrue((self.root / f"Pictures/Orig_h{i}.jpg").exists())
+            self.assertFalse((self.root / f"Pictures/Small_h{i}.jpg").exists())
+
+    def test_resized_copy_hash_relax_with_one_second_gap_is_cleaned(self):
+        """pHash 0 · dHash 2비트 완화와 ±1초 허용이 함께 성립하면 정리한다."""
+        big = self.photo("Orig_hs.jpg", size=(640, 480), taken="2016-02-14T01:29:00")
+        small = self.photo("Small_hs.jpg", size=(480, 360), taken="2016-02-14T01:29:01")
+        self._same_phash(small, big)
+        self.flip_dhash(small, 2)
+        self.pair(big, small, 0)
+        plan = self.plan()
+        self.assertEqual(self.autos(plan), [("original", big, small)])
+        self.assertEqual(plan["conflict"], [])
+
+    def test_resized_copy_hash_relax_blocks_dhash_4(self):
+        """pHash 0 이어도 dHash 가 4비트 차이면 허용하지 않는다."""
+        big = self.photo("Orig_hb.jpg", size=(640, 480), taken="2016-02-14T01:25:00")
+        small = self.photo("Small_hb.jpg", size=(480, 360), taken="2016-02-14T01:25:00")
+        self._same_phash(small, big)
+        self.flip_dhash(small, 4)
+        self.pair(big, small, 0)
+        plan = self.plan()
+        self.assertEqual((plan["auto"], plan["conflict"]), ([], []))
+        self.assertGreaterEqual(plan["skipped"], 1)
+
+    def test_resized_copy_hash_relax_requires_phash_zero(self):
+        """dHash 가 2비트 차이여도 pHash 가 1비트라도 다르면(pHash > 0) 허용하지 않는다."""
+        big = self.photo("Orig_hp.jpg", size=(640, 480), taken="2016-02-14T01:26:00")
+        small = self.photo("Small_hp.jpg", size=(480, 360), taken="2016-02-14T01:26:00")
+        self.set_photo(big, phash="0" * 16, phash_variants=None)
+        self.set_photo(small, phash=f"{1:016x}", phash_variants=None)   # pHash 거리 1
+        self.flip_dhash(small, 2)
+        self.pair(big, small, 0)
+        plan = self.plan()
+        self.assertEqual((plan["auto"], plan["conflict"]), ([], []))
+        self.assertGreaterEqual(plan["skipped"], 1)
+
+    def test_resized_copy_hash_relax_requires_normal_pixel_limit(self):
+        """pHash 0 · dHash 2비트여도 픽셀 차이가 일반 축소 한계(3.0·10.0) 밖이면 허용하지 않는다."""
+        big = self.photo("Orig_hr.jpg", size=(640, 480), taken="2016-02-14T01:27:00")
+        small = self.photo("Small_hr.jpg", size=(480, 360), taken="2016-02-14T01:27:00")
+        self._same_phash(small, big)
+        self.flip_dhash(small, 2)
+        self.pair(big, small, 0)
+        self._resize_check(big, small, 0, 3.5, 14.0)
+        plan = self.plan()
+        self.assertEqual(plan["auto"], [])
+        self.assertGreaterEqual(plan["skipped"], 1)
 
     # ---- 규칙 5: 회전만 다른 사본 ----
     def _match_display_rotation(self, keep, drop):
