@@ -786,6 +786,42 @@ class AutoDedupeTest(base.BurstTestCase):
                             for c in plan["conflict"]))
         self.assertTrue((self.root / "Pictures/자동 올리기/P_0711.HEIC").exists())
 
+    # ---- 규칙 5: 같은 해상도 JPG 180° 회전 사본 (2021-01-15 IMG_8460) ----
+    def _rotated_same_size_pair(self):
+        """640×480 같은 해상도 JPG 두 장 — 날짜 폴더 원본(EXIF 3) vs 자동 올리기 180° 회전 사본(EXIF 3).
+        실제 IMG_8460 처럼 두 파일 모두 EXIF Orientation=3 이고 저장 픽셀이 180° 달라 비교 turn=180 이 나옵니다."""
+        keep = self.photo("20210115_090624.jpg", folder="Pictures/21년도/202101", orientation=3, quality=95)
+        drop = self.photo("20210115_090624.jpg", folder="Pictures/자동 올리기", orientation=3, rotate=180, quality=75)
+        self.pair(keep, drop, 0)
+        return keep, drop
+
+    def test_rotated_same_size_jpg_copy_is_cleaned_and_keeps_display_rotation(self):
+        """가로·세로가 같은 180° 회전 JPG 사본도 규칙 5 로 정리하고 원본의 보기 회전(180°)을 유지합니다."""
+        keep, drop = self._rotated_same_size_pair()
+        self.flag(keep, rotation=180)                    # 실제 원본처럼 보기 회전 180° 로 바로 세워 둔 상태
+        plan = self.plan()
+        self.assertEqual(self.autos(plan), [("rotated", keep, drop)])
+        self.assertEqual(plan["auto"][0]["kind"], auto.KIND_ROTATED)
+        self.assertIn("180° 회전하면 같은 그림", plan["auto"][0]["detail"])
+        self.assertEqual(plan["conflict"], [])
+        res = auto.apply_plan(self.conn, self.cfg, plan)
+        self.assertEqual(res["moved"], 1)
+        self.assertTrue((self.root / "Pictures/21년도/202101/20210115_090624.jpg").exists())
+        self.assertFalse((self.root / "Pictures/자동 올리기/20210115_090624.jpg").exists())
+        self.assertEqual(self.flags(keep).get("rotation", 0), 180)   # 원본 보기 회전 유지
+        self.assertEqual(self.plan()["auto"], [])
+
+    def test_rotated_same_size_jpg_copy_with_conflict_is_held(self):
+        """180° 회전 같은 해상도 JPG 사본이어도 자르기 편집 등 충돌이 있으면 보류합니다."""
+        keep, drop = self._rotated_same_size_pair()
+        self.flag(keep, rotation=180)
+        self.flag(drop, crop_json='{"x": 0.1, "y": 0.1, "w": 0.8, "h": 0.8}')   # 사본에만 자르기 편집
+        plan = self.plan()
+        self.assertEqual(plan["auto"], [])
+        self.assertTrue(any(c.get("kind") == auto.KIND_ROTATED and any("자르기" in r for r in c["reasons"])
+                            for c in plan["conflict"]))
+        self.assertTrue((self.root / "Pictures/자동 올리기/20210115_090624.jpg").exists())
+
     # ---- 3원칙(2026-12-28): 화질 · 위치 · 병합, 이미지 A ≠ 위치 B ----
     def test_heic_in_auto_upload_relocates_into_named_jpg_folder(self):
         h = self.photo("IMG_2001.HEIC", kind="heic", folder="Pictures/자동 올리기")

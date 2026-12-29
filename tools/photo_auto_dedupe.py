@@ -880,6 +880,10 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
         if verdict == "pending":
             note_pair(a_id, b_id, "pending", KIND_SAME, [detail])
             continue
+        if verdict == "rotated":
+            # 회전만 다른 사본 — 3-4단계(규칙 5)에서 남길 이미지를 고르고 화면 방향을 병합할 수 있는지 확인합니다
+            rotated_edges.append((a_id, b_id))
+            continue
         if verdict == "same":
             da, db = digest_of(a_id), digest_of(b_id)
             if da is not None and db is not None:
@@ -893,7 +897,7 @@ def build_plan(conn, cfg, *, source_path=None, budget=60.0):
                     # 규칙 4 — 같은 해상도·같은 촬영 시각에 다시 압축한 JPG 사본 (3-3단계에서 남길 쪽을 고름)
                     recomp_edges.append((a_id, b_id))
                     continue
-        # 그림이 다르거나 · 돌려야 맞거나 · 촬영 시각·해상도가 달라 자동 정리 대상이 아님
+        # 그림이 다르거나 · 촬영 시각·해상도가 달라 자동 정리 대상이 아님
         note_pair(a_id, b_id, "skip", KIND_SAME, [detail])
     edges += same_edges
     same_sets = [set(g) for g in _union_groups(same_edges)]
