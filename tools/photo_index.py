@@ -48,7 +48,7 @@
     python tools/photo_index.py backfill-pokemon-tags [--dry-run] [--limit N]
                                                       # 파일 경로·AI 분석 결과에 포켓몬고 흔적이 있는 사진에 '포켓몬고' 태그 붙이기
     python tools/photo_index.py scan-codes [--dry-run] [--limit N] [--recheck]
-                                                      # OpenCV 로 바코드·QR 검출 + text_in_image 쿠폰 문구 판정 → 시스템 태그
+                                                      # OpenCV·zxing-cpp 로 바코드·QR 검출 + text_in_image 쿠폰 문구 판정 → 시스템 태그
                                                       # (검사 결과는 photo_code_scan 에 캐시, 기본은 후보 우선·증분)
     python tools/photo_index.py reprocess-raw [--dry-run] [--limit N]
                                                       # 오류로 남은 RAW 사진을 짝 JPG(없으면 내장 미리보기로 생성)·
@@ -411,7 +411,7 @@ CREATE TABLE IF NOT EXISTS photo_tags (
     PRIMARY KEY (sha256, tag)
 );
 
--- OpenCV 바코드·QR 검출 캐시 (tools/photo_index.py scan-codes). 디코드 원문·URL·번호는 저장하지 않고
+-- OpenCV·zxing-cpp 바코드·QR 검출 캐시 (tools/photo_index.py scan-codes). 디코드 원문·URL·번호는 저장하지 않고
 -- 검출 여부(불리언)와 처리 상태만 남깁니다. version 이 바뀌면 전체를 다시 검사할 수 있습니다.
 CREATE TABLE IF NOT EXISTS photo_code_scan (
     sha256 TEXT PRIMARY KEY,
@@ -6223,7 +6223,8 @@ def code_scan_settings(cfg):
 
 def _code_scan_candidates(conn, cfg, roots, *, limit=0, recheck=False, prioritize=True):
     """아직 photo_code_scan 에 없는(또는 recheck) 이미지 사진 후보를 고릅니다.
-    우선순위: 기존 바코드·쿠폰·QR 태그/쿠폰성 OCR 글 → PNG → 작은 이미지(≤1600) → 최근 5,000장 → 나머지."""
+    우선순위: 바코드·QR·쿠폰·회원증·기프티콘 태그(사용자/AI 포함) · 쿠폰성 OCR 글 → PNG →
+    작은 이미지(≤1600) → 최근 5,000장 → 나머지."""
     names = sorted(roots or {})
     if not names:
         return []
@@ -6231,11 +6232,14 @@ def _code_scan_candidates(conn, cfg, roots, *, limit=0, recheck=False, prioritiz
     media_marks = ", ".join("?" * len(names))
     ext_marks = ", ".join("?" * len(exts))
     kw_likes = ["%쿠폰%", "%QR%", "%바코드%", "%교환처%", "%교환권%", "%유효기간%",
-                "%사용기간%", "%상품권%", "%기프티콘%", "%할인권%", "%금액권%"]
+                "%사용기간%", "%상품권%", "%기프티콘%", "%할인권%", "%금액권%",
+                "%회원증%", "%회원카드%", "%멤버십%"]
     kw_sql = " OR ".join("a.text_in_image LIKE ?" for _ in kw_likes)
-    tag_sql = pst.sql_in_list((pst.TAG_BARCODE, pst.TAG_QR, "qr", pst.TAG_COUPON))
+    # 사용자·AI 태그도 우선 후보로: 바코드 · QR · 쿠폰 · 회원증 · 기프티콘 (부분 일치, 소문자 비교)
+    tag_likes = ["%바코드%", "%qr%", "%쿠폰%", "%회원증%", "%기프티콘%"]
+    tag_sql = " OR ".join("lower(t.tag) LIKE ?" for _ in tag_likes)
     priority_sql = f"""CASE
-        WHEN EXISTS (SELECT 1 FROM photo_tags t WHERE t.sha256 = p.sha256 AND t.tag IN ({tag_sql})) THEN 0
+        WHEN EXISTS (SELECT 1 FROM photo_tags t WHERE t.sha256 = p.sha256 AND ({tag_sql})) THEN 0
         WHEN EXISTS (SELECT 1 FROM photo_ai a WHERE a.sha256 = p.sha256 AND ({kw_sql})) THEN 0
         WHEN EXISTS (SELECT 1 FROM photo_files f2 WHERE f2.photo_id = p.id AND f2.missing = 0
                      AND lower(COALESCE(f2.extension, '')) = '.png') THEN 1
@@ -6263,7 +6267,8 @@ def _code_scan_candidates(conn, cfg, roots, *, limit=0, recheck=False, prioritiz
     if not recheck:
         params.append(pst.CODE_SCAN_VERSION)
     if prioritize:
-        params.extend(kw_likes)   # ORDER BY 안의 photo_ai LIKE 자리표시자
+        params.extend(tag_likes)   # ORDER BY 안의 photo_tags LIKE 자리표시자
+        params.extend(kw_likes)    # ORDER BY 안의 photo_ai LIKE 자리표시자
     if limit:
         params.append(int(limit))
     return conn.execute(sql, params).fetchall()
@@ -6271,7 +6276,7 @@ def _code_scan_candidates(conn, cfg, roots, *, limit=0, recheck=False, prioritiz
 
 def scan_codes(conn, cfg, *, limit=0, dry_run=False, recheck=False, prioritize=True,
                budget_seconds=0, quiet=False):
-    """OpenCV 로 이미지의 바코드·QR 을 검출하고 쿠폰 문구를 판정해 시스템 태그를 붙입니다 (증분·캐시).
+    """zxing-cpp 보조 디코더·OpenCV 로 이미지의 바코드·QR 을 검출하고 쿠폰 문구를 판정해 시스템 태그를 붙입니다 (증분·캐시).
     - photo_code_scan 에 검출 여부만 캐시해 같은 사진을 매번 다시 열지 않습니다.
     - dry_run 은 이미지만 읽어 검출하고 DB(캐시·태그·히스토리)는 바꾸지 않습니다.
     - budget_seconds 가 있으면 그 시간이 지난 뒤 중단하고, 남은 사진은 다음 실행에서 이어 갑니다.
@@ -6562,7 +6567,7 @@ def main():
     p_pk.add_argument("--dry-run", action="store_true", help="붙일 사진만 보여 주고 DB 는 그대로")
     p_pk.add_argument("--limit", type=int, default=0, help="최대 확인 사진 수 (테스트용)")
     p_code = sub.add_parser("scan-codes",
-                            help="OpenCV 로 바코드·QR 검출 + text_in_image 쿠폰 문구 판정 → 시스템 태그 (증분 캐시)")
+                            help="zxing-cpp·OpenCV 로 바코드·QR 검출 + text_in_image 쿠폰 문구 판정 → 시스템 태그 (증분 캐시)")
     p_code.add_argument("--limit", type=int, default=0, help="최대 검사 사진 수 (0=대상 전체)")
     p_code.add_argument("--dry-run", action="store_true", help="검출 결과만 세고 DB(캐시·태그)는 바꾸지 않음")
     p_code.add_argument("--recheck", action="store_true", help="이미 캐시가 있어도 다시 검사")

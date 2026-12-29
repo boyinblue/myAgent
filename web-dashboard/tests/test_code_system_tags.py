@@ -6,6 +6,8 @@
 - 쿠폰 문구: 강한 키워드·기간+단서·실제 코드+문구 조합은 통과, 일반 영수증·카드·간판·교환기는 차단.
 - OpenCV: 합성 EAN-13 바코드·QR 이미지에서 실제 검출 성공, 흰 이미지·깨진 파일은 검출 안 함.
   디코드된 값(번호·URL)은 결과에 남기지 않습니다 (불리언만).
+- zxing-cpp 보조 디코더: 1D(Code128 등)는 바코드 · QR/2D 는 QR 로 분류, cv2 실패를 구제,
+  미설치·오류 시 OpenCV 단독 폴백 안전성, 원문 미반환.
 - DB: source='system' 부여 · user 유지 · ai→system 승격 · 멱등 · 쿠폰 문구 dry-run 백필.
 - 스캔: photo_code_scan 캐시 · 후보 선택 · scan_codes() · 새 사진 index_file 자동 태그.
 
@@ -43,6 +45,12 @@ try:
     HAS_CV2 = True
 except Exception:
     HAS_CV2 = False
+
+try:
+    import zxingcpp  # noqa: F401
+    HAS_ZXING = True
+except Exception:
+    HAS_ZXING = False
 
 
 def _sha(path):
@@ -135,6 +143,133 @@ class VisualDetectionTest(unittest.TestCase):
             self.assertFalse(bad["qr"])
 
 
+class ZxingFallbackTest(unittest.TestCase):
+    class _FakeFormat:
+        def __init__(self, name=None, text=None):
+            self.name = name
+            self._text = text or ""
+
+        def __str__(self):
+            return self._text
+
+    class _FakeBarcode:
+        def __init__(self, fmt, text="", valid=True, raw=b""):
+            self.format = fmt
+            self.text = text
+            self.valid = valid
+            self.bytes = raw
+
+    class _FakeZxing:
+        def __init__(self, items=None, exc=None):
+            self.items = items or []
+            self.exc = exc
+            self.calls = 0
+
+        def read_barcodes(self, image):
+            self.calls += 1
+            if self.exc:
+                raise self.exc
+            return self.items
+
+    def test_zxing_format_kind_maps_linear_to_barcode_and_2d_to_qr(self):
+        for name in ("Code128", "Code39", "Code93", "ITF", "ITF14", "Codabar",
+                     "EAN13", "EAN8", "UPCA", "UPCE", "DataBar", "DataBarExp"):
+            self.assertEqual(pst._zxing_format_kind(self._FakeFormat(name)), "barcode", name)
+        for name in ("QRCode", "QRCodeModel1", "QRCodeModel2", "MicroQRCode", "RMQRCode",
+                     "DataMatrix", "Aztec", "PDF417", "MaxiCode"):
+            self.assertEqual(pst._zxing_format_kind(self._FakeFormat(name)), "qr", name)
+        self.assertIsNone(pst._zxing_format_kind(self._FakeFormat("NONE")))
+        self.assertIsNone(pst._zxing_format_kind(None))
+
+        class _StrFormat:
+            def __str__(self):
+                return "BarcodeFormat.Code128"
+
+        self.assertEqual(pst._zxing_format_kind(_StrFormat()), "barcode")
+
+    def test_zxing_detect_returns_only_boolean_flags(self):
+        secret = "SECRET-NUMBER-99887766"
+        fake = self._FakeZxing([self._FakeBarcode(self._FakeFormat("Code128"), text=secret)])
+        with mock.patch.object(pst, "_zxing_load", return_value=fake):
+            res = pst._zxing_detect("dummy-image")
+        self.assertEqual(res, (True, False))
+        self.assertNotIn(secret, repr(res))
+
+        fake = self._FakeZxing([self._FakeBarcode(self._FakeFormat("QRCode"), text="https://secret.example")])
+        with mock.patch.object(pst, "_zxing_load", return_value=fake):
+            self.assertEqual(pst._zxing_detect("dummy"), (False, True))
+
+        # 체크섬 무효(valid=False) · 빈 내용은 세지 않습니다
+        fake = self._FakeZxing([
+            self._FakeBarcode(self._FakeFormat("Code128"), text="1234", valid=False),
+            self._FakeBarcode(self._FakeFormat("QRCode"), text="", raw=b""),
+        ])
+        with mock.patch.object(pst, "_zxing_load", return_value=fake):
+            self.assertEqual(pst._zxing_detect("dummy"), (False, False))
+
+        # read_barcodes 예외 · 모듈 없음도 조용히 (False, False)
+        fake = self._FakeZxing(exc=RuntimeError("boom"))
+        with mock.patch.object(pst, "_zxing_load", return_value=fake):
+            self.assertEqual(pst._zxing_detect("dummy"), (False, False))
+        with mock.patch.object(pst, "_zxing_load", return_value=None):
+            self.assertEqual(pst._zxing_detect("dummy"), (False, False))
+
+    def test_zxing_load_returns_none_when_not_installed(self):
+        with mock.patch.dict(sys.modules, {"zxingcpp": None}):
+            self.assertIsNone(pst._zxing_load())
+
+    @unittest.skipUnless(HAS_CV2, "cv2 없음")
+    def test_zxing_payload_is_never_put_into_detect_result(self):
+        from PIL import Image
+        secret = "SECRET-BARCODE-5566778899"
+        fake = self._FakeZxing([self._FakeBarcode(self._FakeFormat("Code128"), text=secret)])
+        with tempfile.TemporaryDirectory() as td:
+            blank = Path(td) / "blank.png"
+            Image.new("RGB", (320, 320), "white").save(blank)
+            with mock.patch.object(pst, "_zxing_load", return_value=fake):
+                res = pst.detect_codes_in_image(blank)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["barcode"], res)
+        self.assertFalse(res["qr"], res)
+        self.assertNotIn(secret, json.dumps(res, ensure_ascii=False))
+        self.assertEqual(set(res), {"ok", "barcode", "qr", "error", "elapsed_ms"})
+
+    @unittest.skipUnless(HAS_CV2 and HAS_ZXING, "cv2/zxingcpp 없음")
+    def test_real_zxing_detects_what_opencv_mock_fails_to_decode(self):
+        with mock.patch.object(pst, "_barcode_decoded", return_value=False), \
+             mock.patch.object(pst, "_qr_decoded", return_value=False):
+            bc = pst.detect_codes_in_image(BARCODE_PNG)
+            qr = pst.detect_codes_in_image(QR_PNG)
+        self.assertTrue(bc["ok"], bc)
+        self.assertTrue(bc["barcode"], bc)
+        self.assertFalse(bc["qr"], bc)
+        self.assertTrue(qr["ok"], qr)
+        self.assertTrue(qr["qr"], qr)
+        self.assertFalse(qr["barcode"], qr)
+
+    @unittest.skipUnless(HAS_CV2, "cv2 없음")
+    def test_missing_zxing_falls_back_to_opencv(self):
+        with mock.patch.object(pst, "_zxing_load", return_value=None):
+            bc = pst.detect_codes_in_image(BARCODE_PNG)
+            qr = pst.detect_codes_in_image(QR_PNG)
+        self.assertTrue(bc["ok"], bc)
+        self.assertTrue(bc["barcode"], bc)
+        self.assertTrue(qr["ok"], qr)
+        self.assertTrue(qr["qr"], qr)
+
+    @unittest.skipUnless(HAS_CV2, "cv2 없음")
+    def test_when_zxing_finds_nothing_opencv_is_still_consulted(self):
+        with mock.patch.object(pst, "_zxing_detect", return_value=(False, False)), \
+             mock.patch.object(pst, "_barcode_decoded", return_value=True) as mb, \
+             mock.patch.object(pst, "_qr_decoded", return_value=True) as mq:
+            res = pst.detect_codes_in_image(BARCODE_PNG)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["barcode"], res)
+        self.assertTrue(res["qr"], res)
+        self.assertEqual(mb.call_count, 1)
+        self.assertEqual(mq.call_count, 1)
+
+
 class CodeTagDbTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -196,6 +331,11 @@ class CodeTagDbTest(unittest.TestCase):
         up = pst.tag_visual_codes_for_sha(self.conn, ai_p["sha256"], True, False, "", commit=True)
         self.assertTrue(up["barcode"]["upgraded"])
         self.assertEqual(self.tags_of(ai_p["sha256"]), {(TAG_BARCODE, "system")})
+
+        user_p = self.add_photo(tags=[(TAG_BARCODE, "user")])
+        kept = pst.tag_visual_codes_for_sha(self.conn, user_p["sha256"], True, False, "", commit=True)
+        self.assertTrue(kept["barcode"]["kept_user"])
+        self.assertEqual(self.tags_of(user_p["sha256"]), {(TAG_BARCODE, "user")})
 
     def test_backfill_coupon_text_dry_run_apply_idempotent(self):
         hit = self.add_photo(text="할인 쿠폰")
@@ -287,6 +427,29 @@ class ScanCodesIntegrationTest(unittest.TestCase):
         return {(r[0], r[1]) for r in self.conn.execute(
             "SELECT tag, source FROM photo_tags WHERE sha256 = ?", (sha,))}
 
+    def add_big_media_photo(self, name, *, tags=(), text=None):
+        """우선순위 테스트용 — 큰(>1600) JPG 한 장을 매체 폴더에 넣고 DB 에 등록합니다."""
+        from PIL import Image
+        dest = self.root / name
+        seed = sum(name.encode("utf-8"))
+        Image.new("RGB", (3000, 2000), ((seed * 7) % 256, (seed * 13) % 256, (seed * 29) % 256)).save(dest)
+        sha = _sha(dest)
+        pid = self.conn.execute(
+            "INSERT INTO photos (sha256, size_bytes, format, media_type, width, height, first_indexed_at) "
+            "VALUES (?, ?, 'JPEG', 'image', 3000, 2000, ?)", (sha, dest.stat().st_size, pix.now_iso())).lastrowid
+        self.conn.execute(
+            "INSERT INTO photo_files (photo_id, media_id, rel_path, file_name, extension, missing) "
+            "VALUES (?, 1, ?, ?, '.jpg', 0)", (pid, name, name))
+        for tag, source in tags:
+            self.conn.execute("INSERT OR IGNORE INTO photo_tags (sha256, tag, source) VALUES (?, ?, ?)",
+                              (sha, tag, source))
+        if text is not None:
+            self.conn.execute(
+                "INSERT INTO photo_ai (sha256, model, text_in_image, raw, analyzed_at) VALUES (?, 'vision', ?, '{}', ?)",
+                (sha, text, pix.now_iso()))
+        self.conn.commit()
+        return {"id": int(pid), "sha256": sha}
+
     @unittest.skipUnless(HAS_CV2, "cv2 없음")
     def test_scan_codes_tags_barcode_qr_coupon_and_caches(self):
         bc = self.add_media_photo(BARCODE_PNG, "barcode.png",
@@ -351,6 +514,47 @@ class ScanCodesIntegrationTest(unittest.TestCase):
         self.assertIn((TAG_BARCODE, "system"), self.tags_of(row[0]))
         cache = self.conn.execute("SELECT status, barcode FROM photo_code_scan WHERE sha256 = ?", (row[0],)).fetchone()
         self.assertEqual(tuple(cache), ("ok", 1))
+
+    def test_priority_order_puts_member_card_tags_and_ocr_before_png(self):
+        # 최신 큰 JPG 들 사이에서도 회원증·바코드·쿠폰·기프티콘·QR 태그(사용자·AI)와 OCR 글 사진이 먼저 뽑힙니다.
+        self.add_big_media_photo("plain.jpg")
+        png = self.add_media_photo(BARCODE_PNG, "old.png")
+        member = self.add_big_media_photo("member.jpg", tags=[("도서관회원증", "user")])
+        ocr = self.add_big_media_photo("ocr.jpg", text="안양시립도서관 모바일 회원증")
+        ai_tag = self.add_big_media_photo("aitag.jpg", tags=[("바코드", "ai")])
+        coupon = self.add_big_media_photo("coupon.jpg", tags=[("쿠폰", "user")])
+        rows = pix._code_scan_candidates(self.conn, self.cfg, {"SSD": self.root}, prioritize=True)
+        first = [r["sha256"] for r in rows[:4]]
+        self.assertEqual(set(first), {member["sha256"], ocr["sha256"], ai_tag["sha256"], coupon["sha256"]})
+        self.assertEqual(rows[4]["sha256"], png["sha256"])
+
+    def test_version_1_cache_is_ignored_after_version_bump(self):
+        self.assertEqual(pst.CODE_SCAN_VERSION, 2)
+        bc = self.add_media_photo(BARCODE_PNG, "old_v1.png")
+        pst.save_code_scan_result(self.conn, bc["sha256"], False, False, version=1, commit=True)
+        rows = pix._code_scan_candidates(self.conn, self.cfg, {"SSD": self.root}, prioritize=True)
+        self.assertIn(bc["sha256"], [r["sha256"] for r in rows])
+        pst.save_code_scan_result(self.conn, bc["sha256"], True, False, commit=True)  # version 2
+        rows2 = pix._code_scan_candidates(self.conn, self.cfg, {"SSD": self.root}, prioritize=True)
+        self.assertNotIn(bc["sha256"], [r["sha256"] for r in rows2])
+        rows3 = pix._code_scan_candidates(self.conn, self.cfg, {"SSD": self.root},
+                                          prioritize=True, recheck=True)
+        self.assertIn(bc["sha256"], [r["sha256"] for r in rows3])
+
+    @unittest.skipUnless(HAS_CV2 and HAS_ZXING, "cv2/zxingcpp 없음")
+    def test_scan_codes_v2_tags_zxing_detection_and_records_version(self):
+        bc = self.add_media_photo(BARCODE_PNG, "libcard.png")
+        with mock.patch.object(pix, "_connected_roots", return_value={"SSD": self.root}), \
+             mock.patch.object(pst, "_barcode_decoded", return_value=False), \
+             mock.patch.object(pst, "_qr_decoded", return_value=False):
+            stats = pix.scan_codes(self.conn, self.cfg, quiet=True)
+        self.assertEqual(stats["scanned"], 1)
+        self.assertEqual(stats["barcode_detected"], 1)
+        self.assertIn((TAG_BARCODE, "system"), self.tags_of(bc["sha256"]))
+        row = self.conn.execute(
+            "SELECT version, status, barcode, qr FROM photo_code_scan WHERE sha256 = ?",
+            (bc["sha256"],)).fetchone()
+        self.assertEqual(tuple(row), (pst.CODE_SCAN_VERSION, "ok", 1, 0))
 
 
 if __name__ == "__main__":

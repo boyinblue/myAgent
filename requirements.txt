@@ -33,3 +33,4 @@ requests==2.34.2
 typing_extensions==4.16.0
 uritemplate==4.2.0
 urllib3==2.8.0
+zxing-cpp>=3.0.0  # 바코드·QR 보조 디코더 (미설치여도 OpenCV 단독으로 안전하게 폴백)

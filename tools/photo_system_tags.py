@@ -15,10 +15,10 @@
 5. 날짜미상         (key: date_uncertain)  — 촬영일(EXIF)이 없어 파일명·폴더명·수정 시각으로 날짜를 추정해 채운 사진·동영상
                                              (source='system', photo_flags.note 의 '[추정 날짜]'). 예전에 직접 붙이던
                                              그대로의 이름이고, '날짜미정확' · '날짜추정' · '추정 날짜' 는 같은 태그로 모읍니다.
-6. 바코드           (key: barcode)         — OpenCV BarcodeDetector 로 실제 바코드가 디코드된 사진 (source='system').
-                                             디코드된 값·상품번호 같은 원문은 저장하지 않고 검출 여부만 남깁니다.
-7. QR               (key: qr)              — OpenCV QRCodeDetector 로 실제 QR 이 디코드된 사진 (source='system').
-                                             QR 안의 URL·토큰 같은 원문은 저장하지 않고 검출 여부만 남깁니다.
+6. 바코드           (key: barcode)         — OpenCV BarcodeDetector · zxing-cpp 보조 디코더로 실제 1D 바코드가 디코드된 사진
+                                             (source='system'). 디코드된 값·상품번호 같은 원문은 저장하지 않고 검출 여부만 남깁니다.
+7. QR               (key: qr)              — OpenCV QRCodeDetector · zxing-cpp 보조 디코더로 실제 QR(2D) 이 디코드된 사진
+                                             (source='system'). QR 안의 URL·토큰 같은 원문은 저장하지 않고 검출 여부만 남깁니다.
 8. 쿠폰             (key: coupon)          — 사진 속 글자(text_in_image)의 보수적 쿠폰 문구 판정, 또는 실제 바코드·QR 검출 +
                                              쿠폰성 문구 조합 (source='system'). 일반 영수증·간판은 피하도록 조합 규칙을 씁니다.
 9. 카톡사진         (key: kakaotalk)       — 파일 이름(basename)이 카카오톡 저장 형식(KakaoTalk_… · kakaotalk_… 또는
@@ -31,7 +31,8 @@
 - AI 가 붙인 태그 '손상'(사물이 손상된 사진일 수 있음)은 '파일손상' 과 합치지 않습니다.
   TAG_ALIASES 에도 '손상' 을 넣지 않으며, 백필도 '손상' 행은 건드리지 않습니다.
 - 이 모듈은 photo_index.py · photo_faces.py · photo_ai.py 가 import 하므로 다른 모듈을 import 하지 않습니다.
-  (OpenCV·Pillow·numpy 는 detect_codes_in_image() 안에서만 필요할 때 가져옵니다.)
+  (OpenCV·zxing-cpp·Pillow·numpy 는 detect_codes_in_image() 안에서만 필요할 때 가져오며,
+  zxing-cpp 가 설치돼 있지 않으면 조용히 OpenCV 단독으로 동작합니다.)
 """
 
 import argparse
@@ -115,7 +116,8 @@ QR_SOURCE = "system"
 COUPON_SOURCE = "system"
 KAKAOTALK_SOURCE = "system"
 KIDSNOTE_SOURCE = "system"
-CODE_SCAN_VERSION = 1   # 검출 규칙·전처리가 바뀌면 올려서 기존 캐시를 다시 검사할 수 있게 합니다.
+CODE_SCAN_VERSION = 2   # 검출 규칙·전처리가 바뀌면 올려서 기존 캐시를 다시 검사할 수 있게 합니다.
+                        # 2: zxing-cpp 보조 디코더 추가 (1: OpenCV BarcodeDetector·QRCodeDetector 단독)
 
 
 def _squash(text):
@@ -594,6 +596,86 @@ def _decoded_any(value):
         return bool(str(value).strip())
 
 
+# ---------------------------------------------------------------- zxing-cpp 보조 디코더
+# OpenCV BarcodeDetector 는 Code 128 회원증 바코드를 배율에 따라 놓치는 경우가 있어
+# zxing-cpp 를 보조 디코더로 함께 씁니다. zxing-cpp 가 없으면 조용히 건너뜁니다.
+# 어느 경우에도 디코드된 원문(번호·URL)은 반환·저장·로그하지 않고 형식 분류(bool)만 씁니다.
+_ZXING_LINEAR_FORMATS = frozenset({
+    "Code128", "Code39", "Code39Std", "Code39Ext", "Code32", "Code93", "Codabar",
+    "ITF", "ITF14", "DataBar", "DataBarOmni", "DataBarStk", "DataBarStkOmni", "DataBarLtd",
+    "DataBarExp", "DataBarExpStk", "DataBarExpanded", "DataBarLimited",
+    "EAN13", "EAN8", "EAN5", "EAN2", "EANUPC", "ISBN", "UPCA", "UPCE", "PZN",
+    "Telepen", "TelepenAlpha", "TelepenNumeric", "DXFilmEdge",
+})
+_ZXING_QR_FORMATS = frozenset({"QRCode", "QRCodeModel1", "QRCodeModel2", "MicroQRCode", "RMQRCode"})
+_ZXING_OTHER_2D_FORMATS = frozenset({
+    "DataMatrix", "Aztec", "AztecCode", "AztecRune", "PDF417", "CompactPDF417",
+    "MicroPDF417", "MaxiCode",
+})
+
+
+def _zxing_load():
+    """zxing-cpp 모듈을 돌려줍니다. 설치돼 있지 않으면 None (OpenCV 단독으로 계속 동작)."""
+    try:
+        import zxingcpp
+    except Exception:
+        return None
+    return zxingcpp
+
+
+def _zxing_format_kind(fmt):
+    """zxing-cpp 형식 → 'barcode'(1D 선형) · 'qr'(QR 계열·기타 2D 매트릭스) · None(알 수 없음).
+    형식 이름만 보며 디코드된 원문은 보지 않습니다."""
+    name = ""
+    if fmt is not None:
+        name = str(getattr(fmt, "name", "") or "").strip()
+        if not name or name.isdigit():
+            name = str(fmt).rsplit(".", 1)[-1].strip()
+    if not name:
+        return None
+    if name in _ZXING_LINEAR_FORMATS:
+        return "barcode"
+    if name in _ZXING_QR_FORMATS or name in _ZXING_OTHER_2D_FORMATS:
+        return "qr"
+    low = name.lower()
+    if not low or low == "none":
+        return None
+    if "qr" in low or any(k in low for k in ("datamatrix", "aztec", "pdf417", "maxicode")):
+        return "qr"
+    return None
+
+
+def _zxing_detect(image):
+    """zxing-cpp 보조 디코더로 실제 바코드·QR 이 디코드되는지만 bool 로 돌려줍니다 (원문 미보관).
+    돌려줌: (barcode: bool, qr: bool). zxing-cpp 가 없거나 읽지 못하면 (False, False)."""
+    zx = _zxing_load()
+    if zx is None:
+        return False, False
+    try:
+        found = zx.read_barcodes(image)
+    except Exception:
+        return False, False
+    barcode = qr = False
+    for item in found or ():
+        try:
+            if not getattr(item, "valid", True):
+                continue
+            payload = str(getattr(item, "text", "") or "").strip()
+            raw = getattr(item, "bytes", b"") or b""
+            if not payload and not raw:
+                continue
+            kind = _zxing_format_kind(getattr(item, "format", None))
+        except Exception:
+            continue
+        if kind == "barcode":
+            barcode = True
+        elif kind == "qr":
+            qr = True
+        if barcode and qr:
+            break
+    return barcode, qr
+
+
 def _barcode_decoded(detector, image):
     """BarcodeDetector 로 실제 바코드가 디코드됐는지만 bool 로 돌려줍니다 (원문 미보관)."""
     try:
@@ -629,8 +711,10 @@ def _qr_decoded(detector, image):
 
 
 def detect_codes_in_image(path, *, max_dim=1600):
-    """사진 한 장에서 OpenCV 로 바코드·QR 코드가 실제로 디코드되는지 검사합니다.
+    """사진 한 장에서 바코드·QR 코드가 실제로 디코드되는지 검사합니다.
 
+    - 우선 zxing-cpp 보조 디코더(있으면)로 검사하고, 아직 못 찾은 종류만 OpenCV BarcodeDetector·
+      QRCodeDetector 로 채웁니다 (zxing-cpp 미설치 환경은 기존처럼 OpenCV 단독).
     - 큰 사진은 max_dim(기본 1600px)으로 줄여서 CPU·메모리 사용을 줄입니다. EXIF 회전(orientation≠1)만 보정합니다.
     - 디코드에 성공한 사실만 돌려주며, 디코드된 값·URL·번호 원문은 반환하거나 로그에 남기지 않습니다.
     - 돌려줌: {"ok": bool, "barcode": bool, "qr": bool, "error": str|None, "elapsed_ms": int}.
@@ -667,17 +751,23 @@ def detect_codes_in_image(path, *, max_dim=1600):
             result["ok"] = True
             result["elapsed_ms"] = int((time.time() - t0) * 1000)
             return result
+        # zxing-cpp 보조 디코더 먼저 — 찾은 종류는 OpenCV 를 다시 돌리지 않습니다.
+        zx_barcode, zx_qr = _zxing_detect(rgb)
+        result["barcode"] = bool(zx_barcode)
+        result["qr"] = bool(zx_qr)
         errors = []
-        try:
-            bd = cv2.barcode.BarcodeDetector()
-            result["barcode"] = bool(_barcode_decoded(bd, image))
-        except Exception as exc:
-            errors.append(f"barcode: {type(exc).__name__}: {exc}")
-        try:
-            qr = cv2.QRCodeDetector()
-            result["qr"] = bool(_qr_decoded(qr, image))
-        except Exception as exc:
-            errors.append(f"qr: {type(exc).__name__}: {exc}")
+        if not result["barcode"]:
+            try:
+                bd = cv2.barcode.BarcodeDetector()
+                result["barcode"] = bool(_barcode_decoded(bd, image))
+            except Exception as exc:
+                errors.append(f"barcode: {type(exc).__name__}: {exc}")
+        if not result["qr"]:
+            try:
+                qr = cv2.QRCodeDetector()
+                result["qr"] = bool(_qr_decoded(qr, image))
+            except Exception as exc:
+                errors.append(f"qr: {type(exc).__name__}: {exc}")
         result["ok"] = not errors
         if errors:
             result["error"] = "; ".join(errors)[:300]

@@ -5591,7 +5591,7 @@ def api_photo_system_tag(photo_id):
       태그 부여 + 이름 없는 얼굴을 미분류 그룹에서 빼기(히스토리 기록 포함).
     - 주민번호: 정식 이름 '주민번호' 하나로 부여·제거 (AI 분석에서 자동 부여는 source='system').
     - 날짜미상: 정식 이름 '날짜미상' 하나로 부여·제거 (파일명·폴더명·수정 시각으로 날짜를 추정한 사진·동영상에 자동 부여는 source='system').
-    - 바코드·QR·쿠폰: 정식 이름 하나로 부여·제거 (OpenCV/문구 자동 판정은 source='system').
+    - 바코드·QR·쿠폰: 정식 이름 하나로 부여·제거 (OpenCV·zxing-cpp/문구 자동 판정은 source='system').
     응답: {ok, success, photo_id, sha256, tag, on, system_tags, user_tags, ai_tags, ...}"""
     denied = _require_admin()
     if denied:
