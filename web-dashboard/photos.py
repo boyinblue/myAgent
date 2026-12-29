@@ -345,6 +345,17 @@ def _show_sensitive():
             or _filters_sensitive())
 
 
+def _search_includes_locked_sensitive():
+    """관리자가 검색어(q=...)로 찾을 때는 민감 사진도 목록에 함께 넣습니다.
+    목록에는 흐린 미리보기(/api/photos/<id>/blurred)와 locked_sensitive=true 로만 내려가고,
+    클릭해 상세보기를 열 때만 show_sensitive=1 로 선명하게 봅니다. 비관리자·일반 목록에는 들어가지 않습니다."""
+    if not has_request_context() or not _auth["is_admin"]():
+        return False
+    if _show_sensitive():
+        return False
+    return bool((request.args.get("q") or "").strip())
+
+
 def _filters_sensitive():
     """조건 필터(has)에 🔒 민감 사진(sensitive)이 들어 있는지. 이 조건은 관리자만 쓸 수 있습니다."""
     return "sensitive" in [c.strip() for c in (request.args.get("has") or "").split(",")]
@@ -448,11 +459,12 @@ def _allowed_tags_sql(alias="p"):
             f"AND LOWER(pt.tag) IN ({literals}))")
 
 
-def _visibility_clause():
+def _visibility_clause(allow_locked_sensitive=False):
     """이번 요청에서 볼 수 있는 사진 조건: 민감 사진(잠금 풀렸을 때만) + 숨김 사진(관리자가 명시했을 때만)
-    + 비관리자의 허용 사진 태그(allowed_tags)."""
+    + 비관리자의 허용 사진 태그(allowed_tags).
+    allow_locked_sensitive=True 는 관리자 검색(q=...) 목록에서만 — 민감 사진을 흐린 카드(locked_sensitive)로 보여 줍니다."""
     clauses = []
-    if not _show_sensitive():
+    if not _show_sensitive() and not allow_locked_sensitive:
         clauses.append(f"NOT {SENSITIVE_SQL}")
     clauses.append(_hidden_vis_sql())
     allowed = _allowed_tags_sql("p")
@@ -852,6 +864,8 @@ def _photo_summaries(conn, rows, admin, weights=None, cfg=None):
         if admin:
             item["sensitive"] = bool(row["sensitive"])
             item["hidden"] = bool(row["hidden"])
+            # 🔒 검색 결과의 가림 카드: 민감 사진인데 지금은 함께 보기(show_sensitive=1)가 아니면 목록에는 블러로만
+            item["locked_sensitive"] = bool(row["sensitive"]) and not _show_sensitive()
         if row["id"] in weights:
             item["weight"] = round(weights[row["id"]], 6)
         items.append(item)
@@ -1235,7 +1249,7 @@ def _photo_list_where(conn, cfg):
     /api/photos 와 /api/photos/stream 이 같은 출처 검증·관리자/권한·민감·숨김 필터·허용 태그(allowed_tags) 규칙을
     쓰도록 한 곳에 모읍니다."""
     where, params = _filters(conn=conn, cfg=cfg)
-    where += [_visibility_clause()]
+    where += [_visibility_clause(allow_locked_sensitive=_search_includes_locked_sensitive())]
     # 기본 목록은 살아 있는 파일이 있는 사진만. has=missing 이면 사라진 파일만 남은 사진까지 보여 줍니다
     if not _filters_missing():
         where.append(LIVE_FILE_SQL)
@@ -2849,6 +2863,25 @@ def api_photo_image(photo_id):
 
 BLUR_SOURCE_PIXELS = 20    # 이 크기까지 줄인 뒤 다시 키우므로, 받은 쪽에서 선명하게 되돌릴 수 없습니다
 BLUR_OUTPUT_PIXELS = 480
+
+
+@bp.route("/api/photos/<int:photo_id>/blurred")
+def api_photo_blurred(photo_id):
+    """민감 사진의 흐린 미리보기 (관리자 전용). 검색 결과 가림 카드가 쓰며 선명한 원본은 보내지 않습니다."""
+    if not _auth["is_authenticated"]():
+        return _unauthorized()
+    if not _auth["is_admin"]():
+        return _admin_required()
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"error": "not found"}), 404
+    try:
+        data = blurred_preview(conn, cfg, photo_id)
+    finally:
+        conn.close()
+    if data is None:
+        return jsonify({"error": "not found"}), 404
+    return Response(data, mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 def blurred_preview(conn, cfg, photo_id):

@@ -368,11 +368,75 @@ class PhotoSearchStreamTest(_PhotoSearchBase):
         with mock.patch.dict(photos._auth, {"allowed_tags": lambda: ["선우"]}):
             self.assertEqual(stream_ids(), [allowed])
             self.assertEqual(plain_ids(), [allowed])
-        # 관리자는 allowed_tags 와 무관하게 전체
+        # 관리자는 allowed_tags 와 무관하게 전체 — 검색(q)에는 민감 사진도 잠긴 카드로 함께 나옵니다
         self.make_admin(True)
         with mock.patch.dict(photos._auth, {"allowed_tags": lambda: ["선우"]}):
             self.assertEqual(stream_ids(), plain_ids())
-            self.assertEqual(set(stream_ids()), set(expected))
+            self.assertEqual(set(stream_ids()), set(expected) | {sens})
+
+    def test_admin_search_includes_locked_sensitive_and_blurred_route(self):
+        normal = self.add_photo("2025-02-01T10:00:00")
+        sens = self.add_photo("2025-02-03T10:00:00", sensitive=True)
+        hid_sens = self.add_photo("2025-02-04T10:00:00", sensitive=True, hidden=True)
+
+        # 비관리자: 검색(q=...)에도 민감 사진은 0건, show_sensitive=1 은 무시
+        for params in ({"q": "beach"}, {"q": "beach", "show_sensitive": 1}):
+            data = self.get_json("/api/photos?" + urlencode(params))
+            self.assertNotIn(sens, [it["id"] for it in data["items"]])
+
+        self.make_admin(True)
+        # 관리자 검색: 민감 사진이 sensitive·locked_sensitive 로 포함, 숨김 민감은 제외
+        data = self.get_json("/api/photos?" + urlencode({"q": "beach", "per_page": 60}))
+        by_id = {it["id"]: it for it in data["items"]}
+        self.assertIn(sens, by_id)
+        self.assertIn(normal, by_id)
+        self.assertNotIn(hid_sens, by_id)
+        self.assertEqual((by_id[sens]["sensitive"], by_id[sens]["locked_sensitive"]), (True, True))
+        self.assertEqual((by_id[normal]["sensitive"], by_id[normal]["locked_sensitive"]), (False, False))
+        # 스트림도 같은 결과
+        status, events, _ = self.stream_events({"q": "beach", "per_page": 60})
+        self.assertEqual(status, 200)
+        stream_items = {it["id"]: it for e in events if e["type"] == "batch" for it in e["items"]}
+        self.assertEqual((stream_items[sens]["sensitive"], stream_items[sens]["locked_sensitive"]), (True, True))
+        self.assertNotIn(hid_sens, stream_items)
+
+        # show_sensitive=1 이면 잠금이 풀린 것으로 표시 (locked_sensitive=False)
+        data = self.get_json("/api/photos?" + urlencode({"q": "beach", "show_sensitive": 1}))
+        by_id = {it["id"]: it for it in data["items"]}
+        self.assertEqual((by_id[sens]["sensitive"], by_id[sens]["locked_sensitive"]), (True, False))
+        # sensitive_only·has=sensitive 는 예전처럼 show_sensitive 와 같음
+        for params in ({"sensitive_only": 1}, {"has": "sensitive"}):
+            data = self.get_json("/api/photos?" + urlencode(params))
+            items = {it["id"]: it for it in data["items"]}
+            self.assertIn(sens, items)
+            self.assertEqual((items[sens]["sensitive"], items[sens]["locked_sensitive"]), (True, False))
+
+        # q 없이 관리자 일반 목록은 예전처럼 민감 사진이 빠짐 (잠긴 카드 기능은 검색에만)
+        data = self.get_json("/api/photos?" + urlencode({"per_page": 60}))
+        self.assertNotIn(sens, [it["id"] for it in data["items"]])
+
+    def test_blurred_route_admin_only_no_store(self):
+        sens = self.add_photo("2025-02-03T10:00:00", sensitive=True)
+        normal = self.add_photo("2025-02-04T10:00:00")
+        self.make_admin(True)
+        with mock.patch.object(photos, "blurred_preview", return_value=b"\xff\xd8\xff\xe0blur") as blur:
+            resp = self.call("get", f"/api/photos/{sens}/blurred")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.mimetype, "image/jpeg")
+        self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
+        self.assertTrue(resp.get_data().startswith(b"\xff\xd8"))
+        self.assertEqual(blur.call_args[0][2], sens)
+        # 민감 사진이 아닌 사진· 만들 수 없는 사진은 404
+        with mock.patch.object(photos, "blurred_preview", return_value=None):
+            self.assertEqual(self.call("get", f"/api/photos/{normal}/blurred").status_code, 404)
+        # 비관리자 로그인 사용자는 403 admin_required, 미로그인은 401 login_required (로그인 관문)
+        self.make_admin(False)
+        resp = self.call("get", f"/api/photos/{sens}/blurred")
+        self.assertEqual(resp.status_code, 403)
+        self.assertEqual((resp.get_json() or {}).get("code"), "admin_required")
+        logout(self.client)
+        resp = self.call("get", f"/api/photos/{sens}/blurred")
+        assert_login_required(self, resp)
 
     def test_stream_truncated_client_closes_generator_and_connection(self):
         for i in range(12):
@@ -440,6 +504,29 @@ class PhotoSearchFrontendTest(unittest.TestCase):
         self.assertIn("/api/photos?", json_load)
         self.assertIn("data.has_more", json_load)
         self.assertIn("${data.items.length.toLocaleString()}장+", json_load)
+
+    def test_locked_sensitive_blurred_card_click_and_temp_unlock(self):
+        cell = _fn("photoCell")
+        # 잠긴 민감 카드는 서버 흐린 미리보기(/blurred)를 쓰고 클릭 안내 배지를 붙입니다
+        self.assertIn("locked-sensitive", cell)
+        self.assertIn("/api/photos/${item.id}/blurred", cell)
+        self.assertIn("🔒 클릭해서 보기", cell)
+        self.assertIn("lockedSensitive ? '' : photoGifPreviewAttrs(gifItem)", cell)
+        self.assertIn(".photo-cell.locked-sensitive", TEMPLATE)
+        self.assertIn(".photo-cell .photo-lock-badge", TEMPLATE)
+        click = _fn("onPhotoClick")
+        self.assertIn("locked_sensitive", click)
+        self.assertIn("trackPhotoClick(id);", click)
+        self.assertIn("openPhotoViewer(id);", click)
+        opener = _fn("openPhotoViewer")
+        self.assertIn("photoState.showSensitive = true;", opener)
+        self.assertIn("photoState.viewerTempSensitive = true;", opener)
+        self.assertLess(opener.index("viewerTempSensitive"), opener.index("loadViewerNeighbors(id, token)"))
+        self.assertLess(opener.index("viewerTempSensitive"), opener.index("showViewerImage(id"))
+        closer = _fn("closePhotoViewer")
+        self.assertIn("if (photoState.viewerTempSensitive)", closer)
+        self.assertIn("photoState.showSensitive = false;", closer)
+        self.assertIn("renderPhotoLock();", closer)
 
     def test_photo_params_sends_taken_desc_for_search_default_sort(self):
         params = _fn("photoParams")
