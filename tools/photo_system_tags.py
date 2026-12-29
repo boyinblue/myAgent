@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """🏷️ 정형 시스템 태그 레지스트리 (photo_system_tags.py)
 
-대시보드가 시스템 차원에서 붙이고 관리하는 정형 태그 5종의 이름·별칭·정규화 규칙을 한곳에 모읍니다.
+대시보드가 시스템 차원에서 붙이고 관리하는 정형 태그 8종의 이름·별칭·정규화 규칙을 한곳에 모읍니다.
 
 1. 파일손상         (key: damaged)         — photos.error 에 실제 오류가 있는 사진과 자동 동기화
                                              (source='system'). 수동으로 켜고 끌 수도 있습니다.
@@ -15,12 +15,19 @@
 5. 날짜미상         (key: date_uncertain)  — 촬영일(EXIF)이 없어 파일명·폴더명·수정 시각으로 날짜를 추정해 채운 사진·동영상
                                              (source='system', photo_flags.note 의 '[추정 날짜]'). 예전에 직접 붙이던
                                              그대로의 이름이고, '날짜미정확' · '날짜추정' · '추정 날짜' 는 같은 태그로 모읍니다.
+6. 바코드           (key: barcode)         — OpenCV BarcodeDetector 로 실제 바코드가 디코드된 사진 (source='system').
+                                             디코드된 값·상품번호 같은 원문은 저장하지 않고 검출 여부만 남깁니다.
+7. QR               (key: qr)              — OpenCV QRCodeDetector 로 실제 QR 이 디코드된 사진 (source='system').
+                                             QR 안의 URL·토큰 같은 원문은 저장하지 않고 검출 여부만 남깁니다.
+8. 쿠폰             (key: coupon)          — 사진 속 글자(text_in_image)의 보수적 쿠폰 문구 판정, 또는 실제 바코드·QR 검출 +
+                                             쿠폰성 문구 조합 (source='system'). 일반 영수증·간판은 피하도록 조합 규칙을 씁니다.
 
 - 사람이 직접 입력한 태그(대시보드 설명·태그 저장, 일괄 태그, API)는 normalize_tag 를 거쳐
   정형 태그는 위 정식 이름으로, 나머지 태그는 예전처럼 소문자·공백 정리 형태로 저장됩니다.
 - AI 가 붙인 태그 '손상'(사물이 손상된 사진일 수 있음)은 '파일손상' 과 합치지 않습니다.
   TAG_ALIASES 에도 '손상' 을 넣지 않으며, 백필도 '손상' 행은 건드리지 않습니다.
 - 이 모듈은 photo_index.py · photo_faces.py · photo_ai.py 가 import 하므로 다른 모듈을 import 하지 않습니다.
+  (OpenCV·Pillow·numpy 는 detect_codes_in_image() 안에서만 필요할 때 가져옵니다.)
 """
 
 import argparse
@@ -29,6 +36,8 @@ import json
 import re
 import sqlite3
 import sys
+import time
+from datetime import datetime, timezone
 
 TAG_MAX = 40
 TAG_DAMAGED = "파일손상"
@@ -36,6 +45,9 @@ TAG_AI_GENERATED = "AI생성"
 TAG_NO_FACE_LABEL = "인물라벨링금지"
 TAG_RRN = "주민번호"
 TAG_DATE_UNCERTAIN = "날짜미상"
+TAG_BARCODE = "바코드"
+TAG_QR = "QR"
+TAG_COUPON = "쿠폰"
 
 # 화면·API·필터가 공유하는 정식 이름 (key → 정식 태그)
 CANONICAL_SYSTEM_TAGS = {
@@ -44,6 +56,9 @@ CANONICAL_SYSTEM_TAGS = {
     "no_face_label": TAG_NO_FACE_LABEL,
     "rrn": TAG_RRN,
     "date_uncertain": TAG_DATE_UNCERTAIN,
+    "barcode": TAG_BARCODE,
+    "qr": TAG_QR,
+    "coupon": TAG_COUPON,
 }
 SYSTEM_TAGS = tuple(CANONICAL_SYSTEM_TAGS.values())
 SYSTEM_TAG_KEYS = tuple(CANONICAL_SYSTEM_TAGS.keys())
@@ -68,6 +83,12 @@ TAG_ALIASES = {
     "추정 날짜": TAG_DATE_UNCERTAIN,
     "추정날짜": TAG_DATE_UNCERTAIN,
     "날짜 미상": TAG_DATE_UNCERTAIN,
+    "qr코드": TAG_QR,
+    "qr 코드": TAG_QR,
+    "큐알": TAG_QR,
+    "큐알코드": TAG_QR,
+    "큐알 코드": TAG_QR,
+    "bar code": TAG_BARCODE,
 }
 
 # 손상 tag(사물 손상 사진)는 정형 태그가 아닙니다 — 절대 합치지 않습니다.
@@ -77,6 +98,10 @@ UNTOUCHED_SIMILAR_TAG = "손상"
 DAMAGED_SOURCE = "system"
 RRN_SOURCE = "system"
 DATE_UNCERTAIN_SOURCE = "system"
+BARCODE_SOURCE = "system"
+QR_SOURCE = "system"
+COUPON_SOURCE = "system"
+CODE_SCAN_VERSION = 1   # 검출 규칙·전처리가 바뀌면 올려서 기존 캐시를 다시 검사할 수 있게 합니다.
 
 
 def _squash(text):
@@ -165,7 +190,7 @@ def tag_rows_for_photo(conn, sha256):
 
 
 def tag_state_for_photo(conn, sha256):
-    """정형 시스템 태그 5종의 이 사진 상태 — 화면의 원클릭 토글 칩에 그대로 씁니다.
+    """정형 시스템 태그 8종의 이 사진 상태 — 화면의 원클릭 토글 칩에 그대로 씁니다.
     돌려줌: [{"key", "tag", "on", "source"}, ...] (정식 이름 순서)."""
     found = {}
     for tag, source in tag_rows_for_photo(conn, sha256):
@@ -359,6 +384,296 @@ def tag_date_uncertain(conn, sha256, *, commit=False):
     if commit:
         conn.commit()
     return {"tagged": True, "added": added}
+
+
+# ---------------------------------------------------------------- 🏷️ 바코드 · QR · 쿠폰 자동 태그
+
+# 쿠폰 문구 판정 — 일반 영수증·메뉴판·간판을 피하기 위해 '혼자서도 쿠폰인 말'과 '같이 있을 때만 쿠폰인 말'을 나눕니다.
+_COUPON_STRONG = (
+    "기프티콘", "모바일쿠폰", "무료쿠폰", "할인권", "금액권", "교환권", "교환처", "쿠폰",
+)
+_COUPON_PERIOD = ("유효기간", "사용기간", "유효기한", "사용기한")
+_COUPON_COMPANION = (
+    "바코드", "교환", "할인", "증정", "무료", "쿠폰", "금액권", "상품권", "할인권", "교환권",
+)
+_COUPON_CODE_TEXT = (
+    "쿠폰", "교환", "할인", "유효기간", "사용기간", "유효기한", "사용기한", "금액권", "상품권",
+    "기프티콘", "상품명", "무료", "증정", "할인권", "교환권",
+)
+
+
+def coupon_text_match(text_in_image, *, has_barcode=False, has_qr=False):
+    """사진 속 글자(text_in_image)와 실제 코드 검출 여부로 쿠폰 사진인지 보수적으로 판정합니다.
+
+    - 강한 쿠폰 문구(기프티콘·모바일쿠폰·무료쿠폰·할인권·금액권·교환권·교환처·쿠폰)가 하나라도 있으면 True.
+    - 유효기간·사용기간 등 기간 문구 + 바코드·교환·할인·증정·무료·쿠폰·상품권 같은 단서,
+      또는 실제 바코드·QR 검출 + 쿠폰성 문구가 함께 있을 때만 True.
+    - 단순 '할인'·'유효기간'·'상품권' 하나, 일반 영수증·카드 잔액 화면·간판·교환기 같은 문구만으로는 False.
+    """
+    text = str(text_in_image or "").strip()
+    if not text:
+        return False
+    if any(word in text for word in _COUPON_STRONG):
+        return True
+    period = any(word in text for word in _COUPON_PERIOD)
+    if period and (has_barcode or has_qr or any(word in text for word in _COUPON_COMPANION)):
+        return True
+    if (has_barcode or has_qr) and any(word in text for word in _COUPON_CODE_TEXT):
+        return True
+    return False
+
+
+def ensure_code_scan_table(conn):
+    """OpenCV 검출 캐시 표 photo_code_scan 을 만듭니다. 검출 여부만 저장하고 디코드 원문은 저장하지 않습니다."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS photo_code_scan ("
+        " sha256 TEXT PRIMARY KEY,"
+        " version INTEGER NOT NULL DEFAULT 1,"
+        " status TEXT NOT NULL DEFAULT 'ok',"
+        " barcode INTEGER NOT NULL DEFAULT 0,"
+        " qr INTEGER NOT NULL DEFAULT 0,"
+        " error TEXT,"
+        " checked_at TEXT NOT NULL,"
+        " elapsed_ms INTEGER)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_photo_code_scan_version "
+                 "ON photo_code_scan(version, status)")
+
+
+def save_code_scan_result(conn, sha256, barcode, qr, *, status="ok", error=None,
+                          elapsed_ms=None, version=CODE_SCAN_VERSION, commit=False):
+    """검출 결과(불리언)를 캐시에 저장합니다. 디코드된 문자열은 인자로도 받지 않습니다."""
+    ensure_code_scan_table(conn)
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    conn.execute(
+        "INSERT INTO photo_code_scan (sha256, version, status, barcode, qr, error, checked_at, elapsed_ms) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(sha256) DO UPDATE SET version = excluded.version, status = excluded.status, "
+        " barcode = excluded.barcode, qr = excluded.qr, error = excluded.error, "
+        " checked_at = excluded.checked_at, elapsed_ms = excluded.elapsed_ms",
+        (sha256, int(version), str(status or "ok"), int(bool(barcode)), int(bool(qr)),
+         (str(error)[:300] if error else None), now,
+         (int(elapsed_ms) if elapsed_ms is not None else None)))
+    if commit:
+        conn.commit()
+
+
+def _tag_auto_system(conn, sha256, tag, *, source="system", commit=False):
+    """자동 판정으로 정형 태그를 붙입니다 (멱등).
+    - 이미 source='user' 로 표시돼 있으면 유지(kept_user=True).
+    - 같은 태그가 'ai' 로만 있으면 자동 판정 출처(source='system')로 올립니다(upgraded=True).
+    돌려줌: {"tagged": True, "added": bool, "upgraded": bool, "kept_user": bool}."""
+    ensure_schema(conn)
+    canon = normalize_tag(tag)
+    existing = conn.execute(
+        "SELECT source FROM photo_tags WHERE sha256 = ? AND tag = ?", (sha256, canon)).fetchone()
+    added = upgraded = kept_user = False
+    if existing is None:
+        conn.execute("INSERT INTO photo_tags (sha256, tag, source) VALUES (?, ?, ?)",
+                     (sha256, canon, source))
+        added = True
+    elif (existing[0] or "") == "user":
+        kept_user = True
+    elif (existing[0] or "") != source:
+        conn.execute("UPDATE photo_tags SET source = ? WHERE sha256 = ? AND tag = ?",
+                     (source, sha256, canon))
+        upgraded = True
+    if commit:
+        conn.commit()
+    return {"tagged": True, "added": added, "upgraded": upgraded, "kept_user": kept_user}
+
+
+def tag_visual_codes_for_sha(conn, sha256, has_barcode, has_qr, text_in_image=None, *, commit=False):
+    """OpenCV 검출 결과와 사진 속 글자로 '바코드'·'QR'·'쿠폰' 자동 태그를 붙입니다 (멱등).
+    실제로 디코드된 바코드·QR 이 있을 때만 각 태그를 붙이고, 쿠폰은 coupon_text_match 규칙으로 판정합니다.
+    돌려줌: {"barcode": {...}, "qr": {...}, "coupon": {...}} (붙일 근거가 없으면 tagged=False).
+    """
+    empty = {"tagged": False, "added": False, "upgraded": False, "kept_user": False}
+    out = {"barcode": dict(empty), "qr": dict(empty), "coupon": dict(empty)}
+    if has_barcode:
+        out["barcode"] = _tag_auto_system(conn, sha256, TAG_BARCODE, source=BARCODE_SOURCE)
+    if has_qr:
+        out["qr"] = _tag_auto_system(conn, sha256, TAG_QR, source=QR_SOURCE)
+    if coupon_text_match(text_in_image, has_barcode=has_barcode, has_qr=has_qr):
+        out["coupon"] = _tag_auto_system(conn, sha256, TAG_COUPON, source=COUPON_SOURCE)
+    if commit:
+        conn.commit()
+    return out
+
+
+def tag_coupon_if_found(conn, sha256, text_in_image, *, has_barcode=False, has_qr=False, commit=False):
+    """글자(과 필요하면 코드 검출 여부)로 쿠폰 문구가 확인되면 '쿠폰'(source='system') 태그를 붙입니다."""
+    if not coupon_text_match(text_in_image, has_barcode=has_barcode, has_qr=has_qr):
+        return {"tagged": False, "added": False, "upgraded": False, "kept_user": False}
+    return _tag_auto_system(conn, sha256, TAG_COUPON, source=COUPON_SOURCE, commit=commit)
+
+
+def tag_coupon_from_photo_ai(conn, sha256, text_in_image, *, commit=False):
+    """photo_ai 저장 시 쿠폰 태그를 판정합니다. 바코드·QR 검출 캐시가 있으면 그 결과도 함께 씁니다."""
+    ensure_code_scan_table(conn)
+    row = conn.execute(
+        "SELECT barcode, qr FROM photo_code_scan WHERE sha256 = ? AND version = ? AND status = 'ok'",
+        (sha256, CODE_SCAN_VERSION)).fetchone()
+    has_barcode = bool(row[0]) if row else False
+    has_qr = bool(row[1]) if row else False
+    return tag_coupon_if_found(conn, sha256, text_in_image, has_barcode=has_barcode, has_qr=has_qr,
+                               commit=commit)
+
+
+def _decoded_any(value):
+    """OpenCV decode 결과(str·tuple·list·None)에 비어 있지 않은 문자열이 있는지."""
+    if value is None:
+        return False
+    if isinstance(value, (str, bytes)):
+        try:
+            return bool(value.decode("utf-8", "ignore").strip()) if isinstance(value, bytes) else bool(value.strip())
+        except Exception:
+            return False
+    try:
+        return any(_decoded_any(v) for v in value)
+    except TypeError:
+        return bool(str(value).strip())
+
+
+def _barcode_decoded(detector, image):
+    """BarcodeDetector 로 실제 바코드가 디코드됐는지만 bool 로 돌려줍니다 (원문 미보관)."""
+    try:
+        r = detector.detectAndDecode(image)
+        if r and _decoded_any(r[0]):
+            return True
+    except Exception:
+        pass
+    try:
+        r2 = detector.detectAndDecodeMulti(image)
+        if r2 and isinstance(r2[0], bool):
+            return bool(r2[0]) and len(r2) > 1 and _decoded_any(r2[1])
+        return bool(r2) and _decoded_any(r2[0])
+    except Exception:
+        return False
+
+
+def _qr_decoded(detector, image):
+    """QRCodeDetector 로 실제 QR 이 디코드됐는지만 bool 로 돌려줍니다 (원문 미보관)."""
+    try:
+        r = detector.detectAndDecode(image)
+        if r and _decoded_any(r[0]):
+            return True
+    except Exception:
+        pass
+    try:
+        r2 = detector.detectAndDecodeMulti(image)
+        if r2 and isinstance(r2[0], bool):
+            return bool(r2[0]) and len(r2) > 1 and _decoded_any(r2[1])
+        return bool(r2) and _decoded_any(r2[0])
+    except Exception:
+        return False
+
+
+def detect_codes_in_image(path, *, max_dim=1600):
+    """사진 한 장에서 OpenCV 로 바코드·QR 코드가 실제로 디코드되는지 검사합니다.
+
+    - 큰 사진은 max_dim(기본 1600px)으로 줄여서 CPU·메모리 사용을 줄입니다. EXIF 회전(orientation≠1)만 보정합니다.
+    - 디코드에 성공한 사실만 돌려주며, 디코드된 값·URL·번호 원문은 반환하거나 로그에 남기지 않습니다.
+    - 돌려줌: {"ok": bool, "barcode": bool, "qr": bool, "error": str|None, "elapsed_ms": int}.
+    """
+    t0 = time.time()
+    result = {"ok": False, "barcode": False, "qr": False, "error": None, "elapsed_ms": 0}
+    try:
+        import cv2
+        import numpy as np
+        from PIL import Image, ImageOps
+        try:
+            import pillow_heif
+            pillow_heif.register_heif_opener()
+        except Exception:
+            pass
+        with Image.open(path) as im:
+            if max(im.size) > max_dim:
+                try:
+                    im.draft("RGB", (max_dim, max_dim))
+                except Exception:
+                    pass
+            try:
+                orient = im.getexif().get(0x0112, 1)
+            except Exception:
+                orient = 1
+            if orient not in (None, 1):
+                im = ImageOps.exif_transpose(im)
+            if max(im.size) > max_dim:
+                im.thumbnail((max_dim, max_dim))
+            rgb = im.convert("RGB")
+            image = np.asarray(rgb)[:, :, ::-1].copy()
+        h, w = image.shape[:2]
+        if w < 64 or h < 64 or w * h < 10000:
+            result["ok"] = True
+            result["elapsed_ms"] = int((time.time() - t0) * 1000)
+            return result
+        errors = []
+        try:
+            bd = cv2.barcode.BarcodeDetector()
+            result["barcode"] = bool(_barcode_decoded(bd, image))
+        except Exception as exc:
+            errors.append(f"barcode: {type(exc).__name__}: {exc}")
+        try:
+            qr = cv2.QRCodeDetector()
+            result["qr"] = bool(_qr_decoded(qr, image))
+        except Exception as exc:
+            errors.append(f"qr: {type(exc).__name__}: {exc}")
+        result["ok"] = not errors
+        if errors:
+            result["error"] = "; ".join(errors)[:300]
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"[:300]
+    result["elapsed_ms"] = int((time.time() - t0) * 1000)
+    return result
+
+
+def backfill_coupon_text(conn, *, dry_run=False, commit=True, manifest_path=None):
+    """기존 photo_ai.text_in_image 글에서 보수적 쿠폰 문구를 찾아 '쿠폰'(source='system') 태그를 붙입니다.
+    이미지 디코드 없이 DB 조회만 하므로 빠르고, 글 본문은 반환·manifest 저장하지 않습니다.
+    돌려줌: {dry_run, scanned, matched, newly_tagged, already_tagged, upgraded, kept_user, photo_ids}."""
+    ensure_schema(conn)
+    rows = conn.execute(
+        "SELECT sha256, text_in_image FROM photo_ai "
+        "WHERE text_in_image IS NOT NULL AND TRIM(text_in_image) != '' ORDER BY sha256").fetchall()
+    stats = {"dry_run": bool(dry_run), "scanned": len(rows), "matched": 0,
+             "newly_tagged": 0, "already_tagged": 0, "upgraded": 0, "kept_user": 0,
+             "photo_ids": []}
+    conn.execute("SAVEPOINT backfill_coupon_text")
+    try:
+        for sha, text in rows:
+            if not coupon_text_match(text):
+                continue
+            stats["matched"] += 1
+            res = _tag_auto_system(conn, sha, TAG_COUPON, source=COUPON_SOURCE)
+            if res["added"]:
+                stats["newly_tagged"] += 1
+            else:
+                stats["already_tagged"] += 1
+            if res["upgraded"]:
+                stats["upgraded"] += 1
+            if res["kept_user"]:
+                stats["kept_user"] += 1
+            stats["photo_ids"].extend(int(r[0]) for r in conn.execute(
+                "SELECT id FROM photos WHERE sha256 = ? ORDER BY id", (sha,)))
+        stats["photo_ids"].sort()
+        if dry_run:
+            conn.execute("ROLLBACK TO backfill_coupon_text")
+            conn.execute("RELEASE backfill_coupon_text")
+        else:
+            conn.execute("RELEASE backfill_coupon_text")
+            if commit:
+                conn.commit()
+    except Exception:
+        try:
+            conn.execute("ROLLBACK TO backfill_coupon_text")
+            conn.execute("RELEASE backfill_coupon_text")
+        except sqlite3.Error:
+            pass
+        raise
+    if manifest_path:
+        with open(manifest_path, "w", encoding="utf-8") as fh:
+            json.dump(stats, fh, ensure_ascii=False, indent=2)
+    return stats
 
 
 def sync_damaged_tag(conn, photo_id, *, commit=False):
@@ -611,10 +926,12 @@ def backfill_date_uncertain(conn, *, dry_run=False, commit=True, manifest_path=N
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="정형 시스템 태그(파일손상·AI생성·인물라벨링금지·주민번호·날짜미상) 백필 도구")
-    ap.add_argument("command", choices=["backfill", "show", "backfill-rrn", "backfill-date-uncertain"],
+    ap = argparse.ArgumentParser(description="정형 시스템 태그(파일손상·AI생성·인물라벨링금지·주민번호·날짜미상·바코드·QR·쿠폰) 백필 도구")
+    ap.add_argument("command", choices=["backfill", "show", "backfill-rrn", "backfill-date-uncertain",
+                                       "backfill-coupon-text"],
                     help="backfill: 정형 태그 병합·파일손상 부여, show: 지금 집계만, backfill-rrn: AI 글에서 주민번호 태그 부여, "
-                         "backfill-date-uncertain: '[추정 날짜]' 기록 사진·동영상에 날짜미상 태그 부여")
+                         "backfill-date-uncertain: '[추정 날짜]' 기록 사진·동영상에 날짜미상 태그 부여, "
+                         "backfill-coupon-text: text_in_image 쿠폰 문구로 쿠폰 태그 부여")
     ap.add_argument("--db", required=True, help="photo_index.db 경로")
     ap.add_argument("--dry-run", action="store_true", help="변경 없이 결과만 확인")
     ap.add_argument("--manifest", help="처리 내역 JSON 저장 경로")
@@ -625,9 +942,10 @@ def main(argv=None):
         if args.command == "show":
             print(json.dumps(_before_counts(conn), ensure_ascii=False, indent=2))
             for row in conn.execute(
-                    "SELECT tag, source, COUNT(*) FROM photo_tags WHERE tag IN (?, ?, ?, ?, ?, ?, ?, ?) "
+                    "SELECT tag, source, COUNT(*) FROM photo_tags WHERE tag IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                     "GROUP BY tag, source ORDER BY tag, source",
                     (TAG_DAMAGED, TAG_AI_GENERATED, TAG_NO_FACE_LABEL, TAG_RRN, TAG_DATE_UNCERTAIN,
+                     TAG_BARCODE, TAG_QR, TAG_COUPON,
                      "ai생성", "라벨링금지", UNTOUCHED_SIMILAR_TAG)):
                 print(f"  {row[0]} | {row[1]} | {row[2]}")
             return 0
@@ -641,6 +959,13 @@ def main(argv=None):
         if args.command == "backfill-date-uncertain":
             stats = backfill_date_uncertain(conn, dry_run=args.dry_run, commit=not args.dry_run,
                                             manifest_path=args.manifest)
+            print(json.dumps(stats, ensure_ascii=False, indent=2))
+            if not args.dry_run:
+                print("quick_check:", conn.execute("PRAGMA quick_check").fetchone()[0])
+            return 0
+        if args.command == "backfill-coupon-text":
+            stats = backfill_coupon_text(conn, dry_run=args.dry_run, commit=not args.dry_run,
+                                         manifest_path=args.manifest)
             print(json.dumps(stats, ensure_ascii=False, indent=2))
             if not args.dry_run:
                 print("quick_check:", conn.execute("PRAGMA quick_check").fetchone()[0])

@@ -47,6 +47,9 @@
                                                       # (1970·0000 등 시계 미설정 값은 건너뜀)
     python tools/photo_index.py backfill-pokemon-tags [--dry-run] [--limit N]
                                                       # 파일 경로·AI 분석 결과에 포켓몬고 흔적이 있는 사진에 '포켓몬고' 태그 붙이기
+    python tools/photo_index.py scan-codes [--dry-run] [--limit N] [--recheck]
+                                                      # OpenCV 로 바코드·QR 검출 + text_in_image 쿠폰 문구 판정 → 시스템 태그
+                                                      # (검사 결과는 photo_code_scan 에 캐시, 기본은 후보 우선·증분)
     python tools/photo_index.py reprocess-raw [--dry-run] [--limit N]
                                                       # 오류로 남은 RAW 사진을 짝 JPG(없으면 내장 미리보기로 생성)·
                                                       # 내장 미리보기로 다시 해석하고, 새로 만든 짝 JPG 도 인덱싱
@@ -210,6 +213,11 @@ SIMILAR_MAX_DISTANCE = 10
 # (실제 휴지통에서 거리 6 이상은 거의 다 회전·반전 비교에서 우연히 맞은 무관한 사진이었음)
 TRASH_SIMILAR_MAX_DISTANCE = 4
 DEFAULT_EXCLUDES = ["$RECYCLE.BIN", "System Volume Information", ".Trash-1000", ".Trashes", "lost+found"]
+# OpenCV 바코드·QR 검사 대상 확장자 (동영상·GIF·RAW·PSD 는 이번 기능에서 제외)
+CODE_SCAN_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".jfif", ".png", ".heic", ".heif", ".webp", ".bmp", ".tif", ".tiff"}
+CODE_SCAN_DEFAULT_MAX_DIM = 1600
+CODE_SCAN_DEFAULT_AFTER_SCAN_LIMIT = 1200
+CODE_SCAN_DEFAULT_AFTER_SCAN_BUDGET_SECONDS = 300
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS media (
@@ -395,13 +403,27 @@ CREATE TABLE IF NOT EXISTS photo_ai (
     location TEXT                       -- 모델이 알려 준 촬영 위치 (지명). EXIF GPS 는 photos 에 따로 있음
 );
 
--- 사진 키워드 레이블. source: ai(LLM 분석) | user(사람이 붙임)
+-- 사진 키워드 레이블. source: ai(LLM 분석) | user(사람이 붙임) | system(자동 판정)
 CREATE TABLE IF NOT EXISTS photo_tags (
     sha256 TEXT NOT NULL,
     tag TEXT NOT NULL,
     source TEXT NOT NULL DEFAULT 'ai',
     PRIMARY KEY (sha256, tag)
 );
+
+-- OpenCV 바코드·QR 검출 캐시 (tools/photo_index.py scan-codes). 디코드 원문·URL·번호는 저장하지 않고
+-- 검출 여부(불리언)와 처리 상태만 남깁니다. version 이 바뀌면 전체를 다시 검사할 수 있습니다.
+CREATE TABLE IF NOT EXISTS photo_code_scan (
+    sha256 TEXT PRIMARY KEY,
+    version INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'ok',      -- ok | error
+    barcode INTEGER NOT NULL DEFAULT 0,
+    qr INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    checked_at TEXT NOT NULL,
+    elapsed_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_photo_code_scan_version ON photo_code_scan(version, status);
 
 -- 사진과 관련된 콘텐츠 링크 (블로그 글·영상 등, 사람이 붙임). 사진 내용(sha256) 기준.
 CREATE TABLE IF NOT EXISTS photo_links (
@@ -842,12 +864,14 @@ def migrate(conn):
         if ai_cols and col not in ai_cols:
             conn.execute(f"ALTER TABLE photo_ai ADD COLUMN {col} TEXT")
     # 자동 처리 기록·하루 요약·민감 해제 추천 제외·자동 해제 복구 제외·인물 라벨링(people·photo_faces)·
-    # Gemini 사용 기록(gemini_usage_log)은 새 테이블이라 SCHEMA 의 IF NOT EXISTS 로 이미 만들어집니다.
+    # Gemini 사용 기록(gemini_usage_log)·OpenCV 코드 검출 캐시는 새 테이블이라 SCHEMA 의 IF NOT EXISTS 로 이미 만들어집니다.
     # 예전 SCHEMA 로 만들어진 DB 를 만나도 여기서 한 번 더 확인합니다 (기존 DB 도 손대지 않고 그대로 쓰게).
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    pst.ensure_code_scan_table(conn)
     if not {'photo_auto_log', 'day_summaries', 'sensitive_review_dismissed', 'auto_unmarked_dismissed',
             'people', 'photo_faces', 'gemini_usage_log', 'hidden_folder_rules', 'photo_history',
-            'photo_person_hidden', 'date_tag_rules', 'photo_voice_notes', 'photo_index_state'} <= tables:
+            'photo_person_hidden', 'date_tag_rules', 'photo_voice_notes', 'photo_index_state',
+            'photo_code_scan'} <= tables:
         conn.executescript(SCHEMA)
     # 📅 기념일 자동 태그 규칙 표가 없으면 만들고, 한 번도 쓴 적이 없을 때만 기본 양력 기념일 11개를 넣습니다.
     try:
@@ -999,7 +1023,7 @@ SCHEMA_REQUIRED_TABLES = ("media", "photos", "photo_files", "photo_flags", "phot
                           "photo_ai", "photo_tags", "photo_links", "day_tags", "day_summaries", "photo_auto_log",
                           "hidden_folder_rules", "sensitive_review_dismissed", "auto_unmarked_dismissed",
                           "people", "photo_faces", "gemini_usage_log", "photo_history", "photo_person_hidden",
-                          "date_tag_rules", "photo_voice_notes", "photo_index_state")
+                          "date_tag_rules", "photo_voice_notes", "photo_index_state", "photo_code_scan")
 
 
 def connect(db_path):
@@ -3742,6 +3766,9 @@ def index_file(conn, cfg, m, root, media_id, path, prev=None, stats=None, actor=
     if new_photo:
         record_photo_history(conn, photo_id, "registered", actor=actor or "스캔", detail=f"{m['name']}:{rel}",
                              sha256=digest)
+        # 🏷️ 새 사진은 바코드·QR 검출 + 쿠폰 문구 판정을 바로 해 둡니다 (AI 글은 나중에 photo_ai 가 다시 판정).
+        if not meta.get("error"):
+            _auto_code_scan_new_photo(conn, cfg, photo_id, digest, path, ext, stats)
     elif moved:
         record_photo_history(conn, photo_id, moved["event_type"], actor=actor or "스캔", detail=moved["detail"],
                              sha256=digest)
@@ -6154,6 +6181,226 @@ def _find_source(conn, roots, photo_id):
     return None
 
 
+def code_scan_settings(cfg):
+    """config.json photo_index.code_scan 설정과 기본값을 읽습니다.
+    enabled(기본 true) · max_dim(1600) · after_scan_limit(1200) · after_scan_budget_seconds(300)."""
+    raw = (cfg or {}).get("code_scan")
+    if isinstance(raw, bool):
+        opts = {"enabled": raw}
+    elif isinstance(raw, dict):
+        opts = dict(raw)
+    else:
+        opts = {}
+
+    def _int(name, default, minimum=0):
+        try:
+            return max(minimum, int(opts.get(name, default)))
+        except (TypeError, ValueError):
+            return default
+
+    return {
+        "enabled": bool(opts.get("enabled", True)),
+        "max_dim": _int("max_dim", CODE_SCAN_DEFAULT_MAX_DIM, 320),
+        "after_scan_limit": _int("after_scan_limit", CODE_SCAN_DEFAULT_AFTER_SCAN_LIMIT, 0),
+        "after_scan_budget_seconds": _int("after_scan_budget_seconds",
+                                          CODE_SCAN_DEFAULT_AFTER_SCAN_BUDGET_SECONDS, 0),
+    }
+
+
+def _code_scan_candidates(conn, cfg, roots, *, limit=0, recheck=False, prioritize=True):
+    """아직 photo_code_scan 에 없는(또는 recheck) 이미지 사진 후보를 고릅니다.
+    우선순위: 기존 바코드·쿠폰·QR 태그/쿠폰성 OCR 글 → PNG → 작은 이미지(≤1600) → 최근 5,000장 → 나머지."""
+    names = sorted(roots or {})
+    if not names:
+        return []
+    exts = sorted(CODE_SCAN_IMAGE_EXTENSIONS)
+    media_marks = ", ".join("?" * len(names))
+    ext_marks = ", ".join("?" * len(exts))
+    kw_likes = ["%쿠폰%", "%QR%", "%바코드%", "%교환처%", "%교환권%", "%유효기간%",
+                "%사용기간%", "%상품권%", "%기프티콘%", "%할인권%", "%금액권%"]
+    kw_sql = " OR ".join("a.text_in_image LIKE ?" for _ in kw_likes)
+    tag_sql = pst.sql_in_list((pst.TAG_BARCODE, pst.TAG_QR, "qr", pst.TAG_COUPON))
+    priority_sql = f"""CASE
+        WHEN EXISTS (SELECT 1 FROM photo_tags t WHERE t.sha256 = p.sha256 AND t.tag IN ({tag_sql})) THEN 0
+        WHEN EXISTS (SELECT 1 FROM photo_ai a WHERE a.sha256 = p.sha256 AND ({kw_sql})) THEN 0
+        WHEN EXISTS (SELECT 1 FROM photo_files f2 WHERE f2.photo_id = p.id AND f2.missing = 0
+                     AND lower(COALESCE(f2.extension, '')) = '.png') THEN 1
+        WHEN COALESCE(p.width, 0) BETWEEN 1 AND 1600 AND COALESCE(p.height, 0) BETWEEN 1 AND 1600 THEN 2
+        WHEN p.id > (SELECT COALESCE(MAX(id), 0) - 5000 FROM photos) THEN 3
+        ELSE 4 END"""
+    cache_sql = "" if recheck else (
+        "AND NOT EXISTS (SELECT 1 FROM photo_code_scan s "
+        "WHERE s.sha256 = p.sha256 AND s.version = ?)")
+    limit_sql = "LIMIT ?" if limit else ""
+    sql = f"""SELECT p.id, p.sha256
+              FROM photos p
+              WHERE COALESCE(p.media_type, 'image') = 'image'
+                AND COALESCE(TRIM(p.error), '') = ''
+                AND EXISTS (
+                    SELECT 1 FROM photo_files f JOIN media m ON m.id = f.media_id
+                    WHERE f.photo_id = p.id AND f.missing = 0
+                      AND m.name IN ({media_marks})
+                      AND lower(COALESCE(f.extension, '')) IN ({ext_marks})
+                )
+                {cache_sql}
+              ORDER BY {priority_sql if prioritize else 'p.id DESC'}, p.id DESC
+              {limit_sql}"""
+    params = [*names, *exts]
+    if not recheck:
+        params.append(pst.CODE_SCAN_VERSION)
+    if prioritize:
+        params.extend(kw_likes)   # ORDER BY 안의 photo_ai LIKE 자리표시자
+    if limit:
+        params.append(int(limit))
+    return conn.execute(sql, params).fetchall()
+
+
+def scan_codes(conn, cfg, *, limit=0, dry_run=False, recheck=False, prioritize=True,
+               budget_seconds=0, quiet=False):
+    """OpenCV 로 이미지의 바코드·QR 을 검출하고 쿠폰 문구를 판정해 시스템 태그를 붙입니다 (증분·캐시).
+    - photo_code_scan 에 검출 여부만 캐시해 같은 사진을 매번 다시 열지 않습니다.
+    - dry_run 은 이미지만 읽어 검출하고 DB(캐시·태그·히스토리)는 바꾸지 않습니다.
+    - budget_seconds 가 있으면 그 시간이 지난 뒤 중단하고, 남은 사진은 다음 실행에서 이어 갑니다.
+    돌려줌: dict(Counter) — scanned, barcode_detected, qr_detected, code_photos, tags_added,
+            tags_upgraded, errors, no_source, budget_stopped."""
+    pst.ensure_code_scan_table(conn)
+    settings = code_scan_settings(cfg)
+    roots = _connected_roots(cfg)
+    stats = Counter({"scanned": 0, "barcode_detected": 0, "qr_detected": 0,
+                     "code_photos": 0, "tags_added": 0, "tags_upgraded": 0,
+                     "errors": 0, "no_source": 0, "budget_stopped": 0})
+    if not roots:
+        if not quiet:
+            print("[!] 연결된 사진 매체가 없어 바코드·QR 검사를 건너뜁니다.", flush=True)
+        return stats
+    rows = _code_scan_candidates(conn, cfg, roots, limit=limit, recheck=recheck,
+                                 prioritize=prioritize)
+    if not quiet:
+        print(f"[*] 바코드·QR 검사: 대상 {len(rows):,}장 (dry_run={bool(dry_run)}, recheck={bool(recheck)})", flush=True)
+    t0 = time.time()
+    tag_names = {"barcode": pst.TAG_BARCODE, "qr": pst.TAG_QR, "coupon": pst.TAG_COUPON}
+    for n, row in enumerate(rows, 1):
+        if budget_seconds and (time.time() - t0) >= budget_seconds:
+            stats["budget_stopped"] = 1
+            break
+        pid, sha = int(row[0]), row[1]
+        path = _find_source(conn, roots, pid)
+        if path is None:
+            stats["no_source"] += 1
+            continue
+        res = pst.detect_codes_in_image(path, max_dim=settings["max_dim"])
+        if not res.get("ok"):
+            stats["errors"] += 1
+            if not dry_run:
+                pst.save_code_scan_result(conn, sha, False, False, status="error",
+                                          error=res.get("error"), elapsed_ms=res.get("elapsed_ms"))
+                conn.commit()
+            continue
+        stats["scanned"] += 1
+        if res.get("barcode"):
+            stats["barcode_detected"] += 1
+        if res.get("qr"):
+            stats["qr_detected"] += 1
+        if res.get("barcode") or res.get("qr"):
+            stats["code_photos"] += 1
+        if dry_run:
+            if n % 100 == 0 and not quiet:
+                print(f"[*] {n}/{len(rows)} ({n / max(time.time() - t0, 1e-6):.1f}/초) 바코드 {stats['barcode_detected']}, "
+                      f"QR {stats['qr_detected']}", flush=True)
+            continue
+        try:
+            pst.save_code_scan_result(conn, sha, res["barcode"], res["qr"], status="ok",
+                                      error=None, elapsed_ms=res.get("elapsed_ms"))
+            trow = conn.execute("SELECT text_in_image FROM photo_ai WHERE sha256 = ?", (sha,)).fetchone()
+            text = trow[0] if trow else None
+            tagged = pst.tag_visual_codes_for_sha(conn, sha, res["barcode"], res["qr"], text)
+            added = [tag_names[key] for key, val in tagged.items() if val.get("added")]
+            upgraded = [tag_names[key] for key, val in tagged.items() if val.get("upgraded")]
+            if added:
+                stats["tags_added"] += len(added)
+            if upgraded:
+                stats["tags_upgraded"] += len(upgraded)
+            if added or upgraded:
+                parts = []
+                if added:
+                    parts.append("추가 " + " ".join(f"#{t}" for t in added))
+                if upgraded:
+                    parts.append("시스템 승격 " + " ".join(f"#{t}" for t in upgraded))
+                record_photo_history(conn, pid, "auto_tagged", actor="자동",
+                                     detail=" · ".join(parts) + " (바코드·QR·쿠폰 자동 판정)", sha256=sha)
+            if n % 25 == 0:
+                conn.commit()
+        except Exception as exc:
+            conn.rollback()
+            stats["errors"] += 1
+            print(f"[!] {pid}: 태그 기록 실패 — {type(exc).__name__}: {exc}", flush=True)
+        if n % 100 == 0 and not quiet:
+            print(f"[*] {n}/{len(rows)} ({n / max(time.time() - t0, 1e-6):.1f}/초) 검사 {stats['scanned']}, "
+                  f"바코드 {stats['barcode_detected']}, QR {stats['qr_detected']}, 태그 추가 {stats['tags_added']}",
+                  flush=True)
+    if not dry_run:
+        conn.commit()
+    if not quiet:
+        print(f"[+] 바코드·QR 검사 완료 ({time.time() - t0:.0f}초): "
+              + ", ".join(f"{k} {v}" for k, v in sorted(stats.items()) if v), flush=True)
+    return stats
+
+
+def _auto_code_scan_new_photo(conn, cfg, photo_id, sha256, path, ext, stats=None):
+    """새로 인덱싱한 사진 한 장에 바코드·QR·쿠폰 시스템 태그를 자동으로 붙입니다 (실패해도 인덱싱은 계속)."""
+    settings = code_scan_settings(cfg)
+    if not settings["enabled"] or str(ext or "").lower() not in CODE_SCAN_IMAGE_EXTENSIONS:
+        return
+    try:
+        res = pst.detect_codes_in_image(path, max_dim=settings["max_dim"])
+        pst.save_code_scan_result(conn, sha256, res.get("barcode", False), res.get("qr", False),
+                                  status="ok" if res.get("ok") else "error", error=res.get("error"),
+                                  elapsed_ms=res.get("elapsed_ms"))
+        if not res.get("ok"):
+            if stats is not None:
+                stats["code_errors"] = stats.get("code_errors", 0) + 1
+            return
+        trow = conn.execute("SELECT text_in_image FROM photo_ai WHERE sha256 = ?", (sha256,)).fetchone()
+        text = trow[0] if trow else None
+        tagged = pst.tag_visual_codes_for_sha(conn, sha256, res["barcode"], res["qr"], text)
+        tag_names = {"barcode": pst.TAG_BARCODE, "qr": pst.TAG_QR, "coupon": pst.TAG_COUPON}
+        added = [tag_names[key] for key, val in tagged.items() if val.get("added")]
+        upgraded = [tag_names[key] for key, val in tagged.items() if val.get("upgraded")]
+        if added or upgraded:
+            detail = " ".join(f"#{t}" for t in added + upgraded) + " (바코드·QR·쿠폰 자동 판정)"
+            record_photo_history(conn, photo_id, "auto_tagged", actor="스캔", detail=detail, sha256=sha256)
+        if stats is not None:
+            stats["code_scanned"] = stats.get("code_scanned", 0) + 1
+            if res["barcode"]:
+                stats["barcode_detected"] = stats.get("barcode_detected", 0) + 1
+            if res["qr"]:
+                stats["qr_detected"] = stats.get("qr_detected", 0) + 1
+            stats["code_tags"] = stats.get("code_tags", 0) + len(added)
+    except Exception as exc:
+        if stats is not None:
+            stats["code_errors"] = stats.get("code_errors", 0) + 1
+        print(f"[!] 새 사진 코드 검출을 건너뜁니다: {type(exc).__name__}: {exc}", flush=True)
+
+
+def scan_codes_after_scan(conn, cfg):
+    """매일 스캔 끝에 photo_code_scan 캐시가 없는 사진을 예산 안에서 조금씩 이어 검사합니다."""
+    settings = code_scan_settings(cfg)
+    if not settings["enabled"]:
+        return
+    try:
+        stats = scan_codes(conn, cfg, limit=settings["after_scan_limit"], prioritize=True,
+                           budget_seconds=settings["after_scan_budget_seconds"], quiet=True)
+        if stats.get("scanned") or stats.get("errors"):
+            print("[i] 바코드·QR 자동 태그 이어보기: "
+                  + ", ".join(f"{k} {v}" for k, v in sorted(stats.items()) if v), flush=True)
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        print(f"[!] 바코드·QR 이어보기를 건너뜁니다: {type(exc).__name__}: {exc}", flush=True)
+
+
 def find_same_copies_after_scan(conn, cfg):
     """새로 들어온 사진 가운데 크기와 그림이 같고 파일만 다른 사본을 찾아 기록합니다. 사진은 옮기지 않습니다.
     실패해도 스캔은 성공으로 둡니다 (다음 스캔에서 다시 합니다).
@@ -6300,6 +6547,13 @@ def main():
                           help="파일 경로·AI 분석 결과에 포켓몬고 흔적이 있는 사진에 '포켓몬고' 태그 붙이기")
     p_pk.add_argument("--dry-run", action="store_true", help="붙일 사진만 보여 주고 DB 는 그대로")
     p_pk.add_argument("--limit", type=int, default=0, help="최대 확인 사진 수 (테스트용)")
+    p_code = sub.add_parser("scan-codes",
+                            help="OpenCV 로 바코드·QR 검출 + text_in_image 쿠폰 문구 판정 → 시스템 태그 (증분 캐시)")
+    p_code.add_argument("--limit", type=int, default=0, help="최대 검사 사진 수 (0=대상 전체)")
+    p_code.add_argument("--dry-run", action="store_true", help="검출 결과만 세고 DB(캐시·태그)는 바꾸지 않음")
+    p_code.add_argument("--recheck", action="store_true", help="이미 캐시가 있어도 다시 검사")
+    p_code.add_argument("--no-priority", action="store_true", help="우선순위 없이 최신 사진부터 검사")
+    p_code.add_argument("--budget-seconds", type=int, default=0, help="이 시간(초)이 지나면 중단 (0=제한 없음)")
     p_sim = sub.add_parser("similar")
     p_sim.add_argument("--max-distance", type=int, default=6)
     p_sim.add_argument("--limit", type=int, default=20)
@@ -6332,7 +6586,7 @@ def main():
             print(f"[i] 동영상 변환이 이미 실행 중이라 건너뜁니다 ({TRANSCODE_LOCK})")
             return 0
         print(f"[*] {datetime.now().isoformat(timespec='seconds')} {args.cmd} 시작", flush=True)
-    elif args.cmd in ("scan", "rehash", "quality", "pairs", "thumbs") or (args.cmd in ("fill-exif-dates", "backfill-unix-dates", "backfill-yymmdd-dates", "backfill-filename-time-dates", "backfill-exif-modified-dates", "reprocess-raw") and not args.dry_run):
+    elif args.cmd in ("scan", "rehash", "quality", "pairs", "thumbs") or (args.cmd in ("fill-exif-dates", "backfill-unix-dates", "backfill-yymmdd-dates", "backfill-filename-time-dates", "backfill-exif-modified-dates", "reprocess-raw", "scan-codes") and not args.dry_run):
         lock = acquire_scan_lock({"fill-exif-dates": "fill-exif", "backfill-unix-dates": "unix-dates",
                                   "backfill-yymmdd-dates": "yymmdd-dates", "backfill-filename-time-dates": "filename-time-dates",
                                   "backfill-exif-modified-dates": "exif-modified-dates",
@@ -6376,6 +6630,7 @@ def main():
         if photo_stt.todo(conn, photo_stt.load_stt_config()):
             print(f"[i] 새 동영상 음성 인식 시작 ({photo_stt.start_background()})", flush=True)
         find_same_copies_after_scan(conn, cfg)  # 그림이 같은 사본 찾기 (대시보드 관리자 알림) — 1분쯤 걸릴 수 있어 마지막에
+        scan_codes_after_scan(conn, cfg)        # 바코드·QR 증분 검사 (photo_code_scan 캐시, 예산 안에서)
     elif args.cmd == "stats":
         cmd_stats(conn)
     elif args.cmd == "duplicates":
@@ -6398,6 +6653,12 @@ def main():
         cmd_reprocess_raw(conn, cfg, args.dry_run, args.limit)
     elif args.cmd == "backfill-pokemon-tags":
         cmd_backfill_pokemon_tags(conn, args.dry_run, args.limit)
+    elif args.cmd == "scan-codes":
+        stats = scan_codes(conn, cfg, limit=args.limit, dry_run=args.dry_run, recheck=args.recheck,
+                           prioritize=not args.no_priority, budget_seconds=args.budget_seconds)
+        print(json.dumps(stats, ensure_ascii=False, indent=2))
+        if not args.dry_run:
+            print("quick_check:", conn.execute("PRAGMA quick_check").fetchone()[0])
     elif args.cmd == "thumbs":
         cmd_thumbs(conn, cfg, args.workers, args.limit)
     elif args.cmd == "transcode":

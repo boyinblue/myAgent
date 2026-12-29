@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""🏷️ 정형 시스템 태그(파일손상·AI생성·인물라벨링금지·주민번호·날짜미상) 회귀 테스트
+"""🏷️ 정형 시스템 태그(파일손상·AI생성·인물라벨링금지·주민번호·날짜미상·바코드·QR·쿠폰) 회귀 테스트
 
 - 레지스트리(상수·별칭): 'ai생성' / 'AI 생성' → 'AI생성', '라벨링금지' / '인물 라벨링 금지' / '얼굴라벨링금지'
   → '인물라벨링금지', '파일 손상' → '파일손상', '날짜미정확' / '날짜추정' / '추정 날짜' → '날짜미상'.
@@ -11,7 +11,7 @@
   수동 '파일손상' 태그가 함께 연동됩니다.
 - 백필(별칭 병합·파일손상 부여)은 멱등·충돌 안전하고 '손상' 태그 건수를 바꾸지 않습니다.
 - 인물라벨링금지: 예전 이름 '라벨링금지' 행도 얼굴 스캔·통계·차단에서 정식 이름과 똑같이 동작합니다.
-- API: 상세 응답의 system_tags(5종 상태), 원클릭 토글 POST /api/photos/<id>/system-tag (관리자 전용,
+- API: 상세 응답의 system_tags(8종 상태), 원클릭 토글 POST /api/photos/<id>/system-tag (관리자 전용,
   비관리자 403). 설명·태그 저장(PUT notes)·일괄 태그(bulk/tags)도 별칭을 정식 이름으로 정규화합니다.
 - 템플릿: 사진 상세 뷰어의 시스템 태그 칩(관리자 토글 · 일반 사용자 읽기 전용)과 라이트/다크 테마 토큰.
 
@@ -49,6 +49,9 @@ AI = "AI생성"
 NOLABEL = "인물라벨링금지"
 RRN = "주민번호"
 DATE_UNCERTAIN = "날짜미상"
+BARCODE = "바코드"
+QR = "QR"
+COUPON = "쿠폰"
 
 
 def _fn(name):
@@ -64,8 +67,10 @@ class SystemTagRegistryTest(unittest.TestCase):
     def test_canonical_names(self):
         self.assertEqual(pst.CANONICAL_SYSTEM_TAGS, {
             "damaged": "파일손상", "ai_generated": "AI생성", "no_face_label": "인물라벨링금지",
-            "rrn": "주민번호", "date_uncertain": "날짜미상"})
-        self.assertEqual(pst.SYSTEM_TAGS, ("파일손상", "AI생성", "인물라벨링금지", "주민번호", "날짜미상"))
+            "rrn": "주민번호", "date_uncertain": "날짜미상",
+            "barcode": "바코드", "qr": "QR", "coupon": "쿠폰"})
+        self.assertEqual(pst.SYSTEM_TAGS, ("파일손상", "AI생성", "인물라벨링금지", "주민번호", "날짜미상",
+                                           "바코드", "QR", "쿠폰"))
 
     def test_aliases_normalize_to_canonical(self):
         cases = {
@@ -78,6 +83,9 @@ class SystemTagRegistryTest(unittest.TestCase):
             "추정 날짜": DATE_UNCERTAIN, "추정날짜": DATE_UNCERTAIN, "날짜 미상": DATE_UNCERTAIN,
             " #날짜미정확 ": DATE_UNCERTAIN, "날짜 부정확": DATE_UNCERTAIN,
             "날짜미상": DATE_UNCERTAIN,
+            "바코드": BARCODE, " #바코드 ": BARCODE, "bar code": BARCODE,
+            "QR": QR, "qr": QR, "qr코드": QR, "qr 코드": QR, "큐알": QR, "큐알코드": QR,
+            "쿠폰": COUPON, " #쿠폰 ": COUPON,
         }
         for raw, expected in cases.items():
             self.assertEqual(pst.normalize_tag(raw), expected, raw)
@@ -446,9 +454,12 @@ class SystemTagApiTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:300])
         data = resp.get_json()
         by_key = {it["key"]: it for it in data["system_tags"]}
-        self.assertEqual([it["tag"] for it in data["system_tags"]], [DAMAGED, AI, NOLABEL, RRN, DATE_UNCERTAIN])
+        self.assertEqual([it["tag"] for it in data["system_tags"]],
+                         [DAMAGED, AI, NOLABEL, RRN, DATE_UNCERTAIN, BARCODE, QR, COUPON])
         self.assertEqual((by_key["rrn"]["on"], by_key["rrn"]["source"]), (False, None))
         self.assertEqual((by_key["date_uncertain"]["on"], by_key["date_uncertain"]["source"]), (False, None))
+        for key in ("barcode", "qr", "coupon"):
+            self.assertEqual((by_key[key]["on"], by_key[key]["source"]), (False, None))
         self.assertEqual((by_key["damaged"]["on"], by_key["damaged"]["source"]), (True, "system"))
         self.assertEqual((by_key["ai_generated"]["on"], by_key["ai_generated"]["source"]), (True, "ai"))
         # 예전 이름 '라벨링금지' 도 '인물라벨링금지' 가 켜진 것으로 봅니다
@@ -607,12 +618,14 @@ class SystemTagTemplateTest(unittest.TestCase):
             self.assertIn(needle, apply_fn, needle)
         open_fn = _fn("openPhotoViewer")
         self.assertIn("photoErrorNoticeHtml(d) + photoSystemTagsHtml(d)", open_fn)
-        # 다섯 정식 이름과 테마 토큰(라이트·다크 공용 변수)을 씁니다
-        for name in (DAMAGED, AI, NOLABEL, RRN, DATE_UNCERTAIN):
+        # 여덟 정식 이름과 테마 토큰(라이트·다크 공용 변수)을 씁니다
+        for name in (DAMAGED, AI, NOLABEL, RRN, DATE_UNCERTAIN, BARCODE, QR, COUPON):
             self.assertIn(name, TEMPLATE)
-        for key in ("damaged", "ai_generated", "no_face_label", "rrn", "date_uncertain"):
+        for key in ("damaged", "ai_generated", "no_face_label", "rrn", "date_uncertain",
+                    "barcode", "qr", "coupon"):
             self.assertIn(key + ":", TEMPLATE)
-        self.assertIn('.system-tag-chip[data-tag="날짜미상"].is-on', TEMPLATE)
+        for name in (DAMAGED, BARCODE, QR, COUPON, DATE_UNCERTAIN):
+            self.assertIn(f'.system-tag-chip[data-tag="{name}"].is-on', TEMPLATE)
         for token in ("var(--danger-soft)", "var(--danger-border)", "var(--accent-soft)",
                       "var(--warning-soft)", "var(--warning-border)", "var(--text-muted)"):
             self.assertIn(token, TEMPLATE)

@@ -140,6 +140,12 @@
   "photo_index": {
     "db": "./archive/photo_index.db",
     "hide_until_year": 2015,
+    "code_scan": {
+      "enabled": true,
+      "max_dim": 1600,
+      "after_scan_limit": 1200,
+      "after_scan_budget_seconds": 300
+    },
     "linked_roots": ["/mnt/mypassport/Videos"],
     "media": [
       {

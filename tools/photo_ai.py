@@ -55,7 +55,7 @@ from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import photo_index as pix  # noqa: E402
-import photo_system_tags as pst  # noqa: E402  정형 시스템 태그(파일손상·AI생성·인물라벨링금지·주민번호)
+import photo_system_tags as pst  # noqa: E402  정형 시스템 태그(파일손상·AI생성·인물라벨링금지·주민번호·날짜미상·바코드·QR·쿠폰)
 import staff_hold  # noqa: E402  사무실 일시 정지·퇴근
 import wol  # noqa: E402  PC Wake-on-LAN (config.json llm_wol)
 import llm_health  # noqa: E402  LLM 서버 마지막 성공·끊김 기록
@@ -1073,6 +1073,13 @@ def _save_result_body(conn, sha256, model, result=None, error=None, photo_id=Non
             if rrn_pid:
                 pix.record_photo_history(conn, rrn_pid, "auto_tagged", actor="AI", model=model,
                                          detail="주민등록번호 형식 감지 — #주민번호 (시스템 태그)")
+        # 🏷️ 사진 속 글자에서 쿠폰성 문구가 보이거나, 이미 검출된 바코드·QR 캐시와 쿠폰 문구가 조합되면 '쿠폰' 시스템 태그를 붙입니다.
+        coupon = pst.tag_coupon_from_photo_ai(conn, sha256, result.get("text"))
+        if coupon.get("added") or coupon.get("upgraded"):
+            coupon_pid, _ = _photo_ref(conn, sha256, photo_id)
+            if coupon_pid:
+                pix.record_photo_history(conn, coupon_pid, "auto_tagged", actor="AI", model=model,
+                                         detail="사진 속 글자 쿠폰 문구 감지 — #쿠폰 (시스템 태그)")
         # 나체 사진으로 나오면 민감 사진으로 표시해 목록·썸네일에서 숨깁니다 (관리자 2차 비밀번호로만 보임).
         # 민감 표시를 붙이는 것만 자동으로 합니다 — 1 → 0 으로 자동으로 푸는 일은 하지 않습니다.
         # 사람이 안 찍혔다고 AI 가 본 민감 사진은 대시보드 🛠 사진 관리 → 🛡️ 민감 사진 검토에 추천으로 올라가고,
