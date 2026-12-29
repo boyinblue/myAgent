@@ -34,6 +34,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -44,6 +45,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import disk_detach   # 💾 디스크 안전 분리 — drain 중에는 새 Drive 백업을 시작하지 않음
+import staff_hold   # ☁️ Cloud 일시 정지·퇴근 — 쉬는 중이면 새 Drive 백업을 시작·계속하지 않음
 
 ROOT = Path(os.environ.get("MYAGENT_BACKUP_ROOT_DIR") or Path(__file__).resolve().parents[1])   # 환경 변수는 시험용
 RUNTIME = ROOT / ".runtime"
@@ -114,6 +116,63 @@ class BackupError(Exception):
 
 class ConfigError(ValueError):
     """백업 설정 값이 잘못됐거나 config.json 을 저장하지 못했을 때 (API 400)."""
+
+
+class BackupInterrupted(BaseException):
+    """systemd stop·Ctrl+C 등 정지 요청(SIGTERM/SIGINT)을 받아 멈췄을 때. 실패 알림을 보내지 않습니다."""
+
+
+_active_child = None        # 지금 돌고 있는 rclone 프로세스 (SIGTERM 을 그대로 넘겨 줍니다)
+_interrupted_signal = None
+
+
+def _terminate_active_child():
+    """자식 rclone 을 SIGTERM 으로만 끝냅니다 (kill -9 금지)."""
+    proc = _active_child
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+
+def _on_signal(signum, frame):
+    global _interrupted_signal
+    _interrupted_signal = signum
+    _terminate_active_child()
+    raise BackupInterrupted(f"정지 요청(signal {signum})을 받아 멈췄습니다")
+
+
+def install_signal_handlers():
+    """backend stop 이 보내는 SIGTERM 을 잡아 자식 rclone 을 정리하고 상태를 남깁니다."""
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _on_signal)
+        except (ValueError, OSError):   # 메인 스레드가 아니거나 지원하지 않는 환경
+            pass
+
+
+def _die_with_signal(signum):
+    """정리 뒤 기본 처리로 되돌리고 같은 신호로 끝내 systemd 가 정상 정지로 보게 합니다."""
+    try:
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+    except (OSError, ValueError):
+        pass
+    return 128 + int(signum or signal.SIGTERM)
+
+
+def _stop_reason():
+    """새 단계를 시작하면 안 되는 이유: 'disk'(디스크 분리 준비) · 'hold'(Cloud 일시 정지) · None."""
+    if disk_detach.active():
+        return "disk"
+    if staff_hold.held("cloud"):
+        return "hold"
+    return None
+
+
+def _stop_phrase(reason):
+    return "디스크 분리 준비 중이라" if reason == "disk" else "Cloud 일시 정지 중이라"
 
 
 # ---------------------------------------------------------------- 설정 (config.json · 환경변수)
@@ -387,7 +446,10 @@ def job(name):
     try:
         yield
     except BaseException as exc:
-        status(state="failed", message=str(exc) or type(exc).__name__, finished_at=datetime.now().isoformat(timespec="seconds"))
+        message = str(exc) or type(exc).__name__
+        if isinstance(exc, BackupInterrupted):
+            message = "정지 요청으로 백업을 멈췄습니다"
+        status(state="failed", message=message, finished_at=datetime.now().isoformat(timespec="seconds"))
         raise
     else:
         status(state="done", finished_at=datetime.now().isoformat(timespec="seconds"))
@@ -396,27 +458,51 @@ def job(name):
 
 
 def rclone(*args, progress=False):
-    """rclone 실행. progress=True 면 퍼센트를 STATUS 에 적습니다. 실패하면 BackupError."""
+    """rclone 실행. progress=True 면 퍼센트를 STATUS 에 적습니다. 실패하면 BackupError.
+    도는 동안 _active_child 에 기록해 SIGTERM 이 오면 자식 rclone 도 바로 SIGTERM 으로 끝냅니다."""
+    global _active_child
     cmd = ["rclone", *map(str, args)]
     if not progress:
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode:
-            raise BackupError(f"rclone {args[0]} 실패: {(r.stderr or r.stdout).strip()[-400:]}")
-        return r.stdout
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        _active_child = proc
+        try:
+            out, err = proc.communicate()
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+            _active_child = None
+        if proc.returncode:
+            raise BackupError(f"rclone {args[0]} 실패: {(err or out).strip()[-400:]}")
+        return out
     cmd += ["--stats", "5s", "--stats-one-line", "--stats-log-level", "NOTICE"]
     tail = []
     shown = 0.0
-    with subprocess.Popen(cmd, stderr=subprocess.PIPE, text=True, errors="replace") as proc:
-        for line in proc.stderr:
-            m = re.search(r"NOTICE:\s+(.+?), (\d+)%, (.+)$", line)
-            if m:
-                status(percent=int(m.group(2)), transfer=f"{m.group(1)} · {m.group(3)}".strip())
-                if time.time() - shown < 60:   # 로그에는 1분에 한 줄만
-                    continue
-                shown = time.time()
-            else:
-                tail = (tail + [line.strip()])[-5:]
-            print(line, end="", flush=True)
+    proc = subprocess.Popen(cmd, stderr=subprocess.PIPE, text=True, errors="replace")
+    _active_child = proc
+    try:
+        with proc:
+            for line in proc.stderr:
+                m = re.search(r"NOTICE:\s+(.+?), (\d+)%, (.+)$", line)
+                if m:
+                    status(percent=int(m.group(2)), transfer=f"{m.group(1)} · {m.group(3)}".strip())
+                    if time.time() - shown < 60:   # 로그에는 1분에 한 줄만
+                        continue
+                    shown = time.time()
+                else:
+                    tail = (tail + [line.strip()])[-5:]
+                print(line, end="", flush=True)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+        _active_child = None
     status(percent=None, transfer=None)
     if proc.returncode:
         raise BackupError(f"rclone {args[0]} 실패: {' / '.join(tail)[-400:]}")
@@ -663,7 +749,7 @@ def wait_for_phone(until):
     """같은 Wi-Fi 를 쓰는 사진 전송이 크게 느려지므로, 자동 백업은 전송이 끝나기를 기다립니다."""
     if phone_busy():
         step("아이폰 사진 전송이 끝나기를 기다리는 중")
-        while time.time() < until and phone_busy() and not disk_detach.active():
+        while time.time() < until and phone_busy() and not _stop_reason():
             time.sleep(60)
 
 
@@ -672,15 +758,17 @@ def cmd_backup(force=False, auto=False):
     if auto and not settings["enabled"]:
         say("자동 백업이 꺼져 있어 건너뜁니다.")
         return
-    if disk_detach.active():   # 💾 디스크 분리 준비 중 — 새 백업을 시작하지 않습니다
-        say("디스크 분리 준비 중이라 Drive 백업을 건너뜁니다.")
+    reason = _stop_reason()   # 💾 디스크 분리 준비 중 · ☁️ Cloud 일시 정지 — 새 백업을 시작하지 않습니다
+    if reason:
+        say(f"{_stop_phrase(reason)} Drive 백업을 건너뜁니다.")
         return
     with job("backup"):
         phone_until = time.time() + PHONE_WAIT_HOURS * 3600
         if auto:
             wait_for_phone(phone_until)
-        if disk_detach.active():
-            say("디스크 분리 준비 중이라 Drive 백업을 건너뜁니다.")
+        reason = _stop_reason()
+        if reason:
+            say(f"{_stop_phrase(reason)} Drive 백업을 건너뜁니다.")
             return
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         refresh_points()
@@ -700,6 +788,10 @@ def cmd_backup(force=False, auto=False):
             raise BackupError("크롤링이 2시간 넘게 끝나지 않아 백업하지 못했습니다.")
         try:
             for key in ("posts", "secret", "photos"):
+                reason = _stop_reason()   # 단계 경계: 쉬거나 디스크 분리 준비 중이면 다음 단계로 넘어가지 않습니다
+                if reason:
+                    say(f"{_stop_phrase(reason)} 남은 백업 단계를 멈춥니다.")
+                    return
                 label = SETS[key]["label"]
                 try:
                     step(f"{label} 올리는 중")
@@ -707,16 +799,28 @@ def cmd_backup(force=False, auto=False):
                     if not force:
                         check_shrink(key, last, snap)
                     if snap is not None:
+                        reason = _stop_reason()   # 단계 경계: DB 업로드 전
+                        if reason:
+                            say(f"{_stop_phrase(reason)} 남은 백업 단계를 멈춥니다.")
+                            return
                         name = SETS[key]["db"][1]
                         rclone("copy", work, f"{REMOTE}/db", "--include", f"/{name}", "--checksum",
                                "--backup-dir", f"{REMOTE}/_history/{stamp}/db", progress=True)
                         counts[key] = snap
                     if SETS[key]["dir"]:
+                        reason = _stop_reason()   # 단계 경계: 파일 동기화(sync_files) 전
+                        if reason:
+                            say(f"{_stop_phrase(reason)} 남은 백업 단계를 멈춥니다.")
+                            return
                         sync_files(key, stamp)
                     done.append(key)
                 except (BackupError, sqlite3.Error, OSError) as exc:
                     errors[key] = str(exc)
                     say(f"[!] {label}: {exc}")
+            reason = _stop_reason()
+            if reason:
+                say(f"{_stop_phrase(reason)} 설정·이미지 단계를 멈춥니다.")
+                return
             try:
                 step("설정 올리는 중")
                 upload_config(work, stamp)
@@ -732,8 +836,9 @@ def cmd_backup(force=False, auto=False):
 
         # 이미지: 한 번 받으면 바뀌지 않는 파일이라 크롤러를 막지 않습니다
         try:
-            if disk_detach.active():
-                say("디스크 분리 준비 중이라 글 이미지 백업을 건너뜁니다.")
+            reason = _stop_reason()
+            if reason:
+                say(f"{_stop_phrase(reason)} 글 이미지 백업을 건너뜁니다.")
                 return
             if auto:
                 wait_for_phone(phone_until)
@@ -1046,6 +1151,7 @@ def main():
         p.add_argument("sets", nargs="+", choices=list(SETS))
     sub.add_parser("undo")
     args = parser.parse_args()
+    install_signal_handlers()
     try:
         if args.cmd == "backup":
             cmd_backup(args.force, args.auto)
@@ -1060,6 +1166,9 @@ def main():
             cmd_restore(args.stamp, args.sets)
         elif args.cmd == "undo":
             cmd_undo()
+    except BackupInterrupted as exc:
+        say(f"[i] {exc}")
+        return _die_with_signal(_interrupted_signal or signal.SIGTERM)
     except (BackupError, sqlite3.Error, OSError) as exc:
         say(f"[!] {exc}")
         if getattr(args, "auto", False):

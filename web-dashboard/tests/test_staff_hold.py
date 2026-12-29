@@ -8,6 +8,8 @@
 import argparse
 import contextlib
 import io
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -21,7 +23,9 @@ if str(WEB_DASHBOARD_DIR) not in sys.path:
 
 import app as dashboard_app  # noqa: E402
 from _login_helper import login_viewer  # noqa: E402
+import disk_backup  # noqa: E402
 import disk_detach  # noqa: E402
+import drive_backup  # noqa: E402
 import faces  # noqa: E402
 import office  # noqa: E402
 import photo_ai  # noqa: E402
@@ -29,6 +33,8 @@ import photo_faces as pf  # noqa: E402
 import photo_index as pix  # noqa: E402
 import photo_stt  # noqa: E402
 import staff_hold  # noqa: E402
+
+TOOLS_DIR = WEB_DASHBOARD_DIR.parent / "tools"
 
 
 def at(text):
@@ -70,6 +76,95 @@ class StoreTest(HoldBase):
         for text in ("{", "[]", '{"face": 1}', '{"face": {"mode": "off"}}'):
             staff_hold.STORE_FILE.write_text(text, encoding="utf-8")
             self.assertFalse(staff_hold.held("face"))
+
+    def test_cloud_is_holdable_and_cli_checks_it(self):
+        self.assertIn("cloud", staff_hold.KEYS)
+        self.assertIsNone(staff_hold.get("cloud"))
+        env = {**os.environ, "MYAGENT_STAFF_HOLD_FILE": str(staff_hold.STORE_FILE)}
+        cmd = [sys.executable, str(TOOLS_DIR / "staff_hold.py"), "held", "cloud"]
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 1)
+        entry = staff_hold.hold("cloud", "pause")
+        self.assertEqual((entry["mode"], entry["until"]), ("pause", None))
+        self.assertTrue(staff_hold.held("cloud"))
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0)
+        self.assertTrue(staff_hold.release("cloud"))
+        self.assertFalse(staff_hold.held("cloud"))
+        r = subprocess.run([sys.executable, str(TOOLS_DIR / "staff_hold.py"), "held", "nope"],
+                           env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 2)
+
+    def test_cloud_hold_skips_disk_and_drive_backups(self):
+        staff_hold.hold("cloud", "pause")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), mock.patch.object(sys, "argv", ["disk_backup.py"]), \
+                mock.patch.object(disk_backup, "load_disks") as load, \
+                mock.patch.object(disk_backup, "run") as run:
+            self.assertEqual(disk_backup.main(), 0)
+        load.assert_not_called()
+        run.assert_not_called()
+        self.assertIn("Cloud 일시 정지", buf.getvalue())
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), mock.patch.object(disk_backup, "backup") as backup:
+            disk_backup.run()
+            disk_backup.run_second()
+        backup.assert_not_called()
+        self.assertIn("Cloud 일시 정지", buf.getvalue())
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), \
+                mock.patch.object(drive_backup, "apply_settings", return_value={"enabled": True}), \
+                mock.patch.object(drive_backup, "job") as job:
+            drive_backup.cmd_backup(force=False, auto=False)
+            drive_backup.cmd_backup(force=False, auto=True)
+        job.assert_not_called()
+        self.assertIn("Cloud 일시 정지", buf.getvalue())
+
+    def test_drive_backup_stops_between_stages_when_cloud_held(self):
+        """첫 단계(글 DB)를 마치자마자 Cloud 일시 정지 → 다음 단계(sync_files 등) 전에 멈춥니다."""
+        class _Lock:
+            def close(self):
+                pass
+
+        @contextlib.contextmanager
+        def no_job(name):
+            yield
+
+        calls = []
+
+        def fake_snapshot(key, work):
+            calls.append(key)
+            staff_hold.hold("cloud", "pause")
+            return None
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), \
+                mock.patch.object(drive_backup, "apply_settings", return_value={"enabled": True}), \
+                mock.patch.object(drive_backup, "job", no_job), \
+                mock.patch.object(drive_backup, "RUNTIME", self.root), \
+                mock.patch.object(drive_backup, "STATUS", self.root / "drive_status.json"), \
+                mock.patch.object(drive_backup, "refresh_points"), \
+                mock.patch.object(drive_backup, "stamps", return_value=[]), \
+                mock.patch.object(drive_backup, "try_lock", return_value=_Lock()), \
+                mock.patch.object(drive_backup, "snapshot_db", side_effect=fake_snapshot), \
+                mock.patch.object(drive_backup, "sync_files") as sync, \
+                mock.patch.object(drive_backup, "save_manifest") as save:
+            self.addCleanup(drive_backup._status.clear)
+            drive_backup.cmd_backup(force=True, auto=False)
+        self.assertEqual(calls, ["posts"])   # 두 번째 단계(secret)로 넘어가기 전에 멈춤
+        sync.assert_not_called()
+        save.assert_not_called()
+        self.assertIn("남은 백업 단계를 멈춥니다", buf.getvalue())
+
+    def test_drive_backup_sigterm_terminates_rclone_child(self):
+        """SIGTERM 이 오면 자식 rclone 에도 SIGTERM 을 보내고 BackupInterrupted 로 번집니다."""
+        child = mock.Mock()
+        child.poll.return_value = None
+        with mock.patch.object(drive_backup, "_active_child", child):
+            with self.assertRaises(drive_backup.BackupInterrupted):
+                drive_backup._on_signal(15, None)
+        child.terminate.assert_called_once()
+        drive_backup._interrupted_signal = None
 
 
 class WorkStopTest(HoldBase):
@@ -249,8 +344,20 @@ class OfficeHoldTest(HoldBase):
         self.assertIn("계속 일합니다", self.client.post("/api/office/call", json={"key": "face"}).get_json()["message"])
         self.assertFalse(staff_hold.held("face"))
 
+    def test_cloud_hold_api_and_view_fields(self):
+        self.assertEqual(self.hold(key="cloud", mode="pause").status_code, 200)
+        staff = self.client.get("/api/office?fresh=1").get_json()["staff"]
+        cloud = next(s for s in staff if s["key"] == "cloud")
+        self.assertTrue(cloud["holdable"])
+        self.assertEqual(cloud["hold"]["mode"], "pause")
+        self.assertEqual(cloud["state"], "paused")
+        self.assertEqual(cloud["disk_backup"]["hold"]["mode"], "pause")
+        self.assertEqual(self.hold(key="cloud", mode="off").status_code, 200)
+        cloud = next(s for s in self.client.get("/api/office?fresh=1").get_json()["staff"] if s["key"] == "cloud")
+        self.assertEqual(cloud["hold"]["mode"], "off")
+
     def test_rejects_non_admin_and_unsupported(self):
-        self.assertEqual(self.hold(key="cloud").status_code, 400)
+        self.assertEqual(self.hold(key="guard").status_code, 400)
         self.assertEqual(self.hold(mode="fire").status_code, 400)
         self.assertEqual(self.client.post("/api/office/hold", json=[]).status_code, 400)
         self.admin(False)

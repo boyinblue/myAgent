@@ -10,13 +10,14 @@
 
 import json
 import os
+import sys
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 
 STORE_FILE = Path(os.environ.get("MYAGENT_STAFF_HOLD_FILE")
                   or Path(__file__).resolve().parent.parent / ".runtime" / "staff_hold.json")
-KEYS = ("face", "pixel", "scribe", "reel")   # 대기 일감을 하나씩 처리해 중간에 멈출 수 있는 직원
+KEYS = ("face", "pixel", "scribe", "reel", "cloud")   # 대기 일감을 하나씩 처리해 중간에 멈출 수 있는 직원
 MODES = ("pause", "off")
 WORK_HOUR = 8
 
@@ -86,3 +87,21 @@ def release(key):
         del data[key]
         _write(data)
         return was_held
+
+
+def main(argv=None):
+    """셸 스크립트용: `staff_hold.py held <key>` → 쉬는 중이면 exit 0, 아니면 exit 1."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    cmd = argv[0] if argv else ""
+    key = argv[1] if len(argv) > 1 else ""
+    if cmd == "held" and key in KEYS:
+        return 0 if held(key) else 1
+    if cmd == "get" and key in KEYS:
+        print(json.dumps(get(key), ensure_ascii=False))
+        return 0
+    print("사용법: staff_hold.py held|get <" + "|".join(KEYS) + ">", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

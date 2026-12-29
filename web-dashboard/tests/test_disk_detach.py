@@ -142,6 +142,7 @@ class DiskDetachApiBase(unittest.TestCase):
             mock.patch.object(office.faces, "get_scan_state", return_value={"running": False}),
             mock.patch.object(office.storage_overflow, "is_running", return_value=False),
             mock.patch.object(office.iphone_usb, "_is_running", return_value=False),
+            mock.patch.object(office, "_unit_active", return_value=False),
             mock.patch.object(phone_upload, "upload_activity", return_value={"in_flight": 0, "current": None}),
         ):
             p.start()
@@ -346,6 +347,36 @@ class DiskDetachApiTest(DiskDetachApiBase):
                 mock.patch.object(office.faces, "auto_scan_enabled", return_value=True):
             for fn in (office._auto_dispatch_face, office._auto_dispatch_scribe, office._auto_dispatch_pixel):
                 self.assertEqual(fn()["reason"], "disk_detaching")
+
+    def test_draining_stops_running_backups_with_systemctl_sigterm(self):
+        ctl = self.patch_disks()
+        commands = []
+        locks = {disk_backup.LOCK, drive_backup.LOCK, office.WSL_TOSHIBA_LOCK}
+
+        def fake_run(cmd, **kw):
+            commands.append(list(cmd))
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(office, "_disk_blockers",
+                               return_value=["SD카드 백업", "Drive 백업", "WSL Toshiba 백업"]), \
+                mock.patch.object(office, "_is_locked", side_effect=lambda path, fallback=None: path in locks), \
+                mock.patch.object(office, "_wsl_toshiba_running", return_value=True), \
+                mock.patch.object(office, "subprocess") as sp:
+            sp.run.side_effect = fake_run
+            resp = self.call("post", "/api/disks", json={"name": "SSD", "action": "detach"})
+            self.assertEqual(resp.status_code, 202, resp.get_data(as_text=True)[:300])
+            deadline = time.time() + 3.0
+            while time.time() < deadline and len([c for c in commands if "stop" in c]) < 5:
+                time.sleep(0.01)
+            self.call("post", "/api/disks/detach/cancel", json={})
+        stops = [c for c in commands if "stop" in c]
+        for unit in ("myagent-disk-backup.service", "myagent-drive-backup.service", "wsl-toshiba-backup.service"):
+            self.assertIn(["systemctl", "--user", "stop", "--no-block", unit], stops)
+        for c in stops:
+            self.assertIn("--no-block", c)
+            self.assertNotIn("-9", c)
+            self.assertNotIn("kill", c)
+        ctl.assert_not_called()
 
     def test_disk_blockers_include_new_workers(self):
         m = pix.load_config()["media"][0]
@@ -648,7 +679,7 @@ JSON.stringify({ drainingHtml, drainingBtn, unmountingHtml, failedHtml, idleBtn,
             import quickjs
         except ImportError:
             self.skipTest("quickjs 없음")
-        region = self._extract(js, "function cloudWorkHtml(s) {", "function diskBackupHtml(title, b) {")
+        region = self._extract(js, "function cloudWorkHtml(s) {", "function diskBackupHtml(title, b, stopTarget) {")
         ctx = quickjs.Context()
         out = json.loads(ctx.eval(r"""
 const escapeHtml = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);

@@ -453,6 +453,36 @@ async function holdStaff(key, mode) {
   }
 }
 
+// ☁️ Cloud 백업 정지: 지금 실행 중인 백업(SD카드·Drive·PC 외장하드)에 안전 정지(SIGTERM)를 요청합니다.
+async function stopCloud(target) {
+  const labels = { all: '실행 중인 백업', disk_backup: 'SD카드 백업', drive_backup: 'Google Drive 백업', wsl_toshiba: 'PC 외장하드 백업' };
+  const label = labels[target] || '백업';
+  if (typeof window.confirm === 'function' && !window.confirm(`${label}을(를) 지금 정지할까요?\n진행 중인 복사는 중단됩니다.`)) {
+    lastReportHtml = '';
+    poll();
+    return;
+  }
+  try {
+    const send = () => fetch('/api/office/cloud/stop', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ target }),
+    });
+    let resp = await send();
+    let data = await resp.json();
+    if (resp.status === 403 && data.code === 'admin_required' && window.adminLogin) {
+      if (!(await window.adminLogin(data.error))) throw new Error('관리자 로그인이 필요합니다.');
+      resp = await send();
+      data = await resp.json();
+    }
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    toast(`Cloud: ${data.message}`);
+  } catch (e) {
+    toast(`백업을 정지하지 못했습니다: ${e.message}`);
+  } finally {
+    lastReportHtml = '';   // 실패해도 눌렀던 버튼을 다시 쓸 수 있게 그립니다
+    poll();
+  }
+}
+
 staffList.addEventListener('click', (ev) => {
   const btn = ev.target.closest('[data-call]');
   if (btn) { callStaff(btn.dataset.call, btn.closest('li').querySelector('b').textContent); return; }
@@ -740,6 +770,13 @@ const REPORT_STYLE = `
   font-size: 11px; font-weight: 600; color: #475569; white-space: nowrap; }
 .office-report-section { margin-top: 14px; }
 .office-report-label { margin: 0 0 5px; font-size: 11px; font-weight: 700; color: #64748b; }
+.office-cloud-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 5px; }
+.office-cloud-head .office-report-label { margin: 0; }
+.office-cloud-stop { flex: none; padding: 4px 10px; border-radius: 8px; border: 1px solid #fca5a5; background: #fef2f2; color: #b91c1c;
+  font-size: 12px; font-weight: 700; line-height: 1.4; cursor: pointer; }
+.office-cloud-stop:hover { background: #fee2e2; opacity: 1; }
+.office-cloud-stop:disabled { opacity: 0.5; cursor: default; }
+.office-cloud-stop-all { margin: 0 0 8px; display: flex; justify-content: flex-end; }
 .office-report-doing { margin: 0; padding: 10px 12px; background: #f1f5f9; border-radius: 10px; font-size: 14px; font-weight: 600; line-height: 1.45; word-break: break-word; }
 .office-report-meta { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 10px 0 0; }
 .office-report-meta div { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 8px 10px; min-width: 0; }
@@ -1064,18 +1101,43 @@ function reelWorkHtml(s) {
     </section>`;
 }
 
-// 클라우드 팝업: 사진 디스크 → SD카드 백업 · PC 외장하드(Toshiba) 백업의 마지막 결과
+// 클라우드 팝업: 사진 디스크 → SD카드 백업 · Drive 백업(rclone) · PC 외장하드(Toshiba) 백업의 지금 상태
 function cloudWorkHtml(s) {
   const b = s.disk_backup || {};
   const pc = b.pc_backup || null;
+  const drive = b.drive || null;
+  const running = [];
+  if (b.state === 'running' || (b.second && b.second.state === 'running')) running.push('disk_backup');
+  if (drive && drive.running) running.push('drive_backup');
+  if (pc && pc.running) running.push('wsl_toshiba');
+  const stopAll = running.length > 1
+    ? `<div class="office-cloud-stop-all"><button type="button" class="office-cloud-stop" data-cloud-stop="all" title="실행 중인 백업을 모두 정지합니다">⏹ 지금 정지</button></div>` : '';
+  const drivePct = drive && drive.running && drive.percent != null ? ` ${drive.percent}%` : '';
+  const driveHtml = drive ? `<section class="office-report-section">
+      <div class="office-cloud-head">
+        <h4 class="office-report-label">${escapeHtml(drive.label || 'Google Drive 백업')}</h4>${cloudStopButton(drive.running ? 'drive_backup' : '')}
+      </div>
+      <dl class="office-report-meta"><div><dt>상태</dt><dd>${drive.running ? `🔄 백업 중${drivePct}` : '대기 중'}</dd></div>${drive.last_ok ? `<div><dt>마지막 성공</dt><dd>${escapeHtml(whenText(drive.last_ok))}</dd></div>` : ''}</dl>
+      ${drive.running && drive.step ? `<p class="office-report-empty">${escapeHtml(drive.step)}</p>` : ''}
+    </section>` : '';
   const pcHtml = pc ? `<section class="office-report-section">
-      <h4 class="office-report-label">${escapeHtml(pc.label || 'PC 외장하드 백업')}</h4>
+      <div class="office-cloud-head">
+        <h4 class="office-report-label">${escapeHtml(pc.label || 'PC 외장하드 백업')}</h4>${cloudStopButton(pc.running ? 'wsl_toshiba' : '')}
+      </div>
       <dl class="office-report-meta"><div><dt>상태</dt><dd>${pc.running ? '🔄 백업 중' : '대기 중'}</dd></div>${pc.last_at ? `<div><dt>마지막 실행</dt><dd>${escapeHtml(whenText(pc.last_at))}</dd></div>` : ''}</dl>
     </section>` : '';
-  return diskBackupHtml('SD카드 백업', b) + (b.second ? diskBackupHtml(`2차 백업 (${b.second.label})`, b.second) : '') + pcHtml;
+  return stopAll + diskBackupHtml('SD카드 백업', b, b.state === 'running' ? 'disk_backup' : '')
+    + (b.second ? diskBackupHtml(`2차 백업 (${b.second.label})`, b.second, b.second.state === 'running' ? 'disk_backup' : '') : '')
+    + driveHtml + pcHtml;
 }
 
-function diskBackupHtml(title, b) {
+// ☁️ 백업 정지 버튼 — 실행 중인 백업 옆에 붙습니다 (관리자 확인 후 POST /api/office/cloud/stop)
+function cloudStopButton(target) {
+  if (!target) return '';
+  return `<button type="button" class="office-cloud-stop" data-cloud-stop="${escapeHtml(target)}" title="진행 중인 백업을 지금 정지합니다">⏹ 정지</button>`;
+}
+
+function diskBackupHtml(title, b, stopTarget) {
   const rows = [];
   let line = '';
   if (!b.configured) line = 'Backup 디스크가 설정되지 않았습니다.';
@@ -1090,7 +1152,9 @@ function diskBackupHtml(title, b) {
     if (b.state === 'failed') line = b.message || '';
   }
   return `<section class="office-report-section">
-      <h4 class="office-report-label">${escapeHtml(title)}</h4>
+      <div class="office-cloud-head">
+        <h4 class="office-report-label">${escapeHtml(title)}</h4>${cloudStopButton(b.state === 'running' ? stopTarget : '')}
+      </div>
       ${rows.length ? `<dl class="office-report-meta">${rows.map(([k, v]) => `<div><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`).join('')}</dl>` : ''}
       ${line ? `<p class="office-report-empty">${escapeHtml(line)}</p>` : ''}
     </section>`;
@@ -1199,6 +1263,8 @@ function openStaffReport(key) {
       if (uploadsBtn) { uploadsBtn.disabled = true; toggleUploads(uploadsBtn.dataset.reportUploads === '1'); return; }
       const holdBtn = ev.target.closest('[data-report-hold]');
       if (holdBtn) { holdBtn.disabled = true; holdStaff(holdBtn.dataset.key, holdBtn.dataset.reportHold); return; }
+      const cloudStopBtn = ev.target.closest('[data-cloud-stop]');
+      if (cloudStopBtn) { cloudStopBtn.disabled = true; stopCloud(cloudStopBtn.dataset.cloudStop); return; }
       const callBtn = ev.target.closest('[data-report-call]');
       if (!callBtn) return;
       const k = callBtn.dataset.reportCall;
@@ -1253,7 +1319,7 @@ function renderStaffReport() {
   const holdButtons = !admin ? '' : s.key === 'porter' && lastUploads
     ? `<button type="button" data-report-uploads="${lastUploads.paused ? '0' : '1'}">${lastUploads.paused ? '▶ 업로드 다시 받기' : '⏸ 업로드 일시 중지'}</button>`
     : !s.holdable || s.state === 'off' ? ''
-      : `${s.hold ? '' : `<button type="button" data-report-hold="pause" data-key="${escapeHtml(s.key)}">⏸ 일시 정지</button>`}`
+      : `${s.hold ? '' : `<button type="button" data-report-hold="pause" data-key="${escapeHtml(s.key)}" title="부를 때까지 임시 멈춥니다">⏸ 임시 멈추기</button>`}`
         + `${s.hold && s.hold.mode === 'off' ? '' : `<button type="button" data-report-hold="off" data-key="${escapeHtml(s.key)}" title="내일 오전 8시까지 쉽니다">🏠 퇴근</button>`}`;
   const canCall = Boolean(window.dashboardAdminAuthenticated) && (s.state !== 'working' || Boolean(s.hold)) && CALLABLE.includes(s.key);
   const whyNot = s.state === 'working' ? REPORT_WHY_NOT.working
@@ -1319,6 +1385,7 @@ function renderStaffReport() {
   const focusSel = active && reportEl.contains(active)
     ? ('reportClose' in active.dataset ? '[data-report-close]'
       : active.dataset.reportHold ? `[data-report-hold="${active.dataset.reportHold}"]`
+      : active.dataset.cloudStop ? `[data-cloud-stop="${CSS.escape(active.dataset.cloudStop)}"]`
       : active.dataset.reportCall ? `[data-report-call="${CSS.escape(active.dataset.reportCall)}"]` : null) : null;
   const prev = reportEl.querySelector('.office-report');
   const scrollTop = prev ? prev.scrollTop : 0;

@@ -22,6 +22,7 @@
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -355,6 +356,91 @@ def _uploads():
             "usb_running": bool(iphone_usb._is_running())}
 
 
+# ---------------------------------------------------------------- ☁️ Cloud 백업 정지 (SIGTERM)
+# 실행 중인 백업 서비스에 systemctl --user stop --no-block 으로 안전 정지(SIGTERM)를 요청합니다.
+# (kill -9 는 쓰지 않고, --no-block 이라 요청만 보내고 바로 돌아옵니다.)
+CLOUD_BACKUP_UNITS = {
+    "disk_backup": ("myagent-disk-backup.service", "SD카드 백업"),
+    "drive_backup": ("myagent-drive-backup.service", "Google Drive 백업"),
+    "wsl_toshiba": ("wsl-toshiba-backup.service", "PC 외장하드 백업"),
+}
+CLOUD_JOB_UNIT = "myagent-drive-job.service"   # 사무실에서 Cloud 를 부르면 바로 뜨는 임시 유닛 (SD카드 → Drive)
+CLOUD_STOP_TARGETS = ("all",) + tuple(CLOUD_BACKUP_UNITS)
+DETACH_BACKUP_BLOCKERS = ("SD카드 백업", "Drive 백업", "WSL Toshiba 백업")   # 디스크 분리할 때 먼저 정지시킬 백업
+SYSTEMCTL_TIMEOUT = 5
+
+
+def _systemctl_user(*args):
+    try:
+        return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True,
+                              timeout=SYSTEMCTL_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _unit_active(unit):
+    """systemd 사용자 유닛이 실행 중인가 (oneshot 이 도는 동안은 activating)."""
+    r = _systemctl_user("is-active", unit)
+    if r is None:
+        return False
+    return (getattr(r, "stdout", "") or "").strip() in ("active", "activating", "reloading")
+
+
+def _cloud_target_running(target):
+    """해당 백업이 지금 도는지 — 잠금 파일 또는 systemd 유닛 상태로 확인합니다."""
+    if target == "disk_backup":
+        return _is_locked(disk_backup.LOCK, lambda: False) or _unit_active(CLOUD_BACKUP_UNITS["disk_backup"][0])
+    if target == "drive_backup":
+        return _is_locked(drive_backup.LOCK, lambda: False) or _unit_active(CLOUD_BACKUP_UNITS["drive_backup"][0])
+    if target == "wsl_toshiba":
+        return _wsl_toshiba_running() or _unit_active(CLOUD_BACKUP_UNITS["wsl_toshiba"][0])
+    return False
+
+
+def stop_cloud_backups(target="all"):
+    """실행 중인 Cloud 백업에 안전 정지(SIGTERM)를 요청하고, 요청한 목록을 돌려줍니다.
+    target: all | disk_backup | drive_backup | wsl_toshiba. 실행 중인 것이 없으면 []"""
+    if target not in CLOUD_STOP_TARGETS:
+        raise ValueError("그런 백업이 없습니다")
+    keys = list(CLOUD_BACKUP_UNITS) if target == "all" else [target]
+    stopped = []
+    for key in keys:
+        if not _cloud_target_running(key):
+            continue
+        unit, label = CLOUD_BACKUP_UNITS[key]
+        units = [unit]
+        lock = {"disk_backup": disk_backup.LOCK, "drive_backup": drive_backup.LOCK}.get(key)
+        # 사무실에서 Cloud 를 불러 뜬 임시 유닛(myagent-drive-job)이 같은 잠금을 잡고 있으면 함께 멈춥니다
+        if lock is not None and _is_locked(lock, lambda: False):
+            units.append(CLOUD_JOB_UNIT)
+        requested, failed = [], []
+        for u in units:
+            r = _systemctl_user("stop", "--no-block", u)
+            if r is not None and getattr(r, "returncode", 1) == 0:
+                requested.append(u)
+            else:
+                failed.append(u)
+        item = {"target": key, "label": label, "unit": unit, "units": requested, "ok": not failed}
+        if failed:
+            item["failed"] = failed
+        stopped.append(item)
+    return stopped
+
+
+def _stop_detach_backups(m):
+    """디스크 분리를 막고 있는 백업(rclone·rsync)이 있으면 안전 정지(SIGTERM)를 한 번 요청합니다."""
+    try:
+        blockers = _disk_blockers(m, "detach")
+    except Exception:
+        return []
+    if not any(name in DETACH_BACKUP_BLOCKERS for name in blockers):
+        return []
+    try:
+        return stop_cloud_backups("all")
+    except Exception:
+        return []
+
+
 @bp.route("/api/uploads/pause", methods=["POST"])
 def api_uploads_pause():
     """사진 업로드 일시 중지·다시 받기 (관리자). body: {paused: true|false}"""
@@ -401,6 +487,7 @@ def run_detach_loop(m):
     timeout = float(st.get("timeout_seconds") or disk_detach.default_timeout_seconds())
     deadline = started + timeout
     last_error = st.get("error")
+    _stop_detach_backups(m)   # 실행 중인 백업(rclone·rsync)이 있으면 안전 정지(SIGTERM)를 요청합니다 (한 번)
     while True:
         if disk_detach.cancel_requested():
             disk_detach.clear()
@@ -1019,6 +1106,24 @@ def _cloud(conn):
     return busy, max(_mtime(drive_backup.STATUS), _mtime(disk_backup.STATUS), _mtime(WSL_TOSHIBA_LOG)), detail
 
 
+def _drive_backup_view():
+    """클라우드 팝업 카드: Google Drive 백업(rclone)의 지금 상태."""
+    info = drive_backup.read_json(drive_backup.STATUS) or {}
+    running = _is_locked(drive_backup.LOCK, lambda: False)
+    state = "running" if running else info.get("state")
+    if not running and state == "running":
+        state = "failed"   # 기록만 running 이고 잠금이 없으면 도중에 꺼진 것입니다
+    try:
+        last_ok = drive_backup.LAST_OK.read_text(encoding="utf-8").strip() or None
+    except OSError:
+        last_ok = None
+    return {"label": "Google Drive 백업", "service": "myagent-drive-backup", "running": running,
+            "state": state, "step": (info.get("step") or "") if running else "",
+            "percent": info.get("percent") if running else None,
+            "message": info.get("message") or "", "last_ok": last_ok or info.get("last_ok"),
+            "finished_at": info.get("finished_at")}
+
+
 def _disk_backup_view():
     """클라우드 팝업 카드: SD카드 백업의 마지막 결과. 기록만 running 이고 잠금이 없으면 도중에 꺼진 것입니다."""
     info = disk_backup.read_status()
@@ -1043,6 +1148,8 @@ def _disk_backup_view():
         "running": _wsl_toshiba_running(),
         "last_at": datetime.fromtimestamp(wsl_m).astimezone().isoformat(timespec="seconds") if wsl_m else None,
     }
+    view["drive"] = _drive_backup_view()
+    view["hold"] = staff_hold.get("cloud")   # ☁️ Cloud 일시 정지·퇴근 (다른 직원과 같은 필드)
     return view
 
 
@@ -1972,6 +2079,29 @@ CALLS = {
     "face": (_call_face, True),
     "guard": (_call_guard, True),
 }
+
+
+@bp.route("/api/office/cloud/stop", methods=["POST"])
+def api_office_cloud_stop():
+    """실행 중인 Cloud 백업 정지 (관리자). body: {target: "all"|"disk_backup"|"drive_backup"|"wsl_toshiba"}.
+    systemctl --user stop --no-block (안전 SIGTERM)으로 요청하고, 요청한 목록을 돌려줍니다."""
+    if not _auth["is_authenticated"]() or not _auth["is_admin"]():
+        return _admin_required()
+    body = request.get_json(silent=True)
+    body = body if isinstance(body, dict) else {}
+    target = body.get("target") or "all"
+    if target not in CLOUD_STOP_TARGETS:
+        return jsonify({"error": "잘못된 요청입니다"}), 400
+    stopped = stop_cloud_backups(target)
+    _cache["at"] = 0.0
+    labels = [s["label"] for s in stopped if s.get("ok")]
+    if not stopped:
+        message = "지금 실행 중인 백업이 없습니다."
+    elif labels:
+        message = f"{', '.join(labels)} 정지를 요청했습니다."
+    else:
+        message = "정지를 요청하지 못했습니다."
+    return jsonify({"success": True, "target": target, "stopped": stopped, "message": message})
 
 
 @bp.route("/api/office/hold", methods=["POST"])

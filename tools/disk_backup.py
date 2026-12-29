@@ -31,6 +31,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import disks  # noqa: E402
 import disk_detach  # noqa: E402  💾 디스크 안전 분리 — drain 중에는 새 백업을 시작하지 않음
+import staff_hold  # noqa: E402  ☁️ Cloud 일시 정지·퇴근 — 쉬는 중이면 새 백업을 시작하지 않음
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCK = ROOT / ".runtime" / "disk_backup.lock"
@@ -295,6 +296,9 @@ def run(force=False):
     if disk_detach.active():
         say("[i] 디스크 분리 준비 중이라 백업을 건너뜁니다")
         return
+    if staff_hold.held("cloud"):
+        say("[i] Cloud 일시 정지 중이라 백업을 건너뜁니다")
+        return
     started = now_text()
     write_status(state="running", started_at=started)
     try:
@@ -316,6 +320,9 @@ def run_second(force=False):
         return
     if disk_detach.active():
         say("[i] 디스크 분리 준비 중이라 2차 백업을 건너뜁니다")
+        return
+    if staff_hold.held("cloud"):
+        say("[i] Cloud 일시 정지 중이라 2차 백업을 건너뜁니다")
         return
     started = now_text()
     write_second(state="running", started_at=started)
@@ -362,6 +369,9 @@ def main():
     try:
         if disk_detach.active():
             say("[i] 디스크 분리 준비 중이라 백업을 건너뜁니다")
+            return 0
+        if staff_hold.held("cloud"):
+            say("[i] Cloud 일시 정지 중이라 백업을 건너뜁니다")
             return 0
         import fcntl
         LOCK.parent.mkdir(parents=True, exist_ok=True)
