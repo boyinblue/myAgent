@@ -635,12 +635,15 @@ class DiskUsageSleepTest(unittest.TestCase):
 class DiskHelperScriptTest(unittest.TestCase):
     def test_disk_helper_supports_backup_and_mypassport_detach(self):
         text = (REPO_DIR / "scripts" / "linux" / "disk-power" / "myagent-disk").read_text(encoding="utf-8")
-        for token in ("backup)", "mypassport)", "ssd)", "MP=/mnt/data", "UNIT=mnt-data",
-                      "BACKUP_UUID", "MYPASSPORT_UUID", "SSD_UUID",
+        for token in ("backup)", "backup2)", "mypassport)", "ssd)", "videos)",
+                      "MP=/mnt/data1", "UNIT=mnt-data1", "MP=/mnt/backup1", "UNIT=mnt-backup1",
+                      "MP=/mnt/backup2", "UNIT=mnt-backup2", "MP=/mnt/data2", "UNIT=mnt-data2",
+                      "BACKUP_UUID", "BACKUP2_UUID", "MYPASSPORT_UUID", "SSD_UUID",
                       '[ "$AUTO" = 1 ] && systemctl stop "$UNIT.automount"'):
             self.assertIn(token, text)
-        # backup 은 SSD(HDD=0) 지만 자동 마운트(automount)가 있어 detach 때 automount 를 멈춥니다
-        self.assertIn("backup)     MP=/mnt/data;       UNIT=mnt-data;       UUID=$BACKUP_UUID; HDD=0; AUTO=1 ;;", text)
+        # backup·backup2 은 SSD/SD(HDD=0) 지만 자동 마운트(automount)가 있어 detach 때 automount 를 멈춥니다
+        self.assertIn("backup)     MP=/mnt/backup1;    UNIT=mnt-backup1;    UUID=$BACKUP_UUID; HDD=0; AUTO=1 ;;", text)
+        self.assertIn("backup2)    MP=/mnt/backup2;    UNIT=mnt-backup2;    UUID=$BACKUP2_UUID; HDD=0; AUTO=1 ;;", text)
         self.assertIn("mypassport) MP=/mnt/mypassport; UNIT=mnt-mypassport; UUID=$MYPASSPORT_UUID; HDD=1; AUTO=1 ;;", text)
 
 

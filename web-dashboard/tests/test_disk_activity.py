@@ -157,15 +157,19 @@ class DiskActivityApiTest(unittest.TestCase):
         self.assertEqual(activity.call_args[0][0]["path"], "/mnt/ssd")
 
     def test_disk_targets_reads_data_backup_and_mypassport_paths(self):
-        cfg = {"media": [{"name": "SSD", "path": "/mnt/ssd/", "fs_uuid": "ssd-uuid"}]}
+        cfg = {"media": [{"name": "SSD", "path": "/mnt/data1/", "fs_uuid": "ssd-uuid"}]}
         with mock.patch.object(office.pix, "load_config", return_value=cfg), \
              mock.patch.object(office.disks, "load_backup_config",
-                               return_value={"label": "Backup", "path": "/mnt/data", "fs_uuid": "bk-uuid"}), \
+                               return_value={"label": "backup1", "path": "/mnt/backup1", "fs_uuid": "bk-uuid"}), \
              mock.patch.object(office.disks, "load_backup2_config",
-                               return_value={"label": "MyPassport", "path": "/mnt/mypassport", "fs_uuid": "mp-uuid"}):
+                               return_value={"label": "MyPassport", "path": "/mnt/mypassport", "fs_uuid": "mp-uuid"}), \
+             mock.patch.object(office.disks, "load_videos_config", return_value={"label": "data2", "path": "", "fs_uuid": ""}), \
+             mock.patch.object(office.disks, "load_backup_sd_config", return_value={"label": "backup2", "path": "", "fs_uuid": ""}), \
+             mock.patch.object(office.disks, "load_toshiba_config", return_value={"label": "Toshiba 3TB", "path": "", "fs_uuid": ""}):
             targets = office.disk_targets()
         self.assertEqual([(t["label"], t["role"], t["path"]) for t in targets], [
-            ("Data", "data", "/mnt/ssd"), ("Backup", "backup", "/mnt/data"), ("MyPassport", "backup", "/mnt/mypassport")])
+            ("Data", "data", "/mnt/data1"), ("backup1", "backup", "/mnt/backup1"),
+            ("MyPassport", "backup", "/mnt/mypassport")])
 
     def test_office_view_hides_mount_path_from_non_admin(self):
         data = {"staff": [], "storage": [{"name": "SSD", "label": "Data", "path": "/mnt/ssd", "role": "data"}]}

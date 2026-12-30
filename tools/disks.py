@@ -26,7 +26,9 @@ SECTION = "photo_index"
 BACKUP_DEFAULTS = {"label": "Backup", "path": "", "fs_uuid": ""}
 # 2차 백업(백업의 백업) 디스크: photo_index.backup2. path 가 비어 있으면 쓰지 않습니다.
 BACKUP2_DEFAULTS = {"label": "MyPassport", "path": "", "fs_uuid": ""}
-# Pi 4 동영상 보관 SSD: photo_index.videos (path 가 비어 있으면 대시보드에 표시하지 않습니다).
+# SD카드 백업 디스크: photo_index.backup_sd (backup2 — 기존 photo_index.backup2(MyPassport)와 별개 섹션).
+SD_BACKUP_DEFAULTS = {"label": "backup2", "path": "", "fs_uuid": ""}
+# 동영상 보관 SSD: photo_index.videos (path 가 비어 있으면 대시보드에 표시하지 않습니다).
 VIDEOS_DEFAULTS = {"label": "Videos", "path": "", "fs_uuid": ""}
 # 3TB 백업 전용 HDD: photo_index.toshiba (평소 절전, 백업 때만 마운트).
 TOSHIBA_DEFAULTS = {"label": "Toshiba 3TB", "path": "", "fs_uuid": ""}
@@ -114,8 +116,13 @@ def load_backup2_config(path=None):
     return load_backup_config(path, "backup2", BACKUP2_DEFAULTS)
 
 
+def load_backup_sd_config(path=None):
+    """SD카드 백업 디스크 설정 (photo_index.backup_sd — /mnt/backup2 등)."""
+    return load_backup_config(path, "backup_sd", SD_BACKUP_DEFAULTS)
+
+
 def load_videos_config(path=None):
-    """동영상 보관 디스크 설정 (photo_index.videos — /mnt/pi4_videos 등)."""
+    """동영상 보관 디스크 설정 (photo_index.videos — /mnt/data2 등)."""
     return load_backup_config(path, "videos", VIDEOS_DEFAULTS)
 
 

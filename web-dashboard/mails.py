@@ -82,7 +82,7 @@ def mails_root() -> Path:
     if configured:
         return Path(configured)
     roots = [Path(m["path"]) / "Mails" for m in get_config_value("photo_index.media", []) or [] if m.get("path")]
-    return next((r for r in roots if r.is_dir()), roots[0] if roots else Path("/mnt/ssd/Mails"))
+    return next((r for r in roots if r.is_dir()), roots[0] if roots else Path("/mnt/data1/Mails"))
 
 
 # ---------------------------------------------------------------- 글자 읽기

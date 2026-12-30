@@ -1,17 +1,17 @@
 # myAgent 아이폰 USB 자동 복사 설정 (/etc/myagent-iphone-sync.conf)
 # install.sh 가 처음 설치할 때 이 파일을 /etc/myagent-iphone-sync.conf 로 복사합니다 (이미 있으면 그대로 둠).
 # 같은 이름의 환경 변수를 주면 이 파일보다 우선합니다.
-#   예: sudo DEST_DIR=/mnt/ssd/Pictures iphone-usb-sync.sh --dry-run
+#   예: sudo DEST_DIR=/mnt/data1/Pictures iphone-usb-sync.sh --dry-run
 
 # 사진·동영상을 복사할 곳(사진 폴더의 뿌리). 이 아래 <YY>년도/<YYYYMM>/ 에 저장됩니다.
-# 예: 2026년 12월에 찍은 사진 → /mnt/ssd/Pictures/26년도/202612/IMG_0001.HEIC
+# 예: 2026년 12월에 찍은 사진 → /mnt/data1/Pictures/26년도/202612/IMG_0001.HEIC
 #     (촬영일은 EXIF DateTimeOriginal 우선, 없으면 파일 수정일)
-DEST_DIR="/mnt/ssd/Pictures"
+DEST_DIR="/mnt/data1/Pictures"
 
 # SSD 가 마운트되지 않았을 때 SD카드를 채우지 않도록 중단합니다 (1=확인, 0=끔)
 REQUIRE_MOUNT=1
 
-# 마운트 여부를 확인할 마운트 지점 (예: /mnt/ssd).
+# 마운트 여부를 확인할 마운트 지점 (예: /mnt/data1).
 # 비워 두면 DEST_DIR 이 "/" 가 아닌 실제 마운트(SSD 등) 위에 있는지 자동으로 확인합니다.
 DEST_MOUNT=""
 

@@ -223,12 +223,15 @@ def invalidate_disk_cache():
     _cache["at"] = 0.0
 
 
-# 사진 매체(Data)·Backup·MyPassport 외에 대시보드에 함께 보여 줄 저장장치들 (config.json photo_index 섹션).
+# 사진 매체(data1)·Backup(backup1)·MyPassport 외에 대시보드에 함께 보여 줄 저장장치들 (config.json photo_index 섹션).
 # section 은 photo_index.<section>, role 은 화면 동작(분리 확인 문구·차단 작업) 구분입니다.
+#   Videos  = data2 (photo_index.videos) · Backup2 = backup2 SD카드(photo_index.backup_sd) · Toshiba = Toshiba 3TB
 EXTRA_DISKS = (
     {"name": "Videos", "section": "videos", "role": "videos", "note": ""},
+    {"name": "Backup2", "section": "backup_sd", "role": "backup", "note": ""},
     {"name": "Toshiba", "section": "toshiba", "role": "archive", "note": "백업 시에만 켜짐 (noauto)"},
 )
+_EXTRA_DISK_BY_NAME = {spec["name"]: spec for spec in EXTRA_DISKS}
 
 # 화면에 보여 주는 상태 이름. standby 는 회전 디스크(HDD)면 '절전', 그 외에는 '꺼짐 · 쓰면 켜짐'.
 DISK_STATE_LABELS = {"on": "켜짐", "off": "분리됨", "absent": "미연결", "unset": "준비 안 됨"}
@@ -249,20 +252,34 @@ def _load_extra_disk(spec):
     return cfg if isinstance(cfg, dict) else {}
 
 
+def _extra_usage(name):
+    """EXTRA_DISKS 항목 하나의 저장장치 자리 (_backup_usage). 설정(path)이 없으면 None."""
+    spec = _EXTRA_DISK_BY_NAME.get(name)
+    if not spec:
+        return None
+    extra = _load_extra_disk(spec)
+    if not (extra.get("path") or "").strip():   # 설정한 저장장치만 표시합니다
+        return None
+    return _backup_usage(extra, spec["name"], role=spec["role"], note=spec.get("note", ""))
+
+
 def _medium_connected():
     """사진 매체(Data 디스크)가 하나라도 연결돼 있는지 (15초 캐시). Backup 디스크는 세지 않습니다."""
     if time.time() - _medium["at"] > 15:
         cfg = pix.load_config()
         data = [_usage(m, i) for i, m in enumerate(cfg["media"])]
         _medium["ok"] = any(s["connected"] for s in data)
-        storage = data + [_backup_usage(cfg.get("backup"))]
-        for spec in EXTRA_DISKS:
-            extra = _load_extra_disk(spec)
-            if (extra.get("path") or "").strip():   # 설정한 저장장치만 표시합니다
-                storage.append(_backup_usage(extra, spec["name"], role=spec["role"], note=spec.get("note", "")))
+        # 표시 순서: data1(사진 매체) → data2(Videos) → backup1(Backup) → backup2(Backup2) → MyPassport → Toshiba 3TB
+        storage = list(data)
+        for item in (_extra_usage("Videos"), _backup_usage(cfg.get("backup")), _extra_usage("Backup2")):
+            if item:
+                storage.append(item)
         second = disks.load_backup2_config()
         if second["path"]:   # 2차 백업 디스크는 설정했을 때만 보여 줍니다
             storage.append(_backup_usage(second, "MyPassport"))
+        toshiba = _extra_usage("Toshiba")
+        if toshiba:
+            storage.append(toshiba)
         _medium["storage"] = storage
         _medium["at"] = time.time()
     return _medium["ok"]
@@ -296,7 +313,7 @@ def _usage(m, index=0):
 
 
 def _backup_usage(b, name="Backup", role="backup", note=""):
-    """Backup · MyPassport · Videos · Toshiba 디스크 자리 (config.json photo_index 의 각 섹션: {"path", "fs_uuid"}).
+    """Backup · Backup2 · MyPassport · Videos · Toshiba 디스크 자리 (config.json photo_index 의 각 섹션: {"path", "fs_uuid"}).
     여기서는 연결 상태와 용량만 조용히 보여 주며, 마운트되지 않은 디스크는 절대 깨우지 않습니다."""
     b = {**(b or {}), "name": name}   # name: 저절로 꺼지는 디스크의 용량을 저장해 두는 이름 (disks.usage)
     info = {"name": name, "label": (b.get("label") or "").strip() or name, "role": role, "note": note or "",
@@ -832,7 +849,8 @@ def _clean_mount_path(value):
 
 
 def disk_targets():
-    """활동을 볼 수 있는 설정된 디스크 목록 (사진 매체 + Backup + Videos + Toshiba + MyPassport).
+    """활동을 볼 수 있는 설정된 디스크 목록
+    (data1 사진 매체 → data2 Videos → backup1 Backup → backup2 Backup2 → MyPassport → Toshiba 3TB).
     config.json 만 읽고 마운트 경로에는 접근하지 않습니다."""
     targets, seen = [], set()
     try:
@@ -856,13 +874,26 @@ def disk_targets():
         targets.append({"name": name, "label": ((b or {}).get("label") or "").strip() or name, "role": role,
                         "path": path, "fs_uuid": ((b or {}).get("fs_uuid") or "").strip()})
     try:
+        videos = _EXTRA_DISK_BY_NAME["Videos"]
+        add_target("Videos", videos["role"], _load_extra_disk(videos))
+    except Exception:
+        pass
+    try:
         add_target("Backup", "backup", disks.load_backup_config() or {})
     except Exception:
         pass
-    for spec in EXTRA_DISKS:
-        add_target(spec["name"], spec["role"], _load_extra_disk(spec))
+    try:
+        backup_sd = _EXTRA_DISK_BY_NAME["Backup2"]
+        add_target("Backup2", backup_sd["role"], _load_extra_disk(backup_sd))
+    except Exception:
+        pass
     try:
         add_target("MyPassport", "backup", disks.load_backup2_config() or {})
+    except Exception:
+        pass
+    try:
+        toshiba = _EXTRA_DISK_BY_NAME["Toshiba"]
+        add_target("Toshiba", toshiba["role"], _load_extra_disk(toshiba))
     except Exception:
         pass
     return targets

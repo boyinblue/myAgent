@@ -21,8 +21,8 @@
 |---|---|---|---|
 | myAgent (기본) | O (iOS 백그라운드 전송) | 앱 기록 + 서버 기록(기기·사진 ID, SHA-256) | `http://192.168.0.21:5000` + 토큰 |
 | SMB | 앱이 열려 있거나 iOS가 백그라운드 시간을 줄 때만 | 앱 기록 + 같은 경로·같은 크기 파일 확인 | 주소 `192.168.0.21`, 공유 `SSD`, 폴더 `iPhone`, 사용자 `parksejin` + Samba 비밀번호 |
-| SFTP | 〃 | 〃 | 주소 `192.168.0.21`, 폴더 `/mnt/ssd/iPhone`, 사용자 `parksejin` + 로그인 비밀번호 |
-| FTP | 〃 (암호화 없음, 집 안에서만) | 〃 | 주소 `192.168.0.21`, 폴더 `/mnt/ssd/iPhone`, 사용자 `parksejin` + 로그인 비밀번호 |
+| SFTP | 〃 | 〃 | 주소 `192.168.0.21`, 폴더 `/mnt/data1/iPhone`, 사용자 `parksejin` + 로그인 비밀번호 |
+| FTP | 〃 (암호화 없음, 집 안에서만) | 〃 | 주소 `192.168.0.21`, 폴더 `/mnt/data1/iPhone`, 사용자 `parksejin` + 로그인 비밀번호 |
 
 - 어느 방식이든 `<저장 폴더>/<기기 이름>/<연>/<월>/<원래 파일 이름>` 에 저장합니다.
 - SMB·SFTP·FTP 는 `<이름>.part` 로 쓴 뒤 이름을 바꿔, 끊긴 파일이 완성본처럼 남지 않습니다.
@@ -40,7 +40,7 @@
    echo "PHONE_UPLOAD_TOKEN=$(openssl rand -hex 24)" >> ~/project/myAgent/.env
    ```
 2. 대시보드를 다시 시작합니다 (새 API `/api/phone/*` 를 불러오도록).
-3. (선택) 저장 위치는 기본으로 `config.json` 의 첫 번째 사진 매체(`/mnt/ssd`) 아래 `iPhone/<기기 이름>/<연>/<월>/` 입니다.
+3. (선택) 저장 위치는 기본으로 `config.json` 의 첫 번째 사진 매체(`/mnt/data1`) 아래 `iPhone/<기기 이름>/<연>/<월>/` 입니다.
    바꾸려면 `config.json` 에:
    ```json
    "phone_upload": { "medium": "SSD", "dir": "iPhone" }

@@ -74,7 +74,7 @@ def mail_root(config=None) -> Path:
     media = ((config or {}).get("photo_index") or {}).get("media") or []
     if media and media[0].get("path"):
         return Path(media[0]["path"]) / "Mails"
-    return Path("/mnt/ssd/Mails")
+    return Path("/mnt/data1/Mails")
 
 
 def load_state(path=None) -> dict:

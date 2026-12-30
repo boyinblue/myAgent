@@ -88,7 +88,7 @@ unset _key
 
 # 기본값 (기계마다 다른 값은 넣지 않습니다 — /etc/myagent-iphone-sync.conf 에서 채웁니다)
 # DEST_DIR 은 사진 폴더(Pictures)의 뿌리입니다. 그 아래 <YY>년도/<YYYYMM>/ 에 저장합니다.
-DEST_DIR="/mnt/ssd/Pictures"
+DEST_DIR="/mnt/data1/Pictures"
 REQUIRE_MOUNT=1
 DEST_MOUNT=""
 LAYOUT="pictures"

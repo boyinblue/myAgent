@@ -267,8 +267,8 @@ def test_collect_mail_writes_eml_state_and_status(monkeypatch, tmp_path):
 
 def test_mail_root_prefers_config_then_media():
     assert mc.mail_root({"mail_sync": {"root": "/x/Mails"}}) == Path("/x/Mails")
-    assert mc.mail_root({"photo_index": {"media": [{"path": "/mnt/ssd"}]}}) == Path("/mnt/ssd/Mails")
-    assert mc.mail_root({}) == Path("/mnt/ssd/Mails")
+    assert mc.mail_root({"photo_index": {"media": [{"path": "/mnt/data1"}]}}) == Path("/mnt/data1/Mails")
+    assert mc.mail_root({}) == Path("/mnt/data1/Mails")
 
 
 def test_collect_mail_disabled_by_config():

@@ -146,18 +146,18 @@
       "after_scan_limit": 1200,
       "after_scan_budget_seconds": 300
     },
-    "linked_roots": ["/mnt/mypassport/Videos"],
+    "linked_roots": ["/mnt/data2/Videos"],
     "media": [
       {
         "name": "SSD",
-        "label": "Data",
-        "path": "/mnt/ssd",
+        "label": "data1",
+        "path": "/mnt/data1",
         "fs_uuid": "YOUR_FS_UUID",
         "exclude": ["CnCRemastered"]
       }
     ],
     "backup": {
-      "label": "Backup",
+      "label": "backup1",
       "path": "",
       "fs_uuid": ""
     },
@@ -166,8 +166,13 @@
       "path": "",
       "fs_uuid": ""
     },
+    "backup_sd": {
+      "label": "backup2",
+      "path": "",
+      "fs_uuid": ""
+    },
     "videos": {
-      "label": "Videos",
+      "label": "data2",
       "path": "",
       "fs_uuid": ""
     },

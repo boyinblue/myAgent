@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""💽 대시보드 저장장치 전체 리스트업 — 5종(Data·Backup·Videos·Toshiba·MyPassport) 회귀 테스트
+"""💽 대시보드 저장장치 전체 리스트업 — 6종(data1·data2·backup1·backup2·MyPassport·Toshiba 3TB) 회귀 테스트
 
-- config.json photo_index.videos / photo_index.toshiba 섹션 로더 (기본값·검증)
-- /api/office storage 가 Data·Backup·Videos·Toshiba·MyPassport 순서로 5개를 모두 내려줌
+- config.json photo_index.videos / backup_sd / toshiba 섹션 로더 (기본값·검증)
+- /api/office storage 가 data1·data2·backup1·backup2·MyPassport·Toshiba 3TB 순서로 6개를 모두 내려줌
   (역할 · 경로 · 매체 종류(SD/SSD/HDD) · 상태 라벨(켜짐·절전·미연결) · note)
 - 절전 HDD 보호: HDD 는 automount 설정 여부와 무관하게 새 마운트(mount_id) 때만 한 번 재고,
   절전·미연결 상태나 켜져 있는 동안에는 경로를 전혀 건드리지 않음
@@ -58,15 +58,19 @@ class ExtraDiskConfigTest(unittest.TestCase):
     def test_defaults_when_sections_missing(self):
         write_config(self.config, {"media": []})
         self.assertEqual(disks.load_videos_config(), {"label": "Videos", "path": "", "fs_uuid": ""})
+        self.assertEqual(disks.load_backup_sd_config(), {"label": "backup2", "path": "", "fs_uuid": ""})
         self.assertEqual(disks.load_toshiba_config(), {"label": "Toshiba 3TB", "path": "", "fs_uuid": ""})
 
-    def test_reads_videos_and_toshiba_sections(self):
+    def test_reads_videos_backup_sd_and_toshiba_sections(self):
         write_config(self.config, {
-            "videos": {"label": "Videos", "path": "/mnt/pi4_videos", "fs_uuid": "vid-uuid"},
+            "videos": {"label": "data2", "path": "/mnt/data2", "fs_uuid": "vid-uuid"},
+            "backup_sd": {"label": "backup2", "path": "/mnt/backup2", "fs_uuid": "sd2-uuid"},
             "toshiba": {"label": "Toshiba 3TB", "path": "/mnt/toshiba", "fs_uuid": "toh-uuid"},
         })
         self.assertEqual(disks.load_videos_config(),
-                         {"label": "Videos", "path": "/mnt/pi4_videos", "fs_uuid": "vid-uuid"})
+                         {"label": "data2", "path": "/mnt/data2", "fs_uuid": "vid-uuid"})
+        self.assertEqual(disks.load_backup_sd_config(),
+                         {"label": "backup2", "path": "/mnt/backup2", "fs_uuid": "sd2-uuid"})
         self.assertEqual(disks.load_toshiba_config(),
                          {"label": "Toshiba 3TB", "path": "/mnt/toshiba", "fs_uuid": "toh-uuid"})
 
@@ -83,9 +87,10 @@ class StorageListingTest(unittest.TestCase):
         self.config = self.root / "config.json"
         write_config(self.config, {
             "db": str(self.root / "photo_index.db"),
-            "media": [{"name": "SSD", "path": str(self.root / "ssd"), "fs_uuid": "ssd-uuid"}],
-            "backup": {"label": "Backup", "path": "/mnt/data", "fs_uuid": "bk-uuid"},
-            "videos": {"label": "Videos", "path": "/mnt/pi4_videos", "fs_uuid": "vid-uuid"},
+            "media": [{"name": "SSD", "label": "data1", "path": str(self.root / "ssd"), "fs_uuid": "ssd-uuid"}],
+            "backup": {"label": "backup1", "path": "/mnt/backup1", "fs_uuid": "bk-uuid"},
+            "videos": {"label": "data2", "path": "/mnt/data2", "fs_uuid": "vid-uuid"},
+            "backup_sd": {"label": "backup2", "path": "/mnt/backup2", "fs_uuid": "sd2-uuid"},
             "toshiba": {"label": "Toshiba 3TB", "path": "/mnt/toshiba", "fs_uuid": "toh-uuid"},
             "backup2": {"label": "MyPassport", "path": "/mnt/mypassport", "fs_uuid": "mp-uuid"},
         })
@@ -100,28 +105,33 @@ class StorageListingTest(unittest.TestCase):
 
     def _states(self):
         return {
-            "/mnt/ssd": ("on", {"auto": False, "source": "/dev/sda1", "mount_id": "1"}),
-            "/mnt/data": ("standby", {"auto": True, "source": None, "mount_id": None}),
-            "/mnt/pi4_videos": ("on", {"auto": False, "source": "/dev/sdb1", "mount_id": "2"}),
+            "/mnt/ssd": ("on", {"auto": False, "source": "/dev/sdc1", "mount_id": "1"}),
+            "/mnt/backup1": ("standby", {"auto": True, "source": None, "mount_id": None}),
+            "/mnt/data2": ("on", {"auto": False, "source": "/dev/sda1", "mount_id": "2"}),
+            "/mnt/backup2": ("standby", {"auto": True, "source": None, "mount_id": None}),
             "/mnt/toshiba": ("standby", {"auto": True, "source": None, "mount_id": None}),
             "/mnt/mypassport": ("absent", {"auto": True, "source": None, "mount_id": None}),
         }
 
     def _media(self, device):
         return {
-            "/dev/sda1": {"media_type": "SD", "media_label": "SD 카드"},
+            "/dev/sda1": {"media_type": "SSD", "media_label": "SSD"},
             "/dev/sdc1": {"media_type": "SSD", "media_label": "SSD"},
-            "/dev/sdb1": {"media_type": "SSD", "media_label": "SSD"},
-            "/dev/sdd1": {"media_type": "HDD", "media_label": "HDD"},
+            "/dev/sdf1": {"media_type": "SD", "media_label": "SD 카드"},
+            "/dev/sdg1": {"media_type": "SD", "media_label": "SD 카드"},
+            "/dev/sdb1": {"media_type": "HDD", "media_label": "HDD"},
             "/dev/sde1": {"media_type": "HDD", "media_label": "HDD"},
         }.get(device, {"media_type": None, "media_label": None})
 
-    def test_office_storage_lists_all_five_disks_in_order(self):
+    def test_office_storage_lists_all_six_disks_in_order(self):
         states = self._states()
-        devices = {"/mnt/ssd": "/dev/sda1", "/mnt/pi4_videos": "/dev/sdb1", "/mnt/toshiba": "/dev/sde1"}
+        devices = {"/mnt/ssd": "/dev/sdc1", "/mnt/data2": "/dev/sda1", "/mnt/backup1": "/dev/sdg1",
+                   "/mnt/backup2": "/dev/sdf1", "/mnt/toshiba": "/dev/sdb1"}
         usage_map = {
             "/mnt/ssd": {"total": 500, "used": 100, "free": 400},
-            "/mnt/pi4_videos": {"total": 500, "used": 80, "free": 420},
+            "/mnt/data2": {"total": 500, "used": 80, "free": 420},
+            "/mnt/backup1": {"total": 469, "used": 449, "free": 20},
+            "/mnt/backup2": {"total": 469, "used": 2, "free": 467},
             "/mnt/toshiba": {"total": 3000, "used": 900, "free": 2100},
         }
 
@@ -148,19 +158,25 @@ class StorageListingTest(unittest.TestCase):
              mock.patch.object(disks, "usage", side_effect=fake_usage):
             storage = office._storage()
 
-        self.assertEqual([s["name"] for s in storage], ["SSD", "Backup", "Videos", "Toshiba", "MyPassport"])
-        self.assertEqual([s["role"] for s in storage], ["data", "backup", "videos", "archive", "backup"])
+        self.assertEqual([s["name"] for s in storage], ["SSD", "Videos", "Backup", "Backup2", "MyPassport", "Toshiba"])
+        self.assertEqual([s["role"] for s in storage], ["data", "videos", "backup", "backup", "backup", "archive"])
         self.assertEqual([s["path"] for s in storage],
-                         [str(self.root / "ssd"), "/mnt/data", "/mnt/pi4_videos", "/mnt/toshiba", "/mnt/mypassport"])
-        self.assertEqual([s["label"] for s in storage], ["Data", "Backup", "Videos", "Toshiba 3TB", "MyPassport"])
-        self.assertEqual([s["media_type"] for s in storage], ["SD", None, "SSD", "HDD", None])
-        self.assertEqual([s["state_label"] for s in storage], ["켜짐", "꺼짐 · 쓰면 켜짐", "켜짐", "절전", "미연결"])
-        self.assertEqual([s["connected"] for s in storage], [True, True, True, True, False])
-        toshiba = storage[3]
+                         [str(self.root / "ssd"), "/mnt/data2", "/mnt/backup1", "/mnt/backup2",
+                          "/mnt/mypassport", "/mnt/toshiba"])
+        self.assertEqual([s["label"] for s in storage],
+                         ["data1", "data2", "backup1", "backup2", "MyPassport", "Toshiba 3TB"])
+        self.assertEqual([s["media_type"] for s in storage], ["SSD", "SSD", "SD", "SD", None, "HDD"])
+        self.assertEqual([s["state_label"] for s in storage],
+                         ["켜짐", "켜짐", "꺼짐 · 쓰면 켜짐", "꺼짐 · 쓰면 켜짐", "미연결", "절전"])
+        self.assertEqual([s["connected"] for s in storage], [True, True, True, True, False, True])
+        toshiba = storage[5]
         self.assertEqual((toshiba["state"], toshiba["auto"], toshiba["sleepable"]), ("standby", True, True))
         self.assertIn("백업 시에만 켜짐", toshiba["note"])
-        videos = storage[2]
+        videos = storage[1]
         self.assertEqual((videos["state"], videos["auto"], videos["sleepable"]), ("on", False, False))
+        backup2 = storage[3]
+        self.assertEqual((backup2["state"], backup2["auto"], backup2["sleepable"]), ("standby", True, False))
+        self.assertEqual((backup2["free"], backup2["total"]), (467, 469))
         self.assertEqual(storage[4]["total"], None)
         self.assertTrue(office._medium["ok"])
 
@@ -303,9 +319,10 @@ class DiskTargetsAndControlsTest(unittest.TestCase):
         self.config = self.root / "config.json"
         write_config(self.config, {
             "db": str(self.root / "photo_index.db"),
-            "media": [{"name": "SSD", "path": str(self.root / "ssd"), "fs_uuid": "ssd-uuid"}],
-            "backup": {"label": "Backup", "path": "/mnt/data", "fs_uuid": "bk-uuid"},
-            "videos": {"label": "Videos", "path": "/mnt/pi4_videos", "fs_uuid": "vid-uuid"},
+            "media": [{"name": "SSD", "label": "data1", "path": str(self.root / "ssd"), "fs_uuid": "ssd-uuid"}],
+            "backup": {"label": "backup1", "path": "/mnt/backup1", "fs_uuid": "bk-uuid"},
+            "videos": {"label": "data2", "path": "/mnt/data2", "fs_uuid": "vid-uuid"},
+            "backup_sd": {"label": "backup2", "path": "/mnt/backup2", "fs_uuid": "sd2-uuid"},
             "toshiba": {"label": "Toshiba 3TB", "path": "/mnt/toshiba", "fs_uuid": "toh-uuid"},
             "backup2": {"label": "MyPassport", "path": "/mnt/mypassport", "fs_uuid": "mp-uuid"},
         })
@@ -336,15 +353,21 @@ class DiskTargetsAndControlsTest(unittest.TestCase):
         targets = office.disk_targets()
         self.assertEqual([(t["name"], t["role"], t["path"]) for t in targets], [
             ("SSD", "data", str(self.root / "ssd")),
-            ("Backup", "backup", "/mnt/data"),
-            ("Videos", "videos", "/mnt/pi4_videos"),
-            ("Toshiba", "archive", "/mnt/toshiba"),
+            ("Videos", "videos", "/mnt/data2"),
+            ("Backup", "backup", "/mnt/backup1"),
+            ("Backup2", "backup", "/mnt/backup2"),
             ("MyPassport", "backup", "/mnt/mypassport"),
+            ("Toshiba", "archive", "/mnt/toshiba"),
         ])
-        self.assertEqual(targets[3]["label"], "Toshiba 3TB")
+        self.assertEqual([t["label"] for t in targets],
+                         ["data1", "data2", "backup1", "backup2", "MyPassport", "Toshiba 3TB"])
+        self.assertEqual(targets[3]["fs_uuid"], "sd2-uuid")
+        self.assertEqual(targets[5]["label"], "Toshiba 3TB")
 
     def test_disk_by_name_resolves_extra_disks(self):
-        self.assertEqual(office._disk_by_name("Videos")["path"], "/mnt/pi4_videos")
+        self.assertEqual(office._disk_by_name("Videos")["path"], "/mnt/data2")
+        self.assertEqual(office._disk_by_name("Backup2")["path"], "/mnt/backup2")
+        self.assertEqual(office._disk_by_name("Backup2")["fs_uuid"], "sd2-uuid")
         self.assertEqual(office._disk_by_name("Toshiba")["path"], "/mnt/toshiba")
         self.assertEqual(office._disk_by_name("Toshiba")["fs_uuid"], "toh-uuid")
         self.assertIsNone(office._disk_by_name("없는디스크"))
@@ -399,9 +422,11 @@ class DiskTargetsAndControlsTest(unittest.TestCase):
 class DiskHelperAndUiTest(unittest.TestCase):
     def test_helper_script_supports_videos_and_toshiba(self):
         text = (REPO_DIR / "scripts" / "linux" / "disk-power" / "myagent-disk").read_text(encoding="utf-8")
-        for token in ("videos)", "toshiba)", "MP=/mnt/pi4_videos", "UNIT=mnt-pi4_videos", "MP=/mnt/toshiba",
-                      "UNIT=mnt-toshiba", "VIDEOS_UUID", "TOSHIBA_UUID", "SPIN_ON_UNMOUNT",
-                      '[ "$UUID" = "$MYPASSPORT_UUID" ]'):
+        for token in ("ssd)", "videos)", "backup)", "backup2)", "toshiba)",
+                      "MP=/mnt/data1", "UNIT=mnt-data1", "MP=/mnt/data2", "UNIT=mnt-data2",
+                      "MP=/mnt/backup1", "UNIT=mnt-backup1", "MP=/mnt/backup2", "UNIT=mnt-backup2",
+                      "MP=/mnt/toshiba", "UNIT=mnt-toshiba", "BACKUP2_UUID", "VIDEOS_UUID", "TOSHIBA_UUID",
+                      "SPIN_ON_UNMOUNT", '[ "$UUID" = "$MYPASSPORT_UUID" ]'):
             self.assertIn(token, text)
         r = subprocess.run(["bash", "-n", str(REPO_DIR / "scripts" / "linux" / "disk-power" / "myagent-disk")],
                            capture_output=True, text=True, timeout=10)
@@ -409,7 +434,9 @@ class DiskHelperAndUiTest(unittest.TestCase):
 
     def test_install_script_knows_videos_and_toshiba_uuids(self):
         text = (REPO_DIR / "scripts" / "linux" / "disk-power" / "install.sh").read_text(encoding="utf-8")
-        for token in ("VIDEOS_UUID", "TOSHIBA_UUID", "fstab_uuid /mnt/pi4_videos", "fstab_uuid /mnt/toshiba"):
+        for token in ("SSD_UUID", "BACKUP2_UUID", "VIDEOS_UUID", "TOSHIBA_UUID",
+                      "fstab_uuid /mnt/data1", "fstab_uuid /mnt/backup1", "fstab_uuid /mnt/data2",
+                      "fstab_uuid /mnt/backup2", "fstab_uuid /mnt/toshiba"):
             self.assertIn(token, text)
         r = subprocess.run(["bash", "-n", str(REPO_DIR / "scripts" / "linux" / "disk-power" / "install.sh")],
                            capture_output=True, text=True, timeout=10)
