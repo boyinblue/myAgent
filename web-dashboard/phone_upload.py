@@ -139,6 +139,38 @@ CREATE TABLE IF NOT EXISTS phone_uploads (
     PRIMARY KEY (device_id, asset_id)
 );
 CREATE INDEX IF NOT EXISTS idx_phone_uploads_sha ON phone_uploads(sha256);
+
+-- 🔁 USB 손상 파일 재전송 — 손상본 자리에 아이폰 보관함의 무손상 원본을 다시 받아 대체합니다
+CREATE TABLE IF NOT EXISTS photo_reupload_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_name TEXT NOT NULL,
+    size_bytes INTEGER,
+    taken_at TEXT,                         -- ISO 촬영 시각
+    damaged_sha256 TEXT,                   -- USB 손상본 SHA-256 (manifest)
+    damaged_rel_path TEXT,                 -- 지금 라이브인 손상본 경로 (받은 때에 DB 에 있었을 때만)
+    status TEXT NOT NULL DEFAULT 'pending',  -- pending | uploaded | dismissed
+    new_sha256 TEXT,
+    new_rel_path TEXT,
+    new_photo_id INTEGER,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+);
+CREATE TABLE IF NOT EXISTS photo_reupload_assets (
+    request_id INTEGER NOT NULL,
+    device_id TEXT NOT NULL,
+    asset_id TEXT NOT NULL,                -- PHAsset.localIdentifier (phone_uploads 에서 복사)
+    expected_sha256 TEXT,                  -- 정상본으로 알던 SHA-256 (phone_uploads.sha256)
+    PRIMARY KEY (request_id, device_id)
+);
+CREATE TABLE IF NOT EXISTS photo_reupload_misses (
+    request_id INTEGER NOT NULL,
+    device_id TEXT NOT NULL,
+    result TEXT,                           -- not_found | failed
+    message TEXT,
+    checked_at TEXT NOT NULL,
+    PRIMARY KEY (request_id, device_id)
+);
+CREATE INDEX IF NOT EXISTS idx_photo_reupload_requests_status ON photo_reupload_requests(status);
 """
 
 _BAD_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
@@ -288,7 +320,15 @@ def api_phone_upload():
 
     X-Force-Upload: 1 — PC 업로더의 '⬆ 선택 강제 업로드'(사용자가 Yes 로 확인) 요청입니다. 정리함(photo_trash)에서
     지운 사진이라도 지금 살아 있는 사본(missing = 0)이 없으면 다시 저장하고, 이 내용의 정리함 기록을 되돌림으로 닫습니다(restored_at).
-    이미 살아 있는 사본이 있으면 새로 저장하지 않고 duplicate 로 답합니다."""
+    이미 살아 있는 사본이 있으면 새로 저장하지 않고 duplicate 로 답합니다.
+
+    X-Reupload-Id: <photo_reupload_requests.id> — 아이폰 앱 'USB 손상 파일 재전송' 요청입니다. 요청이 pending 이고
+    받은 파일이 manifest(파일 이름·크기·손상본과 다른 내용·정상본 SHA-256 이 있으면 그 값)와 맞을 때만 저장합니다.
+    · '이미 받음(already)'·'이미 있는 내용(duplicate)' 규칙 대신 재전송 검증으로 저장합니다 (기기·asset 기록은 replace=True 로 갱신)
+    · 정리함(photo_trash)에서 지운 내용과 같으면 되살리지 않고 duplicate + deleted 로 답하며 요청을 dismissed 로 닫습니다
+    · 저장 뒤 라이브 손상본(photos.sha256 = damaged_sha256, missing = 0)이 있으면 정리함(reason 'reupload')으로 옮기고
+      손상본(photo_history 'replaced')·새 사진('reuploaded')에 이력을 남긴 뒤 요청을 uploaded 로 닫습니다
+    · 요청이 없거나 이미 처리됐으면 409 (code reupload_unknown / reupload_done), 검증 실패도 409 (code reupload_*)."""
     if not _authorized():
         return _deny()
     device_id = _header("X-Device-Id")
@@ -296,6 +336,10 @@ def api_phone_upload():
     if not device_id or not asset_id:
         return jsonify({"error": "X-Device-Id, X-Asset-Id 헤더가 필요합니다"}), 400
     force = _force_upload_requested()
+    try:
+        reupload_id = _reupload_request_id()
+    except _ReuploadReject as exc:
+        return jsonify(exc.payload), 400
 
     # 어떤 경로로 끝나든 finally 에서 in_flight 를 되돌립니다. 받는 중인 파일 이름·크기는 포터 진행 표시에 씁니다.
     upload_token = _begin_upload(_header("X-File-Name")[:120], request.content_length or 0)
@@ -305,9 +349,21 @@ def api_phone_upload():
             return _paused(upload_token)
         conn = _db()
         try:
+            reupload = None
+            if reupload_id is not None:
+                reupload = conn.execute("SELECT * FROM photo_reupload_requests WHERE id = ?",
+                                        (reupload_id,)).fetchone()
+                if reupload is None:
+                    _drain(upload_token)
+                    return jsonify({"error": "재전송 요청을 찾을 수 없습니다", "code": "reupload_unknown"}), 409
+                if reupload["status"] != "pending":
+                    _drain(upload_token)
+                    return jsonify({"error": f"이미 처리된 재전송 요청입니다 ({reupload['status']})",
+                                    "code": "reupload_done", "status": reupload["status"]}), 409
             prev = _known(conn, device_id, asset_id)
-            # 강제 업로드면 예전 기록(차단으로 rel_path 가 비었거나 정리함으로 옮겨진 경로)을 믿지 않고 다시 받습니다
-            if prev and not (force and not _sha_is_live(conn, prev["sha256"])):
+            # 강제 업로드면 예전 기록(차단으로 rel_path 가 비었거나 정리함으로 옮겨진 경로)을 믿지 않고 다시 받습니다.
+            # 재전송(X-Reupload-Id)은 '이미 받음' 규칙을 쓰지 않고 manifest 검증·완료 처리를 따로 합니다.
+            if reupload is None and prev and not (force and not _sha_is_live(conn, prev["sha256"])):
                 _drain(upload_token)
                 _touch_activity()
                 return jsonify({"status": "already", "sha256": prev["sha256"], "path": prev["rel_path"]})
@@ -357,40 +413,86 @@ def api_phone_upload():
                 created = _upload_created_time(tmp) or _parse_time(_header("X-Created-At"))
                 file_name = _clean(_header("X-File-Name"), f"IMG_{digest[:8]}")
                 now = pix.now_iso()
+                reupload_live_photo = None
+                if reupload is not None:
+                    # 🔁 재전송 — 받은 파일이 manifest(이름·크기·손상본 아님·정상본 sha)와 맞는지 저장 전에 확인합니다
+                    if created is None:
+                        created = _parse_time(reupload["taken_at"])
+                    _check_reupload_payload(reupload, file_name, size, digest,
+                                            _reupload_expected_sha(conn, reupload["id"], device_id))
                 with _save_lock:
                     prev = _known(conn, device_id, asset_id)
-                    # 같은 사진이 동시에 두 번 온 경우 — 강제 업로드는 살아 있는 사본이 없으면 다시 저장하러 이어 갑니다
-                    if prev and not (force and not _sha_is_live(conn, digest)):
+                    # 같은 사진이 동시에 두 번 온 경우 — 강제 업로드는 살아 있는 사본이 없으면 다시 저장하러 이어 갑니다.
+                    # 재전송(X-Reupload-Id)은 '이미 받음'을 쓰지 않고 아래 재전송 갈래에서 처리합니다.
+                    if reupload is None and prev and not (force and not _sha_is_live(conn, digest)):
                         _touch_activity()
                         return jsonify({"status": "already", "sha256": prev["sha256"], "path": prev["rel_path"]})
-                    dup = _sha_on_server(conn, digest)
+                    dup = False
                     deleted_in_trash = False
                     rel = None
-                    if force:
-                        # X-Force-Upload: 사용자가 '서버에서 지운 사진'을 Yes 로 확인했으므로, 지금 살아 있는 사본이 없으면
-                        # 정리함(photo_trash) 기록이 있어도 다시 저장하고 그 기록을 되돌림으로 닫습니다.
-                        live = _sha_is_live(conn, digest)
-                        if not live:
-                            # 저장 위치는 기기 이름과 상관없이 <dir>/<YY>년도/<YYYYMM>/ (촬영 시각 기준: EXIF → X-Created-At)
+                    saved = False
+                    if reupload is not None:
+                        cur = conn.execute("SELECT status FROM photo_reupload_requests WHERE id = ?",
+                                           (reupload["id"],)).fetchone()
+                        if cur is None or cur["status"] != "pending":
+                            _touch_activity()
+                            return jsonify({"error": "이미 처리된 재전송 요청입니다", "code": "reupload_done"}), 409
+                        if _deleted_in_trash(conn, digest) and not _sha_is_live(conn, digest):
+                            # 정리함(photo_trash)에서 지운 내용과 같으면 되살리지 않고 요청을 dismissed 로 닫습니다
+                            _dismiss_reupload_request(conn, reupload["id"], now)
+                            _touch_activity()
+                            return jsonify({"status": "duplicate", "sha256": digest, "path": None, "deleted": True,
+                                            "reason": "photo_trash", "code": "reupload_dismissed"})
+                        live_rel, reupload_live_photo = _live_copy(conn, digest)
+                        if live_rel is not None or reupload_live_photo is not None:
+                            # 같은 내용의 살아 있는 사본이 이미 있음 — 파일은 새로 저장하지 않고 그 사본 경로로 기록·완료합니다
+                            rel = live_rel
+                            record_phone_upload(conn, device_id, asset_id, digest, live_rel, file_name, size, created,
+                                                now, replace=True)
+                        else:
+                            # 저장 위치는 기기 이름과 상관없이 <dir>/<YY>년도/<YYYYMM>/ (촬영 시각 기준: EXIF → X-Created-At → 요청 촬영 시각)
                             _, rel = store_uploaded_file(tmp, digest=digest, size=size, file_name=file_name, created=created,
                                                          root=root, sub=sub, target_root=target_root, overflowed=overflowed)
-                        _close_trash_for_force_upload(conn, digest, now)
-                        record_phone_upload(conn, device_id, asset_id, digest, rel, file_name, size, created, now,
-                                            replace=True)
-                        saved = rel is not None
+                            record_phone_upload(conn, device_id, asset_id, digest, rel, file_name, size, created, now,
+                                                replace=True)
+                            saved = True
                     else:
-                        # 정리함(photo_trash)에서 지운 사진(복원되지 않은 것)은 다시 저장하지 않습니다.
-                        # 다른 폰이나 PC/USB 로 넣었다가 대시보드에서 지운 사진이 다시 올라와 되살아나는 것을 막습니다.
-                        # 정리함에서 복원(restored_at)하면 이 검사에 걸리지 않아 다시 올라올 수 있습니다. 영구 삭제(purged_at)된
-                        # 기록은 restored_at 이 비어 있으므로 계속 차단됩니다.
-                        deleted_in_trash = bool(not dup and _deleted_in_trash(conn, digest))
-                        if not dup and not deleted_in_trash:
-                            # 저장 위치는 기기 이름과 상관없이 <dir>/<YY>년도/<YYYYMM>/ (촬영 시각 기준: EXIF → X-Created-At)
-                            _, rel = store_uploaded_file(tmp, digest=digest, size=size, file_name=file_name, created=created,
-                                                         root=root, sub=sub, target_root=target_root, overflowed=overflowed)
-                        record_phone_upload(conn, device_id, asset_id, digest, rel, file_name, size, created, now)
-                        saved = not dup and not deleted_in_trash
+                        dup = _sha_on_server(conn, digest)
+                        if force:
+                            # X-Force-Upload: 사용자가 '서버에서 지운 사진'을 Yes 로 확인했으므로, 지금 살아 있는 사본이 없으면
+                            # 정리함(photo_trash) 기록이 있어도 다시 저장하고 그 기록을 되돌림으로 닫습니다.
+                            live = _sha_is_live(conn, digest)
+                            if not live:
+                                # 저장 위치는 기기 이름과 상관없이 <dir>/<YY>년도/<YYYYMM>/ (촬영 시각 기준: EXIF → X-Created-At)
+                                _, rel = store_uploaded_file(tmp, digest=digest, size=size, file_name=file_name, created=created,
+                                                             root=root, sub=sub, target_root=target_root, overflowed=overflowed)
+                            _close_trash_for_force_upload(conn, digest, now)
+                            record_phone_upload(conn, device_id, asset_id, digest, rel, file_name, size, created, now,
+                                                replace=True)
+                            saved = rel is not None
+                        else:
+                            # 정리함(photo_trash)에서 지운 사진(복원되지 않은 것)은 다시 저장하지 않습니다.
+                            # 다른 폰이나 PC/USB 로 넣었다가 대시보드에서 지운 사진이 다시 올라와 되살아나는 것을 막습니다.
+                            # 정리함에서 복원(restored_at)하면 이 검사에 걸리지 않아 다시 올라올 수 있습니다. 영구 삭제(purged_at)된
+                            # 기록은 restored_at 이 비어 있으므로 계속 차단됩니다.
+                            deleted_in_trash = bool(not dup and _deleted_in_trash(conn, digest))
+                            if not dup and not deleted_in_trash:
+                                # 저장 위치는 기기 이름과 상관없이 <dir>/<YY>년도/<YYYYMM>/ (촬영 시각 기준: EXIF → X-Created-At)
+                                _, rel = store_uploaded_file(tmp, digest=digest, size=size, file_name=file_name, created=created,
+                                                             root=root, sub=sub, target_root=target_root, overflowed=overflowed)
+                            record_phone_upload(conn, device_id, asset_id, digest, rel, file_name, size, created, now)
+                            saved = not dup and not deleted_in_trash
                 _touch_activity()   # saved·duplicate 로 끝난 것도 방금 한 일로 칩니다
+                if reupload is not None:
+                    # 🔁 재전송 완료 처리 — 새로 저장했으면 인덱싱(원래 매체일 때), 라이브 손상본은 정리함으로, 요청은 uploaded 로
+                    new_photo_id = _finish_saved_upload(conn, root, rel, overflowed) if saved else reupload_live_photo
+                    _trash_damaged_for_reupload(conn, reupload, new_photo_id, digest, now)
+                    _complete_reupload_request(conn, reupload, digest, rel, new_photo_id, now)
+                    payload = {"status": "saved" if saved else "duplicate", "sha256": digest, "path": rel,
+                               "reupload_id": reupload["id"], "reupload": "uploaded"}
+                    if saved and overflowed:
+                        payload["staged"] = True
+                    return jsonify(payload)
                 # iOS 앱(Uploader.swift)은 status 가 saved·duplicate·already 일 때만 성공으로 보고 대기열에서 지웁니다.
                 # 그래서 삭제된 사진 재업로드 차단은 기존 앱과도 호환되는 duplicate 로 답하고 deleted·reason 을 덧붙입니다.
                 # (강제 업로드로 다시 저장했으면 saved, 이미 살아 있는 사본이 있으면 duplicate)
@@ -406,6 +508,8 @@ def api_phone_upload():
                 if status == "saved" and overflowed:
                     payload["staged"] = True
                 return jsonify(payload)
+            except _ReuploadReject as exc:
+                return jsonify(exc.payload), 409
             except ValueError as exc:
                 return jsonify({"error": str(exc)}), 400
             except OSError as exc:
@@ -570,12 +674,13 @@ def _on_overflow_migrated(item):
 
 def _after_upload_saved(conn, root, rel):
     """새로 저장한 파일을 바로 인덱싱하고, 종류에 따라 Pixel(사진·동영상)·Scribe(동영상)에게 건넵니다.
-    인덱싱·기록·작업 실행의 어떤 실패도 업로드 응답을 막지 않도록 여기서 잡아 로그만 남깁니다."""
+    인덱싱·기록·작업 실행의 어떤 실패도 업로드 응답을 막지 않도록 여기서 잡아 로그만 남깁니다.
+    반환: 인덱싱한 photos.id (인덱싱하지 못했으면 None)."""
     try:
         photo_id = _index_saved(conn, root, rel)
     except Exception as exc:
         print(f"[!] 업로드 후 인덱싱 실패 ({rel}): {type(exc).__name__}: {exc}", flush=True)
-        return
+        return None
     row = conn.execute("SELECT media_type FROM photos WHERE id = ?", (photo_id,)).fetchone()
     kind = "video" if row is not None and row["media_type"] == "video" else "photo"
     targets = ["pixel", "scribe"] if kind == "video" else ["pixel"]
@@ -591,6 +696,7 @@ def _after_upload_saved(conn, root, rel):
             outcome = f"실패 ({type(exc).__name__}: {exc})"
         if outcome not in ("started", "already_running"):
             print(f"[!] Porter → {job} #{photo_id} ({kind}): {outcome}", flush=True)
+    return photo_id
 
 
 def _remove_stale_parts(incoming):
@@ -842,14 +948,254 @@ def record_phone_upload(conn, device_id, asset_id, digest, rel, file_name, size,
 def _finish_saved_upload(conn, root, rel, overflowed):
     """새로 저장한 파일 뒤처리 — 원래 매체에 저장했으면 바로 인덱싱해 Pixel·Scribe 에게 건넵니다.
     보조 드라이브에 임시 저장했으면 이동 후 _on_overflow_migrated 훅이 이어서 처리합니다.
-    실패해도 저장 성공 자체는 유지합니다."""
+    실패해도 저장 성공 자체는 유지합니다. 반환: 인덱싱한 photos.id (보조 드라이브 임시 저장·실패면 None)."""
     if overflowed:
         print(f"[i] 저장공간 부족으로 보조 드라이브에 임시 저장: {rel} → {root / rel}", flush=True)
-        return
+        return None
     try:
-        _after_upload_saved(conn, root, rel)
+        return _after_upload_saved(conn, root, rel)
     except Exception as exc:   # 이 단계가 어려도 저장 성공 응답은 그대로 돌려줍니다
         print(f"[!] 업로드 후 처리 실패 ({rel}): {type(exc).__name__}: {exc}", flush=True)
+        return None
+
+
+# ---------------- 🔁 USB 손상 파일 재전송 ----------------
+# USB 자동 복사 등으로 원본이 손상된 사진 자리에, 아이폰 앱이 보관함의 무손상 원본을 다시 보내 대체하는 요청입니다.
+# manifest(photo_reupload_requests: 파일 이름·크기·촬영 시각·손상본 sha) + 기기별 asset 매핑(photo_reupload_assets:
+# PHAsset.localIdentifier·정상본 sha) + 시도 결과(photo_reupload_misses). 시드: tools/seed_reupload_requests.py
+
+REUPLOAD_HEADER = "X-Reupload-Id"   # 아이폰 앱 'USB 손상 파일 재전송' — photo_reupload_requests.id
+REUPLOAD_MAX_MESSAGE = 500
+
+
+class _ReuploadReject(Exception):
+    """재전송 업로드가 요청 내용과 맞지 않을 때 — payload 를 409 응답으로 그대로 돌려줍니다."""
+
+    def __init__(self, code, message, **extra):
+        super().__init__(message)
+        self.payload = {"error": message, "code": code, **extra}
+
+
+def _reupload_request_id():
+    """X-Reupload-Id 헤더 → 재전송 요청 id. 헤더가 없으면 None, 숫자가 아니면 _ReuploadReject."""
+    raw = _header(REUPLOAD_HEADER).strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value <= 0:
+        raise _ReuploadReject("reupload_bad_id", "X-Reupload-Id 는 재전송 요청 번호(양의 정수)여야 합니다")
+    return value
+
+
+def _reupload_expected_sha(conn, request_id, device_id=None):
+    """재전송 요청에 묶인 '정상본으로 알던 SHA-256' — 이 기기(device_id) 행을 먼저 보고, 없으면 요청의 아무 행에서 찾습니다."""
+    if device_id:
+        row = conn.execute(
+            "SELECT expected_sha256 FROM photo_reupload_assets WHERE request_id = ? AND device_id = ?",
+            (request_id, device_id)).fetchone()
+        if row is not None and (row["expected_sha256"] or "").strip():
+            return row["expected_sha256"].strip().lower()
+    row = conn.execute(
+        "SELECT expected_sha256 FROM photo_reupload_assets WHERE request_id = ? "
+        "AND expected_sha256 IS NOT NULL AND TRIM(expected_sha256) != '' LIMIT 1", (request_id,)).fetchone()
+    return row["expected_sha256"].strip().lower() if row is not None else None
+
+
+def _check_reupload_payload(req, file_name, size, digest, expected_sha256):
+    """방금 받은 파일이 재전송 요청(manifest)과 같은 사진인지 확인합니다. 다르면 _ReuploadReject(409).
+    이름(대소문자 무시)·크기 일치, 손상본과 다른 내용(digest != damaged_sha256), 정상본 SHA-256 이 있으면 정확히 일치."""
+    want_name = str(req["file_name"] or "")
+    if want_name.casefold() != str(file_name or "").casefold():
+        raise _ReuploadReject("reupload_name_mismatch",
+                              f"파일 이름이 재전송 요청과 다릅니다 (요청 {want_name}, 받은 {file_name})")
+    want_size = req["size_bytes"]
+    if want_size is not None and int(want_size) != int(size):
+        raise _ReuploadReject("reupload_size_mismatch",
+                              f"파일 크기가 재전송 요청과 다릅니다 (요청 {want_size}, 받은 {size})")
+    damaged = str(req["damaged_sha256"] or "").strip().lower()
+    if damaged and digest == damaged:
+        raise _ReuploadReject("reupload_damaged", "USB 손상본과 같은 내용입니다 (무손상 원본이 아닙니다)")
+    if expected_sha256 and digest != str(expected_sha256).strip().lower():
+        raise _ReuploadReject("reupload_sha_mismatch",
+                              "재전송된 파일이 정상본으로 알던 내용(SHA-256)과 다릅니다",
+                              expected_sha256=str(expected_sha256).strip().lower(), got_sha256=digest)
+    return None
+
+
+def _live_copy(conn, digest):
+    """이 내용(sha256)이 지금 서버에 살아 있는 파일(missing = 0)로 있는지 → (rel_path, photo_id), 없으면 (None, None)."""
+    if not (_has_photos(conn) and _has_table(conn, "photo_files")):
+        return None, None
+    row = conn.execute(
+        "SELECT f.rel_path, p.id AS photo_id FROM photo_files f JOIN photos p ON p.id = f.photo_id "
+        "WHERE p.sha256 = ? AND f.missing = 0 ORDER BY f.id LIMIT 1", (digest,)).fetchone()
+    if row is None:
+        return None, None
+    return row["rel_path"], row["photo_id"]
+
+
+def _dismiss_reupload_request(conn, request_id, now):
+    """정리함(photo_trash)에서 지운 내용과 같은 재전송 요청을 dismissed 로 닫습니다 (되살리지 않음)."""
+    def _write():
+        conn.execute("UPDATE photo_reupload_requests SET status = 'dismissed', resolved_at = ?, "
+                     "new_sha256 = NULL, new_rel_path = NULL, new_photo_id = NULL "
+                     "WHERE id = ? AND status = 'pending'", (now, request_id))
+        conn.commit()
+
+    pix.with_db_retry(conn, _write, immediate=True)
+
+
+def _trash_damaged_for_reupload(conn, req, new_photo_id, new_sha256, now):
+    """재전송본이 저장된 뒤, 라이브 손상본(photos.sha256 = damaged_sha256, missing = 0)이 아직 있으면
+    정리함(reason 'reupload', 되돌리기 가능)으로 옮기고 손상본·새 사진의 photo_history 를 남깁니다.
+    손상본이 이미 없으면(backup_deleted 에만 있으면) 아무것도 하지 않습니다. 반환: 정리함으로 옮긴 손상본 photo_id 목록."""
+    trashed = []
+    damaged_sha = str(req["damaged_sha256"] or "").strip().lower()
+    if damaged_sha and _has_photos(conn) and _has_table(conn, "photo_files"):
+        rows = conn.execute(
+            "SELECT f.id, f.photo_id, f.rel_path FROM photo_files f JOIN photos p ON p.id = f.photo_id "
+            "WHERE p.sha256 = ? AND f.missing = 0", (damaged_sha,)).fetchall()
+        if req["damaged_rel_path"]:
+            named = [r for r in rows if r["rel_path"] == req["damaged_rel_path"]]
+            if named:
+                rows = named
+        if rows:
+            cfg = pix.load_config()
+            file_ids = [r["id"] for r in rows]
+            try:
+                result = pix.trash_files(conn, cfg, file_ids, "reupload", pix.new_batch("reupload"))
+                if result.get("skipped"):
+                    print(f"[!] 재전송 손상본 정리 건너뜀: {result['skipped']}", flush=True)
+            except Exception as exc:   # noqa: BLE001 — 손상본 정리가 어려도 재전송 저장은 끝난 상태
+                print(f"[!] 재전송 손상본 정리 실패: {type(exc).__name__}: {exc}", flush=True)
+            marks = ",".join("?" * len(file_ids))
+            moved = conn.execute(
+                f"SELECT DISTINCT photo_id FROM photo_files WHERE id IN ({marks}) AND missing = 1",
+                file_ids).fetchall()
+            trashed = sorted({r["photo_id"] for r in moved})
+            for pid in trashed:
+                detail = (f"무손상 재전송본 #{new_photo_id} 로 대체" if new_photo_id is not None
+                          else f"무손상 재전송본({req['file_name']})으로 대체")
+                pix.record_photo_history(conn, pid, "replaced", actor="iPhone 재전송", sha256=damaged_sha,
+                                         detail=detail)
+            if trashed:
+                conn.commit()
+    if new_photo_id is not None:
+        detail = f"USB 손상본 재전송 요청 #{req['id']} ({req['file_name']})"
+        if trashed:
+            detail += " · 손상본 " + ", ".join(f"#{pid}" for pid in trashed) + " 정리함으로"
+        pix.record_photo_history(conn, new_photo_id, "reuploaded", actor="iPhone 재전송",
+                                 sha256=new_sha256, detail=detail)
+        conn.commit()
+    return trashed
+
+
+def _complete_reupload_request(conn, req, new_sha256, new_rel_path, new_photo_id, now):
+    """재전송 요청을 uploaded 로 닫습니다 (pending 인 행만)."""
+    def _write():
+        conn.execute(
+            "UPDATE photo_reupload_requests SET status = 'uploaded', new_sha256 = ?, new_rel_path = ?, "
+            "new_photo_id = ?, resolved_at = ? WHERE id = ? AND status = 'pending'",
+            (new_sha256, new_rel_path, new_photo_id, now, req["id"]))
+        conn.commit()
+
+    pix.with_db_retry(conn, _write, immediate=True)
+
+
+@bp.route("/api/phone/reupload-needed")
+def api_phone_reupload_needed():
+    """아이폰 앱 'USB 손상 파일 재전송' — 이 기기에 해당하는 대기 중 재전송 요청 (기기 토큰).
+    device_id: 쿼리 또는 X-Device-Id 헤더.
+      matched — 이 기기가 예전에 올렸던 사진(phone_uploads 기록으로 asset_id 를 앎) 중 pending 인 요청.
+                이 기기가 이미 '아이폰에 없음'(not_found)으로 보고한 요청은 뺍니다(failed 는 다시 시도 가능).
+      search  — 이 기기에 asset 매핑이 없는 pending 요청 중 이 기기가 아직 시도하지 않은 것
+                (앱이 보관함을 파일 이름 + 촬영 시각 ±2초로 찾아봐야 하는 것).
+    응답 항목: matched={id, file_name, size_bytes, taken_at, asset_id, expected_sha256},
+              search={id, file_name, size_bytes, taken_at}."""
+    if not _authorized():
+        return _deny()
+    device_id = (request.args.get("device_id") or _header("X-Device-Id")).strip()
+    if not device_id:
+        return jsonify({"error": "device_id 가 필요합니다"}), 400
+    conn = _db()
+    try:
+        matched = conn.execute(
+            """SELECT r.id, r.file_name, r.size_bytes, r.taken_at, a.asset_id, a.expected_sha256
+                 FROM photo_reupload_requests r
+                 JOIN photo_reupload_assets a ON a.request_id = r.id AND a.device_id = ?
+                WHERE r.status = 'pending'
+                  AND NOT EXISTS (SELECT 1 FROM photo_reupload_misses m
+                                   WHERE m.request_id = r.id AND m.device_id = ? AND m.result = 'not_found')
+                ORDER BY r.taken_at, r.id""", (device_id, device_id)).fetchall()
+        search = conn.execute(
+            """SELECT r.id, r.file_name, r.size_bytes, r.taken_at
+                 FROM photo_reupload_requests r
+                WHERE r.status = 'pending'
+                  AND NOT EXISTS (SELECT 1 FROM photo_reupload_assets a
+                                   WHERE a.request_id = r.id AND a.device_id = ?)
+                  AND NOT EXISTS (SELECT 1 FROM photo_reupload_misses m
+                                   WHERE m.request_id = r.id AND m.device_id = ?)
+                ORDER BY r.taken_at, r.id""", (device_id, device_id)).fetchall()
+    except sqlite3.OperationalError as exc:
+        return jsonify({"error": f"사진 DB가 잠시 바빠 재전송 목록을 불러오지 못했습니다: {exc}"}), 503
+    finally:
+        conn.close()
+    return jsonify({
+        "ok": True,
+        "device_id": device_id,
+        "matched": [{"id": r["id"], "file_name": r["file_name"], "size_bytes": r["size_bytes"],
+                     "taken_at": r["taken_at"], "asset_id": r["asset_id"],
+                     "expected_sha256": r["expected_sha256"]} for r in matched],
+        "search": [{"id": r["id"], "file_name": r["file_name"], "size_bytes": r["size_bytes"],
+                    "taken_at": r["taken_at"]} for r in search],
+    })
+
+
+@bp.route("/api/phone/reupload-report", methods=["POST"])
+def api_phone_reupload_report():
+    """아이폰 앱 'USB 손상 파일 재전송' 결과 보고 — body: {device_id, id, result: "not_found"|"failed", message?}.
+    not_found — 이 아이폰 보관함에서 그 사진을 찾지 못함(재전송 불가). failed — 찾았지만 내보내기·전송 실패.
+    photo_reupload_misses 에 (요청, 기기)마다 마지막 결과를 기록합니다. 요청은 pending 으로 두어 다른 기기가 계속 시도할 수 있고,
+    not_found 로 보고한 기기는 /api/phone/reupload-needed 의 matched 에서 빠집니다 (search 는 모든 miss 를 뺍니다)."""
+    if not _authorized():
+        return _deny()
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "JSON 본문이 필요합니다"}), 400
+    device_id = str(body.get("device_id") or _header("X-Device-Id") or "").strip()
+    if not device_id:
+        return jsonify({"error": "device_id 가 필요합니다"}), 400
+    try:
+        request_id = int(body.get("id"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "id 는 재전송 요청 번호(숫자)여야 합니다"}), 400
+    result = str(body.get("result") or "").strip().lower()
+    if result not in ("not_found", "failed"):
+        return jsonify({"error": "result 는 not_found 또는 failed 여야 합니다"}), 400
+    message = str(body.get("message") or "").strip()[:REUPLOAD_MAX_MESSAGE]
+    conn = _db()
+    try:
+        req = conn.execute("SELECT id, status FROM photo_reupload_requests WHERE id = ?", (request_id,)).fetchone()
+        if req is None:
+            return jsonify({"error": "재전송 요청을 찾을 수 없습니다", "code": "reupload_unknown"}), 404
+        now = pix.now_iso()
+        if req["status"] == "pending":
+            def _write():
+                conn.execute(
+                    "INSERT INTO photo_reupload_misses (request_id, device_id, result, message, checked_at) "
+                    "VALUES (?, ?, ?, ?, ?) ON CONFLICT(request_id, device_id) DO UPDATE SET "
+                    "result = excluded.result, message = excluded.message, checked_at = excluded.checked_at",
+                    (request_id, device_id, result, message, now))
+                conn.commit()
+
+            pix.with_db_retry(conn, _write, immediate=True)
+        status = req["status"]
+    finally:
+        conn.close()
+    return jsonify({"ok": True, "id": request_id, "result": result, "status": status})
 
 
 # ---------------- 📱 1회용 QR 페어링 (대시보드 → iOS 앱) ----------------

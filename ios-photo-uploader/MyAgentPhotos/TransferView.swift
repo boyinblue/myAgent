@@ -6,6 +6,7 @@ struct TransferView: View {
     @EnvironmentObject var uploader: Uploader
     @EnvironmentObject var settings: AppSettings
     @EnvironmentObject var network: NetworkMonitor
+    @ObservedObject private var reupload = ReuploadSync.shared
 
     var body: some View {
         List {
@@ -71,10 +72,61 @@ struct TransferView: View {
                 }
                 .disabled(!uploader.isAuthorized)
             }
+
+            reuploadSection
         }
         .navigationTitle("전송")
         .navigationBarTitleDisplayMode(.inline)
-        .refreshable { await uploader.sync(reason: "당겨서 새로고침") }
+        .refreshable {
+            await reupload.checkReuploadNeeded()
+            await uploader.sync(reason: "당겨서 새로고침")
+        }
+        .task { await reupload.checkReuploadNeeded() }
+    }
+
+    /// 🔁 USB 손상 파일 재전송 — 서버에 대기 중인 요청 수와 수동 [재전송 시작] 버튼
+    private var reuploadSection: some View {
+        Section {
+            LabeledContent("재전송 필요") {
+                HStack(spacing: 6) {
+                    if reupload.checking { ProgressView() }
+                    Text(reupload.checked ? "\(reupload.neededCount)개" : "확인 전")
+                        .foregroundStyle(.secondary).monospacedDigit()
+                }
+            }
+            if uploader.isAuthorized {
+                if reupload.running {
+                    if reupload.total > 0 {
+                        ProgressView(value: Double(min(reupload.processed, reupload.total)),
+                                     total: Double(max(reupload.total, 1)))
+                    }
+                    HStack {
+                        Text(reupload.total > 0 ? "\(reupload.processed) / \(reupload.total) · \(reupload.status)" : reupload.status)
+                            .font(.footnote).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("취소", role: .cancel) { reupload.cancel() }
+                            .font(.footnote)
+                    }
+                } else {
+                    Button {
+                        reupload.runReupload()
+                    } label: {
+                        Label("재전송 시작", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(reupload.checking || reupload.neededCount == 0)
+                }
+            }
+            if !reupload.running, let summary = reupload.summary {
+                Text(summary.headline).font(.footnote).foregroundStyle(.secondary)
+            }
+            if let error = reupload.lastError {
+                Text(error).font(.footnote).foregroundStyle(.red)
+            }
+        } header: {
+            Label("USB 손상 파일 재전송", systemImage: "arrow.triangle.2.circlepath")
+        } footer: {
+            Text("USB 복사 때 원본이 손상된 사진 자리에, 아이폰 사진 보관함의 원본을 다시 보내 서버의 손상본을 대체합니다. 이름·크기·정상본 SHA-256 으로 한 번 더 확인한 뒤 보내고, 서버에서는 손상본이 정리함(되돌리기 가능)으로 옮겨집니다. 동영상 전송 설정과 관계없이 처리하고, 실패한 항목은 다시 시도할 수 있습니다.")
+        }
     }
 
     private var toggleButton: some View {

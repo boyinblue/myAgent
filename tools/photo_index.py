@@ -673,6 +673,8 @@ PHOTO_HISTORY_LABELS = {
     "gif_created": ("연속 사진 GIF", "🎞"),
     "duplicate_cleanup": ("중복 사본 정리", "♻️"),
     "trimmed": ("동영상 자르기", "✂️"),
+    "reuploaded": ("무손상 재전송", "🔁"),
+    "replaced": ("손상본 대체", "♻️"),
 }
 
 

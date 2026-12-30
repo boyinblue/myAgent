@@ -475,6 +475,13 @@ final class Uploader: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
     /// 서버가 받았다고 확인한 사진들의 ID
     var sentIds: Set<String> { ledger.ids }
 
+    /// 🔁 USB 손상 파일 재전송(ReuploadSync)으로 서버에 다시 올라간 사진을 전송 완료 기록에 더합니다.
+    /// (재전송 자체는 기록(ledger)과 무관하게 처리되지만, 같은 사진을 일반 전송이 다시 보내지 않도록 기록을 맞춰 둡니다)
+    func markReuploaded(_ assetId: String) {
+        ledger.add([assetId])
+        uploadedCount = ledger.count
+    }
+
     /// 보낼 대상인 사진·동영상 전체 — 최신 촬영일순(creationDate DESC)
     func fetchLibrary() -> PHFetchResult<PHAsset> {
         let options = PHFetchOptions()

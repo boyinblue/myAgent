@@ -17078,7 +17078,7 @@
   }
 
   // ---- 🗑 휴지통 (관리자): 파일 보기(썸네일·크게 보기·재생·한 장씩 되돌리기)와 묶음 보기
-  const TRASH_REASONS = { similar: '비슷한 사진', heic: 'HEIC 와 짝인 JPG', duplicate: '같은 사진', gif: '연속 사진 GIF', manual: '직접 삭제', trim: '영상 자르기 원본' };
+  const TRASH_REASONS = { similar: '비슷한 사진', heic: 'HEIC 와 짝인 JPG', duplicate: '같은 사진', gif: '연속 사진 GIF', manual: '직접 삭제', trim: '영상 자르기 원본', reupload: '손상본 대체' };
   const photoTrash = { view: 'files', kind: '', match: '', selected: new Set(), anchor: null, batch: '', items: [], total: 0, next: null, batches: [], token: 0, index: -1, playToken: 0 };
 
   function trashTime(iso) {
