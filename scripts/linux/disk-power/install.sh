@@ -14,19 +14,27 @@ command -v hdparm >/dev/null || { echo "hdparm 이 필요합니다: apt install 
 #     SSD_UUID=<ssd 파티션의 파일시스템 UUID>              (선택 — SSD on/off 를 쓸 때)
 #     BACKUP_UUID=<backup 파티션의 파일시스템 UUID>        (선택 — Backup(/mnt/data) 분리·켜기를 쓸 때)
 #     MYPASSPORT_UUID=<mypassport 파티션의 파일시스템 UUID> (필수)
+#     VIDEOS_UUID=<videos 파티션의 파일시스템 UUID>        (선택 — Videos(/mnt/pi4_videos) 켜기·분리를 쓸 때)
+#     TOSHIBA_UUID=<toshiba 파티션의 파일시스템 UUID>      (선택 — Toshiba(/mnt/toshiba) 절전·분리를 쓸 때)
 CONF=/etc/myagent-disk.conf
 _ENV_SSD_UUID=${SSD_UUID:-}
 _ENV_BACKUP_UUID=${BACKUP_UUID:-}
 _ENV_MYPASSPORT_UUID=${MYPASSPORT_UUID:-}
+_ENV_VIDEOS_UUID=${VIDEOS_UUID:-}
+_ENV_TOSHIBA_UUID=${TOSHIBA_UUID:-}
 if [ -r "$CONF" ]; then . "$CONF"; fi
 SSD_UUID=${_ENV_SSD_UUID:-${SSD_UUID:-}}
 BACKUP_UUID=${_ENV_BACKUP_UUID:-${BACKUP_UUID:-}}
 MYPASSPORT_UUID=${_ENV_MYPASSPORT_UUID:-${MYPASSPORT_UUID:-}}
+VIDEOS_UUID=${_ENV_VIDEOS_UUID:-${VIDEOS_UUID:-}}
+TOSHIBA_UUID=${_ENV_TOSHIBA_UUID:-${TOSHIBA_UUID:-}}
 
 # 자리표시자(YOUR_...)는 없는 것으로 칩니다
 case "$SSD_UUID" in YOUR_*|'') SSD_UUID="" ;; esac
 case "$BACKUP_UUID" in YOUR_*|'') BACKUP_UUID="" ;; esac
 case "$MYPASSPORT_UUID" in YOUR_*|'') MYPASSPORT_UUID="" ;; esac
+case "$VIDEOS_UUID" in YOUR_*|'') VIDEOS_UUID="" ;; esac
+case "$TOSHIBA_UUID" in YOUR_*|'') TOSHIBA_UUID="" ;; esac
 
 fstab_uuid() {   # $1 = 마운트 지점
   [ -r /etc/fstab ] || return 0
@@ -40,6 +48,14 @@ fi
 if [ -z "$BACKUP_UUID" ]; then
   BACKUP_UUID=$(fstab_uuid /mnt/data || true)
   case "$BACKUP_UUID" in YOUR_*) BACKUP_UUID="" ;; esac
+fi
+if [ -z "$VIDEOS_UUID" ]; then
+  VIDEOS_UUID=$(fstab_uuid /mnt/pi4_videos || true)
+  case "$VIDEOS_UUID" in YOUR_*) VIDEOS_UUID="" ;; esac
+fi
+if [ -z "$TOSHIBA_UUID" ]; then
+  TOSHIBA_UUID=$(fstab_uuid /mnt/toshiba || true)
+  case "$TOSHIBA_UUID" in YOUR_*) TOSHIBA_UUID="" ;; esac
 fi
 
 if [ -z "$MYPASSPORT_UUID" ]; then
@@ -56,6 +72,12 @@ if [ -z "$SSD_UUID" ]; then
 fi
 if [ -z "$BACKUP_UUID" ]; then
   echo "[i] BACKUP_UUID 가 없습니다 — Backup(/mnt/data) 분리·켜기를 쓰려면 /etc/myagent-disk.conf 에 BACKUP_UUID=<backup 파티션 UUID> 를 추가하세요." >&2
+fi
+if [ -z "$VIDEOS_UUID" ]; then
+  echo "[i] VIDEOS_UUID 가 없습니다 — Videos(/mnt/pi4_videos) 켜기·분리를 쓰려면 /etc/myagent-disk.conf 에 VIDEOS_UUID=<videos 파티션 UUID> 를 추가하세요." >&2
+fi
+if [ -z "$TOSHIBA_UUID" ]; then
+  echo "[i] TOSHIBA_UUID 가 없습니다 — Toshiba(/mnt/toshiba) 절전·분리를 쓰려면 /etc/myagent-disk.conf 에 TOSHIBA_UUID=<toshiba 파티션 UUID> 를 추가하세요." >&2
 fi
 
 write_disk_conf() {
@@ -74,9 +96,19 @@ write_disk_conf() {
     else
       echo "# BACKUP_UUID=<backup 파티션의 파일시스템 UUID>   # Backup(/mnt/data) 분리·켜기를 쓸 때 채우세요"
     fi
+    if [ -n "$VIDEOS_UUID" ]; then
+      echo "VIDEOS_UUID=$VIDEOS_UUID"
+    else
+      echo "# VIDEOS_UUID=<videos 파티션의 파일시스템 UUID>   # Videos(/mnt/pi4_videos) 켜기·분리를 쓸 때 채우세요"
+    fi
+    if [ -n "$TOSHIBA_UUID" ]; then
+      echo "TOSHIBA_UUID=$TOSHIBA_UUID"
+    else
+      echo "# TOSHIBA_UUID=<toshiba 파티션의 파일시스템 UUID> # Toshiba(/mnt/toshiba) 절전·분리를 쓸 때 채우세요"
+    fi
     if [ -r "$CONF" ]; then
       # 이 키들 외에 다른 설정(주석 포함)은 그대로 둡니다
-      grep -Ev '^[[:space:]]*(export[[:space:]]+)?(SSD_UUID|BACKUP_UUID|MYPASSPORT_UUID)=' "$CONF" | grep -Ev '^[[:space:]]*#' || true
+      grep -Ev '^[[:space:]]*(export[[:space:]]+)?(SSD_UUID|BACKUP_UUID|MYPASSPORT_UUID|VIDEOS_UUID|TOSHIBA_UUID)=' "$CONF" | grep -Ev '^[[:space:]]*#' || true
     fi
   } > "$tmp"
   chmod 644 "$tmp"

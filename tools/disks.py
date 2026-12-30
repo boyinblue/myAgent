@@ -26,6 +26,10 @@ SECTION = "photo_index"
 BACKUP_DEFAULTS = {"label": "Backup", "path": "", "fs_uuid": ""}
 # 2차 백업(백업의 백업) 디스크: photo_index.backup2. path 가 비어 있으면 쓰지 않습니다.
 BACKUP2_DEFAULTS = {"label": "MyPassport", "path": "", "fs_uuid": ""}
+# Pi 4 동영상 보관 SSD: photo_index.videos (path 가 비어 있으면 대시보드에 표시하지 않습니다).
+VIDEOS_DEFAULTS = {"label": "Videos", "path": "", "fs_uuid": ""}
+# 3TB 백업 전용 HDD: photo_index.toshiba (평소 절전, 백업 때만 마운트).
+TOSHIBA_DEFAULTS = {"label": "Toshiba 3TB", "path": "", "fs_uuid": ""}
 _CONFIG_BAD_RE = re.compile(r"[\x00-\x1f\x7f;|&$`<>\"'\\*?]")
 _FS_UUID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{3,63}$")
 
@@ -108,6 +112,16 @@ def load_backup_config(path=None, key="backup", defaults=None):
 def load_backup2_config(path=None):
     """2차 백업 디스크 설정 (photo_index.backup2)."""
     return load_backup_config(path, "backup2", BACKUP2_DEFAULTS)
+
+
+def load_videos_config(path=None):
+    """동영상 보관 디스크 설정 (photo_index.videos — /mnt/pi4_videos 등)."""
+    return load_backup_config(path, "videos", VIDEOS_DEFAULTS)
+
+
+def load_toshiba_config(path=None):
+    """3TB 백업 전용 디스크 설정 (photo_index.toshiba — /mnt/toshiba 등)."""
+    return load_backup_config(path, "toshiba", TOSHIBA_DEFAULTS)
 
 
 def backup_config_view(path=None):
@@ -307,14 +321,24 @@ def wake(m):
     return state(m)[0] == "on"
 
 
+def _is_hdd(m, info):
+    """마운트 경로는 건드리지 않고 /sys·/dev 정보만으로 HDD 회전 디스크인지 봅니다."""
+    try:
+        return media_type(device_for(m, info)) == "HDD"
+    except Exception:
+        return False
+
+
 def usage(m):
-    """용량 {total, used, free}. 저절로 꺼지는 디스크(MyPassport 같은 절전 HDD)는 켜질 때(새 마운트) 한 번 재서
+    """용량 {total, used, free}. 저절로 꺼지는 디스크(MyPassport·Toshiba 같은 절전 HDD)는 켜질 때(새 마운트) 한 번 재서
     저장해 두고 그 값을 씁니다. 모르면 None.
 
     켜져 있는 동안 주기적으로 다시 재지 않습니다 — 마운트된 경로를 조회(statvfs)만 해도 유휴 시간이 다시 시작되어
-    디스크가 절전에 들어가지 못하기 때문입니다. 마운트가 새로 생겼을 때(mount_id 가 바뀜)만 잽니다."""
+    디스크가 절전에 들어가지 못하기 때문입니다. 마운트가 새로 생겼을 때(mount_id 가 바뀜)만 잽니다.
+    HDD 는 automount 설정 여부와 상관없이 항상 이 방식으로 재서, 15초 주기로 용량을 읽다가 디스크를 깨우는 일이 없게 합니다."""
     st, info = state(m)
-    if not info["auto"]:
+    cache_mode = bool(info.get("auto")) or (st != "absent" and _is_hdd(m, info))
+    if not cache_mode:
         return shutil.disk_usage(m["path"])._asdict() if st == "on" else None
     try:
         cache = json.loads(USAGE_CACHE.read_text(encoding="utf-8"))

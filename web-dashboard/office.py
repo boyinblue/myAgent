@@ -223,16 +223,47 @@ def invalidate_disk_cache():
     _cache["at"] = 0.0
 
 
+# 사진 매체(Data)·Backup·MyPassport 외에 대시보드에 함께 보여 줄 저장장치들 (config.json photo_index 섹션).
+# section 은 photo_index.<section>, role 은 화면 동작(분리 확인 문구·차단 작업) 구분입니다.
+EXTRA_DISKS = (
+    {"name": "Videos", "section": "videos", "role": "videos", "note": ""},
+    {"name": "Toshiba", "section": "toshiba", "role": "archive", "note": "백업 시에만 켜짐 (noauto)"},
+)
+
+# 화면에 보여 주는 상태 이름. standby 는 회전 디스크(HDD)면 '절전', 그 외에는 '꺼짐 · 쓰면 켜짐'.
+DISK_STATE_LABELS = {"on": "켜짐", "off": "분리됨", "absent": "미연결", "unset": "준비 안 됨"}
+
+
+def _disk_state_label(state, media_type=None):
+    if state == "standby":
+        return "절전" if media_type == "HDD" else "꺼짐 · 쓰면 켜짐"
+    return DISK_STATE_LABELS.get(state, "")
+
+
+def _load_extra_disk(spec):
+    """photo_index.<section> 설정 (없으면 빈 설정)."""
+    try:
+        cfg = getattr(disks, f"load_{spec['section']}_config")() or {}
+    except Exception:
+        cfg = {}
+    return cfg if isinstance(cfg, dict) else {}
+
+
 def _medium_connected():
     """사진 매체(Data 디스크)가 하나라도 연결돼 있는지 (15초 캐시). Backup 디스크는 세지 않습니다."""
     if time.time() - _medium["at"] > 15:
         cfg = pix.load_config()
         data = [_usage(m, i) for i, m in enumerate(cfg["media"])]
         _medium["ok"] = any(s["connected"] for s in data)
-        _medium["storage"] = data + [_backup_usage(cfg.get("backup"))]
+        storage = data + [_backup_usage(cfg.get("backup"))]
+        for spec in EXTRA_DISKS:
+            extra = _load_extra_disk(spec)
+            if (extra.get("path") or "").strip():   # 설정한 저장장치만 표시합니다
+                storage.append(_backup_usage(extra, spec["name"], role=spec["role"], note=spec.get("note", "")))
         second = disks.load_backup2_config()
         if second["path"]:   # 2차 백업 디스크는 설정했을 때만 보여 줍니다
-            _medium["storage"].append(_backup_usage(second, "MyPassport"))
+            storage.append(_backup_usage(second, "MyPassport"))
+        _medium["storage"] = storage
         _medium["at"] = time.time()
     return _medium["ok"]
 
@@ -248,13 +279,14 @@ def _usage(m, index=0):
     info = {"name": m.get("name") or "SSD", "label": disk_label(m, index), "role": "data",
             "path": m.get("path") or "", "connected": pix.check_medium(m)[0],
             "total": None, "used": None, "free": None, "media_type": None, "media_label": None,
-            "sleepable": False}
+            "sleepable": False, "note": ""}
     info["state"], mount = disks.state(m)
     info["auto"] = mount["auto"]   # 안 쓰면 저절로 꺼지는 디스크
     info["usb"] = disks.usb_link(m)
     if info["state"] != "absent":
         info.update(disks.media_info(disks.device_for(m, mount)))
     info["sleepable"] = info.get("media_type") == "HDD"   # 끄기(sleep)는 회전을 멈출 수 있는 HDD 만 지원합니다
+    info["state_label"] = _disk_state_label(info["state"], info.get("media_type"))
     if info["connected"]:
         try:
             info.update(disks.usage(m) or {})
@@ -263,14 +295,15 @@ def _usage(m, index=0):
     return info
 
 
-def _backup_usage(b, name="Backup"):
-    """Backup 디스크 자리 (config.json 의 photo_index.backup: {"path", "fs_uuid"}).
-    여기서는 연결 상태와 용량만 보여 줍니다. 실제 복사는 tools/disk_backup.py 가 매일 합니다."""
+def _backup_usage(b, name="Backup", role="backup", note=""):
+    """Backup · MyPassport · Videos · Toshiba 디스크 자리 (config.json photo_index 의 각 섹션: {"path", "fs_uuid"}).
+    여기서는 연결 상태와 용량만 조용히 보여 주며, 마운트되지 않은 디스크는 절대 깨우지 않습니다."""
     b = {**(b or {}), "name": name}   # name: 저절로 꺼지는 디스크의 용량을 저장해 두는 이름 (disks.usage)
-    info = {"name": name, "label": (b.get("label") or "").strip() or name, "role": "backup",
+    info = {"name": name, "label": (b.get("label") or "").strip() or name, "role": role, "note": note or "",
             "path": (b.get("path") or "").strip(),
             "configured": bool((b.get("path") or "").strip()), "connected": False,
-            "state": "unset", "auto": False, "total": None, "used": None, "free": None,
+            "state": "unset", "state_label": DISK_STATE_LABELS["unset"], "auto": False,
+            "total": None, "used": None, "free": None,
             "media_type": None, "media_label": None, "sleepable": False}
     if not info["configured"]:
         return info
@@ -278,10 +311,15 @@ def _backup_usage(b, name="Backup"):
         info["state"], mount = disks.state(b)
         info["auto"] = mount["auto"]
         info["usb"] = disks.usb_link(b)
-        info["connected"] = info["state"] in ("on", "standby")
+        if role == "archive":
+            # 3TB 백업 전용 디스크는 noauto 라 평소 마운트가 안 된 상태(off)가 정상이다 — 장착돼 있으면 조용히 '절전'으로 보여 줍니다
+            info["connected"] = info["state"] != "absent"
+        else:
+            info["connected"] = info["state"] in ("on", "standby")
         if info["state"] != "absent":
             info.update(disks.media_info(disks.device_for(b, mount)))
-        info["sleepable"] = info.get("media_type") == "HDD"   # 끄기(sleep)는 회전을 멈출 수 있는 HDD(MyPassport)만
+        info["sleepable"] = info.get("media_type") == "HDD"   # 끄기(sleep)는 회전을 멈출 수 있는 HDD만
+        info["state_label"] = "절전" if role == "archive" and info["state"] == "off" else _disk_state_label(info["state"], info.get("media_type"))
         if info["connected"]:
             info.update(disks.usage(b) or {})
     except OSError:
@@ -359,6 +397,12 @@ def _disk_by_name(name):
     for m in media:
         if isinstance(m, dict) and m.get("name") == key:
             return m
+    for spec in EXTRA_DISKS:
+        if key != spec["name"]:
+            continue
+        cfg = _load_extra_disk(spec)
+        if (cfg.get("path") or "").strip():
+            return {**cfg, "name": spec["name"]}
     for disk_name, getter in (("Backup", disks.load_backup_config), ("MyPassport", disks.load_backup2_config)):
         if key != disk_name:
             continue
@@ -375,6 +419,14 @@ def _disk_blockers(m, action):
     """끄면 안 되는, 지금 돌고 있는 작업 이름들. 여기 없는 것(파일 공유로 열어 둔 파일 등)은 마운트 해제가 실패해 알 수 있습니다."""
     if action == "on":
         return []
+    disk_name = (m or {}).get("name")
+    if disk_name == "Toshiba":   # 3TB 백업 대상: 3TB 로컬 백업만 막습니다
+        jobs = [("WSL Toshiba 백업", WSL_TOSHIBA_LOCK)]
+        return [name for name, path in jobs if _is_locked(path, lambda path=path: pix._lock_holder(path))]
+    if disk_name == "Videos":   # 동영상 보관 SSD: 이 디스크를 읽을 수 있는 작업만 막습니다
+        jobs = [("사진 스캔", pix.SCAN_LOCK), ("동영상 변환", pix.TRANSCODE_LOCK),
+                ("WSL Toshiba 백업", WSL_TOSHIBA_LOCK)]
+        return [name for name, path in jobs if _is_locked(path, lambda path=path: pix._lock_holder(path))]
     if _is_backup_disk(m):   # Backup · MyPassport: 이 디스크에 쓰는 백업(SD카드 백업)만 막습니다
         jobs = [("SD카드 백업", disk_backup.LOCK)]
         return [name for name, path in jobs if _is_locked(path, lambda path=path: pix._lock_holder(path))]
@@ -486,7 +538,11 @@ def _stop_detach_backups(m):
         return []
     if not any(name in DETACH_BACKUP_BLOCKERS for name in blockers):
         return []
-    target = "disk_backup" if _is_backup_disk(m) else "all"
+    disk_name = (m or {}).get("name")
+    if disk_name in ("Toshiba", "Videos"):   # 3TB 디스크와 그 원본(동영상 SSD)은 3TB 로컬 백업을 멈춥니다
+        target = "wsl_toshiba"
+    else:
+        target = "disk_backup" if _is_backup_disk(m) else "all"
     try:
         return stop_cloud_backups(target)
     except Exception:
@@ -776,7 +832,7 @@ def _clean_mount_path(value):
 
 
 def disk_targets():
-    """활동을 볼 수 있는 설정된 디스크 목록 (사진 매체 + Backup + MyPassport).
+    """활동을 볼 수 있는 설정된 디스크 목록 (사진 매체 + Backup + Videos + Toshiba + MyPassport).
     config.json 만 읽고 마운트 경로에는 접근하지 않습니다."""
     targets, seen = [], set()
     try:
@@ -792,17 +848,23 @@ def disk_targets():
         seen.add(path)
         targets.append({"name": m.get("name") or "SSD", "label": disk_label(m, i), "role": "data",
                         "path": path, "fs_uuid": (m.get("fs_uuid") or "").strip()})
-    for name, getter in (("Backup", disks.load_backup_config), ("MyPassport", disks.load_backup2_config)):
-        try:
-            b = getter() or {}
-        except Exception:
-            b = {}
-        path = _clean_mount_path(b.get("path"))
+    def add_target(name, role, b):
+        path = _clean_mount_path((b or {}).get("path"))
         if not path or path in seen:
-            continue
+            return
         seen.add(path)
-        targets.append({"name": name, "label": (b.get("label") or "").strip() or name, "role": "backup",
-                        "path": path, "fs_uuid": (b.get("fs_uuid") or "").strip()})
+        targets.append({"name": name, "label": ((b or {}).get("label") or "").strip() or name, "role": role,
+                        "path": path, "fs_uuid": ((b or {}).get("fs_uuid") or "").strip()})
+    try:
+        add_target("Backup", "backup", disks.load_backup_config() or {})
+    except Exception:
+        pass
+    for spec in EXTRA_DISKS:
+        add_target(spec["name"], spec["role"], _load_extra_disk(spec))
+    try:
+        add_target("MyPassport", "backup", disks.load_backup2_config() or {})
+    except Exception:
+        pass
     return targets
 
 
@@ -943,6 +1005,8 @@ def _active_jobs(targets=None):
     targets = disk_targets() if targets is None else targets
     data_paths = [t["path"] for t in targets if t.get("role") == "data"]
     backup_paths = [t["path"] for t in targets if t.get("role") == "backup"]
+    video_paths = [t["path"] for t in targets if t.get("role") == "videos"]
+    archive_paths = [t["path"] for t in targets if t.get("role") == "archive"]
     jobs = []
 
     def locked(path):
@@ -978,7 +1042,7 @@ def _active_jobs(targets=None):
                      "detail": _tail_line(crawl_runner.LOG_PATH), "paths": data_paths})
     if _wsl_toshiba_running():
         jobs.append({"key": "wsl_toshiba", "label": "☁️ PC 외장하드 백업 중",
-                     "detail": "WSL Toshiba 백업", "paths": data_paths})
+                     "detail": "WSL Toshiba 백업", "paths": data_paths + video_paths + archive_paths})
     if _storage_overflow_running():
         jobs.append({"key": "storage_overflow", "label": "📦 저장공간 정리 중",
                      "detail": "", "paths": data_paths})

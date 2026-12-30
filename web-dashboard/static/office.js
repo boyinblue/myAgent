@@ -202,8 +202,8 @@ function diskButtons(s) {
     return `<span class="disk-buttons"><button type="button" class="disk-detach-cancel" data-disk-detach-cancel="${escapeHtml(s.name || '')}" data-label="${escapeHtml(s.label || s.name || '')}">취소</button></span>`;
   }
   if (diskBusy === s.name) return '<span class="disk-buttons">처리하는 중...</span>';
-  // 끄기(sleep)는 저절로 꺼지는 회전 디스크(HDD: MyPassport)만 — Backup(SSD)은 분리만 합니다
-  const canSleep = Boolean(s.auto) && Boolean(s.sleepable);
+  // 끄기(sleep)는 회전 디스크(HDD: MyPassport·Toshiba 3TB)만 — Backup·Videos 같은 SSD 는 분리만 합니다
+  const canSleep = Boolean(s.sleepable) && (Boolean(s.auto) || s.role === 'archive');
   const actions = { on: canSleep ? ['sleep', 'detach'] : ['detach'], standby: ['on', 'detach'], off: ['on'] }[s.state] || [];
   return `<span class="disk-buttons">${actions.map((a) =>
     `<button type="button" data-disk="${escapeHtml(s.name)}" data-label="${escapeHtml(s.label || s.name)}" data-action="${a}" ${diskBusy ? 'disabled' : ''}>${DISK_ACTIONS[a][0]}</button>`).join('')}</span>`;
@@ -211,9 +211,16 @@ function diskButtons(s) {
 
 // 백업 디스크(Backup · MyPassport) 분리 확인 문구 — 사진 원본 디스크가 아니라 사진 업로드는 멈추지 않습니다
 const DISK_BACKUP_DETACH_QUESTION = '디스크를 분리합니다. 진행 중인 백업이 있으면 새 일을 멈추고 하던 것만 마친 뒤 자동으로 분리됩니다. 최대 120초까지 기다리며, 대기 중에는 취소할 수 있습니다. 분리하면 다시 켜기를 누르거나 재부팅할 때까지 이 디스크를 백업에 쓸 수 없습니다. 사진 업로드는 멈추지 않습니다. 분리할까요?';
+// 동영상 보관 SSD(Videos)·3TB 백업 전용 HDD(Toshiba) 분리 확인 문구
+const DISK_VIDEOS_DETACH_QUESTION = '동영상 보관 디스크를 분리합니다. 진행 중인 작업(동영상 변환·백업 등)이 있으면 새 일을 멈추고 하던 것만 마친 뒤 자동으로 분리됩니다. 최대 120초까지 기다리며, 대기 중에는 취소할 수 있습니다. 분리하면 다시 켜기를 누르거나 재부팅할 때까지 큰 동영상 원본을 볼 수 없습니다. 사진 업로드는 멈추지 않습니다. 분리할까요?';
+const DISK_ARCHIVE_DETACH_QUESTION = '백업 전용 디스크를 분리합니다. 평소에는 절전 상태이며 백업할 때만 켜지는 3TB 디스크입니다. 진행 중인 백업이 있으면 새 일을 멈추고 하던 것만 마친 뒤 자동으로 분리됩니다. 최대 120초까지 기다리며, 대기 중에는 취소할 수 있습니다. 분리하면 다시 켜기를 누르거나 재부팅할 때까지 백업 대상으로 쓸 수 없습니다. 분리할까요?';
 
 function diskQuestion(action, s) {
-  if (action === 'detach' && s && s.role === 'backup') return DISK_BACKUP_DETACH_QUESTION;
+  if (action === 'detach' && s) {
+    if (s.role === 'backup') return DISK_BACKUP_DETACH_QUESTION;
+    if (s.role === 'videos') return DISK_VIDEOS_DETACH_QUESTION;
+    if (s.role === 'archive') return DISK_ARCHIVE_DETACH_QUESTION;
+  }
   return (DISK_ACTIONS[action] || ['', ''])[1] || '';
 }
 
@@ -339,8 +346,9 @@ function renderStorage(storage) {
     const d = diskDetachOf(s);
     const detachActive = diskDetachActive(s);
     // 분리 준비 중이면 상태 줄에 '분리 준비 중 · ○○ 끝나는 중 (Ns)' 을 보여 줍니다
-    const stateLabel = detachActive ? escapeHtml(detachActiveText(d)) : (DISK_STATES[s.state] || '');
-    const name = `${escapeHtml(s.label || s.name)} ${badge ? `${badge} ` : ''}<small${usbTitle}>${stateLabel}${detachActive ? '' : escapeHtml(usb)}</small>`;
+    const stateLabel = detachActive ? escapeHtml(detachActiveText(d)) : escapeHtml(s.state_label || DISK_STATES[s.state] || '');
+    const note = s.note ? ` · ${escapeHtml(s.note)}` : '';
+    const name = `${escapeHtml(s.label || s.name)} ${badge ? `${badge} ` : ''}<small${usbTitle}>${stateLabel}${detachActive ? '' : escapeHtml(usb)}${note}</small>`;
     const attrs = diskLineAttrs(s);
     const detachFailed = d && d.state === 'failed' && (d.disk == null || d.disk === s.name);
     const detachNote = detachFailed
