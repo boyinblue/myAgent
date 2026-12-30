@@ -51,7 +51,7 @@ EXCLUDED_PATHS = frozenset({"/favicon.ico", "/apple-touch-icon.png", "/favicon.p
 
 # 봇·검색엔진이 늘 두드리는 흔한 방문: 읽기 요청이 정상(2xx·3xx)으로 끝났으면 알리지 않습니다
 COMMON_PATHS = frozenset({"/", "/dashboard", "/robots.txt", "/sitemap.xml", "/ads.txt",
-                          "/.well-known/security.txt"})
+                          "/.well-known/security.txt", "/i"})
 
 MAX_IPS = 8
 MAX_PATHS_PER_IP = 3
@@ -385,8 +385,10 @@ def _after_request(response):
         ip = client_ip(request, trust_tailscale=trust)
         if not ip or is_internal_ip(ip, trust_tailscale=trust):
             return response
+        # 🔐 URL 초대장 게스트(myagent_guest 쿠키)로 인증된 요청도 '인증'으로 봅니다 — 게스트 사진 열람이
+        # 미인증 외부 접속 알림으로 쏟아지지 않게 (게스트 접근 기록은 guest_access_log 에 따로 남습니다).
         authenticated = (session.get("authenticated") is True and bool(session.get("username"))) or bool(
-            getattr(g, "device_widget", False))
+            getattr(g, "device_widget", False)) or bool(getattr(g, "guest", None))
         login_attempt = path == "/api/auth/login"
         if should_record(path, response.status_code, authenticated, login_attempt, cfg["mode"]):
             common = cfg["mode"] != "all_external" and is_common_visit(

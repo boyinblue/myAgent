@@ -54,12 +54,17 @@ USER_ALLOWED_ENDPOINTS = {"/api/voc"}
 # 아이폰 앱 음성 업로드 — /api/phone/... 처럼 기기 토큰(Bearer PHONE_UPLOAD_TOKEN) 또는 로그인 사용자 허용.
 # 같은 경로의 DELETE /api/voice/<voice_id> 는 관리자 전용으로 그대로 잠깁니다.
 VOICE_UPLOAD_ENDPOINTS = {"/api/voice/upload"}
+# 🔐 URL 초대장 게스트 경로 — 로그인 계정이 아니라 초대 전용 쿠키(myagent_guest)로 인증하는 별도 체계입니다.
+#   · POST /api/guest/redeem  초대 토큰+필수 PIN 교환 (공개 — 로그인 전 게스트가 부릅니다)
+#   · POST /api/guest/logout  게스트 세션 나가기 (게스트 쿠키 전용)
+#   초대 관리(POST /api/admin/invites · PATCH/DELETE /api/admin/invites/<id> · revoke)는 기존처럼 관리자 전용(403)입니다.
+GUEST_ENDPOINTS = {"/api/guest/redeem", "/api/guest/logout"}
 
 
 def _concrete(path):
     """URL 규칙을 실제 경로로 (photo_id·file_id·event_id 등은 1, day 는 DAY)."""
     path = re.sub(r"<(?:int:)?photo_id>", "1", path)
-    path = re.sub(r"<int:(?:file_id|event_id|post_id|user_id|person_id|face_id|rule_id|cluster_id|log_id|weight_id|workout_id|album_id)>", "1", path)
+    path = re.sub(r"<int:(?:file_id|event_id|post_id|user_id|person_id|face_id|rule_id|cluster_id|log_id|weight_id|workout_id|album_id|invite_id)>", "1", path)
     path = re.sub(r"<(?:int:)?voice_id>", "1", path)
     path = re.sub(r"<day>", DAY, path)
     return path
@@ -169,6 +174,8 @@ class AdminLockTest(unittest.TestCase):
                 continue   # 아이폰 앱 전용 기기 토큰 인증 체계
             if rule in VOICE_UPLOAD_ENDPOINTS:
                 continue   # 아이폰 앱 음성 업로드 — 기기 토큰/로그인 사용자 허용 (DELETE 는 아래에서 계속 검사)
+            if rule in GUEST_ENDPOINTS:
+                continue   # 🔐 URL 초대장 게스트 경로 — 게스트 쿠키 인증 체계 (초대 관리는 아래에서 계속 403 검사)
             path = _concrete(rule)
             for method in sorted(methods):
                 with self.subTest(method=method, rule=rule):
@@ -185,6 +192,7 @@ class AdminLockTest(unittest.TestCase):
         locked = {rule for rule, _ in self.mutating_rules() if rule not in LOGIN_ENDPOINTS
                   and rule not in READ_SIDE_EFFECT_ENDPOINTS and rule not in USER_ALLOWED_ENDPOINTS
                   and rule not in VOICE_UPLOAD_ENDPOINTS and rule not in PHOTO_DOWNLOAD_ENDPOINTS
+                  and rule not in GUEST_ENDPOINTS
                   and not rule.startswith("/api/phone/")}
         for must in (
             "/api/day-notes/<day>",
