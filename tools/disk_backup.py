@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""사진 디스크(Data, 첫 번째 사진 매체)를 Backup 디스크로 매일 복사합니다 (rsync).
+"""사진 디스크(data1)를 Backup 디스크(backup1)로 매일 복사하고(rsync), MyPassport 에는 data1 과 data2/키즈노트를
+한 트리로 통합 백업하며(동영상 심볼릭 링크는 허용 폴더 안의 유효한 파일만 따라가 실제 파일로 복사), data2 의
+Videos·키즈노트를 backup2 SD카드로 1:1 미러합니다.
 
-원본·대상은 config.json 의 photo_index.media[0] 과 photo_index.backup 입니다. 둘 다 path 와 fs_uuid 가 맞는
-디스크로 마운트되어 있을 때만 실행하므로, 디스크가 빠져 있어도 빈 폴더를 원본으로 삼거나 SD카드 루트에 쓰지 않습니다.
+원본·대상은 config.json photo_index 의 media[0]·backup·backup2·videos·backup_sd 이며 path 와 fs_uuid 가 맞는
+디스크로 마운트되어 있을 때만 실행합니다 (빈 폴더를 원본으로 삼거나 SD카드 루트에 쓰지 않음).
 
-원본에서 지우거나 바꾼 파일은 바로 없애지 않고 Backup 디스크의 .backup_deleted/<시각>/ 에 30일 보관합니다.
-2차 백업까지 성공하면 이 보관분을 여유가 많은 2차 디스크로 넘겨 Backup 디스크의 공간을 비웁니다.
+원본에서 지우거나 바꾼 파일은 바로 없애지 않고 대상 디스크의 .backup_deleted/<시각>[-data1|-kidsnote|-backup2]/ 에
+30일 보관합니다. 2차(MyPassport) 백업이 성공하면 backup1 의 삭제 보관분을 MyPassport 로 넘겨 backup1 공간을 비웁니다.
 원본에서 폴더 이름을 바꾸거나 파일을 옮긴 것은 지우고 다시 복사하지 않고, 대상에서도 위치만 바꿉니다.
 한 번에 너무 많이 지워지거나 공간이 모자라면 아무것도 바꾸지 않고 멈춥니다.
 
-photo_index.backup2 (MyPassport)가 있으면 위 백업이 성공한 뒤 Backup 디스크를 그 디스크의 myAgent_backup/ 폴더로
-한 번 더 복사합니다 (백업의 백업). 그 폴더 밖의 파일은 건드리지 않습니다.
+1차(data1→backup1) · 2차(data1+키즈노트→MyPassport) · backup2 미러(data2→backup2)는 서로 독립적으로 상태를 기록합니다.
+1차가 실패해도 2차·미러는 따로 시도합니다.
 
 사용법:
     python tools/disk_backup.py --dry-run   # 무엇이 바뀌는지만 확인
@@ -23,6 +25,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from datetime import datetime, timedelta
@@ -41,9 +44,19 @@ DELETED_DIR = ".backup_deleted"
 SECOND_DIR = "myAgent_backup"   # 2차 백업 디스크에서 이 폴더만 씁니다
 KEEP_DAYS = 30
 MAX_DELETE = 2000              # 한 번에 이보다 많이 지워지면 실수로 보고 멈춤
-RESERVE = 1024 ** 3            # 복사 뒤에도 남겨 둘 공간
+RESERVE = 5 * 1024 ** 3        # 복사 뒤에도 남겨 둘 공간 (최소 5 GiB)
 STAMP_FORMAT = "%Y%m%d-%H%M%S"
+STAMP_RE = re.compile(r"^(\d{8}-\d{6})(?:-([A-Za-z0-9_]+))?$")
 EXCLUDES = ["/lost+found/", f"/{DELETED_DIR}/", "/Pictures/.incoming/", "/iPhone/.incoming/"]   # .incoming: 받는 중인 조각
+KIDSNOTE_DIR = "키즈노트"
+KIDSNOTE_SUBDIRS = ("키즈노트", "키즈노트_선우")
+KIDSNOTE_MIN_FILES = 25_000
+KIDSNOTE_MIN_BYTES = 50_000_000_000
+VIDEOS_DIR = "Videos"
+VIDEOS_MIN_FILES = 73
+VIDEOS_MIN_BYTES = 85_171_963_676
+BACKUP_SD_EXCLUDES = ["/lost+found/", f"/{DELETED_DIR}/"]
+STATUS_SECTIONS = ("second", "backup_sd")
 
 
 class BackupError(Exception):
@@ -67,28 +80,49 @@ def read_status():
 
 
 def write_status(**fields):
-    """결과를 남깁니다. 실패해도 마지막으로 성공한 시각(last_ok)은 이어 적습니다."""
+    """결과를 남깁니다. 실패해도 마지막으로 성공한 시각(last_ok)과 다른 단계의 기록은 이어 적습니다."""
     old = read_status()
-    data = {"last_ok": old.get("last_ok"), **({"second": old["second"]} if "second" in old else {}), **fields}
+    data = {"last_ok": old.get("last_ok"),
+            **{k: old[k] for k in STATUS_SECTIONS if k in old}, **fields}
     STATUS.parent.mkdir(parents=True, exist_ok=True)
     tmp = STATUS.with_name(f"{STATUS.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, STATUS)
 
 
-def write_second(**fields):
-    """2차 백업 결과를 STATUS 의 second 에 남깁니다. 1차 결과는 그대로 둡니다."""
+def write_section(section, **fields):
+    """1차 결과는 그대로 두고 단계별 결과(second·backup_sd)를 STATUS 에 남깁니다."""
     data = read_status()
-    old = data.get("second") if isinstance(data.get("second"), dict) else {}
-    write_status(**{**data, "second": {"last_ok": old.get("last_ok"), **fields}})
+    old = data.get(section) if isinstance(data.get(section), dict) else {}
+    write_status(**{**data, section: {"last_ok": old.get("last_ok"), **fields}})
+
+
+def write_second(**fields):
+    write_section("second", **fields)
+
+
+def write_backup_sd(**fields):
+    write_section("backup_sd", **fields)
 
 
 def now_text():
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def _free_space(path):
+    """대상 폴더가 아직 없으면 있는 상위 폴더의 여유 공간을 봅니다."""
+    path = Path(path)
+    while not path.exists() and path != path.parent:
+        path = path.parent
+    return shutil.disk_usage(path).free
+
+
+def _photo_index_cfg():
+    return disks._read_config_file(disks.CONFIG_PATH).get(disks.SECTION) or {}
+
+
 def load_disks():
-    cfg = disks._read_config_file(disks.CONFIG_PATH).get(disks.SECTION) or {}
+    cfg = _photo_index_cfg()
     media = cfg.get("media") or []
     if not media:
         raise BackupError("config.json 에 사진 매체(photo_index.media)가 없습니다")
@@ -103,21 +137,103 @@ def load_disks():
     return Path(src["path"]), Path(dst["path"])
 
 
+def _linked_roots(data2):
+    """data1 의 심볼릭 링크를 따라가도 되는 허용 폴더 — config 의 linked_roots 중 data2 안에 있는 것.
+    설정이 없으면 data2/Videos 만 허용합니다."""
+    cfg = _photo_index_cfg()
+    base = Path(data2).resolve()
+    roots = []
+    for raw in cfg.get("linked_roots") or []:
+        try:
+            path = Path(str(raw)).resolve()
+        except (OSError, ValueError):
+            continue
+        if path == base or base in path.parents:
+            roots.append(path)
+    if not roots:
+        default = base / VIDEOS_DIR
+        if default.is_dir():
+            roots.append(default)
+    return roots
+
+
 def load_second():
-    """2차 백업의 (원본, 대상 폴더). 설정하지 않았으면 None. 꺼져 있는 디스크는 켭니다."""
-    src, dst = disks.load_backup_config(), disks.load_backup2_config()
+    """2차(MyPassport) 통합 백업에 필요한 원본·대상. 설정하지 않았으면 None. 꺼져 있는 2차 디스크는 켭니다.
+    data1(+허용 링크 추적) + data2/키즈노트 → MyPassport/myAgent_backup/."""
+    cfg = _photo_index_cfg()
+    media = cfg.get("media") or []
+    if not media:
+        raise BackupError("config.json 에 사진 매체(photo_index.media)가 없습니다")
+    data1, videos, dst_cfg = media[0], disks.load_videos_config(), disks.load_backup2_config()
+    if not dst_cfg["path"]:
+        return None
+    for name, m in (("Data", data1), ("Videos(data2)", videos)):
+        if not m.get("path") or not m.get("fs_uuid"):
+            raise BackupError(f"{name} 디스크의 path 와 fs_uuid 를 config.json 에 모두 적어 주세요")
+        if disks.state(m)[0] != "on":
+            raise BackupError(f"{name} 디스크({m['path']})가 연결되어 있지 않습니다")
+    if not dst_cfg.get("fs_uuid"):
+        raise BackupError("2차 백업에는 MyPassport 의 fs_uuid 가 필요합니다")
+    if dst_cfg["fs_uuid"] in (data1["fs_uuid"], videos["fs_uuid"]):
+        raise BackupError("2차 백업 대상이 원본과 같은 디스크입니다")
+    state = disks.state(dst_cfg)[0]
+    if state != "on" and not (state == "standby" and disks.wake(dst_cfg)):
+        raise BackupError(f"2차 백업 디스크 {dst_cfg['label']}({dst_cfg['path']})가 연결되어 있지 않습니다")
+    backup1 = disks.load_backup_config()
+    data2 = Path(videos["path"])
+    return {"data1": Path(data1["path"]), "data2": data2, "kidsnote": data2 / KIDSNOTE_DIR,
+            "dst": Path(dst_cfg["path"], SECOND_DIR),
+            "backup1": Path(backup1["path"]) if backup1.get("path") else None,
+            "allowed_roots": _linked_roots(data2)}
+
+
+def load_backup_sd():
+    """data2 → backup2 1:1 미러의 (원본, 대상). 설정하지 않았으면 None."""
+    src, dst = disks.load_videos_config(), disks.load_backup_sd_config()
     if not dst["path"]:
         return None
-    if not src["fs_uuid"] or not dst["fs_uuid"]:
-        raise BackupError("2차 백업에는 Backup 과 backup2 의 fs_uuid 가 모두 필요합니다")
+    for name, m in (("Videos(data2)", src), ("backup2", dst)):
+        if not m.get("path") or not m.get("fs_uuid"):
+            raise BackupError(f"{name} 디스크의 path 와 fs_uuid 를 config.json 에 모두 적어 주세요")
+        if disks.state(m)[0] != "on":
+            raise BackupError(f"{name} 디스크({m['path']})가 연결되어 있지 않습니다")
     if src["fs_uuid"] == dst["fs_uuid"]:
-        raise BackupError("Backup 과 2차 백업이 같은 디스크입니다")
-    if disks.state(src)[0] != "on":
-        raise BackupError(f"Backup 디스크({src['path']})가 연결되어 있지 않습니다")
-    state = disks.state(dst)[0]
-    if state != "on" and not (state == "standby" and disks.wake(dst)):
-        raise BackupError(f"2차 백업 디스크 {dst['label']}({dst['path']})가 연결되어 있지 않습니다")
-    return Path(src["path"]), Path(dst["path"], SECOND_DIR)
+        raise BackupError("data2 와 backup2 가 같은 디스크입니다")
+    return Path(src["path"]), Path(dst["path"])
+
+
+def _tree_stats(path):
+    """(일반 파일 수, 바이트 합) — 심볼릭 링크는 세지 않습니다."""
+    files = size = 0
+    for base, _, names in os.walk(path):
+        for name in names:
+            try:
+                st = os.lstat(os.path.join(base, name))
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                files += 1
+                size += st.st_size
+    return files, size
+
+
+def require_tree(path, label, min_files, min_bytes, subdirs=()):
+    """빈 마운트·덜 채워진 원본으로 --delete 하지 않도록 최소 파일 수·바이트를 확인합니다."""
+    path = Path(path)
+    if not path.is_dir():
+        raise BackupError(f"{label} 원본 폴더가 없습니다: {path}")
+    missing = [d for d in subdirs if not (path / d).is_dir()]
+    if missing:
+        raise BackupError(f"{label} 원본 폴더가 준비되지 않았습니다: {', '.join(missing)} 없음")
+    files, size = _tree_stats(path)
+    if files < min_files or size < min_bytes:
+        raise BackupError(f"{label} 원본이 준비되지 않았습니다 (파일 {files:,}개 / {size / 1e9:.1f}GB — "
+                          f"최소 {min_files:,}개 / {min_bytes / 1e9:.0f}GB)")
+    return files, size
+
+
+def require_kidsnote(path):
+    return require_tree(path, KIDSNOTE_DIR, KIDSNOTE_MIN_FILES, KIDSNOTE_MIN_BYTES, KIDSNOTE_SUBDIRS)
 
 
 def _exclude_pattern(rel):
@@ -149,6 +265,36 @@ def external_symlinks(src):
     return sorted(set(found))
 
 
+def classify_symlinks(src, allowed_roots=()):
+    """rsync -L(copy-links)로 따라가도 되는 심볼릭 링크와 건너뛸 링크를 나눕니다.
+
+    따라가는 링크: 허용 루트(예: /mnt/data2/Videos) 안 — 실존하는 일반 파일을 가리키는 파일 심링크이고,
+    같은 대상을 가리키는 링크가 하나뿐일 때. 깨진 링크·허용 밖·디렉터리 심링크(루프)·중복 대상은 건너뜁니다.
+    반환: (따라갈 링크 상대경로들, 건너뛸 링크 상대경로들)"""
+    root = Path(src).resolve()
+    allowed = [Path(r).resolve() for r in allowed_roots]
+    follow, blocked, seen = [], [], set()
+    for base, dirs, files in os.walk(root):
+        for name in [*dirs, *files]:
+            path = Path(base, name)
+            if not path.is_symlink():
+                continue
+            is_dir_link = name in dirs
+            rel = "/" + path.relative_to(root).as_posix() + ("/" if is_dir_link else "")
+            try:
+                target = path.resolve(strict=True)
+            except (OSError, RuntimeError, ValueError):   # 깨진 링크·루프
+                blocked.append(rel)
+                continue
+            inside_allowed = any(target == r or r in target.parents for r in allowed)
+            if is_dir_link or not target.is_file() or not inside_allowed or target in seen:
+                blocked.append(rel)
+                continue
+            seen.add(target)
+            follow.append(rel)
+    return sorted(follow), sorted(blocked)
+
+
 def unreadable_dirs(src):
     """권한이 없어 읽지 못하는 폴더. 그대로 두면 rsync 가 오류로 보고 삭제 반영을 통째로 건너뜁니다."""
     found = []
@@ -163,8 +309,8 @@ def unreadable_dirs(src):
     return found
 
 
-def rsync(src, dst, excludes, *extra):
-    cmd = ["rsync", "-a", "--delete-after", "--itemize-changes", "--stats",
+def rsync(src, dst, excludes, *extra, copy_links=False):
+    cmd = ["rsync", "-a", *(["-L"] if copy_links else []), "--delete-after", "--itemize-changes", "--stats",
            *(f"--exclude={e}" for e in excludes), *extra, f"{src}/", f"{dst}/"]
     r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", env={**os.environ, "LC_ALL": "C.UTF-8"})
     if r.returncode not in (0, 24):   # 24: 복사하는 사이 원본에서 사라진 파일이 있음 (다음 백업에서 반영)
@@ -179,16 +325,29 @@ def rsync(src, dst, excludes, *extra):
             "bytes": int(size[1].replace(",", ""))}
 
 
-def prune(dst, now):
-    folder = dst / DELETED_DIR
+def _stamp_time(name):
+    m = STAMP_RE.match(str(name))
+    if not m:
+        return None
+    try:
+        return datetime.strptime(m.group(1), STAMP_FORMAT)
+    except ValueError:
+        return None
+
+
+def prune_folder(folder, now):
+    folder = Path(folder)
     for path in sorted(folder.iterdir()) if folder.is_dir() else []:
-        try:
-            made = datetime.strptime(path.name, STAMP_FORMAT)
-        except ValueError:
+        made = _stamp_time(path.name)
+        if made is None:
             continue
         if path.is_dir() and not path.is_symlink() and now - made > timedelta(days=KEEP_DAYS):
             shutil.rmtree(path)
             say(f"[-] 보관 기간({KEEP_DAYS}일)이 지난 삭제분 정리: {path.name}")
+
+
+def prune(dst, now):
+    prune_folder(Path(dst) / DELETED_DIR, now)
 
 
 def find_moves(src, dst, plan):
@@ -234,11 +393,11 @@ def offload_deleted(src, dst):
     def stamps(root):
         folder = root / DELETED_DIR
         return sorted(p for p in (folder.iterdir() if folder.is_dir() else [])
-                      if re.fullmatch(r"\d{8}-\d{6}", p.name) and p.is_dir() and not p.is_symlink())
+                      if STAMP_RE.match(p.name) and p.is_dir() and not p.is_symlink())
 
     for path in stamps(src):
         size = sum(f.lstat().st_size for f in path.rglob("*") if not f.is_dir())
-        if shutil.disk_usage(dst).free < size + RESERVE:
+        if _free_space(dst) < size + RESERVE:
             say(f"[!] 2차 디스크 공간이 모자라 삭제 보관분을 옮기지 않았습니다: {path.name}")
             return
         target = dst / DELETED_DIR / path.name
@@ -257,42 +416,79 @@ def offload_deleted(src, dst):
         say(f"[+] 삭제 보관분을 2차 디스크로 옮김: {path.name} ({size / 1e6:,.1f}MB)")
 
 
-def backup(src, dst, dry_run=False, force=False, now=None):
+def backup(src, dst, dry_run=False, force=False, now=None, copy_links=False, allowed_link_roots=(),
+           extra_excludes=(), base_excludes=None, stamp_suffix="", deleted_root=None, reserve=None):
     now = now or datetime.now()
     skipped = unreadable_dirs(src)
     for rel in skipped:
         say(f"[!] 권한이 없어 백업하지 못하는 폴더: {rel}")
-    linked = external_symlinks(src)
-    if linked:
-        say(f"[*] 매체 밖을 가리키는 심볼릭 링크 {len(linked):,}개는 백업에서 건너뜁니다 (기존 백업 사본 유지)")
-    excludes = EXCLUDES + [_exclude_pattern(rel) for rel in skipped + linked]
+    if copy_links:
+        followed, linked = classify_symlinks(src, allowed_link_roots)
+        say(f"[*] 허용 폴더 안의 심볼릭 링크 {len(followed):,}개는 실제 파일로 복사합니다")
+        if linked:
+            say(f"[!] 허용 밖·깨진·중복·폴더 심볼릭 링크 {len(linked):,}개는 건너뜁니다 (기존 백업 사본 유지)")
+    else:
+        linked = external_symlinks(src)
+        if linked:
+            say(f"[*] 매체 밖을 가리키는 심볼릭 링크 {len(linked):,}개는 백업에서 건너뜁니다 (기존 백업 사본 유지)")
+    excludes = list(EXCLUDES if base_excludes is None else base_excludes) \
+        + list(extra_excludes) + [_exclude_pattern(rel) for rel in skipped + linked]
+    need = RESERVE if reserve is None else reserve
 
-    plan = rsync(src, dst, excludes, "--dry-run")
+    plan = rsync(src, dst, excludes, "--dry-run", copy_links=copy_links)
     moves = find_moves(src, dst, plan)
     if moves and dry_run:
         say(f"[*] {dst}: 이 중 위치만 바뀐 {len(moves):,}개는 복사하지 않고 옮깁니다")
     elif moves:
         say(f"[*] {dst}: 위치만 바뀐 {apply_moves(dst, moves):,}개를 새 위치로 옮김")
-        plan = rsync(src, dst, excludes, "--dry-run")
+        plan = rsync(src, dst, excludes, "--dry-run", copy_links=copy_links)
     removed = [x for x in plan["deleted"] if not x.endswith("/")]   # 빈 폴더는 세지 않음
     say(f"[*] {src} → {dst}: 복사 {len(plan['copied']):,}개 ({plan['bytes'] / 1e6:,.1f}MB), 삭제 반영 {len(removed):,}개")
     if dry_run:
+        free = _free_space(dst)
+        estimated_bytes, estimated_removed = plan["bytes"], removed
+        if moves:
+            moved_new, moved_old = {new for _, new in moves}, {old for old, _ in moves}
+            estimated_removed = [x for x in removed if x not in moved_old]
+            remain = [x for x in plan["copied"] if x not in moved_new]
+            estimated_bytes = 0
+            for rel in remain:
+                try:
+                    st = os.stat(Path(src, rel))   # -L 로 따라가는 심볼릭 링크는 대상 파일 크기
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    estimated_bytes += st.st_size
+            say(f"    ↳ 위치 이동 {len(moves):,}개 제외 → 실제 복사 예상 {len(remain):,}개 ({estimated_bytes / 1e6:,.1f}MB), "
+                f"삭제 예상 {len(estimated_removed):,}개, 여유 공간 {free / 1e9:.1f}GB")
+        else:
+            say(f"    ↳ 여유 공간 {free / 1e9:.1f}GB")
+        if estimated_removed:
+            sample = ", ".join(estimated_removed[:8]) + (" …" if len(estimated_removed) > 8 else "")
+            say(f"    ↳ *deleting 예상 {len(estimated_removed):,}개: {sample}")
+        if len(estimated_removed) > MAX_DELETE and not force:
+            say(f"[!] 지워질 파일이 {len(estimated_removed):,}개(MAX_DELETE {MAX_DELETE:,}) — --force 없으면 실제 실행은 멈춥니다")
+        if free < estimated_bytes + need:
+            say(f"[!] 여유 공간 부족: 필요 {estimated_bytes / 1e9:.1f}GB + 여유 {need / 1e9:.1f}GB, 현재 {free / 1e9:.1f}GB")
         return plan
     if len(removed) > MAX_DELETE and not force:
         raise BackupError(f"지워질 파일이 {len(removed):,}개로 너무 많아 멈췄습니다. "
                           "맞다면 tools/disk_backup.py --force 로 실행하세요")
-    if shutil.disk_usage(dst).free < plan["bytes"] + RESERVE:
-        raise BackupError(f"백업 디스크({dst}) 공간이 모자랍니다 (필요 {plan['bytes'] / 1e9:.1f}GB + 여유 1GB)")
+    if _free_space(dst) < plan["bytes"] + need:
+        raise BackupError(f"백업 디스크({dst}) 공간이 모자랍니다 (필요 {plan['bytes'] / 1e9:.1f}GB + 여유 {need / 1e9:.1f}GB)")
 
-    done = rsync(src, dst, excludes, "--backup", f"--backup-dir={dst / DELETED_DIR / now.strftime(STAMP_FORMAT)}")
-    prune(dst, now)
+    deleted_base = Path(deleted_root) if deleted_root else (dst / DELETED_DIR)
+    stamp = now.strftime(STAMP_FORMAT) + (f"-{stamp_suffix}" if stamp_suffix else "")
+    done = rsync(src, dst, excludes, "--backup", f"--backup-dir={deleted_base / stamp}", copy_links=copy_links)
+    prune_folder(deleted_base, now)
     say(f"[+] 완료: 복사 {len(done['copied']):,}개, 삭제 반영 {len(done['deleted']):,}개, "
-        f"남은 공간 {shutil.disk_usage(dst).free / 1e9:.1f}GB")
+        f"남은 공간 {_free_space(dst) / 1e9:.1f}GB")
     return done
 
 
 def run(force=False):
-    """백업하고 결과를 STATUS 에 남깁니다. 성공하면 2차 백업도 합니다."""
+    """1차(data1→backup1) · 2차(data1+키즈노트→MyPassport) · backup2 미러를 차례로 하고 각각 결과를 남깁니다.
+    1차가 실패해도 2차·미러는 따로 시도하고, 실패한 것을 돌려줍니다."""
     if disk_detach.active():
         say("[i] 디스크 분리 준비 중이라 백업을 건너뜁니다")
         return
@@ -301,21 +497,44 @@ def run(force=False):
         return
     started = now_text()
     write_status(state="running", started_at=started)
+    errors = []
     try:
         src, dst = load_disks()
         done = backup(src, dst, force=force)
         finished = now_text()
         write_status(state="done", started_at=started, finished_at=finished, last_ok=finished, bytes=done["bytes"],
-                     copied=len(done["copied"]), deleted=len(done["deleted"]), free=shutil.disk_usage(dst).free)
+                     copied=len(done["copied"]), deleted=len(done["deleted"]), free=_free_space(dst))
     except BaseException as exc:
         message = str(exc) if isinstance(exc, BackupError) else type(exc).__name__
         write_status(state="failed", started_at=started, finished_at=now_text(), message=message)
-        raise
-    run_second(force)
+        if not isinstance(exc, Exception):   # 중단 신호(SIGTERM·KeyboardInterrupt)는 그대로 멈춥니다
+            raise
+        errors.append(exc)
+    for step in (run_second, run_backup_sd):
+        try:
+            step(force)
+        except Exception as exc:
+            errors.append(exc)
+    if errors:
+        raise errors[0]
+
+
+def _second_jobs(plan, force):
+    """2차 통합 백업의 두 복사 작업: (이름, 함수). 키즈노트 가드는 두 번째 작업 안에서 확인합니다."""
+    dst = plan["dst"]
+    return [
+        ("data1", lambda: backup(plan["data1"], dst, force=force, copy_links=True,
+                                 allowed_link_roots=plan["allowed_roots"],
+                                 extra_excludes=[f"/{KIDSNOTE_DIR}/"], stamp_suffix="data1")),
+        (KIDSNOTE_DIR, lambda: (require_kidsnote(plan["kidsnote"]),
+                                backup(plan["kidsnote"], dst / KIDSNOTE_DIR, force=force,
+                                       deleted_root=dst / DELETED_DIR, stamp_suffix="kidsnote"))[1]),
+    ]
 
 
 def run_second(force=False):
-    """Backup 디스크 → 2차 백업 디스크. 설정하지 않았으면 아무것도 하지 않습니다."""
+    """data1(+동영상 심링크 추적) + data2/키즈노트 → MyPassport/myAgent_backup/ 통합 백업.
+    두 원본 중 하나가 실패해도 다른 하나는 시도하고, 공용 .backup_deleted 에 -data1 / -kidsnote 로 보관합니다."""
     if not disks.load_backup2_config()["path"]:
         return
     if disk_detach.active():
@@ -327,18 +546,70 @@ def run_second(force=False):
     started = now_text()
     write_second(state="running", started_at=started)
     try:
-        src, dst = load_second()
-        dst.mkdir(exist_ok=True)
-        done = backup(src, dst, force=force)
-        offload_deleted(src, dst)
+        plan = load_second()
+        if not plan:
+            return
+        dst = plan["dst"]
+        dst.mkdir(parents=True, exist_ok=True)
+        totals, errors = {"bytes": 0, "copied": 0, "deleted": 0}, []
+        for label, job in _second_jobs(plan, force):
+            try:
+                done = job()
+                totals["bytes"] += done["bytes"]
+                totals["copied"] += len(done["copied"])
+                totals["deleted"] += len(done["deleted"])
+            except Exception as exc:
+                say(f"[!] 2차 {label} 백업 실패: {exc}")
+                errors.append((label, exc))
+        backup1 = plan.get("backup1")
+        if backup1 and disks.state({"path": str(backup1)})[0] == "on":
+            offload_deleted(backup1, dst)
         finished = now_text()
-        write_second(state="done", started_at=started, finished_at=finished, last_ok=finished, bytes=done["bytes"],
-                     copied=len(done["copied"]), deleted=len(done["deleted"]), free=shutil.disk_usage(dst).free)
+        if errors:
+            label, exc = errors[0]
+            if isinstance(exc, BackupError):
+                raise BackupError(f"{label}: {exc}", exc.detail) from exc
+            raise exc
+        write_second(state="done", started_at=started, finished_at=finished, last_ok=finished,
+                     bytes=totals["bytes"], copied=totals["copied"], deleted=totals["deleted"], free=_free_space(dst))
     except BaseException as exc:
         message = str(exc) if isinstance(exc, BackupError) else type(exc).__name__
         write_second(state="failed", started_at=started, finished_at=now_text(), message=message)
         if isinstance(exc, BackupError):
             raise BackupError(f"2차 백업: {exc}", exc.detail) from exc
+        raise
+
+
+def run_backup_sd(force=False):
+    """data2(Videos·키즈노트) → backup2 1:1 미러."""
+    if not disks.load_backup_sd_config()["path"]:
+        return
+    if disk_detach.active():
+        say("[i] 디스크 분리 준비 중이라 backup2 미러를 건너뜁니다")
+        return
+    if staff_hold.held("cloud"):
+        say("[i] Cloud 일시 정지 중이라 backup2 미러를 건너뜁니다")
+        return
+    started = now_text()
+    write_backup_sd(state="running", started_at=started)
+    try:
+        loaded = load_backup_sd()
+        if not loaded:
+            return
+        src, dst = loaded
+        require_tree(src / VIDEOS_DIR, VIDEOS_DIR, VIDEOS_MIN_FILES, VIDEOS_MIN_BYTES)
+        require_kidsnote(src / KIDSNOTE_DIR)
+        dst.mkdir(parents=True, exist_ok=True)
+        done = backup(src, dst, force=force, base_excludes=BACKUP_SD_EXCLUDES, stamp_suffix="backup2")
+        finished = now_text()
+        write_backup_sd(state="done", started_at=started, finished_at=finished, last_ok=finished,
+                        bytes=done["bytes"], copied=len(done["copied"]), deleted=len(done["deleted"]),
+                        free=_free_space(dst))
+    except BaseException as exc:
+        message = str(exc) if isinstance(exc, BackupError) else type(exc).__name__
+        write_backup_sd(state="failed", started_at=started, finished_at=now_text(), message=message)
+        if isinstance(exc, BackupError):
+            raise BackupError(f"backup2 미러: {exc}", exc.detail) from exc
         raise
 
 
@@ -358,6 +629,25 @@ def notify_failure(message):
         KakaoNotifier().send_message(text)   # 설정이 없으면 아무 일도 하지 않음
     except Exception as exc:
         say(f"[!] 카카오톡 알림 실패: {type(exc).__name__}")
+
+
+def dry_run_all():
+    """아무것도 바꾸지 않고 1차 · 2차 통합 · backup2 미러가 할 일을 차례로 확인합니다."""
+    src, dst = load_disks()
+    backup(src, dst, dry_run=True)
+    second = load_second()
+    if second:
+        backup(second["data1"], second["dst"], dry_run=True, copy_links=True,
+               allowed_link_roots=second["allowed_roots"], extra_excludes=[f"/{KIDSNOTE_DIR}/"], stamp_suffix="data1")
+        require_kidsnote(second["kidsnote"])
+        backup(second["kidsnote"], second["dst"] / KIDSNOTE_DIR, dry_run=True,
+               deleted_root=second["dst"] / DELETED_DIR, stamp_suffix="kidsnote")
+    sd = load_backup_sd()
+    if sd:
+        src2, dst2 = sd
+        require_tree(src2 / VIDEOS_DIR, VIDEOS_DIR, VIDEOS_MIN_FILES, VIDEOS_MIN_BYTES)
+        require_kidsnote(src2 / KIDSNOTE_DIR)
+        backup(src2, dst2, dry_run=True, base_excludes=BACKUP_SD_EXCLUDES, stamp_suffix="backup2")
 
 
 def main():
@@ -382,10 +672,7 @@ def main():
                 say("[i] 이미 백업 중이라 건너뜁니다")
                 return 0
             if args.dry_run:
-                backup(*load_disks(), dry_run=True)
-                second = load_second()
-                if second:
-                    backup(*second, dry_run=True)
+                dry_run_all()
             else:
                 run(args.force)
     except (BackupError, disks.DiskConfigError, OSError) as exc:

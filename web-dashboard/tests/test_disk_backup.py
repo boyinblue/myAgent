@@ -24,6 +24,9 @@ class DiskBackupTest(unittest.TestCase):
         p = mock.patch.object(db.disks, "load_backup2_config", return_value=dict(db.disks.BACKUP2_DEFAULTS))
         p.start()
         self.addCleanup(p.stop)
+        p = mock.patch.object(db, "RESERVE", 0)   # /tmp(tmpfs) 여유가 작아도 시험되게 (기본은 5GiB)
+        p.start()
+        self.addCleanup(p.stop)
 
     def test_copy_then_keep_deleted(self):
         db.backup(self.src, self.dst)
@@ -146,18 +149,42 @@ class DiskBackupTest(unittest.TestCase):
             self.assertEqual((failed["state"], failed["last_ok"]), ("failed", ok["last_ok"]))
             self.assertNotIn("비밀", str(failed))
 
-    def _second(self, state="on", dst_uuid="cccc-3"):
-        """1차 대상(dst)을 원본으로, 새 폴더를 2차 디스크로 쓰게 합니다."""
-        disk = self.dst.parent / "second"
+    def _second(self, state="on", dst_uuid="cccc-3", videos_state="on", backup_sd_state=None):
+        """data1=self.src · backup1=self.dst · data2=tmp/data2(키즈노트·Videos) ·
+        MyPassport=tmp/second · (backup_sd_state 를 주면) backup2=tmp/backup2."""
+        root = self.dst.parent
+        disk, data2, sd = root / "second", root / "data2", root / "backup2"
         disk.mkdir(exist_ok=True)
-        states = {str(self.dst): "on", str(disk): state}
-        first = {"path": str(self.dst), "fs_uuid": "bbbb-2"}
-        second = {"label": "MyPassport", "path": str(disk), "fs_uuid": dst_uuid}
-        for p in (mock.patch.object(db, "STATUS", self.dst.parent / "status.json"),
+        (data2 / "Videos").mkdir(parents=True, exist_ok=True)
+        (data2 / "Videos" / "v.mp4").write_text("영상")
+        kids = data2 / db.KIDSNOTE_DIR
+        for sub in db.KIDSNOTE_SUBDIRS:
+            (kids / sub).mkdir(parents=True, exist_ok=True)
+        (kids / "키즈노트" / "a.jpg").write_text("키즈")
+        states = {str(self.src): "on", str(self.dst): "on", str(data2): videos_state, str(disk): state}
+        sd_cfg = dict(db.disks.SD_BACKUP_DEFAULTS)
+        if backup_sd_state is not None:
+            sd.mkdir(exist_ok=True)
+            states[str(sd)] = backup_sd_state
+            sd_cfg = {"label": "backup2", "path": str(sd), "fs_uuid": "eeee-5"}
+        cfg = {"media": [{"path": str(self.src), "fs_uuid": "aaaa-1"}],
+               "linked_roots": [str(data2 / "Videos")]}
+        for p in (mock.patch.object(db, "STATUS", root / "status.json"),
                   mock.patch.object(db, "load_disks", return_value=(self.src, self.dst)),
-                  mock.patch.object(db.disks, "load_backup_config", return_value=first),
-                  mock.patch.object(db.disks, "load_backup2_config", return_value=second),
-                  mock.patch.object(db.disks, "state", side_effect=lambda m: (states[m["path"]], {}))):
+                  mock.patch.object(db, "_photo_index_cfg", return_value=cfg),
+                  mock.patch.object(db.disks, "load_backup_config",
+                                    return_value={"path": str(self.dst), "fs_uuid": "bbbb-2"}),
+                  mock.patch.object(db.disks, "load_backup2_config",
+                                    return_value={"label": "MyPassport", "path": str(disk), "fs_uuid": dst_uuid}),
+                  mock.patch.object(db.disks, "load_videos_config",
+                                    return_value={"label": "data2", "path": str(data2), "fs_uuid": "dddd-4"}),
+                  mock.patch.object(db.disks, "load_backup_sd_config", return_value=sd_cfg),
+                  mock.patch.object(db.disks, "state",
+                                    side_effect=lambda m: (states.get(m.get("path", ""), "absent"), {})),
+                  mock.patch.object(db, "KIDSNOTE_MIN_FILES", 1),
+                  mock.patch.object(db, "KIDSNOTE_MIN_BYTES", 0),
+                  mock.patch.object(db, "VIDEOS_MIN_FILES", 1),
+                  mock.patch.object(db, "VIDEOS_MIN_BYTES", 0)):
             p.start()
             self.addCleanup(p.stop)
         return disk
@@ -167,8 +194,10 @@ class DiskBackupTest(unittest.TestCase):
         (disk / "Documents").mkdir()
         (disk / "내 파일.txt").write_text("그대로")
         (self.dst / db.DELETED_DIR / "20260101-000000").mkdir(parents=True)
+        kids = self.src.parent / "data2" / db.KIDSNOTE_DIR / "키즈노트" / "a.jpg"
         db.run()
         self.assertEqual((disk / db.SECOND_DIR / "사진 1.jpg").read_text(), "a")
+        self.assertEqual((disk / db.SECOND_DIR / db.KIDSNOTE_DIR / "키즈노트" / "a.jpg").read_text(), kids.read_text())
         self.assertTrue((disk / "Documents").is_dir())
         self.assertEqual((disk / "내 파일.txt").read_text(), "그대로")
         self.assertFalse((disk / db.SECOND_DIR / db.DELETED_DIR).exists())
@@ -212,16 +241,149 @@ class DiskBackupTest(unittest.TestCase):
         self.assertEqual((status["state"], status["second"]["state"]), ("done", "failed"))
         self.assertEqual(list(disk.iterdir()), [])
 
-    def test_second_skipped_when_first_fails(self):
+    def test_second_runs_independently_when_first_fails(self):
         disk = self._second()
         with mock.patch.object(db, "load_disks", side_effect=db.BackupError("없음")), self.assertRaises(db.BackupError):
             db.run()
-        self.assertEqual(list(disk.iterdir()), [])
+        self.assertEqual((disk / db.SECOND_DIR / "사진 1.jpg").read_text(), "a")
+        status = db.read_status()
+        self.assertEqual((status["state"], status["second"]["state"]), ("failed", "done"))
 
     def test_second_same_disk_stops(self):
-        self._second(dst_uuid="bbbb-2")
+        self._second(dst_uuid="aaaa-1")
         with self.assertRaises(db.BackupError):
             db.load_second()
+
+    def test_classify_symlinks_allows_only_valid_unique_files_in_allowed_root(self):
+        data2 = self.src.parent / "data2"
+        videos = data2 / "Videos"
+        videos.mkdir(parents=True)
+        (videos / "ok.mp4").write_text("영상1")
+        (videos / "dup.mp4").write_text("영상2")
+        outside = self.src.parent / "elsewhere"
+        outside.mkdir()
+        (outside / "out.mp4").write_text("밖")
+        pics = self.src / "Pictures"
+        pics.mkdir(exist_ok=True)
+        (pics / "ok.mp4").symlink_to(videos / "ok.mp4")
+        (pics / "dup1.mp4").symlink_to(videos / "dup.mp4")
+        (pics / "dup2.mp4").symlink_to(videos / "dup.mp4")
+        (pics / "out.mp4").symlink_to(outside / "out.mp4")
+        (pics / "broken.mp4").symlink_to(videos / "없는파일.mp4")
+        (pics / "dirlink").symlink_to(videos)
+        follow, blocked = db.classify_symlinks(self.src, [videos])
+        dup_followed = [p for p in follow if p in ("/Pictures/dup1.mp4", "/Pictures/dup2.mp4")]
+        self.assertIn("/Pictures/ok.mp4", follow)
+        self.assertEqual(len(dup_followed), 1)   # 같은 대상은 하나만 추적
+        self.assertEqual(set(blocked), {"/Pictures/out.mp4", "/Pictures/broken.mp4", "/Pictures/dirlink/",
+                                        *({"/Pictures/dup1.mp4", "/Pictures/dup2.mp4"} - set(dup_followed))})
+
+    def test_copy_links_copies_allowed_file_and_skips_outside_and_broken(self):
+        videos = self.src.parent / "data2" / "Videos"
+        videos.mkdir(parents=True)
+        (videos / "ok.mp4").write_text("영상1")
+        outside = self.src.parent / "elsewhere"
+        outside.mkdir()
+        (outside / "out.mp4").write_text("밖")
+        pics = self.src / "Pictures"
+        pics.mkdir(exist_ok=True)
+        (pics / "ok.mp4").symlink_to(videos / "ok.mp4")
+        (pics / "out.mp4").symlink_to(outside / "out.mp4")
+        (pics / "broken.mp4").symlink_to(videos / "없는파일.mp4")
+        plan = db.backup(self.src, self.dst, dry_run=True, copy_links=True, allowed_link_roots=[videos])
+        self.assertIn("Pictures/ok.mp4", plan["copied"])
+        db.backup(self.src, self.dst, copy_links=True, allowed_link_roots=[videos])
+        copied = self.dst / "Pictures/ok.mp4"
+        self.assertEqual(copied.read_text(), "영상1")
+        self.assertFalse(copied.is_symlink())                # 링크가 아니라 실제 파일로 복사
+        self.assertFalse((self.dst / "Pictures/out.mp4").exists())
+        self.assertFalse((self.dst / "Pictures/broken.mp4").exists())
+
+    def test_second_protects_kidsnote_subtree_from_data1(self):
+        disk = self._second()
+        (self.src / db.KIDSNOTE_DIR / "키즈노트").mkdir(parents=True)
+        (self.src / db.KIDSNOTE_DIR / "키즈노트" / "data1.jpg").write_text("data1")
+        db.run()
+        dst_kids = disk / db.SECOND_DIR / db.KIDSNOTE_DIR
+        self.assertEqual((dst_kids / "키즈노트" / "a.jpg").read_text(), "키즈")
+        self.assertFalse((dst_kids / "키즈노트" / "data1.jpg").exists())
+        self.assertTrue((dst_kids / "키즈노트_선우").is_dir())
+
+    def test_kidsnote_delete_stays_inside_kidsnote(self):
+        disk = self._second()
+        kids_src = self.src.parent / "data2" / db.KIDSNOTE_DIR
+        dst_kids = disk / db.SECOND_DIR / db.KIDSNOTE_DIR
+        sentinel = disk / db.SECOND_DIR / "Pictures" / "바깥.jpg"
+        sentinel.parent.mkdir(parents=True, exist_ok=True)
+        sentinel.write_text("보호")
+        db.backup(kids_src, dst_kids, deleted_root=dst_kids.parent / db.DELETED_DIR, stamp_suffix="kidsnote")
+        self.assertTrue((dst_kids / "키즈노트" / "a.jpg").exists())
+        (kids_src / "키즈노트" / "a.jpg").unlink()
+        now = datetime.now()
+        db.backup(kids_src, dst_kids, deleted_root=dst_kids.parent / db.DELETED_DIR,
+                  stamp_suffix="kidsnote", now=now)
+        self.assertFalse((dst_kids / "키즈노트" / "a.jpg").exists())
+        self.assertEqual(sentinel.read_text(), "보호")
+        kept = (dst_kids.parent / db.DELETED_DIR / (now.strftime(db.STAMP_FORMAT) + "-kidsnote")
+                / "키즈노트" / "a.jpg")
+        self.assertEqual(kept.read_text(), "키즈")
+
+    def test_kidsnote_guard_requires_subdirs_and_minimums(self):
+        root = self.dst.parent / "kids_guard"
+        (root / "키즈노트").mkdir(parents=True)
+        (root / "키즈노트" / "x.jpg").write_text("x")
+        with self.assertRaises(db.BackupError):   # 키즈노트_선우 없음
+            db.require_kidsnote(root)
+        (root / "키즈노트_선우").mkdir()
+        with mock.patch.object(db, "KIDSNOTE_MIN_FILES", 5), self.assertRaises(db.BackupError):
+            db.require_kidsnote(root)
+        with mock.patch.object(db, "KIDSNOTE_MIN_FILES", 1), mock.patch.object(db, "KIDSNOTE_MIN_BYTES", 1):
+            self.assertEqual(db.require_kidsnote(root), (1, 1))
+
+    def test_backup_sd_mirrors_data2(self):
+        disk = self._second(backup_sd_state="on")
+        sd, data2 = self.dst.parent / "backup2", self.dst.parent / "data2"
+        (sd / "stale.jpg").write_text("옛날")
+        (data2 / "lost+found").mkdir()
+        (data2 / "lost+found" / "f").write_text("x")
+        (data2 / db.DELETED_DIR).mkdir()
+        (data2 / db.DELETED_DIR / "y").write_text("y")
+        db.run()
+        self.assertTrue((sd / "Videos" / "v.mp4").exists())
+        self.assertEqual((sd / db.KIDSNOTE_DIR / "키즈노트" / "a.jpg").read_text(), "키즈")
+        self.assertFalse((sd / "stale.jpg").exists())
+        self.assertFalse((sd / "lost+found").exists())
+        self.assertFalse((sd / db.DELETED_DIR / "y").exists())
+        self.assertTrue(any((sd / db.DELETED_DIR).glob("*-backup2/stale.jpg")))
+        status = db.read_status()
+        self.assertEqual((status["second"]["state"], status["backup_sd"]["state"]), ("done", "done"))
+        self.assertTrue((disk / db.SECOND_DIR / "사진 1.jpg").exists())   # 통합 백업도 따로 성공
+
+    def test_backup_sd_guard_stops_on_empty_data2(self):
+        self._second(backup_sd_state="on")
+        sd = self.dst.parent / "backup2"
+        (sd / "keep.jpg").write_text("유지")
+        with mock.patch.object(db, "KIDSNOTE_MIN_FILES", 50_000), \
+             self.assertRaisesRegex(db.BackupError, "backup2 미러"):
+            db.run_backup_sd()
+        self.assertEqual((sd / "keep.jpg").read_text(), "유지")
+        self.assertEqual(db.read_status()["backup_sd"]["state"], "failed")
+
+    def test_prune_handles_suffixed_stamps(self):
+        for name in ("20260101-053000-data1", "20260301-053000-kidsnote", "20260301-053000"):
+            (self.dst / db.DELETED_DIR / name).mkdir(parents=True)
+        db.prune(self.dst, datetime(2026, 3, 10))
+        self.assertEqual({p.name for p in (self.dst / db.DELETED_DIR).iterdir()},
+                         {"20260301-053000-kidsnote", "20260301-053000"})
+
+    def test_status_preserves_stage_sections(self):
+        with mock.patch.object(db, "STATUS", self.dst.parent / "status.json"):
+            db.write_second(state="done", copied=1)
+            db.write_backup_sd(state="done", copied=2)
+            db.write_status(state="done", copied=3)
+            data = db.read_status()
+            self.assertEqual((data["state"], data["second"]["state"], data["backup_sd"]["state"]),
+                             ("done", "done", "done"))
 
     def test_usb_link_reads_negotiated_speed(self):
         root = self.dst.parent
@@ -286,6 +448,21 @@ class CloudTest(unittest.TestCase):
             info = self.office._backup_usage({"path": "/mnt/c", "fs_uuid": "cccc-3"}, "MyPassport")
         self.assertEqual((info["connected"], info["free"], info["role"]), (True, 60, "backup"))
         self.assertEqual(usage.call_args.args[0]["name"], "MyPassport")
+
+    def test_backup_sd_view_and_cloud_wording(self):
+        status = {"state": "done", "second": {"state": "done"}, "backup_sd": {"state": "running"}}
+        target = {"label": "MyPassport", "path": "/mnt/c", "fs_uuid": "cccc-3"}
+        sd = {"label": "backup2", "path": "/mnt/b2", "fs_uuid": "dddd-4"}
+        with mock.patch.object(self.office, "_is_locked", side_effect=lambda path, _: path == db.LOCK), \
+             mock.patch.object(db, "read_status", return_value=status), \
+             mock.patch.object(self.office.disks, "load_backup2_config", return_value=target), \
+             mock.patch.object(self.office.disks, "load_backup_sd_config", return_value=sd):
+            busy, _, detail = self.office._cloud(None)
+            view = self.office._disk_backup_view()
+        self.assertTrue(busy)
+        self.assertIn("backup2", detail)
+        self.assertEqual((view["backup_sd"]["state"], view["backup_sd"]["label"]), ("running", "backup2"))
+        self.assertEqual(view["second"]["state"], "done")
 
     def test_interrupted_backup_is_failed(self):
         with mock.patch.object(self.office, "_is_locked", return_value=False), \

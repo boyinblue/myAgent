@@ -1026,8 +1026,11 @@ def _disk_backup_detail(info):
     if not isinstance(info, dict):
         return ""
     second = info.get("second") if isinstance(info.get("second"), dict) else {}
+    backup_sd = info.get("backup_sd") if isinstance(info.get("backup_sd"), dict) else {}
     if second.get("state") == "running":
-        return "Backup → MyPassport 2차 백업"
+        return "data1+키즈노트 → MyPassport 통합 백업"
+    if backup_sd.get("state") == "running":
+        return "data2 → backup2 미러"
     return "사진 디스크 → SD카드 복사"
 
 
@@ -1061,7 +1064,7 @@ def _active_jobs(targets=None):
     if locked(disk_backup.LOCK):
         jobs.append({"key": "disk_backup", "label": "💾 백업 중",
                      "detail": _disk_backup_detail(disk_backup.read_status() or {}),
-                     "paths": data_paths + backup_paths})
+                     "paths": data_paths + video_paths + backup_paths})
     if locked(drive_backup.LOCK):
         info = drive_backup.read_json(drive_backup.STATUS) or {}
         step = info.get("step") or ""
@@ -1249,7 +1252,10 @@ def _cloud(conn):
     if _is_locked(disk_backup.LOCK, lambda: False):
         info = disk_backup.read_status()
         second = info.get("state") == "done" and (info.get("second") or {}).get("state") == "running"
-        copying = "Backup 디스크를 2차 백업하는 중" if second else "사진 디스크를 SD카드로 복사하는 중"
+        backup_sd = (info.get("state") == "done" and (info.get("second") or {}).get("state") in ("done", None)
+                     and (info.get("backup_sd") or {}).get("state") == "running")
+        copying = ("MyPassport로 통합 백업하는 중" if second else
+                   "backup2로 미러하는 중" if backup_sd else "사진 디스크를 SD카드로 복사하는 중")
         busy, detail = True, " · ".join(filter(None, (copying, detail)))
     if _wsl_toshiba_running():
         # ☁️ Cloud 의 또 다른 일 — PC 외장하드(Toshiba) 백업 (wsl_toshiba_backup.sh)
@@ -1282,16 +1288,22 @@ def _disk_backup_view():
     locked = _is_locked(disk_backup.LOCK, lambda: False)
     view = {k: info.get(k) for k in keys}
     second = {k: (info.get("second") or {}).get(k) for k in keys}
+    backup_sd = {k: (info.get("backup_sd") or {}).get(k) for k in keys}
     on_second = locked and view["state"] == "done" and second["state"] == "running"   # 1차는 이미 끝남
-    if locked and not on_second:
+    on_backup_sd = (locked and view["state"] == "done" and second["state"] == "done"
+                    and backup_sd["state"] == "running")   # 통합 백업까지 끝남
+    if locked and not on_second and not on_backup_sd:
         view["state"] = "running"
-    for v, active in ((view, locked), (second, on_second)):
+    for v, active in ((view, locked), (second, on_second), (backup_sd, on_backup_sd)):
         if not active and v["state"] == "running":
             v.update(state="failed", message="백업이 도중에 끊겼습니다")
     view["configured"] = bool(disks.load_backup_config()["path"])
     target = disks.load_backup2_config()
     if target["path"]:
         view["second"] = {**second, "configured": True, "label": target["label"]}
+    sd_target = disks.load_backup_sd_config()
+    if sd_target["path"]:
+        view["backup_sd"] = {**backup_sd, "configured": True, "label": sd_target["label"]}
     # ☁️ Cloud 의 PC 외장하드 백업 (wsl_toshiba_backup) — 기존 SD카드·Drive 백업 카드와 같은 팝업에 표시
     wsl_m = _mtime(WSL_TOSHIBA_LOG)
     view["pc_backup"] = {

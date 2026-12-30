@@ -1127,7 +1127,7 @@ function cloudWorkHtml(s) {
   const pc = b.pc_backup || null;
   const drive = b.drive || null;
   const running = [];
-  if (b.state === 'running' || (b.second && b.second.state === 'running')) running.push('disk_backup');
+  if (b.state === 'running' || (b.second && b.second.state === 'running') || (b.backup_sd && b.backup_sd.state === 'running')) running.push('disk_backup');
   if (drive && drive.running) running.push('drive_backup');
   if (pc && pc.running) running.push('wsl_toshiba');
   const stopAll = running.length > 1
@@ -1147,7 +1147,8 @@ function cloudWorkHtml(s) {
       <dl class="office-report-meta"><div><dt>상태</dt><dd>${pc.running ? '🔄 백업 중' : '대기 중'}</dd></div>${pc.last_at ? `<div><dt>마지막 실행</dt><dd>${escapeHtml(whenText(pc.last_at))}</dd></div>` : ''}</dl>
     </section>` : '';
   return stopAll + diskBackupHtml('SD카드 백업', b, b.state === 'running' ? 'disk_backup' : '')
-    + (b.second ? diskBackupHtml(`2차 백업 (${b.second.label})`, b.second, b.second.state === 'running' ? 'disk_backup' : '') : '')
+    + (b.second ? diskBackupHtml(`통합 백업 (${b.second.label})`, b.second, b.second.state === 'running' ? 'disk_backup' : '') : '')
+    + (b.backup_sd ? diskBackupHtml(`backup2 미러 (${b.backup_sd.label})`, b.backup_sd, b.backup_sd.state === 'running' ? 'disk_backup' : '') : '')
     + driveHtml + pcHtml;
 }
 
