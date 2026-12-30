@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<title>사진 초대장</title>
+<style>
+  :root {
+    --bg: #f4f5f8; --card: #ffffff; --text: #16181d; --muted: #5c6370;
+    --border: #dfe2e8; --accent: #2563eb; --accent-text: #ffffff; --danger: #c62828; --ok: #1b7f3b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0f1115; --card: #181b22; --text: #eef0f4; --muted: #9aa2b1;
+            --border: #2b303b; --accent: #5b8def; --accent-text: #0b1220; --danger: #ff8a80; --ok: #7bd88f; }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", "Malgun Gothic", sans-serif;
+    -webkit-text-size-adjust: 100%; }
+  main { min-height: 100dvh; display: flex; align-items: center; justify-content: center; padding: 24px 16px calc(24px + env(safe-area-inset-bottom, 0px)); }
+  .card { width: 100%; max-width: 380px; background: var(--card); border: 1px solid var(--border); border-radius: 18px;
+    padding: 28px 22px 24px; box-shadow: 0 10px 30px rgba(15, 23, 42, 0.08); }
+  .icon { font-size: 34px; line-height: 1; text-align: center; margin-bottom: 10px; }
+  h1 { font-size: 20px; margin: 0 0 8px; text-align: center; letter-spacing: -0.01em; }
+  .lead { margin: 0 0 18px; color: var(--muted); font-size: 14px; line-height: 1.55; text-align: center; }
+  label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; color: var(--text); }
+  input[type="password"], input[type="text"] {
+    width: 100%; font-size: 22px; letter-spacing: 0.35em; text-align: center; padding: 14px 12px;
+    border: 1px solid var(--border); border-radius: 12px; background: var(--bg); color: var(--text); outline: none;
+    -webkit-appearance: none; appearance: none; font-variant-numeric: tabular-nums;
+  }
+  input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.18); }
+  button { width: 100%; margin-top: 14px; padding: 14px 12px; font-size: 16px; font-weight: 700; border: 0;
+    border-radius: 12px; background: var(--accent); color: var(--accent-text); cursor: pointer; }
+  button:disabled { opacity: 0.55; cursor: default; }
+  .msg { margin-top: 12px; min-height: 20px; font-size: 13.5px; line-height: 1.45; text-align: center; color: var(--danger); }
+  .msg.ok { color: var(--ok); }
+  .hidden { display: none !important; }
+  .foot { margin-top: 16px; text-align: center; font-size: 12px; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <section class="card" aria-labelledby="landingTitle">
+    <div class="icon" aria-hidden="true">🔐</div>
+    <h1 id="landingTitle">사진 초대장</h1>
+    <p class="lead" id="landingLead">초대받은 사진을 보려면 PIN을 입력해 주세요.</p>
+
+    <form id="pinForm" autocomplete="off" novalidate>
+      <label for="pinInput">PIN (4~6자리 숫자)</label>
+      <input id="pinInput" name="pin" type="password" inputmode="numeric" pattern="[0-9]{4,6}" maxlength="6"
+             minlength="4" autocomplete="one-time-code" enterkeyhint="go" aria-describedby="pinMsg">
+      <button type="submit" id="pinSubmit">열기</button>
+    </form>
+
+    <p class="msg" id="pinMsg" role="alert" aria-live="polite"></p>
+    <p class="foot" id="landingFoot">이 초대 링크는 관리자가 정한 기간 동안만 열립니다.</p>
+  </section>
+</main>
+<script>
+(function () {
+  'use strict';
+  var form = document.getElementById('pinForm');
+  var input = document.getElementById('pinInput');
+  var button = document.getElementById('pinSubmit');
+  var msg = document.getElementById('pinMsg');
+  var lead = document.getElementById('landingLead');
+  var foot = document.getElementById('landingFoot');
+
+  // 토큰은 URL 의 #(프래그먼트) 뒤에 있습니다 — 서버 로그·Referer 에 남지 않습니다.
+  // 이 페이지는 GET 만으로 토큰을 소비하지 않습니다 (미리보기 봇이 긁어도 안전).
+  var token = '';
+  try {
+    token = decodeURIComponent((window.location.hash || '').replace(/^#/, '')).trim();
+  } catch (e) {
+    token = (window.location.hash || '').replace(/^#/, '').trim();
+  }
+
+  function setMsg(text) { msg.textContent = text || ''; }
+
+  if (!token || token.length < 20 || token.length > 200) {
+    lead.textContent = '초대 링크가 올바르지 않습니다. 받은 링크 전체를 다시 확인해 주세요.';
+    form.classList.add('hidden');
+    foot.textContent = '링크에 주소 뒤 # 이후 부분이 빠지면 열 수 없습니다.';
+    return;
+  }
+
+  form.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var pin = (input.value || '').replace(/\s+/g, '');
+    if (!/^\d{4,6}$/.test(pin)) {
+      setMsg('PIN은 4~6자리 숫자로 입력해 주세요.');
+      input.focus();
+      return;
+    }
+    button.disabled = true;
+    button.textContent = '확인 중…';
+    setMsg('');
+    fetch('/api/guest/redeem', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: token, pin: pin })
+    }).then(function (resp) {
+      return resp.json().catch(function () { return {}; }).then(function (data) {
+        return { ok: resp.ok, status: resp.status, data: data || {} };
+      });
+    }).then(function (res) {
+      if (res.ok && res.data.success) {
+        button.textContent = '열리는 중…';
+        setMsg('확인되었습니다. 사진 화면으로 이동합니다.');
+        msg.classList.add('ok');
+        window.location.replace(res.data.redirect || '/guest');
+        return;
+      }
+      var text = res.data.error || '초대를 열지 못했습니다. 잠시 후 다시 시도해 주세요.';
+      if (res.status === 429 && res.data.retry_after) {
+        text = text + ' (' + Number(res.data.retry_after) + '초 뒤에 다시 시도)';
+      }
+      setMsg(text);
+      input.value = '';
+      input.focus();
+      button.disabled = false;
+      button.textContent = '열기';
+    }).catch(function () {
+      setMsg('네트워크 연결을 확인한 뒤 다시 시도해 주세요.');
+      button.disabled = false;
+      button.textContent = '열기';
+    });
+  });
+
+  input.focus();
+})();
+</script>
+</body>
+</html>

@@ -146,6 +146,7 @@ import gemini_usage  # Gemini API 사용 히스토리 (gemini_usage_log)
 import photo_index
 import photo_ai
 import post_hide_ai  # 비추억 글(착장·쇼핑·리뷰 등) 후보 찾기 (tools/post_hide_ai.py)
+import guest_share  # 🔐 URL 초대장 — PIN 필수 + 원본 다운로드 허용 게스트 열람
 
 
 # ── 서버 버전(배포 확인) ────────────────────────────────────────────
@@ -449,6 +450,8 @@ LOGIN_PUBLIC_PATHS = frozenset({
     '/', '/api/auth/login', '/api/auth/logout', '/api/auth/me',
     '/api/auth/quick-login', '/api/auth/quick-login/forget',
     '/static/theme.css', '/static/theme.js',
+    # 🔐 URL 초대장(guest_share): 랜딩(/i, 토큰은 # 뒤라 GET 만으로 소비되지 않음)과 PIN 교환 API
+    '/i', '/api/guest/redeem',
 })
 # 스스로 인증을 검사하는 경로: 아이폰 앱 업로드(Bearer 기기 토큰), Pi 내부 전용 요청
 SELF_AUTH_PREFIXES = ('/api/phone/',)
@@ -500,16 +503,32 @@ def _login_required_response():
 
 @app.before_request
 def _require_login():
-    """로그인하지 않았으면 로그인 화면·로그인 API·자체 인증 경로 말고는 아무것도 보여 주지 않습니다."""
+    """로그인하지 않았으면 로그인 화면·로그인 API·자체 인증 경로 말고는 아무것도 보여 주지 않습니다.
+
+    🔐 URL 초대장 게스트(myagent_guest 쿠키)는 로그인 세션과 별개입니다: 게스트로 인증되면 게스트 전용 경로
+    (화이트리스트: /guest · /api/guest/* · guest.css/js)만 열리고 기존 대시보드 라우트는 전부 404 입니다.
+    """
     g.device_widget = False
+    g.guest = None
     path = request.path or ''
     if (request.blueprint == 'homepage' or path == '/homepage' or path.startswith('/homepage/')) and not is_lan_request():
         abort(404)      # 옛 홈페이지는 집 LAN 전용 — 밖에서는 로그인했어도 없는 페이지로 보입니다
+    # 🔐 URL 초대장 게스트 세션 — 별도 불투명 쿠키(myagent_guest). 로그인 세션과 분리되어 있습니다.
+    #    게스트 쿠키가 유효하면 화이트리스트(랜딩·redeem · /guest · /api/guest/* · guest.css/js) 밖은 전부 404 입니다.
+    guest_state = guest_share.resolve_guest_cookie()
+    if guest_state == 'valid':
+        if path in guest_share.GUEST_PUBLIC_PATHS or guest_share.is_guest_path(path):
+            return None
+        # 게스트 쿠키로는 로그인 화면·대시보드·관리자·다른 기능을 절대 부를 수 없습니다 — 404
+        return guest_share.guest_not_found_response()
     if path in LOGIN_PUBLIC_PATHS:
         return None
     if (path.startswith(SELF_AUTH_PREFIXES) or (request.method, path) in SELF_AUTH_ROUTES) \
             and (request.method, path) not in SELF_AUTH_EXCEPTIONS:
         return None
+    if guest_share.is_guest_path(path):
+        # 게스트가 아닌데 게스트 전용 경로: /guest → /i, 게스트 API → 401 guest_required
+        return guest_share.guest_denied_response(path, expired=(guest_state == 'invalid'))
     if session_user():
         return None
     if _is_widget_scope() and _device_token_ok():
@@ -741,6 +760,8 @@ from homepage import register_homepage_routes  # 🏠 /homepage — 대학 때 �
 register_homepage_routes(app, is_admin, session_user)
 from external_access import register_external_access  # 🌐 외부 접속 알림 기록·관리자 설정 API
 register_external_access(app, is_authenticated, is_admin)
+from guest_share import register_guest_routes  # 🔐 URL 초대장(PIN 필수+다운로드) 게스트 열람 API
+register_guest_routes(app)
 import access_log  # 🕘 외부 접속 시도 이력 조회·비우기 API (관리자 전용)
 access_log.register_access_log(app, is_authenticated, is_admin)
 import admin_notifications  # 🔔 관리자 전용 알림 (실제 기록·캐시만 읽음)

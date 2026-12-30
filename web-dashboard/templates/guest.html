@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<title>사진 초대장</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='guest.css') }}">
+</head>
+<body>
+<header class="g-header">
+  <div class="g-head-main">
+    <h1 id="gLabel">사진 초대장</h1>
+    <p class="g-sub" id="gMeta">불러오는 중…</p>
+  </div>
+  <div class="g-head-actions">
+    <button type="button" id="gSortBtn" class="g-chip" title="정렬 바꾸기" aria-label="정렬 바꾸기">최신순 ▾</button>
+    <button type="button" id="gLogoutBtn" class="g-chip g-chip-quiet" title="이 기기에서 초대 나가기">나가기</button>
+  </div>
+</header>
+
+<main class="g-main">
+  <div id="gNotice" class="g-notice" role="status" aria-live="polite"></div>
+  <div id="gGrid" class="g-grid" aria-label="사진 격자"></div>
+  <div class="g-more-wrap">
+    <button type="button" id="gMoreBtn" class="g-more" hidden>더 보기</button>
+    <div id="gSentinel" class="g-sentinel" aria-hidden="true"></div>
+  </div>
+</main>
+
+<div id="gViewer" class="g-viewer" role="dialog" aria-modal="true" aria-label="사진 크게 보기" hidden>
+  <div class="g-viewer-top">
+    <span id="gViewerPos" class="g-viewer-pos"></span>
+    <button type="button" id="gViewerClose" class="g-viewer-btn" aria-label="닫기">✕</button>
+  </div>
+  <div class="g-viewer-stage" id="gViewerStage">
+    <button type="button" id="gViewerPrev" class="g-viewer-nav g-viewer-prev" aria-label="이전 사진">‹</button>
+    <div class="g-viewer-media" id="gViewerMedia"></div>
+    <button type="button" id="gViewerNext" class="g-viewer-nav g-viewer-next" aria-label="다음 사진">›</button>
+  </div>
+  <div class="g-viewer-bottom">
+    <div class="g-viewer-caption" id="gViewerCaption"></div>
+    <div class="g-viewer-status" id="gViewerStatus" role="status" aria-live="polite"></div>
+    <a id="gViewerDownload" class="g-viewer-download" hidden>⤓ 원본 저장</a>
+  </div>
+</div>
+
+<div id="gExpired" class="g-expired" hidden>
+  <div class="g-expired-card" role="alert">
+    <div class="g-expired-icon" aria-hidden="true">⌛</div>
+    <h2 id="gExpiredTitle">초대가 종료되었습니다</h2>
+    <p id="gExpiredText">이 초대 링크는 만료되었거나 관리자가 폐기했습니다. 관리자에게 새 링크를 요청해 주세요.</p>
+  </div>
+</div>
+
+<script src="{{ url_for('static', filename='guest.js') }}"></script>
+</body>
+</html>
