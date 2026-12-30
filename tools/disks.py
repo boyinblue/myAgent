@@ -257,11 +257,37 @@ def _block_disk_name(device):
     return None
 
 
-def media_type(device, sys_block=None):
+UDEV_DATA_ROOT = "/run/udev/data"
+
+
+def _udev_rotation_type(disk, base, udev_data=None):
+    """udev 데이터베이스의 ATA 회전 속도( ID_ATA_ROTATION_RATE_RPM )로 SSD(0) / HDD(>0) 를 판별합니다.
+    JMicron 같은 USB-SATA 브리지는 SSD 도 queue/rotational=1 로 보고하므로, 커널 값보다 ATA 조회 값을 우선합니다.
+    /sys 와 /run/udev/data 만 읽으며 디스크를 깨우지 않습니다. 확인할 수 없으면 None."""
+    try:
+        majmin = (base / disk / "dev").read_text(encoding="utf-8").strip()
+        major, minor = majmin.split(":", 1)
+    except (OSError, ValueError):
+        return None
+    root = Path(udev_data) if udev_data is not None else Path(UDEV_DATA_ROOT)
+    try:
+        text = (root / f"b{major}:{minor}").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("E:ID_ATA_ROTATION_RATE_RPM="):
+            rate = line.split("=", 1)[1].strip()
+            if rate.isdigit():
+                return "SSD" if int(rate) == 0 else "HDD"
+            break
+    return None
+
+
+def media_type(device, sys_block=None, udev_data=None):
     """디스크 매체 종류: 'SD' | 'NVMe' | 'SSD' | 'HDD' | None.
     mmcblk*→SD, nvme*→NVMe, sd/hd/vd/xvd 는 /sys/block/<disk>/removable 이 1 이면 USB 카드리더기(SD 카드),
-    아니면 /sys/block/<disk>/queue/rotational (0=SSD, 1=HDD).
-    USB 외장 HDD(MyPassport 등)는 removable=0 이라 rotational 값대로 HDD 가 됩니다.
+    그 다음 udev 의 ATA 회전 속도(0=SSD, >0=HDD), 그것이 없으면 /sys/block/<disk>/queue/rotational (0=SSD, 1=HDD).
+    USB 외장 HDD(MyPassport 등)는 removable=0 이라 회전 속도대로 HDD 가 됩니다.
     확인할 수 없으면 None — 추측하지 않습니다."""
     disk = _block_disk_name(device)
     if not disk:
@@ -277,6 +303,9 @@ def media_type(device, sys_block=None):
         removable = ""
     if removable == "1":   # USB microSD 카드리더기는 sd* + ROTA=1 로 잡히므로 removable 을 먼저 봅니다
         return "SD"
+    by_udev = _udev_rotation_type(disk, base, udev_data)
+    if by_udev:
+        return by_udev
     try:
         rotational = (base / disk / "queue" / "rotational").read_text(encoding="utf-8").strip()
     except OSError:
@@ -284,9 +313,9 @@ def media_type(device, sys_block=None):
     return {"0": "SSD", "1": "HDD"}.get(rotational)
 
 
-def media_info(device, sys_block=None):
+def media_info(device, sys_block=None, udev_data=None):
     """{"media_type", "media_label"} — 알 수 없으면 둘 다 None."""
-    kind = media_type(device, sys_block)
+    kind = media_type(device, sys_block, udev_data)
     return {"media_type": kind, "media_label": MEDIA_LABELS.get(kind) if kind else None}
 
 

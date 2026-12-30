@@ -175,6 +175,32 @@ class StorageListingTest(unittest.TestCase):
         self.assertEqual([s["path"] for s in shown], ["/mnt/pi4_videos", "/mnt/toshiba"])
 
 
+class DiskMediaUdevTypeTest(unittest.TestCase):
+    def test_jmicron_bridge_ssd_uses_udev_ata_rotation_zero(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        sys_block = root / "sys" / "block"
+        (sys_block / "sdc" / "queue").mkdir(parents=True)
+        (sys_block / "sdc" / "queue" / "rotational").write_text("1\n", encoding="utf-8")
+        (sys_block / "sdc" / "removable").write_text("0\n", encoding="utf-8")
+        (sys_block / "sdc" / "dev").write_text("8:32\n", encoding="utf-8")
+        udev = root / "udev"
+        udev.mkdir()
+        (udev / "b8:32").write_text("E:ID_MODEL=Samsung_SSD_860_EVO_M.2_500GB\nE:ID_ATA_ROTATION_RATE_RPM=0\n", encoding="utf-8")
+        (udev / "b8:16").write_text("E:ID_MODEL=TOSHIBA_MQ03UBB300\nE:ID_ATA_ROTATION_RATE_RPM=5400\n", encoding="utf-8")
+        (sys_block / "sdb" / "queue").mkdir(parents=True)
+        (sys_block / "sdb" / "queue" / "rotational").write_text("1\n", encoding="utf-8")
+        (sys_block / "sdb" / "removable").write_text("0\n", encoding="utf-8")
+        (sys_block / "sdb" / "dev").write_text("8:16\n", encoding="utf-8")
+        self.assertEqual(disks.media_info("/dev/sdc1", sys_block, udev),
+                         {"media_type": "SSD", "media_label": "SSD"})
+        self.assertEqual(disks.media_info("/dev/sdb1", sys_block, udev),
+                         {"media_type": "HDD", "media_label": "HDD"})
+        # udev 정보가 없으면 기존 queue/rotational 로 fallback 합니다
+        self.assertEqual(disks.media_type("/dev/sdc1", sys_block, root / "no-udev"), "HDD")
+
+
 class HddPowerSafetyTest(unittest.TestCase):
     """절전 HDD(Toshiba·MyPassport)는 automount 유무와 상관없이 새 마운트 때만 한 번 잰다."""
 
