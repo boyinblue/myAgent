@@ -4,11 +4,6 @@ name: iOS 사진 앱 빌드 (서명 없는 IPA)
 # 받은 .ipa 는 Windows 의 Sideloadly(또는 AltStore)로 본인 Apple ID 로 서명해 아이폰에 설치합니다.
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - "ios-photo-uploader/**"
-      - ".github/workflows/ios-build.yml"
 
 concurrency:
   group: ios-build
