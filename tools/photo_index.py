@@ -1465,12 +1465,13 @@ _UNIX_NAME_SEC = re.compile(r"(?<!\d)(1\d{9})(?!\d)")
 DATE_SOURCE_FILENAME = "filename"
 DATE_SOURCE_FILENAME_UNIX = "filename_unix"
 DATE_SOURCE_FILENAME_YYMMDD = "filename_yymmdd"
+DATE_SOURCE_FILENAME_YMD = "filename_ymd"            # 앞자리 YYYY-MM-DD · YYYY_MM_DD (시각 없음)
 DATE_SOURCE_FILENAME_MS = "filename_ms"
 DATE_SOURCE_FILENAME_YY_HMS = "filename_yymmdd_hms"        # _210213_163653_425 · 21-03-14-21-01-17-956_deco
 DATE_SOURCE_FILENAME_DMY_HMS = "filename_ddmmyyyy_hms"     # Untitled_31012018_081523_002
 DATE_SOURCE_FILENAME_YY_COMPACT = "filename_yymmddhhmmss"  # 0406161702513010852612 (앞 12자리 YYMMDDHHMMSS)
 DATE_SOURCE_EXIF_MODIFIED = "exif_modified"           # EXIF DateTime(306) — DateTimeOriginal 이 사라진 사본용
-DATE_ONLY_SOURCES = (DATE_SOURCE_FILENAME_MS, DATE_SOURCE_FILENAME_YYMMDD)   # 시각 없이 날짜만 쓰는 출처 — 원본 EXIF 에는 쓰지 않습니다
+DATE_ONLY_SOURCES = (DATE_SOURCE_FILENAME_MS, DATE_SOURCE_FILENAME_YYMMDD, DATE_SOURCE_FILENAME_YMD)   # 시각 없이 날짜만 쓰는 출처 — 원본 EXIF 에는 쓰지 않습니다
 # 파일 이름의 시각을 믿기 어려운 출처 — 원본 EXIF 는 그대로 두고 DB 촬영일(taken_at)에만 씁니다.
 #  · filename_unix: 카카오톡 등이 붙인 유닉스 타임스탬프(1404707634212.jpg) — 받은·저장한 때일 수 있음
 #  · 두 자리 연도 시각 이름 — 저장·전송한 때일 수 있음
@@ -1707,6 +1708,22 @@ def _auto_date_valid(year, month, day, now=None):
     return value.isoformat()
 
 
+# 파일 이름 맨 앞의 명시적 날짜 YYYY-MM-DD · YYYY_MM_DD (시각 없음): 2021-02-04_알림장_001_1507808687.jpg
+# 끝의 10자리 숫자를 유닉스 초로 읽는 unix_filename_datetime 보다 이 앞자리 날짜를 우선합니다.
+# 키즈노트 첨부 ID(1507808687 등)를 유닉스 초로 오인해 촬영일이 2017-10-12 처럼 바뀌는 것을 막습니다.
+_YMD_PREFIX_NAME = re.compile(r"^\s*((?:19|20)\d{2})([-_])(\d{2})\2(\d{2})(?!\d)")
+
+
+def ymd_prefix_filename_date(name, now=None):
+    """파일 이름 맨 앞의 YYYY-MM-DD · YYYY_MM_DD 날짜를 YYYY-MM-DD 로 돌려줍니다 (시각 없음).
+    달력에 없는 날짜·2000-01-01 미만·미래 날짜(오늘+1일 초과)는 None. 맨 앞에서만 봅니다 — IMG_2021-02-04.jpg 는 해당 없음."""
+    base = str(name or "").rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    m = _YMD_PREFIX_NAME.match(base)
+    if not m:
+        return None
+    return _auto_date_valid(m.group(1), m.group(3), m.group(4), now)
+
+
 def auto_date_from_name(name, now=None):
     """파일명·폴더명 한 조각에서 촬영일로 확실한 날짜(YYYY-MM-DD)만 뽑습니다. 없으면 None.
 
@@ -1929,7 +1946,8 @@ def pick_date_candidate(source_texts, now=None):
 
 def filename_datetime_with_source(name, now=None):
     """파일 이름의 날짜·시각과 그 출처(date_source).
-    우선순위: 이름의 날짜+시각(_NAME_DATETIME) → 'filename', 유닉스 타임스탬프 → 'filename_unix',
+    우선순위: 이름의 날짜+시각(_NAME_DATETIME) → 'filename', 맨 앞의 날짜 YYYY-MM-DD·YYYY_MM_DD(날짜만) → 'filename_ymd',
+    유닉스 타임스탬프 → 'filename_unix',
     두 자리 연도 시각(_YYMMDD_HHMMSS_mmm·YY-MM-DD-HH-MM-SS-mmm·Untitled_DDMMYYYY_HHMMSS·YYMMDDHHMMSS 앞자리)
     → 'filename_yymmdd_hms'·'filename_ddmmyyyy_hms'·'filename_yymmddhhmmss',
     밀리초까지 붙은 이름(날짜만) → 'filename_ms', 앞자리 YYMMDD(날짜만, 시각 없음) → 'filename_yymmdd'."""
@@ -1939,6 +1957,10 @@ def filename_datetime_with_source(name, now=None):
             return datetime(*map(int, m.groups())).isoformat(), DATE_SOURCE_FILENAME
         except ValueError:
             continue        # 앞쪽 숫자열이 잘못된 시각이어도 뒤의 정상 시각(…_20130624181902)을 계속 봅니다
+    # 맨 앞 날짜(2021-02-04_알림장_001_1507808687.jpg)는 끝의 10자리 숫자(키즈노트 첨부 ID)를 유닉스 초로 읽기 전에 씁니다
+    day = ymd_prefix_filename_date(text, now=now)
+    if day:
+        return day, DATE_SOURCE_FILENAME_YMD
     value = unix_filename_datetime(text, now=now)
     if value:
         return value, DATE_SOURCE_FILENAME_UNIX
