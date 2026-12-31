@@ -7538,8 +7538,10 @@ def api_photo_trim(photo_id):
                     return jsonify({"error": f"파일을 바꾸지 못했습니다: {exc}", "code": "replace_failed"}), 500
 
                 result = {}
+                subtitle_reset = False
 
                 def apply_replace():
+                    nonlocal subtitle_reset
                     now = pix.now_iso()
                     same = conn.execute("SELECT id FROM photos WHERE sha256 = ?", (new_sha,)).fetchone()
                     other_file = conn.execute(
@@ -7565,6 +7567,10 @@ def api_photo_trim(photo_id):
                                                        width=tech["width"], height=tech["height"], error=None,
                                                        taken_at=taken)
                         pix._move_content_rows(conn, old_sha, new_sha, copy_only=True)
+                        # 복사해 온 음성 자막은 잘리기 전 타임스탬프 기준이라 새 내용과 어긋납니다 → 비웁니다
+                        prev = conn.execute("SELECT subtitle FROM photos WHERE id = ?", (new_pid,)).fetchone()
+                        subtitle_reset = bool(prev and (prev["subtitle"] or "").strip())
+                        conn.execute("UPDATE photos SET subtitle=NULL, subtitle_error=NULL, subtitle_at=NULL WHERE id = ?", (new_pid,))
                     else:
                         new_pid = photo_id
                         conn.execute(
@@ -7574,6 +7580,10 @@ def api_photo_trim(photo_id):
                              tech["height"], taken, photo_id))
                         pix._move_content_rows(conn, old_sha, new_sha, copy_only=False)
                         _trim_move_voice_notes(conn, old_sha, new_sha)
+                        # 잘린 내용은 음성 자막 타임스탬프가 어긋나므로 비웁니다 (필요하면 음성 인식을 다시 돌립니다)
+                        prev = conn.execute("SELECT subtitle FROM photos WHERE id = ?", (photo_id,)).fetchone()
+                        subtitle_reset = bool(prev and (prev["subtitle"] or "").strip())
+                        conn.execute("UPDATE photos SET subtitle=NULL, subtitle_error=NULL, subtitle_at=NULL WHERE id = ?", (photo_id,))
                     try:
                         new_ctime = datetime.fromtimestamp(src.stat().st_ctime, timezone.utc).isoformat(timespec="seconds")
                     except OSError:
@@ -7604,7 +7614,8 @@ def api_photo_trim(photo_id):
                                 "target": "replace", "old_size": old_size, "new_size": new_size,
                                 "saved_bytes": saved, "old_duration": round(float(old_duration), 2),
                                 "new_duration": new_dur_round, "start_sec": rng["start"], "end_sec": rng["end"],
-                                "trash_rel_path": trash_rel, "trash_batch": batch})
+                                "trash_rel_path": trash_rel, "trash_batch": batch,
+                                "subtitle_reset": subtitle_reset})
 
             # target == "new": 원본과 같은 폴더에 <이름>_trim<확장자> 로 저장하고 새 사진 행으로 인덱싱
             try:

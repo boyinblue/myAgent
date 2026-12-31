@@ -192,10 +192,17 @@ COMMENT_PROMPT = """
 - 사용자는 이 사진을 직접 아는 사람이니, 사진만 보고 한 짐작이나 이전 결과와 다르면 의견을 따라.
 - 의견을 반영해서 모든 항목을 처음부터 다시 작성해. caption 에 "사용자 의견에 따르면" 같은 말은 쓰지 마."""
 
+VIDEO_COLLAGE_PROMPT = """
 
-def build_prompt(hints=None, comment=None, previous=None, want_location=False):
-    """previous: 의견과 함께 보여줄 이전 분석 결과 (photo_ai_info 형식)."""
+이 이미지는 동영상의 초반(20%)·중반(50%)·후반(80%) 3개 장면을 이어 붙인 콜라주다. 세 장면을 모두 살펴 동영상 전체의 흐름과 주요 장면을 설명해."""
+
+
+def build_prompt(hints=None, comment=None, previous=None, want_location=False, video_collage=False):
+    """previous: 의견과 함께 보여줄 이전 분석 결과 (photo_ai_info 형식).
+    video_collage=True 면 입력 이미지가 동영상 3개 장면(20%·50%·80%) 콜라주임을 한 줄 안내합니다."""
     prompt = USER_PROMPT % {"categories": "·".join(CATEGORIES), "people": "·".join(PEOPLE)}
+    if video_collage:
+        prompt += VIDEO_COLLAGE_PROMPT
     if want_location:
         prompt += LOCATION_PROMPT
     if hints:
@@ -224,6 +231,7 @@ _AUTO_NAME_WORDS = {"img", "dsc", "dscn", "dscf", "pxl", "mvimg", "kakaotalk", "
 _AUTO_DESC = re.compile(r"^(sony dsc|samsung csc|olympus digital camera|digital camera|screenshot|default|"
                         r"[\x00\s]*|.*digital camera)$", re.IGNORECASE)
 MAX_HINT_LEN = 300
+MAX_SUBTITLE_HINT_LEN = 400   # 동영상 음성 자막(photos.subtitle)을 힌트로 넣을 때 앞부분 길이 제한
 
 
 def _fix_mojibake(text):
@@ -320,16 +328,16 @@ def with_ai_tag(tags, evidence, max_tags=DEFAULTS["max_tags"]):
 
 
 def photo_hints(conn, photo_id, with_gps=False):
-    """모델에 함께 보낼 참고 정보 목록. 뜻 있는 폴더·파일 이름, EXIF 설명, AI 생성 도구 흔적, 사람이 쓴 설명·태그, 그날 태그.
-    with_gps: 위치를 물을 때만 GPS 좌표도 넣습니다."""
-    p = conn.execute("SELECT sha256, taken_at, image_description, gps_latitude, gps_longitude, software, exif_json "
+    """모델에 함께 보낼 참고 정보 목록. 뜻 있는 폴더·파일 이름, EXIF 설명, AI 생성 도구 흔적, 사람이 쓴 설명·태그, 그날 태그,
+    동영상 음성 자막(photos.subtitle). with_gps: 위치를 물을 때만 GPS 좌표도 넣습니다."""
+    p = conn.execute("SELECT sha256, taken_at, image_description, gps_latitude, gps_longitude, software, exif_json, subtitle "
                      "FROM photos WHERE id = ?", (photo_id,)).fetchone()
     if p is None:
         return []
     hints, seen = [], set()
 
-    def add(label, value):
-        value = " ".join(str(value or "").split())[:MAX_HINT_LEN]
+    def add(label, value, limit=MAX_HINT_LEN):
+        value = " ".join(str(value or "").split())[:limit]
         if value and value not in seen:
             seen.add(value)
             hints.append(f"{label}: {value}")
@@ -362,6 +370,10 @@ def photo_hints(conn, photo_id, with_gps=False):
         day_tags = [r[0] for r in conn.execute("SELECT tag FROM day_tags WHERE date = ? ORDER BY tag", (p["taken_at"][:10],))]
         if day_tags:
             add("그날 기록한 태그", ", ".join(day_tags))
+    # 동영상 음성 자막(Whisper)이 있으면 앞부분만 힌트로 보탭니다 (긴 자막은 토큰을 아끼려고 400자 제한)
+    subtitle = " ".join((p["subtitle"] or "").split())
+    if subtitle:
+        add("음성 자막", subtitle, limit=MAX_SUBTITLE_HINT_LEN)
     lat, lon = p["gps_latitude"], p["gps_longitude"]
     if with_gps and lat is not None and lon is not None and (abs(lat) > 0.0001 or abs(lon) > 0.0001):
         add("GPS 좌표 (위도, 경도)", f"{lat:.6f}, {lon:.6f}")
@@ -680,8 +692,9 @@ def pick_model(cfg, override=None):
 
 # ---------------------------------------------------------------- 이미지 준비·분석
 
-def prepare_image(src, max_side, rotation=0):
-    """원본(사진 또는 동영상 대표 장면)을 긴 변 max_side 의 JPEG 바이트로. EXIF 방향과 대시보드 보기 회전을 반영합니다."""
+def prepare_image(src, max_side, rotation=0, duration=None):
+    """원본(사진 또는 동영상 대표 장면)을 긴 변 max_side 의 JPEG 바이트로. EXIF 방향과 대시보드 보기 회전을 반영합니다.
+    동영상은 길이(duration, 없으면 ffprobe 로 확인)가 3초보다 길면 20%·50%·80% 3개 장면 콜라주를 씁니다."""
     from PIL import Image, ImageOps
     try:
         import pillow_heif
@@ -689,7 +702,7 @@ def prepare_image(src, max_side, rotation=0):
     except ImportError:
         pass
     if Path(src).suffix.lower() in pix.VIDEO_EXTENSIONS:
-        opened = pix.video_frame(src, max_side)
+        opened = pix.video_collage(src, max_side, duration=duration)
     else:
         opened = pix.open_image_for_read(src)   # RAW 는 짝 JPG 또는 내장 미리보기 JPEG
     with opened as img:
@@ -990,11 +1003,12 @@ def _parsed_flag(value):
     return False
 
 
-def analyze_bytes(cfg, model, jpeg, hints=None, comment=None, previous=None, want_location=False, ref=""):
+def analyze_bytes(cfg, model, jpeg, hints=None, comment=None, previous=None, want_location=False, ref="", video_collage=False):
     """이미지 바이트를 모델에 보내 {"caption", "tags", "text", "sensitive", "has_person", "raw", "model"} 을 돌려줍니다 (want_location 이면 "location" 도).
     model 이 GEMINI 면 Gemini 에, 아니면 LLM Dashboard 에 묻습니다. 해석 실패는 LLMError.
+    video_collage=True 면 동영상 3개 장면 콜라주임을 프롬프트에 한 줄 안내합니다.
     has_person: 모델이 사람이 보인다고 답했거나, 저장 태그·설명에 사람이 보이는 경우 참."""
-    prompt = build_prompt(hints, comment, previous, want_location)
+    prompt = build_prompt(hints, comment, previous, want_location, video_collage=video_collage)
     if model == GEMINI:
         raw, model = _ask_gemini(cfg, jpeg, prompt, ref=ref)
     else:
@@ -1147,8 +1161,9 @@ def photo_ai_info(conn, sha256):
 
 
 def _prepare_analyze_job(conn, cfg, photo_id, src, model, comment=None):
-    """메인 스레드 전용: 사진 한 장 분석에 필요한 DB 정보(sha256·회전·참고 정보)를 읽어 job dict 로 만듭니다."""
-    row = conn.execute(f"SELECT p.sha256, {_ROTATION_SQL} AS rotation FROM photos p WHERE p.id = ?", (photo_id,)).fetchone()
+    """메인 스레드 전용: 사진 한 장 분석에 필요한 DB 정보(sha256·회전·길이·참고 정보)를 읽어 job dict 로 만듭니다."""
+    row = conn.execute(f"SELECT p.sha256, p.duration, p.media_type, {_ROTATION_SQL} AS rotation FROM photos p WHERE p.id = ?",
+                       (photo_id,)).fetchone()
     sha = row["sha256"]
     previous = photo_ai_info(conn, sha) or {}
     if comment is None:
@@ -1157,18 +1172,35 @@ def _prepare_analyze_job(conn, cfg, photo_id, src, model, comment=None):
     want_location = model == GEMINI or bool(comment)
     hints = photo_hints(conn, photo_id, with_gps=want_location) if cfg.get("use_hints", True) else []
     return {"photo_id": photo_id, "sha256": sha, "src": src, "rotation": int(row["rotation"] or 0),
+            "duration": row["duration"], "media_type": row["media_type"],
             "previous": previous, "comment": comment, "want_location": want_location, "hints": hints}
 
 
 def _analyze_job_remote(cfg, model, job):
     """워커 스레드: Pi 이미지 준비(리사이즈)와 원격 LLM 요청만 합니다. SQLite·파일 기록은 건드리지 않습니다."""
     max_side = int(cfg["gemini_max_side" if model == GEMINI else "max_side"])
+    is_video = Path(job["src"]).suffix.lower() in pix.VIDEO_EXTENSIONS or job.get("media_type") == "video"
+    duration = job.get("duration")
+    if is_video and not duration:
+        duration = pix.video_duration(job["src"])
+    collage = False
     try:
-        jpeg = prepare_image(job["src"], max_side, job["rotation"])
+        if is_video:
+            jpeg = prepare_image(job["src"], max_side, job["rotation"], duration=duration)
+            try:
+                collage = bool(duration and float(duration) > pix.VIDEO_COLLAGE_MIN_DURATION)
+            except (TypeError, ValueError):
+                collage = False
+        else:
+            jpeg = prepare_image(job["src"], max_side, job["rotation"])
     except Exception as exc:
         raise ImagePrepareError(f"이미지를 읽지 못했습니다: {type(exc).__name__}: {exc}")
-    result = analyze_bytes(cfg, model, jpeg, job["hints"], job["comment"], job["previous"],
-                           job["want_location"], ref=f"photo:{job['photo_id']}")
+    if collage:
+        result = analyze_bytes(cfg, model, jpeg, job["hints"], job["comment"], job["previous"],
+                               job["want_location"], ref=f"photo:{job['photo_id']}", video_collage=True)
+    else:
+        result = analyze_bytes(cfg, model, jpeg, job["hints"], job["comment"], job["previous"],
+                               job["want_location"], ref=f"photo:{job['photo_id']}")
     result.update(hints=job["hints"], comment=job["comment"])
     return result
 

@@ -1534,9 +1534,17 @@
     .photo-share-result { margin-top: 10px; font-size: 13px; }
     /* ✂️ 동영상 자르기 패널 (관리자) */
     .video-trim { position: fixed; inset: 0; background: rgba(15,23,42,0.66); z-index: 1350; display: flex; align-items: center; justify-content: center; padding: 12px; box-sizing: border-box; }
-    .video-trim-body { position: relative; background: var(--bg-surface); color: var(--text); border-radius: 12px; width: min(480px, 100%); max-height: calc(100dvh - 24px); overflow: auto; padding: 18px 18px 16px; font-size: 14px; box-shadow: 0 18px 50px rgba(0,0,0,0.35); }
+    .video-trim-body { position: relative; background: var(--bg-surface); color: var(--text); border-radius: 12px; width: min(760px, 100%); max-height: calc(100dvh - 24px); overflow: auto; padding: 18px 18px 16px; font-size: 14px; box-shadow: 0 18px 50px rgba(0,0,0,0.35); }
     .video-trim-body h3 { margin: 0 32px 4px 0; font-size: 17px; }
     .video-trim-hint { margin: 0 0 12px; color: var(--text-muted); font-size: 12.5px; line-height: 1.45; }
+    .video-trim-preview { margin: 0 0 4px; }
+    .video-trim-preview video { display: block; width: 100%; max-height: 46dvh; background: #000; border-radius: 8px; }
+    .video-trim-timeline { position: relative; height: 26px; margin-top: 8px; border-radius: 6px; background: var(--border); cursor: pointer; overflow: hidden; touch-action: manipulation; }
+    .video-trim-sel { position: absolute; top: 0; bottom: 0; left: 0; width: 100%; background: var(--accent); opacity: 0.35; border-left: 2px solid var(--accent); border-right: 2px solid var(--accent); pointer-events: none; box-sizing: border-box; }
+    .video-trim-playhead { position: absolute; top: 0; bottom: 0; left: 0; width: 2px; margin-left: -1px; background: var(--danger); pointer-events: none; box-shadow: 0 0 0 1px rgba(255,255,255,0.55); }
+    .video-trim-timebar { display: flex; justify-content: space-between; margin-top: 4px; font-size: 12px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+    .video-trim-preview-note { margin: 6px 0 0; min-height: 1.1em; font-size: 12px; color: var(--text-muted); line-height: 1.4; }
+    .video-trim-preview-note.error { color: var(--danger); }
     .video-trim-range { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
     .video-trim-range label { display: flex; align-items: center; gap: 6px; font-weight: 600; flex: 1 1 auto; min-width: 0; }
     .video-trim-range input[type=text] { width: 5.6em; padding: 7px 8px; border: 1px solid var(--border-strong); border-radius: 8px; font: inherit; font-variant-numeric: tabular-nums; background: var(--bg-surface); color: var(--text); }
@@ -4189,17 +4197,26 @@
       <div class="video-trim-body">
         <button type="button" class="photo-viewer-close" onclick="closeVideoTrim()" aria-label="닫기" title="닫기 (Esc)">✕</button>
         <h3 id="videoTrimTitle">✂️ 영상 자르기</h3>
-        <p class="video-trim-hint">잘라낼 구간을 고르면 실제로 파일을 잘라 용량을 줄입니다.</p>
+        <p class="video-trim-hint">잘라낼 구간을 고르면 실제로 파일을 잘라 용량을 줄입니다. 아래 영상과 타임라인에서 구간을 확인하며 고르세요.</p>
+        <div class="video-trim-preview">
+          <video id="videoTrimVideo" controls playsinline preload="metadata"></video>
+          <div class="video-trim-timeline" id="videoTrimTimeline" onclick="seekVideoTrimTimeline(event)" title="클릭한 위치로 이동" aria-label="선택 구간 타임라인">
+            <div class="video-trim-sel" id="videoTrimSel"></div>
+            <div class="video-trim-playhead" id="videoTrimPlayhead"></div>
+          </div>
+          <div class="video-trim-timebar"><span>재생 위치 <b id="videoTrimCurText">0:00.0</b></span><span>전체 <b id="videoTrimDurText">0:00.0</b></span></div>
+          <p class="video-trim-preview-note" id="videoTrimPreviewNote"></p>
+        </div>
         <div class="video-trim-range">
           <label>시작 <input type="text" id="videoTrimStartText" inputmode="decimal" autocomplete="off" placeholder="0:00.0" oninput="onVideoTrimTextInput('start')" aria-label="시작 시각 (분:초 또는 초)"></label>
           <button type="button" onclick="setVideoTrimFromCurrent('start')" title="지금 재생 위치를 시작 시각으로">현재 위치 → 시작</button>
         </div>
-        <input type="range" id="videoTrimStartRange" min="0" max="1" step="0.1" oninput="onVideoTrimRangeInput('start')" aria-label="시작 시각 슬라이더">
+        <input type="range" id="videoTrimStartRange" min="0" max="1" step="0.1" oninput="onVideoTrimRangeInput('start')" onchange="onVideoTrimRangeInput('start')" aria-label="시작 시각 슬라이더">
         <div class="video-trim-range">
           <label>끝 <input type="text" id="videoTrimEndText" inputmode="decimal" autocomplete="off" placeholder="0:00.0" oninput="onVideoTrimTextInput('end')" aria-label="끝 시각 (분:초 또는 초)"></label>
           <button type="button" onclick="setVideoTrimFromCurrent('end')" title="지금 재생 위치를 끝 시각으로">현재 위치 → 끝</button>
         </div>
-        <input type="range" id="videoTrimEndRange" min="0" max="1" step="0.1" oninput="onVideoTrimRangeInput('end')" aria-label="끝 시각 슬라이더">
+        <input type="range" id="videoTrimEndRange" min="0" max="1" step="0.1" oninput="onVideoTrimRangeInput('end')" onchange="onVideoTrimRangeInput('end')" aria-label="끝 시각 슬라이더">
         <div class="video-trim-summary" id="videoTrimSummary"></div>
         <fieldset class="video-trim-opts"><legend>방식</legend>
           <label><input type="radio" name="videoTrimMode" value="copy" checked> 고속 무손실 (기본)</label>
@@ -21316,7 +21333,7 @@
   /*{% if is_admin_user %}*/  // (관리자 전용 — ✂️ 동영상 실제 자르기. 일반 사용자 HTML 에는 내려가지 않습니다)
   // 동영상 뷰어의 ✂️ 버튼 → 구간(시작/끝 · 현재 위치)을 골라 실제로 파일을 잘라 용량을 줄입니다.
   // 고속 무손실(copy, 기본) · 정확한 재인코딩(reencode), 원본 교체(휴지통 보관, 기본) · 새 파일로 저장.
-  const videoTrimState = { id: null, duration: 0, size: 0, busy: false };
+  const videoTrimState = { id: null, duration: 0, size: 0, busy: false, loadToken: 0 };
 
   // "1:23.4" · "0:05" · "83.4" · "1:02:03" 같은 입력을 초로 바꿉니다 (모르는 형식은 NaN)
   function parseVideoTrimTime(text) {
@@ -21362,6 +21379,7 @@
       box.textContent = r.error;
       box.classList.add('bad');
       if (btn && !videoTrimState.busy) btn.disabled = true;
+      updateVideoTrimTimeline();
       return;
     }
     box.classList.remove('bad');
@@ -21371,6 +21389,41 @@
     const after = Math.max(0, videoTrimState.size * ratio);
     box.innerHTML = `잘릴 길이 <b>${formatVideoTrimTime(len)}</b> · 예상 용량 <b>${videoTrimSizeText(after)}</b> (절감 약 ${videoTrimSizeText(videoTrimState.size - after)})`;
     if (btn && !videoTrimState.busy) btn.disabled = false;
+    updateVideoTrimTimeline();
+  }
+
+  function updateVideoTrimTimeline() {
+    const sel = document.getElementById('videoTrimSel');
+    const head = document.getElementById('videoTrimPlayhead');
+    const dur = Number(videoTrimState.duration) || 0;
+    const tv = document.getElementById('videoTrimVideo');
+    const cur = (tv && isFinite(tv.currentTime)) ? Number(tv.currentTime) : 0;
+    if (sel && dur > 0) {
+      const r = videoTrimRange();
+      if (!r.error) {
+        const a = Math.max(0, Math.min(100, (r.start / dur) * 100));
+        const b = Math.max(0, Math.min(100, (r.end / dur) * 100));
+        sel.style.left = a + '%';
+        sel.style.width = Math.max(0, b - a) + '%';
+      }
+    }
+    if (head && dur > 0) head.style.left = Math.max(0, Math.min(100, (cur / dur) * 100)) + '%';
+    const curText = document.getElementById('videoTrimCurText');
+    if (curText) curText.textContent = formatVideoTrimTime(Math.min(Math.max(cur, 0), dur));
+    const durText = document.getElementById('videoTrimDurText');
+    if (durText) durText.textContent = formatVideoTrimTime(dur);
+  }
+
+  function seekVideoTrimTimeline(ev) {
+    const tv = document.getElementById('videoTrimVideo');
+    const bar = document.getElementById('videoTrimTimeline');
+    const dur = Number(videoTrimState.duration) || 0;
+    if (!tv || !bar || !(dur > 0) || !(tv.currentSrc || tv.getAttribute('src'))) return;
+    const rect = bar.getBoundingClientRect();
+    if (!rect.width) return;
+    const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+    try { tv.currentTime = Math.max(0, Math.min(dur - 0.05, ratio * dur)); } catch (e) {}
+    updateVideoTrimTimeline();
   }
 
   function syncVideoTrimRange(which) {
@@ -21382,10 +21435,59 @@
     updateVideoTrimSummary();
   }
 
-  function openVideoTrim(id) {
+  // 브라우저가 못 여는 동영상이면 라즈베리파이의 H.264 변환본(/video/compat)을 기다려 미리보기에 붙입니다
+  async function loadVideoTrimCompat(d, sens, tv, token) {
+    const base = `/api/photos/${d.id}/video/compat`;
+    const note = document.getElementById('videoTrimPreviewNote');
+    for (;;) {
+      if (videoTrimState.loadToken !== token || document.getElementById('videoTrimModal').style.display === 'none') return;
+      let s;
+      try { s = await readApiJson(await fetch(`${base}/status?x=1${sens}`)); } catch (e) { s = { state: 'error', error: e.message }; }
+      if (videoTrimState.loadToken !== token) return;
+      if (s.ready) { tv.src = `${base}?x=1${sens}`; return; }
+      if (s.state === 'error') {
+        if (note) { note.textContent = `미리보기를 준비하지 못했습니다: ${escapeHtml(s.error || '알 수 없는 오류')} (자르기는 그대로 할 수 있어요)`; note.classList.add('error'); }
+        return;
+      }
+      const pct = Math.round((s.progress || 0) * 100);
+      if (note) note.textContent = s.state === 'queued' ? '미리보기 변환을 기다리는 중…' : `미리보기용으로 변환하는 중… ${pct}%`;
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  }
+
+  // 모달 안 미리보기 <video> 에 뷰어와 같은 스트리밍 URL(Range 206)을 연결합니다 (재생 불가 형식은 compat)
+  function loadVideoTrimPreview(d, tv, token) {
+    const note = document.getElementById('videoTrimPreviewNote');
+    if (note) { note.textContent = ''; note.classList.remove('error'); }
+    const sens = photoSensitiveOn() ? '&show_sensitive=1' : '';
+    const url = `/api/photos/${d.id}/video?x=1${sens}${d.sha256 ? `&s=${encodeURIComponent(String(d.sha256).slice(0, 16))}` : ''}`;
+    tv.onloadedmetadata = () => {
+      if (videoTrimState.loadToken !== token) return;
+      const dur = Number(tv.duration);
+      if (isFinite(dur) && dur > 0 && Math.abs(dur - videoTrimState.duration) > 0.05) {
+        const oldMax = videoTrimState.duration;
+        videoTrimState.duration = dur;
+        ['videoTrimStartRange', 'videoTrimEndRange'].forEach((rid) => { const el = document.getElementById(rid); if (el) el.max = String(dur); });
+        const endText = document.getElementById('videoTrimEndText');
+        if (endText && Math.abs(parseVideoTrimTime(endText.value) - oldMax) < 0.15) endText.value = formatVideoTrimTime(dur);
+        updateVideoTrimSummary();
+      }
+      updateVideoTrimTimeline();
+    };
+    tv.ontimeupdate = updateVideoTrimTimeline;
+    const playable = ['mp4', 'mov', 'm4v', 'webm'].includes((d.format || '').toLowerCase());
+    const codecType = { hevc: 'video/mp4; codecs="hvc1.1.6.L93.B0"', h264: 'video/mp4; codecs="avc1.42E01E"' }[d.video_codec];
+    if (!playable || (codecType && !tv.canPlayType(codecType))) { loadVideoTrimCompat(d, sens, tv, token); return; }
+    tv.onerror = () => { tv.onerror = null; loadVideoTrimCompat(d, sens, tv, token); };
+    tv.src = url;
+  }
+
+  async function openVideoTrim(id) {
     const d = (photoState.viewerDetail && photoState.viewerDetail.id === id) ? photoState.viewerDetail : (photoState.items[id] || null);
     if (!d || d.media_type !== 'video') return;
     const v = document.getElementById('photoViewerVideo');
+    if (v) { try { v.pause(); } catch (e) {} }   // 뒤쪽 뷰어 영상이 소리와 함께 계속 재생되지 않게
+    const tv = document.getElementById('videoTrimVideo');
     let duration = Number(d.duration || 0);
     if (!(duration > 0) && v && isFinite(v.duration)) duration = Number(v.duration);
     if (!(duration > 0)) { showPhotoToast('영상 길이를 알 수 없어 자를 수 없습니다.'); return; }
@@ -21393,6 +21495,7 @@
     videoTrimState.duration = duration;
     videoTrimState.size = Number(d.size_bytes || 0);
     videoTrimState.busy = false;
+    const token = (videoTrimState.loadToken = (videoTrimState.loadToken || 0) + 1);
     document.getElementById('videoTrimStartText').value = formatVideoTrimTime(0);
     document.getElementById('videoTrimEndText').value = formatVideoTrimTime(duration);
     ['videoTrimStartRange', 'videoTrimEndRange'].forEach((rid) => {
@@ -21411,22 +21514,49 @@
     const btn = document.getElementById('videoTrimSubmit');
     btn.textContent = '잘라서 저장';
     btn.disabled = false;
+    if (tv) {
+      try { tv.pause(); } catch (e) {}
+      tv.onloadedmetadata = null;
+      tv.onerror = null;
+      tv.ontimeupdate = null;
+      tv.removeAttribute('src');
+      tv.load();
+      tv.poster = photoImgUrl(id, 'l', 0);
+    }
     const modal = document.getElementById('videoTrimModal');
     if (modal) modal.style.display = 'flex';
     updateVideoTrimSummary();
+    if (tv) loadVideoTrimPreview(d, tv, token);
   }
 
   function closeVideoTrim() {
     if (videoTrimState.busy) return;
     const modal = document.getElementById('videoTrimModal');
     if (modal) modal.style.display = 'none';
+    videoTrimState.loadToken = (videoTrimState.loadToken || 0) + 1;
+    const tv = document.getElementById('videoTrimVideo');
+    if (tv) {
+      try { tv.pause(); } catch (e) {}
+      tv.onloadedmetadata = null;
+      tv.onerror = null;
+      tv.ontimeupdate = null;
+      tv.removeAttribute('src');
+      tv.load();
+      tv.removeAttribute('poster');
+    }
+    const note = document.getElementById('videoTrimPreviewNote');
+    if (note) { note.textContent = ''; note.classList.remove('error'); }
   }
 
   function setVideoTrimFromCurrent(which) {
-    const v = document.getElementById('photoViewerVideo');
+    const tv = document.getElementById('videoTrimVideo');
+    const pv = document.getElementById('photoViewerVideo');
+    const tvReady = tv && (tv.currentSrc || tv.getAttribute('src')) && (tv.readyState >= 1 || tv.currentTime > 0);
+    const v = tvReady ? tv : (pv || tv);
     if (!v) return;
     const t = Math.min(Math.max(Number(v.currentTime) || 0, 0), videoTrimState.duration);
     document.getElementById(which === 'start' ? 'videoTrimStartText' : 'videoTrimEndText').value = formatVideoTrimTime(t);
+    if (tv && tv !== v) { try { tv.currentTime = t; } catch (e) {} }
     syncVideoTrimRange(which);
   }
 
@@ -21439,6 +21569,12 @@
     const textId = which === 'start' ? 'videoTrimStartText' : 'videoTrimEndText';
     const val = Number(document.getElementById(rangeId).value);
     document.getElementById(textId).value = formatVideoTrimTime(val);
+    const tv = document.getElementById('videoTrimVideo');
+    if (tv && isFinite(val) && (tv.currentSrc || tv.getAttribute('src'))) {
+      const dur = Number(videoTrimState.duration) || 0;
+      const t = which === 'end' ? Math.max(0, val - 0.05) : Math.min(val, Math.max(0, dur - 0.05));
+      try { tv.currentTime = t; } catch (e) {}
+    }
     updateVideoTrimSummary();
   }
 
@@ -21480,7 +21616,7 @@
       closeVideoTrim();
       const saved = Number(data.saved_bytes || 0);
       const savedText = saved >= 0 ? `절감 ${(saved / 1e6).toFixed(1)}MB` : `증가 ${(Math.abs(saved) / 1e6).toFixed(1)}MB`;
-      showPhotoToast(`✂️ ${videoTrimSizeText(data.old_size)} → ${videoTrimSizeText(data.new_size)} (${savedText})`, 4200);
+      showPhotoToast(`✂️ ${videoTrimSizeText(data.old_size)} → ${videoTrimSizeText(data.new_size)} (${savedText})${data.subtitle_reset ? ' · 음성 자막은 잘린 영상 기준으로 다시 인식이 필요해요' : ''}`, data.subtitle_reset ? 5200 : 4200);
       await refreshAfterVideoTrim(data);
     } catch (e) {
       videoTrimState.busy = false;

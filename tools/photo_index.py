@@ -69,6 +69,7 @@ import contextlib
 import hashlib
 import io
 import json
+import math
 import os
 import posixpath
 import re
@@ -3132,14 +3133,21 @@ def _ffprobe_available():
     return bool(shutil.which("ffprobe"))
 
 
-def video_frame(path, max_side):
-    """동영상의 대표 장면 하나(PIL 이미지). 앞쪽 1초(짧으면 맨 앞) 장면을 ffmpeg 로 뽑습니다. 회전은 ffmpeg 가 반영."""
+def video_frame(path, max_side, seek="1"):
+    """동영상의 장면 하나(PIL 이미지). seek(기본: 앞쪽 1초, 짧으면 맨 앞) 지점의 장면을 ffmpeg 로 뽑습니다. 회전은 ffmpeg 가 반영."""
     from PIL import Image
     import io as _io
     scale = f"scale='if(gt(iw,ih),min({max_side},iw),-2)':'if(gt(iw,ih),-2,min({max_side},ih))'"
-    for seek in ("1", "0"):
+    try:
+        first = f"{max(0.0, float(seek)):.3f}"
+    except (TypeError, ValueError):
+        first = "1.000"
+    candidates = [first]
+    if first not in ("0.000", "-0.000"):
+        candidates.append("0.000")   # 요청한 시각에서 못 뽑으면 맨 앞 장면으로 폴백
+    for pos in candidates:
         try:
-            out = subprocess.run(["ffmpeg", "-v", "error", "-ss", seek, "-i", str(path), "-frames:v", "1", "-vf", scale,
+            out = subprocess.run(["ffmpeg", "-v", "error", "-ss", pos, "-i", str(path), "-frames:v", "1", "-vf", scale,
                                   "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "3", "-"],
                                  capture_output=True, timeout=120)
         except (OSError, subprocess.SubprocessError):
@@ -3149,6 +3157,81 @@ def video_frame(path, max_side):
             img.load()
             return img
     raise RuntimeError("동영상 장면을 뽑지 못했습니다")
+
+
+VIDEO_COLLAGE_POINTS = (0.2, 0.5, 0.8)   # 동영상 AI 분석 콜라주 장면 위치 (초반 20% · 중반 50% · 후반 80%)
+VIDEO_COLLAGE_MIN_DURATION = 3.0          # 이보다 긴 영상만 3장 콜라주를 만듭니다
+
+
+def video_duration(path):
+    """ffprobe 로 동영상 길이(초)를 확인합니다. 못 읽으면 None."""
+    info = ffprobe(str(path))
+    if not info:
+        return None
+    video = next((s for s in (info.get("streams") or []) if s.get("codec_type") == "video"), None)
+    cands = [(info.get("format") or {}).get("duration")]
+    if video is not None:
+        cands.append(video.get("duration"))
+    for cand in cands:
+        try:
+            val = float(cand)
+        except (TypeError, ValueError):
+            continue
+        if val > 0 and math.isfinite(val):
+            return val
+    return None
+
+
+def video_collage(path, max_side, duration=None):
+    """동영상 AI 분석용 대표 이미지(PIL 이미지).
+    길이가 3초보다 길면 초반(20%)·중반(50%)·후반(80%) 3개 장면을 뽑아 콜라주 1장으로 합칩니다
+    (가로 영상은 가로 3분할, 세로 영상은 세로 3분할). 짧은 영상(<=3초)이거나 길이를 모르면
+    기존처럼 1초 지점(짧으면 맨 앞) 장면 1장을 돌려줍니다. 콜라주를 못 만들면 단일 장면으로 폴백합니다."""
+    from PIL import Image
+    dur = None
+    if duration is not None:
+        try:
+            dur = float(duration)
+        except (TypeError, ValueError):
+            dur = None
+    if dur is None or not math.isfinite(dur) or dur <= 0:
+        dur = video_duration(path)
+    if not dur or dur <= VIDEO_COLLAGE_MIN_DURATION:
+        return video_frame(path, max_side)
+    frames = []
+    try:
+        for point in VIDEO_COLLAGE_POINTS:
+            frames.append(video_frame(path, max_side, seek=f"{dur * point:.3f}"))
+        if len(frames) != 3:
+            raise RuntimeError("콜라주 장면이 부족합니다")
+        panel_side = max(1, int(max_side) // 3)
+        if frames[0].width >= frames[0].height:   # 가로 영상 → 가로 3분할
+            panels = []
+            for fr in frames:
+                w = panel_side
+                h = max(1, round(fr.height * w / fr.width))
+                panels.append(fr.convert("RGB").resize((w, h), Image.LANCZOS))
+            canvas = Image.new("RGB", (panel_side * 3, max(p.height for p in panels)), (0, 0, 0))
+            for i, panel in enumerate(panels):
+                canvas.paste(panel, (i * panel_side, 0))
+            return canvas
+        panels = []                                            # 세로 영상 → 세로 3분할
+        for fr in frames:
+            h = panel_side
+            w = max(1, round(fr.width * h / fr.height))
+            panels.append(fr.convert("RGB").resize((w, h), Image.LANCZOS))
+        canvas = Image.new("RGB", (max(p.width for p in panels), panel_side * 3), (0, 0, 0))
+        for i, panel in enumerate(panels):
+            canvas.paste(panel, (0, i * panel_side))
+        return canvas
+    except Exception:
+        return video_frame(path, max_side)   # 콜라주 실패 시 단일 장면으로 안전하게 폴백
+    finally:
+        for fr in frames:
+            try:
+                fr.close()
+            except Exception:
+                pass
 
 
 PHOTO_COLUMNS = [
