@@ -664,6 +664,11 @@ def _filters(ignore_year=False, conn=None, cfg=None, ignore_month=False):
     if a.get("type") in ("image", "video"):
         where.append("COALESCE(p.media_type, 'image') = ?")
         params.append(a["type"])
+    # 🎬 동영상 탭 방향 필터: 세로(height > width) · 가로(width > height). 크기를 모르는 사진은 어느 쪽도 아닙니다
+    if a.get("orientation") == "portrait":
+        where.append("p.height > p.width")
+    elif a.get("orientation") == "landscape":
+        where.append("p.width > p.height")
     if a.get("liked") == "1":
         where.append(LIKED_SQL)
     if a.get("disliked") == "1":
@@ -859,6 +864,9 @@ def _photo_summaries(conn, rows, admin, weights=None, cfg=None):
             "low_priority": bool(row["low_priority"]),
             "media_type": row["media_type"],
             "duration": row["duration"],
+            # 🎬 동영상 탭: 자막 유무(원문은 목록에 싣지 않습니다) · 코덱(브라우저 호환 변환 판단용)
+            "has_subtitle": bool(_row_get(row, "has_subtitle") or 0),
+            "video_codec": _row_get(row, "video_codec"),
             # 🎞 움직이는 GIF 미리보기: 목록 화면이 정지 썸네일 대신 원본 GIF(/animation)로 바꿔 보여 줄지 판단합니다
             "format": _row_get(row, "format"),
             "is_animated": bool(_row_get(row, "is_animated") or 0),
@@ -886,7 +894,8 @@ def _photo_summary(conn, row, admin, cfg=None):
 
 SUMMARY_SELECT = f"""
     SELECT p.id, p.sha256, p.taken_at, p.width, p.height, p.camera_model, p.size_bytes, p.sharpness,
-           COALESCE(p.media_type, 'image') AS media_type, p.duration, p.format,
+           COALESCE(p.media_type, 'image') AS media_type, p.duration, p.format, p.video_codec,
+           CASE WHEN p.subtitle IS NOT NULL AND TRIM(p.subtitle, char(32, 9, 10, 13)) != '' THEN 1 ELSE 0 END AS has_subtitle,
            COALESCE(p.is_animated, 0) AS is_animated,
            (SELECT COUNT(*) FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0) AS file_count,
            {SENSITIVE_SQL} AS sensitive, {HIDDEN_SQL} AS hidden, {ROTATION_SQL} AS rotation, {LIKED_SQL} AS liked,
@@ -1002,9 +1011,14 @@ def api_photo_facets():
     if conn is None:
         return jsonify({"available": False})
     try:
-        key = (str(cfg.get("db_path")), _visibility_clause(), _data_stamp(conn, cfg.get("db_path")))
+        # 🎬 동영상 탭은 type=video 로 연도·태그 선택지를 동영상만으로 좁혀 받습니다 (없으면 전체 그대로)
+        media_type = request.args.get("type")
+        if media_type not in ("image", "video"):
+            media_type = None
+        key = (str(cfg.get("db_path")), _visibility_clause(), _data_stamp(conn, cfg.get("db_path")), media_type)
+        compute = (lambda: _facets_heavy(conn, media_type)) if media_type else (lambda: _facets_heavy(conn))
         heavy = _cached_or_compute(_facets_cache, _facets_lock, _facets_inflight, key,
-                                   FACETS_TTL, FACETS_KEEP, lambda: _facets_heavy(conn))
+                                   FACETS_TTL, FACETS_KEEP, compute)
         scan = pix.scan_job()
         # 진행 상태(스캔·변환·AI 분석)는 메모리만 보면 되므로 항상 새로 담습니다
         return jsonify({
@@ -1114,26 +1128,33 @@ def _recommend_score(click_count, liked, view_count, tags, tag_weights, global_c
     return score
 
 
-def _facets_heavy(conn):
+def _facets_heavy(conn, media_type=None):
     """필터 선택지·요약 숫자 (전체 표를 훑는 부분이라 캐시합니다).
-    상관 EXISTS 대신 photo_flags 커버링 인덱스를 LEFT JOIN 으로 붙여 같은 결과를 적은 비용으로 셉니다."""
+    상관 EXISTS 대신 photo_flags 커버링 인덱스를 LEFT JOIN 으로 붙여 같은 결과를 적은 비용으로 셉니다.
+    media_type 을 주면(image/video) 그 종류만으로 좁혀 셉니다 (🎬 동영상 탭 선택지)."""
     vis = _vis_join_clause("fl")
     live = "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"
+    type_sql, type_params = "", []
+    if media_type in ("image", "video"):
+        type_sql = " AND COALESCE(p.media_type, 'image') = ?"
+        type_params = [media_type]
     # photo_flags 와 1:1(sha256 PK) 조인이라 사진·파일 행 수는 그대로입니다
-    base = f"FROM photos p LEFT JOIN photo_flags fl ON fl.sha256 = p.sha256 WHERE {vis} AND {live}"
+    base = f"FROM photos p LEFT JOIN photo_flags fl ON fl.sha256 = p.sha256 WHERE {vis} AND {live}{type_sql}"
     years = [dict(r) for r in conn.execute(
-        f"SELECT COALESCE(substr(p.taken_at, 1, 4), 'none') AS value, COUNT(*) AS count {base} GROUP BY 1 ORDER BY 1 DESC")]
+        f"SELECT COALESCE(substr(p.taken_at, 1, 4), 'none') AS value, COUNT(*) AS count {base} GROUP BY 1 ORDER BY 1 DESC",
+        type_params)]
     cameras = [dict(r) for r in conn.execute(
-        f"SELECT COALESCE(p.camera_model, 'none') AS value, COUNT(*) AS count {base} GROUP BY 1 ORDER BY 2 DESC LIMIT 50")]
+        f"SELECT COALESCE(p.camera_model, 'none') AS value, COUNT(*) AS count {base} GROUP BY 1 ORDER BY 2 DESC LIMIT 50",
+        type_params)]
     media = [dict(r) for r in conn.execute(
         f"""SELECT m.id AS value, m.name AS label, COUNT(DISTINCT p.id) AS count
             FROM photos p JOIN photo_files f ON f.photo_id = p.id AND f.missing = 0 JOIN media m ON m.id = f.media_id
             LEFT JOIN photo_flags fl ON fl.sha256 = p.sha256
-            WHERE {vis} GROUP BY m.id ORDER BY m.name""")]
+            WHERE {vis}{type_sql} GROUP BY m.id ORDER BY m.name""", type_params)]
     folders = {}
     for r in conn.execute(
             f"""SELECT f.rel_path FROM photos p JOIN photo_files f ON f.photo_id = p.id AND f.missing = 0
-                LEFT JOIN photo_flags fl ON fl.sha256 = p.sha256 WHERE {vis}"""):
+                LEFT JOIN photo_flags fl ON fl.sha256 = p.sha256 WHERE {vis}{type_sql}""", type_params):
         parts = r["rel_path"].split("/")[:-1]
         for depth in (1, 2):
             if len(parts) >= depth:
@@ -1141,7 +1162,8 @@ def _facets_heavy(conn):
                 folders[key] = folders.get(key, 0) + 1
     dup = conn.execute(
         f"""SELECT COUNT(*) FROM (SELECT p.id FROM photos p JOIN photo_files f ON f.photo_id = p.id AND f.missing = 0
-            LEFT JOIN photo_flags fl ON fl.sha256 = p.sha256 WHERE {vis} GROUP BY p.id HAVING COUNT(*) > 1)""").fetchone()[0]
+            LEFT JOIN photo_flags fl ON fl.sha256 = p.sha256 WHERE {vis}{type_sql} GROUP BY p.id HAVING COUNT(*) > 1)""",
+        type_params).fetchone()[0]
     # 전체·좋아요·비추천·동영상·AI 분석 수는 같은 범위라 한 번의 집계로 함께 셉니다
     counts = conn.execute(
         f"""SELECT COUNT(*) AS total,
@@ -1151,7 +1173,7 @@ def _facets_heavy(conn):
                    SUM(CASE WHEN EXISTS (SELECT 1 FROM photo_ai ai WHERE ai.sha256 = p.sha256 AND ai.caption IS NOT NULL)
                             THEN 1 ELSE 0 END) AS ai_analyzed,
                    SUM(CASE WHEN {DAMAGED_PHOTO_SQL} THEN 1 ELSE 0 END) AS error_count
-            {base}""").fetchone()
+            {base}""", type_params).fetchone()
     return {
         "total": counts["total"] or 0,
         "duplicates": dup,
@@ -1171,7 +1193,8 @@ def _facets_heavy(conn):
         "tags": [dict(r) for r in conn.execute(
             f"""SELECT t.tag AS value, COUNT(*) AS count FROM photo_tags t JOIN photos p ON p.sha256 = t.sha256
                 LEFT JOIN photo_flags fl ON fl.sha256 = t.sha256
-                WHERE {vis} AND {live} GROUP BY t.tag ORDER BY count DESC, t.tag LIMIT 200""")],
+                WHERE {vis} AND {live}{type_sql} GROUP BY t.tag ORDER BY count DESC, t.tag LIMIT 200""",
+            type_params)],
     }
 
 
@@ -1391,6 +1414,9 @@ def api_photos():
             "uploaded_desc": UPLOADED_SQL,
             # 무작위 순서에서도 우선순위 낮춤 사진은 일반 사진 뒤로 밀립니다 (섞기는 그 안에서).
             "random": f"{LOW_PRIORITY_SQL} ASC, {_random_order_sql(seed)}",
+            # 🎬 동영상 길이순 — 길이를 모르는(NULL) 동영상은 어느 쪽이든 맨 뒤, 같으면 id 로 순서를 고정
+            "duration_desc": "p.duration IS NULL, p.duration DESC, p.id DESC",
+            "duration_asc": "p.duration IS NULL, p.duration ASC, p.id ASC",
         }.get(sort, UPLOADED_SQL)
         if q_text:
             # 검색(q=...)에서는 매번 몇 초씩 걸리는 COUNT(*) 전수 스캔을 하지 않습니다.

@@ -44,10 +44,17 @@ class DashboardUiCleanupTest(unittest.TestCase):
         self.assertIn(".primary-tab.active", TEMPLATE)
 
     def test_settings_icon_sits_compact_at_right_on_desktop_and_mobile(self):
-        self.assertIn("grid-template-columns: repeat(5, minmax(0, 1fr)) auto;", TEMPLATE)
+        # 🎬 동영상 탭이 더해지고 관리자는 메일 탭까지 있어도 한 줄에서 찌그러지지 않게
+        # 고정 5열 그리드 대신 유동 flex 로 나눕니다 (탭은 같은 폭으로 늘어나고 설정은 오른쪽 끝 컴팩트)
+        tabs = TEMPLATE[TEMPLATE.index(".primary-tabs {"):TEMPLATE.index("}", TEMPLATE.index(".primary-tabs {"))]
+        self.assertIn("display: flex;", tabs)
+        self.assertNotIn("grid-template-columns: repeat(5, minmax(0, 1fr)) auto;", TEMPLATE)
+        tab = TEMPLATE[TEMPLATE.index(".primary-tab {"):TEMPLATE.index("}", TEMPLATE.index(".primary-tab {"))]
+        self.assertIn("flex: 1 1 0;", tab)
         self.assertIn(".primary-tab-settings {", TEMPLATE)
         desktop = TEMPLATE[TEMPLATE.index(".primary-tab-settings {"):TEMPLATE.index("}", TEMPLATE.index(".primary-tab-settings {"))]
         self.assertIn("justify-self: end;", desktop)
+        self.assertIn("flex: 0 0 auto;", desktop)
         self.assertIn("min-width: 44px;", desktop)
         mobile = TEMPLATE[TEMPLATE.index("@media (max-width: 768px)"):TEMPLATE.index("@media (max-width: 360px)")]
         self.assertIn(".primary-tab-settings { margin-left: auto;", mobile)

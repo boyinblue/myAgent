@@ -1,0 +1,247 @@
+/* =========================================================
+   🎬 동영상 탭 (static/videos.js)
+   - 일반 플레이어(추천안 A): 왼쪽 메인 플레이어 + 정보, 오른쪽 다음 동영상 큐
+   - 쇼츠(확장안 C): 세로 9:16 카드 스와이프 (터치·휠·키보드·우측 버튼)
+   색·라운드는 theme.css 토큰을 씁니다.
+   ========================================================= */
+
+.video-panel { padding: 4px 30px 40px; }
+.video-panel [hidden] { display: none !important; }
+
+.video-toolbar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  margin-bottom: 12px;
+}
+
+/* 보기 모드 전환: 📺 일반 플레이어 | 📱 쇼츠 */
+.video-mode-switch {
+  display: inline-flex; gap: 3px; padding: 3px;
+  background: var(--bg-subtle); border: 1px solid var(--border); border-radius: 999px;
+}
+.video-mode-btn {
+  border: 0; background: transparent; color: var(--text-muted);
+  padding: 6px 14px; border-radius: 999px; font-size: 13px; font-weight: 700;
+  cursor: pointer; white-space: nowrap;
+}
+.video-mode-btn:hover { color: var(--text); }
+.video-mode-btn.active { background: var(--accent-solid); color: #fff; }
+
+.video-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.video-filters input, .video-filters select, .video-filters button {
+  font: inherit; font-size: 12.5px; padding: 6px 9px; border-radius: 8px;
+  border: 1px solid var(--border-strong); background: var(--bg-surface); color: var(--text);
+}
+.video-filters button { cursor: pointer; font-weight: 600; }
+.video-filters button:hover { background: var(--bg-subtle); }
+.video-filters .video-q { min-width: 180px; flex: 1 1 180px; max-width: 280px; }
+.video-admin-toggle.active {
+  background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border);
+}
+
+/* ---------------- 📺 일반 플레이어 ---------------- */
+.video-player-view {
+  display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 16px; align-items: start;
+}
+.video-stage-col { min-width: 0; }
+
+.video-stage {
+  position: relative; display: flex; align-items: center; justify-content: center;
+  background: #000; border-radius: 14px; overflow: hidden; min-height: 240px;
+}
+.video-stage video#videoMain {
+  display: block; width: 100%; max-height: 78vh; background: #000;
+  border-radius: 14px;
+}
+/* 세로 영상은 9:16 비율로 가운데에 (양옆은 검은 여백) */
+.video-stage.portrait video#videoMain {
+  width: auto; max-width: min(100%, calc(78vh * 9 / 16)); height: 78vh; max-height: 78vh;
+  aspect-ratio: 9 / 16; object-fit: contain; margin: 0 auto;
+}
+.video-stage-empty {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  color: #cbd5e1; font-size: 14px; text-align: center; padding: 20px;
+}
+.video-resume {
+  position: absolute; left: 12px; top: 12px; z-index: 5;
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  background: rgba(15, 23, 42, 0.82); color: #fff; font-size: 12.5px;
+  padding: 6px 10px; border-radius: 10px;
+}
+.video-resume button {
+  font: inherit; font-size: 12px; font-weight: 700; padding: 4px 10px; border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.35); background: rgba(255, 255, 255, 0.12); color: #fff; cursor: pointer;
+}
+.video-resume button:hover { background: rgba(255, 255, 255, 0.24); }
+.video-overlay {
+  position: absolute; inset: 0; z-index: 4; display: flex; align-items: center; justify-content: center;
+  background: rgba(0, 0, 0, 0.32); pointer-events: none;
+}
+.video-overlay-btn {
+  pointer-events: auto; font: inherit; font-size: 15px; font-weight: 700;
+  padding: 12px 22px; border-radius: 999px; border: 0; cursor: pointer;
+  background: var(--accent-solid); color: #fff; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+}
+.video-note {
+  position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 6;
+  max-width: calc(100% - 24px); background: rgba(15, 23, 42, 0.86); color: #fff;
+  font-size: 12.5px; padding: 6px 12px; border-radius: 999px; text-align: center;
+}
+
+.video-info {
+  margin-top: 10px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 14px;
+  background: var(--bg-surface);
+}
+.video-info-head { display: flex; flex-direction: column; gap: 4px; }
+.video-info h3 { margin: 0; font-size: 17px; line-height: 1.35; word-break: break-word; }
+.video-info-meta { display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px; color: var(--text-muted); }
+.video-chip {
+  display: inline-flex; align-items: center; gap: 3px; padding: 1px 8px;
+  border-radius: 999px; background: var(--bg-subtle); border: 1px solid var(--border); white-space: nowrap;
+}
+.video-chip.cc { color: var(--accent); border-color: var(--accent-border); background: var(--accent-soft); }
+.video-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; }
+.video-controls button, .video-controls select, .video-controls a.video-action {
+  font: inherit; font-size: 12.5px; font-weight: 600; padding: 6px 10px; border-radius: 8px;
+  border: 1px solid var(--border-strong); background: var(--bg-surface); color: var(--text);
+  cursor: pointer; text-decoration: none; white-space: nowrap;
+}
+.video-controls button:hover, .video-controls a.video-action:hover { background: var(--bg-subtle); }
+.video-controls button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
+.video-desc { margin: 10px 0 0; font-size: 13px; line-height: 1.6; color: var(--text); white-space: pre-wrap; word-break: break-word; }
+.video-desc:empty { display: none; }
+.video-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+.video-tags:empty { display: none; }
+.video-tag {
+  font-size: 11.5px; padding: 2px 8px; border-radius: 999px;
+  background: var(--bg-subtle); border: 1px solid var(--border); color: var(--text-muted);
+}
+
+.video-queue-col {
+  background: var(--bg-surface); border: 1px solid var(--border); border-radius: 14px;
+  padding: 10px; position: sticky; top: 12px; min-width: 0;
+}
+.video-queue-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+  font-size: 13px; margin-bottom: 8px; color: var(--text);
+}
+.video-queue-head span { font-size: 11.5px; color: var(--text-muted); font-weight: 500; }
+.video-queue { display: flex; flex-direction: column; gap: 5px; max-height: calc(100vh - 230px); overflow-y: auto; overscroll-behavior: contain; }
+.video-queue-item {
+  display: flex; gap: 8px; align-items: flex-start; text-align: left; width: 100%;
+  border: 1px solid transparent; background: transparent; border-radius: 10px; padding: 6px;
+  color: inherit; font: inherit; cursor: pointer;
+}
+.video-queue-item:hover { background: var(--bg-subtle); }
+.video-queue-item.current { background: var(--accent-soft); border-color: var(--accent-border); }
+.video-queue-item.unavailable { opacity: 0.45; cursor: not-allowed; }
+.video-queue-thumb {
+  position: relative; flex: 0 0 112px; aspect-ratio: 16 / 9; background: #000;
+  border-radius: 8px; overflow: hidden;
+}
+.video-queue-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.video-queue-dur {
+  position: absolute; right: 4px; bottom: 4px; background: rgba(0, 0, 0, 0.74); color: #fff;
+  font-size: 10.5px; line-height: 1.5; padding: 0 4px; border-radius: 4px;
+}
+.video-queue-cc {
+  position: absolute; left: 4px; bottom: 4px; background: rgba(0, 0, 0, 0.74); color: #fff;
+  font-size: 10px; line-height: 1.5; padding: 0 4px; border-radius: 4px; font-weight: 700;
+}
+.video-queue-text { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.video-queue-text strong {
+  font-size: 12.5px; font-weight: 600; line-height: 1.4; word-break: break-word;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.video-queue-sub { font-size: 11px; color: var(--text-muted); }
+.video-queue-more { display: flex; justify-content: center; margin-top: 8px; }
+.video-queue-more button {
+  font: inherit; font-size: 12.5px; font-weight: 600; padding: 6px 14px; border-radius: 999px;
+  border: 1px solid var(--border-strong); background: var(--bg-surface); color: var(--text); cursor: pointer;
+}
+
+/* ---------------- 📱 쇼츠 (세로 스와이프) ---------------- */
+.video-shorts-stage {
+  position: relative; display: flex; justify-content: center;
+  height: calc(100dvh - 250px); min-height: 420px; max-height: 920px;
+  background: #05070c; border-radius: 16px; overflow: hidden;
+  overscroll-behavior: contain;
+}
+.video-shorts-track {
+  position: relative; height: 100%; aspect-ratio: 9 / 16; max-width: 100%; background: #000;
+  transition: transform 0.28s ease; will-change: transform;
+  touch-action: none; overflow: hidden;
+}
+.video-shorts-slide {
+  position: absolute; left: 0; width: 100%; height: 100%; overflow: hidden;
+  background: #000; cursor: pointer; user-select: none; -webkit-user-select: none;
+}
+.video-shorts-poster { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
+.video-shorts-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: transparent; }
+.video-shorts-overlay {
+  position: absolute; left: 0; right: 0; bottom: 0; z-index: 2;
+  display: flex; flex-direction: column; gap: 3px;
+  padding: 48px 14px 14px; pointer-events: none; color: #fff;
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.78), rgba(0, 0, 0, 0));
+}
+.video-shorts-title { font-size: 15px; font-weight: 700; line-height: 1.35; word-break: break-word; text-shadow: 0 1px 4px rgba(0, 0, 0, 0.7); }
+.video-shorts-meta { font-size: 12px; opacity: 0.9; }
+.video-shorts-tags {
+  font-size: 12px; color: #93c5fd; line-height: 1.45; word-break: break-word;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.video-shorts-tags:empty { display: none; }
+.video-shorts-tap {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 3;
+  width: 72px; height: 72px; border-radius: 50%; border: 0; cursor: pointer;
+  background: rgba(15, 23, 42, 0.62); color: #fff; font-size: 26px; line-height: 1;
+  display: flex; align-items: center; justify-content: center;
+}
+.video-shorts-slide.is-playing .video-shorts-tap { display: none; }
+.video-shorts-note {
+  position: absolute; left: 10px; right: 10px; top: 12px; z-index: 4;
+  background: rgba(0, 0, 0, 0.72); color: #fff; font-size: 12px; line-height: 1.5;
+  padding: 6px 10px; border-radius: 10px; text-align: center;
+}
+.video-shorts-controls {
+  position: absolute; right: 10px; top: 50%; transform: translateY(-50%); z-index: 6;
+  display: flex; flex-direction: column; gap: 8px; align-items: flex-end;
+}
+.video-shorts-btn {
+  font: inherit; font-size: 12px; font-weight: 700; padding: 8px 11px; border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.28); background: rgba(15, 23, 42, 0.62); color: #fff;
+  cursor: pointer; white-space: nowrap; backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+}
+.video-shorts-btn:hover { background: rgba(15, 23, 42, 0.82); }
+.video-shorts-btn[aria-pressed="true"] { background: var(--accent-solid); border-color: transparent; }
+.video-shorts-empty {
+  position: absolute; inset: 0; z-index: 7; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 12px; padding: 24px;
+  color: #e5e7eb; font-size: 13.5px; text-align: center; background: #05070c;
+}
+.video-shorts-empty button {
+  font: inherit; font-size: 12.5px; font-weight: 700; padding: 7px 14px; border-radius: 999px;
+  border: 0; background: var(--accent-solid); color: #fff; cursor: pointer;
+}
+
+/* ---------------- 좁은 화면 ---------------- */
+@media (max-width: 1000px) {
+  .video-player-view { grid-template-columns: minmax(0, 1fr); }
+  .video-queue-col { position: static; }
+  .video-queue { max-height: 420px; }
+  .video-stage.portrait video#videoMain { height: 60vh; max-height: 60vh; max-width: min(100%, calc(60vh * 9 / 16)); }
+  .video-shorts-stage { height: calc(100dvh - 210px); min-height: 360px; border-radius: 12px; }
+  .video-shorts-btn { font-size: 11px; padding: 7px 9px; }
+  .video-shorts-controls { right: 4px; gap: 6px; }
+}
+
+@media (max-width: 768px) {
+  .video-panel { padding: 4px 12px 28px; }
+  .video-filters input, .video-filters select, .video-filters button { font-size: 16px; padding: 7px 8px; }
+  .video-filters .video-q { max-width: none; }
+  .video-shorts-stage { height: calc(100dvh - 230px); }
+  .video-shorts-controls {
+    top: auto; bottom: 8px; right: 8px; transform: none; flex-direction: row; flex-wrap: wrap;
+    justify-content: flex-end; max-width: calc(100% - 16px); gap: 5px;
+  }
+  .video-shorts-overlay { padding-bottom: 56px; }
+}
