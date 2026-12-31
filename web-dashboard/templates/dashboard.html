@@ -7495,6 +7495,7 @@
   }
 
   function switchView(mode) {
+    const prevView = currentView;
     currentView = mode;
     const isCalendar = mode === 'calendar';
 
@@ -7510,8 +7511,17 @@
 
     if (isCalendar) {
       loadCalendar();
-    } else if (!keywordState.loaded) {
-      loadKeywords();
+    } else {
+      // 달력 → 리스트로 실제 전환할 때: 달력에서 남은 날짜 선택(selectedDate)을 비우고
+      // 전체 기간 리스트를 다시 불러옵니다. 처음 시작의 switchView('list') 는 호출부가
+      // loadPosts(1)을 따로 부르므로 prevView 로 걸러 중복 요청하지 않습니다.
+      if (prevView === 'calendar') {
+        selectedDate = '';
+        loadPosts(1);
+      }
+      if (!keywordState.loaded) {
+        loadKeywords();
+      }
     }
   }
 
@@ -7529,9 +7539,10 @@
       : '🙈 숨김 글 보기';
     hiddenBtn.classList.toggle('active', hiddenPostsMode);
     if (currentView !== 'list') {
-      switchView('list');
+      switchView('list');   // 달력 → 리스트 전환 시 selectedDate 정리와 loadPosts(1)까지 함께 합니다
+    } else {
+      loadPosts(1);
     }
-    loadPosts(1);
   }
 
   function resetFilters() {
@@ -7773,6 +7784,7 @@
           search: search,
           platform: platform
         });
+        if (hiddenPostsMode) params.set('show_hidden', '1');   // 🙈 숨김 토글 ON 이면 숨긴 글도 포함
         const resp = await fetch(`/api/calendar?${params}`);
         const data = await readApiJson(resp);
         if (data.error) throw new Error(data.error);
@@ -7786,6 +7798,7 @@
           search: search,
           platform: platform
         });
+        if (hiddenPostsMode) params.set('show_hidden', '1');   // 🙈 숨김 토글 ON 이면 숨긴 글도 포함
         const resp = await fetch(`/api/calendar/week?${params}`);
         const data = await readApiJson(resp);
         if (data.error) throw new Error(data.error);
@@ -9561,8 +9574,15 @@
   }
 
   function searchPosts() {
+    const q = document.getElementById('searchInput').value.trim();
     if (currentView === 'calendar') {
-      loadCalendar();
+      if (!q) {
+        loadCalendar();
+        return;
+      }
+      // 달력 보기에서도 검색어가 있으면 전체 기간 리스트 보기로 전환해 검색 결과를 보여 줍니다
+      // (switchView('list') 가 selectedDate 를 비우고 loadPosts(1)을 부릅니다)
+      switchView('list');
       return;
     }
     loadPosts(1);

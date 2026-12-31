@@ -1801,6 +1801,18 @@ def _build_search_platform_where(search, platform):
     return where_clauses, params
 
 
+def _post_hidden_filter_clause(search, show_hidden=False):
+    """글 목록·달력의 숨김 필터 조건 (검색어가 없을 때만 숨긴 글을 거릅니다).
+
+    - 검색어가 있으면 숨긴 글도 결과에 포함합니다 (숨김 때문에 찾는 글이 안 보이지 않게).
+    - 검색어가 없으면 관리자가 show_hidden=1 로 요청했을 때만 포함하고, 그 외에는 제외합니다.
+    - None 이면 조건을 붙이지 않습니다 (숨김 포함).
+    """
+    if search or (show_hidden and is_admin()):
+        return None
+    return "(is_hidden IS NULL OR is_hidden = 0)"
+
+
 def _build_calendar_day_map(rows):
     """날짜별 count / titles(최대 3개)로 재구성"""
     days = {}
@@ -2450,9 +2462,12 @@ def api_posts():
 
         where_clauses, params = _build_search_platform_where(search, platform)
         where_clauses.append("title IS NOT NULL AND title NOT IN ('', 'untitled', '제목 없음')")
-        where_clauses.append(
-            "(is_hidden = 1)" if hidden_only else "(is_hidden IS NULL OR is_hidden = 0)"
-        )
+        if not search:
+            # 검색 중에는 숨긴 글도 결과에 포함합니다 (숨김 글을 찾아 다시 표시할 수 있게).
+            # 검색어가 없을 때만 숨김 토글(hidden_only)을 그대로 따릅니다.
+            where_clauses.append(
+                "(is_hidden = 1)" if hidden_only else "(is_hidden IS NULL OR is_hidden = 0)"
+            )
 
         if published_on:
             where_clauses.append(f"{DATE_EXPR} = date(?)")
@@ -2495,6 +2510,7 @@ def api_calendar():
     month = int(request.args.get('month', now.month))
     search = request.args.get('search', '').strip()
     platform = request.args.get('platform', '').strip()
+    show_hidden = request.args.get('show_hidden', '0') == '1'
 
     if month < 1 or month > 12:
         return jsonify({'error': 'Invalid month'}), 400
@@ -2516,6 +2532,9 @@ def api_calendar():
         where_clauses.insert(0, f"{DATE_EXPR} >= date(?)")
         where_clauses.insert(1, f"{DATE_EXPR} < date(?)")
         where_clauses.append("title IS NOT NULL AND title NOT IN ('', 'untitled', '제목 없음')")
+        hidden_clause = _post_hidden_filter_clause(search, show_hidden)
+        if hidden_clause:
+            where_clauses.append(hidden_clause)
         params = [month_start, next_month_start] + params
         where_sql = ' AND '.join(where_clauses)
 
@@ -2551,6 +2570,7 @@ def api_calendar_week():
 
     search = request.args.get('search', '').strip()
     platform = request.args.get('platform', '').strip()
+    show_hidden = request.args.get('show_hidden', '0') == '1'
     reference_date_str = request.args.get('date', '').strip()
 
     if reference_date_str:
@@ -2573,6 +2593,9 @@ def api_calendar_week():
         where_clauses.insert(0, f"{DATE_EXPR} >= date(?)")
         where_clauses.insert(1, f"{DATE_EXPR} <= date(?)")
         where_clauses.append("title IS NOT NULL AND title NOT IN ('', 'untitled', '제목 없음')")
+        hidden_clause = _post_hidden_filter_clause(search, show_hidden)
+        if hidden_clause:
+            where_clauses.append(hidden_clause)
         params = [week_start.isoformat(), week_end.isoformat()] + params
         where_sql = ' AND '.join(where_clauses)
 
