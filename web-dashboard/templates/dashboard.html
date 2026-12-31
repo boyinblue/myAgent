@@ -1109,6 +1109,10 @@
     #tab-day .day-btn.day-btn-primary { background: var(--accent-solid); border-color: var(--accent); color: #fff; }
     #tab-day .day-btn.day-btn-primary:hover { background: var(--accent-solid); border-color: var(--accent); color: #fff; }
     #tab-day .day-btn.day-btn-icon { width: 30px; padding: 0; font-size: 16px; }
+    /* 모바일 그날보기 헤더의 '선택' 토글: 휴대폰 폭에서만 보입니다 (데스크톱은 클릭·Shift·방향키로 선택) */
+    #tab-day .day-btn.day-pick-toggle { display: none; }
+    #tab-day .day-btn.day-pick-toggle.on { background: var(--accent-solid); border-color: var(--accent); color: #fff; }
+    #tab-day .day-btn.day-pick-toggle.on:hover { background: var(--accent-solid); border-color: var(--accent); }
     /* 날짜 제목 자체가 날짜 변경 라벨입니다: 날짜가 화면에 한 번만 보이고, 그 위에 실제 date 입력칸을 투명하게 겹쳐 둡니다.
        iOS Safari 는 JS 로 숨긴 date 입력칸의 showPicker()/click() 을 막으므로, 손가락 탭이 입력칸에 직접 닿아
        네이티브 날짜 선택기가 바로 열리게 합니다 (데스크톱에서는 dayPickerTap() 이 showPicker() 로 달력 팝업을 엽니다). */
@@ -3332,6 +3336,8 @@
       .day-header h2 { font-size: 17px; white-space: nowrap; }
       .day-header button { padding: 5px 8px; font-size: 12px; }
       #tab-day .day-header .day-btn { height: 30px; padding: 0 7px; font-size: 11.5px; }
+      /* 모바일 그날보기: 사진 헤더의 '선택' 토글을 보여 주고 사진을 눌러 여러 장 고를 수 있게 합니다 */
+      #tab-day .day-btn.day-pick-toggle { display: inline-flex; }
       .day-picker { margin: 0 2px; }
       .day-title-btn { padding: 2px 3px; }
       .day-hidden-bar { font-size: 12px; gap: 4px; padding: 6px 8px; }
@@ -3793,6 +3799,7 @@
         <h3>📷 그날의 사진 <span class="count" id="dayPhotoCount"></span>
           <span class="day-photo-head-actions">
             <select id="dayPhotoSort" class="day-photo-sort" onchange="onDayPhotoSortChange(this.value)" title="그날 사진 정렬" aria-label="그날 사진 정렬"><option value="taken_asc">촬영순</option><option value="name_asc">파일명순</option><option value="name_desc">파일명 역순</option></select>
+            <button type="button" class="day-btn day-pick-toggle" id="dayPhotoPickBtn" onclick="togglePhotoPickMode()" title="여러 장 선택 모드" aria-label="여러 장 선택 모드" aria-pressed="false">선택</button>
             <button type="button" class="day-photo-select-all day-btn" id="dayPhotoSelectAllBtn" onclick="toggleDayPhotosSelection()" title="이 날 사진 전체 선택/해제" aria-pressed="false">전체</button>
             {% if is_admin_user %}<button type="button" class="day-sensitive-info" id="daySensitiveInfo" onclick="togglePhotoSensitive()" title="민감 사진이 있습니다 — 누르면 함께 봅니다 (관리자)" aria-label="민감 사진 있음 — 누르면 함께 보기" hidden>🔒 민감 <span id="daySensitiveCount">0</span>장</button>{% endif %}
             {% if is_admin_user %}<button type="button" class="photo-lock" id="daySensitiveBtn" onclick="togglePhotoSensitive()" title="민감 사진은 숨겨져 있습니다 — 누르면 함께 봅니다 (관리자)" aria-label="민감 사진 보기" aria-pressed="false">🔒</button>{% endif %}
@@ -4035,6 +4042,7 @@
         <button type="button" onclick="markSelectedPhotos(false)">민감 해제</button>
         <button type="button" onclick="markSelectedHidden(true)" title="숨김 사진으로 지정 (민감 사진과 별개)">🙈 숨김</button>
         <button type="button" onclick="markSelectedHidden(false)" title="숨김 해제">👁 숨김 해제</button>
+        <button type="button" id="photoSelGif" onclick="openGifWizardFromSelection()" title="선택한 사진으로 GIF 만들기" aria-label="선택한 사진으로 GIF 만들기">🎞 GIF</button>
         <button type="button" id="photoSelEnhance" onclick="bulkEnhanceSelected()" title="고른 사진에 ✨ 자동 보정을 차례로 실행합니다 (관리자 · 동영상·움직이는 GIF 제외 · 보정본은 서버 캐시에 저장)">✨ 자동 보정</button>
         <button type="button" class="danger" onclick="bulkDeleteSelected()" title="휴지통으로 옮깁니다 (Delete)">🗑 삭제</button>
         <button type="button" class="danger" onclick="bulkDeletePermanently()" title="휴지통을 거치지 않고 바로 완전히 지웁니다. 되돌릴 수 없습니다 (Shift+Delete)">⛔ 완전 삭제</button>
@@ -12136,6 +12144,15 @@
       btn.title = active ? '선택 모드 끄기' : '여러 장 선택 모드';
       btn.setAttribute('aria-label', active ? '선택 모드 끄기' : '여러 장 선택 모드');
     }
+    // 모바일 그날보기 헤더의 '선택' 토글도 같은 상태(문구·aria-pressed·.on)로 맞춥니다
+    const dayBtn = document.getElementById('dayPhotoPickBtn');
+    if (dayBtn) {
+      dayBtn.classList.toggle('on', active);
+      dayBtn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      dayBtn.textContent = active ? '취소' : '선택';
+      dayBtn.title = active ? '선택 모드 끄기' : '여러 장 선택 모드';
+      dayBtn.setAttribute('aria-label', active ? '선택 모드 끄기' : '여러 장 선택 모드');
+    }
   }
 
   function togglePhotoPickMode() {
@@ -12259,7 +12276,7 @@
     if (!onPhotos && !onDay) return null;
     const viewer = document.getElementById('photoViewer');
     if (viewer && viewer.style.display !== 'none') return null;   // 상세보기 안에서는 뷰어의 키 동작을 따릅니다
-    const modalOpen = ['facePreviewModal', 'faceGroupModal', 'photoShare', 'historyModal', 'crawlModal', 'adminLoginModal', 'vocModal', 'similarCompare']
+    const modalOpen = ['burstWizardModal', 'facePreviewModal', 'faceGroupModal', 'photoShare', 'historyModal', 'crawlModal', 'adminLoginModal', 'vocModal', 'similarCompare']
       .some((id) => { const el = document.getElementById(id); return el && el.style.display !== 'none'; });
     if (modalOpen) return null;
     const active = document.activeElement;
@@ -12306,6 +12323,8 @@
       return;
     }
     /*{% if is_admin_user %}*/if (shown('videoTrimModal')) { if (ev.key === 'Escape') { ev.preventDefault(); closeVideoTrim(); } return; }/*{% endif %}*/
+    // 🎞 GIF 마법사가 열려 있으면 Esc 는 마법사만 닫고, Delete·방향키는 뒤 선택 사진에 닿지 않게 합니다
+    if (shown('burstWizardModal')) { if (ev.key === 'Escape') { ev.preventDefault(); closeBurstWizard(); } return; }
     if (!shown('photoViewer') && onTrashKeydown(ev)) return;
     if (shown('photoViewer')) {
       // ✂️🔲 편집 모드: 화살표·Delete·Enter 는 막고 Esc 는 편집 취소만 합니다
@@ -12424,6 +12443,26 @@
     if (!it || !(Number(it.is_animated) > 0)) return false;
     const fmt = String(it.format || '').toUpperCase();
     return fmt === 'GIF' || fmt === 'WEBP' || fmt === 'PNG';
+  }
+
+  // 하단 선택 막대의 '🎞 GIF' — 고른 사진 중 GIF 재료(이미지이고 움직이는 GIF·WEBP·PNG 가 아닌 것)가 2장 이상이면
+  // 우클릭 메뉴와 같은 기존 4단계 GIF 마법사(openBurstWizardForPhotos)를 엽니다.
+  // 동영상·움직이는 GIF 는 빼고 안내하며, 고른 첫 이미지를 대표로 넘깁니다 (마법사가 촬영 시각 순으로 정렬하고 대표도 바꿀 수 있음).
+  function openGifWizardFromSelection() {
+    if (!photoState.admin) return;
+    const ids = [...photoState.selected];
+    if (!ids.length) { showPhotoToast('GIF 로 만들 사진을 먼저 골라 주세요.'); return; }
+    const videoCount = ids.filter((pid) => photoIsVideoItem(pid)).length;
+    const animatedCount = ids.filter((pid) => !photoIsVideoItem(pid) && photoIsAnimatedImageItem(pid)).length;
+    const imageIds = ids.filter((pid) => !photoIsVideoItem(pid) && !photoIsAnimatedImageItem(pid));
+    if (imageIds.length < 2) {
+      const excludedNote = [videoCount ? `동영상 ${videoCount}장` : '', animatedCount ? `움직이는 GIF ${animatedCount}장` : '']
+        .filter(Boolean).join('·');
+      showPhotoToast(excludedNote ? `GIF 는 사진을 두 장 이상 골라야 합니다 (${excludedNote} 제외)` : 'GIF 는 사진을 두 장 이상 골라야 합니다');
+      return;
+    }
+    const keepId = imageIds[0];
+    openBurstWizardForPhotos(imageIds, keepId, videoCount, animatedCount);
   }
 
   // 고르지 않은 사진에서 누르면 그 사진만 고르고, 고른 사진에서 누르면 고른 사진 모두에 적용합니다
@@ -12586,6 +12625,17 @@
     if (selAdmin) selAdmin.style.display = photoState.admin ? 'contents' : 'none';
     const selExport = document.getElementById('photoSelExport');
     if (selExport) selExport.style.display = photoShareFilesSupported() ? '' : 'none';
+    // 🎞 GIF: 관리자이고 GIF 재료(동영상·움직이는 GIF 제외)가 2장 이상일 때만 활성화
+    const selGif = document.getElementById('photoSelGif');
+    if (selGif) {
+      const gifCount = [...photoState.selected].filter((pid) => !photoIsVideoItem(pid) && !photoIsAnimatedImageItem(pid)).length;
+      const canGif = !!photoState.admin && gifCount >= 2;
+      selGif.disabled = !canGif;
+      selGif.setAttribute('aria-disabled', canGif ? 'false' : 'true');
+      selGif.title = canGif ? `선택한 사진으로 GIF 만들기 (${gifCount}장)`
+        : (gifCount === 1 ? 'GIF 는 사진을 두 장 이상 골라야 만들 수 있습니다'
+          : 'GIF 로 만들 사진(동영상·움직이는 GIF 제외) 2장 이상을 골라 주세요');
+    }
     updateDayPhotoSelectAllBtn();
     if (typeof updateDocsTrashBar === 'function') updateDocsTrashBar();
   }
