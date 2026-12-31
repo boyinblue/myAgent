@@ -270,9 +270,11 @@ def _medium_connected():
         data = [_usage(m, i) for i, m in enumerate(cfg["media"])]
         _medium["ok"] = any(s["connected"] for s in data)
         # 표시 순서: data1(사진 매체) → data2(Videos) → backup1(Backup) → backup2(Backup2) → MyPassport → Toshiba 3TB
+        # data2 가 사진 매체(media)로 등록돼 있으면 같은 경로의 Videos 카드는 겹치므로 건너뜁니다
+        media_paths = {_clean_mount_path(m.get("path")) for m in cfg["media"] if isinstance(m, dict)} - {""}
         storage = list(data)
         for item in (_extra_usage("Videos"), _backup_usage(cfg.get("backup")), _extra_usage("Backup2")):
-            if item:
+            if item and not (item.get("role") == "videos" and _clean_mount_path(item.get("path")) in media_paths):
                 storage.append(item)
         second = disks.load_backup2_config()
         if second["path"]:   # 2차 백업 디스크는 설정했을 때만 보여 줍니다

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""사진 디스크(data1)를 Backup 디스크(backup1)로 매일 복사하고(rsync), MyPassport 에는 data1 과 data2/키즈노트를
-한 트리로 통합 백업하며(동영상 심볼릭 링크는 허용 폴더 안의 유효한 파일만 따라가 실제 파일로 복사), data2 의
-Videos·키즈노트를 backup2 SD카드로 1:1 미러합니다.
+"""사진 디스크(data1)를 Backup 디스크(backup1)로 매일 복사하고(rsync), MyPassport 에는 data1 과 data2/키즈노트
+(= data2/Pictures/<YY년도>/<YYYYMM>)를 한 트리로 통합 백업하며(동영상 심볼릭 링크는 허용 폴더 안의 유효한 파일만
+따라가 실제 파일로 복사), data2 의 Pictures(키즈노트)·Videos 를 backup2 SD카드로 1:1 미러합니다.
 
 원본·대상은 config.json photo_index 의 media[0]·backup·backup2·videos·backup_sd 이며 path 와 fs_uuid 가 맞는
 디스크로 마운트되어 있을 때만 실행합니다 (빈 폴더를 원본으로 삼거나 SD카드 루트에 쓰지 않음).
@@ -48,8 +48,9 @@ RESERVE = 5 * 1024 ** 3        # 복사 뒤에도 남겨 둘 공간 (최소 5 Gi
 STAMP_FORMAT = "%Y%m%d-%H%M%S"
 STAMP_RE = re.compile(r"^(\d{8}-\d{6})(?:-([A-Za-z0-9_]+))?$")
 EXCLUDES = ["/lost+found/", f"/{DELETED_DIR}/", "/Pictures/.incoming/", "/iPhone/.incoming/"]   # .incoming: 받는 중인 조각
-KIDSNOTE_DIR = "키즈노트"
-KIDSNOTE_SUBDIRS = ("키즈노트", "키즈노트_선우")
+KIDSNOTE_DIR = "키즈노트"            # 백업 대상 쪽 폴더 이름 (MyPassport/myAgent_backup/키즈노트 · backup2/Pictures)
+KIDSNOTE_SRC = "Pictures"           # data2 원본 쪽: data2/Pictures/<YY년도>/<YYYYMM>/ (2026-12-31 키즈노트 연·월 통합)
+KIDSNOTE_SUBDIRS = ("20년도", "21년도", "22년도", "23년도", "24년도", "25년도", "26년도")
 KIDSNOTE_MIN_FILES = 25_000
 KIDSNOTE_MIN_BYTES = 50_000_000_000
 VIDEOS_DIR = "Videos"
@@ -159,7 +160,7 @@ def _linked_roots(data2):
 
 def load_second():
     """2차(MyPassport) 통합 백업에 필요한 원본·대상. 설정하지 않았으면 None. 꺼져 있는 2차 디스크는 켭니다.
-    data1(+허용 링크 추적) + data2/키즈노트 → MyPassport/myAgent_backup/."""
+    data1(+허용 링크 추적) + data2/Pictures(키즈노트) → MyPassport/myAgent_backup/."""
     cfg = _photo_index_cfg()
     media = cfg.get("media") or []
     if not media:
@@ -181,7 +182,7 @@ def load_second():
         raise BackupError(f"2차 백업 디스크 {dst_cfg['label']}({dst_cfg['path']})가 연결되어 있지 않습니다")
     backup1 = disks.load_backup_config()
     data2 = Path(videos["path"])
-    return {"data1": Path(data1["path"]), "data2": data2, "kidsnote": data2 / KIDSNOTE_DIR,
+    return {"data1": Path(data1["path"]), "data2": data2, "kidsnote": data2 / KIDSNOTE_SRC,
             "dst": Path(dst_cfg["path"], SECOND_DIR),
             "backup1": Path(backup1["path"]) if backup1.get("path") else None,
             "allowed_roots": _linked_roots(data2)}
@@ -533,7 +534,7 @@ def _second_jobs(plan, force):
 
 
 def run_second(force=False):
-    """data1(+동영상 심링크 추적) + data2/키즈노트 → MyPassport/myAgent_backup/ 통합 백업.
+    """data1(+동영상 심링크 추적) + data2/Pictures(키즈노트) → MyPassport/myAgent_backup/ 통합 백업.
     두 원본 중 하나가 실패해도 다른 하나는 시도하고, 공용 .backup_deleted 에 -data1 / -kidsnote 로 보관합니다."""
     if not disks.load_backup2_config()["path"]:
         return
@@ -581,7 +582,7 @@ def run_second(force=False):
 
 
 def run_backup_sd(force=False):
-    """data2(Videos·키즈노트) → backup2 1:1 미러."""
+    """data2(Videos·Pictures(키즈노트)) → backup2 1:1 미러."""
     if not disks.load_backup_sd_config()["path"]:
         return
     if disk_detach.active():
@@ -598,7 +599,7 @@ def run_backup_sd(force=False):
             return
         src, dst = loaded
         require_tree(src / VIDEOS_DIR, VIDEOS_DIR, VIDEOS_MIN_FILES, VIDEOS_MIN_BYTES)
-        require_kidsnote(src / KIDSNOTE_DIR)
+        require_kidsnote(src / KIDSNOTE_SRC)
         dst.mkdir(parents=True, exist_ok=True)
         done = backup(src, dst, force=force, base_excludes=BACKUP_SD_EXCLUDES, stamp_suffix="backup2")
         finished = now_text()
@@ -646,7 +647,7 @@ def dry_run_all():
     if sd:
         src2, dst2 = sd
         require_tree(src2 / VIDEOS_DIR, VIDEOS_DIR, VIDEOS_MIN_FILES, VIDEOS_MIN_BYTES)
-        require_kidsnote(src2 / KIDSNOTE_DIR)
+        require_kidsnote(src2 / KIDSNOTE_SRC)
         backup(src2, dst2, dry_run=True, base_excludes=BACKUP_SD_EXCLUDES, stamp_suffix="backup2")
 
 
