@@ -402,7 +402,8 @@ CREATE TABLE IF NOT EXISTS photo_ai (
     analyzed_at TEXT,
     hints TEXT,                         -- 함께 보낸 참고 정보 (폴더·파일 이름, 사람이 쓴 설명 등)
     comment TEXT,                       -- 다시 분석시킬 때 사용자가 준 의견
-    location TEXT                       -- 모델이 알려 준 촬영 위치 (지명). EXIF GPS 는 photos 에 따로 있음
+    location TEXT,                      -- 모델이 알려 준 촬영 위치 (지명). EXIF GPS 는 photos 에 따로 있음
+    locked INTEGER NOT NULL DEFAULT 0   -- 1 = 사람이 수동 교정한 행 — AI 재분석(todo·save_result)이 덮어쓰지 않습니다
 );
 
 -- 사진 키워드 레이블. source: ai(LLM 분석) | user(사람이 붙임) | system(자동 판정)
@@ -664,6 +665,7 @@ PHOTO_HISTORY_LABELS = {
     "sensitive_changed": ("민감 설정", "🔒"),
     "hidden_changed": ("숨김 설정", "🙈"),
     "ai_analyzed": ("AI 분석", "🤖"),
+    "ai_corrected": ("AI 설명·태그 수동 교정", "✏️"),
     "face_scanned": ("얼굴 인식", "👥"),
     "face_labeled": ("인물 이름 지정", "🪪"),
     "face_excluded": ("인물 제외", "🚫"),
@@ -867,6 +869,9 @@ def migrate(conn):
     for col in ("hints", "comment", "location"):
         if ai_cols and col not in ai_cols:
             conn.execute(f"ALTER TABLE photo_ai ADD COLUMN {col} TEXT")
+    # 🔒 수동 교정 잠금 — 1 이면 photo_ai.todo() 와 save_result() 가 그 행을 건드리지 않습니다.
+    if ai_cols and "locked" not in ai_cols:
+        conn.execute("ALTER TABLE photo_ai ADD COLUMN locked INTEGER NOT NULL DEFAULT 0")
     # 자동 처리 기록·하루 요약·민감 해제 추천 제외·자동 해제 복구 제외·인물 라벨링(people·photo_faces)·
     # Gemini 사용 기록(gemini_usage_log)·OpenCV 코드 검출 캐시는 새 테이블이라 SCHEMA 의 IF NOT EXISTS 로 이미 만들어집니다.
     # 예전 SCHEMA 로 만들어진 DB 를 만나도 여기서 한 번 더 확인합니다 (기존 DB 도 손대지 않고 그대로 쓰게).

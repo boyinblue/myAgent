@@ -2578,6 +2578,10 @@ def api_photo_analyze(photo_id):
         row = _get_visible_photo(conn, photo_id, allow_sensitive=True)
         if row is None:
             return jsonify({"error": "not found"}), 404
+        # 🔒 수동 교정으로 잠긴 사진(photo_ai.locked = 1)은 AI 재분석으로 덮어쓰지 않습니다
+        if conn.execute("SELECT 1 FROM photo_ai WHERE sha256 = ? AND COALESCE(locked, 0) = 1",
+                        (row["sha256"],)).fetchone() is not None:
+            return jsonify({"error": "locked", "message": "수동 교정으로 잠긴 사진입니다."}), 409
         if engine == "gemini" and row["sensitive"]:
             return jsonify({"error": "민감 사진은 외부(제미나이)로 보내지 않습니다"}), 403
         src = _source_path(conn, cfg, photo_id)

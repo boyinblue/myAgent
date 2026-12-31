@@ -1050,26 +1050,38 @@ def _save_result_body(conn, sha256, model, result=None, error=None, photo_id=Non
     위치를 묻지 않은 결과(location 키 없음)면 전에 알아낸 위치를 남겨 둡니다.
     AI 가 민감 표시를 새로 붙였으면 자동 처리 기록(photo_auto_log)에도 남깁니다 — 아래 커밋에 함께 들어갑니다.
     민감 표시를 1 → 0 으로 자동으로 푸는 일은 절대 하지 않습니다 (관리자 승인 후에만 해제).
+    🔒 수동 교정으로 잠긴 행(photo_ai.locked = 1)은 덮어쓰지 않습니다 — 설명·AI 태그·나머지 기록 모두 그대로 둡니다.
     photo_id: 기록에 남길 사진 id (없으면 sha256 으로 찾습니다)."""
     now = pix.now_iso()
+    if conn.execute("SELECT 1 FROM photo_ai WHERE sha256 = ? AND COALESCE(locked, 0) = 1",
+                    (sha256,)).fetchone() is not None:
+        # 잠긴 사진 — AI 재분석 결과로 설명·AI 태그를 덮어쓰지 않습니다
+        if conn.in_transaction:
+            conn.commit()
+        return
     if result is None:
         conn.execute(
             """INSERT INTO photo_ai (sha256, model, error, analyzed_at) VALUES (?, ?, ?, ?)
                ON CONFLICT(sha256) DO UPDATE SET model = excluded.model, error = excluded.error,
                    analyzed_at = excluded.analyzed_at
-               WHERE photo_ai.caption IS NULL""",   # 예전에 성공한 결과는 실패로 덮어쓰지 않음
+               WHERE photo_ai.caption IS NULL AND COALESCE(photo_ai.locked, 0) = 0""",   # 성공한 결과·잠긴 행은 실패로 덮어쓰지 않음
             (sha256, model, error[:500], now))
     else:
-        conn.execute(
+        cur = conn.execute(
             """INSERT INTO photo_ai (sha256, model, caption, text_in_image, raw, error, analyzed_at, hints, comment, location)
                VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
                ON CONFLICT(sha256) DO UPDATE SET model = excluded.model, caption = excluded.caption,
                    text_in_image = excluded.text_in_image, raw = excluded.raw, error = NULL,
                    analyzed_at = excluded.analyzed_at, hints = excluded.hints, comment = excluded.comment,
-                   location = CASE WHEN ? THEN excluded.location ELSE photo_ai.location END""",
+                   location = CASE WHEN ? THEN excluded.location ELSE photo_ai.location END
+               WHERE COALESCE(photo_ai.locked, 0) = 0""",
             (sha256, model, result["caption"], result["text"], result["raw"], now,
              "\n".join(result.get("hints") or []) or None, result.get("comment") or None, result.get("location"),
              "location" in result))
+        if cur.rowcount == 0:
+            # 그사이 잠긴 행(WHERE 절에 걸려 갱신 안 됨) — AI 태그 삭제·재삽입과 나머지 기록을 건너뜁니다
+            conn.commit()
+            return
         # 파일 이름·폴더 경로나 이번 AI 결과(설명·사진 속 글자·태그)에 포켓몬고 흔적이 있으면 '포켓몬고' 태그를 붙입니다
         tags = list(result["tags"])
         evidence = pix.pokemon_go_evidence_for_photo(
@@ -1142,7 +1154,7 @@ def _photo_ref(conn, sha256, photo_id=None):
 
 
 def photo_ai_info(conn, sha256):
-    """대시보드 상세용: {"caption", "text", "model", "analyzed_at", "error", "hints", "comment", "location", "tags"} 또는 None."""
+    """대시보드 상세용: {"caption", "text", "model", "analyzed_at", "error", "hints", "comment", "location", "locked", "tags"} 또는 None."""
     row = conn.execute("SELECT * FROM photo_ai WHERE sha256 = ?", (sha256,)).fetchone()
     tags = [r[0] for r in conn.execute("SELECT tag FROM photo_tags WHERE sha256 = ? ORDER BY rowid", (sha256,))]
     if row is None and not tags:
@@ -1156,6 +1168,7 @@ def photo_ai_info(conn, sha256):
         "hints": (row["hints"] if row and "hints" in row.keys() else None),
         "comment": row["comment"] if row else None,
         "location": row["location"] if row else None,
+        "locked": bool(row["locked"]) if row is not None and "locked" in row.keys() else False,
         "tags": tags,
     }
 
@@ -1317,8 +1330,11 @@ def start_background():
 
 
 def todo(conn, cfg, args=None):
-    """분석할 사진 id 목록 (좋아요한 것, 최근 찍은 것부터). 실패한 사진은 하루가 지나면 다시 시도합니다."""
-    where = ["p.error IS NULL", "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"]
+    """분석할 사진 id 목록 (좋아요한 것, 최근 찍은 것부터). 실패한 사진은 하루가 지나면 다시 시도합니다.
+    수동 교정으로 잠긴 사진(photo_ai.locked = 1)은 --redo·--rehint 여도 언제나 빠집니다."""
+    where = ["p.error IS NULL", "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)",
+             # 🔒 수동 교정으로 잠긴 사진은 다시 분석하지 않습니다 (--redo·--rehint 포함)
+             "NOT EXISTS (SELECT 1 FROM photo_ai a WHERE a.sha256 = p.sha256 AND COALESCE(a.locked, 0) = 1)"]
     if getattr(args, "rehint", False):
         # 참고 정보 없이 분석한 사진 중 지금은 참고 정보가 있는 것만 (폴더·파일 이름, 사람이 쓴 설명 등)
         where.append("EXISTS (SELECT 1 FROM photo_ai a WHERE a.sha256 = p.sha256 AND a.caption IS NOT NULL AND a.hints IS NULL)")
@@ -1624,8 +1640,10 @@ def cmd_stats(conn):
 
 
 def cmd_retag(conn, cfg):
-    """저장해 둔 모델 응답(raw)에서 키워드를 지금 규칙(같은 뜻 합치기·흔한 단어 빼기)으로 다시 만듭니다. 모델은 부르지 않습니다."""
-    rows = conn.execute("SELECT sha256, raw FROM photo_ai WHERE caption IS NOT NULL AND raw IS NOT NULL").fetchall()
+    """저장해 둔 모델 응답(raw)에서 키워드를 지금 규칙(같은 뜻 합치기·흔한 단어 빼기)으로 다시 만듭니다. 모델은 부르지 않습니다.
+    수동 교정으로 잠긴 행(photo_ai.locked = 1)의 AI 태그는 건드리지 않습니다."""
+    rows = conn.execute("SELECT sha256, raw FROM photo_ai WHERE caption IS NOT NULL AND raw IS NOT NULL "
+                        "AND COALESCE(locked, 0) = 0").fetchall()
     before = conn.execute("SELECT COUNT(DISTINCT tag) FROM photo_tags WHERE source = 'ai'").fetchone()[0]
     changed = 0
     for r in rows:
