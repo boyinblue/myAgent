@@ -228,14 +228,25 @@ def _auto_cluster_after_scan(faces_found):
         conn.close()
 
 
-def _schedule_background_cluster(faces_found, force=False):
-    """자동 묶기를 배경 스레드로 돌립니다 (스캔은 기다리지 않고 다음 묶음으로). 상태 문구 꼬리를 돌려줍니다."""
+def _schedule_background_cluster(faces_found, force=False, outcome=None):
+    """자동 묶기를 배경 스레드로 돌립니다 (스캔은 기다리지 않고 다음 묶음으로). 상태 문구 꼬리를 돌려줍니다.
+
+    outcome(dict)을 넘기면 이번 호출이 실제로 배경 작업을 시작했는지 돌려 넣습니다:
+    {"scheduled": bool, "reason": "started"|"running"|"cooldown"}.
+    """
+    def _mark(scheduled, reason):
+        if outcome is not None:
+            outcome["scheduled"] = bool(scheduled)
+            outcome["reason"] = reason
+
     now = time.time()
     with _cluster_lock:
         if _cluster_state["running"]:
+            _mark(False, "running")
             return " · 그룹 묶기는 배경에서 진행 중"
         last = float(_cluster_state.get("last_at") or 0.0)
         if not force and last and now - last < AUTO_CLUSTER_INTERVAL_SECONDS:
+            _mark(False, "cooldown")
             return " · 그룹 묶기는 나중에 한꺼번에"
         _cluster_state["running"] = True
 
@@ -254,6 +265,7 @@ def _schedule_background_cluster(faces_found, force=False):
     with _cluster_lock:
         _cluster_state["thread"] = worker
     worker.start()
+    _mark(True, "started")
     return " · 그룹 묶기는 배경에서 진행 중"
 
 
@@ -1027,7 +1039,8 @@ def api_faces_rescan():
     body: {photo_id: int} — 해당 사진을 llm-dashboard /v1/faces/detect 로 다시 검출하고
     - 기존 source='manual'(사람이 이름 붙인 얼굴)과 ignored=1(얼굴 아님으로 무시)은 보존한 채
       미확정(source='auto') 검출을 갱신한 뒤,
-    - 이름 없는 얼굴을 cluster_unassigned_faces 로 다시 묶고,
+    - 이름 없는 얼굴 묶기(cluster_unassigned_faces)는 기다리지 않고 배경 스레드
+      (_schedule_background_cluster)에 맡겨 2~3초 안에 응답하고(cluster_scheduled),
     - 그 사진의 최신 얼굴 박스 목록·인물 태그를 돌려줍니다.
     """
     denied = _require_admin()
@@ -1053,7 +1066,8 @@ def api_faces_rescan():
         ai_cfg = photo_ai.load_ai_config()
         try:
             stats = pf.rescan_photo(conn, cfg, ai_cfg, photo_id,
-                                    timeout=RESCAN_TIMEOUT_SECONDS, log=lambda *a, **k: None)
+                                    timeout=RESCAN_TIMEOUT_SECONDS, log=lambda *a, **k: None,
+                                    run_cluster=False)
         except LookupError as exc:
             return jsonify({"error": str(exc)}), 404
         except FileNotFoundError as exc:
@@ -1089,9 +1103,27 @@ def api_faces_rescan():
                  AND {pf.no_label_sql('pf')}
                ORDER BY pe.name""", (prow["sha256"],))]
         payload["rescan"] = stats
-        payload["message"] = (f"인물 다시 분석 완료 · 얼굴 {stats['faces']}개" +
-                              (f" (자동 일치 {stats['matched']}개)" if stats.get("matched") else "") +
-                              (" · Pi CPU 폴백" if stats.get("engine") == pf.LOCAL_ENGINE else ""))
+        message = (f"인물 다시 분석 완료 · 얼굴 {stats['faces']}개" +
+                   (f" (자동 일치 {stats['matched']}개)" if stats.get("matched") else "") +
+                   (" · Pi CPU 폴백" if stats.get("engine") == pf.LOCAL_ENGINE else ""))
+        # 검출만 여기서 끝내고 바로 응답합니다. 이름 없는 얼굴을 미분류 얼굴 전체와 다시 묶는 일
+        # (cluster_unassigned_faces, 수만 개면 몇 분)은 배경 스레드에 맡깁니다 — 쿨다운·동시 실행 가드는
+        # _schedule_background_cluster 안에 있습니다. 새로 저장된 이름 없는 얼굴이 있을 때만 무거운 묶기를 시작합니다.
+        unassigned_new = max(0, int(stats.get("faces") or 0) - int(stats.get("matched") or 0))
+        outcome = {}
+        try:
+            cluster_note = _schedule_background_cluster(unassigned_new, outcome=outcome)
+        except Exception:
+            cluster_note, outcome = "", {}
+        reason = outcome.get("reason")
+        payload["cluster_scheduled"] = bool(outcome.get("scheduled")) or reason == "running"
+        payload["cluster_state"] = reason or "off"
+        payload["cluster_note"] = cluster_note.strip(" ·") if cluster_note else ""
+        if reason == "started":
+            message += " · 이름 없는 얼굴 그룹 묶기는 배경에서 진행 중"
+        elif reason == "running":
+            message += " · 그룹 묶기는 이미 배경에서 진행 중"
+        payload["message"] = message
         return jsonify(payload)
     except sqlite3.OperationalError as exc:
         if _is_db_locked(exc):

@@ -2717,16 +2717,20 @@ def scan_faces(conn, pcfg, ai_cfg, limit=0, only_people=False, redo=False,
 
 def rescan_photo(conn, pcfg, ai_cfg, photo_id, max_side=FACE_MAX_SIDE,
                  auto_match_threshold=AUTO_MATCH_THRESHOLD, detect_fn=None, log=print,
-                 timeout=FACE_RESCAN_TIMEOUT, local_only=False, force_local=False):
+                 timeout=FACE_RESCAN_TIMEOUT, local_only=False, force_local=False,
+                 run_cluster=True):
     """한 사진만 지금 얼굴 검출해 photo_faces 를 갱신합니다 (대시보드 '👥 인물 다시 분석').
 
     - 원격(llm-dashboard) 우선. 원격이 fatal 로 실패하면 로컬 폴백이 가능할 때 Pi CPU buffalo_l 로 다시 분석합니다.
     - 기존 source='auto' 얼굴은 새 결과로 바뀝니다. source='manual'(사람이 이름 붙인 얼굴)과
       ignored=1(얼굴 아님으로 무시)은 store_detected_faces 가 그대로 보존합니다.
-    - 검출 뒤 이름 없는 얼굴은 cluster_unassigned_faces 로 다시 묶습니다.
+    - run_cluster=True(기본) 이면 검출 뒤 이름 없는 얼굴을 cluster_unassigned_faces 로 다시 묶습니다.
+      미분류 얼굴 전체를 다시 묶는 무거운 작업(수만 개면 몇 분)이라, 대시보드 API 처럼 바로 응답해야
+      하는 곳은 run_cluster=False 로 넘기고 묶기는 배경 스레드(faces._schedule_background_cluster)에
+      맡깁니다. 이때 돌려주는 "cluster" 는 None 입니다.
     - 원본 파일은 바꾸지 않습니다.
     돌려줌: {"scanned": 1, "faces": 저장된 얼굴 수, "matched": 자동 일치 수, "auto_removed": ... ,
-             "cluster": cluster_unassigned_faces 결과 또는 None, "engine": "remote"|"local_cpu"}
+             "cluster": cluster_unassigned_faces 결과 또는 None(run_cluster=False), "engine": "remote"|"local_cpu"}
     """
     detect = detect_fn or detect_faces_remote
     settings = load_face_settings()
@@ -2780,10 +2784,12 @@ def rescan_photo(conn, pcfg, ai_cfg, photo_id, max_side=FACE_MAX_SIDE,
     else:
         zero_face[row["sha256"]] = pix.now_iso()
     _save_scan_state(state)
-    try:
-        cluster = cluster_unassigned_faces(conn)
-    except Exception:
-        cluster = None
+    cluster = None
+    if run_cluster:
+        try:
+            cluster = cluster_unassigned_faces(conn)
+        except Exception:
+            cluster = None
     log(f"[*] 사진 #{photo_id} 얼굴 다시 분석 ({_engine_label(engine)}): {res['stored']}개 (자동 일치 {res['matched']})")
     return {"scanned": 1, "faces": res["stored"], "matched": res["matched"],
             "auto_removed": res["auto_removed"], "cluster": cluster, "engine": engine}

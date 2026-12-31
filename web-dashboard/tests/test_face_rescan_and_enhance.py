@@ -193,6 +193,11 @@ class _ApiBase(unittest.TestCase):
 
 
 class FaceRescanApiTest(_ApiBase):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(faces_api.reset_auto_scan_state)
+        faces_api.reset_auto_scan_state()
+
     def _detect_result(self):
         return {"ok": True, "width": 40, "height": 30, "count": 4, "faces": [
             {"norm_bbox": [0.1, 0.1, 0.2, 0.2], "score": 0.9, "embedding": axis(2)},
@@ -232,7 +237,10 @@ class FaceRescanApiTest(_ApiBase):
         self.assertEqual(data["rescan"]["faces"], 3)     # ignored 자리 검출 1개는 빠짐
         self.assertEqual(data["rescan"]["matched"], 1)
         self.assertEqual(data["rescan"]["auto_removed"], 1)
-        self.assertIsNotNone(data["rescan"]["cluster"])
+        # 묶기(cluster_unassigned_faces)는 응답을 기다리게 하지 않고 배경 스레드로 분리됐습니다
+        self.assertIsNone(data["rescan"]["cluster"])
+        self.assertTrue(data["cluster_scheduled"])
+        self.assertEqual(data["cluster_state"], "started")
 
         # 반환된 얼굴: manual 1 + 새 auto 3 = 4개 (ignored 제외), 그중 2개가 '선우'
         self.assertEqual(data["count"], 4)
@@ -243,13 +251,20 @@ class FaceRescanApiTest(_ApiBase):
         self.assertIn("선우", data["tags"])
         self.assertIn("가족", data["tags"])
         self.assertIn("인물 다시 분석 완료", data["message"])
+        self.assertIn("배경", data["message"])
         for f in data["faces"]:
             self.assertFalse(f["ignored"])
             self.assertEqual(f["photo_id"], p["id"])
             self.assertGreater(f["img_w"], 0)
         unassigned = [f for f in data["faces"] if not f["person_name"]]
         self.assertTrue(unassigned)
-        self.assertTrue(all(f["cluster_id"] is not None for f in unassigned))
+        # 응답은 묶기 전에 만들어지므로 이름 없는 얼굴의 cluster_id 는 아직 비어 있고,
+        # 배경 스레드가 끝나면 미분류 그룹으로 묶입니다.
+        self.assertTrue(all(f["cluster_id"] is None for f in unassigned))
+        worker = faces_api._cluster_state.get("thread")
+        if worker is not None:
+            worker.join(timeout=10)
+        self.assertFalse(faces_api._cluster_state["running"])
 
         # DB: 무시한 얼굴은 그대로, 수동 지정 얼굴도 그대로
         conn = pix.connect(self.db_path)
@@ -265,6 +280,9 @@ class FaceRescanApiTest(_ApiBase):
             auto = [r for r in rows if r["source"] == "auto" and r["ignored"] == 0]
             self.assertEqual(len(auto), 3)
             self.assertEqual(sum(1 for r in auto if r["person_id"] == person), 1)
+            # 배경 스레드가 묶은 이름 없는 얼굴에는 cluster_id 가 붙어 있습니다
+            strays = [r for r in auto if r["person_id"] is None and r["cluster_id"] is None]
+            self.assertEqual(strays, [])
             face_tags = [r[0] for r in conn.execute(
                 "SELECT tag FROM photo_tags WHERE sha256 = ? AND source = 'face'", (p["sha256"],))]
             self.assertEqual(face_tags, ["선우"])
