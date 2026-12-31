@@ -1138,6 +1138,12 @@
     .day-photo-head-actions .photo-hidden-view:active { transform: translateY(1px); }
     .day-photo-head-actions .photo-lock.on { background: var(--warning-soft); border-color: var(--warning-border); }
     .day-photo-head-actions .photo-hidden-view.on { background: var(--warning-soft); border-color: var(--warning-border); }
+    /* 그날보기 민감사진 있음 배지: 🔒 를 켜기 전에만 보이는 클릭 가능한 안내 필 (관리자 전용) */
+    .day-photo-head-actions .day-sensitive-info { font-size: 12px; font-weight: 600; line-height: 1.3; padding: 3px 9px; border: 1px solid var(--warning-border); border-radius: 999px;
+      background: var(--warning-soft); color: var(--warning-text); cursor: pointer; white-space: nowrap; flex: none; }
+    .day-photo-head-actions .day-sensitive-info:hover { filter: brightness(0.97); }
+    .day-photo-head-actions .day-sensitive-info:active { transform: translateY(1px); }
+    .day-photo-head-actions .day-sensitive-info[hidden] { display: none; }
     .day-photo-select-all { font-size: 12px; font-weight: 600; padding: 3px 9px; border: 1px solid var(--border-strong); border-radius: 999px; background: var(--bg-surface); color: var(--text); cursor: pointer; white-space: nowrap; }
     .day-photo-select-all:hover { background: var(--bg-inset); }
     .day-photo-select-all[aria-pressed="true"] { background: #2563eb; border-color: #2563eb; color: #fff; }
@@ -3788,6 +3794,7 @@
           <span class="day-photo-head-actions">
             <select id="dayPhotoSort" class="day-photo-sort" onchange="onDayPhotoSortChange(this.value)" title="그날 사진 정렬" aria-label="그날 사진 정렬"><option value="taken_asc">촬영순</option><option value="name_asc">파일명순</option><option value="name_desc">파일명 역순</option></select>
             <button type="button" class="day-photo-select-all day-btn" id="dayPhotoSelectAllBtn" onclick="toggleDayPhotosSelection()" title="이 날 사진 전체 선택/해제" aria-pressed="false">전체</button>
+            {% if is_admin_user %}<button type="button" class="day-sensitive-info" id="daySensitiveInfo" onclick="togglePhotoSensitive()" title="민감 사진이 있습니다 — 누르면 함께 봅니다 (관리자)" aria-label="민감 사진 있음 — 누르면 함께 보기" hidden>🔒 민감 <span id="daySensitiveCount">0</span>장</button>{% endif %}
             {% if is_admin_user %}<button type="button" class="photo-lock" id="daySensitiveBtn" onclick="togglePhotoSensitive()" title="민감 사진은 숨겨져 있습니다 — 누르면 함께 봅니다 (관리자)" aria-label="민감 사진 보기" aria-pressed="false">🔒</button>{% endif %}
             {% if is_admin_user %}<button type="button" class="photo-hidden-view" id="dayHiddenBtn" onclick="toggleDayHiddenView()" title="그날의 숨김 사진도 함께 보기 (관리자)" aria-label="숨김 사진 보기" aria-pressed="false">🙈</button>{% endif %}
           </span></h3>
@@ -9044,15 +9051,21 @@
   // '그날의 사진'이 0장일 때: 썰렁한 한 줄 대신 날짜와 안내를 담은 컴팩트 카드를 보여 줍니다
   function dayPhotoEmptyHtml(date, hiddenN) {
     const hiddenOnly = hiddenN > 0 && !dayState.showHidden;
-    const icon = hiddenOnly ? '🙈' : '📷';
-    const msg = hiddenOnly
-      ? `숨김 사진 ${hiddenN.toLocaleString()}장이 있습니다 — '숨김 보기'로 볼 수 있습니다.`
-      : '이 날에는 사진이 없어요';
+    // 민감 사진 안내: 관리자이고 🔒 를 끈 상태에서 숨김이 아닌 민감 사진이 있을 때만 (썸네일·경로·파일명 없음)
+    const d = dayState.dayHidden || {};
+    const sensitiveOn = (typeof photoSensitiveOn === 'function') ? photoSensitiveOn() : false;
+    const sensN = (photoState && photoState.admin && !sensitiveOn) ? Number(d.sensitive_count || 0) : 0;
+    const msgs = [];
+    if (hiddenOnly) msgs.push(`숨김 사진 ${hiddenN.toLocaleString()}장이 있습니다 — '숨김 보기'로 볼 수 있습니다.`);
+    if (sensN > 0) msgs.push(`🔒 민감 사진 ${sensN.toLocaleString()}장이 있습니다 — '🔒' 버튼으로 볼 수 있습니다.`);
+    if (!msgs.length) msgs.push('이 날에는 사진이 없어요');
+    const icon = hiddenOnly ? '🙈' : (sensN > 0 ? '🔒' : '📷');
+    const msgHtml = msgs.map((m) => `<span class="day-photo-empty-msg">${m}</span>`).join('');
     return `<div class="day-photo-empty" role="status" data-date="${date}">
       <span class="day-photo-empty-icon" aria-hidden="true">${icon}</span>
       <span class="day-photo-empty-body">
         <span class="day-photo-empty-date">${photoDayLabelKorean(date)}</span>
-        <span class="day-photo-empty-msg">${msg}</span>
+        ${msgHtml}
       </span>
     </div>`;
   }
@@ -9116,6 +9129,7 @@
     if (!photoState.admin) {   // 숨김 사진 기능은 관리자에게만 보이고 요청도 보내지 않습니다
       dayState.dayHidden = null;
       renderDayHiddenControls();
+      renderDaySensitiveInfo();
       return;
     }
     try {
@@ -9127,6 +9141,27 @@
       dayState.dayHidden = null;
     }
     renderDayHiddenControls();
+    renderDaySensitiveInfo();
+    // 빈 상태 카드가 먼저 떠 있으면 민감 사진 안내가 누락되지 않게 다시 그립니다 (openDayPage 경합)
+    const dayGrid = document.getElementById('dayPhotos');
+    if (dayGrid && dayGrid.querySelector('.day-photo-empty') && !dayGrid.querySelector('.photo-cell[data-id]')) {
+      const hiddenN = photoState.admin && dayState.dayHidden ? Number(dayState.dayHidden.hidden_count || 0) : 0;
+      dayGrid.innerHTML = dayPhotoEmptyHtml(date, hiddenN);
+    }
+  }
+
+  // 🔒 그날보기 민감사진 있음 배지: 관리자 && sensitive_count > 0 && 🔒 꺼짐일 때만 표시 (켜면 숨김)
+  function renderDaySensitiveInfo() {
+    const btn = document.getElementById('daySensitiveInfo');
+    if (!btn) return;
+    const d = dayState.dayHidden || {};
+    const n = photoState.admin ? Number(d.sensitive_count || 0) : 0;
+    const show = photoState.admin && n > 0 && !photoSensitiveOn();
+    const cnt = document.getElementById('daySensitiveCount');
+    if (cnt) cnt.textContent = n.toLocaleString();
+    btn.hidden = !show;
+    btn.title = show ? `민감 사진 ${n.toLocaleString()}장이 있습니다 — 누르면 함께 봅니다 (관리자)` : '민감 사진이 있습니다 — 누르면 함께 봅니다 (관리자)';
+    btn.setAttribute('aria-label', show ? `민감 사진 ${n.toLocaleString()}장 있음 — 누르면 함께 보기` : '민감 사진 있음 — 누르면 함께 보기');
   }
 
   function renderDayHiddenControls() {
@@ -10120,6 +10155,7 @@
         : '민감 사진은 숨겨져 있습니다 — 누르면 함께 봅니다 (관리자)';
     });
     renderPhotoHiddenBtn();
+    renderDaySensitiveInfo();
   }
 
   // 🙈 숨김 보기 버튼 상태 (관리자 전용 · 활성 스타일 + aria-pressed) — 🔒 민감 보기 버튼과 같은 아이콘 전용 모양

@@ -3658,8 +3658,9 @@ def api_photo_date_tags_apply():
 
 @bp.route("/api/photos/day-hidden-count")
 def api_photo_day_hidden_count():
-    """그날 하루 보기 화면용: 보이는 사진 수(visible_count)와, 관리자에게만 숨김 사진 수(hidden_count).
-    관리자는 민감 사진도 hidden_count 에 포함합니다 (민감 사진은 비관리자에게 보이지 않습니다)."""
+    """그날 하루 보기 화면용: 보이는 사진 수(visible_count)와, 관리자에게만 숨김 사진 수(hidden_count) · 민감 사진 수(sensitive_count).
+    관리자에게 hidden_count 는 숨김 사진 전체(숨김+민감 포함), sensitive_count 는 숨김이 아닌 민감 사진(🔒 를 켰을 때 새로 나타나는 사진)입니다.
+    비관리자 응답에는 숨김·민감 개수 필드가 전혀 없습니다 (민감 사진의 존재는 비관리자에게 보이지 않게)."""
     if not _auth["is_authenticated"]():
         return _unauthorized()
     day = _strict_day(request.args.get("day"))
@@ -3669,17 +3670,20 @@ def api_photo_day_hidden_count():
     if conn is None:
         return jsonify({"date": day, "visible_count": 0, "admin": bool(_auth["is_admin"]())})
     try:
-        # 관리자는 민감 사진도 셈에 넣고, 아니면 뺍니다 (민감 사진의 존재는 비관리자에게 보이지 않게)
-        sens_clause = "1=1" if _auth["is_admin"]() else f"NOT {SENSITIVE_SQL}"
         live = "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"
         allowed = _allowed_tags_sql("p")
         allowed_sql = f" AND {allowed}" if allowed else ""
         base = f"FROM photos p WHERE {pix.PHOTO_DAY_SQL} = ? AND {live}"
-        visible = conn.execute(f"SELECT COUNT(*) {base} AND NOT {HIDDEN_SQL} AND {sens_clause}{allowed_sql}", (day,)).fetchone()[0]
-        out = {"date": day, "visible_count": visible, "admin": False}
-        if _auth["is_admin"]():
-            hidden_count = conn.execute(f"SELECT COUNT(*) {base} AND {HIDDEN_SQL} AND {sens_clause}", (day,)).fetchone()[0]
-            out.update(hidden_count=hidden_count, admin=True)
+        if not _auth["is_admin"]():
+            # 비관리자: 보이는 사진 수만 — 숨김·민감 관련 필드 일절 없음
+            visible = conn.execute(f"SELECT COUNT(*) {base} AND NOT {HIDDEN_SQL} AND NOT {SENSITIVE_SQL}{allowed_sql}", (day,)).fetchone()[0]
+            return jsonify({"date": day, "visible_count": visible, "admin": False})
+        # 관리자: visible_count 는 🔒·🙈 를 모두 끈 실제 화면 장수 (민감·숨김 제외)
+        visible = conn.execute(f"SELECT COUNT(*) {base} AND NOT {HIDDEN_SQL} AND NOT {SENSITIVE_SQL}{allowed_sql}", (day,)).fetchone()[0]
+        hidden_count = conn.execute(f"SELECT COUNT(*) {base} AND {HIDDEN_SQL}", (day,)).fetchone()[0]
+        sensitive_count = conn.execute(f"SELECT COUNT(*) {base} AND {SENSITIVE_SQL} AND NOT {HIDDEN_SQL}", (day,)).fetchone()[0]
+        out = {"date": day, "visible_count": visible, "admin": True}
+        out.update(hidden_count=hidden_count, sensitive_count=sensitive_count, admin=True)
         return jsonify(out)
     finally:
         conn.close()
