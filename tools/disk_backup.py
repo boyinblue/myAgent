@@ -55,8 +55,8 @@ PICTURES_SUBDIRS = ("20년도", "21년도", "22년도", "23년도", "24년도", 
 PICTURES_MIN_FILES = 25_000
 PICTURES_MIN_BYTES = 50_000_000_000
 VIDEOS_DIR = "Videos"
-VIDEOS_MIN_FILES = 73
-VIDEOS_MIN_BYTES = 85_171_963_676
+VIDEOS_MIN_FILES = 60             # 빈 마운트를 거르는 값. 동영상을 몇 개 지워도 멈추지 않게 실제(2027-01-01: 72개 · 84.6GB)보다 낮게 둠
+VIDEOS_MIN_BYTES = 60_000_000_000
 BACKUP_SD_EXCLUDES = ["/lost+found/", f"/{DELETED_DIR}/", "/Pictures/.incoming/", "/받은파일/.incoming/"]
 STATUS_SECTIONS = ("second", "backup_sd")
 

@@ -21,9 +21,12 @@ class DiskBackupTest(unittest.TestCase):
         self.src.mkdir()
         self.dst.mkdir()
         (self.src / "사진 1.jpg").write_text("a")
-        p = mock.patch.object(db.disks, "load_backup2_config", return_value=dict(db.disks.BACKUP2_DEFAULTS))
-        p.start()
-        self.addCleanup(p.stop)
+        # 서버에서 돌려도 실제 config.json 의 디스크에 쓰지 않도록 대상 설정을 모두 막습니다
+        for p in (mock.patch.object(db.disks, "load_backup2_config", return_value=dict(db.disks.BACKUP2_DEFAULTS)),
+                  mock.patch.object(db.disks, "load_backup_sd_config", return_value=dict(db.disks.SD_BACKUP_DEFAULTS)),
+                  mock.patch.object(db.disks, "CONFIG_PATH", Path(tmp.name, "config.json"))):
+            p.start()
+            self.addCleanup(p.stop)
         p = mock.patch.object(db, "RESERVE", 0)   # /tmp(tmpfs) 여유가 작아도 시험되게 (기본은 5GiB)
         p.start()
         self.addCleanup(p.stop)
