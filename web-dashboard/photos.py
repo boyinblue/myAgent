@@ -77,8 +77,9 @@ DATA_STAMP_TTL = 2.0        # 초 — 내용 서명을 다시 세는 최소 간�
 SINGLEFLIGHT_WAIT = 60.0    # 초 — 같은 계산을 기다리는 최대 시간
 # 필터 선택지·요약 숫자(facets)는 전체 표를 훑는 무거운 집계라 잠깐 재사용합니다.
 # ⚠️ 기존 캐시가 있으면 TTL·내용 서명이 지나도 먼저 그 값을 바로 돌려주고(stale-while-revalidate),
-#    백그라운드 스레드 하나로 새 집계를 계산해 바꿔 끼웁니다 (swr_cache). 변경 API 가 무효화한 뒤의
-#    첫 요청만 동기 계산합니다.
+#    백그라운드 스레드 하나로 새 집계를 계산해 바꿔 끼웁니다 (swr_cache). 내용 서명만 바뀐 경우
+#    (스캐너·AI 처럼 무효화를 부르지 않는 쪽이 DB 를 바꿈)에도 같은 가시성·종류의 예전 값을 먼저
+#    돌려줍니다. 변경 API 가 무효화한 뒤의 첫 요청만 동기 계산합니다.
 _facets_cache = {}       # (가시성 조건, 내용 서명) -> (만료 시각, 집계 결과)
 _facets_lock = threading.Lock()
 _facets_inflight = {}    # 같은 키를 계산 중인 표시 (swr_cache._Flight)
@@ -1046,7 +1047,8 @@ def api_photo_facets():
         vis_sql = _vis_join_clause("fl")
         compute = lambda: _facets_compute_fresh(media_type, vis_sql)
         heavy = swr_cache.get_or_compute_swr(_facets_cache, _facets_lock, _facets_inflight, _facets_failed,
-                                             key, FACETS_TTL, FACETS_KEEP, compute)
+                                             key, FACETS_TTL, FACETS_KEEP, compute,
+                                             family=lambda k: (k[0], k[1], k[3]))
         scan = pix.scan_job()
         # 진행 상태(스캔·변환·AI 분석)는 메모리만 보면 되므로 항상 새로 담습니다
         return jsonify({

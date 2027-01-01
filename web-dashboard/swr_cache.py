@@ -11,6 +11,9 @@ cancel_flight 로 취소합니다).
 - TTL 이 지난 항목: **기다리지 않고** 그 값을 즉시 반환하고, 같은 키를 계산 중인
   스레드가 없으면 데몬 스레드 하나를 띄워 새 값을 계산해 원자적으로 바꿔 끼웁니다
   (한 키에 갱신 스레드는 언제나 하나 — 동시에 여러 개가 돌지 않습니다).
+- 키가 바뀌었을 때(family 를 주면): 같은 family(예: facets 의 내용 서명만 바뀌고 가시성·종류는
+  같은 키)의 예전 항목이 남아 있으면 그 값을 바로 돌려주고 새 키를 백그라운드에서 계산합니다.
+  → 스캐너·AI 처럼 무효화를 부르지 않는 쪽에서 내용이 바뀌어도 다음 요청이 멈추지 않습니다.
 - 항목이 아예 없을 때(최초 요청·무효화 직후): 동기로 계산합니다. 같은 키를 여러 요청이
   동시에 비우면 한 요청만 계산하고 나머지는 그 결과를 함께 기다려 받습니다(singleflight).
 - 백그라운드 갱신이 실패하면 예전 값을 그대로 두고, 잠깐(backoff) 다시 시도하지 않습니다.
@@ -46,8 +49,27 @@ def _store(entries, key, expires_at, value, keep):
         entries.pop(victim, None)
 
 
+def _family_fallback(entries, key, family):
+    """같은 family(내용 서명은 다르지만 가시성·종류는 같은) 중 가장 최근에 저장된 값."""
+    try:
+        wanted = family(key)
+    except Exception:
+        return None
+    best = None
+    for k, v in entries.items():
+        if k == key:
+            continue
+        try:
+            if family(k) == wanted and (best is None or v[0] > best[0]):
+                best = v
+        except Exception:
+            continue
+    return None if best is None else best[1]
+
+
 def get_or_compute_swr(entries, lock, inflight, failed, key, ttl, keep, compute,
-                       wait=SINGLEFLIGHT_WAIT, backoff=REFRESH_FAILURE_BACKOFF, now_fn=time.time):
+                       wait=SINGLEFLIGHT_WAIT, backoff=REFRESH_FAILURE_BACKOFF, now_fn=time.time,
+                       family=None):
     """TTL + stale-while-revalidate + singleflight 조회.
 
     entries : {key: (expires_at, value)} 저장소 (호출자 소유 dict)
@@ -56,6 +78,8 @@ def get_or_compute_swr(entries, lock, inflight, failed, key, ttl, keep, compute,
     failed  : {key: 다시 시도할 수 있는 시각} — 백그라운드 갱신 실패 뒤 잠시 쉬기
     compute : 인자 없는 함수. 캐시가 비었을 때는 요청 스레드에서, 갱신 때는 백그라운드
               스레드에서 불립니다. 그래서 요청 컨텍스트(flask request 등)에 기대면 안 됩니다.
+    family  : (선택) key -> 해시 가능한 값. key 가 바뀌었는데 같은 family 의 예전 항목이 있으면
+              그 값을 즉시 돌려주며 새 key 를 백그라운드에서 계산합니다.
     """
     while True:
         now = now_fn()
@@ -73,11 +97,19 @@ def get_or_compute_swr(entries, lock, inflight, failed, key, ttl, keep, compute,
                 if flight is None and now >= failed.get(key, 0.0):
                     flight = inflight[key] = _Flight()
                     owner = "refresh"
-            elif flight is None:
-                # 캐시가 비어 있음 → 이 요청이 동기 계산을 맡습니다
-                flight = inflight[key] = _Flight()
-                owner = "compute"
-        if hit is not None:
+            else:
+                # 키가 바뀐 경우(내용 서명 변화): 같은 family 의 예전 값이 있으면 즉시 그 값
+                fallback = _family_fallback(entries, key, family) if family is not None else None
+                if fallback is not None:
+                    stale = fallback
+                    if flight is None and now >= failed.get(key, 0.0):
+                        flight = inflight[key] = _Flight()
+                        owner = "refresh"
+                elif flight is None:
+                    # 캐시가 비어 있음 → 이 요청이 동기 계산을 맡습니다
+                    flight = inflight[key] = _Flight()
+                    owner = "compute"
+        if stale is not None:
             if owner == "refresh":
                 _start_refresh(entries, lock, inflight, failed, key, ttl, keep, compute,
                                flight, backoff, now_fn)

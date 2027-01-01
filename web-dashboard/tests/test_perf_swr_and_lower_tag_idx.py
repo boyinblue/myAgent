@@ -343,6 +343,40 @@ class FacetsSwrApiTest(_ApiBase):
             self.assertEqual(after.get_json()["total"], 3)
             self.assertEqual(len(calls), 1, "새 값으로 바뀐 뒤에는 다시 계산하지 않아야 합니다")
 
+    def test_facets_stamp_change_returns_previous_value_and_refreshes(self):
+        # 스캐너·AI 처럼 캐시를 직접 무효화하지 않는 쪽이 DB 를 바꿔 내용 서명이 달라진 경우:
+        # 같은 가시성·종류의 예전 값을 즉시 돌려주고 새 키를 백그라운드에서 계산합니다.
+        with mock.patch.object(photos, "DATA_STAMP_TTL", 600.0):
+            first = self.call("get", "/api/photos/facets")
+            self.assertEqual(first.get_json()["total"], 2)
+            self.add_photo(tags=("family",))   # DB 에 새 사진 → 내용 서명이 달라짐
+            photos._data_stamp_cache["value"] = None
+            photos._data_stamp_cache["path"] = None
+            orig = photos._facets_heavy
+            started, release = threading.Event(), threading.Event()
+            calls = []
+
+            def slow(conn, *args, **kwargs):
+                calls.append(1)
+                started.set()
+                release.wait(3.0)
+                return orig(conn, *args, **kwargs)
+
+            with mock.patch.object(photos, "_facets_heavy", side_effect=slow):
+                t0 = time.time()
+                resp = self.call("get", "/api/photos/facets")
+                elapsed = time.time() - t0
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.get_json()["total"], 2, "서명이 바뀌어도 예전 값을 즉시 돌려줘야 합니다")
+                self.assertLess(elapsed, 0.5, f"stale 응답이 {elapsed:.2f}초 걸렸습니다 (기다리면 안 됨)")
+                self.assertTrue(started.wait(1.0), "새 키의 백그라운드 갱신이 시작되지 않았습니다")
+                release.set()
+            self.assertTrue(_wait_until(
+                lambda: any(v[1].get("total") == 3 for v in photos._facets_cache.values())))
+            after = self.call("get", "/api/photos/facets")
+            self.assertEqual(after.get_json()["total"], 3)
+            self.assertEqual(len(calls), 1)
+
     def test_invalidate_facets_discards_refresh_in_flight(self):
         with mock.patch.object(photos, "DATA_STAMP_TTL", 600.0):
             self.call("get", "/api/photos/facets")
