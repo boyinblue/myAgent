@@ -876,6 +876,10 @@ def _photo_summaries(conn, rows, admin, weights=None, cfg=None):
         }
         if edit_sig:
             item["edit_sig"] = edit_sig
+        # 🎬 동영상 호환 변환본 URL(/video/compat?x=1&s=<sha 앞 16자>)의 캐시 구분용 해시 —
+        # 자르기로 내용이 바뀌면 sha 가 바뀌어 브라우저가 새 변환본을 받도록 프런트가 URL 에 붙입니다.
+        if (row["media_type"] or "") == "video":
+            item["sha256"] = row["sha256"]
         if admin:
             item["sensitive"] = bool(row["sensitive"])
             item["hidden"] = bool(row["hidden"])
@@ -4512,8 +4516,9 @@ def _trash_file(conn, cfg, trash_id):
     return r, None
 
 
-def _with_trash_file(trash_id, respond):
-    """관리자 확인 → 파일 찾기 → respond(row, path) → 캐시하지 않는 응답."""
+def _with_trash_file(trash_id, respond, cache_control=None):
+    """관리자 확인 → 파일 찾기 → respond(row, path) → 캐시하지 않는 응답.
+    cache_control 을 주면 그 값으로 Cache-Control 을 고정합니다 (compat 변환본처럼 no-store 가 필요한 응답)."""
     denied = _require_admin()
     if denied:
         return denied
@@ -4527,7 +4532,10 @@ def _with_trash_file(trash_id, respond):
     if row is None:
         return jsonify({"error": "정리함에 없는 파일입니다"}), 404
     resp = make_response(respond(row, path))
-    resp.headers["Cache-Control"] = "no-store" if (row["sensitive"] or row["hidden"]) else "private, max-age=3600"
+    if cache_control:
+        resp.headers["Cache-Control"] = cache_control
+    else:
+        resp.headers["Cache-Control"] = "no-store" if (row["sensitive"] or row["hidden"]) else "private, max-age=3600"
     if resp.status_code >= 400 or resp.mimetype == "application/json":
         resp.headers["Cache-Control"] = "no-store"
     return resp
@@ -4593,7 +4601,8 @@ def api_photo_trash_compat(trash_id):
         if not row["is_video"] or not compat.exists():
             return jsonify({"error": "변환본이 아직 없습니다"}), 404
         return send_file(compat, mimetype="video/mp4", conditional=True)
-    return _with_trash_file(trash_id, respond)
+    # 206 구간 응답이 브라우저 캐시에 남아 다른 구간 요청과 섞이지 않도록 캐시하지 않습니다 (게스트 compat 과 동일)
+    return _with_trash_file(trash_id, respond, cache_control="no-store")
 
 
 @bp.route("/api/photos/trash/restore", methods=["POST"])
@@ -7272,7 +7281,10 @@ def api_photo_video_compat(photo_id):
     if not path.exists():
         return jsonify({"error": "변환본이 아직 없습니다"}), 404
     resp = send_file(path, mimetype="video/mp4", conditional=True)
-    resp.headers["Cache-Control"] = "no-store" if (row["sensitive"] or row["hidden"]) else "private, max-age=3600"
+    # 변환본은 내용(sha)이 바뀌면 다른 파일이 됩니다 (동영상 자르기로 원본이 교체되면 새 sha 로 새로 변환).
+    # 예전처럼 max-age=3600 을 주면 같은 URL(?x=1)로 옛 변환본이 캐시에서 재생되거나 206 구간이 섞이므로,
+    # 캐시하지 않게 하고 프런트는 URL 에 &s=<sha 앞 16자> 를 붙여 새 파일임을 구분합니다.
+    resp.headers["Cache-Control"] = "no-store"
     return resp
 
 
@@ -7393,8 +7405,10 @@ def _trim_trash_base(root, actual, cfg):
 def _trim_ffmpeg_cmd(src, dst, start, end, mode, ext):
     """ffmpeg 명령 (인자 리스트만 — 셸을 거치지 않아 경로·시간 값으로 명령을 넣을 수 없습니다)."""
     span = max(float(end) - float(start), 0.001)
+    # 오디오는 첫 트랙(0:a:0)만 복사합니다. 아이폰 공간음향(APAC)처럼 브라우저가 못 읽는 두 번째 트랙까지
+    # 0:a? 로 복사하면 시작 시각이 0인 트랙이 섞여 빈 edit(elst)와 타임스탬프 밀림(start_time>0)이 생깁니다.
     cmd = ["ffmpeg", "-v", "error", "-nostats", "-y", "-ss", f"{float(start):.3f}", "-i", str(src),
-           "-t", f"{span:.3f}", "-map", "0:v:0?", "-map", "0:a?", "-map_metadata", "0"]
+           "-t", f"{span:.3f}", "-map", "0:v:0?", "-map", "0:a:0?", "-map_metadata", "0"]
     if mode == "reencode":
         cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-b:a", "128k"]

@@ -96,10 +96,11 @@ class VideoTrimPreviewTemplateTest(unittest.TestCase):
         self.assertIn("tv.src = url;", preview)
         self.assertIn("tv.ontimeupdate = updateVideoTrimTimeline;", preview)
         self.assertIn("canPlayType(codecType)", preview)
-        # 재생 불가 형식은 compat 상태 확인 → 변환본 URL
+        # 재생 불가 형식은 compat 상태 확인 → 변환본 URL (자르기로 해시가 바뀌면 URL 도 달라지도록 &s= 를 붙입니다)
         compat = _fn("loadVideoTrimCompat")
         self.assertIn("`${base}/status?x=1${sens}`", compat)
-        self.assertIn("tv.src = `${base}?x=1${sens}`;", compat)
+        self.assertIn("const sha = d.sha256 ? `&s=${encodeURIComponent(String(d.sha256).slice(0, 16))}` : '';", compat)
+        self.assertIn("tv.src = `${base}?x=1${sens}${sha}`;", compat)
 
     def test_timeupdate_updates_playhead_and_selection(self):
         body = _fn("updateVideoTrimTimeline")

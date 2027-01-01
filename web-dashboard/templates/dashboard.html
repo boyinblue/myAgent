@@ -21514,7 +21514,9 @@
       el.innerHTML = `${msg} <a href="${url}&download=1">⬇ 내려받기</a>`;
       img.parentElement.appendChild(el);
     };
-    const play = (src) => {
+    // 변환본(compat)도 재생하지 못하면 검은 화면 대신 안내와 내려받기 링크를 보여 줍니다
+    const fail = (msg) => { v.onerror = null; v.style.display = 'none'; img.style.display = ''; note(msg); };
+    const play = (src, isCompat = false) => {
       // 포스터는 회전 0 썸네일을 쓰고 회전은 <video> CSS 변환 한 곳에서만 적용합니다 (이중 회전 방지)
       v.poster = photoImgUrl(d.id, 'l', 0);
       if (d.subtitle) {
@@ -21523,6 +21525,7 @@
         track.addEventListener('cuechange', renderViewerVideoSubtitleCues);
         v.replaceChildren(track);
       }
+      if (isCompat) v.onerror = () => fail('이 동영상을 재생하지 못했습니다.');
       v.src = src;
       v.style.display = '';
       img.style.display = 'none';
@@ -21548,6 +21551,8 @@
     const token = `${d.id}:${Date.now()}`;
     photoState.compatToken = token;
     const base = `/api/photos/${d.id}/video/compat`;
+    // 자르기로 해시가 바뀌면 URL 이 달라져 브라우저 캐시의 옛 변환본을 쓰지 않습니다 (/video 와 같은 &s= 패턴)
+    const sha = d.sha256 ? `&s=${encodeURIComponent(String(d.sha256).slice(0, 16))}` : '';
     let retry = '';
     for (;;) {
       if (photoState.compatToken !== token || document.getElementById('photoViewer').style.display === 'none') return;
@@ -21557,7 +21562,7 @@
       if (photoState.compatToken !== token) return;
       const old = document.getElementById('photoVideoNote');
       if (old) old.remove();
-      if (s.ready) { play(`${base}?x=1${sens}`); return; }
+      if (s.ready) { play(`${base}?x=1${sens}${sha}`, true); return; }
       if (s.state === 'error') {
         note(`변환하지 못했습니다: ${escapeHtml(s.error || '')}`);
         return;
@@ -21676,13 +21681,15 @@
   // 브라우저가 못 여는 동영상이면 라즈베리파이의 H.264 변환본(/video/compat)을 기다려 미리보기에 붙입니다
   async function loadVideoTrimCompat(d, sens, tv, token) {
     const base = `/api/photos/${d.id}/video/compat`;
+    // 자르기로 해시가 바뀌면 URL 이 달라져 브라우저 캐시의 옛 변환본을 쓰지 않습니다
+    const sha = d.sha256 ? `&s=${encodeURIComponent(String(d.sha256).slice(0, 16))}` : '';
     const note = document.getElementById('videoTrimPreviewNote');
     for (;;) {
       if (videoTrimState.loadToken !== token || document.getElementById('videoTrimModal').style.display === 'none') return;
       let s;
       try { s = await readApiJson(await fetch(`${base}/status?x=1${sens}`)); } catch (e) { s = { state: 'error', error: e.message }; }
       if (videoTrimState.loadToken !== token) return;
-      if (s.ready) { tv.src = `${base}?x=1${sens}`; return; }
+      if (s.ready) { tv.src = `${base}?x=1${sens}${sha}`; return; }
       if (s.state === 'error') {
         if (note) { note.textContent = `미리보기를 준비하지 못했습니다: ${escapeHtml(s.error || '알 수 없는 오류')} (자르기는 그대로 할 수 있어요)`; note.classList.add('error'); }
         return;

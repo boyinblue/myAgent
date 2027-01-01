@@ -101,6 +101,12 @@
   // ------------------------------------------------------------ URL helpers
   function sensQuery() { return (V.admin && V.sensitive) ? '&show_sensitive=1' : ''; }
   function videoUrl(it) { return '/api/photos/' + it.id + '/video?x=1' + sensQuery(); }
+  // H.264 변환본 URL. &s=<sha 앞 16자> 를 붙여 자르기로 내용(해시)이 바뀌면 URL 이 달라지게 합니다
+  // (브라우저가 옛 변환본을 캐시에서 재생하지 않도록 — /video 와 같은 패턴)
+  function compatUrl(it) {
+    var sha = it.sha256 ? '&s=' + encodeURIComponent(String(it.sha256).slice(0, 16)) : '';
+    return '/api/photos/' + it.id + '/video/compat?x=1' + sensQuery() + sha;
+  }
   function posterUrl(it) { return '/api/photos/' + it.id + '/image?size=l' + sensQuery(); }
   function thumbUrl(it) { return '/api/photos/' + it.id + '/image?size=s' + sensQuery(); }
   function subUrl(it) { return '/api/photos/' + it.id + '/subtitle.vtt?x=1' + sensQuery(); }
@@ -439,7 +445,7 @@
       if (token !== V.compatToken) return;
       if (s.ready) {
         hideMainNote();
-        v.src = base + '?x=1' + sensQuery();
+        v.src = compatUrl(it);
         v.load();
         if (auto) tryPlayMain(token);
         return;
@@ -933,7 +939,7 @@
       if (token !== V.compatToken) return;
       if (s.ready) {
         hideSlideNote(slide);
-        v.src = base + '?x=1' + sensQuery();
+        v.src = compatUrl(it);
         v.load();
         if (autoplay) shortsTryPlay(slide, v, token);
         return;

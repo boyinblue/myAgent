@@ -251,7 +251,7 @@ class VideoDoubleClickAutoplayTemplateTest(unittest.TestCase):
         self.assertNotIn("muted = true", fn)
         self.assertNotIn("v.muted", fn)
         # 호환 변환 재생 경로(playCompatVideo)도 같은 play 클록처를 씁니다
-        self.assertIn("const play = (src) => {", fn)
+        self.assertIn("const play = (src, isCompat = false) => {", fn)
 
 
 if __name__ == "__main__":

@@ -5816,16 +5816,29 @@ class TranscodeStopped(Exception):
     """should_stop 이 True 를 돌려줘 변환을 그만둠 (만들던 파일은 지움)."""
 
 
+def _compat_ffmpeg_cmd(src, dst):
+    """브라우저 호환 H.264/AAC MP4 변환 명령 (인자 리스트만).
+
+    시작 타임스탬프를 0으로 정규화합니다(setpts/asetpts). 아이폰에서 자른 영상처럼 스트림마다 시작 시각이
+    밀린 입력(예: 비디오 1.466초·AAC 1.280초)을 그대로 변환하면 출력 MP4 에 빈 edit(elst)가 생기고
+    start_time>0 이 되어 브라우저가 첫 프레임까지 기다리거나 재생 중 길이가 바뀌는 문제가 있었습니다.
+    setpts 는 기존 스케일 필터 앞에 붙이고, 오디오가 없는 영상도 있으므로 -af 는 -map 0:a:0? 와 함께 둡니다
+    (출력 오디오 스트림이 없으면 ffmpeg 가 이 옵션을 그냥 무시합니다).
+    """
+    scale = "scale='if(gt(iw,ih),min(1280,iw),-2)':'if(gt(iw,ih),-2,min(1280,ih))',format=yuv420p"
+    return ["nice", "-n", "10", "ffmpeg", "-v", "error", "-nostats", "-progress", "pipe:1", "-y", "-i", str(src),
+            "-map", "0:v:0", "-map", "0:a:0?", "-vf", f"setpts=PTS-STARTPTS,{scale}", "-af", "asetpts=PTS-STARTPTS",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+            "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-movflags", "+faststart", str(dst)]
+
+
 def transcode_compat(src, dest, duration=None, progress=None, should_stop=None):
     """긴 변 1280px H.264(CRF 23)·AAC MP4 로 변환. 라즈베리파이 5에서 1080p 기준 실제 길이의 약 0.75배 시간.
     progress(0~1) 콜백. 임시 파일에 쓰고 끝나면 교체하므로 중간에 멈춰도 반쪽 파일이 남지 않습니다."""
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(f"{dest.stem}.{os.getpid()}.{threading.get_ident()}.tmp.mp4")
-    scale = "scale='if(gt(iw,ih),min(1280,iw),-2)':'if(gt(iw,ih),-2,min(1280,ih))',format=yuv420p"
-    cmd = ["nice", "-n", "10", "ffmpeg", "-v", "error", "-nostats", "-progress", "pipe:1", "-y", "-i", str(src),
-           "-map", "0:v:0", "-map", "0:a:0?", "-vf", scale, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-           "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-movflags", "+faststart", str(tmp)]
+    cmd = _compat_ffmpeg_cmd(src, tmp)
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
     # 손상된 동영상은 오류 메시지가 파이프 크기(64KB)를 넘게 나옵니다. 변환이 끝난 뒤에 읽으면 ffmpeg 가 쓰다가 막혀
     # 영원히 끝나지 않으므로, 나오는 대로 따로 읽고 마지막 몇 줄만 남깁니다.
