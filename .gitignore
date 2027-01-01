@@ -19,6 +19,10 @@ __pycache__/
 
 # Google API credentials
 /credentials/
+/google_oauth2_credentials.json
+/google_oauth2_token.json
+/google_service_credentials.json
+/token.pickle
 
 # Private archive data
 /archive_secret/
