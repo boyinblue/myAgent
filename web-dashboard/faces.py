@@ -884,6 +884,10 @@ def api_faces_group():
     """한 미분류 그룹(cluster_id) 또는 한 사람(person_id)의 얼굴 전체 — 얼굴 확대·원본 보기 모달용.
 
     query: cluster_id=<id> 또는 person_id=<id> 중 하나, limit(기본 200·최대 500), offset(기본 0)
+    face_id=<id> 를 함께 보내면 그 그룹 안에서 그 얼굴이 몇 번째(0부터)인지 찾아, 그 얼굴이 들어 있는
+    페이지(offset 을 limit 경계로 맞춤)를 돌려줍니다. 500개를 넘는 큰 그룹에서 500위 밖 얼굴을 클릭해도
+    그 얼굴이 정확히 들어오게 하기 위한 것입니다. 그 그룹에 없는 얼굴이면 404(code=face_not_in_group).
+    응답에는 요청한 face_id 와 face_position(그룹 전체에서의 0-based 순서, 없으면 null)도 들어갑니다.
     각 얼굴에 face_id·photo_id·bbox(정규화 x/y/w/h)·det_score·taken_at·day·filename·rel_path·media·
     img_w·img_h(보이는 방향 기준)·rotation·sensitive·hidden·person_id·person_name·crop_url·
     crop_url_large(480px) 가 들어갑니다.
@@ -912,9 +916,19 @@ def api_faces_group():
     except (TypeError, ValueError):
         offset = 0
     offset = max(offset, 0)
+    raw_face = request.args.get("face_id")
+    locate_face_id = None
+    if raw_face is not None and str(raw_face).strip() != "":
+        try:
+            locate_face_id = int(raw_face)
+        except (TypeError, ValueError):
+            return jsonify({"error": "face_id 는 숫자여야 합니다"}), 400
+        if locate_face_id <= 0:
+            return jsonify({"error": "face_id 는 1 이상이어야 합니다"}), 400
     conn, _ = _db()
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
+    face_position = None
     try:
         if cluster_id is not None:
             row = conn.execute(
@@ -947,6 +961,23 @@ def api_faces_group():
                 f"AND {pf.no_label_sql('photo_faces')}",
                 (person_id,)).fetchone()[0] or 0)
             where_sql, where_args = "pf.person_id = ?", (person_id,)
+        if locate_face_id is not None:
+            # 클릭한 얼굴이 이 그룹에 있는지 확인하고, 목록(점수 내림차순·id 오름차순)에서 몇 번째인지 셉니다
+            target = conn.execute(
+                f"SELECT pf.id, COALESCE(pf.score, 0) AS score FROM photo_faces pf "
+                f"WHERE ({where_sql}) AND pf.id = ? AND COALESCE(pf.ignored, 0) = 0 "
+                f"AND {pf.no_label_sql('pf')}",
+                (*where_args, locate_face_id)).fetchone()
+            if target is None:
+                return jsonify({"error": "이 그룹에서 해당 얼굴을 찾을 수 없습니다",
+                                "code": "face_not_in_group"}), 404
+            face_position = int(conn.execute(
+                f"SELECT COUNT(*) FROM photo_faces pf WHERE ({where_sql}) "
+                f"AND COALESCE(pf.ignored, 0) = 0 AND {pf.no_label_sql('pf')} "
+                f"AND (COALESCE(pf.score, 0) > ? OR (COALESCE(pf.score, 0) = ? AND pf.id < ?))",
+                (*where_args, target["score"], target["score"], locate_face_id)).fetchone()[0] or 0)
+            # 그 얼굴이 들어 있는 페이지를 돌려줍니다 (offset 을 limit 경계에 맞춤)
+            offset = (face_position // limit) * limit
         rows = _fetch_face_rows(conn, where_sql, where_args, limit=limit, offset=offset)
         files = _file_info_map(conn, [r["photo_id"] for r in rows])
         faces = [_face_payload(r, files.get(int(r["photo_id"])) if r["photo_id"] is not None else None)
@@ -965,6 +996,8 @@ def api_faces_group():
         "count": len(faces),
         "offset": offset,
         "limit": limit,
+        "face_id": locate_face_id,
+        "face_position": face_position,
         "faces": faces,
     })
 

@@ -19675,6 +19675,44 @@
       </dl>`;
   }
 
+  // 그룹 전체 보기 모달이 지금 이 그룹을 보고 있으면, 거기 60개씩 offset 으로 이어 불러온 실제 목록에서
+  // 클릭한 얼굴을 찾습니다 (500위 밖 얼굴도 목록에 있으면 여기서 정확히 찾힘).
+  function facePreviewFromOpenGroup(fid, kind, gid) {
+    const modal = document.getElementById('faceGroupModal');
+    if (!modal || modal.style.display === 'none') return false;
+    if (faceGroup.kind !== kind || Number(faceGroup.id) !== Number(gid)) return false;
+    const faces = Array.isArray(faceGroup.faces) ? faceGroup.faces : [];
+    const idx = faces.findIndex((f) => Number(f.face_id) === fid);
+    if (idx < 0) return false;
+    facePreview.loading = false;
+    facePreview.busy = false;
+    facePreview.faces = faces.slice();
+    facePreview.total = Math.max(Number(faceGroup.total || 0), faces.length);
+    facePreview.index = idx;
+    renderFacePreview();
+    return true;
+  }
+
+  // 클릭한 얼굴을 목록에서 찾지 못했을 때: 0번(엉뚱한) 얼굴로 대신 열지 않고 모든 액션을 막은 채 안내만 보여 줍니다.
+  function facePreviewUnavailable(message) {
+    facePreview.loading = false;
+    facePreview.busy = false;
+    facePreview.faces = [];
+    facePreview.total = 0;
+    facePreview.index = 0;
+    const info = document.getElementById('facePreviewInfo');
+    if (info) info.innerHTML = `<p class="face-preview-empty">${escapeHtml(message || '이 그룹에서 해당 얼굴을 찾을 수 없습니다.')}</p>`;
+    const prev = document.getElementById('facePreviewPrev');
+    const next = document.getElementById('facePreviewNext');
+    const tabPhoto = document.getElementById('facePreviewTabPhoto');
+    const openBtn = document.getElementById('facePreviewOpenViewer');
+    if (prev) prev.disabled = true;
+    if (next) next.disabled = true;
+    if (tabPhoto) tabPhoto.disabled = true;
+    if (openBtn) openBtn.disabled = true;
+    updateFacePreviewControls();
+  }
+
   function openFacePreview(faceId, kind, groupId) {
     const fid = Number(faceId);
     const gid = Number(groupId);
@@ -19694,10 +19732,13 @@
     facePreview.pendingFaceId = fid;
     modal.style.display = 'flex';
     facePreviewStatus('');
-    showFacePreviewFace({ face_id: fid, crop_url_large: faceCropLargeUrl(fid) }, 0, 0, true);
     loadFacePreviewPeople();
+    // ① 그룹 전체 보기에서 이미 불러온 목록에 클릭한 얼굴이 있으면 그 목록 그대로 (500위 밖도 정확)
+    if (facePreviewFromOpenGroup(fid, kind, gid)) return;
+    showFacePreviewFace({ face_id: fid, crop_url_large: faceCropLargeUrl(fid) }, 0, 0, true);
+    // ② 아니면 서버가 face_id 로 그 얼굴의 위치를 찾아, 그 얼굴이 들어 있는 페이지를 돌려줍니다
     const q = kind === 'person' ? `person_id=${gid}` : `cluster_id=${gid}`;
-    fetch(`/api/faces/group?${q}&limit=500`, { cache: 'no-store' })
+    fetch(`/api/faces/group?${q}&limit=500&face_id=${fid}`, { cache: 'no-store' })
       .then(async (resp) => {
         const data = await readApiJson(resp);
         if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
@@ -19708,22 +19749,22 @@
         facePreview.loading = false;
         facePreview.faces = Array.isArray(data.faces) ? data.faces : [];
         facePreview.total = Number(data.total != null ? data.total : facePreview.faces.length) || 0;
-        let idx = facePreview.faces.findIndex((f) => Number(f.face_id) === fid);
-        if (idx < 0) idx = 0;
-        facePreview.index = idx;
         if (!facePreview.faces.length) {
-          const info = document.getElementById('facePreviewInfo');
-          if (info) info.innerHTML = '<p class="face-preview-empty">이 그룹에 얼굴이 없습니다.</p>';
-          updateFacePreviewControls();
+          facePreviewUnavailable('이 그룹에 얼굴이 없습니다.');
           return;
         }
+        let idx = facePreview.faces.findIndex((f) => Number(f.face_id) === fid);
+        if (idx < 0) {
+          // 클릭한 얼굴이 목록에 없으면 0번 얼굴로 덮어쓰지 않습니다 (다른 얼굴에 빼기·이동·무시가 실행되지 않게)
+          facePreviewUnavailable('이 그룹에서 해당 얼굴을 찾을 수 없습니다.');
+          return;
+        }
+        facePreview.index = idx;
         renderFacePreview();
       })
       .catch((e) => {
         if (token !== facePreview.token) return;
-        facePreview.loading = false;
-        const info = document.getElementById('facePreviewInfo');
-        if (info) info.innerHTML = `<p class="face-preview-empty">불러오지 못했습니다: ${escapeHtml(e.message)}</p>`;
+        facePreviewUnavailable(`불러오지 못했습니다: ${e.message}`);
       });
   }
 
@@ -19858,7 +19899,7 @@
 
   function updateFacePreviewControls() {
     const face = facePreview.faces[facePreview.index];
-    const disabled = !!facePreview.loading || !!facePreview.busy;
+    const disabled = !!facePreview.loading || !!facePreview.busy || !face;
     const assigned = !!(face && (face.person_id != null || face.cluster_id != null));
     const unassignBtn = document.getElementById('facePreviewUnassignBtn');
     const ignoreBtn = document.getElementById('facePreviewIgnoreBtn');
