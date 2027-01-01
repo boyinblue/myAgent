@@ -612,6 +612,9 @@ CREATE INDEX IF NOT EXISTS idx_photo_faces_cluster ON photo_faces(cluster_id);
 CREATE INDEX IF NOT EXISTS idx_photo_tags_tag ON photo_tags(tag);
 -- 태그 필터(p.sha256 IN (SELECT sha256 FROM photo_tags WHERE tag = ?))와 태그별 보기 집계를 커버링 인덱스로 처리
 CREATE INDEX IF NOT EXISTS idx_photo_tags_tag_sha ON photo_tags(tag, sha256);
+-- 대소문자 무시 태그 필터 (LOWER(tag) IN (...) · 사람 이름 태그): 표현 인덱스라 985k행 전체를 훑지 않고
+-- sha256 까지 인덱스만으로(커버링) 뽑습니다. 예전 DB 에는 migrate() 가 빠진 인덱스를 채웁니다.
+CREATE INDEX IF NOT EXISTS idx_photo_tags_lower_tag_sha ON photo_tags(LOWER(tag), sha256);
 CREATE INDEX IF NOT EXISTS idx_photo_links_sha ON photo_links(sha256);
 CREATE INDEX IF NOT EXISTS idx_photo_trash_batch ON photo_trash(batch);
 CREATE INDEX IF NOT EXISTS idx_photo_trash_sha ON photo_trash(sha256);
@@ -642,6 +645,7 @@ SCHEMA_INDEXES = (
     "idx_photo_auto_log_created", "idx_gemini_usage_created", "idx_gemini_usage_feature",
     "idx_photo_faces_sha", "idx_photo_faces_person", "idx_photo_faces_cluster",
     "idx_photo_tags_tag", "idx_photo_tags_tag_sha", "idx_photo_tags_tag_sha_src", "idx_photo_tags_sha_cover",
+    "idx_photo_tags_lower_tag_sha",
     "idx_photo_flags_cov", "idx_photo_links_sha", "idx_photo_trash_batch", "idx_photo_trash_sha",
     "idx_photo_trash_photo",
     "idx_photo_files_photo", "idx_photo_files_live_cov", "idx_photos_phash", "idx_photos_taken",

@@ -46,6 +46,7 @@ import photo_dedupe
 import photo_date_tags as pdt
 import photo_index as pix
 import photo_system_tags as pst
+import swr_cache
 
 # ⚠️ ImageFile.LOAD_TRUNCATED_IMAGES 전역 설정은 건드리지 않습니다 (기본 False 유지 — 손상 감지 보존).
 #    잘린 사진 썸네일 복구는 photo_index.make_thumbnail 의 폴백만 씁니다.
@@ -75,11 +76,26 @@ _schema_lock = threading.RLock()
 DATA_STAMP_TTL = 2.0        # 초 — 내용 서명을 다시 세는 최소 간격
 SINGLEFLIGHT_WAIT = 60.0    # 초 — 같은 계산을 기다리는 최대 시간
 # 필터 선택지·요약 숫자(facets)는 전체 표를 훑는 무거운 집계라 잠깐 재사용합니다.
+# ⚠️ 기존 캐시가 있으면 TTL·내용 서명이 지나도 먼저 그 값을 바로 돌려주고(stale-while-revalidate),
+#    백그라운드 스레드 하나로 새 집계를 계산해 바꿔 끼웁니다 (swr_cache). 변경 API 가 무효화한 뒤의
+#    첫 요청만 동기 계산합니다.
 _facets_cache = {}       # (가시성 조건, 내용 서명) -> (만료 시각, 집계 결과)
 _facets_lock = threading.Lock()
-_facets_inflight = {}    # 같은 키를 계산 중인 요청의 Event
+_facets_inflight = {}    # 같은 키를 계산 중인 표시 (swr_cache._Flight)
+_facets_failed = {}      # 백그라운드 갱신이 실패한 키 -> 다시 시도할 수 있는 시각
 FACETS_TTL = 120         # 초
 FACETS_KEEP = 8          # 캐시에 남겨 둘 항목 수
+# _invalidate_caches() 가 함께 비워야 하는 다른 모듈의 캐시 (faces 가 등록)
+_invalidate_hooks = []
+_facets_vis_snapshot = threading.local()   # 요청 컨텍스트 없이 도는 백그라운드 facets 계산용 가시성 SQL
+
+
+def register_invalidate_hook(fn):
+    """사진 DB 캐시를 비울 때(_invalidate_caches) 함께 비울 함수를 등록합니다."""
+    if callable(fn) and fn not in _invalidate_hooks:
+        _invalidate_hooks.append(fn)
+
+
 # 태그별 보기(api_photo_tags)는 태그·표지 사진 집계라 무겁습니다.
 _tags_cache = {}         # (가시성 조건, 내용 서명) -> (만료 시각, 태그 목록)
 _tags_lock = threading.Lock()
@@ -1020,9 +1036,12 @@ def api_photo_facets():
         if media_type not in ("image", "video"):
             media_type = None
         key = (str(cfg.get("db_path")), _visibility_clause(), _data_stamp(conn, cfg.get("db_path")), media_type)
-        compute = (lambda: _facets_heavy(conn, media_type)) if media_type else (lambda: _facets_heavy(conn))
-        heavy = _cached_or_compute(_facets_cache, _facets_lock, _facets_inflight, key,
-                                   FACETS_TTL, FACETS_KEEP, compute)
+        # 가시성 조건은 요청이 끝난 뒤 백그라운드 갱신 스레드에서 다시 읽을 수 없으므로(flask request 없음)
+        # 여기서 SQL 로 만들어 두고, 계산 함수는 자기 DB 연결을 열어 같은 스냅샷으로 집계합니다.
+        vis_sql = _vis_join_clause("fl")
+        compute = lambda: _facets_compute_fresh(media_type, vis_sql)
+        heavy = swr_cache.get_or_compute_swr(_facets_cache, _facets_lock, _facets_inflight, _facets_failed,
+                                             key, FACETS_TTL, FACETS_KEEP, compute)
         scan = pix.scan_job()
         # 진행 상태(스캔·변환·AI 분석)는 메모리만 보면 되므로 항상 새로 담습니다
         return jsonify({
@@ -1038,10 +1057,25 @@ def api_photo_facets():
         conn.close()
 
 
+def _facets_compute_fresh(media_type=None, vis_sql=None):
+    """facets 집계를 새 DB 연결로 계산합니다 (요청 연결을 닫은 뒤 백그라운드에서도 돌 수 있게).
+    _facets_heavy 는 기존 그대로의 인자 모양으로 부릅니다 (시험에서 _facets_heavy 를 바꿔 끼울 수 있음)."""
+    fresh_conn, _ = _db()
+    if fresh_conn is None:
+        raise RuntimeError("photo index DB가 없습니다")
+    prev = getattr(_facets_vis_snapshot, "join_sql", None)
+    _facets_vis_snapshot.join_sql = vis_sql
+    try:
+        return _facets_heavy(fresh_conn, media_type) if media_type else _facets_heavy(fresh_conn)
+    finally:
+        _facets_vis_snapshot.join_sql = prev
+        fresh_conn.close()
+
+
 def _invalidate_facets():
-    """사진 index DB 를 바꿔서 집계 숫자가 달라졌을 때 부릅니다."""
-    with _facets_lock:
-        _facets_cache.clear()
+    """사진 index DB 를 바꿔서 집계 숫자가 달라졌을 때 부릅니다.
+    캐시를 비우고, 비우기 전에 시작해 아직 돌고 있는 집계가 있으면 그 결과도 버립니다."""
+    swr_cache.invalidate(_facets_cache, _facets_lock, _facets_inflight, _facets_failed)
 
 
 def _invalidate_weight_cache():
@@ -1068,6 +1102,11 @@ def _invalidate_caches():
         _docs_cleanup_cache.update(key=None, at=0.0, value=None)   # 📄 스크린샷·문서 감지 후보 캐시도 비웁니다
     with _data_stamp_lock:
         _data_stamp_cache["value"] = None   # 다음 요청에서 내용 서명을 새로 셉니다
+    for hook in list(_invalidate_hooks):
+        try:
+            hook()
+        except Exception:
+            pass
 
 def _global_ctr(conn):
     """전체 평균 클릭률: SUM(click_count + 3*liked - 5*disliked) / SUM(MAX(view_count, click_count)).
@@ -1136,7 +1175,9 @@ def _facets_heavy(conn, media_type=None):
     """필터 선택지·요약 숫자 (전체 표를 훑는 부분이라 캐시합니다).
     상관 EXISTS 대신 photo_flags 커버링 인덱스를 LEFT JOIN 으로 붙여 같은 결과를 적은 비용으로 셉니다.
     media_type 을 주면(image/video) 그 종류만으로 좁혀 셉니다 (🎬 동영상 탭 선택지)."""
-    vis = _vis_join_clause("fl")
+    # 백그라운드 갱신 스레드는 요청 컨텍스트가 없어 _vis_join_clause() 를 그대로 못 쓰므로,
+    # 요청 때 만들어 둔 가시성 스냅샷이 있으면 그것을 씁니다.
+    vis = getattr(_facets_vis_snapshot, "join_sql", None) or _vis_join_clause("fl")
     live = "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND f.missing = 0)"
     type_sql, type_params = "", []
     if media_type in ("image", "video"):

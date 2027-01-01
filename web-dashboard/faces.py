@@ -15,6 +15,7 @@
 """
 
 import io
+import json
 import os
 import sqlite3
 import sys
@@ -30,6 +31,7 @@ import photos as photos_api
 import staff_hold
 import disk_detach   # 💾 디스크 안전 분리 — drain 중에는 얼굴 스캔을 시작하지 않음
 import photo_index as pix
+import swr_cache
 
 # ⚠️ ImageFile.LOAD_TRUNCATED_IMAGES 전역 설정은 건드리지 않습니다 (기본 False 유지 — 손상 감지 보존).
 
@@ -53,6 +55,22 @@ CLUSTERS_SAMPLE_COUNT = 4
 CROP_CACHE_DIR = pix.THUMB_DIR.parent / "face_crops"
 SCAN_DEFAULT_LIMIT = 50         # 대시보드 🔍 얼굴 스캔 기본 사진 수 (0 = 전체)
 SCAN_MAX_LIMIT = 50000
+
+# ---- /api/faces/people · /api/faces/status 캐시 (TTL + stale-while-revalidate) ----
+# 이름 붙인 사람 목록(2.1MB JSON, 646명이면 5~29초)과 상태 숫자(175k개 COUNT(*) 4번, 5~9초)는
+# 무거워서 잠깐 재사용합니다. 캐시가 있으면 TTL 이 지나도 그 값을 바로 돌려주고 백그라운드
+# 스레드 하나로 새 값을 계산해 바꿔 끼웁니다. 얼굴 변경 API(지정·병합·제외·무시 등)는
+# _invalidate() 로 캐시를 바로 비워, 다음 요청이 새 값을 동기 계산으로 돌려줍니다 (바로 반영).
+FACE_PEOPLE_TTL = 60            # 초
+FACE_STATUS_TTL = 30            # 초
+_face_people_cache = {}         # db_path -> (만료 시각, 사람 목록 JSON 문자열)
+_face_people_lock = threading.Lock()
+_face_people_inflight = {}
+_face_people_failed = {}
+_face_stats_cache = {}          # db_path -> (만료 시각, face_stats 숫자)
+_face_stats_lock = threading.Lock()
+_face_stats_inflight = {}
+_face_stats_failed = {}
 
 # Pixel(tools/photo_ai.py)이 사람 사진 분석을 마치면 Face 가 스스로 출근합니다.
 # - DASHBOARD_FACE_AUTO_SCAN=0 으로 끌 수 있고, TESTING·단위 테스트 실행 중에는 스레드를 띄우지 않습니다.
@@ -538,11 +556,22 @@ def _handle_os_error(exc):
                     "code": "storage_error"}), 503
 
 
+def _invalidate_face_caches():
+    """얼굴 목록·상태 캐시를 비우고 진행 중이던 계산 결과도 버립니다."""
+    swr_cache.invalidate(_face_people_cache, _face_people_lock, _face_people_inflight, _face_people_failed)
+    swr_cache.invalidate(_face_stats_cache, _face_stats_lock, _face_stats_inflight, _face_stats_failed)
+
+
 def _invalidate():
+    _invalidate_face_caches()
     try:
         photos_api._invalidate_caches()
     except Exception:
         pass
+
+
+# 사진 쪽 변경 API 가 photos._invalidate_caches() 를 부를 때 얼굴 캐시도 함께 비웁니다.
+photos_api.register_invalidate_hook(_invalidate_face_caches)
 
 
 def _crop_url(face_id, size=None):
@@ -715,19 +744,32 @@ def _samples_payload(conn, ids):
 
 # ---------------------------------------------------------------- 상태·목록
 
+def _face_stats_fresh():
+    """얼굴/사람 숫자(face_stats)를 새 DB 연결로 셉니다 — 캐시 갱신이 요청 연결과 무관하게 돌도록."""
+    conn, _ = _db()
+    if conn is None:
+        raise RuntimeError("photo index DB가 없습니다")
+    try:
+        return pf.face_stats(conn)
+    finally:
+        conn.close()
+
+
 @bp.route("/api/faces/status")
 def api_faces_status():
     """얼굴/사람 숫자와 llm-dashboard 얼굴 엔진 상태(짧게 확인, PC 가 잠들면 실패해도 그만)."""
     denied = _require_admin()
     if denied:
         return denied
-    conn, _ = _db()
+    conn, cfg = _db()
     if conn is None:
         return jsonify({"error": "photo index DB가 없습니다"}), 404
-    try:
-        data = pf.face_stats(conn)
-    finally:
-        conn.close()
+    conn.close()
+    # 무거운 COUNT(*) 들은 TTL + stale-while-revalidate 캐시로 (얼굴 변경 API 는 바로 비웁니다)
+    stats = swr_cache.get_or_compute_swr(_face_stats_cache, _face_stats_lock, _face_stats_inflight,
+                                         _face_stats_failed, str(cfg.get("db_path")), FACE_STATUS_TTL, 2,
+                                         _face_stats_fresh)
+    data = dict(stats)   # 캐시 원본을 건드리지 않게 복사한 뒤 요청마다 달라지는 상태를 담습니다
     try:
         engine = _remote_engine_state()
     except Exception as exc:   # 설정 파일 문제 등도 상태 확인을 막지 않게
@@ -841,16 +883,12 @@ def api_faces_clusters():
     return jsonify({"clusters": clusters, "count": len(clusters)})
 
 
-@bp.route("/api/faces/people")
-def api_faces_people():
-    """이름 붙인 사람들을 사진 수 많은 순으로. 사람마다 미리보기 얼굴(최대 4개)과 태그 이름.
-    숨긴 사람은 hidden, 라벨링 안 함으로 둔 사람은 no_label 목록으로 따로 돌려줍니다."""
-    denied = _require_admin()
-    if denied:
-        return denied
+def _faces_people_json():
+    """이름 붙인 사람 목록(+ 미리보기 얼굴)을 JSON 문자열로 만듭니다 (새 DB 연결, 캐시 갱신용).
+    무거운 응답이라 직렬화한 문자열까지 캐시해서 요청마다 다시 만들지 않습니다."""
     conn, _ = _db()
     if conn is None:
-        return jsonify({"error": "photo index DB가 없습니다"}), 404
+        raise RuntimeError("photo index DB가 없습니다")
     try:
         rows = conn.execute(
             f"""SELECT pe.id, pe.name, pe.note, pe.hidden, pe.no_label, pe.created_at, pe.updated_at,
@@ -876,7 +914,27 @@ def api_faces_people():
             })
     finally:
         conn.close()
-    return jsonify({"people": people, "count": len(people), "hidden": hidden, "no_label": no_label})
+    payload = {"people": people, "count": len(people), "hidden": hidden, "no_label": no_label}
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+@bp.route("/api/faces/people")
+def api_faces_people():
+    """이름 붙인 사람들을 사진 수 많은 순으로. 사람마다 미리보기 얼굴(최대 4개)과 태그 이름.
+    숨긴 사람은 hidden, 라벨링 안 함으로 둔 사람은 no_label 목록으로 따로 돌려줍니다."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    conn.close()
+    # 646명·2.1MB 응답을 매 요청 다시 만들지 않도록 TTL + stale-while-revalidate 캐시로
+    # (얼굴 변경 API 는 _invalidate() 로 바로 비워 다음 요청이 새 값을 돌려줍니다)
+    body = swr_cache.get_or_compute_swr(_face_people_cache, _face_people_lock, _face_people_inflight,
+                                        _face_people_failed, str(cfg.get("db_path")), FACE_PEOPLE_TTL, 2,
+                                        _faces_people_json)
+    return current_app.response_class(body, mimetype="application/json")
 
 
 @bp.route("/api/faces/group")
