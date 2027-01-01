@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""사진 디스크(data1)를 Backup 디스크(backup1)로 매일 복사하고(rsync), MyPassport 에는 data1 과 data2/키즈노트
-(= data2/Pictures/<YY년도>/<YYYYMM>)를 한 트리로 통합 백업하며(동영상 심볼릭 링크는 허용 폴더 안의 유효한 파일만
-따라가 실제 파일로 복사), data2 의 Pictures(키즈노트)·Videos 를 backup2 SD카드로 1:1 미러합니다.
+"""사진 디스크(data1)를 Backup 디스크(backup1)로 매일 복사하고(rsync), MyPassport 에는 data1 과
+data2/Pictures 를 함께 백업하며(data2 것은 data1 의 Pictures 와 섞이지 않게 data2/Pictures 폴더에 둠.
+동영상 심볼릭 링크는 허용 폴더 안의 유효한 파일만 따라가 실제 파일로 복사), data2 전체를 backup2 SD카드로 1:1 미러합니다.
 
 원본·대상은 config.json photo_index 의 media[0]·backup·backup2·videos·backup_sd 이며 path 와 fs_uuid 가 맞는
 디스크로 마운트되어 있을 때만 실행합니다 (빈 폴더를 원본으로 삼거나 SD카드 루트에 쓰지 않음).
 
-원본에서 지우거나 바꾼 파일은 바로 없애지 않고 대상 디스크의 .backup_deleted/<시각>[-data1|-kidsnote|-backup2]/ 에
+원본에서 지우거나 바꾼 파일은 바로 없애지 않고 대상 디스크의 .backup_deleted/<시각>[-data1|-data2|-backup2]/ 에
 30일 보관합니다. 2차(MyPassport) 백업이 성공하면 backup1 의 삭제 보관분을 MyPassport 로 넘겨 backup1 공간을 비웁니다.
 원본에서 폴더 이름을 바꾸거나 파일을 옮긴 것은 지우고 다시 복사하지 않고, 대상에서도 위치만 바꿉니다.
 한 번에 너무 많이 지워지거나 공간이 모자라면 아무것도 바꾸지 않고 멈춥니다.
 
-1차(data1→backup1) · 2차(data1+키즈노트→MyPassport) · backup2 미러(data2→backup2)는 서로 독립적으로 상태를 기록합니다.
+1차(data1→backup1) · 2차(data1+data2/Pictures→MyPassport) · backup2 미러(data2→backup2)는 서로 독립적으로 상태를 기록합니다.
 1차가 실패해도 2차·미러는 따로 시도합니다.
 
 사용법:
@@ -48,15 +48,16 @@ RESERVE = 5 * 1024 ** 3        # 복사 뒤에도 남겨 둘 공간 (최소 5 Gi
 STAMP_FORMAT = "%Y%m%d-%H%M%S"
 STAMP_RE = re.compile(r"^(\d{8}-\d{6})(?:-([A-Za-z0-9_]+))?$")
 EXCLUDES = ["/lost+found/", f"/{DELETED_DIR}/", "/Pictures/.incoming/", "/iPhone/.incoming/"]   # .incoming: 받는 중인 조각
-KIDSNOTE_DIR = "키즈노트"            # 백업 대상 쪽 폴더 이름 (MyPassport/myAgent_backup/키즈노트 · backup2/Pictures)
-KIDSNOTE_SRC = "Pictures"           # data2 원본 쪽: data2/Pictures/<YY년도>/<YYYYMM>/ (2026-12-31 키즈노트 연·월 통합)
-KIDSNOTE_SUBDIRS = ("20년도", "21년도", "22년도", "23년도", "24년도", "25년도", "26년도")
-KIDSNOTE_MIN_FILES = 25_000
-KIDSNOTE_MIN_BYTES = 50_000_000_000
+PICTURES_DIR = "Pictures"           # data2 원본 쪽: data2/Pictures/<YY년도>/<YYYYMM>/
+SECOND_DATA2_DIR = "data2"          # MyPassport/myAgent_backup/data2/Pictures — data1 의 Pictures 와 서로 지우지 않게 나눔
+OLD_PICTURES_DIR = "키즈노트"        # 2027-01-01 이전에 data2/Pictures 를 백업하던 폴더 이름 (있으면 새 위치로 옮김)
+PICTURES_SUBDIRS = ("20년도", "21년도", "22년도", "23년도", "24년도", "25년도", "26년도")
+PICTURES_MIN_FILES = 25_000
+PICTURES_MIN_BYTES = 50_000_000_000
 VIDEOS_DIR = "Videos"
 VIDEOS_MIN_FILES = 73
 VIDEOS_MIN_BYTES = 85_171_963_676
-BACKUP_SD_EXCLUDES = ["/lost+found/", f"/{DELETED_DIR}/"]
+BACKUP_SD_EXCLUDES = ["/lost+found/", f"/{DELETED_DIR}/", "/Pictures/.incoming/", "/받은파일/.incoming/"]
 STATUS_SECTIONS = ("second", "backup_sd")
 
 
@@ -160,7 +161,7 @@ def _linked_roots(data2):
 
 def load_second():
     """2차(MyPassport) 통합 백업에 필요한 원본·대상. 설정하지 않았으면 None. 꺼져 있는 2차 디스크는 켭니다.
-    data1(+허용 링크 추적) + data2/Pictures(키즈노트) → MyPassport/myAgent_backup/."""
+    data1(+허용 링크 추적) + data2/Pictures → MyPassport/myAgent_backup/."""
     cfg = _photo_index_cfg()
     media = cfg.get("media") or []
     if not media:
@@ -182,7 +183,7 @@ def load_second():
         raise BackupError(f"2차 백업 디스크 {dst_cfg['label']}({dst_cfg['path']})가 연결되어 있지 않습니다")
     backup1 = disks.load_backup_config()
     data2 = Path(videos["path"])
-    return {"data1": Path(data1["path"]), "data2": data2, "kidsnote": data2 / KIDSNOTE_SRC,
+    return {"data1": Path(data1["path"]), "data2": data2, "pictures2": data2 / PICTURES_DIR,
             "dst": Path(dst_cfg["path"], SECOND_DIR),
             "backup1": Path(backup1["path"]) if backup1.get("path") else None,
             "allowed_roots": _linked_roots(data2)}
@@ -233,8 +234,28 @@ def require_tree(path, label, min_files, min_bytes, subdirs=()):
     return files, size
 
 
-def require_kidsnote(path):
-    return require_tree(path, KIDSNOTE_DIR, KIDSNOTE_MIN_FILES, KIDSNOTE_MIN_BYTES, KIDSNOTE_SUBDIRS)
+def require_pictures2(path):
+    return require_tree(path, "data2/Pictures", PICTURES_MIN_FILES, PICTURES_MIN_BYTES, PICTURES_SUBDIRS)
+
+
+def second_pictures2_dir(dst, dry_run=False):
+    """MyPassport 에서 data2/Pictures 를 두는 폴더. 예전 이름(키즈노트)으로 남은 사본은 다시 복사하지 않고 이름만 바꿉니다.
+    dry_run 이면 바꾸지 않고 지금 사본이 있는 폴더를 돌려줍니다."""
+    new, old = Path(dst, SECOND_DATA2_DIR, PICTURES_DIR), Path(dst, OLD_PICTURES_DIR)
+    if os.path.lexists(new) or not old.is_dir():
+        return new
+    if dry_run:
+        return old
+    new.parent.mkdir(parents=True, exist_ok=True)
+    os.rename(old, new)
+    say(f"[*] {old} 를 {new} 로 옮김")
+    return new
+
+
+def _second_data1_excludes(dst):
+    """data1 을 2차로 복사할 때 건드리지 않을 폴더: data2 사본 (예전 이름으로 남아 있으면 그것도)."""
+    return [f"/{d}/" for d in (SECOND_DATA2_DIR, OLD_PICTURES_DIR)
+            if d == SECOND_DATA2_DIR or Path(dst, d).is_dir()]
 
 
 def _exclude_pattern(rel):
@@ -311,7 +332,7 @@ def unreadable_dirs(src):
 
 
 def rsync(src, dst, excludes, *extra, copy_links=False):
-    cmd = ["rsync", "-a", *(["-L"] if copy_links else []), "--delete-after", "--itemize-changes", "--stats",
+    cmd = ["rsync", "-a", *(["-L"] if copy_links else []), "--mkpath", "--delete-after", "--itemize-changes", "--stats",
            *(f"--exclude={e}" for e in excludes), *extra, f"{src}/", f"{dst}/"]
     r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", env={**os.environ, "LC_ALL": "C.UTF-8"})
     if r.returncode not in (0, 24):   # 24: 복사하는 사이 원본에서 사라진 파일이 있음 (다음 백업에서 반영)
@@ -488,7 +509,7 @@ def backup(src, dst, dry_run=False, force=False, now=None, copy_links=False, all
 
 
 def run(force=False):
-    """1차(data1→backup1) · 2차(data1+키즈노트→MyPassport) · backup2 미러를 차례로 하고 각각 결과를 남깁니다.
+    """1차(data1→backup1) · 2차(data1+data2/Pictures→MyPassport) · backup2 미러를 차례로 하고 각각 결과를 남깁니다.
     1차가 실패해도 2차·미러는 따로 시도하고, 실패한 것을 돌려줍니다."""
     if disk_detach.active():
         say("[i] 디스크 분리 준비 중이라 백업을 건너뜁니다")
@@ -521,21 +542,22 @@ def run(force=False):
 
 
 def _second_jobs(plan, force):
-    """2차 통합 백업의 두 복사 작업: (이름, 함수). 키즈노트 가드는 두 번째 작업 안에서 확인합니다."""
+    """2차 통합 백업의 두 복사 작업: (이름, 함수). data2/Pictures 가드는 두 번째 작업 안에서 확인합니다."""
     dst = plan["dst"]
+    pictures2 = second_pictures2_dir(dst)
     return [
         ("data1", lambda: backup(plan["data1"], dst, force=force, copy_links=True,
                                  allowed_link_roots=plan["allowed_roots"],
-                                 extra_excludes=[f"/{KIDSNOTE_DIR}/"], stamp_suffix="data1")),
-        (KIDSNOTE_DIR, lambda: (require_kidsnote(plan["kidsnote"]),
-                                backup(plan["kidsnote"], dst / KIDSNOTE_DIR, force=force,
-                                       deleted_root=dst / DELETED_DIR, stamp_suffix="kidsnote"))[1]),
+                                 extra_excludes=_second_data1_excludes(dst), stamp_suffix="data1")),
+        ("data2/Pictures", lambda: (require_pictures2(plan["pictures2"]),
+                                    backup(plan["pictures2"], pictures2, force=force, extra_excludes=["/.incoming/"],
+                                           deleted_root=dst / DELETED_DIR, stamp_suffix="data2"))[1]),
     ]
 
 
 def run_second(force=False):
-    """data1(+동영상 심링크 추적) + data2/Pictures(키즈노트) → MyPassport/myAgent_backup/ 통합 백업.
-    두 원본 중 하나가 실패해도 다른 하나는 시도하고, 공용 .backup_deleted 에 -data1 / -kidsnote 로 보관합니다."""
+    """data1(+동영상 심링크 추적) + data2/Pictures → MyPassport/myAgent_backup/ 통합 백업.
+    두 원본 중 하나가 실패해도 다른 하나는 시도하고, 공용 .backup_deleted 에 -data1 / -data2 로 보관합니다."""
     if not disks.load_backup2_config()["path"]:
         return
     if disk_detach.active():
@@ -582,7 +604,7 @@ def run_second(force=False):
 
 
 def run_backup_sd(force=False):
-    """data2(Videos·Pictures(키즈노트)) → backup2 1:1 미러."""
+    """data2 전체 → backup2 1:1 미러."""
     if not disks.load_backup_sd_config()["path"]:
         return
     if disk_detach.active():
@@ -599,7 +621,7 @@ def run_backup_sd(force=False):
             return
         src, dst = loaded
         require_tree(src / VIDEOS_DIR, VIDEOS_DIR, VIDEOS_MIN_FILES, VIDEOS_MIN_BYTES)
-        require_kidsnote(src / KIDSNOTE_SRC)
+        require_pictures2(src / PICTURES_DIR)
         dst.mkdir(parents=True, exist_ok=True)
         done = backup(src, dst, force=force, base_excludes=BACKUP_SD_EXCLUDES, stamp_suffix="backup2")
         finished = now_text()
@@ -639,15 +661,16 @@ def dry_run_all():
     second = load_second()
     if second:
         backup(second["data1"], second["dst"], dry_run=True, copy_links=True,
-               allowed_link_roots=second["allowed_roots"], extra_excludes=[f"/{KIDSNOTE_DIR}/"], stamp_suffix="data1")
-        require_kidsnote(second["kidsnote"])
-        backup(second["kidsnote"], second["dst"] / KIDSNOTE_DIR, dry_run=True,
-               deleted_root=second["dst"] / DELETED_DIR, stamp_suffix="kidsnote")
+               allowed_link_roots=second["allowed_roots"], extra_excludes=_second_data1_excludes(second["dst"]),
+               stamp_suffix="data1")
+        require_pictures2(second["pictures2"])
+        backup(second["pictures2"], second_pictures2_dir(second["dst"], dry_run=True), dry_run=True,
+               extra_excludes=["/.incoming/"], deleted_root=second["dst"] / DELETED_DIR, stamp_suffix="data2")
     sd = load_backup_sd()
     if sd:
         src2, dst2 = sd
         require_tree(src2 / VIDEOS_DIR, VIDEOS_DIR, VIDEOS_MIN_FILES, VIDEOS_MIN_BYTES)
-        require_kidsnote(src2 / KIDSNOTE_SRC)
+        require_pictures2(src2 / PICTURES_DIR)
         backup(src2, dst2, dry_run=True, base_excludes=BACKUP_SD_EXCLUDES, stamp_suffix="backup2")
 
 

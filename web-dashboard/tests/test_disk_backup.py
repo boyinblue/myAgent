@@ -150,17 +150,17 @@ class DiskBackupTest(unittest.TestCase):
             self.assertNotIn("비밀", str(failed))
 
     def _second(self, state="on", dst_uuid="cccc-3", videos_state="on", backup_sd_state=None):
-        """data1=self.src · backup1=self.dst · data2=tmp/data2(키즈노트·Videos) ·
+        """data1=self.src · backup1=self.dst · data2=tmp/data2(Pictures·Videos) ·
         MyPassport=tmp/second · (backup_sd_state 를 주면) backup2=tmp/backup2."""
         root = self.dst.parent
         disk, data2, sd = root / "second", root / "data2", root / "backup2"
         disk.mkdir(exist_ok=True)
         (data2 / "Videos").mkdir(parents=True, exist_ok=True)
         (data2 / "Videos" / "v.mp4").write_text("영상")
-        kids = data2 / db.KIDSNOTE_SRC
-        for sub in db.KIDSNOTE_SUBDIRS:
+        kids = data2 / db.PICTURES_DIR
+        for sub in db.PICTURES_SUBDIRS:
             (kids / sub).mkdir(parents=True, exist_ok=True)
-        (kids / db.KIDSNOTE_SUBDIRS[0] / "a.jpg").write_text("키즈")
+        (kids / db.PICTURES_SUBDIRS[0] / "a.jpg").write_text("키즈")
         states = {str(self.src): "on", str(self.dst): "on", str(data2): videos_state, str(disk): state}
         sd_cfg = dict(db.disks.SD_BACKUP_DEFAULTS)
         if backup_sd_state is not None:
@@ -181,8 +181,8 @@ class DiskBackupTest(unittest.TestCase):
                   mock.patch.object(db.disks, "load_backup_sd_config", return_value=sd_cfg),
                   mock.patch.object(db.disks, "state",
                                     side_effect=lambda m: (states.get(m.get("path", ""), "absent"), {})),
-                  mock.patch.object(db, "KIDSNOTE_MIN_FILES", 1),
-                  mock.patch.object(db, "KIDSNOTE_MIN_BYTES", 0),
+                  mock.patch.object(db, "PICTURES_MIN_FILES", 1),
+                  mock.patch.object(db, "PICTURES_MIN_BYTES", 0),
                   mock.patch.object(db, "VIDEOS_MIN_FILES", 1),
                   mock.patch.object(db, "VIDEOS_MIN_BYTES", 0)):
             p.start()
@@ -194,10 +194,10 @@ class DiskBackupTest(unittest.TestCase):
         (disk / "Documents").mkdir()
         (disk / "내 파일.txt").write_text("그대로")
         (self.dst / db.DELETED_DIR / "20260101-000000").mkdir(parents=True)
-        kids = self.src.parent / "data2" / db.KIDSNOTE_SRC / db.KIDSNOTE_SUBDIRS[0] / "a.jpg"
+        kids = self.src.parent / "data2" / db.PICTURES_DIR / db.PICTURES_SUBDIRS[0] / "a.jpg"
         db.run()
         self.assertEqual((disk / db.SECOND_DIR / "사진 1.jpg").read_text(), "a")
-        self.assertEqual((disk / db.SECOND_DIR / db.KIDSNOTE_DIR / db.KIDSNOTE_SUBDIRS[0] / "a.jpg").read_text(),
+        self.assertEqual((disk / db.SECOND_DIR / db.SECOND_DATA2_DIR / db.PICTURES_DIR / db.PICTURES_SUBDIRS[0] / "a.jpg").read_text(),
                          kids.read_text())
         self.assertTrue((disk / "Documents").is_dir())
         self.assertEqual((disk / "내 파일.txt").read_text(), "그대로")
@@ -300,50 +300,91 @@ class DiskBackupTest(unittest.TestCase):
         self.assertFalse((self.dst / "Pictures/out.mp4").exists())
         self.assertFalse((self.dst / "Pictures/broken.mp4").exists())
 
-    def test_second_protects_kidsnote_subtree_from_data1(self):
+    def test_second_protects_data2_subtree_from_data1(self):
         disk = self._second()
-        first, second = db.KIDSNOTE_SUBDIRS[0], db.KIDSNOTE_SUBDIRS[1]
-        (self.src / db.KIDSNOTE_DIR / first).mkdir(parents=True)
-        (self.src / db.KIDSNOTE_DIR / first / "data1.jpg").write_text("data1")
+        first, second = db.PICTURES_SUBDIRS[0], db.PICTURES_SUBDIRS[1]
+        (self.src / db.SECOND_DATA2_DIR / db.PICTURES_DIR / first).mkdir(parents=True)
+        (self.src / db.SECOND_DATA2_DIR / db.PICTURES_DIR / first / "data1.jpg").write_text("data1")
         db.run()
-        dst_kids = disk / db.SECOND_DIR / db.KIDSNOTE_DIR
+        dst_kids = disk / db.SECOND_DIR / db.SECOND_DATA2_DIR / db.PICTURES_DIR
         self.assertEqual((dst_kids / first / "a.jpg").read_text(), "키즈")
         self.assertFalse((dst_kids / first / "data1.jpg").exists())
         self.assertTrue((dst_kids / second).is_dir())
 
-    def test_kidsnote_delete_stays_inside_kidsnote(self):
+    def test_old_kidsnote_folder_is_renamed_not_copied_again(self):
         disk = self._second()
-        sub = db.KIDSNOTE_SUBDIRS[0]
-        kids_src = self.src.parent / "data2" / db.KIDSNOTE_SRC
-        dst_kids = disk / db.SECOND_DIR / db.KIDSNOTE_DIR
+        sub = db.PICTURES_SUBDIRS[0]
+        src = self.src.parent / "data2" / db.PICTURES_DIR / sub / "a.jpg"
+        root = disk / db.SECOND_DIR
+        old = root / db.OLD_PICTURES_DIR / sub / "a.jpg"
+        old.parent.mkdir(parents=True)
+        db.shutil.copy2(src, old)
+        inode = old.stat().st_ino
+        db.dry_run_all()
+        self.assertTrue(old.exists())                     # 확인만 할 때는 옮기지 않음
+        self.assertFalse((root / db.SECOND_DATA2_DIR).exists())
+        db.run()
+        new = root / db.SECOND_DATA2_DIR / db.PICTURES_DIR / sub / "a.jpg"
+        self.assertEqual(new.stat().st_ino, inode)
+        self.assertFalse((root / db.OLD_PICTURES_DIR).exists())
+        self.assertFalse((root / db.DELETED_DIR).exists())
+        db.run()                                          # 다시 돌려도 그대로
+        self.assertEqual(new.stat().st_ino, inode)
+
+    def test_same_path_on_both_disks_keeps_both_copies(self):
+        disk = self._second()
+        rel = Path(db.PICTURES_DIR, db.PICTURES_SUBDIRS[0], "a.jpg")
+        (self.src / rel).parent.mkdir(parents=True)
+        (self.src / rel).write_text("data1 사진")
+        for _ in range(2):
+            db.run()
+            self.assertEqual((disk / db.SECOND_DIR / rel).read_text(), "data1 사진")
+            self.assertEqual((disk / db.SECOND_DIR / db.SECOND_DATA2_DIR / rel).read_text(), "키즈")
+
+    def test_partial_uploads_on_data2_are_not_backed_up(self):
+        disk = self._second(backup_sd_state="on")
+        data2, sd = self.src.parent / "data2", self.dst.parent / "backup2"
+        for folder in (db.PICTURES_DIR, "받은파일"):
+            (data2 / folder / ".incoming").mkdir(parents=True)
+            (data2 / folder / ".incoming" / "x.part").write_text("조각")
+        (data2 / "받은파일" / "문서.txt").write_text("문서")
+        db.run()
+        self.assertEqual(list(disk.rglob("x.part")) + list(sd.rglob("x.part")), [])
+        self.assertEqual((sd / "받은파일" / "문서.txt").read_text(), "문서")
+
+    def test_data2_delete_stays_inside_data2(self):
+        disk = self._second()
+        sub = db.PICTURES_SUBDIRS[0]
+        kids_src = self.src.parent / "data2" / db.PICTURES_DIR
+        dst_kids = disk / db.SECOND_DIR / db.SECOND_DATA2_DIR / db.PICTURES_DIR
         sentinel = disk / db.SECOND_DIR / "Pictures" / "바깥.jpg"
         sentinel.parent.mkdir(parents=True, exist_ok=True)
         sentinel.write_text("보호")
-        db.backup(kids_src, dst_kids, deleted_root=dst_kids.parent / db.DELETED_DIR, stamp_suffix="kidsnote")
+        db.backup(kids_src, dst_kids, deleted_root=disk / db.SECOND_DIR / db.DELETED_DIR, stamp_suffix="data2")
         self.assertTrue((dst_kids / sub / "a.jpg").exists())
         (kids_src / sub / "a.jpg").unlink()
         now = datetime.now()
-        db.backup(kids_src, dst_kids, deleted_root=dst_kids.parent / db.DELETED_DIR,
-                  stamp_suffix="kidsnote", now=now)
+        db.backup(kids_src, dst_kids, deleted_root=disk / db.SECOND_DIR / db.DELETED_DIR,
+                  stamp_suffix="data2", now=now)
         self.assertFalse((dst_kids / sub / "a.jpg").exists())
         self.assertEqual(sentinel.read_text(), "보호")
-        kept = (dst_kids.parent / db.DELETED_DIR / (now.strftime(db.STAMP_FORMAT) + "-kidsnote")
+        kept = (disk / db.SECOND_DIR / db.DELETED_DIR / (now.strftime(db.STAMP_FORMAT) + "-data2")
                 / sub / "a.jpg")
         self.assertEqual(kept.read_text(), "키즈")
 
-    def test_kidsnote_guard_requires_subdirs_and_minimums(self):
+    def test_pictures2_guard_requires_subdirs_and_minimums(self):
         root = self.dst.parent / "kids_guard"
-        first = db.KIDSNOTE_SUBDIRS[0]
+        first = db.PICTURES_SUBDIRS[0]
         (root / first).mkdir(parents=True)
         (root / first / "x.jpg").write_text("x")
         with self.assertRaises(db.BackupError):   # 나머지 연도 폴더 없음
-            db.require_kidsnote(root)
-        for sub in db.KIDSNOTE_SUBDIRS[1:]:
+            db.require_pictures2(root)
+        for sub in db.PICTURES_SUBDIRS[1:]:
             (root / sub).mkdir()
-        with mock.patch.object(db, "KIDSNOTE_MIN_FILES", 5), self.assertRaises(db.BackupError):
-            db.require_kidsnote(root)
-        with mock.patch.object(db, "KIDSNOTE_MIN_FILES", 1), mock.patch.object(db, "KIDSNOTE_MIN_BYTES", 1):
-            self.assertEqual(db.require_kidsnote(root), (1, 1))
+        with mock.patch.object(db, "PICTURES_MIN_FILES", 5), self.assertRaises(db.BackupError):
+            db.require_pictures2(root)
+        with mock.patch.object(db, "PICTURES_MIN_FILES", 1), mock.patch.object(db, "PICTURES_MIN_BYTES", 1):
+            self.assertEqual(db.require_pictures2(root), (1, 1))
 
     def test_backup_sd_mirrors_data2(self):
         disk = self._second(backup_sd_state="on")
@@ -355,7 +396,7 @@ class DiskBackupTest(unittest.TestCase):
         (data2 / db.DELETED_DIR / "y").write_text("y")
         db.run()
         self.assertTrue((sd / "Videos" / "v.mp4").exists())
-        self.assertEqual((sd / db.KIDSNOTE_SRC / db.KIDSNOTE_SUBDIRS[0] / "a.jpg").read_text(), "키즈")
+        self.assertEqual((sd / db.PICTURES_DIR / db.PICTURES_SUBDIRS[0] / "a.jpg").read_text(), "키즈")
         self.assertFalse((sd / "stale.jpg").exists())
         self.assertFalse((sd / "lost+found").exists())
         self.assertFalse((sd / db.DELETED_DIR / "y").exists())
@@ -368,18 +409,18 @@ class DiskBackupTest(unittest.TestCase):
         self._second(backup_sd_state="on")
         sd = self.dst.parent / "backup2"
         (sd / "keep.jpg").write_text("유지")
-        with mock.patch.object(db, "KIDSNOTE_MIN_FILES", 50_000), \
+        with mock.patch.object(db, "PICTURES_MIN_FILES", 50_000), \
              self.assertRaisesRegex(db.BackupError, "backup2 미러"):
             db.run_backup_sd()
         self.assertEqual((sd / "keep.jpg").read_text(), "유지")
         self.assertEqual(db.read_status()["backup_sd"]["state"], "failed")
 
     def test_prune_handles_suffixed_stamps(self):
-        for name in ("20260101-053000-data1", "20260301-053000-kidsnote", "20260301-053000"):
+        for name in ("20260101-053000-data1", "20260301-053000-data2", "20260301-053000"):
             (self.dst / db.DELETED_DIR / name).mkdir(parents=True)
         db.prune(self.dst, datetime(2026, 3, 10))
         self.assertEqual({p.name for p in (self.dst / db.DELETED_DIR).iterdir()},
-                         {"20260301-053000-kidsnote", "20260301-053000"})
+                         {"20260301-053000-data2", "20260301-053000"})
 
     def test_status_preserves_stage_sections(self):
         with mock.patch.object(db, "STATUS", self.dst.parent / "status.json"):

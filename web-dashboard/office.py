@@ -1030,7 +1030,7 @@ def _disk_backup_detail(info):
     second = info.get("second") if isinstance(info.get("second"), dict) else {}
     backup_sd = info.get("backup_sd") if isinstance(info.get("backup_sd"), dict) else {}
     if second.get("state") == "running":
-        return "data1+키즈노트 → MyPassport 통합 백업"
+        return "data1+data2/Pictures → MyPassport 통합 백업"
     if backup_sd.get("state") == "running":
         return "data2 → backup2 미러"
     return "사진 디스크 → SD카드 복사"

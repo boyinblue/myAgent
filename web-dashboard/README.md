@@ -118,8 +118,8 @@ Data에서 폴더 이름을 바꾸거나 옮긴 파일은 다시 복사하지 �
 지우거나 바꾼 파일은 Backup 디스크의 `.backup_deleted/<시각>/`에 30일 보관하며, 2차 백업까지 성공하면 이 보관분을 2차 디스크로 넘겨 공간을 비웁니다. 한 번에 2,000개 넘게 지워지거나
 공간이 모자라면 멈추고 텔레그램으로 알립니다. 확인만 하려면 `--dry-run`, 많은 삭제가 맞다면 `--force`를 붙여 실행하세요.
 
-`photo_index.backup2`(MyPassport)를 설정하면 위 백업이 성공한 뒤 Backup 디스크를 그 디스크의 `myAgent_backup/`으로 한 번 더
-복사합니다. 이 폴더 밖의 파일은 건드리지 않으며, `MyPassport` 파일 공유에도 보이지 않습니다.
+`photo_index.backup2`(MyPassport)를 설정하면 Data 디스크를 그 디스크의 `myAgent_backup/`으로 한 번 더 복사하고,
+`data2/Pictures`는 `myAgent_backup/data2/Pictures/`에 복사합니다(Data의 `Pictures`와 섞이지 않게 나눔). 이 폴더 밖의 파일은 건드리지 않으며, `MyPassport` 파일 공유에도 보이지 않습니다.
 Backup 디스크는 Samba에 `Backup`이라는 읽기 전용 공유(`path = /mnt/data`, `read only = yes`)로 엽니다.
 
 사무실의 Cloud가 담당합니다. 팝업에서 마지막 결과를 보여 주고, 부르면 SD카드 백업 뒤에 Drive 백업을 이어서 합니다.
