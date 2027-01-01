@@ -541,9 +541,9 @@ def run_migrate_tick(force=False):
 # ---------------------------------------------------------------- 상태 조회 · API
 
 def primary_media_dir():
-    """phone_upload 가 쓰는 원래 사진 매체 루트 (config.json). 모르면 None."""
+    """phone_upload 가 지금 쓰는 사진 매체 루트 — phone_upload.medium, 없으면 여유가 가장 많은 매체. 모르면 None."""
     try:
-        cfg = pix.load_config()
+        cfg = json.loads(Path(pix.CONFIG_PATH).read_text(encoding="utf-8"))
     except Exception:
         return None
     media = ((cfg.get("photo_index") or {}).get("media") or [])
@@ -551,7 +551,7 @@ def primary_media_dir():
     pu = cfg.get("phone_upload") or {}
     chosen = next((m for m in media if m.get("name") == pu.get("medium")), None)
     if chosen is None and media:
-        chosen = media[0]
+        chosen = pix.roomiest_medium(media)[0] or media[0]
     if not chosen or not chosen.get("path"):
         return None
     return Path(str(chosen["path"]))

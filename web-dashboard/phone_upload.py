@@ -1,7 +1,7 @@
 """아이폰 앱(myAgent Photos)이 사진을 올리는 API.
 
 인증: 요청 헤더 `Authorization: Bearer <토큰>`. 토큰은 .env 의 PHONE_UPLOAD_TOKEN (여러 개면 쉼표로 구분).
-저장: config.json photo_index.media 중 phone_upload.medium 매체의 <phone_upload.dir>/<YY>년도/<YYYYMM>/ 아래
+저장: config.json photo_index.media 중 지금 여유 공간이 가장 많은 매체(phone_upload.medium 을 적으면 늘 그 매체)의 <phone_upload.dir>/<YY>년도/<YYYYMM>/ 아래
       (기본 Pictures → Pictures/26년도/202612/ — USB 자동 복사와 같은 사진 폴더 규칙).
       매체가 연결되어 있지 않으면(SD카드에 쓰는 사고 방지) 503 을 돌려줍니다.
 일시 중지(upload_pause)이거나 디스크를 일부러 분리해 둔 동안에는 error 없는 503 을 돌려줍니다 (_paused).
@@ -196,7 +196,8 @@ def _settings():
     s = dict(raw.get("phone_upload") or {})
     s.setdefault("dir", "Pictures")
     media = raw.get("photo_index", {}).get("media", [])
-    s["medium"] = next((m for m in media if m.get("name") == s.get("medium")), media[0] if media else None)
+    fixed = next((m for m in media if m.get("name") == s.get("medium")), None)
+    s["media"] = [fixed] if fixed else media   # 저장할 수 있는 매체 후보
     return s
 
 
@@ -233,13 +234,25 @@ def _db():
 def _root():
     """(업로드 루트 Path, 오류 메시지). 매체가 연결되어 있지 않으면 루트는 None."""
     s = _settings()
-    m = s["medium"]
-    if not m:
-        return None, "config.json photo_index.media 에 매체가 없습니다"
-    ok, reason, _ = pix.check_medium(m)
-    if not ok:
-        return None, f"{m.get('name')}: {reason}"
-    return Path(m["path"]).resolve(), s["dir"].strip("/") or "Pictures"
+    _, root, error = pix.roomiest_medium(s["media"])
+    if root is None:
+        return None, error
+    return root, s["dir"].strip("/") or "Pictures"
+
+
+def _medium_at(root):
+    """저장한 루트 경로에 해당하는 매체 설정 (여유 공간은 계속 바뀌므로 다시 고르지 않고 저장한 곳으로 찾습니다)."""
+    with open(pix.CONFIG_PATH, encoding="utf-8") as f:
+        media = json.load(f).get("photo_index", {}).get("media", [])
+    want = Path(root).resolve()
+    return next((m for m in media if m.get("path") and Path(m["path"]).resolve() == want), None)
+
+
+def _clear_detached():
+    """분리해 둔 디스크가 돌아왔으면 표시를 지워 다음에 빠지면 고장으로 알립니다.
+    다른 디스크에 저장하는 동안에는 아직 빠져 있는 디스크의 표시를 지우지 않습니다."""
+    if upload_pause.is_detached() and all(pix.check_medium(m)[0] for m in _settings()["media"]):
+        upload_pause.set_detached(False)
 
 
 def pictures_folder(when, root_dir="Pictures"):
@@ -375,7 +388,7 @@ def api_phone_upload():
                     return _paused(upload_token)
                 _drain(upload_token)
                 return jsonify({"error": f"저장 매체를 쓸 수 없습니다 — {sub}"}), 503
-            upload_pause.set_detached(False)   # 디스크가 돌아왔으므로 다음에 빠지면 고장으로 알립니다
+            _clear_detached()
 
             # 원래 매체 여유가 기준보다 낮으면 보조 드라이브에 임시 저장합니다.
             # 받는 도중의 .incoming 임시 파일도 고른 드라이브에 써서 원래 매체를 더 채우지 않습니다.
@@ -595,7 +608,9 @@ def _fill_gif_taken_at(conn, photo_id, rel):
 def _index_saved(conn, root, rel):
     """방금 저장한 파일 하나를 photos·photo_files 에 반영하고 photos.id 를 돌려줍니다."""
     cfg = pix.load_config()
-    m = _settings()["medium"]
+    m = _medium_at(root)
+    if m is None:
+        raise RuntimeError(f"config.json 에 없는 매체입니다: {root}")
     ok, reason, info = pix.check_medium(m)
     if not ok:
         raise RuntimeError(f"매체를 인덱싱할 수 없습니다: {reason}")
@@ -1554,7 +1569,7 @@ def api_photos_upload():
         if upload_pause.is_detached():
             return jsonify({"error": upload_pause.MESSAGE, "code": "upload_paused"}), 503
         return jsonify({"error": f"저장 매체를 쓸 수 없습니다 — {sub}"}), 503
-    upload_pause.set_detached(False)   # 디스크가 돌아왔으므로 다음에 빠지면 고장으로 알립니다
+    _clear_detached()
     target_root, overflowed = storage_overflow.pick_target_dir(root)
     incoming = target_root / sub / ".incoming"
     incoming.mkdir(parents=True, exist_ok=True)

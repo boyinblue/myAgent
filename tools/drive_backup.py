@@ -727,21 +727,21 @@ def upload_config(work, stamp):
            "--backup-dir", f"{REMOTE}/_history/{stamp}/config")
 
 
-def phone_upload_dir():
-    """아이폰 사진이 저장되는 폴더 (web-dashboard/phone_upload.py 와 같은 규칙). 없으면 None."""
+def phone_upload_dirs():
+    """아이폰 사진이 저장될 수 있는 폴더 목록 (web-dashboard/phone_upload.py 와 같은 후보)."""
     cfg = read_json(ROOT / "config.json") or {}
     up, media = cfg.get("phone_upload") or {}, (cfg.get("photo_index") or {}).get("media") or []
-    medium = next((m for m in media if m.get("name") == up.get("medium")), media[0] if media else None)
-    path = medium and Path(medium["path"]) / (up.get("dir", "iPhone").strip("/") or "iPhone")
-    return path if path and path.is_dir() else None
+    fixed = [m for m in media if m.get("name") == up.get("medium")]
+    sub = up.get("dir", "iPhone").strip("/") or "iPhone"
+    return [p for p in (Path(m["path"]) / sub for m in fixed or media) if p.is_dir()]
 
 
 def phone_busy():
     """아이폰 사진을 받는 중인지. SMB·SFTP 로 들어온 것도 알 수 있게 폴더의 파일 시각으로 봅니다."""
-    folder = phone_upload_dir()
-    if folder is None:
+    folders = phone_upload_dirs()
+    if not folders:
         return False
-    r = subprocess.run(["find", str(folder), "-cmin", f"-{PHONE_QUIET_MIN}", "-print", "-quit"], capture_output=True, text=True)
+    r = subprocess.run(["find", *map(str, folders), "-cmin", f"-{PHONE_QUIET_MIN}", "-print", "-quit"], capture_output=True, text=True)
     return bool(r.stdout.strip())
 
 

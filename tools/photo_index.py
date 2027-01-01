@@ -73,6 +73,7 @@ import math
 import os
 import posixpath
 import re
+import shutil
 import sqlite3
 import struct
 import subprocess
@@ -1093,6 +1094,27 @@ def check_medium(m):
     if want and (info["uuid"] or "").lower() != want.lower():
         return False, f"다른 매체가 연결되어 있습니다 (UUID {info['uuid']} ≠ {want})", info
     return True, "", info
+
+
+def roomiest_medium(media):
+    """쓸 수 있는 매체 중 여유 공간이 가장 많은 것 → (매체 설정, 루트 Path, 오류 메시지). 하나도 없으면 (None, None, 사유).
+    여유가 같으면 config.json 에 먼저 적힌 매체를 고릅니다."""
+    best, best_root, best_free, error = None, None, -1, None
+    for m in media:
+        ok, reason, _ = check_medium(m)
+        if ok:
+            root = Path(m["path"]).resolve()
+            try:
+                free = shutil.disk_usage(root).free
+            except OSError as exc:
+                ok, reason = False, str(exc)
+        if not ok:
+            error = error or f"{m.get('name')}: {reason}"
+        elif free > best_free:
+            best, best_root, best_free = m, root, free
+    if best is None:
+        return None, None, error or "config.json photo_index.media 에 매체가 없습니다"
+    return best, best_root, None
 
 
 def upsert_medium(conn, m, info, path):

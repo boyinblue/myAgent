@@ -15,7 +15,6 @@ import shutil
 import threading
 import time
 import uuid
-from pathlib import Path
 
 from flask import Blueprint, jsonify, request
 
@@ -44,23 +43,10 @@ def _inbox():
     media = raw.get("photo_index", {}).get("media", [])
     if settings.get("medium"):
         media = [m for m in media if m.get("name") == settings["medium"]]
-    best, best_free, error = None, -1, "config.json 에 받은 파일함으로 쓸 매체가 없습니다"
-    for m in media:
-        ok, reason, _ = pix.check_medium(m)
-        if not ok:
-            error = f"{m.get('name')}: {reason}"
-            continue
-        root = Path(m["path"]).resolve()
-        try:
-            free = shutil.disk_usage(root).free
-        except OSError as exc:
-            error = f"{m.get('name')}: {exc}"
-            continue
-        if free > best_free:
-            best, best_free = root, free
-    if best is None:
+    _, root, error = pix.roomiest_medium(media)
+    if root is None:
         return None, error
-    return best / (phone_upload._clean(settings.get("dir"), DEFAULT_DIR)), None
+    return root / (phone_upload._clean(settings.get("dir"), DEFAULT_DIR)), None
 
 
 def _fit_name(name):
