@@ -144,9 +144,14 @@ LIVE_FILE_SQL = "EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id AND
 # 현재 활성 정리함(photo_trash)에 있어 되돌릴 수 있는 파일 행인지 (photo_files 행 별칭 f 기준).
 # 되돌리지 않았고(restored_at IS NULL) 완전히 지우지도 않은(purged_at IS NULL) 행만 — 정상 정리(manual·gif·duplicate·similar·heic)로
 # 휴지통(.photo_trash)에 옮긴 파일입니다. 완전 삭제(purged_at) 뒤에는 파일이 실제로 없어진 것이라 다시 missing(Disconnected)으로 봅니다.
+# · reason='trim' 은 동영상 자르기(원본 교체) 때 옛 원본(다른 sha256)을 정리함에 보관만 하는 백업 행입니다.
+#   같은 photo_id·media_id·rel_path 가 유지된 채 살아 있는 새 파일(missing = 0)로 교체되므로, 이 백업 행을 활성 정리함으로
+#   세면 상세보기의 살아 있는 파일이 '(휴지통에 있음)'으로 잘못 표시됩니다 — trim 백업 행은 제외합니다.
+# · 정리함으로 옮긴 파일 행은 trash_files 가 missing = 1 로 표시합니다. missing = 0 인 살아 있는 행은 정리함 파일이 아닙니다.
 IN_ACTIVE_TRASH_SQL = (
     "EXISTS (SELECT 1 FROM photo_trash t WHERE t.photo_id = f.photo_id AND t.media_id = f.media_id"
-    " AND t.rel_path = f.rel_path AND t.restored_at IS NULL AND t.purged_at IS NULL)")
+    " AND t.rel_path = f.rel_path AND t.restored_at IS NULL AND t.purged_at IS NULL"
+    " AND COALESCE(t.reason, '') != 'trim' AND COALESCE(f.missing, 0) = 1)")
 NOT_IN_ACTIVE_TRASH_SQL = f"NOT {IN_ACTIVE_TRASH_SQL}"
 # 스캔에서 사라져 missing = 1 로 남았어도, 활성 정리함(photo_trash)에 있는 파일은 정상 정리한 파일이라
 # Disconnected / 사라진 파일(로컬에 없는 파일)로 세지 않습니다

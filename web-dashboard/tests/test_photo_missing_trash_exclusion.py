@@ -11,6 +11,8 @@
 - 완전 삭제(purged_at) 또는 되돌림(restored_at) 표시가 된 정리함 행은 활성 정리가 아니라서 다시 사라진 파일로 보입니다
   (둘 다 NULL 인 행만 활성 정리함).
 - 같은 photo_id 에 살아 있는 사본(missing = 0)이 있는 사진은 그대로 목록에 보이고, 정리함 사본은 사라진 파일로 세지 않습니다.
+- 동영상 자르기 원본 교체의 trim 백업 행(reason='trim')은 옛 원본을 보관만 하는 행이라 활성 정리함이 아닙니다:
+  살아 있는 새 파일(missing = 0)은 in_trash = 0, trim 행만 있는 missing = 1 파일은 진짜 사라진 파일로 봅니다.
 - DB 정리(POST /api/photos/missing/purge · /api/photos/absent/purge)는 활성 정리함 파일 행을 건너뛰고(skipped_in_trash),
   정리함 탭(GET /api/photos/trash · restore)은 그대로 동작합니다.
 
@@ -378,7 +380,63 @@ class PhotoMissingTrashExclusionTest(unittest.TestCase):
         row = next(b for b in batches if b["batch"] == batch)
         self.assertEqual((row["in_trash"], row["restored"]), (0, 1))
 
-    # ---- 6. 대시보드 배선 (뷰어 안내·파일 목록 라벨·사라진 파일 카드 문구) ----
+    # ---- 6. 동영상 자르기 원본 백업(reason='trim') 은 활성 정리함이 아니다 ----
+
+    def test_trim_backup_row_does_not_mark_live_file_as_in_trash(self):
+        """원본 교체 자르기 뒤 살아 있는 새 파일(missing=0)이 같은 경로의 trim 백업 행 때문에
+        '(휴지통에 있음)'(in_trash=1)으로 보이지 않아야 합니다. 일반 삭제+missing=1 파일은 그대로 in_trash=1."""
+        trimmed = self.add_photo(
+            [(1, "2026/12/CLIP.mp4", 0)], on_disk=True,
+            trash=[{"media_id": 1, "rel_path": "2026/12/CLIP.mp4", "reason": "trim",
+                    "batch": "20261219-120000-trim"}])
+        manual = self.add_photo(
+            [(1, "2024/m/IMG_1.JPG", 1)],
+            trash=[{"media_id": 1, "rel_path": "2024/m/IMG_1.JPG", "reason": "manual"}])
+        self.make_admin(True)
+
+        # 상세보기: 살아 있는 파일은 missing=0 · in_trash=0, 사진은 Disconnected 아님
+        dt = self.call("get", f"/api/photos/{trimmed['id']}").get_json()
+        self.assertEqual(dt["files"][0]["missing"], 0)
+        self.assertFalse(dt["files"][0]["in_trash"])
+        self.assertFalse(dt["disconnected"])
+        self.assertEqual(dt["missing_file_count"], 0)
+        # 사라진 파일 현황에도 잡히지 않고 in_trash_count 에도 세지 않습니다
+        data = self.call("get", "/api/photos/missing").get_json()
+        self.assertEqual((data["missing_files_count"], data["orphan_photos_count"], data["in_trash_count"]), (0, 0, 1))
+        self.assertEqual([it["file_id"] for it in data["items"]], [])
+        # 일반 삭제 + missing=1 파일은 기존처럼 in_trash=1
+        dm = self.call("get", f"/api/photos/{manual['id']}").get_json()
+        self.assertTrue(dm["files"][0]["in_trash"])
+        self.assertFalse(dm["disconnected"])
+        self.assertEqual(self.ids_of("/api/photos?has=missing&per_page=60"), set())
+
+    def test_trim_backup_row_alone_is_not_active_trash_for_missing_file(self):
+        """missing=1 파일에 trim 백업 행만 있으면(잘린 파일이 사라진 경우) 활성 정리함이 아니라 진짜 사라진 파일입니다.
+        같은 파일에 일반 삭제 행이 함께 있으면 그 행으로 활성 정리함(in_trash=1)입니다."""
+        gone = self.add_photo(
+            [(1, "2026/12/CLIP2.mp4", 1)],
+            trash=[{"media_id": 1, "rel_path": "2026/12/CLIP2.mp4", "reason": "trim",
+                    "batch": "20261219-130000-trim"}])
+        both = self.add_photo(
+            [(1, "2024/b/IMG_2.JPG", 1)],
+            trash=[{"media_id": 1, "rel_path": "2024/b/IMG_2.JPG", "reason": "trim",
+                    "batch": "20261219-130001-trim"},
+                   {"media_id": 1, "rel_path": "2024/b/IMG_2.JPG", "reason": "manual",
+                    "batch": "20261219-130002-manual"}])
+        self.make_admin(True)
+
+        dg = self.call("get", f"/api/photos/{gone['id']}").get_json()
+        self.assertFalse(dg["files"][0]["in_trash"])
+        self.assertTrue(dg["disconnected"])
+        db = self.call("get", f"/api/photos/{both['id']}").get_json()
+        self.assertTrue(db["files"][0]["in_trash"])
+        self.assertFalse(db["disconnected"])
+        self.assertEqual(self.ids_of("/api/photos?has=missing&per_page=60"), {gone["id"]})
+        data = self.call("get", "/api/photos/missing").get_json()
+        self.assertEqual((data["missing_files_count"], data["in_trash_count"]), (1, 1))
+        self.assertEqual([it["file_id"] for it in data["items"]], [gone["file_ids"][0]])
+
+    # ---- 7. 대시보드 배선 (뷰어 안내·파일 목록 라벨·사라진 파일 카드 문구) ----
 
     def test_template_wiring_for_trash_exclusion(self):
         for needle in ("const missing = files.filter((f) => f.missing && !f.in_trash);",

@@ -373,6 +373,23 @@ class PhotoTrimApiTest(unittest.TestCase):
         items = lst.get_json()["items"]
         self.assertTrue(any(it["id"] == t["id"] and it["media_type"] == "video" for it in items))
 
+    def test_replace_detail_does_not_mark_live_file_as_in_trash(self):
+        """원본 교체 자르기 뒤 살아 있는 새 파일(missing=0)은 trim 백업 행 때문에 '(휴지통에 있음)'이 아닙니다."""
+        self.make_admin()
+        resp = self.trim(start_sec=1.0, end_sec=3.0, mode="copy", target="replace")
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True)[:300])
+        detail = self.call("get", f"/api/photos/{self.photo_id}")
+        self.assertEqual(detail.status_code, 200, detail.get_data(as_text=True)[:300])
+        d = detail.get_json()
+        f = next(it for it in d["files"] if it["id"] == self.file_id)
+        self.assertEqual(f["missing"], 0)
+        self.assertFalse(f["in_trash"])
+        self.assertFalse(d["disconnected"])
+        self.assertEqual(d["missing_file_count"], 0)
+        miss = self.call("get", "/api/photos/missing").get_json()
+        self.assertEqual((miss["missing_files_count"], miss["in_trash_count"], miss["orphan_photos_count"]),
+                         (0, 0, 0))
+
     # ---- reencode + replace ----
 
     def test_reencode_replace_is_accurate_and_keeps_codec(self):
