@@ -5816,18 +5816,69 @@ class TranscodeStopped(Exception):
     """should_stop 이 True 를 돌려줘 변환을 그만둠 (만들던 파일은 지움)."""
 
 
-def _compat_ffmpeg_cmd(src, dst):
+COMPAT_AV_SYNC_EPSILON = 0.001   # 이보다 작은 스트림 시작 시각 차이는 무시 (컨테이너 반올림 수준)
+
+
+def _compat_av_offset(src):
+    """입력 비디오 첫 스트림(v:0)과 첫 오디오 스트림(a:0)의 시작 시각 차이(초) = video_start - audio_start.
+
+    양수면 오디오가 먼저 시작한 것(오디오 머리를 그만큼 잘라야 비디오 첫 프레임과 싱크가 맞음),
+    음수면 오디오가 늦게 시작한 것(그만큼 지연해야 함). 오디오가 없거나 잴 수 없으면 0.0.
+    """
+    info = ffprobe(str(src))
+    if not info:
+        return 0.0
+    video = audio = None
+    for s in info.get("streams") or []:
+        if s.get("codec_type") == "video" and video is None:
+            video = s
+        elif s.get("codec_type") == "audio" and audio is None:
+            audio = s
+    if video is None or audio is None:
+        return 0.0
+    try:
+        offset = float(video.get("start_time")) - float(audio.get("start_time"))
+    except (TypeError, ValueError):
+        return 0.0
+    return offset if math.isfinite(offset) else 0.0
+
+
+def _compat_audio_filter(audio_offset):
+    """호환 변환의 -af 필터 문자열 (audio_offset = video_start - audio_start).
+
+    오디오가 비디오보다 먼저 시작하면(양수) 그만큼 오디오 머리를 atrim 으로 잘라 비디오 첫 프레임에 맞춥니다.
+    atrim=start 는 필터에 들어오는 PTS 기준이고, 넣은 값이 실제로 잘리려면 먼저 asetpts=PTS-STARTPTS 로
+    스트림 첫 시점을 0으로 다시 매긴 뒤 그 차이만큼 잘라야 합니다 (원본 PTS 기준 값이면 아무것도 안 잘림).
+    자르고 나면 남은 오디오의 첫 PTS 가 0 이 아니므로 뒤에 asetpts=PTS-STARTPTS 를 한 번 더 붙입니다
+    (없으면 출력에 빈 edit(elst)와 start_time>0 이 생깁니다).
+    반대로 오디오가 늦게 시작하면(음수) adelay 로 앞에 무음을 넣어 비디오에 맞추고,
+    차이가 거의 없으면 기존처럼 asetpts 만 합니다.
+    """
+    if audio_offset > COMPAT_AV_SYNC_EPSILON:
+        return f"asetpts=PTS-STARTPTS,atrim=start={audio_offset:.6f},asetpts=PTS-STARTPTS"
+    if audio_offset < -COMPAT_AV_SYNC_EPSILON:
+        return f"asetpts=PTS-STARTPTS,adelay={int(round(-audio_offset * 1000))}:all=1"
+    return "asetpts=PTS-STARTPTS"
+
+
+def _compat_ffmpeg_cmd(src, dst, audio_offset=None):
     """브라우저 호환 H.264/AAC MP4 변환 명령 (인자 리스트만).
 
     시작 타임스탬프를 0으로 정규화합니다(setpts/asetpts). 아이폰에서 자른 영상처럼 스트림마다 시작 시각이
     밀린 입력(예: 비디오 1.466초·AAC 1.280초)을 그대로 변환하면 출력 MP4 에 빈 edit(elst)가 생기고
     start_time>0 이 되어 브라우저가 첫 프레임까지 기다리거나 재생 중 길이가 바뀌는 문제가 있었습니다.
+    여기에 더해 스트림별 0 정규화만 하면 먼저 시작한 오디오가 그 차이(0.17~0.19초)만큼 늦게 들리므로,
+    입력의 스트림 시작 시각 차이를 재서(_compat_av_offset) 오디오 머리를 잘라(또는 지연해) 싱크를 맞춥니다.
     setpts 는 기존 스케일 필터 앞에 붙이고, 오디오가 없는 영상도 있으므로 -af 는 -map 0:a:0? 와 함께 둡니다
     (출력 오디오 스트림이 없으면 ffmpeg 가 이 옵션을 그냥 무시합니다).
+    audio_offset 을 직접 넘기면 ffprobe 없이 그 값으로 명령을 만듭니다 (테스트용).
     """
+    if audio_offset is None:
+        audio_offset = _compat_av_offset(src)
     scale = "scale='if(gt(iw,ih),min(1280,iw),-2)':'if(gt(iw,ih),-2,min(1280,ih))',format=yuv420p"
     return ["nice", "-n", "10", "ffmpeg", "-v", "error", "-nostats", "-progress", "pipe:1", "-y", "-i", str(src),
-            "-map", "0:v:0", "-map", "0:a:0?", "-vf", f"setpts=PTS-STARTPTS,{scale}", "-af", "asetpts=PTS-STARTPTS",
+            "-map", "0:v:0", "-map", "0:a:0?", "-vf", f"setpts=PTS-STARTPTS,{scale}",
+            "-af", _compat_audio_filter(audio_offset),
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
             "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-movflags", "+faststart", str(dst)]
 

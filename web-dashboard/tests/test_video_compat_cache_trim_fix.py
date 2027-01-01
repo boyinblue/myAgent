@@ -11,6 +11,12 @@
   시작 타임스탬프를 0으로 정규화합니다.
   - 실제 ffmpeg: 스트림마다 시작 시각이 밀린(비디오·AAC·0초 오디오) 입력에서도 출력 start_time=0.000·빈 edit 없음·디코드 오류 0
   - 오디오가 없는 영상도 안전하게 변환합니다.
+- A/V 싱크(2027-01-01 후속): 오디오가 비디오보다 먼저 시작하는 입력(아이폰 트림본: 비디오 1.465990 vs AAC 1.280000)은
+  스트림별 0 정규화만 하면 오디오가 그 차이(0.186초)만큼 늦게 들립니다.
+  - `_compat_av_offset(src)` = `video_start - audio_start` (양수 = 오디오가 먼저 시작, 오디오 없으면/실패 0.0)
+  - 양수면 `-af "asetpts=PTS-STARTPTS,atrim=start=<차이>,asetpts=PTS-STARTPTS"` 로 오디오 머리를 그만큼 잘라 둘 다 0에서 시작
+    (atrim=start 는 필터 입력 PTS 기준이라 먼저 asetpts 로 0부터 다시 매긴 뒤 잘라야 하고, 뒤의 asetpts 가 없으면 빈 edit 가 생깁니다)
+  - 음수면 `-af "asetpts=PTS-STARTPTS,adelay=<ms>:all=1"` 로 오디오 앞에 무음을 넣습니다.
 - `api_photo_video_compat` · `api_photo_trash_compat`: 응답 Cache-Control: no-store (206 구간·옛 변환본 캐시 방지).
 - 목록 요약의 동영상 항목에 sha256 이 실려 프런트(videos.js)가 `/video/compat?x=1&s=<sha 앞 16자>` 로 캐시를 구분합니다.
 - dashboard.html: showViewerVideo·playCompatVideo·loadVideoTrimCompat 이 compat URL 에 sha16 을 붙이고,
@@ -85,6 +91,20 @@ class TrimCompatCommandTest(unittest.TestCase):
         self.assertIn("+faststart", cmd)
         self.assertEqual(cmd[-1], "/tmp/out.mp4")
 
+    def test_compat_command_trims_leading_audio_to_video_start(self):
+        cmd = pix._compat_ffmpeg_cmd(Path("/tmp/in.mov"), Path("/tmp/out.mp4"), 0.18599)
+        self.assertEqual(cmd[cmd.index("-af") + 1],
+                         "asetpts=PTS-STARTPTS,atrim=start=0.185990,asetpts=PTS-STARTPTS")
+
+    def test_compat_command_delays_late_audio_with_adelay(self):
+        cmd = pix._compat_ffmpeg_cmd(Path("/tmp/in.mov"), Path("/tmp/out.mp4"), -0.278667)
+        self.assertEqual(cmd[cmd.index("-af") + 1], "asetpts=PTS-STARTPTS,adelay=279:all=1")
+
+    def test_compat_command_ignores_negligible_skew(self):
+        for skew in (0.0, 0.0005, -0.0005):
+            cmd = pix._compat_ffmpeg_cmd(Path("/tmp/in.mov"), Path("/tmp/out.mp4"), skew)
+            self.assertEqual(cmd[cmd.index("-af") + 1], "asetpts=PTS-STARTPTS", skew)
+
 
 # ============================================================ 2. 실제 ffmpeg 변환
 
@@ -153,6 +173,25 @@ class TranscodeNormalizeFfmpegTest(unittest.TestCase):
             "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=1.2",
             "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(cls.noaudio_src)],
             check=True, capture_output=True, timeout=120)
+        # 아이폰 트림본 모양: -c copy 로 비디오 1.465990초 · AAC 1.280000초에서 시작 (오디오가 0.186초 먼저)
+        vid, aud = cls.root / "vid.mp4", cls.root / "aud.m4a"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                        "testsrc2=size=320x240:rate=30:duration=2.4", "-c:v", "libx264", "-preset", "ultrafast",
+                        "-pix_fmt", "yuv420p", "-video_track_timescale", "19200", str(vid)],
+                       check=True, capture_output=True, timeout=120)
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                        "sine=frequency=440:sample_rate=48000:duration=2.586", "-c:a", "aac", "-b:a", "128k", str(aud)],
+                       check=True, capture_output=True, timeout=120)
+        cls.trim_src = cls.root / "trim.mov"
+        # AAC 인코더 프라임(1024 samples = 0.021333초)을 보정해 오디오 스트림 start_time 이 1.280000 이 되게 합니다
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-itsoffset", "1.465990", "-i", str(vid),
+                        "-itsoffset", "1.301333", "-i", str(aud), "-map", "0:v:0", "-map", "1:a:0",
+                        "-c", "copy", str(cls.trim_src)], check=True, capture_output=True, timeout=120)
+        # 반대 방향: 비디오 0.5초 · AAC 0.8초(오디오가 0.3초 늦게 시작)
+        cls.lag_src = cls.root / "lag.mov"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-itsoffset", "0.5", "-i", str(vid),
+                        "-itsoffset", "0.821333", "-i", str(aud), "-map", "0:v:0", "-map", "1:a:0",
+                        "-c", "copy", str(cls.lag_src)], check=True, capture_output=True, timeout=120)
 
     @classmethod
     def tearDownClass(cls):
@@ -163,6 +202,20 @@ class TranscodeNormalizeFfmpegTest(unittest.TestCase):
         with mock.patch.object(pix, "prune_compat_cache"):
             pix.transcode_compat(src, dest)
         return dest
+
+    def _transcode_with_offset(self, src, name, offset):
+        """오프셋 보정을 고정값으로 바꿔 변환 (비교 기준용)."""
+        dest = self.root / "out" / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        res = subprocess.run(pix._compat_ffmpeg_cmd(src, dest, offset), capture_output=True, text=True, timeout=120)
+        if res.returncode != 0:
+            raise AssertionError(res.stderr[-300:])
+        return dest
+
+    @staticmethod
+    def _streams(info):
+        return (next(s for s in info["streams"] if s["codec_type"] == "video"),
+                next(s for s in info["streams"] if s["codec_type"] == "audio"))
 
     def test_offset_fixture_actually_has_delayed_streams(self):
         info = _probe(self.offset_src)
@@ -201,6 +254,63 @@ class TranscodeNormalizeFfmpegTest(unittest.TestCase):
         for segs in _elst_entries(dest):
             self.assertTrue(all(mt != -1 for _sd, mt in segs), segs)
         self.assertEqual(_decode_errors(dest), (0, ""))
+
+    # ---- A/V 싱크: 오디오가 비디오보다 먼저 시작할 때 atrim 으로 먼저 맞추기 ----
+
+    def test_trim_fixture_actually_has_leading_audio_like_iphone_trim(self):
+        info = _probe(self.trim_src)
+        v, a = self._streams(info)
+        self.assertEqual(len(info["streams"]), 2)
+        self.assertAlmostEqual(float(v["start_time"]), 1.46599, places=4)
+        self.assertAlmostEqual(float(a["start_time"]), 1.28, places=4)
+        lead = float(v["start_time"]) - float(a["start_time"])
+        self.assertAlmostEqual(lead, 0.18599, places=4)
+        self.assertAlmostEqual(pix._compat_av_offset(self.trim_src), lead, places=4)
+        self.assertAlmostEqual(pix._compat_av_offset(self.noaudio_src), 0.0, places=6)
+        self.assertEqual(pix._compat_av_offset(self.root / "missing.mov"), 0.0)
+
+    def test_leading_audio_is_trimmed_by_exact_offset_to_sync_with_video(self):
+        lead = pix._compat_av_offset(self.trim_src)
+        self.assertAlmostEqual(lead, 0.18599, places=4)
+        dest = self._transcode(self.trim_src, "trim_compat.mp4")
+        info = _probe(dest)
+        v, a = self._streams(info)
+        self.assertAlmostEqual(float(info["format"]["start_time"]), 0.0, places=3)
+        self.assertEqual([s["codec_name"] for s in info["streams"]], ["h264", "aac"])
+        for s in (v, a):
+            self.assertAlmostEqual(float(s["start_time"]), 0.0, places=3, msg=s)
+        # 빈 edit(media_time -1) 없음
+        elsts = _elst_entries(dest)
+        self.assertTrue(elsts)
+        for segs in elsts:
+            self.assertTrue(all(mt != -1 for _sd, mt in segs), segs)
+        self.assertEqual(_decode_errors(dest), (0, ""))
+        # 오프셋 보정 없이(0 고정) 변환한 것과 비교: 오디오 길이가 정확히 0.186초 짧아졌는지
+        base = self._transcode_with_offset(self.trim_src, "trim_base.mp4", 0.0)
+        _bv, ba = self._streams(_probe(base))
+        trimmed = float(ba["duration"]) - float(a["duration"])
+        self.assertAlmostEqual(trimmed, lead, delta=0.0015, msg=f"trimmed={trimmed} lead={lead}")
+        self.assertAlmostEqual(trimmed, 0.18599, delta=0.0015)
+        # 자르고 난 오디오는 비디오와 같은 지점에서 끝나야 함 (AAC 한 프레임 0.021초 + 컨테이너 여유)
+        self.assertAlmostEqual(float(a["duration"]), float(v["duration"]), delta=0.05)
+
+    def test_late_audio_is_delayed_by_adelay_to_sync_with_video(self):
+        offset = pix._compat_av_offset(self.lag_src)
+        self.assertLess(offset, -0.2)
+        dest = self._transcode(self.lag_src, "lag_compat.mp4")
+        info = _probe(dest)
+        v, a = self._streams(info)
+        self.assertAlmostEqual(float(info["format"]["start_time"]), 0.0, places=3)
+        for s in (v, a):
+            self.assertAlmostEqual(float(s["start_time"]), 0.0, places=3, msg=s)
+        for segs in _elst_entries(dest):
+            self.assertTrue(all(mt != -1 for _sd, mt in segs), segs)
+        self.assertEqual(_decode_errors(dest), (0, ""))
+        base = self._transcode_with_offset(self.lag_src, "lag_base.mp4", 0.0)
+        _bv, ba = self._streams(_probe(base))
+        delayed = float(a["duration"]) - float(ba["duration"])
+        self.assertAlmostEqual(delayed, round(-offset * 1000) / 1000, delta=0.0015,
+                               msg=f"delayed={delayed} offset={offset}")
 
 
 # ============================================================ 3. HTTP 응답 (캐시 헤더·목록 sha)
