@@ -283,7 +283,8 @@ def api_phone_ping():
     if upload_pause.blocked():
         root, sub = None, upload_pause.MESSAGE
     return jsonify({"ok": True, "storage_ready": root is not None, "storage_error": None if root else sub,
-                    "server_time": pix.now_iso()})
+                    "server_time": pix.now_iso(),
+                    "media_extensions": sorted({e.lower() for e in pix.DEFAULT_EXTENSIONS})})
 
 
 @bp.route("/api/phone/known", methods=["POST"])

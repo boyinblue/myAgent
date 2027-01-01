@@ -68,6 +68,7 @@ myAgent/
 | `mails.py` | 메일 탭 API (`/api/mails`, 관리자 전용). Data 디스크 `Mails` 폴더의 `.eml` 을 색인·검색하고, 관리자가 메일을 삭제 |
 | `static/mails.js`·`mails.css` | 메일 탭 화면 |
 | `photo_albums.py` | 📚 앨범 API (`/api/photos/albums`). 연도·월은 촬영일로 저절로, 주제 앨범은 관리자가 이름+태그로 만듭니다(사진 › 👁 보기 › 📚 앨범). 아이폰 앱의 앨범 보기·키워드 검색·삭제·삭제 동기화(`/api/phone/albums*`·`/api/phone/photos/*`·`/api/phone/deleted`)도 여기 있습니다. 앱 로그인(`/api/phone/login`·`/api/phone/session`)은 `app.py`에 있습니다 |
+| `pc_inbox.py` | 📥 받은 파일함 API (`GET`·`PUT /api/phone/file`, 기기 토큰). PC 탐색기의 'myAgent로 전송'(toolbox 저장소)이 보낸 일반 파일을 폴더 구조 그대로 저장합니다. 사진·동영상은 `/api/phone/upload`로 갑니다. 위치는 `config.json`의 `pc_inbox`(`medium`·`dir`), 없으면 여유가 가장 많은 사진 매체의 `받은파일/` |
 | `voice.py` | 🎙️ 아이폰 앱 녹음 업로드·음성 메모 API (`/api/voice/*`). 업로드는 Bearer 기기 토큰·로그인 사용자, 목록·재생·재전사·삭제는 관리자 전용 |
 | `static/voice_notes.js`·`voice_notes.css` | Settings 탭 🎙️ 음성 메모 카드 (목록·재생·전사 글·복사·재전사·삭제) |
 | `homepage.py`·`templates/homepage/` | `/homepage` 옛 제로보드 홈페이지 복원 |
