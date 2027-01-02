@@ -1143,7 +1143,7 @@ def _compute_tag_weights(conn):
     vis = _visibility_clause()
     rows = conn.execute(
         f"""SELECT t.tag AS tag,
-                   COUNT(DISTINCT t.sha256) AS count,
+                   COUNT(*) AS count,
                    COALESCE(SUM(COALESCE(f.click_count, 0) + {LIKED_BONUS} * COALESCE(f.liked, 0)
                                  - {DISLIKED_PENALTY} * COALESCE(f.disliked, 0)), 0) AS clicks,
                    COALESCE(SUM(COALESCE(f.click_count, 0)), 0) AS raw_click,
@@ -1151,11 +1151,13 @@ def _compute_tag_weights(conn):
                    COALESCE(SUM(COALESCE(f.liked, 0)), 0) AS liked,
                    COALESCE(SUM(COALESCE(f.disliked, 0)), 0) AS disliked,
                    GROUP_CONCAT(DISTINCT t.source) AS sources
-            FROM photo_tags t
+            FROM photo_tags t INDEXED BY idx_photo_tags_tag_sha_src
             JOIN photos p ON p.sha256 = t.sha256
             LEFT JOIN photo_flags f ON f.sha256 = t.sha256
             WHERE 1=1 AND {vis}
             GROUP BY t.tag""").fetchall()
+    # photo_tags 는 PK(sha256, tag) 라 GROUP BY tag 안에서 사진이 겹치지 않습니다 → COUNT(*) = 사진 수.
+    # source 도 필요해서 (tag, sha256, source) 커버링 인덱스를 골라 씁니다(인덱스만 읽어 표 조회 없음).
     weights = {r["tag"]: max(0.0, (r["clicks"] + TAG_PRIOR_C * global_ctr) / (r["views"] + TAG_PRIOR_C)) for r in rows}
     stats = []
     for r in rows:
