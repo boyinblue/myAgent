@@ -25,7 +25,7 @@ import disk_detach  # 💾 디스크 안전 분리 — drain 중에는 그림 �
 SAME_DISTANCE = 6            # pHash 거리가 이 이하이면 같은 이미지로 봅니다
 JPG_FORMATS = ("JPEG", "MPO")
 _EDITED_NAME = re.compile(r"^IMG_E\d", re.IGNORECASE)   # 아이폰이 편집본에 붙이는 이름
-_CARRY_FLAGS = ("liked", "sensitive", "hidden")
+_CARRY_FLAGS = ("liked", "sensitive")      # hidden 은 사람의 수동 해제를 지키는 규칙(merged_hidden)으로 따로 다룹니다
 CHECK_VERSION = 1            # compare_images 의 방법을 바꾸면 올립니다
 # 실제 사진 192쌍에서 변환만 한 JPG 는 평균 0.4 미만·칸 1 이하, 편집본은 평균 1.9 이상·칸 7 이상이었습니다
 MAX_DIFF = 1.0               # 그림 전체의 평균 차이 (색 보정)
@@ -378,8 +378,8 @@ def _pair_turn(conn, keep_sha, drop_sha):
 
 def carry_over(conn, heic, jpg, actor=None):
     """버려지는 사진(jpg)의 정보를 남길 사진(heic)으로 병합합니다 (3원칙: 회전·설명·태그는 병합).
-    설명·제목(다르면 둘 다), 좋아요/비추천, 민감·숨김(OR), 보기 회전(방향차 반영), 직접 쓴/AI 태그, 링크,
-    비어 있는 촬영 시각·GPS 를 옮깁니다. 커밋은 부르는 쪽에서 합니다. 옮긴 항목 이름 목록을 돌려줍니다."""
+    설명·제목(다르면 둘 다), 좋아요/비추천, 민감(OR), 숨김(사람이 직접 숨김 해제한 사진은 덮지 않는 규칙 —
+    pix.merged_hidden), 보기 회전(방향차 반영), 직접 쓴/AI 태그, 링크, 비어 있는 촬영 시각·GPS 를 옮깁니다. 커밋은 부르는 쪽에서 합니다. 옮긴 항목 이름 목록을 돌려줍니다."""
     hs, js, copied = heic["sha256"], jpg["sha256"], []
     jf = conn.execute("SELECT * FROM photo_flags WHERE sha256 = ?", (js,)).fetchone()
     hf = conn.execute("SELECT * FROM photo_flags WHERE sha256 = ?", (hs,)).fetchone()
@@ -400,9 +400,14 @@ def carry_over(conn, heic, jpg, actor=None):
         disliked = 1 if ((cur("disliked") or jf["disliked"]) and not liked) else 0
         if disliked != (cur("disliked") or 0):
             new["disliked"] = disliked
-        for col in _CARRY_FLAGS[1:]:       # sensitive · hidden — 하나라도 지정돼 있으면 남깁니다 (안전한 쪽으로)
+        for col in _CARRY_FLAGS[1:]:       # sensitive — 하나라도 지정돼 있으면 남깁니다 (안전한 쪽으로)
             if (jf[col] or 0) and not (cur(col) or 0):
                 new[col] = 1
+    # 숨김 — 버려지는 사본이 숨김 사진이면 남길 사진도 숨기지만, 사람이 직접 숨김 해제한 사진은 덮지 않습니다
+    keep_hidden = cur("hidden") or 0
+    hidden, hidden_action = pix.merged_hidden(conn, hs, keep_hidden, js, (jf["hidden"] if jf else 0) or 0)
+    if hidden != keep_hidden:
+        new["hidden"] = hidden
     # 보기 회전 — 버려지는 사진의 화면 방향에 맞도록 남길 사진의 회전을 정합니다 (그림 방향차 turn 반영)
     from photo_diff import merged_rotation
     turn, keep_is_first = _pair_turn(conn, hs, js)
@@ -414,7 +419,9 @@ def carry_over(conn, heic, jpg, actor=None):
         conn.execute(f"UPDATE photo_flags SET {', '.join(c + ' = ?' for c in new)}, updated_at = ? WHERE sha256 = ?",
                      [*new.values(), pix.now_iso(), hs])
         labels = {"note": "설명", "user_title": "제목", "liked": "좋아요", "disliked": "비추천",
-                  "sensitive": "민감", "hidden": "숨김", "rotation": "회전"}
+                  "sensitive": "민감", "hidden": "숨김" if new.get("hidden") else "숨김 해제", "rotation": "회전"}
+        if hidden_action == "unhide":
+            pix.record_carried_unhide(conn, hs, hidden_action)
         copied += [labels[c] for c in new]
     # 태그 — 직접 쓴 태그(user)와 AI 태그 모두, 남길 사진에 없는 것만 (같은 태그는 user 가 이김)
     drop_tags = {r["tag"]: r["source"] for r in conn.execute("SELECT tag, source FROM photo_tags WHERE sha256 = ?", (js,))}

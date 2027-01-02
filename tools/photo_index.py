@@ -2515,12 +2515,15 @@ def _move_content_rows(conn, old_sha, new_sha, copy_only=False):
         "SELECT sensitive, hidden, low_priority, rotation, liked, disliked, note, user_title, view_count, click_count FROM photo_flags WHERE sha256 = ?",
         (old_sha,)).fetchone()
     if old:
+        keep_row = conn.execute("SELECT hidden FROM photo_flags WHERE sha256 = ?", (new_sha,)).fetchone()
+        keep_hidden = (keep_row[0] if keep_row is not None else 0) or 0
+        hidden, hidden_action = merged_hidden(conn, new_sha, keep_hidden, old_sha, old["hidden"])
         conn.execute(
             """INSERT INTO photo_flags (sha256, sensitive, hidden, low_priority, rotation, liked, disliked, note, user_title, view_count, click_count, updated_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(sha256) DO UPDATE SET
                    sensitive = MAX(COALESCE(photo_flags.sensitive, 0), COALESCE(excluded.sensitive, 0)),
-                   hidden = MAX(COALESCE(photo_flags.hidden, 0), COALESCE(excluded.hidden, 0)),
+                   hidden = excluded.hidden,
                    low_priority = MAX(COALESCE(photo_flags.low_priority, 0), COALESCE(excluded.low_priority, 0)),
                    rotation = COALESCE(photo_flags.rotation, excluded.rotation),
                    liked = MAX(COALESCE(photo_flags.liked, 0), COALESCE(excluded.liked, 0)),
@@ -2530,9 +2533,10 @@ def _move_content_rows(conn, old_sha, new_sha, copy_only=False):
                    view_count = COALESCE(photo_flags.view_count, 0) + COALESCE(excluded.view_count, 0),
                    click_count = COALESCE(photo_flags.click_count, 0) + COALESCE(excluded.click_count, 0),
                    updated_at = excluded.updated_at""",
-            (new_sha, old["sensitive"] or 0, old["hidden"] or 0, old["low_priority"] or 0, old["rotation"] or 0,
+            (new_sha, old["sensitive"] or 0, hidden, old["low_priority"] or 0, old["rotation"] or 0,
              old["liked"] or 0, old["disliked"] or 0, old["note"], old["user_title"], old["view_count"] or 0,
              old["click_count"] or 0, now_iso()))
+        record_carried_unhide(conn, new_sha, hidden_action)
     conn.execute(
         """INSERT INTO photo_tags (sha256, tag, source) SELECT ?, tag, source FROM photo_tags WHERE sha256 = ?
            ON CONFLICT(sha256, tag) DO UPDATE SET source =
@@ -3520,6 +3524,81 @@ def mark_hidden_if_unset(conn, shas):
     return conn.total_changes - before
 
 
+# ---------------------------------------------------------------- 🙈 숨김 승계 규칙 (중복 정리·내용 이관)
+# 사진을 정리하며 버려지는 사본(drop)의 숨김을 남길 사진(keep)에 합칠 때의 규칙.
+# 사람이 대시보드에서 직접 누른 숨김/해제(actor='관리자')를 자동 병합이 덮지 않게 합니다.
+HIDDEN_MANUAL_ACTOR = "관리자"
+HIDDEN_UNHIDE_PREFIX = "숨김 해제"
+HIDDEN_HIDE_PREFIX = "숨김 지정"
+HIDDEN_CARRIED_UNHIDE_DETAIL = "숨김 해제 (수동 해제한 중복 사본에서 넘겨받음)"
+
+
+def _latest_hidden_change(conn, sha256):
+    """그 사진(내용 sha256 또는 그 내용을 가진 사진 id)의 가장 최근 hidden_changed 이력 (actor, detail) — 없으면 None.
+    파일 내용이 바뀌어(EXIF 수정 등) sha256 이 갈라진 뒤에도 예전 이력을 이어 봅니다."""
+    try:
+        return conn.execute(
+            "SELECT actor, detail FROM photo_history WHERE event_type = 'hidden_changed' "
+            "AND (sha256 = ? OR photo_id IN (SELECT id FROM photos WHERE sha256 = ?)) "
+            "ORDER BY created_at DESC, id DESC LIMIT 1", (sha256, sha256)).fetchone()
+    except sqlite3.Error:
+        return None
+
+
+def manual_hidden_intent(conn, sha256):
+    """관리자가 직접 남긴 숨김 결정 — 'hide' | 'unhide' | None.
+    가장 최근 hidden_changed 이력이 관리자의 '숨김 지정'/'숨김 해제' 일 때만 그 결정을 돌려줍니다.
+    자동 규칙(옛 사진·폴더 키워드·숨긴 사람)이나 중복 정리가 남긴 이력은 None 입니다."""
+    row = _latest_hidden_change(conn, sha256)
+    if row is None or (row[0] or "") != HIDDEN_MANUAL_ACTOR:
+        return None
+    detail = row[1] or ""
+    if detail.startswith(HIDDEN_UNHIDE_PREFIX):
+        return "unhide"
+    if detail.startswith(HIDDEN_HIDE_PREFIX):
+        return "hide"
+    return None
+
+
+def merged_hidden(conn, keep_sha, keep_hidden, drop_sha, drop_hidden):
+    """버려지는 사본(drop)의 hidden 을 남길 사진(keep)에 합칠 때 keep 에 둘 hidden 값.
+    반환: (hidden, action) — action 은 keep 의 hidden 이 바뀌는 경우 'hide' | 'unhide', 그대로면 None.
+
+      1. keep 을 사람이 직접 숨김 해제해 둔 사진(가장 최근 hidden_changed = 관리자 '숨김 해제')이면
+         drop 의 hidden=1 을 절대 덮어쓰지 않습니다. keep 이 그 사이에 자동으로 다시 숨겨져 hidden=1 이
+         되어 있어도 사람의 해제를 되살려 hidden=0 으로 돌려놓습니다.
+      2. drop 이 사람이 직접 숨김 해제한 사본이고 keep 이 자동 숨김(관리자의 '숨김 지정' 이력이 없음)
+         이면 keep 도 hidden=0 으로 맞춰 해제 의도를 존중합니다. keep 에 관리자의 '숨김 지정' 이력이
+         있으면 keep 의 결정을 우선합니다.
+      3. 그 밖에는 기존처럼 OR 병합 — drop 이 hidden=1 이고 keep 이 hidden=0 이면 hidden=1 승계."""
+    if keep_sha == drop_sha:
+        return (1 if keep_hidden else 0), None
+    keep_hidden = 1 if keep_hidden else 0
+    drop_hidden = 1 if drop_hidden else 0
+    keep_intent = manual_hidden_intent(conn, keep_sha)
+    drop_intent = manual_hidden_intent(conn, drop_sha)
+    if keep_intent == "unhide":
+        return 0, ("unhide" if keep_hidden else None)
+    if drop_intent == "unhide" and keep_hidden == 1 and keep_intent != "hide":
+        return 0, "unhide"
+    if drop_hidden == 1 and keep_hidden == 0:
+        return 1, "hide"
+    return keep_hidden, None
+
+
+def record_carried_unhide(conn, keep_sha, action):
+    """중복 정리·내용 이관으로 keep 의 hidden 이 사람의 해제 결정을 넘겨받아 0 이 되었을 때 사진 이력에 남깁니다.
+    actor 를 관리자로 남겨, 뒤에 다른 자동 숨김 사본을 정리할 때도 같은 해제 의도가 이어지게 합니다.
+    (그 밖의 action 은 기록하지 않습니다.)"""
+    if action != "unhide":
+        return False
+    row = conn.execute("SELECT id FROM photos WHERE sha256 = ? ORDER BY id LIMIT 1", (keep_sha,)).fetchone()
+    if row is None:
+        return False
+    return record_photo_history(conn, row[0], "hidden_changed", actor=HIDDEN_MANUAL_ACTOR,
+                                detail=HIDDEN_CARRIED_UNHIDE_DETAIL, sha256=keep_sha)
+
+
 def cmd_mark_old(conn, cfg, apply):
     """설정한 해까지의 사진을 모두 숨김 사진으로 지정합니다. 이미 photo_flags 에 표시가 있는 사진(민감·숨김·
     사람이 직접 바꾼 값)은 건드리지 않으므로 자동으로 실행하지 않습니다."""
@@ -3562,16 +3641,21 @@ def carry_flags(conn, old_photo_id, new_photo_id):
         moved = True
     old = conn.execute(
         """SELECT sensitive, hidden, low_priority, liked, disliked, note, user_title, view_count, click_count FROM photo_flags
-           WHERE sha256 = ? AND (sensitive = 1 OR hidden = 1 OR low_priority = 1 OR liked = 1 OR disliked = 1
-                                 OR COALESCE(note, '') != '' OR COALESCE(user_title, '') != ''
-                                 OR COALESCE(view_count, 0) > 0 OR COALESCE(click_count, 0) > 0)""", (old_sha,)).fetchone()
+           WHERE sha256 = ?""", (old_sha,)).fetchone()
     if not old:
         return moved
+    keep_row = conn.execute("SELECT hidden FROM photo_flags WHERE sha256 = ?", (new_sha,)).fetchone()
+    keep_hidden = (keep_row[0] if keep_row is not None else 0) or 0
+    hidden, hidden_action = merged_hidden(conn, new_sha, keep_hidden, old_sha, old["hidden"])
+    has_flags = bool(old["sensitive"] or old["low_priority"] or old["liked"] or old["disliked"]
+                     or old["note"] or old["user_title"] or old["view_count"] or old["click_count"])
+    if not has_flags and hidden == keep_hidden:
+        return moved       # 옮길 표시가 없고 숨김도 그대로면 예전처럼 아무것도 하지 않음
     conn.execute(
         """INSERT INTO photo_flags (sha256, sensitive, hidden, low_priority, liked, disliked, note, user_title, view_count, click_count, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(sha256) DO UPDATE SET sensitive = MAX(COALESCE(photo_flags.sensitive, 0), excluded.sensitive),
-               hidden = MAX(COALESCE(photo_flags.hidden, 0), excluded.hidden),
+               hidden = excluded.hidden,
                low_priority = MAX(COALESCE(photo_flags.low_priority, 0), excluded.low_priority),
                liked = MAX(COALESCE(photo_flags.liked, 0), excluded.liked),
                disliked = MAX(COALESCE(photo_flags.disliked, 0), excluded.disliked),
@@ -3580,9 +3664,10 @@ def carry_flags(conn, old_photo_id, new_photo_id):
                view_count = COALESCE(photo_flags.view_count, 0) + COALESCE(excluded.view_count, 0),
                click_count = COALESCE(photo_flags.click_count, 0) + COALESCE(excluded.click_count, 0),
                updated_at = excluded.updated_at""",
-        (new_sha, old["sensitive"] or 0, old["hidden"] or 0, old["low_priority"] or 0, old["liked"] or 0,
+        (new_sha, old["sensitive"] or 0, hidden, old["low_priority"] or 0, old["liked"] or 0,
          old["disliked"] or 0, old["note"], old["user_title"], old["view_count"] or 0, old["click_count"] or 0,
          now_iso()))
+    record_carried_unhide(conn, new_sha, hidden_action)
     return True
 
 
