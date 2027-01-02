@@ -287,7 +287,13 @@ class PhotoViewerTouchWiringTest(unittest.TestCase):
     def test_context_menus_use_touch_helper(self):
         self.assertIn("photoInputIsTouch(ev)", _extract_fn("onPhotoContextMenu"))
         self.assertIn("photoInputIsTouch(ev)", _extract_fn("onViewerContextMenu"))
-        self.assertIn("if (!cell || photoInputIsTouch(ev)) return;", _extract_fn("onPhotoContextMenu"))
+        menu = _extract_fn("onPhotoContextMenu")
+        # 사진 칸이 아니면 아무것도 하지 않습니다 (상세보기·다른 영역은 다른 처리/브라우저 기본)
+        self.assertIn("if (!cell) return;", menu)
+        # 터치 롱프레스에서는 Safari 기본 메뉴를 막고(preventDefault) 롱프레스 멀티선택에 맡깁니다
+        self.assertIn("if (photoInputIsTouch(ev)) { ev.preventDefault(); return; }", menu)
+        # 데스크톱 우클릭 메뉴는 터치 분기 뒤에서 그대로 이어집니다
+        self.assertLess(menu.index("if (photoInputIsTouch(ev)) { ev.preventDefault(); return; }"), menu.index("openPhotoMenu("))
 
     def test_close_photo_viewer_calls_cleanup(self):
         body = _extract_fn("closePhotoViewer")

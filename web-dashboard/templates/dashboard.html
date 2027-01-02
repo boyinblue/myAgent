@@ -291,7 +291,7 @@
     body.photo-cols-3 .photo-map-picked .photo-grid,
     body.photo-cols-4 .photo-map-picked .photo-grid { grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); }
     .photo-cell { position: relative; aspect-ratio: 1; background: #f1f5f9; border-radius: 6px; overflow: hidden; cursor: pointer; }
-    .photo-cell img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .photo-cell img { width: 100%; height: 100%; object-fit: cover; display: block; -webkit-touch-callout: none; -webkit-user-drag: none; }
     .photo-cell .photo-cap { position: absolute; left: 0; right: 0; bottom: 0; padding: 14px 6px 3px; font-size: 11px; color: #fff; line-height: 1.3;
       background: linear-gradient(transparent, rgba(0,0,0,0.7)); pointer-events: none; }
     .photo-cell .photo-cap b, .photo-cell .photo-cap span { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -629,7 +629,8 @@
     .photo-viewer-like.on { background: var(--success-soft) !important; border-color: var(--success) !important; color: var(--success-text) !important; box-shadow: 0 0 0 2px rgba(34,197,94,0.22); }
     .photo-viewer-dislike.on { background: var(--danger-soft) !important; border-color: var(--danger) !important; color: var(--danger) !important; box-shadow: 0 0 0 2px rgba(239,68,68,0.22); }
     /* 사진 선택: 클릭 = 그 사진만 (다시 클릭하면 해제), Ctrl+클릭·왼쪽 위 동그라미 = 추가/해제, Shift+클릭·Shift+방향키 = 범위. .cursor 는 키보드 커서가 있는 사진 */
-    .photo-cell { user-select: none; -webkit-user-select: none; scroll-margin: 12px 0 84px; }
+    /* 아이폰: 썸네일을 길게 눌러도 Safari 기본 메뉴(이미지 저장·복사)가 뜨지 않고 롱프레스 멀티선택이 동작하게 */
+    .photo-cell { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; scroll-margin: 12px 0 84px; }
     /* 데스크톱: 방향키 커서를 8px 간격 그리드 안에서 또렷하게 보여 줍니다 */
     .photo-cell.cursor { box-shadow: 0 0 0 6px #0f172a; }
     /* 터치 기기: 무경계(1px 간격) 그리드 밖으로 커서 링이 삐져나오지 않게 그림자를 끕니다 (클래스는 마지막으로 본 사진을 가리키도록 유지) */
@@ -12102,6 +12103,8 @@
   // 마우스: 클릭 = 그 사진만 선택(커서), 고른 사진을 다시 클릭 = 해제, Ctrl+클릭 = 추가/해제, Shift+클릭 = 범위, 더블클릭·Enter = 크게 보기.
   // 터치: 키보드가 없으므로 한 번 누르면 바로 크게 보고, 동그라미로 고르기 시작한 뒤에는 누를 때마다 선택/해제
   function onPhotoClick(id, el, ev) {
+    // 롱프레스로 선택 모드에 들어간 직후 손을 떼며 오는 click 은 한 번만 무시합니다
+    if (photoLongPress.suppressClick) { photoLongPress.suppressClick = false; return; }
     // 선택 모드에서 드래그(스와이프) 선택을 마친 직후 발생하는 click 은 무시합니다
     if (photoState.dragClickSuppress) {
       const now = (window.performance && performance.now) ? performance.now() : Date.now();
@@ -12324,6 +12327,61 @@
   document.addEventListener('touchmove', onPhotoSelectTouchMove, { passive: false });
   document.addEventListener('touchend', onPhotoSelectTouchEnd, { passive: true });
   document.addEventListener('touchcancel', onPhotoSelectTouchEnd, { passive: true });
+
+  // ---- 모바일 롱프레스(길게 누르기)로 멀티선택 진입 ----
+  // 탐색 모드(photo-pick 아님)에서 사진 한 장을 450ms 동안 길게 누르면 선택 모드로 들어가며 그 사진을 고릅니다.
+  // 10px 넘게 움직이면 스크롤·스와이프로 보고 타이머를 취소합니다. 손을 떼며 따라오는 click 은 한 번만 무시합니다.
+  const photoLongPress = { timer: null, cell: null, startX: 0, startY: 0, suppressClick: false };
+  const PHOTO_LONG_PRESS_MS = 450;
+  const PHOTO_LONG_PRESS_MOVE_PX = 10;
+
+  function cancelPhotoLongPress() {
+    if (photoLongPress.timer !== null) { clearTimeout(photoLongPress.timer); photoLongPress.timer = null; }
+    photoLongPress.cell = null;
+  }
+
+  // 450ms 타이머가 끝났을 때: 선택 모드로 들어가 누른 사진을 선택합니다 (테스트에서 직접 호출 가능)
+  function firePhotoLongPress() {
+    const c = photoLongPress.cell;
+    photoLongPress.timer = null;
+    photoLongPress.cell = null;
+    if (!c || document.body.classList.contains('photo-pick')) return;
+    photoLongPress.suppressClick = true;   // 손을 떼며 오는 click 1회만 무시
+    try { if (navigator.vibrate) navigator.vibrate(10); } catch (e) {}
+    setPhotoPickMode(true);
+    togglePhotoSelected(Number(c.dataset.id), c, null);
+  }
+
+  function onPhotoLongPressStart(ev) {
+    cancelPhotoLongPress();
+    // 새 손가락이 닿으면 지난 롱프레스가 남긴 click 무시 표시는 해제합니다 (이번 탭은 정상 동작)
+    photoLongPress.suppressClick = false;
+    if (document.body.classList.contains('photo-pick') || ev.touches.length !== 1) return;
+    const t = ev.touches[0];
+    const cell = photoCellAtPoint(t.clientX, t.clientY);
+    if (!cell) return;
+    photoLongPress.cell = cell;
+    photoLongPress.startX = t.clientX;
+    photoLongPress.startY = t.clientY;
+    photoLongPress.timer = setTimeout(firePhotoLongPress, PHOTO_LONG_PRESS_MS);
+  }
+
+  function onPhotoLongPressMove(ev) {
+    if (photoLongPress.timer === null) return;
+    if (ev.touches.length !== 1) { cancelPhotoLongPress(); return; }
+    const t = ev.touches[0];
+    if (Math.hypot(t.clientX - photoLongPress.startX, t.clientY - photoLongPress.startY) >= PHOTO_LONG_PRESS_MOVE_PX) cancelPhotoLongPress();
+  }
+
+  function onPhotoLongPressEnd(ev) {
+    // touchcancel 이면 click 이 따라오지 않으므로 무시 표시도 지웁니다
+    if (ev && ev.type === 'touchcancel') photoLongPress.suppressClick = false;
+    cancelPhotoLongPress();
+  }
+  document.addEventListener('touchstart', onPhotoLongPressStart, { passive: true });
+  document.addEventListener('touchmove', onPhotoLongPressMove, { passive: true });
+  document.addEventListener('touchend', onPhotoLongPressEnd, { passive: true });
+  document.addEventListener('touchcancel', onPhotoLongPressEnd, { passive: true });
 
   // 방향키로 갈 칸. 위·아래는 화면에서 가장 가까운 줄의 가장 가까운 칸 (묶음마다 칸 배치가 달라도 되게 실제 위치로 계산)
   function photoCellToward(cur, key) {
@@ -12550,7 +12608,10 @@
   // 고르지 않은 사진에서 누르면 그 사진만 고르고, 고른 사진에서 누르면 고른 사진 모두에 적용합니다
   function onPhotoContextMenu(ev) {
     const cell = ev.target.closest?.('.photo-cell[data-id]');
-    if (!cell || photoInputIsTouch(ev)) return;   // 터치로 길게 누르면 브라우저 메뉴 그대로 (iOS 의 잘못된 pointerType 도 touch 로 판별)
+    if (!cell) return;
+    // 터치 롱프레스에서는 Safari 기본 메뉴(이미지 저장·복사)를 막아 롱프레스 멀티선택에 맡깁니다 (iOS 의 잘못된 pointerType 도 touch 로 판별).
+    // 데스크톱 우클릭 메뉴와 상세보기(onViewerContextMenu)의 길게 누르기 메뉴는 그대로 둡니다.
+    if (photoInputIsTouch(ev)) { ev.preventDefault(); return; }
     ev.preventDefault();
     hidePhotoTip();
     const id = Number(cell.dataset.id);

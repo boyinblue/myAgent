@@ -266,6 +266,13 @@ var __pointOverride = null;
 var __opened = [];
 var __prevented = 0;
 var __listeners = [];
+var __timers = {};
+var __timerSeq = 0;
+var __vibrated = [];
+function setTimeout(fn, ms) { __timerSeq += 1; __timers[__timerSeq] = { fn: fn, ms: ms }; return __timerSeq; }
+function clearTimeout(id) { delete __timers[id]; }
+function __runTimers() { Object.keys(__timers).forEach(function (k) { var t = __timers[k]; delete __timers[k]; t.fn(); }); }
+var navigator = { vibrate: function (ms) { __vibrated.push(ms); return true; } };
 var document = {
   activeElement: null,
   body: { classList: __mkClassList() },
@@ -302,6 +309,9 @@ function __reset() {
   __els.photoPickBtn = __mkButton('선택');
   __els.dayPhotoSelectAllBtn = __mkButton('전체');
   photoDragState.cell = null; photoDragState.decided = false; photoDragState.dragging = false; photoDragState.visited = null;
+  __timers = {}; __timerSeq = 0; __vibrated.length = 0;
+  cancelPhotoLongPress();
+  photoLongPress.suppressClick = false;
 }
 function __addCells(ids) { ids.forEach(function (id) { __allCells.push(__mkCell(id)); }); }
 function __touch(cell, x, y) { __pointOverride = cell; return { touches: [{ clientX: x, clientY: y }] }; }
@@ -429,6 +439,125 @@ class PhotoSelectionJsBehaviorTest(unittest.TestCase):
             "photoState.dragClickSuppress = 0;",
         ):
             self.assertIn(needle, block, f"선택 JS 에 {needle!r} 가 없습니다")
+
+    def test_long_press_timer_fires_pick_mode_and_selection(self):
+        self.ev("__reset(); __addCells([1,2,3]);")
+        self.ev("onPhotoLongPressStart(__touch(__allCells[0], 10, 10));")
+        # 450ms 타이머가 걸려 있고 아직 선택 모드가 아닙니다
+        self.assertEqual(self.ev("Object.values(__timers)[0].ms"), 450)
+        self.assertEqual(self.ev("document.body.classList.contains('photo-pick')"), False)
+        self.ev("__runTimers();")
+        self.assertEqual(self.ev("document.body.classList.contains('photo-pick')"), True)
+        self.assertEqual(self.ev("photoState.selected.has(1)"), True)
+        self.assertEqual(self.ev("__allCells[0].classList.contains('selected')"), True)
+        self.assertEqual(self.ev("photoLongPress.suppressClick"), True)
+        self.assertEqual(self.ev("__els.photoPickBtn.textContent"), "취소")
+        self.assertEqual(self.ev("__vibrated.join(',')"), "10")
+        # 손을 떼며 오는 click 1회는 무시 (선택 해제·뷰어 열림 없음)
+        self.ev("onPhotoLongPressEnd({ type: 'touchend' }); onPhotoClick(1, __allCells[0], { pointerType: 'touch' });")
+        self.assertEqual(self.ev("photoState.selected.has(1)"), True)
+        self.assertEqual(self.ev("__opened.length"), 0)
+        self.assertEqual(self.ev("photoLongPress.suppressClick"), False)
+        # 다음 탭은 정상 동작 (선택 모드에서 탭 = 해제)
+        self.ev("onPhotoClick(1, __allCells[0], { pointerType: 'touch' });")
+        self.assertEqual(self.ev("photoState.selected.has(1)"), False)
+        self.assertEqual(self.ev("__opened.length"), 0)
+
+    def test_long_press_cancelled_by_move_or_end(self):
+        self.ev("__reset(); __addCells([1]);")
+        # 10px 이상 움직이면 스크롤로 보고 타이머 취소
+        self.ev("onPhotoLongPressStart(__touch(__allCells[0], 10, 10));")
+        self.ev("onPhotoLongPressMove({ touches: [{ clientX: 22, clientY: 10 }] });")
+        self.assertEqual(self.ev("Object.keys(__timers).length"), 0)
+        self.ev("__runTimers();")
+        self.assertEqual(self.ev("document.body.classList.contains('photo-pick')"), False)
+        # 10px 미만의 미세한 흔들림은 유지
+        self.ev("onPhotoLongPressStart(__touch(__allCells[0], 10, 10));")
+        self.ev("onPhotoLongPressMove({ touches: [{ clientX: 16, clientY: 14 }] });")
+        self.assertEqual(self.ev("Object.keys(__timers).length"), 1)
+        # 450ms 전에 손을 떼면 발동하지 않음
+        self.ev("onPhotoLongPressEnd({ type: 'touchend' }); __runTimers();")
+        self.assertEqual(self.ev("document.body.classList.contains('photo-pick')"), False)
+        self.assertEqual(self.ev("photoState.selected.size"), 0)
+
+    def test_long_press_ignored_in_pick_mode_and_multitouch(self):
+        self.ev("__reset(); __addCells([1]); togglePhotoPickMode();")
+        self.ev("onPhotoLongPressStart(__touch(__allCells[0], 10, 10));")
+        self.assertEqual(self.ev("Object.keys(__timers).length"), 0)
+        self.ev("togglePhotoPickMode();")
+        self.ev("onPhotoLongPressStart({ touches: [{ clientX: 10, clientY: 10 }, { clientX: 40, clientY: 10 }] });")
+        self.assertEqual(self.ev("Object.keys(__timers).length"), 0)
+
+    def test_new_touchstart_clears_stale_click_suppress(self):
+        self.ev("__reset(); __addCells([1,2]); onPhotoLongPressStart(__touch(__allCells[0], 10, 10)); __runTimers();")
+        # click 이 오지 않은 채 새 손가락이 닿으면 무시 표시를 지워 그 탭이 씹히지 않습니다
+        self.ev("onPhotoLongPressStart(__touch(__allCells[1], 10, 10));")
+        self.assertEqual(self.ev("photoLongPress.suppressClick"), False)
+        self.ev("onPhotoClick(2, __allCells[1], { pointerType: 'touch' });")
+        self.assertEqual(self.ev("photoState.selected.has(2)"), True)
+        # 선택 모드 중에는 새 롱프레스 타이머를 걸지 않습니다
+        self.assertEqual(self.ev("Object.keys(__timers).length"), 0)
+
+    def test_touchcancel_clears_click_suppress(self):
+        self.ev("__reset(); __addCells([1]); onPhotoLongPressStart(__touch(__allCells[0], 10, 10)); __runTimers();")
+        self.ev("onPhotoLongPressEnd({ type: 'touchcancel' });")
+        self.assertEqual(self.ev("photoLongPress.suppressClick"), False)
+
+
+class PhotoLongPressTouchUiTest(unittest.TestCase):
+    """📱 아이폰 롱프레스(0.45초) 멀티선택 진입 · Safari 콜아웃/드래그 차단 정적 검사."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.block = _extract_selection_block()
+
+    def test_touch_callout_and_image_drag_disabled(self):
+        # .photo-cell 규칙에 Safari 길게 누르기 콜아웃 차단
+        cell = re.search(r"\.photo-cell \{[^}]*user-select: none;[^}]*\}", STYLE)
+        self.assertIsNotNone(cell)
+        self.assertIn("-webkit-touch-callout: none;", cell.group(0))
+        # .photo-cell img 규칙에 콜아웃·이미지 드래그 차단
+        img = re.search(r"\.photo-cell img \{[^}]*\}", STYLE)
+        self.assertIsNotNone(img)
+        self.assertIn("-webkit-touch-callout: none;", img.group(0))
+        self.assertIn("-webkit-user-drag: none;", img.group(0))
+
+    def test_long_press_timer_and_fire_fn_wiring(self):
+        block = self.block
+        for needle in (
+            "const photoLongPress = {",
+            "const PHOTO_LONG_PRESS_MS = 450;",
+            "function firePhotoLongPress()",
+            "photoLongPress.suppressClick = true;",
+            "navigator.vibrate(10)",
+            "setPhotoPickMode(true);",
+            "togglePhotoSelected(Number(c.dataset.id), c, null);",
+            "document.body.classList.contains('photo-pick') || ev.touches.length !== 1",
+            "photoCellAtPoint(t.clientX, t.clientY)",
+            "setTimeout(firePhotoLongPress, PHOTO_LONG_PRESS_MS)",
+            "PHOTO_LONG_PRESS_MOVE_PX = 10;",
+            "cancelPhotoLongPress();",
+            "addEventListener('touchstart', onPhotoLongPressStart, { passive: true })",
+            "addEventListener('touchmove', onPhotoLongPressMove, { passive: true })",
+            "addEventListener('touchend', onPhotoLongPressEnd, { passive: true })",
+            "addEventListener('touchcancel', onPhotoLongPressEnd, { passive: true })",
+        ):
+            self.assertIn(needle, block, f"롱프레스 JS 에 {needle!r} 가 없습니다")
+
+    def test_on_photo_click_suppresses_one_click_after_long_press(self):
+        body = _extract_fn("onPhotoClick")
+        head = body[body.index("function onPhotoClick"):]
+        head = head[head.index("{") + 1:]
+        first_code_line = next(line.strip() for line in head.splitlines() if line.strip() and not line.strip().startswith("//"))
+        self.assertEqual(first_code_line, "if (photoLongPress.suppressClick) { photoLongPress.suppressClick = false; return; }")
+
+    def test_touch_contextmenu_is_blocked_on_photo_cell(self):
+        menu = _extract_fn("onPhotoContextMenu")
+        self.assertIn("if (!cell) return;", menu)
+        self.assertIn("if (photoInputIsTouch(ev)) { ev.preventDefault(); return; }", menu)
+        # 상세보기 이미지 메뉴(데스크톱·터치 기본 메뉴 유지)는 손대지 않음
+        viewer = _extract_fn("onViewerContextMenu")
+        self.assertNotIn("photoLongPress", viewer)
 
 
 # ---------------------------------------------------------------- 3. 렌더링 격리 + JS 구문
@@ -666,6 +795,56 @@ class MobileViewportPlaywrightTest(unittest.TestCase):
         pg.tap('#photoGrid .photo-cell[data-id="4"]')
         opened = pg.evaluate("window.__opened || []")
         self.assertEqual(opened, [4])
+
+    def test_touch_long_press_enters_pick_mode_and_selects(self):
+        pg = self.page
+        pg.evaluate("document.getElementById('dayPhotoSection').classList.remove('active')")
+        box = pg.evaluate("""() => {
+            const r = document.querySelector('.photo-cell[data-id="1"]').getBoundingClientRect();
+            return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        }""")
+        cdp = self.context.new_cdp_session(pg)
+        cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [box]})
+        # 450ms 타이머가 끝난 시점(500ms)에 삭제 손을 떼기 전 상태를 실측
+        pg.wait_for_timeout(500)
+        state = pg.evaluate("""() => ({
+            pick: document.body.classList.contains('photo-pick'),
+            selected: Array.from(document.querySelectorAll('.photo-cell.selected')).map(c => c.dataset.id),
+            bar: document.getElementById('photoSelBar').classList.contains('show'),
+            pickBtn: document.getElementById('photoPickBtn').textContent,
+            opened: (window.__opened || []).length,
+        })""")
+        self.assertEqual(state, {"pick": True, "selected": ["1"], "bar": True, "pickBtn": "취소", "opened": 0})
+        cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+        pg.wait_for_timeout(80)
+        # 손을 떼며 오는 click 은 한 번 무시되어 선택이 유지되고 뷰어가 열리지 않습니다
+        after = pg.evaluate("""() => ({
+            selected: Array.from(document.querySelectorAll('.photo-cell.selected')).map(c => c.dataset.id),
+            opened: (window.__opened || []).length,
+        })""")
+        self.assertEqual(after, {"selected": ["1"], "opened": 0})
+        # 다음 탭은 정상 동작: 선택 모드에서 탭 = 선택 해제
+        pg.tap('#photoGrid .photo-cell[data-id="1"]')
+        pg.wait_for_timeout(50)
+        self.assertEqual(pg.evaluate("document.querySelectorAll('.photo-cell.selected').length"), 0)
+        self.assertEqual(pg.evaluate("(window.__opened || []).length"), 0)
+
+    def test_touch_move_cancels_long_press(self):
+        pg = self.page
+        pg.evaluate("document.getElementById('dayPhotoSection').classList.remove('active')")
+        boxes = pg.evaluate("""() => [1,2].map(i => {
+            const r = document.querySelector(`.photo-cell[data-id="${i}"]`).getBoundingClientRect();
+            return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        })""")
+        cdp = self.context.new_cdp_session(pg)
+        cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [boxes[0]]})
+        pg.wait_for_timeout(100)
+        cdp.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [boxes[1]]})
+        pg.wait_for_timeout(500)
+        cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+        pg.wait_for_timeout(50)
+        self.assertEqual(pg.evaluate("document.body.classList.contains('photo-pick')"), False)
+        self.assertEqual(pg.evaluate("document.querySelectorAll('.photo-cell.selected').length"), 0)
 
     def test_desktop_viewport_keeps_old_grid_style(self):
         page = self.browser.new_page(viewport={"width": 1024, "height": 800})
