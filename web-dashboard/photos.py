@@ -744,6 +744,11 @@ def _filters(ignore_year=False, conn=None, cfg=None, ignore_month=False):
                 params += unmounted_params
             else:
                 where.append(f"({MISSING_FILE_SQL} AND NOT {LIVE_FILE_SQL})")
+        elif cond == "unviewed":
+            # 👀 한 번도 못 본 사진 — 목록 노출(view_count)·상세 열기(click_count) 기록이 모두 없음
+            # (권한 게이트 불필요: _photo_list_where 의 _visibility_clause·allowed_tags 가 그대로 적용됩니다)
+            where.append("NOT EXISTS (SELECT 1 FROM photo_flags fl WHERE fl.sha256 = p.sha256 "
+                         "AND (COALESCE(fl.view_count, 0) > 0 OR COALESCE(fl.click_count, 0) > 0))")
     if a.get("gps") == "1":
         where.append("p.gps_latitude IS NOT NULL")
     return where, params
@@ -1331,7 +1336,7 @@ def _facets_heavy(conn, media_type=None):
         f"""SELECT COUNT(*) FROM (SELECT p.id FROM photos p JOIN photo_files f ON f.photo_id = p.id AND f.missing = 0
             LEFT JOIN photo_flags fl ON fl.sha256 = p.sha256 WHERE {vis}{type_sql} GROUP BY p.id HAVING COUNT(*) > 1)""",
         type_params).fetchone()[0]
-    # 전체·좋아요·비추천·동영상·AI 분석 수는 같은 범위라 한 번의 집계로 함께 셉니다
+    # 전체·좋아요·비추천·동영상·AI 분석·손상·안 열어본 사진 수는 같은 범위라 한 번의 집계로 함께 셉니다
     counts = conn.execute(
         f"""SELECT COUNT(*) AS total,
                    SUM(CASE WHEN COALESCE(fl.liked, 0) = 1 THEN 1 ELSE 0 END) AS liked,
@@ -1339,7 +1344,9 @@ def _facets_heavy(conn, media_type=None):
                    SUM(CASE WHEN p.media_type = 'video' THEN 1 ELSE 0 END) AS videos,
                    SUM(CASE WHEN EXISTS (SELECT 1 FROM photo_ai ai WHERE ai.sha256 = p.sha256 AND ai.caption IS NOT NULL)
                             THEN 1 ELSE 0 END) AS ai_analyzed,
-                   SUM(CASE WHEN {DAMAGED_PHOTO_SQL} THEN 1 ELSE 0 END) AS error_count
+                   SUM(CASE WHEN {DAMAGED_PHOTO_SQL} THEN 1 ELSE 0 END) AS error_count,
+                   SUM(CASE WHEN COALESCE(fl.view_count, 0) = 0 AND COALESCE(fl.click_count, 0) = 0
+                            THEN 1 ELSE 0 END) AS unviewed
             {base}""", type_params).fetchone()
     return {
         "total": counts["total"] or 0,
@@ -1357,6 +1364,8 @@ def _facets_heavy(conn, media_type=None):
         "ai_analyzed": counts["ai_analyzed"] or 0,
         # ⚠️ 미리보기 없음 · 손상 사진 수 (지금 보이는 범위 기준 — 사진 탭 조건 필터 옆에 표시)
         "error_count": counts["error_count"] or 0,
+        # 👀 안 열어본 사진 수 — 목록 노출(view_count)·상세 열기(click_count) 기록이 모두 없는 사진 (조건 필터 배지)
+        "unviewed_count": counts["unviewed"] or 0,
         "tags": [dict(r) for r in conn.execute(
             f"""SELECT t.tag AS value, COUNT(*) AS count FROM photo_tags t JOIN photos p ON p.sha256 = t.sha256
                 LEFT JOIN photo_flags fl ON fl.sha256 = t.sha256

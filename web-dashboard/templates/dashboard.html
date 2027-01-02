@@ -4003,6 +4003,7 @@
             <option value="duplicate">👯 같은 사진이 여러 곳에</option><option value="similar">🪞 비슷한 사진이 있는</option>
             <option value="no_date">📅 날짜 없는 사진</option><option value="error">⚠️ 미리보기 없음 · 손상</option>{% if is_admin_user %}<option value="sensitive">🔒 민감 사진</option><option value="hidden">🙈 숨김 사진</option>{% endif %}
             <option value="missing">🔌 로컬에 없는 파일 (Disconnected)</option>
+            <option value="unviewed">👀 안 열어본 사진</option>
           </select>
           <select id="photoTag" onchange="onPhotoTagSelectChange()" title="LLM 분석 키워드 · 인물 이름"><option value="">모든 키워드</option></select>
           <input type="search" id="photoQuery" class="photo-query" placeholder="파일명·경로·설명 검색" onkeydown="if(event.key==='Enter') reloadPhotos()">
@@ -10492,6 +10493,14 @@
     opt.textContent = `⚠️ 미리보기 없음 · 손상${typeof n === 'number' ? ` (${n.toLocaleString()})` : ''}`;
   }
 
+  // 👀 안 열어본 사진 조건 필터 옵션에 지금 보이는 건수를 붙입니다 (facets.unviewed_count — 0/null 이면 숫자 생략)
+  function updatePhotoUnviewedOptionCount(n) {
+    const opt = document.querySelector('#photoHas option[value="unviewed"]');
+    if (!opt) return;
+    const show = typeof n === 'number' && n > 0;
+    opt.textContent = `👀 안 열어본 사진${show ? ` (${n.toLocaleString()})` : ''}`;
+  }
+
   // 선택지·숫자(facets) 요청: 같은 가시성(민감·숨김 보기 여부·조건)으로 겹쳐 부르면 그 요청을 함께 기다립니다.
   // facets 응답은 연도·정렬·검색 같은 필터로는 달라지지 않으므로, 필터가 바뀔 때마다 나가는 중복 요청을 묶습니다.
   const photoFacetsInflight = {};   // 가시성 키 -> 진행 중인 요청
@@ -10523,6 +10532,7 @@
     photoState.facets = data;
     photoState.facetsStale = false;
     updatePhotoErrorOptionCount(data.error_count);
+    updatePhotoUnviewedOptionCount(data.unviewed_count);
     document.getElementById('photoSummary').textContent =
       (data.media.length ? `매체: ${data.media.map((m) => m.label).join(', ')}` : '연결된 매체 없음') +
       (data.last_scan ? ` · 마지막 스캔 ${formatScanTime(data.last_scan)}` : '');
