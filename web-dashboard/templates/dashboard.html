@@ -458,6 +458,23 @@
     .trash-viewer button:disabled { opacity: 0.35; cursor: default; }
     .photo-trash-table { width: 100%; border-collapse: collapse; font-size: 13px; }
     .photo-trash-table th, .photo-trash-table td { border-bottom: 1px solid var(--border); padding: 6px 8px; text-align: left; }
+    /* ⭐ 태그 점수 순위 (설정 → 🛠 사진 관리 · 관리자 전용 · 읽기 전용) */
+    .photo-tag-weight-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 6px; }
+    .photo-tag-weight-bar label { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--text-muted); }
+    .photo-tag-weight-bar select, .photo-tag-weight-bar input { font: inherit; font-size: 12px; padding: 5px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface); color: var(--text); min-width: 0; }
+    .photo-tag-weight-bar input#photoTagWeightQuery { flex: 1 1 160px; }
+    .photo-tag-weight-bar button { font-size: 12px; padding: 5px 10px; background: var(--surface); color: var(--text); border: 1px solid var(--border-subtle); border-radius: var(--radius-btn); cursor: pointer; }
+    .photo-tag-weight-bar button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .photo-tag-weight-hint { font-size: 12px; color: var(--text-muted); margin: 0 0 8px; line-height: 1.5; }
+    .photo-tag-weight-table-wrap { max-height: 520px; overflow: auto; }
+    .photo-tag-weight-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    .photo-tag-weight-table th, .photo-tag-weight-table td { border-bottom: 1px solid var(--border); padding: 6px 8px; text-align: left; white-space: nowrap; }
+    .photo-tag-weight-table th { position: sticky; top: 0; background: var(--surface); z-index: 1; }
+    .photo-tag-weight-table td.num, .photo-tag-weight-table th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .photo-tag-weight-table td.photo-tag-weight-name { white-space: normal; word-break: break-all; }
+    .photo-tag-weight-link { border: 0; background: none; padding: 0; font: inherit; color: var(--accent); cursor: pointer; text-align: left; text-decoration: underline dotted; }
+    .photo-tag-weight-src { display: inline-block; margin-left: 4px; padding: 1px 6px; border-radius: 999px; background: var(--bg-inset); color: var(--text-muted); font-size: 11px; }
+    .photo-tag-weight-empty { font-size: 12px; color: var(--text-muted); margin: 4px 0; }
     /* 하루씩 보기: 일→토 달력형 7칸 그리드. 요일 머리글은 위에 고정(sticky)되고,
        사진이 없는 날은 .photo-day-empty 칸에 날짜와 '사진 없음'을 표시해 자리를 채워 모든 사진을 실제 요일 칸에 맞춥니다.
        (누르면 그 날짜의 하루 보기로 이동) */
@@ -4555,6 +4572,10 @@
                 <span class="settings-tile-icon" aria-hidden="true">📝</span>
                 <span class="settings-tile-label">블로그 사진-날짜 매칭</span>
               </button>
+              <button type="button" class="settings-tile" data-settings-target="settingsCardPhotoTagWeights" onclick="openSettingsDetail('settingsCardPhotoTagWeights')">
+                <span class="settings-tile-icon" aria-hidden="true">⭐</span>
+                <span class="settings-tile-label">태그 점수 순위</span>
+              </button>
             </div>
           </section>
           {% endif %}
@@ -5721,6 +5742,52 @@
               </div>
             </article>
 
+            <!-- ⭐ 태그 점수 순위 카드 (관리자 전용 · 읽기 전용) -->
+            <article class="settings-card settings-card-wide" id="settingsCardPhotoTagWeights">
+              <header class="settings-card-head">
+                <span class="settings-card-icon" aria-hidden="true">⭐</span>
+                <div class="settings-card-title">
+                  <h3>⭐ 태그 점수 순위</h3>
+                  <p>사진 탭 '⭐ 선호순' 정렬에 쓰이는 태그별 점수를 높은 순으로 보여 줍니다.</p>
+                </div>
+              </header>
+              <div class="settings-card-body">
+                <div class="photo-tag-weight" id="photoTagWeightBox">
+                  <div class="photo-tag-weight-bar">
+                    <label>최소 노출
+                      <select id="photoTagWeightMinViews" title="이 노출 수 이상인 태그만 보기" onchange="loadPhotoTagWeights()">
+                        <option value="0">0 — 전체</option>
+                        <option value="20" selected>20 — 기본</option>
+                        <option value="100">100 — 노출 많은 태그</option>
+                      </select>
+                    </label>
+                    <label>표시 개수
+                      <select id="photoTagWeightLimit" title="몇 위까지 볼지" onchange="loadPhotoTagWeights()">
+                        <option value="20">상위 20개</option>
+                        <option value="50" selected>상위 50개</option>
+                        <option value="100">상위 100개</option>
+                      </select>
+                    </label>
+                    <label>태그 종류
+                      <select id="photoTagWeightSource" title="태그 출처로 거르기" onchange="loadPhotoTagWeights()">
+                        <option value="all" selected>전체</option>
+                        <option value="ai">AI</option>
+                        <option value="user">내 태그</option>
+                        <option value="face">인물</option>
+                        <option value="system">시스템</option>
+                        <option value="date_auto">기념일</option>
+                      </select>
+                    </label>
+                    <input type="text" id="photoTagWeightQuery" placeholder="태그 검색 (부분 일치)" onkeydown="if(event.key==='Enter'){event.preventDefault(); loadPhotoTagWeights();}" onchange="loadPhotoTagWeights()">
+                    <button type="button" id="photoTagWeightRefreshBtn" onclick="loadPhotoTagWeights(true)" title="60초 캐시를 비우고 지금 다시 계산합니다">🔄 새로고침</button>
+                    <span class="photo-auto-status" id="photoTagWeightStatus"></span>
+                  </div>
+                  <p class="photo-tag-weight-hint">점수 = (클릭 + 3×좋아요 − 5×비추천 + 20×전체평균) ÷ (노출 + 20) · 현재 전체 평균 <b id="photoTagWeightGlobalCtr">-</b> · 좋아요 보너스로 1을 넘을 수 있고, 표본이 적은 태그는 전체 평균 쪽으로 당겨집니다. 태그 이름을 누르면 사진 탭에서 그 태그의 사진을 엽니다.</p>
+                  <div class="photo-tag-weight-table-wrap" id="photoTagWeightTableWrap"><p class="photo-tag-weight-empty">불러오는 중…</p></div>
+                </div>
+              </div>
+            </article>
+
           </div>
         </section>
         {% endif %}
@@ -5968,6 +6035,7 @@
       requestAnimationFrame(() => { if (piMetricsData) drawPiMetricsChartsIfVisible(); else loadPiMetrics(); });
     }
     if (cardId === 'settingsCardPlugins') loadPluginHubStatus();
+    if (cardId === 'settingsCardPhotoTagWeights') loadPhotoTagWeights();   // ⭐ 태그 점수 순위 (관리자 전용 · 열 때 지연 로드)
     if (cardId === 'settingsCardVoiceNotes' && window.voiceNotesPanel) window.voiceNotesPanel.load();   // 🎙️ 음성 메모 (관리자 전용)
     if (cardId === 'settingsCardGuestInvite' && window.guestInvitePanel) window.guestInvitePanel.open();   // 🔗 초대 링크 (관리자 전용)
     return true;
@@ -20521,6 +20589,90 @@
       alert('❌ ' + (error && error.message ? error.message : error));
     } finally {
       photoHiddenRules.busy = false;
+    }
+  }
+
+  // ---- ⭐ 태그 점수 순위 (설정 → 🛠 사진 관리 · 관리자 전용 · 읽기 전용) ----
+  // 사진 탭 '⭐ 선호순'(sort=weight)과 같은 태그 weight 를 순위표로 보여 줍니다. 카드를 열 때만 불러옵니다.
+  const PHOTO_TAG_WEIGHT_SOURCE_LABELS = { ai: 'AI', user: '내 태그', face: '인물', system: '시스템', date_auto: '기념일' };
+  let photoTagWeightSeq = 0;
+
+  function openPhotoTagWeightTag(tag) {
+    // 설정 탭에서 태그를 누르면 사진 탭으로 이동해 그 태그의 사진을 봅니다 (기존 openTagInPhotos → openPhotoTag)
+    if (typeof openTagInPhotos === 'function') openTagInPhotos(tag);
+    else openPhotoTag(tag);
+  }
+
+  function renderPhotoTagWeights(data) {
+    const wrap = document.getElementById('photoTagWeightTableWrap');
+    if (!wrap) return;
+    const items = Array.isArray(data.items) ? data.items : [];
+    const gctr = document.getElementById('photoTagWeightGlobalCtr');
+    if (gctr) gctr.textContent = `${(Number(data.global_ctr || 0) * 100).toFixed(2)}%`;
+    const status = document.getElementById('photoTagWeightStatus');
+    if (status) {
+      status.textContent = `태그 ${Number(data.total_tags || 0).toLocaleString()}개 · 노출 있는 태그 ${Number(data.tags_with_views || 0).toLocaleString()}개 · 조건에 맞는 태그 ${Number(data.filtered_count || 0).toLocaleString()}개 · ${items.length}개 표시`;
+    }
+    if (!items.length) {
+      wrap.innerHTML = '<p class="photo-tag-weight-empty">조건에 맞는 태그가 없습니다. 최소 노출을 낮추거나 검색어를 지워 보세요.</p>';
+      return;
+    }
+    const rows = items.map((it) => {
+      const tag = String(it.tag || '');
+      const src = (Array.isArray(it.sources) ? it.sources : [])
+        .map((s) => `<span class="photo-tag-weight-src">${escapeHtml(PHOTO_TAG_WEIGHT_SOURCE_LABELS[s] || s)}</span>`).join('');
+      return `<tr>` +
+        `<td class="num">${escapeHtml(String(it.rank))}</td>` +
+        `<td class="photo-tag-weight-name"><button type="button" class="photo-tag-weight-link" data-tag="${encodeURIComponent(tag)}" onclick="openPhotoTagWeightTag(decodeURIComponent(this.dataset.tag))" title="사진 탭에서 이 태그의 사진 보기">${escapeHtml(tag)}</button>${src}</td>` +
+        `<td class="num">${escapeHtml(Number(it.weight || 0).toFixed(4))}</td>` +
+        `<td class="num">${escapeHtml(Number(it.count || 0).toLocaleString())}</td>` +
+        `<td class="num">${escapeHtml(Number(it.views || 0).toLocaleString())}</td>` +
+        `<td class="num">${escapeHtml(Number(it.click_count || 0).toLocaleString())}</td>` +
+        `<td class="num">${escapeHtml(Number(it.liked || 0).toLocaleString())}</td>` +
+        `<td class="num">${escapeHtml(Number(it.disliked || 0).toLocaleString())}</td>` +
+        `</tr>`;
+    }).join('');
+    wrap.innerHTML = `<table class="photo-tag-weight-table">` +
+      `<thead><tr><th class="num">순위</th><th>태그</th><th class="num">점수</th><th class="num">장수</th>` +
+      `<th class="num">노출</th><th class="num">클릭</th><th class="num">👍</th><th class="num">👎</th></tr></thead>` +
+      `<tbody>${rows}</tbody></table>`;
+  }
+
+  async function loadPhotoTagWeights(refresh = false) {
+    const wrap = document.getElementById('photoTagWeightTableWrap');
+    if (!wrap) return;   // 관리자 전용 카드
+    if (typeof photoState !== 'undefined' && !photoState.admin) {
+      wrap.innerHTML = '<p class="photo-tag-weight-empty">관리자로 로그인하면 볼 수 있습니다.</p>';
+      return;
+    }
+    const minViews = document.getElementById('photoTagWeightMinViews');
+    const limitSel = document.getElementById('photoTagWeightLimit');
+    const sourceSel = document.getElementById('photoTagWeightSource');
+    const queryEl = document.getElementById('photoTagWeightQuery');
+    const status = document.getElementById('photoTagWeightStatus');
+    const btn = document.getElementById('photoTagWeightRefreshBtn');
+    const params = new URLSearchParams();
+    if (minViews) params.set('min_views', minViews.value || '20');
+    if (limitSel) params.set('limit', limitSel.value || '50');
+    if (sourceSel) params.set('source', sourceSel.value || 'all');
+    const q = queryEl ? (queryEl.value || '').trim() : '';
+    if (q) params.set('q', q);
+    if (refresh) params.set('refresh', '1');
+    const seq = ++photoTagWeightSeq;
+    if (status) status.textContent = refresh ? '캐시를 비우고 다시 계산하는 중…' : '불러오는 중…';
+    if (btn) btn.disabled = true;
+    try {
+      const resp = await fetch('/api/photos/tag-weights?' + params.toString(), { cache: 'no-store' });
+      const data = await readApiJson(resp);
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      if (seq !== photoTagWeightSeq) return;   // 그사이 다른 조건으로 다시 불러왔으면 버립니다
+      renderPhotoTagWeights(data);
+    } catch (error) {
+      if (seq !== photoTagWeightSeq) return;
+      if (status) status.textContent = '';
+      wrap.innerHTML = `<p class="photo-tag-weight-empty">${escapeHtml('불러오지 못했습니다: ' + (error && error.message ? error.message : error))}</p>`;
+    } finally {
+      if (seq === photoTagWeightSeq && btn) btn.disabled = false;
     }
   }
 

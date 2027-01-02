@@ -57,7 +57,7 @@ MOVED_PHOTO_MANAGE_IDS = [
 PHOTO_MANAGE_CARD_IDS = [
     "settingsCardPhotoScan", "settingsCardPhotoCleanup", "settingsCardPhotoMissing",
     "settingsCardPhotoHiddenRules", "settingsCardPhotoSensitiveReview", "settingsCardPhotoFaces",
-    "settingsCardPhotoAutoLog", "settingsCardPhotoDayLinks",
+    "settingsCardPhotoAutoLog", "settingsCardPhotoDayLinks", "settingsCardPhotoTagWeights",
 ]
 
 

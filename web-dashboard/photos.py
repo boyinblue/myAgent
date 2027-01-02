@@ -1128,23 +1128,49 @@ def _global_ctr(conn):
     return max(0.0, min(1.0, row["clicks"] / row["views"]))
 
 
+TAG_WEIGHT_SOURCES = ("ai", "user", "face", "system", "date_auto")
+TAG_WEIGHT_SORTS = ("weight", "views", "count", "name")
+TAG_WEIGHT_LIMIT_DEFAULT = 50
+TAG_WEIGHT_LIMIT_MAX = 200
+TAG_WEIGHT_MIN_VIEWS_DEFAULT = 20
+
+
 def _compute_tag_weights(conn):
     """태그별 베이지안 평균 weight: (tag_clicks + C * global_ctr) / (tag_views + C).
-    tag_clicks = 해당 태그 사진들의 click_count + 3 * liked - 5 * disliked 합, tag_views = view_count 합."""
+    tag_clicks = 해당 태그 사진들의 click_count + 3 * liked - 5 * disliked 합, tag_views = view_count 합.
+    화면 순위표용 원시 집계(stats)도 함께 돌려줍니다 — weights 공식은 그대로 유지합니다."""
     global_ctr = _global_ctr(conn)
     vis = _visibility_clause()
     rows = conn.execute(
         f"""SELECT t.tag AS tag,
+                   COUNT(DISTINCT t.sha256) AS count,
                    COALESCE(SUM(COALESCE(f.click_count, 0) + {LIKED_BONUS} * COALESCE(f.liked, 0)
                                  - {DISLIKED_PENALTY} * COALESCE(f.disliked, 0)), 0) AS clicks,
-                   COALESCE(SUM(COALESCE(f.view_count, 0)), 0) AS views
+                   COALESCE(SUM(COALESCE(f.click_count, 0)), 0) AS raw_click,
+                   COALESCE(SUM(COALESCE(f.view_count, 0)), 0) AS views,
+                   COALESCE(SUM(COALESCE(f.liked, 0)), 0) AS liked,
+                   COALESCE(SUM(COALESCE(f.disliked, 0)), 0) AS disliked,
+                   GROUP_CONCAT(DISTINCT t.source) AS sources
             FROM photo_tags t
             JOIN photos p ON p.sha256 = t.sha256
             LEFT JOIN photo_flags f ON f.sha256 = t.sha256
             WHERE 1=1 AND {vis}
             GROUP BY t.tag""").fetchall()
     weights = {r["tag"]: max(0.0, (r["clicks"] + TAG_PRIOR_C * global_ctr) / (r["views"] + TAG_PRIOR_C)) for r in rows}
-    return {"global_ctr": global_ctr, "weights": weights}
+    stats = []
+    for r in rows:
+        sources = sorted({s.strip() for s in (r["sources"] or "").split(",") if s and s.strip()})
+        stats.append({
+            "tag": r["tag"],
+            "count": r["count"] or 0,
+            "clicks": r["clicks"] or 0,
+            "raw_click": r["raw_click"] or 0,
+            "views": r["views"] or 0,
+            "liked": r["liked"] or 0,
+            "disliked": r["disliked"] or 0,
+            "sources": sources,
+        })
+    return {"global_ctr": global_ctr, "weights": weights, "stats": stats}
 
 
 def _tag_weight_data(conn, cfg):
@@ -1152,6 +1178,93 @@ def _tag_weight_data(conn, cfg):
     key = (str(cfg.get("db_path")), _visibility_clause(), _data_stamp(conn, cfg.get("db_path")))
     return _cached_or_compute(_tag_weights_cache, _tag_weights_lock, _tag_weights_inflight, key,
                               TAG_WEIGHTS_TTL, TAG_WEIGHTS_KEEP, lambda: _compute_tag_weights(conn))
+
+
+def _tag_weight_int(value, default, lo, hi):
+    """쿼리 문자열 정수를 lo~hi 로 자릅니다. 숫자가 아니면 default."""
+    try:
+        n = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, n))
+
+
+@bp.route("/api/photos/tag-weights")
+def api_photo_tag_weights():
+    """⭐ 태그 점수 순위 (관리자 전용, 읽기 전용).
+    사진 탭 '⭐ 선호순'(sort=weight)과 같은 태그 weight 를 순위표로 돌려줍니다.
+    params: limit(기본 50, 최대 200) · min_views(기본 20, 0~) · source(all|ai|user|face|system|date_auto)
+            · q(태그 부분 일치, 대소문자 무시) · sort(weight|views|count|name) · refresh=1(캐시 비우고 재계산)"""
+    denied = _require_admin()
+    if denied:
+        return denied
+    limit = _tag_weight_int(request.args.get("limit"), TAG_WEIGHT_LIMIT_DEFAULT, 1, TAG_WEIGHT_LIMIT_MAX)
+    min_views = _tag_weight_int(request.args.get("min_views"), TAG_WEIGHT_MIN_VIEWS_DEFAULT, 0, 10 ** 9)
+    source = (request.args.get("source") or "all").strip().lower()
+    if source not in ("all",) + TAG_WEIGHT_SOURCES:
+        source = "all"
+    q = (request.args.get("q") or "").strip()
+    q_low = q.casefold()
+    sort = (request.args.get("sort") or "weight").strip().lower()
+    if sort not in TAG_WEIGHT_SORTS:
+        sort = "weight"
+    refresh = (request.args.get("refresh") or "").strip().lower() in ("1", "true", "yes")
+    conn, cfg = _db()
+    if conn is None:
+        return jsonify({"error": "photo index DB가 없습니다"}), 404
+    try:
+        if refresh:
+            _invalidate_weight_cache()
+        data = _tag_weight_data(conn, cfg)
+    except sqlite3.OperationalError as exc:
+        if _is_db_locked(exc):
+            return _db_busy_response(exc)
+        raise
+    finally:
+        conn.close()
+    global_ctr = data.get("global_ctr", GLOBAL_CTR_DEFAULT)
+    weights = data.get("weights") or {}
+    stats = data.get("stats") or []
+    tags_with_views = sum(1 for s in stats if (s.get("views") or 0) > 0)
+    filtered = []
+    for s in stats:
+        if (s.get("views") or 0) < min_views:
+            continue
+        if source != "all" and source not in (s.get("sources") or []):
+            continue
+        if q_low and q_low not in str(s.get("tag") or "").casefold():
+            continue
+        filtered.append(s)
+    if sort == "views":
+        filtered.sort(key=lambda s: (-(s.get("views") or 0), -weights.get(s["tag"], 0.0), str(s["tag"]).casefold(), s["tag"]))
+    elif sort == "count":
+        filtered.sort(key=lambda s: (-(s.get("count") or 0), -weights.get(s["tag"], 0.0), str(s["tag"]).casefold(), s["tag"]))
+    elif sort == "name":
+        filtered.sort(key=lambda s: (str(s["tag"]).casefold(), s["tag"]))
+    else:
+        filtered.sort(key=lambda s: (-weights.get(s["tag"], 0.0), -(s.get("views") or 0), str(s["tag"]).casefold(), s["tag"]))
+    items = []
+    for rank, s in enumerate(filtered[:limit], 1):
+        items.append({
+            "rank": rank,
+            "tag": s["tag"],
+            "weight": weights.get(s["tag"], 0.0),
+            "count": s.get("count") or 0,
+            "views": s.get("views") or 0,
+            "click_count": s.get("raw_click") or 0,
+            "liked": s.get("liked") or 0,
+            "disliked": s.get("disliked") or 0,
+            "weighted_clicks": s.get("clicks") or 0,
+            "sources": list(s.get("sources") or []),
+        })
+    return jsonify({
+        "global_ctr": global_ctr,
+        "total_tags": len(stats),
+        "tags_with_views": tags_with_views,
+        "filtered_count": len(filtered),
+        "params": {"limit": limit, "min_views": min_views, "source": source, "q": q, "sort": sort},
+        "items": items,
+    })
 
 
 def _photo_weight(click_count, liked, view_count, global_ctr, disliked=0):
