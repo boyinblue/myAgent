@@ -324,7 +324,10 @@
     .photo-cell.drop img { opacity: 0.45; }
     .photo-cell .photo-keep-btn { position: absolute; bottom: 22px; right: 4px; font-size: 11px; padding: 2px 6px; border-radius: 10px;
       border: none; background: rgba(255,255,255,0.9); color: var(--success-text); cursor: pointer; display: none; }
-    .photo-cell:hover .photo-keep-btn, .photo-cell.keep .photo-keep-btn { display: block; }
+    .photo-cell.keep .photo-keep-btn { display: block; }
+    @media (hover: hover) and (pointer: fine) {
+      .photo-cell:hover .photo-keep-btn { display: block; }
+    }
     .photo-cell.keep .photo-keep-btn { background: var(--success-solid); color: #fff; }
     .photo-cell .photo-keep-btn:disabled { opacity: 1; cursor: default; }
     .photo-cleanup-btn { margin-left: 8px; font-size: 12px; padding: 3px 10px; border-radius: 6px; border: 1px solid var(--danger); background: var(--bg-surface); color: var(--danger); cursor: pointer; }
@@ -576,8 +579,10 @@
       opacity: 0.8; transition: background 0.15s, opacity 0.15s; }
     .photo-cell .photo-like-btn { left: 4px; }
     .photo-cell .photo-dislike-btn { left: 32px; }
-    .photo-cell:hover .photo-like-btn, .photo-cell:hover .photo-dislike-btn,
     .photo-cell .photo-like-btn.on, .photo-cell .photo-dislike-btn.on { display: block; }
+    @media (hover: hover) and (pointer: fine) {
+      .photo-cell:hover .photo-like-btn, .photo-cell:hover .photo-dislike-btn { display: block; }
+    }
     @media (hover: none) { .photo-cell .photo-like-btn, .photo-cell .photo-dislike-btn { display: block; } }
     .photo-cell .photo-like-btn:hover, .photo-cell .photo-dislike-btn:hover { opacity: 1; }
     .photo-cell .photo-like-btn.on { background: var(--success-solid); opacity: 1; box-shadow: 0 0 0 2px rgba(22,163,74,0.35); }
@@ -588,13 +593,19 @@
        아직 지정 전에는 회색 자물쇠, 지정된 사진은 빨간 테두리와 함께 또렷한 자물쇠 */
     .photo-cell .photo-sensitive-btn { position: absolute; left: 60px; bottom: 36px; border: none; background: none; padding: 2px; cursor: pointer;
       display: none; font-size: 18px; line-height: 1; opacity: 0.65; filter: grayscale(1) drop-shadow(0 1px 2px rgba(0,0,0,0.7)); }
-    .photo-cell:hover .photo-sensitive-btn, .photo-cell .photo-sensitive-btn.on { display: block; }
+    .photo-cell .photo-sensitive-btn.on { display: block; }
+    @media (hover: hover) and (pointer: fine) {
+      .photo-cell:hover .photo-sensitive-btn { display: block; }
+    }
     @media (hover: none) { .photo-cell .photo-sensitive-btn { display: block; } }
     .photo-cell .photo-sensitive-btn.on { opacity: 1; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.7)); }
     /* 🙈 숨김 사진 토글 (관리자 전용): 👍 추천 → 👎 비추천 → 🔒 민감 → 🙈 숨김 순서로 자물쇠 오른쪽에 둡니다 */
     .photo-cell .photo-hidden-btn { position: absolute; left: 88px; bottom: 36px; border: none; background: none; padding: 2px; cursor: pointer;
       display: none; font-size: 18px; line-height: 1; opacity: 0.65; filter: grayscale(1) drop-shadow(0 1px 2px rgba(0,0,0,0.7)); }
-    .photo-cell:hover .photo-hidden-btn, .photo-cell .photo-hidden-btn.on { display: block; }
+    .photo-cell .photo-hidden-btn.on { display: block; }
+    @media (hover: hover) and (pointer: fine) {
+      .photo-cell:hover .photo-hidden-btn { display: block; }
+    }
     @media (hover: none) { .photo-cell .photo-hidden-btn { display: block; } }
     .photo-cell .photo-hidden-btn.on { opacity: 1; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.7)); }
     .photo-viewer-like, .photo-viewer-dislike { display: inline-flex; align-items: center; justify-content: center; background: var(--bg-surface) !important; color: var(--text) !important; border: 1px solid var(--border-strong) !important; }
@@ -609,7 +620,10 @@
     .photo-cell .photo-check { position: absolute; top: 4px; left: 4px; width: 24px; height: 24px; border-radius: 50%; padding: 0;
       border: 2px solid #fff; background: rgba(15,23,42,0.35); color: transparent; font-size: 14px; line-height: 20px; cursor: pointer;
       display: none; z-index: 2; box-shadow: 0 1px 3px rgba(0,0,0,0.4); }
-    .photo-cell:hover .photo-check, .selecting .photo-cell .photo-check, .photo-cell.selected .photo-check { display: block; }
+    .selecting .photo-cell .photo-check, .photo-cell.selected .photo-check { display: block; }
+    @media (hover: hover) and (pointer: fine) {
+      .photo-cell:hover .photo-check { display: block; }
+    }
     @media (hover: none) { .photo-cell .photo-check { display: block; } }
     /* 한 장만 골랐을 때는 동그라미를 모두 숨깁니다 (두 장째부터 다시 보임) */
     body.selecting-one .photo-cell .photo-check { display: none; }

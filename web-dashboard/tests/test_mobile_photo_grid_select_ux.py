@@ -48,6 +48,38 @@ def _media_block(css, header):
     raise AssertionError("media block not closed")
 
 
+def _walk_css_rules(css, media_stack=()):
+    """스타일시트를 재귀 순회해 (미디어 조건 튜플, 선택자, 선언부) 목록을 돌려줍니다.
+    주석을 걷어내고 @media 블록은 안쪽으로 들어가며, 그 밖의 @ 규칙은 건너뜁니다."""
+    css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+    rules = []
+    i, n, buf = 0, len(css), ""
+    while i < n:
+        ch = css[i]
+        if ch == "{":
+            prelude = buf.strip()
+            buf = ""
+            depth, j = 1, i + 1
+            while j < n and depth:
+                if css[j] == "{":
+                    depth += 1
+                elif css[j] == "}":
+                    depth -= 1
+                j += 1
+            body = css[i + 1:j - 1]
+            if prelude.startswith("@media"):
+                rules.extend(_walk_css_rules(body, media_stack + (prelude,)))
+            elif not prelude.startswith("@"):
+                rules.append((media_stack, prelude, body))
+            i = j
+        elif ch == "}":
+            i += 1
+        else:
+            buf += ch
+            i += 1
+    return rules
+
+
 def _extract_fn(name):
     m = re.search(rf"(?:async\s+)?function\s+{name}\s*\([^)]*\)\s*\{{.*?\n  \}}", TEMPLATE, flags=re.S)
     if m is None:
@@ -100,6 +132,87 @@ class MobilePhotoGridCssTest(unittest.TestCase):
         self.assertIn('id="dayPhotoSelectAllBtn"', TEMPLATE)
         self.assertIn('onclick="toggleDayPhotosSelection()"', TEMPLATE)
         self.assertIn(">전체</button>", TEMPLATE)
+
+
+class PhotoCellHoverMediaGuardTest(unittest.TestCase):
+    """📱 아이폰(터치 기기)에서 탭 뒤 :hover 가 눌린 채 남아 👍·👎·🔒·🙈·✓ 버튼이 떠 보이지 않도록,
+    .photo-cell:hover 로 display: block 을 주는 규칙은 모두 @media (hover: hover) and (pointer: fine) 안에 있어야 합니다."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.rules = _walk_css_rules(STYLE)
+
+    @staticmethod
+    def _norm(text):
+        return re.sub(r"\s+", " ", text).strip()
+
+    def test_hover_display_block_rules_are_inside_hover_media(self):
+        hover_block_rules = [
+            (media, self._norm(sel), self._norm(body))
+            for media, sel, body in self.rules
+            if ".photo-cell:hover" in sel and re.search(r"display\s*:\s*block", body)
+        ]
+        self.assertEqual(len(hover_block_rules), 5, hover_block_rules)
+        for media, sel, body in hover_block_rules:
+            self.assertTrue(media, f"{sel} 규칙이 @media 밖에 있습니다")
+            self.assertTrue(
+                any("(hover: hover)" in m and "(pointer: fine)" in m for m in media),
+                f"{sel} 규칙의 미디어 조건이 (hover: hover) and (pointer: fine) 가 아닙니다: {media}",
+            )
+        # :hover 선택자가 비-hover 선택자와 한 규칙에 묶여 있으면 가드 밖에서도 함께 적용되므로 금지
+        for media, sel, body in self.rules:
+            if ".photo-cell:hover" in sel:
+                parts = [p.strip() for p in sel.split(",")]
+                self.assertTrue(
+                    all(".photo-cell:hover" in p for p in parts),
+                    f"hover 와 다른 선택자가 한 규칙에 섞여 있습니다: {sel}",
+                )
+
+    def test_non_hover_and_touch_rules_preserved(self):
+        top_level = {
+            (self._norm(sel), self._norm(body))
+            for media, sel, body in self.rules
+            if not media
+        }
+        for sel, body in (
+            (".photo-cell.keep .photo-keep-btn", "display: block;"),
+            (".photo-cell .photo-like-btn.on, .photo-cell .photo-dislike-btn.on", "display: block;"),
+            (".photo-cell .photo-sensitive-btn.on", "display: block;"),
+            (".photo-cell .photo-hidden-btn.on", "display: block;"),
+            (".selecting .photo-cell .photo-check, .photo-cell.selected .photo-check", "display: block;"),
+            ("body.selecting-one .photo-cell .photo-check", "display: none;"),
+        ):
+            self.assertIn((sel, body), top_level, f"{sel} {{ {body} }} 규칙이 최상위에 없습니다")
+
+        hover_none_pairs = {
+            (self._norm(sel), self._norm(body))
+            for media, sel, body in self.rules
+            if any("(hover: none)" in m for m in media)
+        }
+        for sel in (
+            ".photo-cell .photo-like-btn, .photo-cell .photo-dislike-btn",
+            ".photo-cell .photo-sensitive-btn",
+            ".photo-cell .photo-hidden-btn",
+            ".photo-cell .photo-check",
+        ):
+            self.assertIn((sel, "display: block;"), hover_none_pairs, f"@media (hover: none) 규칙 누락: {sel}")
+
+        # 모바일(768px 이하) 숨김/선택 규칙은 그대로 유지
+        mobile_pairs = {
+            (self._norm(sel), self._norm(body))
+            for media, sel, body in self.rules
+            if any("max-width: 768px" in m for m in media)
+        }
+        self.assertIn(
+            (
+                "body.selecting .photo-cell .photo-check, body.photo-pick .photo-cell .photo-check, .photo-cell.selected .photo-check",
+                "display: block;",
+            ),
+            mobile_pairs,
+        )
+        self.assertIn((".photo-cell .photo-like-btn.on, .photo-cell .photo-dislike-btn.on", "display: block;"), mobile_pairs)
+        self.assertIn((".photo-cell .photo-sensitive-btn.on", "display: block;"), mobile_pairs)
+        self.assertIn((".photo-cell .photo-hidden-btn.on", "display: block;"), mobile_pairs)
 
 
 # ---------------------------------------------------------------- 2. 선택 모드·드래그·날짜별 전체 (quickjs)
